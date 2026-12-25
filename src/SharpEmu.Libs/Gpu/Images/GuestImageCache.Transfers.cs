@@ -424,6 +424,7 @@ public sealed unsafe partial class GuestImageCache
         buffer.NoteGpuWrite(offset, info.Data.Size);
         association.MarkBufferHoldsGpuContents();
         association.StencilPublishedSequence = depth.GpuWriteSequence;
+        NoteBytesChangedUnderOtherImages(association, association.Description.Data.Address, association.Description.Data.Size);
         return true;
     }
 
@@ -587,7 +588,7 @@ public sealed unsafe partial class GuestImageCache
             var sourceStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             dataImported = true;
             long sourceFinished;
-            if (firstLayer == 0 && (TryUploadLayers(image, request) || TryUploadChangedPieces(image, request)))
+            if (firstLayer == 0 && (TryUploadLayers(image, request) || TryUploadChangedPieces(image, request) || TryRefreshBufferRanges(image, request)))
             {
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             }
@@ -1011,6 +1012,7 @@ public sealed unsafe partial class GuestImageCache
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
         buffer.NoteGpuWrite(bufferOffset, copySize);
         image.MarkBufferHoldsGpuContents();
+        NoteBytesChangedUnderOtherImages(image, info.Data.Address, copySize);
         return true;
     }
 
@@ -1080,6 +1082,7 @@ public sealed unsafe partial class GuestImageCache
         var landing = _readbackLandings.Queue(range.Address, download.Mapped.Slice((int)offset, (int)range.Size), ownership);
         download.Flush(offset, range.Size);
         DownloadToBuffer(image, download, offset, range.Size, plan);
+        NoteBytesChangedUnderOtherImages(image, range.Address, range.Size);
         var barrier = new BufferMemoryBarrier2
         {
             SType = StructureType.BufferMemoryBarrier2,

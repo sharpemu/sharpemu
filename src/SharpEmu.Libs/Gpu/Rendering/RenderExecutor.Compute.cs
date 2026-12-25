@@ -174,6 +174,7 @@ public sealed partial class RenderExecutor
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.ConstantFill ??= BoundedFill(computeProgram);
             record.DeviceCopy = PostedWordCopyEnabled && record.BoundedCopy is { LargeLinearCopy: true };
             if (!record.DeviceCopy && record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
@@ -184,6 +185,7 @@ public sealed partial class RenderExecutor
                 record.BoundedCopy = null;
                 record.ImageClear = null;
                 record.HtileDepthClear = null;
+                record.MaskedHtileClear = null;
                 Record(record);
                 return;
             }
@@ -241,6 +243,11 @@ public sealed partial class RenderExecutor
         }
         Record(record);
     }
+
+    private static ConstantFillCandidate? BoundedFill(ComputeProgram program) =>
+        program.BoundedWrite is { Dense: true, ByteCount: not 0, Fill: [var word] } bounded && SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Has(SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Features.ConsumeFill)
+            ? new ConstantFillCandidate(bounded.Address, bounded.ByteCount, word)
+            : null;
 
     // Group counts the CPU knows (a direct dispatch's, or the fetched record an indirect one reads) past the device's
     // maxComputeWorkGroupCount on any physical axis run nothing, as the indirect argument guard runs nothing for the
@@ -366,7 +373,8 @@ public sealed partial class RenderExecutor
             return record;
         }
 
-        if (computeProgram.ImageCopy is not null || computeProgram.Consumed || !computeProgram.Available || computeProgram.KnownWrite is not null)
+        if (computeProgram.ImageCopy is not null || computeProgram.Consumed || !computeProgram.Available || computeProgram.KnownWrite is not null ||
+            computeProgram.BoundedWrite is not null)
         {
             if (!serialOnly)
             {
@@ -423,8 +431,20 @@ public sealed partial class RenderExecutor
         if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
                             record.ImageClear is not null || record.MaskedHtileClear is not null))
         {
-            _pool.Return(record);
-            return null;
+            record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
+            record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
+            record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
+            record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.ConstantFill ??= BoundedFill(computeProgram);
+            if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                                record.ImageClear is not null || record.MaskedHtileClear is not null))
+            {
+                _pool.Return(record);
+                return null;
+            }
         }
 
         if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0)

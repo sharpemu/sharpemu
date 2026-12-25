@@ -80,6 +80,29 @@ public sealed partial class GuestImageCacheTests
         }
     }
 
+    [Fact]
+    public void ThePublishUnderWriteQueryFindsAGpuWrittenImageWithoutAllocating()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = Color32(address);
+        var owner = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 4, 0x5a5a5a5au)));
+        Assert.True(harness.Image(owner).SafeToDownload);
+        var found = false;
+        var other = true;
+
+        Assert.Equal(0, MeasureImageQueryAllocations(() =>
+        {
+            found = harness.Images.WouldPublishImagesUnderWrite(address, 4, wholeImages: true);
+            other = harness.Images.WouldPublishImagesUnderWrite(address + 0x2000, 4, wholeImages: true);
+        }));
+        Assert.True(found);
+        Assert.False(other);
+        harness.Shutdown();
+    }
+
     // Use a dedicated thread so test-runner work cannot enter the allocation sample.
     private static long MeasureImageQueryAllocations(Action query)
     {

@@ -453,6 +453,9 @@ public sealed unsafe partial class CachedImage : IDisposable
     // The target of the other kind kept apart over the same memory (GuestImageCache.KeepsTargetAliasApart).
     internal CachedImage? KeptAlias;
 
+    // The stores through a color copy since the last depth or texture use (GuestImageCache.StoresThroughDepthCopy).
+    internal int DepthStorageCopies;
+
     // For a stencil proxy: the owner depth's write sequence when its aspect was last downloaded into guest-side memory.
     public long StencilPublishedSequence;
 
@@ -633,9 +636,12 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public void MarkGpuModified() => MarkGpuModified(packedAttachment: false);
 
+    public void MarkGpuModified(string by) => MarkGpuModified(packedAttachment: false, by: by);
+
     // A write of some layers (a target view's layers, a DCC clear of one layer) dates those layers alone. A bind that writes
     // nothing (a read-only depth test) keeps the write order (advanceOrder false).
-    internal void MarkGpuModified(bool packedAttachment, uint firstLayer = 0, uint layerCount = uint.MaxValue, bool advanceOrder = true)
+    internal void MarkGpuModified(bool packedAttachment, uint firstLayer = 0, uint layerCount = uint.MaxValue, bool advanceOrder = true,
+        string by = "other")
     {
         if (!packedAttachment) SyncedColor = null;
         _gpuModified = true;
@@ -725,13 +731,109 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     internal static long BufferModificationMarks => Volatile.Read(ref _bufferModificationMarks);
 
-    public void MarkBufferModified()
+    public void MarkBufferModified(bool ranged = false)
     {
         _bufferModified = true;
+        _bufferWritesWhole |= !ranged;
         Interlocked.Increment(ref _bufferModificationMarks);
     }
 
-    public void ClearBufferModified() => _bufferModified = false;
+    private long _rowCopySequence;
+    private ulong _rowCopyBytes;
+
+    internal bool TrySpendRowCopy(ulong bytes)
+    {
+        if (_rowCopySequence != GpuWriteSequence)
+        {
+            _rowCopySequence = GpuWriteSequence;
+            _rowCopyBytes = 0;
+        }
+
+        if (2 * (_rowCopyBytes + bytes) > Description.Data.Size)
+        {
+            return false;
+        }
+
+        _rowCopyBytes += bytes;
+        return true;
+    }
+
+    private const int BufferWriteRangeLimit = 8;
+    private (ulong Begin, ulong End)[]? _bufferWriteRanges;
+    private int _bufferWriteRangeCount;
+    private bool _bufferWritesWhole;
+
+    internal bool BufferWritesWhole => _bufferWritesWhole;
+
+    internal ReadOnlySpan<(ulong Begin, ulong End)> BufferWriteRanges =>
+        _bufferWriteRanges is null ? default : _bufferWriteRanges.AsSpan(0, _bufferWriteRangeCount);
+
+    internal void MarkBufferWritesWhole() => _bufferWritesWhole = true;
+
+    internal void NoteBufferBytesChanged(ulong address, ulong size)
+    {
+        var begin = Math.Max(address, Description.Data.Address);
+        var end = Math.Min(address + size, Description.Data.Address + Description.Data.Size);
+        if (end <= begin || _bufferWritesWhole)
+        {
+            return;
+        }
+
+        var ranges = _bufferWriteRanges ??= new (ulong Begin, ulong End)[BufferWriteRangeLimit + 1];
+        var first = 0;
+        while (first < _bufferWriteRangeCount && ranges[first].End < begin)
+        {
+            first++;
+        }
+
+        var last = first;
+        while (last < _bufferWriteRangeCount && ranges[last].Begin <= end)
+        {
+            begin = Math.Min(begin, ranges[last].Begin);
+            end = Math.Max(end, ranges[last].End);
+            last++;
+        }
+
+        var merged = last - first;
+        if (merged == 0)
+        {
+            Array.Copy(ranges, first, ranges, first + 1, _bufferWriteRangeCount - first);
+        }
+        else if (merged > 1)
+        {
+            Array.Copy(ranges, last, ranges, first + 1, _bufferWriteRangeCount - last);
+        }
+
+        ranges[first] = (begin, end);
+        _bufferWriteRangeCount += 1 - merged;
+        if (_bufferWriteRangeCount > BufferWriteRangeLimit)
+        {
+            MergeClosestBufferWriteRanges(ranges);
+        }
+    }
+
+    private void MergeClosestBufferWriteRanges((ulong Begin, ulong End)[] ranges)
+    {
+        var closest = 0;
+        for (var index = 1; index + 1 < _bufferWriteRangeCount; index++)
+        {
+            if (ranges[index + 1].Begin - ranges[index].End < ranges[closest + 1].Begin - ranges[closest].End)
+            {
+                closest = index;
+            }
+        }
+
+        ranges[closest] = (ranges[closest].Begin, ranges[closest + 1].End);
+        Array.Copy(ranges, closest + 2, ranges, closest + 1, _bufferWriteRangeCount - closest - 2);
+        _bufferWriteRangeCount--;
+    }
+
+    public void ClearBufferModified()
+    {
+        _bufferModified = false;
+        _bufferWritesWhole = false;
+        _bufferWriteRangeCount = 0;
+    }
 
     public bool Overlaps(ulong address, ulong size, bool pages = false) => pages
         ? GuestRangeOverlap.Pages(Description.Data.Address, Description.Data.Size, address, size)

@@ -27,6 +27,7 @@ public struct TileTransfer
     public uint TiledHeight;
     public uint SurfaceZ;
     public uint PipeBankXor;
+    public uint OriginY;
 }
 
 public readonly record struct RenderTargetFormatInfo(Format HostFormat, uint BytesPerElement, ColorComponentMap ExportMapping);

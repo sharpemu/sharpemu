@@ -1262,7 +1262,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 SameUserScalars(previousRegisters.UserScalars, compute.UserScalars, compute.UserScalarCount) && _programs.Revalidate(previous.Input.Stage))
             {
                 _computeKept.Increment();
-                return WithPrediction(previous, kept.Kernel, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+                return WithPrediction(previous, kept.Kernel, kept.Stores, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
 
             if (kept.Entry is { } entry && !kept.RecheckDue && ++kept.Rebinds % IdentityRecheckPeriod != 0)
@@ -1276,7 +1276,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                         ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
                         : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
                 KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
-                return WithPrediction(rebound, kept.Kernel, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+                return WithPrediction(rebound, kept.Kernel, kept.Stores, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
         }
 
@@ -1286,8 +1286,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (program.ImageCopy is not null)
             return program;
         if (source is { Registered.IsRawProgram: true })
-            return WithPrediction(program, decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null, source, systemRegisters,
-                compute, dimensionX, dimensionY, dimensionZ, indirect);
+        {
+            var rawKernel = decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null;
+            var rawStores = rawKernel is null && decoded is not null && program.Available && !program.Consumed ? StoresFor(decoded) : null;
+            return WithPrediction(program, rawKernel, rawStores, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+        }
         if (kept is null)
         {
             if (keptList.Count == KeptComputesPerShader)
@@ -1303,9 +1306,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.RecheckDue = false;
         kept.SystemRegisters = systemRegisters;
         kept.Kernel = decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null;
+        kept.Stores = kept.Kernel is null && decoded is not null && program.Available && !program.Consumed ? StoresFor(decoded) : null;
         kept.Entry = program.Available && !program.Consumed && source is not null ? ShaderProgramCache.LastEntry : null;
         KeepComputeProgram(kept, program, compute, dimensionX, dimensionY, dimensionZ);
-        return WithPrediction(program, kept.Kernel, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+        return WithPrediction(program, kept.Kernel, kept.Stores, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
     }
 
     private static void KeepComputeProgram(KeptComputeProgram kept, ComputeProgram program, ComputeStageRegisters compute, uint dimensionX, uint dimensionY, uint dimensionZ)
@@ -1606,7 +1610,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var program = ResolveComputeProgram(compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, gpuThreadCounts: false, out var source,
             out var systemRegisters, out var decoded);
         var kernel = decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null;
-        return WithPrediction(program, kernel, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect: false);
+        var stores = kernel is null && decoded is not null && program.Available && !program.Consumed ? StoresFor(decoded) : null;
+        return WithPrediction(program, kernel, stores, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect: false);
     }
 
     private ComputeProgram ResolveComputeProgram(ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ,
@@ -2223,6 +2228,7 @@ internal sealed class KeptComputeProgram
     public Gen5ComputeSystemRegisters SystemRegisters;
     public ProgramSourceEntry? Entry;
     public ShaderPipelineCache.KernelDemand? Kernel;
+    public SharpEmu.ShaderCompiler.Evaluation.Gen5EvaluableProgram? Stores;
     public long Rebinds;
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.

@@ -29,6 +29,10 @@ public interface IGuestImageCache
 
     void InvalidateMemoryFromGpu(ulong address, ulong size);
 
+    void InvalidateMemoryFromGpuFill(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size);
+
+    void CompleteFilledRows() { }
+
     void PublishImagesUnderRead(ulong address, ulong size) { }
 
     // HTile words of depth the host rendered to are written when something reads them.

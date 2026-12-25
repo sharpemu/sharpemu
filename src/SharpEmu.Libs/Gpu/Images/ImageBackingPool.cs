@@ -194,6 +194,7 @@ public sealed unsafe class ImageBackingPool : IDisposable
             freed = stencil.Backing.AllocationSize;
             _pooledBytes -= freed;
             _completedStencilStorage = null;
+            stencil.DiscardBackingOnRetirement();
             stencil.Dispose();
             limit--;
         }

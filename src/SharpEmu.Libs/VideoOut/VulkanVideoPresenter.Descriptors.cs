@@ -660,7 +660,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (memo.Sources[index].MappedSize != 0)
                     {
-                        PublishImagesUnderAccess(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize);
+                        PublishImagesUnderAccess(buffers[index], memo.Sources[index].Descriptor.Address, memo.Sources[index].MappedSize, prepared.Program.Stage == ShaderStageKind.Compute);
                     }
                 }
             }
@@ -1576,13 +1576,29 @@ internal static unsafe partial class VulkanVideoPresenter
         // Publishing a partly written image can grow a buffer past this range:
         // every stage prepares here before any stage takes a buffer handle.
         // A read-only binding takes the same images as a raw write: the shader reads their bytes from memory.
-        private void PublishImagesUnderAccess(BufferResource resource, ulong address, ulong size) =>
-            PublishImagesUnderAccess(resource.Formatted, resource.Written, address, size);
+        private void PublishImagesUnderAccess(BufferResource resource, ulong address, ulong size, bool computeStage) =>
+            PublishImagesUnderAccess(resource.Formatted, resource.Written, address, size, computeStage);
 
-        private void PublishImagesUnderAccess(bool formatted, bool written, ulong address, ulong size)
+        private void PublishImagesUnderAccess(bool formatted, bool written, ulong address, ulong size, bool computeStage = false)
         {
             // Only a formatted write takes whole images; every other access publishes partly covered or exactly named ones.
             var wholeImages = formatted && written;
+            if (written && SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Bounded)
+            {
+                if (_worker)
+                {
+                    // The exact range matters only to images under the binding.
+                    if (_imageCache.MayHaveImageBytes(address, size))
+                    {
+                        throw Serial("bounded write", resumable: true);
+                    }
+                }
+                else if (!_imageCache.ClipBoundedWrite(ref address, ref size, publishing: true))
+                {
+                    return;
+                }
+            }
+
             if (_worker)
             {
                 // Whether its words are stale is the render thread's to decide in stream order, as are the binds before this one.
@@ -1601,7 +1617,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else if (wholeImages)
             {
-                _imageCache.PublishImagesUnderFormattedWrite(address, size);
+                _imageCache.PublishImagesUnderFormattedWrite(address, size, computeStage);
             }
             else if (written)
             {
@@ -1661,7 +1677,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A remembered sparse range keeps its marker: its size runs over unmapped pages.
                 var sparse = remembered && memo.Buffer == GuestBufferCache.SparseBindingId;
                 var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse);
-                PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size);
+                PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size, program.Stage == ShaderStageKind.Compute);
                 if (remembered && memo.RegionStamp == _bufferCache.RegionStamp(descriptor.Address, requested))
                 {
                     sources[index] = (descriptor, memo.Buffer, memo.Size);
@@ -2157,13 +2173,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     ? (found.Buffer, found.Offset, found.Buffer.RangeEndOffset - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
-            if (!_worker && resource.Written && resource.Formatted)
+            var (writtenAddress, writtenSize) = (address, size);
+            if (!_worker && resource.Written && _imageCache.ClipBoundedWrite(ref writtenAddress, ref writtenSize, publishing: false))
             {
-                _imageCache.InvalidateMemoryFromGpuAfterPublish(address, size);
-            }
-            else if (!_worker && resource.Written)
-            {
-                _imageCache.InvalidateMemoryCopiesFromGpu(address, size);
+                if (resource.Formatted)
+                {
+                    _imageCache.InvalidateMemoryFromGpuAfterPublish(writtenAddress, writtenSize);
+                }
+                else
+                {
+                    _imageCache.InvalidateMemoryCopiesFromGpu(writtenAddress, writtenSize);
+                }
             }
 
             if (!_worker && resource.Written)
@@ -2617,6 +2637,14 @@ internal static unsafe partial class VulkanVideoPresenter
                     binding.ReplaceRequest(binding.Request with { View = view with { LevelCount = 1 } });
                     binding.View = image.GetOrCreateView(binding.Request.View with { Aspect = ImageAspectFlags.ColorBit });
                     binding.MipViews = [];
+                }
+                else if (binding.IsStorage && image.Description.IsDepth)
+                {
+                    image = AcquireDepthStorage(binding, image);
+                    binding.Preparation?.Invalidate();
+                    binding.ReplaceRequest(binding.Request with { View = view with { LevelCount = 1 } });
+                    binding.View = image.GetOrCreateView(binding.Request.View);
+                    binding.MipViews = resource.MipMode == ImageMipMode.DynamicStorage ? [binding.View] : [];
                 }
                 else if (resource.MipMode == ImageMipMode.DynamicStorage)
                 {

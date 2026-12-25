@@ -139,7 +139,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 ulong result = 0;
                 var ready = false;
-                queries.Dump(publication.Queue, count => { result = count; ready = true; });
+                var slot = publication.GpuSlot;
+                queries.Dump(publication.Queue, count =>
+                {
+                    result = count;
+                    ready = true;
+                    if (slot >= 0) queries.NoteDumpValue((ulong)slot, count);
+                });
                 var needsSubmit = !ready && queries.HasUnsubmitted;
                 if (needsSubmit)
                 {
@@ -188,6 +194,7 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var dump in dumps)
             {
                 if (dump.GpuSlot < 0 || address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
+                queries.EnsureDumpWritten((ulong)dump.GpuSlot);
                 var count = 0;
                 for (var block = 0; block < 24; block++)
                 {

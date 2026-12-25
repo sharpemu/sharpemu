@@ -192,6 +192,8 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    private static readonly bool DirectDepthColorCopies = Environment.GetEnvironmentVariable("SHARPEMU_DEPTH_COLOR_COPY") != "0";
+
     private void CopyWholeImage(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier)
     {
         RefreshCopySource(sourceImageIdentifier);
@@ -226,7 +228,10 @@ public sealed partial class GuestImageCache
         var directCopy = compatibleTypes &&
                          (source.Backing.Format == destination.Backing.Format ||
                           (!sourceDepth && !destinationDepth && ViewFormatRules.BlockBytes(source.Backing.Format) == ViewFormatRules.BlockBytes(destination.Backing.Format)));
-        if (directCopy)
+        if (directCopy || (DirectDepthColorCopies && _device.DepthColorCopySupported && compatibleTypes && sourceDepth != destinationDepth &&
+            (sourceDepth
+                ? ViewFormatRules.CopiesBetweenDepthAndColor(source.Backing.Format, destination.Backing.Format)
+                : ViewFormatRules.CopiesBetweenDepthAndColor(destination.Backing.Format, source.Backing.Format))))
         {
             destination.CopyFrom(source);
         }
@@ -244,7 +249,7 @@ public sealed partial class GuestImageCache
         {
             // Over the same bytes the copy moves the source's contents, nothing newer: a readback of the source still to
             // land carries them too and keeps its pages.
-            InheritGpuWrite(destination, source, supersedesReadbacks: source.Description.Data != destination.Description.Data);
+            InheritGpuWrite(destination, source, "overlap-copy", supersedesReadbacks: source.Description.Data != destination.Description.Data);
         }
 
         destination.ClearBufferModified();
@@ -398,9 +403,9 @@ public sealed partial class GuestImageCache
     }
 
     // The destination now holds the source's contents: after a raw write over them they are no newer than the buffer's.
-    private void InheritGpuWrite(CachedImage destination, CachedImage source, bool supersedesReadbacks = true)
+    private void InheritGpuWrite(CachedImage destination, CachedImage source, string by, bool supersedesReadbacks = true)
     {
-        MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks);
+        MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks, by: by);
         destination.GpuWriteTick = source.GpuWriteTick;
         if (source.RawWriteAfterGpuWrite)
         {
@@ -429,7 +434,8 @@ public sealed partial class GuestImageCache
         destination.CopyMipFrom(source, mip, layer);
         if (source.IsGpuModified)
         {
-            InheritGpuWrite(destination, source);
+            destination.MarkBufferWritesWhole();
+            InheritGpuWrite(destination, source, "mip-copy");
         }
     }
 
@@ -549,6 +555,55 @@ public sealed partial class GuestImageCache
         return recreate;
     }
 
+    private static readonly bool DepthStorageCopies = Environment.GetEnvironmentVariable("SHARPEMU_DEPTH_STORAGE_COPIES") != "0";
+
+    // A run of stores without a depth use between them is cheaper on an image of its own.
+    private const int MaxDepthStorageCopies = 4;
+
+    // A shader that stores to a depth target's memory writes a color copy of it (AcquireDepthStorage). The depth image stays the
+    // one image of the memory, so nothing recorded with it has to be found again.
+    private bool StoresThroughDepthCopy(in ImageDescription requested, ImageRole role, CachedImage cached, bool exactFormat) =>
+        DepthStorageCopies && role == ImageRole.StorageImage && !exactFormat && _device.DepthColorCopySupported &&
+        cached.Uses.DepthTarget && !cached.Binding.IsTarget && cached.DepthStorageCopies < MaxDepthStorageCopies &&
+        cached.Description.IsDepth && !requested.IsDepth && !cached.Description.HasStencil && !requested.HasStencil &&
+        cached.Backing.ImageType == ImageType.Type2D && cached.Backing.Samples == 1 && cached.Backing.MipLevels == 1 &&
+        ViewFormatRules.CopiesBetweenDepthAndColor(cached.Backing.Format, requested.PixelFormat) &&
+        requested.Data == cached.Description.Data && SameExtent(requested.Extent, cached.Description.Extent) &&
+        requested.Resources == cached.Description.Resources && requested.Type == cached.Description.Type &&
+        requested.Pitch == cached.Description.Pitch && requested.SameTiling(cached.Description);
+
+    internal CachedImage AcquireDepthStorage(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("depth storage");
+        }
+
+        using var held = _lock.Hold();
+        var depth = _slots[imageIdentifier];
+        TouchImage(depth);
+        MarkImageGpuWrite(depth, by: "storage");
+        var cpuWritten = RefreshFromGuest(imageIdentifier, RefreshRequest(depth));
+        if (SampleClearsDepth(depth))
+        {
+            ClearDepthBeforeSample(depth);
+        }
+
+        TakeGpuOwnership(depth);
+        ScheduleReadbackAfterCpuWrite(imageIdentifier, depth, cpuWritten);
+        if (++depth.DepthStorageCopies == MaxDepthStorageCopies)
+        {
+            InvalidateLookups(depth.Description.Data.Address, depth.Description.Data.End);
+        }
+
+        var description = request.Description;
+        description.Data = default;
+        description.Metadata = default;
+        var storage = new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure);
+        storage.CopyFrom(depth);
+        return storage;
+    }
+
     private ResourceSlotIdentifier ResolveDepthOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, bool exactFormat)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageOverlap);
@@ -565,7 +620,7 @@ public sealed partial class GuestImageCache
             return ResourceSlotIdentifier.Invalid;
         }
 
-        if (!DepthOverlapRecreates(requested, role, cached, exactFormat))
+        if (StoresThroughDepthCopy(requested, role, cached, exactFormat) || !DepthOverlapRecreates(requested, role, cached, exactFormat))
         {
             return cachedImageIdentifier;
         }

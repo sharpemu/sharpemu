@@ -352,7 +352,9 @@ public sealed partial class GuestImageCache
 
     private void RememberLookup(in ImageRequest original, bool exactFormat, in ImageViewDescription view, ResourceSlotIdentifier result)
     {
-        if (!LookupMemoEnabled || original.Role == ImageRole.DisplaySurface)
+        // A worker reads these memos too, and a store to a depth image needs the render thread (StoresThroughDepthCopy).
+        if (!LookupMemoEnabled || original.Role == ImageRole.DisplaySurface ||
+            (original.Role == ImageRole.StorageImage && _slots[result].Description.IsDepth))
         {
             return;
         }

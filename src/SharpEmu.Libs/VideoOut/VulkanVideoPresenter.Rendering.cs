@@ -155,6 +155,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 streamRetention = retention;
                 StencilStorageImages = null;
                 StencilStorageWriteBackImages = null;
+                DepthStorageImages = null;
                 FeedbackSnapshots = null;
                 Committed = false;
                 CommandsRecorded = false;
@@ -174,6 +175,11 @@ internal static unsafe partial class VulkanVideoPresenter
             public Dictionary<CachedImage, CachedImage>? StencilStorageImages { get; set; }
 
             public HashSet<CachedImage>? StencilStorageWriteBackImages { get; set; }
+
+            // The color copies the shader stores to, copied back to their depth images once its commands are recorded.
+            public Dictionary<CachedImage, CachedImage>? DepthStorageImages { get; set; }
+
+            public bool HasWorkingImages => StencilStorageImages is not null || DepthStorageImages is not null;
 
             public List<CachedImage>? FeedbackSnapshots { get; set; }
 
@@ -218,6 +224,21 @@ internal static unsafe partial class VulkanVideoPresenter
                             finally
                             {
                                 owner._scheduler.QueueCompletionAction(storage.RetireStencilStorage);
+                            }
+                        }
+                    }
+
+                    if (DepthStorageImages is { } depthImages)
+                    {
+                        foreach (var (depth, storage) in depthImages)
+                        {
+                            try
+                            {
+                                if (CommandsRecorded) depth.CopyFrom(storage);
+                            }
+                            finally
+                            {
+                                owner._scheduler.QueueCompletionAction(storage.Dispose);
                             }
                         }
                     }
@@ -335,6 +356,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        public void CompletePendingImageRows()
+        {
+            if (!_worker && _imageCache.HasPendingRows)
+            {
+                _imageCache.CompletePendingRows();
+            }
+        }
+
         public void RunPendingOperations()
         {
             if (_worker)
@@ -342,6 +371,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            CompletePendingImageRows();
             _presenter.RunPendingCommands();
         }
 
@@ -2009,7 +2039,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         bool IRenderHost.CanShareIndexedBindings(IPreparedBindings stage, ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth)
         {
-            if (_preparation?.StencilStorageImages is not null || _preparation?.FeedbackSnapshots is not null || _snapshotPixelHash != 0)
+            if (_preparation is { HasWorkingImages: true } || _preparation?.FeedbackSnapshots is not null || _snapshotPixelHash != 0)
                 return false;
             var textures = ((PreparedStageBindings)stage).Textures;
             // A packed attachment's draws reach its title only when the scope ends: a run that reads its bytes shares no bindings.
@@ -2111,6 +2141,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 MarkComputeCheckpoint(command, GpuHangReport.RecordKind.Dispatch);
                 _vk.CmdDispatch(command, groupsX, groupsY, groupsZ);
             }
+            CompletePendingImageRows();
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Dispatch,
                 _profileComputePipeline, groupsX, groupsY, groupsZ);
             CountDraw();
@@ -2389,6 +2420,31 @@ internal static unsafe partial class VulkanVideoPresenter
 
             EnsureBatchedGuestCommands();
             return _imageCache.TryClearImageFromBuffer(address, size, packedClear);
+        }
+
+        public void ClearImagesUnderFill(ulong address, ulong size, uint[] fill)
+        {
+            if (!_worker)
+            {
+                EnsureBatchedGuestCommands();
+                _imageCache.ClearImagesUnderFill(address, size, fill);
+            }
+        }
+
+        public void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense)
+        {
+            if (!_worker)
+            {
+                _imageCache.BeginBoundedWriteVerification(program, address, size, dense);
+            }
+        }
+
+        public void EndBoundedWriteVerification()
+        {
+            if (!_worker)
+            {
+                _imageCache.EndBoundedWriteVerification();
+            }
         }
 
         public bool TryAbsorbDccFill(ulong address, ulong size, uint fillValue)

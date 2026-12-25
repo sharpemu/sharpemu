@@ -116,6 +116,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.DispatchIndirect, _profileComputePipeline);
+            CompletePendingImageRows();
             CountDraw();
             NoteShaderMayWriteMappedMemory();
         }

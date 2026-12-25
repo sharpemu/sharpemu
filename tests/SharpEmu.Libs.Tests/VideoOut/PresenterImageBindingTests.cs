@@ -764,6 +764,103 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             Assert.Equal((r, g, b, a), (value.Float32_0, value.Float32_1, value.Float32_2, value.Float32_3));
     }
 
+    // The shader stores 1.0 to the left half of a depth target's memory, and no image is replaced.
+    [Fact]
+    public unsafe void DepthStorage_WritesTheDepthImageWithoutReplacingIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (!_vulkan.StorageImageExtendedFormats || !_vulkan.SupportsDynamicRendering || !_vulkan.DeviceInfo.DepthColorCopySupported) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var region = harness.MapBacked(0x100000, ReadWrite);
+        CachedImage depthImage = null!;
+        ulong before = 0, after = 0;
+        presenter.Run(() =>
+        {
+            var target = new GuestDepthTarget(region, region, 64, 64, 1, 0, 1f, false,
+                Registers: RegisterWords.Depth(region, 64, 64, GuestDepthFormat.Z16));
+            var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
+            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default);
+            depthImage = (CachedImage)GetFieldValue(depth, "Image");
+            var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
+            var initial = new ClearDepthStencilValue(0f, 0);
+            depthImage.Transition(AccessFlags.TransferWriteBit, null, presenter.Command);
+            _vulkan.Vk.CmdClearDepthStencilImage(presenter.Command, depthImage.Backing.Handle, ImageLayout.General, &initial, 1, &range);
+            presenter.RenderHost.ResetBindings();
+            before = harness.Images.LookupGeneration;
+
+            var storageImage = new ImageResource { ResourceClass = PlanImageResourceClass.Storage, NumericClass = ImageNumericClass.Float, Dimension = ImageDimension.Dim2D, Written = true };
+            var info = new ShaderResourceInfo { Images = [storageImage] };
+            var program = new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute,
+                Images = [new ImageResourceInfo(ImageResourceClass.Storage, true)],
+                Resources = new SpecializedResourceInfo { Info = info },
+                Bindings = BindingLayout.Allocate(info, [], usesGlobalDataShare: false, usesFlattenedTable: false, usesShaderBase: false),
+            };
+            var words = RegisterWords.Texture(region, GuestPixelFormat.Bits16UNorm, 64, 64, tile: GuestTileMode.Depth);
+            var stage = new ShaderStageResources(program, new ResourceSnapshot { Images = [words] });
+            var input = new ComputeInputInfo { ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1, Stage = stage };
+            var pipelineHost = (IShaderPipelineHost)presenter.Instance;
+            var binding = BindingLayout.NativeBindingIndex(ShaderStage.Compute, ImageDescriptorBinding.ForImage(storageImage)!.Value);
+            var module = pipelineHost.CreateShaderModule(new VulkanCompiledGuestShader(CreateOneStoreShader(binding)), ShaderStage.Compute, 0, 1);
+            using (presenter.RenderHost.BeginPreparation())
+            {
+                var bindings = presenter.RenderHost.PrepareBindings(stage);
+                presenter.RenderHost.BindResources(bindings);
+                var pipeline = pipelineHost.CreateComputePipeline(new ComputePipelineDescription { Input = input, Program = new ShaderProgram(1, module), Stage = program });
+                presenter.RenderHost.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
+                presenter.RenderHost.BindPipeline(PipelineBindPoint.Compute, pipeline);
+                presenter.RenderHost.Dispatch(32, 64, 1);
+                presenter.RenderHost.ShaderAccessBarrier();
+            }
+
+            presenter.RenderHost.ResetBindings();
+            after = harness.Images.LookupGeneration;
+        });
+
+        harness.Finish();
+        Assert.True(depthImage.Registered);
+        Assert.Equal(before, after);
+        var bytes = harness.ReadImageBytes(depthImage, ImageAspectFlags.DepthBit);
+        for (var row = 0; row < 64; row++)
+            for (var column = 0; column < 64; column++)
+                Assert.Equal(column < 32 ? ushort.MaxValue : (ushort)0, BitConverter.ToUInt16(bytes, (row * 64 + column) * 2));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    private static byte[] CreateOneStoreShader(uint imageBinding)
+    {
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        module.AddCapability(SpirvCapability.StorageImageExtendedFormats);
+        var voidType = module.TypeVoid();
+        var coordinateType = module.TypeVector(module.TypeInt(32, false), 3);
+        var floatType = module.TypeFloat(32);
+        var pixelType = module.TypeVector(floatType, 4);
+        var imageType = module.TypeImage(floatType, SpirvImageDim.Dim2D, false, false, false, 2, SpirvImageFormat.R16);
+        var image = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.UniformConstant, imageType), SpirvStorageClass.UniformConstant);
+        module.AddDecoration(image, SpirvDecoration.DescriptorSet, 0);
+        module.AddDecoration(image, SpirvDecoration.Binding, imageBinding);
+        var position = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Input, coordinateType), SpirvStorageClass.Input);
+        module.AddDecoration(position, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.GlobalInvocationId);
+        var one = module.ConstantFloat(floatType, 1f);
+        var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
+        module.AddLabel();
+        var coordinates = module.AddInstruction(SpirvOp.VectorShuffle, module.TypeVector(module.TypeInt(32, false), 2),
+            module.AddInstruction(SpirvOp.Load, coordinateType, position), module.AddInstruction(SpirvOp.Load, coordinateType, position), 0, 1);
+        module.AddStatement(SpirvOp.ImageWrite, module.AddInstruction(SpirvOp.Load, imageType, image), coordinates,
+            module.AddInstruction(SpirvOp.CompositeConstruct, pixelType, one, one, one, one));
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [image, position]);
+        module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 1, 1, 1);
+        return module.Build();
+    }
+
     private static byte[] CreateStencilIncrementShader(uint imageBinding)
     {
         var module = new SpirvModuleBuilder();

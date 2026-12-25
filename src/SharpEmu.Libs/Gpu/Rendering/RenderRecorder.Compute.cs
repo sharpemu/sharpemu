@@ -121,6 +121,15 @@ internal sealed partial class RenderRecorder
         var mirrors = record.DeviceCopy && record.BoundedCopy is { } mirrored &&
             _host.MirrorsDeviceCopy(mirrored.Destination, mirrored.Source, mirrored.Words * sizeof(uint));
         _host.EndRendering();
+        var bounded = record.IndirectArgumentsAddress == 0 ? computeProgram.BoundedWrite : null;
+        using var writeScope = new SharpEmu.Libs.Gpu.Images.FormattedWriteExact.DispatchScope(program.Hash, record.GroupsX, record.GroupsY, record.GroupsZ,
+            bounded is not null, bounded?.Address ?? 0, bounded?.ByteCount ?? 0);
+        using var denseWrite = record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { Dense: true } denseKnown
+            ? SharpEmu.Libs.Gpu.Images.GuestImageCache.DenseWrite(denseKnown.Address, (ulong)denseKnown.ByteCount)
+            : bounded is { Dense: true, ByteCount: not 0 }
+                ? SharpEmu.Libs.Gpu.Images.GuestImageCache.DenseWrite(bounded.Address, bounded.ByteCount)
+                : default;
+        var verified = bounded is { ByteCount: not 0 } && SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Verify;
         if (record.MaskedHtileClear is { } pendingHtile)
             _host.PrepareMaskedHtileDepthClear(pendingHtile.Address, pendingHtile.Size);
 
@@ -159,10 +168,16 @@ internal sealed partial class RenderRecorder
                 _keptComputePipeline = pipeline;
             }
 
-            if (!TryReplayDispatch(record, computeProgram, input, in pipeline))
+            var replayed = !verified && TryReplayDispatch(record, computeProgram, input, in pipeline);
+            if (!replayed)
             {
                 RecordPreparedDispatch(record, computeProgram, input, program, in pipeline, spill.Groups, spill.Slots);
             }
+        }
+
+        if (bounded is { Dense: true, ByteCount: not 0, Fill: { } fill } && SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Has(SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Features.ClearFilledImages))
+        {
+            _host.ClearImagesUnderFill(bounded.Address, bounded.ByteCount, fill);
         }
 
         if (record.BoundedCopy is { } wordCopy)
@@ -228,6 +243,12 @@ internal sealed partial class RenderRecorder
                 _host.ShaderWriteHazardBarrier();
             }
 
+            var verification = SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Verify && record.IndirectArgumentsAddress == 0 && computeProgram.BoundedWrite is { ByteCount: not 0 } bounded ? bounded : null;
+            if (verification is not null)
+            {
+                _host.BeginBoundedWriteVerification(program.Hash, verification.Address, verification.ByteCount, verification.Dense);
+            }
+
             _host.BeginCheckedDispatch();
             _host.BindPipeline(PipelineBindPoint.Compute, in pipeline);
             if (threadDispatch is not null)
@@ -250,6 +271,11 @@ internal sealed partial class RenderRecorder
 
             _host.EndCheckedDispatch();
             chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);
+            if (verification is not null)
+            {
+                _host.EndBoundedWriteVerification();
+            }
+
             _host.EndComputeImageSnapshot(imageSnapshot, bindings);
             if (record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { } known)
             {
@@ -412,6 +438,11 @@ internal sealed partial class RenderRecorder
         {
             var consumed = _host.TryClearImageFromBuffer(fill.Address, fill.Size, fill.Value) ||
                            _host.TryAbsorbDccFill(fill.Address, fill.Size, fill.Value);
+            if (consumed && record.Program.BoundedWrite is not null)
+            {
+                SharpEmu.Libs.Gpu.Images.FormattedWriteExact.NoteFillConsumed();
+            }
+
             if (RenderTrace.Enabled && RenderTrace.MetadataClear())
             {
                 RenderTrace.Write($"Constant fill: shader=0x{program.Hash:X16} address=0x{fill.Address:X16} size=0x{fill.Size:X} value=0x{fill.Value:X8} consumed={consumed}");
@@ -563,6 +594,8 @@ internal sealed partial class RenderRecorder
             _host.DispatchLocalDataShareSpillChunk(chunk, afterPrevious);
             afterPrevious = true;
         }
+
+        _host.CompletePendingImageRows();
     }
 
     private static int _localDataShareSpillWarnings;

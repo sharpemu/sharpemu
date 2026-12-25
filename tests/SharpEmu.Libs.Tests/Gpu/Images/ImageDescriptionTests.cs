@@ -229,6 +229,23 @@ public sealed class ImageDescriptionTests
     }
 
     [Fact]
+    public void DepthRules_AreFoundWithoutAllocating()
+    {
+        var matches = 0;
+        void Find(int count)
+        {
+            for (var index = 0; index < count; index++)
+            {
+                matches += DepthFormatRule.Find(GuestDepthFormat.Z32Float)?.DepthAttachmentFormat == Format.D32Sfloat ? 1 : 0;
+                matches += DepthFormatRule.FindByGuestFormat(GuestPixelFormat.Bits16UNorm)?.DepthFormat == GuestDepthFormat.Z16 ? 1 : 0;
+            }
+        }
+
+        Assert.Equal(0, AllocationMeasurement.SteadyState(() => Find(4), () => Find(256)));
+        Assert.True(matches >= 2 * (4 + 256));
+    }
+
+    [Fact]
     public void DepthRules_ResolveAttachmentAndTransferFormats()
     {
         Assert.Equal(Format.D16Unorm, DepthFormatRule.Find(GuestDepthFormat.Z16)!.AttachmentFormat(false));

@@ -159,10 +159,12 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool StorageImageMultisample { get; }
     // Minimum and maximum sampler reductions (VK_EXT_sampler_filter_minmax) are enabled.
     public bool SamplerFilterMinmax { get; private init; }
+    // Depth and color images of one texel size copy into each other directly (VK_KHR_maintenance8).
+    public bool DepthColorCopy { get; private init; }
     public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device)
     {
         MemoryBudgetSupported = MemoryBudgetSupported, StorageImageMultisampleSupported = StorageImageMultisample,
-        SamplerFilterMinmaxSupported = SamplerFilterMinmax,
+        SamplerFilterMinmaxSupported = SamplerFilterMinmax, DepthColorCopySupported = DepthColorCopy,
     };
 
     public string DeviceName
@@ -592,6 +594,25 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &robustness2Features;
         }
         var extensionNames = new List<string>();
+        const string maintenance8Extension = "VK_KHR_maintenance8";
+        var maintenance8 = new PhysicalDeviceMaintenance8FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance8FeaturesKhr };
+        if (HasDeviceExtensions(vk, physical, [maintenance8Extension]))
+        {
+            var maintenance8Query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maintenance8 };
+            vk.GetPhysicalDeviceFeatures2(physical, &maintenance8Query);
+        }
+        var depthColorCopy = (bool)maintenance8.Maintenance8;
+        if (depthColorCopy)
+        {
+            maintenance8 = new PhysicalDeviceMaintenance8FeaturesKHR
+            {
+                SType = StructureType.PhysicalDeviceMaintenance8FeaturesKhr,
+                Maintenance8 = true,
+                PNext = vulkan13Features.PNext,
+            };
+            vulkan13Features.PNext = &maintenance8;
+            extensionNames.Add(maintenance8Extension);
+        }
         const string stencilExport = "VK_EXT_shader_stencil_export";
         var useStencilExport = HasDeviceExtensions(vk, physical, [stencilExport]);
         if (useStencilExport) extensionNames.Add(stencilExport);
@@ -709,6 +730,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsFmaFloat16 = fmaFloat16,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
+            DepthColorCopy = depthColorCopy,
         };
         if (sparseTable)
         {

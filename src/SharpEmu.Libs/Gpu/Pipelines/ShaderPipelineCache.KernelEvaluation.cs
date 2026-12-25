@@ -16,10 +16,12 @@ internal sealed partial class ShaderPipelineCache
 {
     internal const int MuteAfterRefusals = 16;
     internal const int MutedRecheckPeriod = 256;
+    private static readonly bool PredictFills = Environment.GetEnvironmentVariable("SHARPEMU_PREDICT_FILLS") != "0";
 
     private static readonly ThreadCounter _kernelsIneligible = new();
     private static readonly ThreadCounter _kernelsEvaluated = new();
     private static readonly ThreadCounter _kernelsPredicted = new();
+    private static readonly ThreadCounter _kernelFillsPredicted = new();
     private static readonly ThreadCounter _kernelPredictedBytes = new();
     private static readonly ThreadCounter _kernelsRefused = new();
     private static readonly ThreadCounter _kernelLaneOperations = new();
@@ -60,7 +62,7 @@ internal sealed partial class ShaderPipelineCache
     public static string TakeCpuKernelReport()
     {
         var milliseconds = _kernelEvaluationTicks.Take() * 1000.0 / Stopwatch.Frequency;
-        return FormattableString.Invariant($"[PERF][CPU_KERNEL] evaluated={_kernelsEvaluated.Take()} predicted={_kernelsPredicted.Take()} ") +
+        return FormattableString.Invariant($"[PERF][CPU_KERNEL] evaluated={_kernelsEvaluated.Take()} predicted={_kernelsPredicted.Take()} fills={_kernelFillsPredicted.Take()} ") +
                FormattableString.Invariant($"memo_hits={_kernelMemoLookups[(int)Gen5MemoLookup.Hit].Take()} ") +
                FormattableString.Invariant($"memo_misses=absent:{_kernelMemoLookups[(int)Gen5MemoLookup.Absent].Take()},") +
                FormattableString.Invariant($"changed:{_kernelMemoLookups[(int)Gen5MemoLookup.Changed].Take()} memo_bytes={Volatile.Read(ref _kernelMemoBytes)} ") +
@@ -148,9 +150,13 @@ internal sealed partial class ShaderPipelineCache
         return _kernelDemands.GetValue(program, _ => new KernelDemand(evaluable));
     }
 
+    private static Gen5EvaluableProgram? StoresFor(Gen5ShaderProgram program) =>
+        Gen5EvaluableProgram.Get(program) is { HasStores: true } stores && Gen5WriteExtentAnalysis.MayBound(stores) ? stores : null;
+
     private ComputeProgram WithPrediction(
         ComputeProgram program,
         KernelDemand? kernel,
+        Gen5EvaluableProgram? stores,
         ShaderSource? source,
         Gen5ComputeSystemRegisters systemRegisters,
         ComputeStageRegisters compute,
@@ -159,16 +165,21 @@ internal sealed partial class ShaderPipelineCache
         uint dimensionZ,
         bool indirect)
     {
-        if (kernel is null || source is null || !program.Available || program.Consumed ||
+        if (source is null || !program.Available || program.Consumed ||
             source.Registered.Frontend?.NormalizeBufferDescriptor is not null)
         {
             return program;
         }
 
+        if (kernel is null)
+        {
+            return stores is null ? program : WithBoundedWrite(program, stores, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
+        }
+
         var prediction = PredictDispatch(kernel, source, systemRegisters, compute, program.Input, dimensionX, dimensionY, dimensionZ, indirect);
         if (prediction is null)
         {
-            return program;
+            return WithBoundedWrite(program, kernel.Evaluable, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
         }
 
         if (TryConsume(prediction, source, compute))
@@ -176,8 +187,38 @@ internal sealed partial class ShaderPipelineCache
             return new ComputeProgram { Program = program.Program, Input = program.Input, Consumed = true };
         }
 
-        var knownWrite = new KnownGpuWrite(prediction.Address, prediction.Buffer, prediction.Count, prediction.Pooled) { Demand = kernel };
+        var knownWrite = new KnownGpuWrite(prediction.Address, prediction.Buffer, prediction.Count, prediction.Pooled) { Demand = kernel, Dense = prediction.Dense };
         return new ComputeProgram { Program = program.Program, Input = program.Input, KnownWrite = knownWrite };
+    }
+
+    private ComputeProgram WithBoundedWrite(
+        ComputeProgram program,
+        Gen5EvaluableProgram stores,
+        ShaderSource source,
+        Gen5ComputeSystemRegisters systemRegisters,
+        ComputeStageRegisters compute,
+        uint dimensionX,
+        uint dimensionY,
+        uint dimensionZ,
+        bool indirect)
+    {
+        if (!Images.FormattedWriteExact.Has(Images.FormattedWriteExact.Features.Extents) || !Gen5WriteExtentAnalysis.MayBound(stores) ||
+            ShapeRefusal(indirect, program.Input, compute) != Gen5EvaluationRefusal.None)
+        {
+            return program;
+        }
+
+        var request = KernelRequest(source, systemRegisters, program.Input, dimensionX, dimensionY, dimensionZ);
+        var extent = Gen5WriteExtentAnalysis.Resolve(stores, request, new PeekMemory(_host));
+        Images.FormattedWriteExact.NoteExtent(in extent);
+        return extent.Bounded
+            ? new ComputeProgram
+            {
+                Program = program.Program,
+                Input = program.Input,
+                BoundedWrite = new BoundedGpuWrite(extent.Address, extent.ByteCount, extent.Dense, extent.Fill),
+            }
+            : program;
     }
 
     // A fully evaluated dispatch with one dense write lands as a store at its stream position and never reaches the GPU.
@@ -224,35 +265,13 @@ internal sealed partial class ShaderPipelineCache
             return null;
         }
 
-        var refusal = indirect ? Gen5EvaluationRefusal.Indirect
-            : input.ScratchDwords != 0 ? Gen5EvaluationRefusal.Scratch
-            : input.LocalDataShareDwords != 0 ? Gen5EvaluationRefusal.LocalDataShare
-            : (compute.FloatMode & 0xF) != 0 ? Gen5EvaluationRefusal.RoundingMode
-            : input.ThreadsX == 0 || input.ThreadsY == 0 || input.ThreadsZ == 0 ? Gen5EvaluationRefusal.Threads
-            : Gen5EvaluationRefusal.None;
+        var refusal = ShapeRefusal(indirect, input, compute);
         if (refusal != Gen5EvaluationRefusal.None)
         {
             return Refused(refusal);
         }
 
-        var threadDimensions = input.DispatchThreadDimensions;
-        var request = new Gen5DispatchRequest
-        {
-            UserData = source.UserData,
-            SystemRegisters = systemRegisters,
-            ThreadsX = input.ThreadsX,
-            ThreadsY = input.ThreadsY,
-            ThreadsZ = input.ThreadsZ,
-            GroupsX = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionX, input.ThreadsX) : dimensionX,
-            GroupsY = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionY, input.ThreadsY) : dimensionY,
-            GroupsZ = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionZ, input.ThreadsZ) : dimensionZ,
-            LimitsThreads = threadDimensions,
-            ThreadLimitX = threadDimensions ? dimensionX : uint.MaxValue,
-            ThreadLimitY = threadDimensions ? dimensionY : uint.MaxValue,
-            ThreadLimitZ = threadDimensions ? dimensionZ : uint.MaxValue,
-            WaveSize = input.WaveSize,
-            PreservesFloatSpecials = _host.ShaderSignedZeroInfNanPreserveFloat32Supported,
-        };
+        var request = KernelRequest(source, systemRegisters, input, dimensionX, dimensionY, dimensionZ);
 
         refusal = Gen5DispatchEvaluator.Precheck(kernel.Evaluable, request, out _);
         if (refusal != Gen5EvaluationRefusal.None)
@@ -262,6 +281,15 @@ internal sealed partial class ShaderPipelineCache
 
         _kernelsEvaluated.Increment();
         var started = Stopwatch.GetTimestamp();
+        if (PredictFills && Gen5WriteExtentAnalysis.PredictFill(kernel.Evaluable, request, new PeekMemory(_host)) is { } fill)
+        {
+            _kernelEvaluationTicks.Add(Stopwatch.GetTimestamp() - started);
+            _kernelsPredicted.Increment();
+            _kernelFillsPredicted.Increment();
+            _kernelPredictedBytes.Add((long)fill.Count * sizeof(uint));
+            return fill;
+        }
+
         var outcome = _kernelMemo.Evaluate(kernel.Evaluable, request, new PeekMemory(_host));
         _kernelEvaluationTicks.Add(Stopwatch.GetTimestamp() - started);
         _kernelMemoLookups[(int)outcome.Memo].Increment();
@@ -284,6 +312,37 @@ internal sealed partial class ShaderPipelineCache
         }
 
         return prediction;
+    }
+
+    private static Gen5EvaluationRefusal ShapeRefusal(bool indirect, ComputeInputInfo input, ComputeStageRegisters compute) =>
+        indirect ? Gen5EvaluationRefusal.Indirect
+        : input.ScratchDwords != 0 ? Gen5EvaluationRefusal.Scratch
+        : input.LocalDataShareDwords != 0 ? Gen5EvaluationRefusal.LocalDataShare
+        : (compute.FloatMode & 0xF) != 0 ? Gen5EvaluationRefusal.RoundingMode
+        : input.ThreadsX == 0 || input.ThreadsY == 0 || input.ThreadsZ == 0 ? Gen5EvaluationRefusal.Threads
+        : Gen5EvaluationRefusal.None;
+
+    private Gen5DispatchRequest KernelRequest(ShaderSource source, Gen5ComputeSystemRegisters systemRegisters, ComputeInputInfo input,
+        uint dimensionX, uint dimensionY, uint dimensionZ)
+    {
+        var threadDimensions = input.DispatchThreadDimensions;
+        return new Gen5DispatchRequest
+        {
+            UserData = source.UserData,
+            SystemRegisters = systemRegisters,
+            ThreadsX = input.ThreadsX,
+            ThreadsY = input.ThreadsY,
+            ThreadsZ = input.ThreadsZ,
+            GroupsX = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionX, input.ThreadsX) : dimensionX,
+            GroupsY = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionY, input.ThreadsY) : dimensionY,
+            GroupsZ = threadDimensions ? RenderExecutor.GroupsFromThreads(dimensionZ, input.ThreadsZ) : dimensionZ,
+            LimitsThreads = threadDimensions,
+            ThreadLimitX = threadDimensions ? dimensionX : uint.MaxValue,
+            ThreadLimitY = threadDimensions ? dimensionY : uint.MaxValue,
+            ThreadLimitZ = threadDimensions ? dimensionZ : uint.MaxValue,
+            WaveSize = input.WaveSize,
+            PreservesFloatSpecials = _host.ShaderSignedZeroInfNanPreserveFloat32Supported,
+        };
     }
 
     private static Gen5DispatchPrediction? Refused(Gen5EvaluationRefusal refusal)

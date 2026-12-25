@@ -843,7 +843,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         if (request.Role == ImageRole.StorageImage)
         {
-            MarkImageGpuWrite(image);
+            MarkImageGpuWrite(image, by: "storage");
         }
 
         var cpuWritten = false;
@@ -856,6 +856,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         switch (request.Role)
         {
             case ImageRole.Texture:
+                image.DepthStorageCopies = 0;
                 if (hasData && SampleClearsDepth(image))
                 {
                     ClearDepthBeforeSample(image);
@@ -926,7 +927,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // A view of some layers writes those layers alone (CachedImage.LayerWriteSequence).
         var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
         SynchronizeAliases(imageIdentifier);
-        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount);
+        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, by: "color");
         image.Uses.RenderTarget = true;
         TraceVolumeState("color-acquire", image, request);
         var cpuWritten = RefreshFromGuest(imageIdentifier, request);
@@ -1013,7 +1014,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         using var held = _lock.Hold();
-        MarkImageGpuWrite(_slots[imageIdentifier]);
+        MarkImageGpuWrite(_slots[imageIdentifier], by: "depth");
     }
 
     private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
@@ -1026,8 +1027,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         SynchronizeAliases(imageIdentifier);
-        MarkImageGpuWrite(image, advanceOrder: writes);
+        MarkImageGpuWrite(image, advanceOrder: writes, by: "depth");
         image.Uses.DepthTarget = true;
+        image.DepthStorageCopies = 0;
         TraceVolumeState("depth-acquire", image, request);
         RefreshFromGuest(imageIdentifier, request);
         TraceMetadataBinding(request);
@@ -1236,13 +1238,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
-        bool advanceOrder = true, bool supersedesReadbacks = true)
+        bool advanceOrder = true, bool supersedesReadbacks = true, string by = "other")
     {
         // A write that makes this image the newer of a kept target pair changes what reads of the memory resolve to, in the
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
         _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
-        image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder);
+        image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder, by);
         if (!advanceOrder)
         {
             return;
@@ -1287,7 +1289,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             image.RefreshComplete();
         }
 
-        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, advanceOrder);
+        MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, advanceOrder, by: "owner");
     }
 
     private void ValidateRequest(in ImageRequest request)
