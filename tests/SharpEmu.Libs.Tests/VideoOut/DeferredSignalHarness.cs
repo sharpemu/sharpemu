@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.CompilerServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.GpuCommands;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Memory.GpuMemory;
 using static SharpEmu.Libs.Tests.Gpu.Scheduling.SchedulingTestSupport;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
@@ -20,6 +22,7 @@ internal sealed class DeferredSignalHarness : IDisposable, IEndOfPipeSink, IFlip
     internal readonly object Presenter;
     internal readonly List<ulong> Observed = new();
     internal PendingGuestPublications.Entry? CapturedPublication;
+    private readonly PageGuard _pages = new(new RecordingAddressSpace());
 
     internal DeferredSignalHarness()
     {
@@ -28,6 +31,7 @@ internal sealed class DeferredSignalHarness : IDisposable, IEndOfPipeSink, IFlip
         Presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         Set("_scheduler", Scheduler);
         Set("_guestPublications", Pending);
+        Set("_bufferCache", PresenterProbeHost.NewCache(new GuestPageTracker(_pages), new AvlSpanSet()));
         Set("_guestMemory", Runner.Host.Memory);
         Set("_commandStream", Queue);
         Set("_endOfPipe", new EndOfPipe(this, this));
@@ -77,5 +81,6 @@ internal sealed class DeferredSignalHarness : IDisposable, IEndOfPipeSink, IFlip
         Device.Complete(Scheduler.CurrentTick);
         Device.CompleteOnSubmit = true;
         Scheduler.Dispose();
+        _pages.Dispose();
     }
 }

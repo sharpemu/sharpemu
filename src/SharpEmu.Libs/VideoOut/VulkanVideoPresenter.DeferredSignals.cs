@@ -169,7 +169,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
                 {
-                    if (!_guestMemory.TryWrite(entry.Address, payload))
+                    if (!TryWritePublication(entry.Address, payload))
                         throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
                 }), _guestPublications.PredecessorTick(entry));
                 _guestPublications.Register(entry, tick);
@@ -285,7 +285,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             Span<byte> bytes = stackalloc byte[8];
                             BinaryPrimitives.WriteUInt64LittleEndian(bytes, write.Value);
-                            if (!_guestMemory.TryWrite(write.Destination, bytes[..(int)entry.Size]))
+                            if (!TryWritePublication(write.Destination, bytes[..(int)entry.Size]))
                                 throw SubmissionScheduler.Fatal("Cannot publish a deferred end-of-pipe label.");
                         }
                         if (hasSignal) _endOfPipe.CompleteDeferred(in write);
@@ -320,6 +320,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 FailGuestPublications(exception);
                 throw;
             }
+        }
+
+        // A write into a GPU-dirty page lands in guest memory and in the buffer, as a kernel's store does. An ordinary write would
+        // download the page first and wait for its newest writer.
+        private bool TryWritePublication(ulong address, ReadOnlySpan<byte> bytes)
+        {
+            var size = (ulong)bytes.Length;
+            if (!_scheduler.Active || _scheduler.Current.IsInvalid || !_bufferCache.MayHaveGpuDirtyPages(address, size) ||
+                !_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.MayOverlapMetadata(address, size) ||
+                !_bufferCache.TryWriteOverGpuBytes(address, bytes))
+                return _guestMemory.TryWrite(address, bytes);
+            _bufferCache.IndirectArgumentWrites.Invalidate(address, size);
+            return true;
         }
 
         private void PublishGuestEntry(PendingGuestPublications.Entry entry, Action write)

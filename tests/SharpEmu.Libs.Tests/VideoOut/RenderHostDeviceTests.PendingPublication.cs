@@ -69,6 +69,51 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
     }
 
+    // Both copies take the label, its neighbours stay with the card, and neither the newest writer of the page nor a newer label at the
+    // address, whose work has not run, is waited for.
+    [Fact]
+    public void ALabelLandsInAPageOfTheCardWithoutTheRestOfThePage()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var label = address + 0x20;
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var host = (ICommandStreamHost)presenter.Instance;
+            var (buffer, offset) = presenter.Run(() =>
+            {
+                var bound = harness.Cache.ObtainBuffer(address, 0x40, true);
+                bound.Buffer.Fill(bound.Offset, 0x40, 0x12345678);
+                Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                harness.Scheduler.Flush();
+                harness.Scheduler.Wait(harness.Scheduler.CurrentTick - 1);
+                bound.Buffer.Fill(bound.Offset, 0x10, 0x9ABCDEF0);
+                Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 8, WaitForGpu: true)));
+                var tick = harness.Scheduler.CurrentTick;
+                harness.Scheduler.RunCompletedOperations();
+                Assert.Equal(tick, harness.Scheduler.CurrentTick);
+                Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(harness.ReadBacking(label, 4)));
+                Assert.True(harness.Cache.HasGpuDirtyBytes(address, 0x20));
+                return bound;
+            });
+            Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(harness.ReadBack(buffer, offset + 0x20, 4)));
+            presenter.Run(() => harness.Scheduler.FinishMemoryAccess());
+            // As the page fault of a guest read.
+            Assert.True(harness.Cache.DownloadToCpu(address, 4));
+            var bytes = harness.Read(address, 0x40);
+            Assert.Equal([0x9ABCDEF0u, 0x12345678u, 8u], [.. new[] { 0, 0x10, 0x20 }.Select(at => BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(at)))]);
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
     // A shader resource read behind a held-back command write sees the written bytes, as the command processor's
     // own reads do; it used to read memory the write had not reached yet.
     [Theory]

@@ -50,7 +50,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
             var tick = _guestPublications.OverlapTick(address, size, includeLabels, skipGpuSlots);
-            if (tick == 0) return;
+            // Publications land in order, so one never waits for those queued behind it.
+            if (tick == 0 || _scheduler.PublishesMemory) return;
             _scheduler.Wait(tick);
             _scheduler.RunCompletedOperations();
         }

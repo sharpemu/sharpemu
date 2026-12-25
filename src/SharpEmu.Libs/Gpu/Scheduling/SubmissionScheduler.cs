@@ -62,6 +62,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private readonly IRenderingState _rendering;
     private ulong _lastMemoryDrainTick;
     private bool _publishingMemory;
+    internal bool PublishesMemory => _publishingMemory;
     private ulong _pendingTailTick;
     private ulong _enqueueSequence;
     private const int MaxDeferredSubmissions = 8;

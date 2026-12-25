@@ -30,13 +30,20 @@ internal static class PresenterProbeHost
         Set(translation, "_executor", new RenderExecutor(host.RenderHost!, null!, (IResolvedCommandSink)null!, pending));
         Set(host, "_translation", translation);
         Set(host, "_guestPublications", new PendingGuestPublications());
+        Set(host, "_bufferCache", NewCache(pages, ranges));
+        return host;
+    }
+
+    // A buffer cache without a device, over a real page tracker.
+    internal static GuestBufferCache NewCache(GuestPageTracker pages, AvlSpanSet ranges)
+    {
         var cache = (GuestBufferCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache));
         Set(cache, "_tracker", pages);
         Set(cache, "_gpuModifiedRanges", ranges);
         Set(cache, "<IndirectArgumentWrites>k__BackingField", new IndirectArgumentWrites());
         Set(cache, "<HostWrites>k__BackingField", new HostWriteStamps());
-        Set(host, "_bufferCache", cache);
-        return host;
+        Set(cache, "<GpuRangeChanges>k__BackingField", new HostWriteStamps());
+        return cache;
     }
 
     internal static GuestBufferCache Cache(ICommandStreamHost host) =>
