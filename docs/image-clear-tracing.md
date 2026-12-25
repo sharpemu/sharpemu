@@ -56,8 +56,9 @@ by default. Buffer contents and dispatch arguments are not included in image dum
 
 ## PSSR capture
 
-Set `SHARPEMU_PSSR_CAPTURE=1` before launching in PS5 Pro mode. Press F10 in
-the game window while the problem is visible. The next four PSSR dispatches
+Set `SHARPEMU_PSSR_CAPTURE=1` before launching in PS5 Pro mode or with
+`SHARPEMU_PSSR_QUALITY`. Press F10 in the game window while the problem is
+visible. The next four PSSR dispatches
 save the bound color, depth, motion vectors and exposure before upscaling,
 and the color output after DLSS or Basic upscaling. Each capture has its own
 directory under `user/logs/pssr-captures` with raw images and JSON manifests.

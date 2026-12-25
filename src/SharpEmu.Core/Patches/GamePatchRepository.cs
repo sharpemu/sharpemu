@@ -4,6 +4,7 @@
 using System.Text.Json;
 using System.Xml;
 using System.Xml.Linq;
+using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Patches;
 
@@ -23,9 +24,7 @@ public sealed class GamePatchRepository
             return patches;
         }
 
-        foreach (var path in Directory.EnumerateFiles(DirectoryPath, "*", SearchOption.TopDirectoryOnly)
-                     .Where(path => string.Equals(Path.GetExtension(path), ".xml", StringComparison.OrdinalIgnoreCase))
-                     .Order(StringComparer.Ordinal))
+        foreach (var path in PatchFiles())
         {
             try
             {
@@ -52,7 +51,21 @@ public sealed class GamePatchRepository
         return patches;
     }
 
+    private IEnumerable<string> PatchFiles() => Directory.EnumerateFiles(DirectoryPath, "*", SearchOption.TopDirectoryOnly)
+        .Where(path => string.Equals(Path.GetExtension(path), ".xml", StringComparison.OrdinalIgnoreCase))
+        .Order(StringComparer.Ordinal);
+
     public static IReadOnlyList<GamePatch> Read(string fileName, Stream stream, string titleId)
+    {
+        if (ReadRoot(stream, titleId) is not { } root) return [];
+        var recommended = root.Elements("Recommended")
+            .Select(entry => ((string?)entry.Attribute("Name"), (string?)entry.Attribute("AppVer"))).ToHashSet();
+        return root.Elements("Metadata").Select(metadata => GamePatch.Parse(Path.GetFileName(fileName), metadata))
+            .DistinctBy(patch => patch.Id)
+            .Select(patch => patch with { Recommended = recommended.Contains((patch.Name, patch.AppVersion)) }).ToArray();
+    }
+
+    private static XElement? ReadRoot(Stream stream, string titleId)
     {
         using var reader = XmlReader.Create(stream, new XmlReaderSettings
         {
@@ -62,15 +75,45 @@ public sealed class GamePatchRepository
         });
         var root = XDocument.Load(reader).Root;
         if (root?.Name != "Patch") throw new FormatException("The XML root must be Patch.");
-        if (root.Element("TitleID")?.Elements("ID").Any(id =>
-                string.Equals(id.Value.Trim(), titleId, StringComparison.OrdinalIgnoreCase)) != true)
-            return [];
+        return root.Element("TitleID")?.Elements("ID").Any(id =>
+            string.Equals(id.Value.Trim(), titleId, StringComparison.OrdinalIgnoreCase)) == true ? root : null;
+    }
 
-        var recommended = root.Elements("Recommended")
-            .Select(entry => ((string?)entry.Attribute("Name"), (string?)entry.Attribute("AppVer"))).ToHashSet();
-        return root.Elements("Metadata").Select(metadata => GamePatch.Parse(Path.GetFileName(fileName), metadata))
-            .DistinctBy(patch => patch.Id)
-            .Select(patch => patch with { Recommended = recommended.Contains((patch.Name, patch.AppVersion)) }).ToArray();
+    public bool HasUpscaling(string titleId, string? version, Action<string> warning) =>
+        FindUpscaling(titleId, version, warning).Count != 0;
+
+    private GamePatch? LoadUpscaling(string titleId, string? version, Func<uint, uint, SuperResolutionPlan> createPlan, Action<string> warning)
+    {
+        foreach (var (fileName, entry) in FindUpscaling(titleId, version, warning))
+        {
+            var patch = GamePatch.ParseUpscaling(fileName, entry, createPlan);
+            if (patch.Error is null) return patch;
+            warning($"{fileName} / {patch.Name}: {patch.Error}");
+        }
+
+        warning($"{SuperResolutionSettings.QualityVariable} has no effect: no patch file has an upscaling entry for {titleId} {version}.");
+        return null;
+    }
+
+    private List<(string FileName, XElement Entry)> FindUpscaling(string titleId, string? version, Action<string> warning)
+    {
+        var entries = new List<(string, XElement)>();
+        foreach (var path in Directory.Exists(DirectoryPath) ? PatchFiles() : [])
+        {
+            try
+            {
+                using var stream = File.OpenRead(path);
+                var entry = ReadRoot(stream, titleId)?.Elements("Upscaling")
+                    .FirstOrDefault(entry => GamePatch.MatchesVersion((string?)entry.Attribute("AppVer"), version));
+                if (entry is not null) entries.Add((Path.GetFileName(path), entry));
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or XmlException or FormatException)
+            {
+                warning($"{Path.GetFileName(path)}: {exception.Message}");
+            }
+        }
+
+        return entries;
     }
 
     public HashSet<string> LoadEnabled(string titleId)
@@ -105,15 +148,15 @@ public sealed class GamePatchRepository
         }
     }
 
-    internal IReadOnlyList<GamePatch> LoadActive(string? titleId, string? version, Action<string> warning)
+    internal IReadOnlyList<GamePatch> LoadActive(string? titleId, string? version, Action<string> warning,
+        Func<uint, uint, SuperResolutionPlan>? createPlan = null)
     {
         if (string.IsNullOrWhiteSpace(titleId)) return [];
         try
         {
             var selected = LoadEnabled(titleId);
-            if (selected.Count == 0) return [];
             var active = new List<GamePatch>();
-            foreach (var patch in Load(titleId, warning))
+            foreach (var patch in selected.Count == 0 ? [] : Load(titleId, warning))
             {
                 if (patch.Error is not null || !selected.Contains(patch.Id)) continue;
                 if (!patch.MatchesVersion(version))
@@ -123,6 +166,11 @@ public sealed class GamePatchRepository
                 }
 
                 active.Add(patch);
+            }
+
+            if (createPlan is not null && LoadUpscaling(titleId, version, createPlan, warning) is { } upscaling)
+            {
+                active.Add(upscaling);
             }
 
             return active;

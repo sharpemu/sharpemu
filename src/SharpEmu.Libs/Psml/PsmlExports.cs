@@ -299,7 +299,7 @@ public static partial class PsmlExports
         }
     }
 
-    internal static bool CaptureEnabled => ConsoleHardware.IsPro &&
+    internal static bool CaptureEnabled => VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
         Environment.GetEnvironmentVariable("SHARPEMU_PSSR_CAPTURE") == "1";
 
     internal static void RequestCaptureFromWindow()

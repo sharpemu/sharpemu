@@ -105,6 +105,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             SharpEmu.Libs.Media.HostMovieBridge.GetPlaybackModeName(Environment.GetEnvironmentVariable("SHARPEMU_BINK_MODE")));
         ConsoleHardware.Configure(options.Ps5Pro);
         Console.Error.WriteLine($"[LOADER][INFO] Console model: {(options.Ps5Pro ? "PS5 Pro" : "PS5")}");
+        SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.SelectQuality(() => SupportsUpscaling(options.GamePath));
         var cpuExecutionOptions = new CpuExecutionOptions
         {
             CpuEngine = options.CpuEngine,
@@ -116,7 +117,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             viewHost: HostViewMemory.Create(),
             preReserveGuestAddressSpace: true,
             adoptStartupAddressReservations: options.AdoptStartupAddressReservations);
-        if (ConsoleHardware.IsPro && SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
+        if (SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
+            SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
         {
             // Keep the upper fixed-map area available to the guest and leave the AMM area below the aperture.
             const ulong driverApertureStart = 0xE8_0000_0000;
@@ -151,6 +153,34 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             options.SystemLanguage ?? 1,
             modsDirectory: options.ModsDirectory,
             disableHomebrew: options.DisableHomebrew);
+    }
+
+    private static bool SupportsUpscaling(string? gamePath)
+    {
+        if (string.IsNullOrWhiteSpace(gamePath) || GamePatches.ReadBaseInfo(Path.GetFullPath(gamePath)) is not var (titleId, version))
+        {
+            Console.Error.WriteLine("[PSSR][INFO] Upscaling is off: the game's title id and version could not be read.");
+            return false;
+        }
+
+        try
+        {
+            version = GamePatches.Find(gamePath, titleId, version,
+                Environment.GetEnvironmentVariable(GamePatches.PatchDirectoryVariable))?.Version ?? version;
+            if (new SharpEmu.Core.Patches.GamePatchRepository().HasUpscaling(titleId, version,
+                message => Console.Error.WriteLine($"[PATCH][WARN] {message}")))
+            {
+                return true;
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Console.Error.WriteLine($"[PSSR][WARN] Upscaling support could not be checked: {exception.Message}");
+            return false;
+        }
+
+        Console.Error.WriteLine($"[PSSR][INFO] Upscaling is off: no patch file has an upscaling entry for {titleId} {version}.");
+        return false;
     }
 
     public SelfImage LoadImage(string ebootPath) => LoadImage(ebootPath, null);

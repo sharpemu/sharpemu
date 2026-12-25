@@ -368,6 +368,7 @@ internal static partial class Program
 
         runtimeOptions = runtimeOptions with
         {
+            GamePath = ebootPath,
             ModsDirectory = new SharpEmu.Core.Mods.GameModRepository(
                 PerGameSettings.KeyFor(TryReadSettingsTitleId(ebootPath), ebootPath)).DirectoryPath,
         };

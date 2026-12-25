@@ -7,6 +7,7 @@ using System.Text;
 using System.Xml.Linq;
 using SharpEmu.Core.Loader;
 using SharpEmu.HLE;
+using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Patches;
 
@@ -28,9 +29,40 @@ public sealed partial record GamePatch(
     public bool MatchesVersion(string? version) =>
         IsPatternVersion
             ? Error is null && Writes.Count > 0 && Writes.All(write => write.Pattern is not null)
-            : !string.IsNullOrWhiteSpace(version) &&
-              (string.Equals(AppVersion, version, StringComparison.OrdinalIgnoreCase) ||
-               Version.TryParse(AppVersion, out var expected) && Version.TryParse(version, out var actual) && expected == actual);
+            : MatchesVersion(AppVersion, version);
+
+    internal static bool MatchesVersion(string? required, string? version) =>
+        !string.IsNullOrWhiteSpace(version) &&
+        (string.Equals(required, version, StringComparison.OrdinalIgnoreCase) ||
+         Version.TryParse(required, out var expected) && Version.TryParse(version, out var actual) && expected == actual);
+
+    internal static GamePatch ParseUpscaling(string fileName, XElement entry, Func<uint, uint, SuperResolutionPlan> createPlan)
+    {
+        var metadata = new XElement("Metadata", entry.Attributes(), entry.Elements());
+        metadata.SetAttributeValue("Name", "Upscaling");
+        if (!uint.TryParse((string?)entry.Attribute("OutputWidth"), NumberStyles.None, CultureInfo.InvariantCulture, out var width) ||
+            !uint.TryParse((string?)entry.Attribute("OutputHeight"), NumberStyles.None, CultureInfo.InvariantCulture, out var height) ||
+            width == 0 || height == 0)
+        {
+            return Parse(fileName, metadata) with { Error = "OutputWidth and OutputHeight are required." };
+        }
+
+        var plan = createPlan(width, height);
+        metadata.SetAttributeValue("Name", $"Upscaling {plan.RenderWidth}x{plan.RenderHeight}");
+        foreach (var value in metadata.Descendants("Line").Attributes("Value"))
+        {
+            uint? number = value.Value switch
+            {
+                "RenderWidth" => plan.RenderWidth,
+                "RenderHeight" => plan.RenderHeight,
+                "JitterPhases" => plan.JitterPhases,
+                _ => null,
+            };
+            if (number is { } known) value.Value = known.ToString(CultureInfo.InvariantCulture);
+        }
+
+        return Parse(fileName, metadata);
+    }
 
     internal static GamePatch Parse(string fileName, XElement metadata)
     {
