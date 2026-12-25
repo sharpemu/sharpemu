@@ -298,6 +298,21 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.False(_pending.TryGetPending(0x7_FFFF_0000, 4, out _));
     }
 
+    // Where a callee stores through its call record is known once the dispatch is recorded.
+    [Fact]
+    public void AStoreThroughACallRecordIsPendingUntilItsItemRan()
+    {
+        _pipelines.Compute = ComputeProgram(new ShaderStageResources(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute,
+            CallRecordCallees = [new([], [new(0, Written: true)], 16)],
+        }, new ResourceSnapshot()));
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+        Assert.True(_pending.HasUnplaced);
+        _pending.Release(Assert.Single(_sink.Dispatches).Sequence);
+        Assert.False(_pending.HasUnplaced);
+    }
+
     [Fact]
     public void ADispatchMarksItsWrittenBufferAndADispatchWithoutAProgramMarksNothing()
     {

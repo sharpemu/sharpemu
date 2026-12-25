@@ -951,9 +951,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // On the render thread, before the read of a round trip that a command read started: the rest of its command buffer
-        // comes in too, publications first and then the GPU-written bytes, as the reads of its packets would bring them in
-        // one round trip each. A range the guest cannot read is left to those reads.
+        // Before the round trip or download that a command read makes: the rest of its command buffer comes in too,
+        // publications (on the render thread) first and then the GPU-written bytes, as the reads of its packets would bring
+        // them in one by one. A range the guest cannot read is left to those reads.
         private void SynchronizeCommandSpan(ulong address, ulong size)
         {
             if (!_guestMemory.CanRead(address, size))
@@ -1028,7 +1028,7 @@ internal static unsafe partial class VulkanVideoPresenter
             RoundTripTotals.NoteRead((int)source * 2 + (publication ? 0 : 1), elapsed, address, ReadSite());
         }
 
-        // Command memory and polled labels: GPU-written pages go through the render thread, the
+        // Command memory and polled labels: pages with a pending publication go through the render thread, the
         // rest is read here with the stream's queued stores applied.
         private bool ReadOnCommandThread(ulong address, Span<byte> destination, RenderReadSource source = RenderReadSource.Memory)
         {
@@ -1060,7 +1060,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
-            if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size))
+            if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size) &&
+                !TryDownloadOnCommandThread(address, size))
             {
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
             }
@@ -1072,6 +1073,29 @@ internal static unsafe partial class VulkanVideoPresenter
 
             NoteCleanReadPage(address, size);
             return true;
+        }
+
+        // No queued item writes the range any more, so it downloads as for a guest read, without waiting for the items the
+        // render thread still holds, unless one of them may turn out to write it. The rest of the command buffer comes in first,
+        // unless a publication there is pending.
+        private bool TryDownloadOnCommandThread(ulong address, ulong size)
+        {
+            if (_translation.PendingWrites is { HasUnplaced: true })
+            {
+                return false;
+            }
+
+            if (_commandSpanBytes != 0)
+            {
+                if (HasPendingMemoryPublication(_commandSpanAddress, _commandSpanBytes))
+                {
+                    return false;
+                }
+
+                SynchronizeCommandSpan(_commandSpanAddress, _commandSpanBytes);
+            }
+
+            return _bufferCache.TrySynchronizeCpuRead(address, size, SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
         }
 
         private void AwaitPendingGpuWrite(ulong address, ulong size)

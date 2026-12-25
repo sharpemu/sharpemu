@@ -246,6 +246,12 @@ public sealed partial class RenderExecutor
                 CollectRange(range.Base, range.Size, PendingWriteKind.Range, into);
             }
         }
+
+        // Those a record holds itself are read when the item is recorded.
+        if (program.CallRecordCallees.Any(static callee => callee.Buffers.Any(static buffer => buffer.Written)))
+        {
+            CollectRange(0, 1, PendingWriteKind.Unplaced, into);
+        }
     }
 
     internal static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)

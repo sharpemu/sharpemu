@@ -75,6 +75,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryReadGuest(ulong address, Span<byte> destination) => ((ICommandStreamHost)_presenter).TryReadGuest(address, destination);
 
         public bool MayHoldGpuWrites(ulong address, ulong size) =>
+            _presenter._translation.PendingWrites is { HasUnplaced: true } ||
             ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size) || _bufferCache.MayHoldShaderStores(address, size);
 
         public Exception Fatal(string message) => ((ICommandStreamHost)_presenter).Fatal(message);

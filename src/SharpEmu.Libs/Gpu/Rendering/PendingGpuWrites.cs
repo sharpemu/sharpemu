@@ -16,6 +16,8 @@ public enum PendingWriteKind : byte
     Range,
     Fill,
     Copy,
+    // A store whose address is known once its item is recorded.
+    Unplaced,
     Count,
 }
 
@@ -283,6 +285,10 @@ public sealed class PendingGpuWrites
 
     public long Released => Volatile.Read(ref _released);
 
+    private long _unplaced;
+
+    public bool HasUnplaced => Volatile.Read(ref _unplaced) > Released;
+
     public long Generation => Volatile.Read(ref _generation);
 
     private const int RemarkSlots = 64;
@@ -434,6 +440,12 @@ public sealed class PendingGpuWrites
 
     public void Mark(ulong address, ulong size, long sequence, PendingWriteKind kind = PendingWriteKind.Other)
     {
+        if (kind == PendingWriteKind.Unplaced)
+        {
+            RaiseTo(ref _unplaced, sequence);
+            return;
+        }
+
         Record(address, size, sequence, kind);
         if (kind != PendingWriteKind.Target) Direct.GuestChangeStamps.Note(address, size);
     }

@@ -140,8 +140,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Drain accepted submissions before closing the relay.
                 // Cancel blocked submissions if a full retry cycle makes no progress.
                 _commandStream.StopAccepting();
-                // The command stream thread ends after its slice; the rest drains here.
-                _commandThread?.Stop(() => RunCommandStreamSlices(long.MaxValue));
+                // The command stream thread ends after its slice; the rest drains here, with the downloads its reads wait for.
+                _commandThread?.Stop(() =>
+                {
+                    RunCommandStreamSlices(long.MaxValue);
+                    _relay.RunPendingCommands();
+                });
                 _framePacer?.Dispose();
                 _framePacer = null;
                 if (_translation is not null)
