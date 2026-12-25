@@ -3,6 +3,7 @@
 
 using SharpEmu.Core.Runtime;
 using SharpEmu.Core.Cpu;
+using SharpEmu.Core.Cpu.Native;
 using SharpEmu.GnmMode;
 using SharpEmu.GUI;
 using SharpEmu.HLE;
@@ -405,6 +406,7 @@ internal static partial class Program
             }
         }
 
+        ReservedTlsSlots.Reserve();
         Console.Error.WriteLine("[DEBUG] Creating runtime...");
 
         // The crash helper is a second process, which the sandbox job refuses (and reports as a blocked game action).

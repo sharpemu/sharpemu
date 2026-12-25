@@ -8003,7 +8003,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 
 	private static uint TlsAlloc() =>
-		OperatingSystem.IsWindows() ? Win32TlsAlloc() : PosixHostStubs.TlsAlloc();
+		OperatingSystem.IsWindows() ? ReservedTlsSlots.Take() : PosixHostStubs.TlsAlloc();
 
 	private static bool TlsFree(uint dwTlsIndex) =>
 		OperatingSystem.IsWindows() ? Win32TlsFree(dwTlsIndex) : PosixHostStubs.TlsFree(dwTlsIndex);
@@ -8037,9 +8037,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private static bool CloseHandle(nint hObject) =>
 		OperatingSystem.IsWindows() && Win32CloseHandle(hObject);
-
-	[DllImport("kernel32.dll", EntryPoint = "TlsAlloc")]
-	private static extern uint Win32TlsAlloc();
 
 	[DllImport("kernel32.dll", EntryPoint = "TlsFree")]
 	private static extern bool Win32TlsFree(uint dwTlsIndex);
