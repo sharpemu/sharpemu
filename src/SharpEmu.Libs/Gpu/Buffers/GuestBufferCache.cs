@@ -624,7 +624,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Direct.GuestChangeStamps.Note(start, finish - start);
         }
 
-        StartShaderByteMerges(address, end, accepted);
+        for (var page = address & ~(StoreDiffUploads.PageBytes - 1UL); page < end; page += StoreDiffUploads.PageBytes)
+        {
+            if (AsyncReadback is not null && !accepted.Exists(span => span.Address < page + StoreDiffUploads.PageBytes && page < span.End))
+                _waitingMerges.Add(page);
+        }
+
+        StartShaderByteMerges();
         if (accepted.Count == 0) return;
         Interlocked.Increment(ref DeviceAddressWriteRanges);
         if (ImageCache is { } images)
@@ -635,42 +641,44 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     // A reported page the CPU keeps (not accepted above) whose uploads are diffed: read it back, so its shader bytes reach guest
-    // memory and the shadow (StoreDiffUploads.MergeShaderBytes). Best effort: without a free readback slot the page stays as
-    // it was before.
-    private sealed record ShaderByteMerge(GpuBuffer Buffer, ulong Page, byte[] Shadow, byte[] Begin);
+    // memory and the shadow (StoreDiffUploads.TryMergeShaderBytes). The shadow holds what the last recorded upload brings, but
+    // the read sees submitted work only: with that upload still to be submitted, the bytes it replaces would pass for a shader's
+    // and go back over the CPU's new ones. So a page waits until its last write is submitted.
+    private sealed record ShaderByteMerge(GpuBuffer Buffer, ulong Page, StoreDiffUploads.Shadow Shadow, byte[] Begin);
     private readonly List<(VulkanAsyncReadback.Ticket Ticket, ShaderByteMerge[] Pages)> _shaderMerges = new();
+    private readonly HashSet<ulong> _waitingMerges = [];
     private const int MaxShaderMerges = 4;
     internal int PendingShaderMerges
     {
         get
         {
-            lock (_shaderMerges) return _shaderMerges.Count;
+            lock (_shaderMerges) return _shaderMerges.Count + _waitingMerges.Count;
         }
     }
 
-    private void StartShaderByteMerges(ulong address, ulong end, List<GuestSpan> accepted)
+    private void StartShaderByteMerges()
     {
-        if (AsyncReadback is not { } readback || _storeDiff.TrackedPages == 0 || _shaderMerges.Count >= MaxShaderMerges)
-            return;
-
+        if (AsyncReadback is not { } readback || _waitingMerges.Count == 0 || _shaderMerges.Count >= MaxShaderMerges) return;
         const ulong pageBytes = StoreDiffUploads.PageBytes;
-        List<ShaderByteMerge>? pages = null;
-        for (var page = address & ~(pageBytes - 1); page < end; page += pageBytes)
+        var submitted = _scheduler.Timeline.LastSubmittedTick;
+        var pages = new List<ShaderByteMerge>();
+        _waitingMerges.RemoveWhere(page =>
         {
-            // A page with a read in flight waits for it: two tickets of one page could land out of order.
-            if (accepted.Exists(span => span.Address < page + pageBytes && page < span.Address + span.Size) || ShaderMergePending(page) ||
-                FindOwner(page, pageBytes) is not { } buffer || _storeDiff.CopyShadow(page, out var shadow) is not { } begin)
-                continue;
-            (pages ??= []).Add(new ShaderByteMerge(buffer, page, shadow!, begin));
-        }
-
-        if (pages is null)
-            return;
+            // Without a shadow the next upload is whole.
+            if (FindOwner(page, pageBytes) is not { } buffer || !_storeDiff.HasShadow(page)) return true;
+            // A page with a read in flight waits for it, too: two tickets of one page could land out of order.
+            if (buffer.LastGpuWriteTickIn(buffer.Offset(page), pageBytes) > submitted || ShaderMergePending(page)) return false;
+            if (_storeDiff.BeginMerge(page, out var shadow) is { } begin) pages.Add(new ShaderByteMerge(buffer, page, shadow!, begin));
+            return true;
+        });
+        if (pages.Count == 0) return;
 
         var pieces = pages.ConvertAll(merge => new ReadbackPiece(merge.Buffer, merge.Buffer.Offset(merge.Page), pageBytes)).ToArray();
-        // The read waits for every submitted tick: a later submission may still write the page.
-        if (!readback.TryBegin(pieces, _scheduler.Timeline.LastSubmittedTick, out var ticket) || ticket is null)
+        if (!readback.TryBegin(pieces, submitted, out var ticket) || ticket is null)
+        {
+            foreach (var merge in pages) _waitingMerges.Add(merge.Page);
             return;
+        }
 
         foreach (var merge in pages)
             merge.Buffer.RetainForeignRead();
@@ -698,10 +706,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 if (abandon) readback.Wait(ticket);
                 readback.Complete(ticket, abandon ? null : (piece, bytes) =>
                 {
-                    var merge = pages[piece];
-                    if (!ReferenceEquals(FindOwner(merge.Page, StoreDiffUploads.PageBytes), merge.Buffer)) return;
-                    _storeDiff.MergeShaderBytes(merge.Page, merge.Shadow, merge.Begin, bytes, _backing.TryWriteBacking);
-                    BumpGpuModifiedVersion(merge.Page, StoreDiffUploads.PageBytes);
+                    var (_, page, shadow, begin) = pages[piece];
+                    if (!_storeDiff.TryMergeShaderBytes(page, shadow, begin, bytes, _backing)) _waitingMerges.Add(page);
+                    BumpGpuModifiedVersion(page, StoreDiffUploads.PageBytes);
                 });
                 foreach (var merge in pages)
                     merge.Buffer.ReleaseForeignRead();
@@ -3052,6 +3059,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (_eagerDownloads.Count != 0) LandEagerReadbacks(readback);
         if (_shaderMerges.Count != 0) LandShaderByteMerges(readback);
+        StartShaderByteMerges();
         if ((_batchSerial & 1023) == 0 && _hotWindows.Count != 0)
         {
             foreach (var (key, hot) in _hotWindows)
@@ -3077,7 +3085,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         PumpFaultReadbacks();
         LandReports();
-        if (_shaderMerges.Count != 0 && AsyncReadback is { } merges) LandShaderByteMerges(merges);
+        if (_shaderMerges.Count is not 0 and var reading && AsyncReadback is { } merges)
+        {
+            LandShaderByteMerges(merges);
+            // The next page that waits may have a place now.
+            if (_shaderMerges.Count != reading) StartShaderByteMerges();
+        }
+
         if ((_eagerCandidates.Count == 0 && _eagerDownloads.Count == 0) || AsyncReadback is not { } readback)
         {
             return;

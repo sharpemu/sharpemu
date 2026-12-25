@@ -408,6 +408,128 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The upload of the CPU's new bytes is still open when a store beside them is reported, and the CPU changes a field of the page for every
+    // submission from then on: the shader's bytes arrive all the same, and the old ones in front of that upload never pass for them.
+    [Fact]
+    public void AMergeArrivesBehindTheUploadsOfItsPageWhileTheyGoOn()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const int size = StoreDiffUploads.PageBytes;
+        void Write(byte value, int from = 0, int length = size)
+        {
+            harness.Cache.InvalidateMemory(address + (ulong)from, (ulong)length);
+            harness.Write(address + (ulong)from, [.. Enumerable.Repeat(value, length)]);
+        }
+
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Write(1);
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.NoteDeviceAddressWrites(address, size);
+            _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+            harness.Scheduler.Finish();
+        });
+        Write(2);
+        harness.Worker.Run(() =>
+        {
+            _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+            buffer.Fill(offset + 0x100, 0x100, 0x81818181);
+        });
+        byte[] expected = [.. Enumerable.Repeat((byte)2, size)];
+        expected.AsSpan(0x100, 0x100).Fill(0x81);
+        void WriteField(byte value)
+        {
+            expected.AsSpan(0x800, 8).Fill(value);
+            Write(value, 0x800, 8);
+        }
+
+        WriteField(3);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, size));
+        for (var round = 0; round < 300 && harness.Read(address + 0x100, 1)[0] != 0x81; round++)
+        {
+            WriteField((byte)(round % 7 + 4));
+            harness.Worker.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+                harness.Scheduler.Flush();
+                harness.Cache.OnBatchSubmitted();
+            });
+            Thread.Sleep(1);
+        }
+
+        Assert.Equal(expected, harness.Read(address, size));
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(expected, harness.ReadBack(buffer, offset, size));
+        StopReadbacks(harness);
+    }
+
+    private static void StopReadbacks(CacheHarness harness)
+    {
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // What the CPU sent and took back while a page was read is none of a shader's, though the read saw it. And bytes that land while the
+    // merge looks at the page stay, whichever comes first.
+    [Fact]
+    public void AMergeLeavesWhatWasSentSinceItsReadBeganAndWhatLandsMeanwhile()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const int size = StoreDiffUploads.PageBytes;
+        static byte[] Filled(byte value, int length = size) => [.. Enumerable.Repeat(value, length)];
+        StoreDiffUploads Tracked()
+        {
+            var uploads = new StoreDiffUploads(harness.Memory);
+            uploads.Track(address, size);
+            return uploads;
+        }
+
+        void Send(StoreDiffUploads uploads, byte[] bytes)
+        {
+            harness.Write(address, bytes);
+            var total = (ulong)size;
+            uploads.Apply(address, [new Silk.NET.Vulkan.BufferCopy(0, 0, size)], ref total);
+        }
+
+        var sent = Tracked();
+        Send(sent, Filled(2, size / 2));
+        var begin = sent.BeginMerge(address, out var shadow)!;
+        Send(sent, Filled(3, size / 2));
+        Send(sent, Filled(2, size / 2));
+        Assert.True(sent.TryMergeShaderBytes(address, shadow!, begin, Filled(3), harness.Memory));
+        Assert.Equal([.. Filled(2, size / 2), .. Filled(3, size / 2)], harness.Read(address, size));
+
+        using var start = new Barrier(2);
+        for (var round = 0; round < 500; round++)
+        {
+            var uploads = Tracked();
+            Send(uploads, new byte[size]);
+            var before = uploads.BeginMerge(address, out var current)!;
+            var landing = new Thread(() =>
+            {
+                start.SignalAndWait();
+                harness.Write(address, Filled(2));
+            });
+            landing.Start();
+            start.SignalAndWait();
+            Assert.True(uploads.TryMergeShaderBytes(address, current!, before, Filled(3), harness.Memory));
+            landing.Join();
+            Assert.Equal(Filled(2), harness.Read(address, size));
+        }
+
+        harness.Shutdown();
+    }
+
     // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never
     // GPU-dirty), so a small read of the shader's bytes passes the stream-copy gate, and guest memory does not hold them yet.
     // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that. Reported
