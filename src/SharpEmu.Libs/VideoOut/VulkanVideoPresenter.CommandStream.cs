@@ -1259,15 +1259,27 @@ internal static unsafe partial class VulkanVideoPresenter
                 null, BarrierSource.Global);
         }
 
+        // A small fill writes known bytes, so it can go through a slice as a store does.
+        private static readonly bool SmallFillsAsStores = Environment.GetEnvironmentVariable("SHARPEMU_SMALL_FILL_STORES") != "0";
+
         public void FillBuffer(ulong address, ulong size, uint value, bool isGds)
         {
             if (OnCommandThread)
             {
-                var sequence = _commandThread!.PostRange(() => FillBuffer(address, size, value, isGds), address, isGds ? 0 : size, CommandThread.RangeKind.Fill);
+                uint[]? words = null;
                 if (!isGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((address | size) & 3) == 0)
                 {
-                    var words = new uint[size / sizeof(uint)];
+                    words = new uint[size / sizeof(uint)];
                     Array.Fill(words, value);
+                    if (SmallFillsAsStores && KernelWritePolicy.TryPost(this, address, words) == SharpEmu.Libs.Gpu.Pipelines.KernelWriteRefusal.None)
+                    {
+                        return;
+                    }
+                }
+
+                var sequence = _commandThread!.PostRange(() => FillBuffer(address, size, value, isGds), address, isGds ? 0 : size, CommandThread.RangeKind.Fill);
+                if (words is not null)
+                {
                     _commandThread.NoteKnownWrite(new SharpEmu.Libs.Gpu.Rendering.KnownGpuWrite(address, words, words.Length), sequence, CommandThread.ShadowSource.Fill);
                     Diagnostics.CommandThreadTally.NoteSmallTransfer(copy: false);
                 }
