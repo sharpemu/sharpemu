@@ -54,6 +54,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly BdaFaultProcessor _faults;
     private readonly GpuBuffer _gds;
     private readonly Lazy<GpuBuffer> _imageAtomicLocks;
+    private readonly Lazy<GpuBuffer> _storedPages;
     private readonly SparseAddressTable? _sparseTable;
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
@@ -111,14 +112,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _storeDiff = new StoreDiffUploads(guest);
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
-        _imageAtomicLocks = new(() =>
+        // Host initialization is visible on the first submission. Worker recordings can share the allocation.
+        Lazy<GpuBuffer> Cleared(GpuBufferUsage usage, ulong size) => new(() =>
         {
-            // Host initialization is visible on the first submission. Worker recordings can share this allocation.
-            var buffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, 4096 * sizeof(uint));
+            var buffer = new GpuBuffer(device, scheduler, usage, 0, GpuBuffer.AllFlags, size);
             buffer.Mapped.Clear();
             buffer.Flush(0, buffer.Size);
             return buffer;
         });
+        _imageAtomicLocks = Cleared(GpuBufferUsage.Stream, 4096 * sizeof(uint));
+        _storedPages = Cleared(GpuBufferUsage.Download, StoredPagesBytes);
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
@@ -165,6 +168,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public GpuBuffer GdsBuffer => _gds;
 
     public GpuBuffer ImageAtomicLocks => _imageAtomicLocks.Value;
+
+    // One bit per guest page, for addresses modulo 16 GiB: the pages that programs report (BufferResource.ReportsPages).
+    public GpuBuffer StoredPages => _storedPages.Value;
+
+    private const ulong StoredPagesBytes = 512 * 1024;
 
     public GpuBuffer BdaPageTableBuffer => _bdaPageTable;
 
@@ -2643,6 +2651,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _bdaFallbackAddress?.Dispose();
         _localDataShareSpill?.Dispose();
         if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
+        if (_storedPages.IsValueCreated) _storedPages.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();
     }

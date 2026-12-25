@@ -7,7 +7,8 @@ using System.Linq;
 namespace SharpEmu.ShaderCompiler.Resources;
 
 // A buffer's stride is not part of its specialization; an indexed access reads it from the binding's V# at run time.
-public readonly record struct BufferSpecialization(uint DescriptorFormat, uint DescriptorSwizzle);
+// ReportsPages: the module reports the pages it stores to (BufferResource.ReportsPages).
+public readonly record struct BufferSpecialization(uint DescriptorFormat, uint DescriptorSwizzle, bool ReportsPages = false);
 
 // The module-affecting layout of one bounded runtime V# table. Candidate descriptors
 // themselves are appended to Buffers; this names their contiguous run and the flattened

@@ -1202,8 +1202,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         {
             if (type == typeof(BufferSpecialization))
             {
-                // Records keep a stride word in front of each buffer's format (written as 0, skipped on load) that the
-                // specialization has no property for, so the schema lists it with the specialization's properties.
+                // Records keep a stride word in front of each buffer's format (WriteSpecialization) that the specialization
+                // has no property for, so the schema lists it in the place of ReportsPages.
                 builder.Append(type.ToString()).Append("{System.UInt32 DescriptorFormat;System.UInt32 DescriptorSwizzle;System.UInt32 PackedStride;}");
                 continue;
             }
@@ -1558,8 +1558,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(specialization.Buffers.Count);
         foreach (var buffer in specialization.Buffers)
         {
-            // The stride word, written as 0: strides are read at run time, and the word keeps the record layout.
-            writer.Write(0u);
+            // The stride word: strides are read at run time, and the word keeps the record layout. No stride had its highest bit.
+            writer.Write(buffer.ReportsPages ? 1u << 31 : 0u);
             writer.Write(buffer.DescriptorFormat);
             writer.Write(buffer.DescriptorSwizzle);
         }
@@ -1604,8 +1604,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         };
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
         {
-            _ = reader.ReadUInt32();
-            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32()));
+            var stride = reader.ReadUInt32();
+            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32(), stride >> 31 != 0));
         }
 
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)

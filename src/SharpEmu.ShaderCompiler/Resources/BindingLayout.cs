@@ -33,6 +33,9 @@ public enum DescriptorBindingKind : uint
     // Only compute programs whose LDS does not fit the device's shared memory bind this: the slots that hold it
     // (LocalDataShareSpill).
     LocalDataShareSpill,
+
+    // Only compute programs that report the pages they store to (BufferResource.ReportsPages) bind this: one bit per page.
+    StoredPages,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -467,7 +470,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             var slot = buffers[i].FormatSlot;
             if (slot >= 0)
                 data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
-                    ? words[3] : 0;
+                    ? buffers[i].ReportsPages ? words[0] >> 2 | words[1] << 30 : words[3] : 0;
         }
     }
 
@@ -853,6 +856,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         if (usesLocalDataShareSpill)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.LocalDataShareSpill, []));
+        }
+
+        if (info.Buffers.Any(static buffer => buffer.ReportsPages))
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.StoredPages, []));
         }
 
         return new BindingLayout

@@ -4564,7 +4564,7 @@ public static partial class Gen5SpirvTranslator
 
             var specialized = info.Buffers[bindingIndex];
             var descriptorFormat = specialized.DescriptorFormat;
-            var runtimeFormat = specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat;
+            var runtimeFormat = specialized is { FormatSlot: >= 0, ReportsPages: false } && descriptorFormat == DescriptorConstants.InvalidFormat;
             var descriptorWord3 = runtimeFormat && (IsFormatBufferLoad(instruction.Opcode) || instruction.Opcode.Contains("StoreFormat", StringComparison.Ordinal))
                 ? LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot)
                 : UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
@@ -4585,6 +4585,11 @@ public static partial class Gen5SpirvTranslator
             if (control.IndexEnabled)
             {
                 byteAddress = IAdd(byteAddress, _module.AddInstruction(SpirvOp.IMul, _uintType, vectorIndex, RuntimeBufferStride(bindingIndex)));
+            }
+
+            if (specialized.ReportsPages && !instruction.Opcode.Contains("Load", StringComparison.Ordinal))
+            {
+                EmitExecConditional(() => EmitStoredPageMarks(instruction.Opcode, specialized.FormatSlot, byteAddress));
             }
 
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);

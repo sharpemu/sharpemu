@@ -645,7 +645,7 @@ public static partial class ResourceMaterializer
             var words = output.Source(index);
             if (words.Length == 4)
             {
-                hash = MixKey(MixKey(hash, words[1] >> 16), words[3]);
+                hash = MixKey(MixKey(hash, BufferMemoKey(words)), words[3]);
             }
         }
 
@@ -2369,7 +2369,7 @@ public static partial class ResourceMaterializer
             var format = (words[3] >> 12) & 0x7F;
             buffers.Add(info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], format)
                 ? new BufferSpecialization(format, words[3] & 0xFFF)
-                : RuntimeBufferFormat);
+                : RuntimeBufferFormat with { ReportsPages = ReportsPages(plan, index, words) });
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -2895,7 +2895,14 @@ public static partial class ResourceMaterializer
         PredictNullBufferFormats && NullBufferDescriptor(words);
 
     private static uint BufferMemoKey(ReadOnlySpan<uint> words) =>
-        (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u);
+        (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u) | (IsLarge(words) ? 1u << 17 : 0u);
+
+    // A compute program can bind a whole heap and store to a few pages of it: these it reports.
+    private static bool ReportsPages(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words) =>
+        plan.Stage == ShaderStage.Compute && plan.Info.Buffers[index] is { Written: true, Formatted: false } && IsLarge(words);
+
+    private static bool IsLarge(ReadOnlySpan<uint> words) =>
+        (words[0] & 3) == 0 && (ulong)words[2] * Math.Max(1, words[1] >> 16 & 0x3FFF) >= 1 << 20;
 
     private static void PredictNullFormattedBuffers(ShaderResourceInfo info, uint[][] descriptors, List<BufferSpecialization> buffers)
     {
@@ -2995,6 +3002,8 @@ public static partial class ResourceMaterializer
         {
             info.Buffers[index].DescriptorFormat = specialization.Buffers[index].DescriptorFormat;
             info.Buffers[index].DescriptorSwizzle = specialization.Buffers[index].DescriptorSwizzle;
+            if (specialization.Buffers[index].ReportsPages)
+                info.Buffers[index].FormatSlot = info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
         }
 
         // Candidate buffers follow the plan's buffers, one native binding each.

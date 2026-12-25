@@ -231,6 +231,12 @@ public sealed class MaterializationBulkReadTests
         sampler.CopyTo(output.Words, 12);
         Assert.Equal(memo, ResourceMaterializer.OutputKeyHash(output, 1, 1, 1));
 
+        // The page reporting bit belongs to both keys.
+        output.Words[0] = 0x1000;
+        output.Words[2] = 1 << 16;
+        Assert.NotEqual(memo, ResourceMaterializer.OutputKeyHash(output, 1, 1, 1));
+        moved.CopyTo(output.Words, 0);
+
         output.Words[13] ^= 1;
         Assert.NotEqual(memo, ResourceMaterializer.OutputKeyHash(output, 1, 1, 1));
     }

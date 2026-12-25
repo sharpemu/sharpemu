@@ -403,6 +403,11 @@ public static partial class Gen5SpirvTranslator
                     case DescriptorBindingKind.ImageAtomicLocks:
                         _imageAtomicLocks = DeclareWordBlock("imageAtomicLocks", number);
                         break;
+                    case DescriptorBindingKind.StoredPages:
+                        _storedPages = DeclareWordBlock("storedPages", number);
+                        _storedPage = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(uint.MaxValue));
+                        _interfaces.Add(_storedPage);
+                        break;
                     case DescriptorBindingKind.FaultBuffer:
                         _faultBuffer = DeclareWordBlock("faultBuffer", number);
                         break;
@@ -1281,15 +1286,38 @@ public static partial class Gen5SpirvTranslator
         {
             var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, And64(address64, ULong(DeviceAddressMask)),
                 ULong(DeviceAddressPageBits)));
-            var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, _deviceAddressWrittenPage));
-            EmitConditional(fresh, () =>
+            EmitPageMark(page, _deviceAddressWrittenPage, _faultBuffer, () =>
             {
-                Store(_deviceAddressWrittenPage, page);
                 // Both bitmaps have the same size; the last 32 words are the trace records.
                 var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
-                var bitmapWords = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
-                var word = IAdd(bitmapWords, ShiftRightLogical(page, UInt(5)));
-                var inRange = IsBlockWordInRange(_faultBuffer, word);
+                return ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
+            });
+        }
+
+        // Sets the bits of the guest pages a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
+        private void EmitStoredPageMarks(string opcode, int slot, uint byteAddress)
+        {
+            var first = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)slot);
+            void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(10)),
+                _storedPage, _storedPages, () => UInt(0));
+            Mark(byteAddress);
+            // An element of up to 16 bytes can end in the next page.
+            if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
+                Mark(IAdd(byteAddress, UInt(15)));
+        }
+
+        private uint _storedPages;
+        private uint _storedPage;
+
+        // last: the page the invocation marked last.
+        private void EmitPageMark(uint page, uint last, uint bitmap, Func<uint> firstWord)
+        {
+            var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, Load(_uintType, last));
+            EmitConditional(fresh, () =>
+            {
+                Store(last, page);
+                var word = IAdd(firstWord(), ShiftRightLogical(page, UInt(5)));
+                var inRange = IsBlockWordInRange(bitmap, word);
                 // The lanes of a store mostly write one page, so the first lane marks it for every lane on the same page
                 // and only the lanes on other pages mark their own: one atomic per subgroup instead of one per lane.
                 void Mark()
@@ -1301,7 +1329,7 @@ public static partial class Gen5SpirvTranslator
                         _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
                         _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, firstPage));
                     EmitConditional(LogicalAnd(inRange, marks), () =>
-                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(_faultBuffer, word), UInt(1), UInt(0),
+                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(bitmap, word), UInt(1), UInt(0),
                             ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
                 }
 

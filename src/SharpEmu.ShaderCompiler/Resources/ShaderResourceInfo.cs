@@ -57,7 +57,9 @@ public sealed class BufferResource
     public bool Written { get; set; }
     public bool Atomic { get; set; }
     public bool Formatted { get; set; }
+    // The shader data dword with the V#'s word 3, or with bits 2 to 33 of its base when the module reports its pages.
     public int FormatSlot { get; set; } = -1;
+    public bool ReportsPages => Written && !Formatted && FormatSlot >= 0;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
