@@ -8,6 +8,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using Xunit;
+using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 
@@ -15,8 +16,6 @@ namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong Page = GuestBufferCache.CachingPageSize;
-    private const GuestPageProtection ReadWrite = GuestPageProtection.Read | GuestPageProtection.Write;
-
     private readonly HeadlessVulkan? _vulkan;
 
     public StoreDiffUploadsTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
@@ -280,6 +279,93 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
         var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
         Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        harness.Shutdown();
+    }
+
+    // The buffer's copy of a reported page changed without a download, or other memory is mapped there: the next upload is whole, also
+    // where the CPU stores what the last one sent, and nothing that was read back before gets into guest memory.
+    [Theory]
+    [InlineData("mapped anew")]
+    [InlineData("mapped anew behind a read-back")]
+    [InlineData("remapped")]
+    [InlineData("taken by an image readback")]
+    [InlineData("filled from an image")]
+    public void AnUploadOverBytesTheShadowNeverSawIsWhole(string how)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const int size = StoreDiffUploads.PageBytes;
+        byte[] sent = [.. Enumerable.Repeat((byte)1, size)];
+        void Write()
+        {
+            harness.Cache.InvalidateMemory(address, size);
+            harness.Images.InvalidateMemory(address, size);
+            harness.Write(address, sent);
+        }
+
+        void Report() => harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, size));
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Write();
+        Report();
+        harness.Worker.Run(() =>
+        {
+            _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: how is "remapped" or "taken by an image readback");
+            buffer.Fill(offset, size, 0x09090909);
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal(1, harness.Cache.ShadowPages);
+
+        switch (how)
+        {
+            case "remapped":
+                Assert.True(harness.Worker.Run(() => harness.Cache.MarkRemappedWithoutDownload(address, size)));
+                break;
+            case "taken by an image readback":
+                using (var staging = new GpuBuffer(_vulkan.DeviceInfo, harness.Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, size))
+                    harness.Worker.Run(() =>
+                    {
+                        Assert.True(harness.Cache.TakeGpuBytesIntoReadback(address, size, staging, 0));
+                        harness.Scheduler.Finish();
+                    });
+                break;
+            case "filled from an image":
+                var request = Color32(address, size / 4);
+                var image = harness.Acquire(ref request);
+                Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, size, 0x09090909)));
+                harness.MarkGpuWritten(image);
+                Assert.True(harness.Worker.Run(() => harness.Images.TrySynchronizeBufferFromImage(buffer, address, size)));
+                break;
+            default:
+                if (how == "mapped anew behind a read-back")
+                {
+                    Write();
+                    Report();
+                    Assert.Equal(1, harness.Cache.PendingShaderMerges);
+                }
+
+                harness.Gpu.Unregister(address, Page);
+                harness.Gpu.Register(address, Page, ReadWrite);
+                break;
+        }
+
+        Write();
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
+        {
+            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
+            Thread.Sleep(2);
+        }
+
+        Assert.Equal(sent, harness.Read(address, size));
+        Assert.Equal(sent, harness.ReadBack(buffer, offset, size));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
         harness.Shutdown();
     }
 

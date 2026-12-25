@@ -286,10 +286,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             BumpGpuModifiedVersion(address, size);
             ClearGpuDirtyPagesOfRemovedRange(address, size);
+            NoteBufferDiffers(address, size);
         }
 
         // No page of the range is GPU-dirty now, so nothing waits for a download.
         return _tracker.InvalidateRegion(address, size, out _);
+    }
+
+    void IGuestBufferStore.NoteUnmapped(ulong address, ulong size) => NoteBufferDiffers(address, size);
+
+    // The buffer holds other bytes than guest memory, and no download will tell: the next upload of a page is whole.
+    internal void NoteBufferDiffers(ulong address, ulong size)
+    {
+        ForgetReadBack(address, size);
+        _storeDiff.DropShadows(address, size);
     }
 
     // For bytes that the buffer holds, too, or takes in the same step of the queue.
@@ -627,7 +637,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // A reported page the CPU keeps (not accepted above) whose uploads are diffed: read it back, so its shader bytes reach guest
     // memory and the shadow (StoreDiffUploads.MergeShaderBytes). Best effort: without a free readback slot the page stays as
     // it was before.
-    private sealed record ShaderByteMerge(GpuBuffer Buffer, ulong Page, byte[] Begin);
+    private sealed record ShaderByteMerge(GpuBuffer Buffer, ulong Page, byte[] Shadow, byte[] Begin);
     private readonly List<(VulkanAsyncReadback.Ticket Ticket, ShaderByteMerge[] Pages)> _shaderMerges = new();
     private const int MaxShaderMerges = 4;
     internal int PendingShaderMerges
@@ -649,9 +659,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             // A page with a read in flight waits for it: two tickets of one page could land out of order.
             if (accepted.Exists(span => span.Address < page + pageBytes && page < span.Address + span.Size) || ShaderMergePending(page) ||
-                FindOwner(page, pageBytes) is not { } buffer || _storeDiff.CopyShadow(page) is not { } begin)
+                FindOwner(page, pageBytes) is not { } buffer || _storeDiff.CopyShadow(page, out var shadow) is not { } begin)
                 continue;
-            (pages ??= []).Add(new ShaderByteMerge(buffer, page, begin));
+            (pages ??= []).Add(new ShaderByteMerge(buffer, page, shadow!, begin));
         }
 
         if (pages is null)
@@ -690,7 +700,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 {
                     var merge = pages[piece];
                     if (!ReferenceEquals(FindOwner(merge.Page, StoreDiffUploads.PageBytes), merge.Buffer)) return;
-                    _storeDiff.MergeShaderBytes(merge.Page, merge.Begin, bytes, _backing.TryWriteBacking);
+                    _storeDiff.MergeShaderBytes(merge.Page, merge.Shadow, merge.Begin, bytes, _backing.TryWriteBacking);
                     BumpGpuModifiedVersion(merge.Page, StoreDiffUploads.PageBytes);
                 });
                 foreach (var merge in pages)
@@ -705,7 +715,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // The bindings whose report is still to be read: the newest one per range, in tick order.
     private readonly List<(GuestSpan Range, ulong Tick)> _reports = [];
 
-    internal void ForgetReadBack(ulong address, ulong size) => _readBack.Remove(address, size);
+    private void ForgetReadBack(ulong address, ulong size) => _readBack.Remove(address, size);
 
     // For a written binding: whether its bytes can stay in _readBack until the program's report names the pages it stored to.
     private bool AwaitReport(ulong address, ulong size, bool reportsPages)
@@ -4173,6 +4183,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
+        NoteBufferDiffers(guestAddress, size);
         return true;
     }
 

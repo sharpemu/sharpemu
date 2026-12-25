@@ -422,7 +422,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         buffer.NoteGpuWrite(offset, info.Data.Size);
-        _bufferCache.ForgetReadBack(info.Data.Address, info.Data.Size);
+        _bufferCache.NoteBufferDiffers(info.Data.Address, info.Data.Size);
         association.MarkBufferHoldsGpuContents();
         association.StencilPublishedSequence = depth.GpuWriteSequence;
         NoteBytesChangedUnderOtherImages(association, association.Description.Data.Address, association.Description.Data.Size);
@@ -1017,7 +1017,7 @@ public sealed unsafe partial class GuestImageCache
 
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
         buffer.NoteGpuWrite(bufferOffset, copySize);
-        _bufferCache.ForgetReadBack(image.Description.Data.Address, copySize);
+        _bufferCache.NoteBufferDiffers(image.Description.Data.Address, copySize);
         image.MarkBufferHoldsGpuContents();
         NoteBytesChangedUnderOtherImages(image, info.Data.Address, copySize);
         return true;

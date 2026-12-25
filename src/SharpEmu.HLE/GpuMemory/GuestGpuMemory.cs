@@ -820,7 +820,10 @@ public sealed class GuestGpuMemory : IDisposable
             }
 
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterBuffers))
+            {
                 _ = Buffers?.MarkCpuWrite(address, size);
+                Buffers?.NoteUnmapped(address, size);
+            }
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterImages))
             {
                 if (Images is { } images)
