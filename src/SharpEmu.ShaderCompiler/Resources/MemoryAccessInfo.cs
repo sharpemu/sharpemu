@@ -106,6 +106,7 @@ public sealed class MemoryAccessInfo
     public bool IndexEnabled { get; init; }
     public bool OffsetEnabled { get; init; }
     public bool PlanningOnly { get; set; }
+    internal bool ReadAfterWrite { get; set; }
     // A FLAT access whose address derives from an LDS/scratch aperture. Set by the
     // device-address planner; such an access is routed per lane like the hardware
     // and has no device-address range of its own.

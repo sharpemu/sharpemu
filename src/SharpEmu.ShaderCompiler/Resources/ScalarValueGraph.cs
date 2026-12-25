@@ -7,7 +7,7 @@ using SharpEmu.ShaderCompiler.Ir;
 namespace SharpEmu.ShaderCompiler.Resources;
 
 // The graph values one memory access reads its descriptor from: the handles, the read
-// node of a scalar load, and the uniform vector offset of a global access.
+// node of a scalar load, and the uniform vector offset of a global or the scalar offset of a buffer access.
 // Active is the EXEC mask the access runs under: a lane outside it performs no access,
 // so a lane-masked register write under the same mask contributes only its new value.
 public sealed record MemoryAccessBinding(ScalarValue? Handle, ScalarValue? SamplerHandle, ScalarValue? Read, ScalarValue? Offset = null,
