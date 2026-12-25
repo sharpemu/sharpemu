@@ -147,6 +147,59 @@ public sealed class PendingGuestPublicationTests
         Assert.False(pending.TryOverlayLabels(0, 0x1000, new byte[4], out _, out _));
     }
 
+    // A held write lands right behind the newest of what its queue follows and what is still to land in its range. A label of the queue itself
+    // counts once the queue has read it.
+    [Fact]
+    public void AHeldWriteLandsWithTheNewestPublicationItFollows()
+    {
+        var pending = new PendingGuestPublications();
+        var label = pending.AddAfterPending(1, 0x1000, 4, requireCompletion: true)!;
+        var dump = pending.Add(2, 0x2000, 8);
+        var own = pending.AddAfterPending(0, 0x3000, 4, requireCompletion: true)!;
+        pending.Register(own, 1);
+        var landed = new List<string>();
+        PendingGuestPublications.Entry Hold(string name, ulong address, PendingGuestPublications.Entry after)
+        {
+            var write = pending.AddWrite(0, address, 4, new byte[4], after);
+            void Land() => pending.Publish(write, () => landed.Add(name));
+            if (!pending.TryLandAfter(write, Land)) Land();
+            return write;
+        }
+
+        var first = Hold("behind the label", 0x5000, label);
+        Hold("behind the store over the dump", 0x6000, Hold("over the dump", 0x2004, first));
+        Assert.False(pending.QueueFollows(0, own.Ordinal));
+        Assert.Same(own, pending.LastRecorded(0));
+        pending.Publish(label, () => landed.Add("label"));
+        Hold("late", 0x7000, first);
+        Assert.True(pending.TryOverlayLabels(0, 0x3000, new byte[4], out _, out var foreign));
+        Assert.Null(foreign);
+        Hold("behind the own label", 0x8000, first);
+        pending.Publish(dump, () => landed.Add("dump"));
+        pending.Publish(own, () => landed.Add("own label"));
+        Assert.Equal(["label", "behind the label", "late", "dump", "over the dump", "behind the store over the dump", "own label", "behind the own label"], landed);
+        Assert.False(pending.HasQueue(0));
+    }
+
+    // Another queue makes both halves of a value. The newer half lands first, with an older label that its queue follows, so the reader follows the other.
+    [Fact]
+    public void AReaderFollowsTheForeignHalfThatLandsLast()
+    {
+        var pending = new PendingGuestPublications { ForwardHeldWrites = true };
+        var older = pending.AddAfterPending(0, 0x2000, 4, 1, requireCompletion: true)!;
+        var high = pending.AddAfterPending(1, 0x1004, 4, 7, requireCompletion: true)!;
+        pending.AddWrite(1, 0x1000, 4, [5, 0, 0, 0], older);
+        var bytes = new byte[8];
+        Assert.True(pending.TryOverlayLabels(0, 0x1000, bytes, out var covered, out var foreign));
+        Assert.Equal((0xFF, 0x7_0000_0005UL), (covered, BitConverter.ToUInt64(bytes)));
+        Assert.Same(high, foreign);
+
+        var last = pending.AddWrite(1, 0x3000, 4, new byte[4], high);
+        pending.AddWrite(1, 0x3004, 4, new byte[4], older);
+        Assert.True(pending.TryOverlayHeldWrites(0, 0x3000, bytes, out _, out foreign));
+        Assert.Same(last, foreign);
+    }
+
     [Fact]
     public void PageIndexFindsEntryAcrossPagesUntilPublished()
     {

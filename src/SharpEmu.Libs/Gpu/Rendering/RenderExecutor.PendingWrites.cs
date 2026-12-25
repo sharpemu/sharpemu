@@ -252,6 +252,12 @@ public sealed partial class RenderExecutor
         {
             CollectRange(0, 1, PendingWriteKind.Unplaced, into);
         }
+
+        // The ranges leave out the stores through descriptors that the program finds at run time.
+        if (program.WritesDeviceAddresses)
+        {
+            CollectRange(0, 1, PendingWriteKind.Unreported, into);
+        }
     }
 
     internal static bool TryGetImageData(ShaderProgramInfo program, ImageResource image, uint[] words, int imageIndex, out GuestSpan data)

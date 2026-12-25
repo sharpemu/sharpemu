@@ -187,6 +187,7 @@ public static partial class AgcExports
         private readonly SubmittedGpuState _gpuState;
         private SubmittedDcbState? _current;
         private int _currentQueueId;
+        internal int QueueId => _currentQueueId;
         internal bool PostingGraphics => _currentQueueId == 0;
         private readonly ShaderPipelineCache? _pipelines;
         private readonly RenderExecutor? _executor;

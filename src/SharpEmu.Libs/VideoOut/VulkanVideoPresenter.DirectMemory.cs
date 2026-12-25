@@ -198,8 +198,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _guestBacking.TryResolveBackingAlias(address, CleanReadPageBytes, out alias) && alias != 0;
         }
 
-        internal bool TryReadDirectRange(ulong address, Span<byte> destination) =>
-            !HasPendingMemoryPublication(address, (ulong)destination.Length) && ReadResidentBytesOnCommandThread(address, destination, clean: false, wait: false);
+        internal bool TryReadDirectRange(ulong address, Span<byte> destination) => TryPeekResidentGuestBytes(address, destination);
 
         public void NoteDirectSubmission() => _directMemory?.NoteSubmission();
 

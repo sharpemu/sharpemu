@@ -6,8 +6,10 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -135,6 +137,56 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         Assert.Equal(ExpectedWord(0.75f, 0.75f, clear: false, 1f), Word(words, 1, 1));
         Assert.Equal(Stale, Word(words, 8, 0));
         presenter.Harness.Shutdown();
+    }
+
+    // A copy out of the words is a read of them, also one that lands behind another queue's label.
+    [Theory]
+    [InlineData(4u, false)]
+    [InlineData((uint)HtileBytes, false)]
+    [InlineData(4u, true)]
+    [InlineData((uint)HtileBytes, true)]
+    public void ACopy_OutOfTheHtileOfAWrittenDepthTarget_TakesWordsFromTheDepth(uint size, bool held)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth);
+        var tile = HtileAddressing.TileOffset(3, 0, 0, Width, Height);
+        var label = harness.MapBacked(0x20000, ReadWrite);
+        var (source, target) = (htile + (size == 4 ? tile : 0), label + 0x10000);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var graphics = presenter.GetField<CommandStreamQueue>("_commandStream").GetInterpreter(0);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            using var cutter = new ShortSliceTests.Cutter(presenter);
+            cutter.BindToPresenter();
+            try
+            {
+                cutter.AsProducer(() =>
+                {
+                    if (held)
+                    {
+                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                        Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                    }
+
+                    graphics.TransferData(0, 3, 0, target, 3, 0, source, size, 0, 0, 0);
+                });
+                cutter.Run();
+            }
+            finally
+            {
+                presenter.SetField("_commandThread", null!);
+                harness.Scheduler.Finish();
+            }
+        });
+
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(target, size));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), BitConverter.ToUInt32(harness.ReadBacking(target + (size == 4 ? 0 : tile), 4)));
+        harness.Shutdown();
     }
 
     // The surface is found with its stencil plane before anything reads the words of the depth-only bind: they come from the

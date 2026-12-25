@@ -96,22 +96,40 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             deferred = true;
             value = size == 8 ? BinaryPrimitives.ReadUInt64LittleEndian(bytes) : BinaryPrimitives.ReadUInt32LittleEndian(bytes);
-            if (newestForeign is not null)
-            {
-                KeepOrderAfterForeignLabel(queueId, newestForeign.Ordinal);
-                var windows = _crossQueueWindows ??= new();
-                if (!windows.TryGetValue(queueId, out var current) || current.Completed || current.Ordinal < newestForeign.Ordinal)
-                    windows[queueId] = newestForeign;
-            }
+            if (newestForeign is not null) FollowForeign(queueId, newestForeign);
             return true;
         }
 
-        // The newest foreign label each queue passed a wait on; its writes follow that label until it publishes.
+        // The newest foreign label or store each queue has read; its writes follow that one until it publishes.
         // Accessed on the command thread only.
         private Dictionary<int, PendingGuestPublications.Entry>? _crossQueueWindows;
 
+        private void FollowForeign(int queueId, PendingGuestPublications.Entry foreign)
+        {
+            KeepOrderAfterForeignLabel(queueId, foreign.LandingOrdinal);
+            Follow(queueId, foreign);
+        }
+
+        private void Follow(int queueId, PendingGuestPublications.Entry entry)
+        {
+            // What a held-back write lands with: a transfer can be through on the card before that.
+            entry = entry.LandsWith ?? entry;
+            var windows = _crossQueueWindows ??= new();
+            if (!windows.TryGetValue(queueId, out var current) || current.Completed || current.LandingOrdinal < entry.LandingOrdinal)
+                windows[queueId] = entry;
+        }
+
         private bool InCrossQueueOrderWindow(int queueId) =>
             _crossQueueWindows is { } windows && windows.TryGetValue(queueId, out var entry) && !entry.Completed;
+
+        // What the queue stores next follows a held-back write too.
+        private PendingGuestPublications.Entry HoldWrite(int queueId, ulong address, ulong size, byte[]? payload = null)
+        {
+            SettleFlipDecision(-1, address, size);
+            var entry = _guestPublications.AddWrite(queueId, address, size, payload, _crossQueueWindows?.GetValueOrDefault(queueId));
+            Follow(queueId, entry);
+            return entry;
+        }
 
         private bool InAnyCrossQueueOrderWindow()
         {
@@ -144,14 +162,92 @@ internal static unsafe partial class VulkanVideoPresenter
             return InCrossQueueOrderWindow(queueId);
         }
 
+        // The place of the command thread's next transfer among the publications, when it follows another queue's label.
+        private PendingGuestPublications.Entry? _heldTransfer;
+
+        // The queue goes on, and HoldTransfer keeps the order: behind another queue's label, and behind a store that has not landed at
+        // the target yet.
+        public bool MustHoldTransfer(int queueId, ulong destination, ulong size)
+        {
+            if (!OnCommandThread) return MustHoldForCrossQueueOrder(queueId);
+            _heldTransfer = size != 0 && (InCrossQueueOrderWindow(queueId) || HasPendingMemoryPublication(destination, size)) ? HoldWrite(queueId, destination, size) : null;
+            return false;
+        }
+
+        // The stream reads the bytes of held-back transfers up to this size before the render thread gets to them.
+        private const ulong MaxForwardedBytes = 1 << 16;
+
+        private bool TryTakePayload(PendingGuestPublications.Entry held, ulong source, uint? fill)
+        {
+            var bytes = new byte[held.Size];
+            if (fill is { } value) System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(bytes.AsSpan()).Fill(value);
+            else if (!(OnCommandThread ? TryPeekResidentGuestBytes(source, bytes) : TryReadGuest(source, bytes))) return false;
+            held.Payload = bytes;
+            return true;
+        }
+
+        // Holds the transfer back like the queue's own writes when the host would complete it. What the GPU copies is seen no earlier
+        // than its submission completes, and a fill of surface metadata takes effect in stream order: both run at once.
+        private bool HoldTransfer(PendingGuestPublications.Entry? held, bool onGpu, ulong source, uint? fill = null)
+        {
+            if (held is null) return false;
+            if (onGpu || GpuOwns(held.Address) || GpuOwns(source) || _imageCache.HasStaleHtile(source, held.Size) ||
+                _imageCache.MayOverlapMetadata(held.Address, held.Size))
+            {
+                PublishGuestEntry(held, static () => { });
+                return false;
+            }
+
+            if (held.Payload is null && !TryTakePayload(held, source, fill))
+                throw SubmissionScheduler.Fatal($"Cannot read the source of a held-back copy: address=0x{source:X16} size=0x{held.Size:X}.");
+            RecordDeferredWrite(held, held.Payload!);
+            return true;
+
+            bool GpuOwns(ulong address) => _bufferCache.HasGpuDirtyBytes(address, held.Size) || _imageCache.QueryRegion(address, held.Size).GpuImageBytes;
+        }
+
+        // What the stream reads from a range under held-back writes: the bytes they land over those of memory, or the source of a
+        // transfer that the render thread has not got to yet. Refused when something behind them may have written the range.
+        private bool TryReadHeldWrite(ulong address, Span<byte> destination)
+        {
+            if (!OnCommandThread) return false;
+            var (size, thread) = ((ulong)destination.Length, _commandThread!);
+            bool memory, known;
+            long since, landed;
+            PendingGuestPublications.Entry? foreign;
+            do
+            {
+                landed = _guestPublications.Landed;
+                // Where a transfer is queued or the GPU owns bytes, the held-back writes have to give all of them.
+                memory = !thread.HasPendingRange(address, size) && !HasDirtyCommandBytes(address, size);
+                if (memory && !thread.ReadOverlay(address, destination)) return false;
+                known = _guestPublications.TryOverlayHeldWrites(_translation.QueueId, address, destination, out since, out foreign);
+            } while (landed != _guestPublications.Landed);
+
+            if (!known)
+            {
+                if (_guestPublications.NewestHeldWrite(address, size) is not { Payload: null } transfer || !TryReadKnownWrite(address, destination)) return false;
+                foreign = transfer.Queue != _translation.QueueId ? transfer : null;
+            }
+            else if ((since == 0 && !memory) || HasQueuedWriteAfter(address, size, since) || _translation.PendingWrites?.HasUnplacedAfter(since) == true ||
+                ((since == 0 || thread.Executed >= since) && HasDirtyCommandBytes(address, size))) return false;
+
+            if (foreign is not null) FollowForeign(_translation.QueueId, foreign);
+            return true;
+        }
+
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
             if (!InCrossQueueOrderWindow(queueId)) return false;
             var payload = source.ToArray();
-            var entry = _guestPublications.AddWrite(queueId, address, (ulong)source.Length, payload);
+            var entry = HoldWrite(queueId, address, (ulong)source.Length, payload);
             try
             {
-                if (OnCommandThread) _commandThread!.Post(() => RecordDeferredWrite(entry, payload));
+                if (OnCommandThread)
+                {
+                    entry.Sequence = _commandThread!.NextSequence;
+                    _commandThread.Post(() => RecordDeferredWrite(entry, payload));
+                }
                 else RecordDeferredWrite(entry, payload);
             }
             catch (Exception exception)
@@ -162,19 +258,19 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // Queued after the ordering entry, so the scheduler publishes it after the foreign label.
+        // Lands together with the foreign label it follows, so nothing the queue stores later lands first.
         private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload)
         {
+            void Land() => PublishGuestEntry(entry, () =>
+            {
+                if (!TryWritePublication(entry.Address, payload))
+                    throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
+            });
+
             try
             {
-                var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
-                {
-                    if (!TryWritePublication(entry.Address, payload))
-                        throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
-                }), _guestPublications.PredecessorTick(entry));
-                _guestPublications.Register(entry, tick);
-                if (tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
-                if (_scheduler.IsTickKnownComplete(tick)) _scheduler.RunCompletedOperations();
+                if (_guestPublications.TryLandAfter(entry, Land)) NoteStreamWrite(entry.Address, entry.Size);
+                else Land();
             }
             catch (Exception exception)
             {

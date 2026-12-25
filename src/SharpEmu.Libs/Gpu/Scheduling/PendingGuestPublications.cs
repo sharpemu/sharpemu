@@ -19,6 +19,13 @@ internal sealed class PendingGuestPublications
         // they take a deferred label, and keep their order after it (ForwardHeldWrites).
         internal bool HeldWrite;
         internal byte[]? Payload;
+        // The publication a held-back write lands with (none: at its place in the stream), and the writes that land with this one.
+        internal Entry? After;
+        internal List<Action>? Landings;
+        internal Entry? LandsWith => HeldWrite ? After : this;
+        internal long LandingOrdinal => LandsWith?.Ordinal ?? 0;
+        // The place of the write among the items of the command thread.
+        internal long Sequence;
         internal ulong Value;
         // A dump with a GPU slot can be copied into a reading buffer instead of waited for.
         internal long GpuSlot = -1;
@@ -27,6 +34,13 @@ internal sealed class PendingGuestPublications
         internal uint DumpMask;
         internal uint DumpStride;
         internal LinkedListNode<Entry>? Node;
+
+        // Lays the payload over bytes read at the address.
+        internal void CopyTo(ulong address, Span<byte> bytes)
+        {
+            var (first, end) = (Math.Max(address, Address), Math.Min(address + (ulong)bytes.Length, Address + Size));
+            if (first < end) Payload.AsSpan((int)(first - Address), (int)(end - first)).CopyTo(bytes[(int)(first - address)..]);
+        }
     }
 
     private readonly object _gate = new();
@@ -38,6 +52,8 @@ internal sealed class PendingGuestPublications
     private readonly Dictionary<int, int> _queueEntries = new();
     private readonly Dictionary<int, ulong> _queueTicks = new();
     private readonly Dictionary<int, long> _queueNewest = new();
+    // The newest of its own labels that each queue has read. What the queue stores from then on lands no earlier.
+    private readonly Dictionary<int, Entry> _ownRead = new();
     private long _nextOrdinal;
 
     internal long Ordinal => Interlocked.Read(ref _nextOrdinal);
@@ -48,7 +64,8 @@ internal sealed class PendingGuestPublications
         entry.Node = _entries.AddLast(entry);
         entry.Ordinal = _nextOrdinal + 1;
         _queueEntries[entry.Queue] = _queueEntries.GetValueOrDefault(entry.Queue) + 1;
-        _queueNewest[entry.Queue] = entry.Ordinal;
+        // A held-back write lands earlier than its place among the entries.
+        if (!entry.HeldWrite) _queueNewest[entry.Queue] = entry.Ordinal;
         Index(entry, 1);
         // A worker that sees this ordinal must also see the new range in the overlap filters.
         Volatile.Write(ref _nextOrdinal, entry.Ordinal);
@@ -70,6 +87,8 @@ internal sealed class PendingGuestPublications
     private readonly Stack<List<Entry>> _sparePages = new();
     private readonly List<Entry> _found = new();
     private int _pendingDumps;
+    // Held-back writes are few; they are read without the lock.
+    private volatile Entry[] _heldWrites = [];
     // Counts the dumps added and removed.
     private long _dumpVersion;
     private volatile Exception? _failure;
@@ -136,6 +155,7 @@ internal sealed class PendingGuestPublications
         if (entry.DeferredLabel) return;
         Interlocked.Add(ref _pendingDumps, delta);
         Interlocked.Increment(ref _dumpVersion);
+        if (entry.HeldWrite) _heldWrites = delta > 0 ? [.. _heldWrites, entry] : Array.FindAll(_heldWrites, held => !ReferenceEquals(held, entry));
     }
 
     internal bool HasPendingDumps => Volatile.Read(ref _pendingDumps) != 0;
@@ -231,7 +251,10 @@ internal sealed class PendingGuestPublications
     internal bool TryOverlayLabels(ulong address, Span<byte> bytes, out int coveredMask) =>
         TryOverlayLabels(-1, address, bytes, out coveredMask, out _);
 
-    // newestForeign is the newest used label of another queue; the reader must keep its order after it.
+    // A held-back write lands with an older publication, so the newer of two can land first.
+    private static Entry LastToLand(Entry? last, Entry entry) => last?.LandingOrdinal > entry.LandingOrdinal ? last : entry;
+
+    // newestForeign is the used label of another queue that lands last; the reader must keep its order after it.
     internal bool TryOverlayLabels(int readerQueue, ulong address, Span<byte> bytes, out int coveredMask,
         out Entry? newestForeign)
     {
@@ -253,7 +276,7 @@ internal sealed class PendingGuestPublications
                         return false;
                     }
 
-                    if (entry.Queue != readerQueue) newestForeign = entry;
+                    if (entry.Queue != readerQueue) newestForeign = LastToLand(newestForeign, entry);
                     var heldFirst = Math.Max(address, entry.Address);
                     var heldLast = Math.Min(address + size, entry.Address + entry.Size);
                     for (var byteAddress = heldFirst; byteAddress < heldLast; byteAddress++)
@@ -266,7 +289,8 @@ internal sealed class PendingGuestPublications
                     continue;
                 }
 
-                if (readerQueue >= 0 && entry.Queue != readerQueue) newestForeign = entry;
+                if (entry.Queue != readerQueue) newestForeign = LastToLand(newestForeign, entry);
+                else if (!(_ownRead.GetValueOrDefault(readerQueue)?.Ordinal > entry.Ordinal)) _ownRead[readerQueue] = entry;
                 var first = Math.Max(address, entry.Address);
                 var last = Math.Min(address + size, entry.Address + entry.Size);
                 for (var byteAddress = first; byteAddress < last; byteAddress++)
@@ -313,16 +337,69 @@ internal sealed class PendingGuestPublications
 
     internal bool ForwardHeldWrites { get; set; } = DefaultForwardHeldWrites;
 
-    internal Entry AddWrite(int queue, ulong address, ulong size, byte[]? payload = null)
+    // It lands together with the newest of what the queue follows or has read, and what is still to land in its range.
+    internal Entry AddWrite(int queue, ulong address, ulong size, byte[]? payload = null, Entry? after = null)
     {
         if (size == 0 || address > ulong.MaxValue - size)
             throw new ArgumentOutOfRangeException(nameof(size));
         lock (_gate)
         {
             ThrowIfFailed();
-            var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload };
+            after = after is { Completed: false } ? after.LandsWith : null;
+            if (_ownRead.GetValueOrDefault(queue) is { Completed: false } own && !(after?.Ordinal > own.Ordinal)) after = own;
+            foreach (var pending in FindOverlaps(address, size))
+                if (pending.LandsWith is { Completed: false } first && !(after?.Ordinal > first.Ordinal)) after = first;
+            var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload, After = after };
             Track(entry);
             return entry;
+        }
+    }
+
+    // False when the publication the write follows has landed: then it lands at its place in the stream.
+    internal bool TryLandAfter(Entry entry, Action landing)
+    {
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            if (entry.After is not { Completed: false } first) return false;
+            (first.Landings ??= new()).Add(landing);
+            Register(entry, first.Tick);
+            return true;
+        }
+    }
+
+    private long _landed;
+    // Moves when a publication has landed: who finds it moved between memory and the pending writes reads both again.
+    internal long Landed => Volatile.Read(ref _landed);
+
+    // Lays the held-back writes over bytes read from memory, in their order. False when bytes that are not known are pending there.
+    // since: the place in the stream of the newest write that covers all of the range, 0 without one.
+    internal bool TryOverlayHeldWrites(int readerQueue, ulong address, Span<byte> bytes, out long since, out Entry? newestForeign)
+    {
+        (since, newestForeign) = (0, null);
+        var size = (ulong)bytes.Length;
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            foreach (var entry in FindOverlaps(address, size))
+            {
+                if (entry.Payload is null) return false;
+                if (entry.Queue != readerQueue) newestForeign = LastToLand(newestForeign, entry);
+                if (entry.Address <= address && address + size <= entry.Address + entry.Size) since = entry.Sequence;
+                entry.CopyTo(address, bytes);
+            }
+        }
+
+        return true;
+    }
+
+    // The newest entry over the range, when it is a held-back write that covers all of it.
+    internal Entry? NewestHeldWrite(ulong address, ulong size)
+    {
+        lock (_gate)
+        {
+            return FindOverlaps(address, size) is [.., { HeldWrite: true } newest] && newest.Address <= address &&
+                address + size <= newest.Address + newest.Size ? newest : null;
         }
     }
 
@@ -368,9 +445,10 @@ internal sealed class PendingGuestPublications
         lock (_gate)
         {
             ThrowIfFailed();
-            for (var node = _entries.Last; node is not null; node = node.Previous)
-                if (node.Value.Queue == queue && node.Value.Registered) return node.Value;
-            return null;
+            Entry? last = null;
+            foreach (var entry in _entries)
+                if (entry.Queue == queue && entry.Registered) last = LastToLand(last, entry);
+            return last;
         }
     }
 
@@ -415,6 +493,7 @@ internal sealed class PendingGuestPublications
     {
         lock (_gate)
             foreach (var entry in entries) RetireLocked(entry);
+        foreach (var entry in entries) entry.Landings?.ForEach(static landing => landing());
     }
 
     private void RetireLocked(Entry entry)
@@ -431,6 +510,7 @@ internal sealed class PendingGuestPublications
             }
         }
         entry.Completed = true;
+        Volatile.Write(ref _landed, _landed + 1);
     }
 
     // Diagnostic only: names the newest unpublished entry that a wait covers.
@@ -445,6 +525,7 @@ internal sealed class PendingGuestPublications
         {
             write();
             lock (_gate) RetireLocked(entry);
+            entry.Landings?.ForEach(static landing => landing());
         }
         catch (Exception exception)
         {
@@ -466,6 +547,7 @@ internal sealed class PendingGuestPublications
             Array.Clear(_regionFilter);
             Volatile.Write(ref _rangedEntries, 0);
             _entriesByPage.Clear();
+            _heldWrites = [];
             Volatile.Write(ref _pendingDumps, 0);
             Interlocked.Increment(ref _dumpVersion);
         }

@@ -78,7 +78,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _worker ? throw Serial("indirect counts", resumable: true) : _bufferCache.TryReadBehindGpuWork(address, destination);
 
         public bool MayHoldGpuWrites(ulong address, ulong size) =>
-            _presenter._translation.PendingWrites is { HasUnplaced: true } ||
+            _presenter._translation.PendingWrites is { HasUnplacedUntilRecorded: true } ||
             ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size) || _bufferCache.MayHoldShaderStores(address, size);
 
         public bool HasUnreportedStores => _bufferCache.HasUnreportedStores;

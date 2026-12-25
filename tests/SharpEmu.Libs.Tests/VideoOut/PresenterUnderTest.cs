@@ -88,6 +88,7 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_nullDescriptorEnabled", vulkan.SupportsNullDescriptor);
         SetField("_scheduler", Harness.Scheduler);
         SetField("_guestPublications", new PendingGuestPublications());
+        SetField("_renderReadBuffer", new byte[256]);
         Harness.Cache.CompleteGuestPublications = (address, size, access) =>
             InvokeMethod("CompleteOverlappingPublications", address, size, access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 access == GuestBufferCache.PublicationAccess.OverlaidRead);

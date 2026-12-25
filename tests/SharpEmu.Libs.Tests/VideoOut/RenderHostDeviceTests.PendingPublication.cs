@@ -3,6 +3,8 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -305,6 +307,94 @@ public sealed unsafe partial class RenderHostDeviceTests
         {
             GuestGpuMemoryHook.Attach(previous);
         }
+        harness.Shutdown();
+    }
+
+    // The card has run a held-back transfer in a recording that is still open. What the queue, or another one that has read its bytes, stores or releases behind it
+    // lands with the label they follow, and a processor that has seen it must not read the bytes from before.
+    [Theory]
+    [InlineData("a copy", false)]
+    [InlineData("a copy", true)]
+    [InlineData("a large copy", false)]
+    [InlineData("a large copy", true)]
+    [InlineData("a fill", false)]
+    [InlineData("a fill, read by a third queue", false)]
+    public void WhatAHeldTransferWritesIsClosedBeforeTheNextLands(string ahead, bool label)
+    {
+        if (!Ready() || !OperatingSystem.IsWindows()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        harness.Cache.DefersGpuWriteProtection = true;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var (source, foreign, flag) = (address + 0x18000, address + 0x30000, address + 0x34000);
+        // The card owns the source of a small copy. The bytes of a large one are the processor's.
+        var (copies, large) = (ahead.EndsWith("copy"), ahead == "a large copy");
+        var size = large ? 0x11000u : 0x1000u;
+        harness.Write(source, [8, 0, 0, 0]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false);
+                if (!large) _ = harness.Cache.ObtainBuffer(source, 0x1000, isWritten: true);
+                using var cutter = new ShortSliceTests.Cutter(presenter);
+                cutter.BindToPresenter();
+                // The card is not done before the test says so.
+                void Done(bool done) => typeof(SubmissionScheduler).GetField("_publishingMemory", PresenterUnderTest.InstanceMembers)!.SetValue(harness.Scheduler, !done);
+                void Stream(Action packets)
+                {
+                    cutter.AsProducer(packets);
+                    cutter.Run();
+                }
+
+                try
+                {
+                    Stream(() => Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, foreign, 7, WaitForGpu: true))));
+                    var sent = harness.Scheduler.CurrentTick;
+                    harness.Scheduler.Flush();
+                    Done(false);
+                    if (!copies) _ = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: true);
+                    var third = ahead.EndsWith("third queue");
+                    Stream(() =>
+                    {
+                        Assert.True(host.TryReadDeferredLabel(0, foreign, 4, out _, out _));
+                        Assert.False(host.MustHoldTransfer(0, address, size));
+                        if (copies) host.CopyBuffer(address, source, size, destinationIsGds: false, sourceIsGds: false);
+                        else host.FillBuffer(address, 0x1000, 5, isGds: false);
+                        if (!third) return;
+                        Assert.True(host.TryReadDeferredLabel(1, address, 4, out _, out var read));
+                        Assert.Equal(5UL, read);
+                    });
+                    Stream(() => Assert.True(label ? host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, flag, 6, WaitForGpu: false))
+                        : host.TryDeferOrderedWrite(third ? 1 : 0, flag, BitConverter.GetBytes(6))));
+                    Assert.Equal(0u, BitConverter.ToUInt32(harness.ReadBacking(flag, 4)));
+                    Done(true);
+                    harness.Scheduler.Wait(sent);
+                    harness.Scheduler.RunCompletedOperations();
+                    Assert.Equal((7u, 6u), (BitConverter.ToUInt32(harness.ReadBacking(foreign, 4)), BitConverter.ToUInt32(harness.ReadBacking(flag, 4))));
+                    Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
+                    if (!copies) return;
+                    harness.Cache.TrySynchronizeCpuRead(address, 4);
+                    Assert.Equal([8, 0, 0, 0], harness.ReadBacking(address, 4));
+                }
+                finally
+                {
+                    Done(true);
+                    presenter.SetField("_commandThread", null!);
+                    harness.Scheduler.Finish();
+                }
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+
         harness.Shutdown();
     }
 }

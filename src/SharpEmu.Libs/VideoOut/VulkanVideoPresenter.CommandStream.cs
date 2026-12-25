@@ -797,7 +797,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (presenter.OnResolveWorker)
                     return presenter.ReadOnResolveWorker(virtualAddress, destination);
                 if (presenter.HasPendingMemoryPublication(virtualAddress, (ulong)destination.Length))
+                {
+                    if (presenter.TryReadHeldWrite(virtualAddress, destination)) return true;
                     presenter.CompleteOverlappingPublications(virtualAddress, (ulong)destination.Length);
+                }
                 return presenter.OnCommandThread
                     ? presenter._commandThread!.ReadOverlay(virtualAddress, destination)
                     : inner.TryRead(virtualAddress, destination);
@@ -986,7 +989,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var size = (ulong)destination.Length;
             if (HasPendingMemoryPublication(address, size))
             {
-                return ReadOnRenderThread(address, destination, operand: false, source, publication: true);
+                return TryReadHeldWrite(address, destination) || ReadOnRenderThread(address, destination, operand: false, source, publication: true);
             }
 
             if (IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
@@ -1002,14 +1005,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var thread = _commandThread!;
-            if (thread.TryReadShadow(address, destination, out var shadowSequence, out var shadowSource) &&
-                !NewerPendingWrite(address, size, shadowSequence) && !thread.HasPendingRangeAfter(address, size, shadowSequence))
-            {
-                Diagnostics.CommandThreadTally.NoteShadowRead((int)shadowSource);
-                return true;
-            }
-
-            if (thread.TryReadQueuedStore(address, destination)) return true;
+            if (TryReadKnownWrite(address, destination) || thread.TryReadQueuedStore(address, destination)) return true;
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
             if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size) &&
@@ -1024,6 +1020,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             NoteCleanReadPage(address, size);
+            return true;
+        }
+
+        // The bytes of a queued write that are known, unless something queued behind it writes the range too.
+        private bool TryReadKnownWrite(ulong address, Span<byte> destination)
+        {
+            var size = (ulong)destination.Length;
+            if (!_commandThread!.TryReadShadow(address, destination, out var sequence, out var source) || HasQueuedWriteAfter(address, size, sequence)) return false;
+            Diagnostics.CommandThreadTally.NoteShadowRead((int)source);
             return true;
         }
 
@@ -1058,8 +1063,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private bool NewerPendingWrite(ulong address, ulong size, long afterSequence) =>
-            _translation.PendingWrites is { } pending && pending.TryGetPending(address, size, out var sequence) && sequence > afterSequence;
+        private bool HasQueuedWriteAfter(ulong address, ulong size, long afterSequence) =>
+            (_translation.PendingWrites is { } pending && pending.TryGetPending(address, size, out var sequence) && sequence > afterSequence) ||
+            _commandThread!.HasPendingRangeAfter(address, size, afterSequence);
 
         private bool IsPendingOnCommandThread(ulong address, ulong size) =>
             (_translation.PendingWrites is { } pending && pending.TryGetPending(address, size, out _)) || _commandThread!.HasShadow(address, size);
@@ -1311,18 +1317,27 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (OnCommandThread)
             {
+                (var held, _heldTransfer) = (_heldTransfer, null);
+                var aligned = ((address | size) & 3) == 0;
+                if (held is not null && aligned && size <= MaxForwardedBytes) TryTakePayload(held, address, value);
                 uint[]? words = null;
-                if (!isGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((address | size) & 3) == 0)
+                if (!isGds && size != 0 && size <= CommandThread.SmallTransferBytes && aligned)
                 {
                     words = new uint[size / sizeof(uint)];
                     Array.Fill(words, value);
-                    if (SmallFillsAsStores && KernelWritePolicy.TryPost(this, address, words) == SharpEmu.Libs.Gpu.Pipelines.KernelWriteRefusal.None)
+                    if (held is null && SmallFillsAsStores && KernelWritePolicy.TryPost(this, address, words) == SharpEmu.Libs.Gpu.Pipelines.KernelWriteRefusal.None)
                     {
                         return;
                     }
                 }
 
-                var sequence = _commandThread!.PostRange(() => FillBuffer(address, size, value, isGds), address, isGds ? 0 : size, CommandThread.RangeKind.Fill);
+                var sequence = _commandThread!.PostRange(() =>
+                {
+                    if (HoldTransfer(held, onGpu: !aligned, address, value)) return;
+                    FillBuffer(address, size, value, isGds);
+                    if (held is not null) _bufferCache.ApplyPendingGpuProtections();
+                }, address, isGds ? 0 : size, CommandThread.RangeKind.Fill);
+                if (held is not null) held.Sequence = sequence;
                 if (words is not null)
                 {
                     _commandThread.NoteKnownWrite(new SharpEmu.Libs.Gpu.Rendering.KnownGpuWrite(address, words, words.Length), sequence, CommandThread.ShadowSource.Fill);
@@ -1343,7 +1358,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (OnCommandThread)
             {
                 uint[]? words = null;
-                if (!destinationIsGds && !sourceIsGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((destination | size) & 3) == 0)
+                // The words of an HTile are generated when the render thread gets to the copy, so nothing stands in for them before.
+                var known = !sourceIsGds && !_imageCache.OverlapsRegisteredHtile(source, size);
+                if (known && !destinationIsGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((destination | size) & 3) == 0)
                 {
                     var settled = new uint[size / sizeof(uint)];
                     if (TryReadSettledSource(source, System.Runtime.InteropServices.MemoryMarshal.AsBytes(settled.AsSpan())))
@@ -1352,13 +1369,27 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
-                var sequence = _commandThread!.PostRange(() => CopyBuffer(destination, source, size, destinationIsGds, sourceIsGds), destination, destinationIsGds ? 0 : size, CommandThread.RangeKind.Copy);
+                (var held, _heldTransfer) = (_heldTransfer, null);
+                if (held is not null && known)
+                {
+                    if (size <= MaxForwardedBytes) TryTakePayload(held, source, null);
+                    else if (TryCopyOnGpu(held, destination, source, size)) return;
+                }
+
+                var sequence = _commandThread!.PostRange(() =>
+                {
+                    if (HoldTransfer(held, onGpu: sourceIsGds, source)) return;
+                    CopyBuffer(destination, source, size, destinationIsGds, sourceIsGds);
+                    // What the queue stores next can land before this recording is submitted, and the processor then reads the target.
+                    if (held is not null) _bufferCache.ApplyPendingGpuProtections();
+                }, destination, destinationIsGds ? 0 : size, CommandThread.RangeKind.Copy);
+                if (held is not null) held.Sequence = sequence;
                 if (words is not null)
                 {
                     _commandThread.NoteKnownWrite(new SharpEmu.Libs.Gpu.Rendering.KnownGpuWrite(destination, words, words.Length), sequence, CommandThread.ShadowSource.Copy);
                     Diagnostics.CommandThreadTally.NoteSmallTransfer(copy: true);
                 }
-                else if (!destinationIsGds && !sourceIsGds)
+                else if (known && !destinationIsGds)
                 {
                     // Until the render thread gets to the copy, its target reads as its source.
                     _commandThread.NoteDeviceCopy(destination, source, size, sequence);
@@ -1373,16 +1404,20 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.CopyBuffer(destination, source, size, destinationIsGds, sourceIsGds);
         }
 
-        public bool TryCopyOnGpu(ulong destination, ulong source, ulong size)
+        // A large copy that is held back runs on the card and is through before what it follows has landed. Its target is closed to the processor until the card is done.
+        private bool TryCopyOnGpu(PendingGuestPublications.Entry held, ulong destination, ulong source, ulong size)
         {
-            if (!OnCommandThread || destination == 0 || source == 0 || size > ulong.MaxValue - destination || size > ulong.MaxValue - source ||
-                (source < destination + size && destination < source + size) || !IsPlainMemory(destination, size)) return false;
-            _commandThread!.PostRange(() =>
+            if (destination == 0 || source == 0 || size > ulong.MaxValue - destination || size > ulong.MaxValue - source ||
+                (source < destination + size && destination < source + size) || !IsPlainMemory(destination, size) || HasPendingMemoryPublication(source, size)) return false;
+            held.Sequence = _commandThread!.PostRange(() =>
             {
+                HoldTransfer(held, onGpu: true, source);
                 using var transferScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemoryTransfer);
                 EnsureBatchedGuestCommands();
                 _bufferCache.CopyBuffer(destination, source, size, dstGds: false, srcGds: false, onGpu: true);
+                _bufferCache.ApplyPendingGpuProtections();
             }, destination, size, CommandThread.RangeKind.Copy);
+            _commandThread.NoteDeviceCopy(destination, source, size, held.Sequence);
             return true;
         }
 

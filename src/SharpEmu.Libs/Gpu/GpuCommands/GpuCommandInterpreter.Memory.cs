@@ -113,8 +113,6 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    private const uint MaximumHeldFillBytes = 64;
-
     // Selectors 0 and 3 are memory, 1 is GDS, 2 is immediate data (source) or nowhere (destination).
     internal void TransferData(
         uint engine,
@@ -169,11 +167,9 @@ public sealed partial class GpuCommandInterpreter
 
         // A forwarded wait can pass before its foreign label publishes. The buffer cache may
         // implement this transfer with CPU reads/writes, even when its ranges do not overlap
-        // the label. Keep the packet pending until that queue-order dependency completes, unless
-        // it can be held back as a store or run on the GPU in stream order.
-        if (_host.MustHoldForCrossQueueOrder(QueueId))
+        // the label. The transfer runs after that queue-order dependency completes.
+        if (_host.MustHoldTransfer(QueueId, destination, destinationIsGds ? 0 : byteCount))
         {
-            if (!destinationIsGds && TryTransferInOrderWindow(destination, sourceSelect, sourceOrImmediate, byteCount)) return;
             Suspend();
             return;
         }
@@ -196,22 +192,6 @@ public sealed partial class GpuCommandInterpreter
         }
 
         _host.CopyBuffer(destination, sourceOrImmediate, byteCount, destinationIsGds, sourceIsGds);
-    }
-
-    private bool TryTransferInOrderWindow(ulong destination, uint sourceSelect, ulong sourceOrImmediate, uint byteCount)
-    {
-        if (sourceSelect == 2)
-        {
-            if (byteCount > MaximumHeldFillBytes || ((destination | byteCount) & 3) != 0 || !_host.IsPlainMemory(destination, byteCount)) return false;
-            Span<uint> words = stackalloc uint[(int)(byteCount / sizeof(uint))];
-            words.Fill((uint)sourceOrImmediate);
-            WriteBytes(destination, MemoryMarshal.AsBytes(words));
-            return true;
-        }
-
-        if (sourceSelect is not (0 or 3) || !_host.TryCopyOnGpu(destination, sourceOrImmediate, byteCount)) return false;
-        _host.IndirectArgumentWrites?.Invalidate(destination, byteCount);
-        return true;
     }
 
     private static bool TryDecodeGds(uint selector, out bool isGds)

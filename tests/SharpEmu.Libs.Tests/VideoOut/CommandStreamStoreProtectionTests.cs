@@ -92,6 +92,8 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL)!);
         translation.PendingWrites.Release(1);
         Assert.False(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
+        translation.PendingWrites.Mark(0, 1, 2, PendingWriteKind.Unreported);
+        Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL, VulkanVideoPresenter.RenderReadSource.Memory)!);
         var thread = NewCommandThread(presenter);
         presenter.SetField("_commandThread", thread);
 

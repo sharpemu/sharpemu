@@ -380,6 +380,13 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.CleanGuestRead);
             word = 0;
             if (OnResolveWorker) _resolveWorker!.Reads.BeginRead(address, sizeof(uint), clean: true);
+            Span<byte> bytes = stackalloc byte[sizeof(uint)];
+            if (HasPendingMemoryPublication(address, sizeof(uint)) && TryReadHeldWrite(address, bytes))
+            {
+                word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+                return true;
+            }
+
             if (ResourceMaterializer.SpeculativeReadRefused || !CompletePendingPublicationsForResourceRead(address, sizeof(uint))) return false;
             if (!_guestMemory.CanRead(address, sizeof(uint)))
             {
@@ -417,7 +424,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            Span<byte> bytes = stackalloc byte[sizeof(uint)];
             if (!(OnCommandThread ? _commandThread!.ReadOverlay(address, bytes) : _guestMemory.TryRead(address, bytes)))
             {
                 return false;
@@ -680,8 +686,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (HasPendingMemoryPublication(address, sizeof(uint)))
             {
-                publication = true;
-                return true;
+                return publication = _guestPublications.NewestHeldWrite(address, sizeof(uint)) is null;
             }
 
             // A page with no GPU-written page and no publication over it: no word of it makes a round trip.
@@ -738,8 +743,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             CommandReadCounts[0].Increment();
             var size = (ulong)destination.Length;
-            if (wait)
+            if (wait && HasPendingMemoryPublication(address, size))
             {
+                if (TryReadHeldWrite(address, destination)) return true;
                 CompletePendingPublicationsForResourceRead(address, size);
             }
 
@@ -760,14 +766,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var thread = _commandThread!;
-            if (!clean && thread.TryReadShadow(address, destination, out var shadowSequence, out var shadowSource) &&
-                !NewerPendingWrite(address, size, shadowSequence) && !thread.HasPendingRangeAfter(address, size, shadowSequence))
-            {
-                Diagnostics.CommandThreadTally.NoteShadowRead((int)shadowSource);
-                return true;
-            }
-
-            if (!clean && thread.TryReadQueuedStore(address, destination)) return true;
+            if (!clean && (TryReadKnownWrite(address, destination) || thread.TryReadQueuedStore(address, destination))) return true;
             if (wait)
             {
                 thread.WaitForPendingRange(address, size);
@@ -794,7 +793,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (HasPendingMemoryPublication(address, (ulong)destination.Length))
             {
-                return false;
+                return TryReadHeldWrite(address, destination);
             }
 
             if (OnResolveWorker)
