@@ -173,6 +173,31 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
     }
 
     [Fact]
+    public void APartialTailKeepsWorkAfterTheFlushForTheNextRecording()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter, workers: 1);
+            cutter.Call(() => { });
+            for (var i = 0; i < 6; i++) cutter.Add(i);
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            for (var i = 7; i < 27; i++) cutter.Add(i);
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            for (var i = 28; i < 32; i++) cutter.Add(i);
+            Assert.Equal(28, Assert.Single(cutter.Cut()).Count);
+            for (var i = 32; i < 36; i++) cutter.Add(i);
+            cutter.Call(() => { });
+            Assert.Equal([28, 8], cutter.Cut().Select(slice => slice.Count));
+            Assert.Equal(1, cutter.Run(1));
+            Assert.Equal(7, cutter.Run(1));
+            Assert.Equal(30, cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 36).Select(i => i is 6 or 27 ? -1 : i), cutter.Executed);
+        });
+    }
+
+    [Fact]
     public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;

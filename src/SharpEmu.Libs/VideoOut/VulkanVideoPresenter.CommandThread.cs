@@ -6,6 +6,7 @@ namespace SharpEmu.Libs.VideoOut;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -1198,6 +1199,7 @@ internal static partial class VulkanVideoPresenter
                         return FinishBatch(ran);
                     }
 
+                    var unfinished = TakeUnfinishedGroup(_cutting);
                     if (_presenter.SlicesEnabled && _cutting.Deferred >= 2 * RestChunkItems)
                     {
                         SplitTail();
@@ -1209,6 +1211,7 @@ internal static partial class VulkanVideoPresenter
                         Presenter.NoteTail(_producerState);
                     }
 
+                    _cutting = unfinished;
                     continue;
                 }
 
@@ -1307,10 +1310,12 @@ internal static partial class VulkanVideoPresenter
                             continue;
                         }
 
+                        var unfinished = TakeUnfinishedGroup(cutting);
                         CloseSlice();
+                        _cutting = unfinished;
                         if (split)
                         {
-                            _partnerSize = target - half;
+                            _partnerSize = target - half + (unfinished?.Deferred ?? 0);
                         }
                         slicesAhead++;
                     }
@@ -1343,8 +1348,25 @@ internal static partial class VulkanVideoPresenter
             if (slicesAhead < workers && _unitHead < _units.Count &&
                 _cutting?.Deferred is >= RestChunkItems and < 2 * RestChunkItems)
             {
+                var unfinished = TakeUnfinishedGroup(_cutting);
                 CloseSlice();
+                _cutting = unfinished;
             }
+        }
+
+        // End a recording at a guest flush without moving a store or leaving a short prefix.
+        private static RenderSlice? TakeUnfinishedGroup(RenderSlice slice)
+        {
+            var items = slice.Items;
+            var distance = Math.Min(MinimumSliceItems, slice.Deferred - MinimumSliceItems);
+            if (distance <= 0) return null;
+            var last = items.FindLastIndex(items.Count - 1, distance + 1, static item => item.Kind == Kind.Write || item.Work is AgcExports.GlobalBarrierWork);
+            if (last < 0 || last == items.Count - 1 || items[last].Work is null) return null;
+
+            var tail = new RenderSlice();
+            for (var i = last + 1; i < items.Count; i++) tail.Items.Add(items[i]);
+            items.RemoveRange(last + 1, tail.Items.Count);
+            return tail;
         }
 
         private bool RefillDraining()
@@ -1413,18 +1435,19 @@ internal static partial class VulkanVideoPresenter
             _partnerSize = 0;
             var tail = _cutting!;
             _cutting = null;
-            var chunks = (tail.Items.Count + RestChunkItems - 1) / RestChunkItems;
-            var start = 0;
-            for (var chunk = 0; chunk < chunks; chunk++)
+            QueueChunks(tail.Items, 0, _units.Count, origin: 1);
+        }
+
+        // The smallest balanced chunk has 16 items. Moving either end by four still leaves a full worker group.
+        private static int CutNearFlush(List<Item> items, int target)
+        {
+            var distance = Math.Min(RestInlineItems / 2, items.Count - target - MinimumSliceItems);
+            for (var step = 0; step <= distance; step++)
             {
-                var end = (int)((long)tail.Items.Count * (chunk + 1) / chunks);
-                var part = new RenderSlice { Origin = 1 };
-                part.Items.AddRange(tail.Items.GetRange(start, end - start));
-                _units.Add(new Unit { Slice = part });
-                _queuedSlices++;
-                _presenter.DispatchSlice(part, urgent: true);
-                start = end;
+                if (items[target - step - 1].Work is AgcExports.GlobalBarrierWork) return target - step;
+                if (items[target + step - 1].Work is AgcExports.GlobalBarrierWork) return target + step;
             }
+            return target;
         }
 
         private RenderSlice CloseSlice()
@@ -1435,7 +1458,7 @@ internal static partial class VulkanVideoPresenter
             _units.Add(new Unit { Slice = slice });
             var items = slice.Items;
             var kept = items.Count;
-            while (items[kept - 1].Kind != Kind.Deferred)
+            while (items[kept - 1].Work is null)
             {
                 kept--;
             }
@@ -1573,7 +1596,7 @@ internal static partial class VulkanVideoPresenter
                 var stolenInline = slice.Items.Count;
                 if (SplitStolenSlices && _presenter.SlicesEnabled && stolenInline >= RestInlineItems + MinimumSliceItems)
                 {
-                    stolenInline = RestInlineItems;
+                    stolenInline = CutNearFlush(slice.Items, RestInlineItems);
                     QueueRestChunks(slice, stolenInline);
                 }
 
@@ -1697,7 +1720,7 @@ internal static partial class VulkanVideoPresenter
             var inline = slice.Items.Count;
             if (_presenter.SlicesEnabled && remaining >= RestInlineItems + MinimumSliceItems)
             {
-                inline = slice.Resume + RestInlineItems;
+                inline = CutNearFlush(slice.Items, slice.Resume + RestInlineItems);
                 QueueRestChunks(slice, inline);
             }
 
@@ -1770,45 +1793,34 @@ internal static partial class VulkanVideoPresenter
 
         private void QueueRestChunksAfter(RenderSlice slice, int unit)
         {
-            var trailer = _units[unit].Item;
-            _units[unit].Item = null;
-            var from = slice.Resume;
-            var chunks = (slice.Items.Count - from + RestChunkItems - 1) / RestChunkItems;
-            var start = from;
-            for (var chunk = 0; chunk < chunks; chunk++)
+            if (_units[unit].Item is { } trailer)
             {
-                var end = from + (int)((long)(slice.Items.Count - from) * (chunk + 1) / chunks);
-                var rest = new RenderSlice { Origin = 2 };
-                rest.Items.AddRange(slice.Items.GetRange(start, end - start));
-                _units.Insert(unit + 1 + chunk, new Unit { Slice = rest });
-                _queuedSlices++;
-                _presenter.DispatchSlice(rest, urgent: true);
-                Presenter.NoteRestChunk(rest.Items.Count);
-                start = end;
+                _units[unit].Item = null;
+                _units.Insert(unit + 1, new Unit { Item = trailer });
             }
-
-            if (trailer is not null)
-            {
-                _units.Insert(unit + 1 + chunks, new Unit { Item = trailer });
-            }
-
-            slice.RestQueued = true;
+            QueueRestChunks(slice, slice.Resume, unit + 1);
         }
 
-        private void QueueRestChunks(RenderSlice slice, int inline)
+        private void QueueRestChunks(RenderSlice slice, int first, int? position = null)
         {
             slice.RestQueued = true;
-            var chunks = (slice.Items.Count - inline + RestChunkItems - 1) / RestChunkItems;
-            var start = inline;
+            QueueChunks(slice.Items, first, position ?? _unitHead, origin: 2);
+        }
+
+        private void QueueChunks(List<Item> items, int first, int position, int origin)
+        {
+            var length = items.Count - first;
+            var chunks = (length + RestChunkItems - 1) / RestChunkItems;
+            var start = first;
             for (var chunk = 0; chunk < chunks; chunk++)
             {
-                var end = inline + (int)((long)(slice.Items.Count - inline) * (chunk + 1) / chunks);
-                var rest = new RenderSlice { Origin = 2 };
-                rest.Items.AddRange(slice.Items.GetRange(start, end - start));
-                _units.Insert(_unitHead + chunk, new Unit { Slice = rest });
+                var end = chunk + 1 == chunks ? items.Count : CutNearFlush(items, first + length * (chunk + 1) / chunks);
+                var part = new RenderSlice { Origin = origin };
+                part.Items.AddRange(CollectionsMarshal.AsSpan(items)[start..end]);
+                _units.Insert(position + chunk, new Unit { Slice = part });
                 _queuedSlices++;
-                _presenter.DispatchSlice(rest, urgent: true);
-                Presenter.NoteRestChunk(rest.Items.Count);
+                _presenter.DispatchSlice(part, urgent: true);
+                if (origin == 2) Presenter.NoteRestChunk(part.Items.Count);
                 start = end;
             }
         }
