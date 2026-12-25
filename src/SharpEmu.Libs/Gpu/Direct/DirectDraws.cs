@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -25,6 +26,30 @@ internal sealed class DirectStage(DirectTable table, ShaderStageResources source
     internal readonly int WordOffset = wordOffset;
     internal int UserDataOffset => WordOffset + Table.WordCount;
     internal int EndOffset => WordOffset + Table.WordCount + UserDataWords;
+    private readonly int[] _sampledTextures = SampledTexturesOf(table, source.Program, wordOffset);
+
+    private static int[] SampledTexturesOf(DirectTable table, ShaderProgramInfo program, int wordOffset)
+    {
+        var textures = new List<int>();
+        for (var index = 0; index < table.ImageCount && index < program.Images.Length; index++)
+        {
+            var source = table.BufferCount + index;
+            if (program.Images[index].Class == Rendering.ImageResourceClass.Sampled && table.SourceOffsets[source + 1] - table.SourceOffsets[source] == 8)
+                textures.Add(wordOffset + table.SourceOffsets[source]);
+        }
+
+        return textures.ToArray();
+    }
+
+    internal unsafe void NoteSampledTextures(uint* words, MipStatistics statistics)
+    {
+        foreach (var offset in _sampledTextures)
+        {
+            var texture = words + offset;
+            if ((texture[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0 && (texture[0] | (texture[1] & 0xFF)) != 0)
+                statistics.NoteSampled(texture[6]);
+        }
+    }
 }
 
 internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndeclared, bool pixelUndeclared)
