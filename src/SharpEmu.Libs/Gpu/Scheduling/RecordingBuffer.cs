@@ -396,7 +396,6 @@ public sealed class RecordingBuffer
     }
 
     // The next recording emits the full dependency before its first device access.
-    // Keep the host-read barrier at the end of this recording.
     internal void FoldTailRequest(RecordingBuffer next)
     {
         if (_hasPendingBarrier && _pendingBarrier == FullMemoryBarrier && !_hasDeferredBarrier &&

@@ -424,22 +424,24 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
 
         if (trailing.Length == 1 && ReferenceEquals(trailing[0].Owner, this) &&
-            _device is Vulkan.VulkanTickDevice { CommandProfile: null } vk &&
+            _device is Vulkan.VulkanTickDevice vk &&
             MemoryBarrierRecorder is not null && MemoryBarrierRecorder == vk.RepeatableBarrierRecorder)
         {
             _command.FoldTailRequest(trailing[0]);
         }
 
+        // The dependency before the timeline signal of the batch covers the host reads of this recording too.
+        var hostRead = _device is not Vulkan.VulkanTickDevice;
         // A barrier-only prologue can use an immutable simultaneous-use primary.
         // The current recording stays open and has not issued any native commands.
         nint barrierBuffer = 0;
         if ((_submitted is null || SubmissionCallbackOnlyRetiresResources) &&
-            _device is Vulkan.VulkanTickDevice { CommandProfile: null } device &&
+            _device is Vulkan.VulkanTickDevice device &&
             _command.TryGetBarrierOnlyRecording(out var barrier))
         {
-            barrierBuffer = device.GetBarrierBuffer(barrier, true, MemoryBarrierRecorder);
+            barrierBuffer = device.GetBarrierBuffer(barrier, hostRead, MemoryBarrierRecorder);
         }
-        if (barrierBuffer == 0) _command.End();
+        if (barrierBuffer == 0) _command.End(hostRead);
         ulong tick;
         lock (_operationLock)
         {
@@ -462,6 +464,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
 
         _deferredBuffers.Add(barrierBuffer != 0 ? barrierBuffer : _command.Buffer);
+        _hostReadTail |= !hostRead;
         foreach (var recording in trailing)
         {
             _deferredBuffers.Add(recording.Buffer);
@@ -938,9 +941,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     public void EndRecording(RecordingBuffer buffer) => buffer.End();
 
     // Only the presenter hands its slices back, through FlushDeferred or Submit, which put a shared
-    // host-read barrier before each timeline signal. A profiled device keeps one per recording.
-    internal void EndSliceRecording(RecordingBuffer buffer) =>
-        buffer.End(hostRead: _device is not Vulkan.VulkanTickDevice { CommandProfile: null });
+    // host-read barrier before each timeline signal.
+    internal void EndSliceRecording(RecordingBuffer buffer) => buffer.End(hostRead: _device is not Vulkan.VulkanTickDevice);
 
     public void EndDiscardedRecording(RecordingBuffer buffer) => buffer.EndDiscarded();
 

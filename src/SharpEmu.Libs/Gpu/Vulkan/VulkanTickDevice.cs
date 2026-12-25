@@ -71,7 +71,8 @@ internal sealed unsafe class VulkanCommandPool : IGpuCommandBufferSource, IDispo
             Flags = usage,
         };
         VulkanTickDevice.RequireSuccess(_vk.BeginCommandBuffer(new CommandBuffer(buffer), &beginInfo), "vkBeginCommandBuffer(scheduler)");
-        _profile?.BeginBuffer(new CommandBuffer(buffer));
+        // The profile reads the timestamps of a buffer back once, after its one submission.
+        if (usage == CommandBufferUsageFlags.OneTimeSubmitBit) _profile?.BeginBuffer(new CommandBuffer(buffer));
     }
 
     public void EndBuffer(nint buffer, bool hostRead)
@@ -111,9 +112,9 @@ internal sealed unsafe class VulkanTickDevice : IGpuTickDevice
 
     internal nint GetBarrierBuffer(MemoryBarrierRequest? memory, bool hostRead, Action<nint, MemoryBarrierRequest>? recorder)
     {
-        // The presenter opts in only its stateless global memory barrier. Timestamp queries,
-        // arbitrary recorder callbacks and unbounded new barrier combinations use ordinary recording.
-        if (CommandProfile is not null || (memory.HasValue && (recorder is null || recorder != RepeatableBarrierRecorder))) return 0;
+        // The presenter opts in only its stateless global memory barrier. Arbitrary recorder
+        // callbacks and unbounded new barrier combinations use ordinary recording.
+        if (memory.HasValue && (recorder is null || recorder != RepeatableBarrierRecorder)) return 0;
         var key = (memory, hostRead);
         if (_barrierBuffers.TryGetValue(key, out var buffer)) return buffer;
         if (_barrierBuffers.Count == 16) return 0;
