@@ -174,7 +174,12 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        if (!destinationIsGds) _host.IndirectArgumentWrites?.Invalidate(destination, byteCount);
+        if (!destinationIsGds)
+        {
+            _host.IndirectArgumentWrites?.Invalidate(destination, byteCount);
+            Queues?.ForgetStreamStores(destination, byteCount);
+        }
+
         if (sourceSelect == 2)
         {
             _host.FillBuffer(destination, byteCount, (uint)sourceOrImmediate, destinationIsGds);

@@ -434,7 +434,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void PublishGuestEntry(PendingGuestPublications.Entry entry, Action write)
         {
-            try { _guestPublications.Publish(entry, write); }
+            try { _guestPublications.Publish(entry, write); NoteStreamWrite(entry.Address, entry.Size); }
             catch (Exception exception) { FailGuestPublications(exception); throw; }
             finally { WakePublicationConsumers(); }
         }
@@ -442,7 +442,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The command processor already sees deferred label values, so most label publications wake nobody.
         private void PublishDeferredSignal(PendingGuestPublications.Entry entry, bool isFlip, Action write)
         {
-            try { _guestPublications.Publish(entry, write); }
+            try { _guestPublications.Publish(entry, write); NoteStreamWrite(entry.Address, entry.Size); }
             catch (Exception exception) { FailGuestPublications(exception); throw; }
             if (isFlip || Interlocked.Exchange(ref _partialLabelReadBlocked, 0) != 0 || !_guestPublications.HasQueue(entry.Queue))
                 WakePublicationConsumers();

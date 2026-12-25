@@ -399,6 +399,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            if (_commandThread is not null) _bufferCache.NoteOwnStore(address, size);
             // A batch can retire several overlapping regions. Rebuild their union once, before its next query.
             if (_heapSpansDirty)
             {

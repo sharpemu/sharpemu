@@ -169,7 +169,7 @@ public sealed class GpuCommandInterpreterLoopTests
         // The next word of the ring is still unwritten: the stream parks until the guest appends.
         runner.Host.WriteWords(nextChunk + 8, CreateInstanceCountPacket(8));
         Assert.Equal(SubmissionProgress.Blocked, runner.Run());
-        Assert.Equal(8u, runner.Interpreter.InstanceCount);
+        Assert.Equal((8u, 2), (runner.Interpreter.InstanceCount, runner.Host.OrderPoints));
     }
 
     [Fact]

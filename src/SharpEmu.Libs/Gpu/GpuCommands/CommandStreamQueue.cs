@@ -221,6 +221,43 @@ public sealed class CommandStreamQueue
         }
     }
 
+    private const int MaxStreamStores = 1024;
+    // The dwords the stream stored last, each with the time of the guest by then (GuestClock).
+    private readonly Dictionary<ulong, (uint Value, long Time)> _streamStores = [];
+
+    // Called before the store, so that a step the guest takes because it saw the value is a later one.
+    internal void NoteStreamStore(ulong address, ulong value, bool is64Bit)
+    {
+        ForgetStreamStores(address, is64Bit ? 8UL : 4UL);
+        if ((address & 3) != 0) return;
+        if (_streamStores.Count >= MaxStreamStores) _streamStores.Clear();
+        var time = GuestClock.Now;
+        _streamStores[address] = ((uint)value, time);
+        if (is64Bit) _streamStores[address + sizeof(uint)] = ((uint)(value >> 32), time);
+    }
+
+    // Something else was stored there, or a wait found another value.
+    internal void ForgetStreamStores(ulong address, ulong size)
+    {
+        if (size <= 64)
+        {
+            for (var dword = address & ~3UL; dword < address + size; dword += sizeof(uint)) _streamStores.Remove(dword);
+            return;
+        }
+
+        foreach (var dword in _streamStores.Keys)
+            if (dword < address + size && address < dword + sizeof(uint)) _streamStores.Remove(dword);
+    }
+
+    // Whether the stream stored this value after the newest step by which the guest handed over its own stores. The guest orders none of
+    // them against such a label: to use one again, it takes the value back and hands that over before the stream waits for it.
+    internal bool HoldsStreamStore(ulong address, ulong value, bool is64Bit, long handedOver)
+    {
+        return Holds(address, (uint)value) && (!is64Bit || Holds(address + sizeof(uint), (uint)(value >> 32)));
+
+        bool Holds(ulong dword, uint word) => _streamStores.TryGetValue(dword, out var store) && store.Value == word && store.Time >= handedOver;
+    }
+
     private void EnqueueLocked(CommandSubmission submission)
     {
         if (!_accepting)
@@ -234,6 +271,7 @@ public sealed class CommandStreamQueue
         }
 
         submission.AdmissionOrdinal = ++_admissionOrdinal;
+        submission.MadeAt = GuestClock.Step();
         _queues[submission.QueueId].AddLast(submission);
         _submissionCount++;
         if (submission.Kind is not (CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary))
@@ -696,6 +734,7 @@ public sealed class CommandStreamQueue
             processor.ResetCounters();
             processor.SetFlip(default);
             SubmissionsStarted++;
+            _host.NoteGuestOrderPoint(submission.MadeAt);
         }
 
         SlicesRun++;

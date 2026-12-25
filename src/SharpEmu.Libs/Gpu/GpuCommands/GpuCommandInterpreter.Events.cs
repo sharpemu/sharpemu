@@ -252,6 +252,7 @@ public sealed partial class GpuCommandInterpreter
                     Address(payload[3], payload[4]), _displayWaitOrder))
                 {
                     _displayWaitAddress = 0;
+                    _host.NoteGuestOrderPoint(GuestClock.Step());
                     _host.NoteGuestSync();
                 }
                 else Suspend();

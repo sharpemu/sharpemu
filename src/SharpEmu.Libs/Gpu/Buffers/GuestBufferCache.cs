@@ -1828,7 +1828,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public bool Swept;
         public long Epoch = -1;
         public long Registrations = -1;
-        public long Observation = -1;
+        // The time of the sweep (GuestClock): it found every store the guest made before.
+        public long SweptAt = -1;
         public GuestPageTracker.SweepPlan? Plan;
         public bool PlanBuilt;
 
@@ -1843,7 +1844,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Swept = false;
             Epoch = -1;
             Registrations = -1;
-            Observation = -1;
+            SweptAt = -1;
             Plan = null;
             PlanBuilt = false;
         }
@@ -2017,11 +2018,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         else
         {
             TouchDeviceAddressBuffers(spans, state);
+            // An upload can run queued work, and that can store again.
+            for (var index = 0; index < _ownStores.Count; index++) SynchronizeBuffersInRange(_ownStores[index].Address, _ownStores[index].Size);
+            _ownStores.Clear();
 
+            // Taken before anything of guest memory is looked at.
+            var time = GpuCommands.GuestClock.Now;
             var epoch = _tracker.CpuDirtyEpoch;
             var registrations = _registrationGeneration;
             bool NeedsSweep(BdaSweepState previous) => !previous.Swept || registrations != previous.Registrations ||
-                (epoch != previous.Epoch && (!ObservationGated || _observation != previous.Observation));
+                (epoch != previous.Epoch && (!ObservationGated || _guestStores > previous.SweptAt));
 
             var sweep = NeedsSweep(state);
             if (sweep && finite is not null)
@@ -2093,7 +2099,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 state.Swept = true;
                 state.Epoch = epoch;
                 state.Registrations = registrations;
-                state.Observation = _observation;
+                state.SweptAt = time;
                 Interlocked.Increment(ref BdaSweeps);
             }
             else if (epoch != state.Epoch)
@@ -2256,17 +2262,37 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Every registration advances it: a new owner needs its first upload even when no CPU write moved the epoch.
     private long _registrationGeneration;
     private long _observation;
+    private long _guestStores;
     public static long BdaSweeps;
     public static long BdaSweepsSkipped;
     public static long BdaBoundedPreparations;
     public static long BdaTouches;
 
-    // With the command stream on its own thread, guest CPU writes reach the GPU at the stream's
-    // order points (a submission, a label, a write or copy the stream performs); a device-address
-    // sweep between two of them finds nothing a later item may rely on.
+    // With the command stream on its own thread, an item relies on the stores the guest made before the last point it orders them
+    // against (NoteGuestStores) and on those of the stream itself. A device-address sweep taken since that point finds nothing new
+    // of the first, and the pages of the others are known.
     public bool ObservationGated { get; set; }
 
     public void NoteObservation() => _observation++;
+
+    // The items from here on rely on what the guest stored before this time (GuestClock).
+    internal void NoteGuestStores(long before) => _guestStores = Math.Max(_guestStores, before);
+
+    private const int MaxOwnStores = 64;
+    // The pages the stream stored into since the last device-address use.
+    private readonly List<GuestSpan> _ownStores = [];
+
+    internal void NoteOwnStore(ulong address, ulong size)
+    {
+        if (!_tracker.MayHaveCpuDirtyPages(address, size)) return;
+        const ulong mask = TrackerLayout.PageBytes - 1;
+        var pages = new GuestSpan(address & ~mask, ((address & mask) + size + mask) & ~mask);
+        if (_ownStores.Exists(store => pages.Address >= store.Address && pages.End <= store.End)) return;
+        // With too many the next use looks at all of guest memory.
+        if (_ownStores.Count < MaxOwnStores) _ownStores.Add(pages);
+        else NoteGuestStores(GpuCommands.GuestClock.Step());
+    }
+
     private readonly PageCoverage _bufferPages = new();
 
     // The uploads of the running sweep: each one's copies are a run of _sweepCopies, with source

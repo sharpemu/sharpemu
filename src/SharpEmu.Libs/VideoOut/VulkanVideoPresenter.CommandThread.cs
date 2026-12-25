@@ -81,7 +81,7 @@ internal static partial class VulkanVideoPresenter
             public ulong RangeSize;
             public RangeKind Range;
             public long Sequence;
-            // The stream's order points (NoteOrderPoint) when a deferred item was queued.
+            // The item relies on what the guest stored before this time (NoteOrderPoint).
             public long OrderPoint;
             public bool Sync;
             public bool CarryableCall;
@@ -133,7 +133,7 @@ internal static partial class VulkanVideoPresenter
         private readonly Action<AgcExports.DeferredWork> _runDeferred;
         private readonly Func<SliceResult> _runSlice;
         private readonly Thread _thread;
-        // Counted on the stream thread; the render thread has observed guest memory for the order points up to the second.
+        // Times (GuestClock): of the newest point of the guest the stream passed, and of the render thread's last observation.
         private long _orderPoints;
         private long _observedOrderPoints;
         private readonly object _lock = new();
@@ -1911,12 +1911,12 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        // A wait met by a guest label or a rewind made valid: the deferred items queued after it observe guest memory before
-        // they run, or before the prologue of the segment that records them, as an item the stream posts does.
-        public void NoteOrderPoint()
+        // A point the guest got to at this time: the deferred items queued after it observe guest memory before they run, or before
+        // the prologue of the segment that records them, unless the render thread has done so since.
+        public void NoteOrderPoint(long guestTime)
         {
             OrderDispatches();
-            Interlocked.Increment(ref _orderPoints);
+            Volatile.Write(ref _orderPoints, Math.Max(_orderPoints, guestTime));
         }
 
         internal long OrderPoints => Volatile.Read(ref _orderPoints);
@@ -1925,9 +1925,8 @@ internal static partial class VulkanVideoPresenter
         {
             if (orderPoint > _observedOrderPoints)
             {
-                _observedOrderPoints = orderPoint;
-                _presenter.NoteObservation();
-                _presenter.NoteHeapMemoryChanged();
+                _observedOrderPoints = GuestClock.Now;
+                _presenter.ObserveGuestStores(_observedOrderPoints);
             }
         }
 

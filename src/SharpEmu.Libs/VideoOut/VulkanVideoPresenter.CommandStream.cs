@@ -224,17 +224,21 @@ internal static unsafe partial class VulkanVideoPresenter
             _recording?.ForgetTextureSets();
         }
 
-        // A wait met by a guest label or a rewind made valid. With the stream on its own thread, the items queued after it
-        // observe guest memory before they run (CommandThread.NoteOrderPoint); otherwise the stream runs on this thread.
-        public void NoteGuestOrderPoint()
+        // With the stream on its own thread, the items queued after the point observe guest memory before they run
+        // (CommandThread.NoteOrderPoint); otherwise the stream runs on this thread.
+        public void NoteGuestOrderPoint(long guestTime)
         {
-            if (_commandThread is { } thread)
-            {
-                thread.NoteOrderPoint();
-                return;
-            }
+            if (_commandThread is { } thread) thread.NoteOrderPoint(guestTime);
+            else ObserveGuestStores(guestTime);
+        }
 
+        public long NewestGuestOrderPoint => _commandThread?.OrderPoints ?? long.MaxValue;
+
+        // The items from here on see what the guest stored before the given time.
+        internal void ObserveGuestStores(long before)
+        {
             NoteObservation();
+            _bufferCache.NoteGuestStores(before);
             NoteHeapMemoryChanged();
         }
 
@@ -1188,8 +1192,6 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_occlusionQueueId != queueId)
                 _recording?.EndRendering();
             _occlusionQueueId = queueId;
-            // The guest CPU may have written heap records before this submission.
-            NoteHeapMemoryChanged();
             _imageCache.SetMetadataTraceSubmission(queueId, submissionId);
             using var contextScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.QueueContext);
             _activeGuestQueue = new VulkanGuestQueueIdentity(_commandQueueNames[queueId], submissionId);

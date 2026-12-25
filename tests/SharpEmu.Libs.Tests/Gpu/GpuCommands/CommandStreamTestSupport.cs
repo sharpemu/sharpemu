@@ -70,15 +70,21 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return ReadOcclusionSamples is not null;
     }
 
-    // Waits met by guest labels and valid rewinds (NoteGuestOrderPoint), and what each one runs after it counts.
+    // The points of the guest (NoteGuestOrderPoint), the time of the last one, and what each runs after it counts.
     public int OrderPoints { get; private set; }
 
-    public Action? OrderPointRuns { get; set; }
+    public long OrderPointTime { get; private set; }
 
-    public void NoteGuestOrderPoint()
+    public long NewestGuestOrderPoint { get; private set; }
+
+    public Action<long>? OrderPointRuns { get; set; }
+
+    public void NoteGuestOrderPoint(long guestTime)
     {
         OrderPoints++;
-        OrderPointRuns?.Invoke();
+        OrderPointTime = guestTime;
+        NewestGuestOrderPoint = Math.Max(NewestGuestOrderPoint, guestTime);
+        OrderPointRuns?.Invoke(guestTime);
     }
 
     // Passed waits and completion releases (NoteGuestSync).

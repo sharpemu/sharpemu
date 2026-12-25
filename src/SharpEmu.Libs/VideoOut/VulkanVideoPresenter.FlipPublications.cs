@@ -96,6 +96,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _bufferCache.NoteObservation();
                     if (!((ICommandStreamHost)this).Memory.TryWrite(write.Destination, bytes))
                         throw SubmissionScheduler.Fatal($"The command stream cannot write the flip label at 0x{write.Destination:X16}.");
+                    NoteStreamWrite(write.Destination, sizeof(uint));
                     decision.Immediate = true;
                     if (ImageClearTrace.Enabled) TraceGuestWrite("command-write-PublishLabel", write.Destination, sizeof(uint));
                 });

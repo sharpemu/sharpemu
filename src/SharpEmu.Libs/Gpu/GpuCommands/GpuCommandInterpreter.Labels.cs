@@ -301,6 +301,7 @@ public sealed partial class GpuCommandInterpreter
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
         var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
+        Queues?.NoteStreamStore(write.Destination, write.Value, is64Bit);
         if (_host.TryDeferEndOfPipe(QueueId, in completion))
         {
             _lastWriteLength = 0;
@@ -700,6 +701,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        _host.NoteGuestOrderPoint(GuestClock.Step());
         _host.NoteGuestSync();
     }
 }

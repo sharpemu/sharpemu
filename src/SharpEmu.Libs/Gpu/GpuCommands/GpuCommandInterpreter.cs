@@ -470,6 +470,8 @@ public sealed partial class GpuCommandInterpreter
                 return;
             }
 
+            // The guest appends to such a chunk without a submission, after it stored what the packet reads.
+            if (cursor.FollowedChunkAdvance) _host.NoteGuestOrderPoint(GuestClock.Step());
             if (remaining < 2)
             {
                 throw _host.Fatal($"The packet is shorter than two dwords: offset=0x{offset:X5} header=0x{header:X8} address=0x{packetAddress:X16}.");
@@ -1097,6 +1099,12 @@ public sealed partial class GpuCommandInterpreter
     internal void WriteBytes(ulong address, ReadOnlySpan<byte> source, [CallerMemberName] string caller = "")
     {
         _host.IndirectArgumentWrites?.Invalidate(address, (ulong)source.Length);
+        var isLabel = source.Length is sizeof(uint) or sizeof(ulong);
+        var label = !isLabel ? 0 : source.Length == sizeof(uint)
+            ? BinaryPrimitives.ReadUInt32LittleEndian(source)
+            : BinaryPrimitives.ReadUInt64LittleEndian(source);
+        if (isLabel) Queues?.NoteStreamStore(address, label, source.Length == sizeof(ulong));
+        else Queues?.ForgetStreamStores(address, (ulong)source.Length);
         if (_host.TryDeferOrderedWrite(QueueId, address, source))
         {
             _lastWriteLength = 0;
@@ -1107,12 +1115,10 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The command stream cannot write guest memory: address=0x{address:X16} size={source.Length}.");
         }
         _lastWriteLength = 0;
-        if (source.Length is sizeof(uint) or sizeof(ulong))
+        if (isLabel)
         {
             _lastWriteAddress = address;
-            _lastWriteValue = source.Length == sizeof(uint)
-                ? BinaryPrimitives.ReadUInt32LittleEndian(source)
-                : BinaryPrimitives.ReadUInt64LittleEndian(source);
+            _lastWriteValue = label;
             _lastWriteLength = source.Length;
             _lastWritePacket = _packetSerial;
             _lastWriteIsImmediate = null;

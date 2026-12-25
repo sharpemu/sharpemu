@@ -37,6 +37,7 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The atomic address cannot be accessed: address=0x{atomic.Address:X16} size={atomic.ByteCount}.");
         }
 
+        Queues?.ForgetStreamStores(atomic.Address, (ulong)atomic.ByteCount);
         if (atomic.ReturnsData)
         {
             if (!IsComputeQueue && atomic.EngineSelection == 1)
@@ -57,6 +58,7 @@ public sealed partial class GpuCommandInterpreter
             return 8;
         }
 
+        if (atomic.Command == 1) _host.NoteGuestOrderPoint(GuestClock.Step());
         _host.NoteGuestSync();
         return 8;
     }
@@ -108,6 +110,7 @@ public sealed partial class GpuCommandInterpreter
             return 3;
         }
 
+        _host.NoteGuestOrderPoint(GuestClock.Step());
         _host.NoteGuestSync();
         return 3;
     }

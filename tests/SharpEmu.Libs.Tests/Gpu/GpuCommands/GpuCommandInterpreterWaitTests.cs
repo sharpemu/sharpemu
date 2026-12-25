@@ -79,7 +79,8 @@ public sealed class GpuCommandInterpreterWaitTests
     }
 
     // Every packet the guest orders its queues with is told to the host once it passes, so the dispatch chain orders the
-    // dispatches on either side of it; a packet that suspends tells nothing until it passes.
+    // dispatches on either side of it; a packet that suspends tells nothing until it passes. The guest can order its own
+    // stores against the waits among them.
     [Theory]
     [InlineData("release")]
     [InlineData("wait")]
@@ -113,7 +114,7 @@ public sealed class GpuCommandInterpreterWaitTests
             Assert.Equal(SubmissionProgress.Complete, runner.Run());
         }
 
-        Assert.Equal(1, runner.Host.GuestSyncs);
+        Assert.Equal((1, suspends ? 1 : 0), (runner.Host.GuestSyncs, runner.Host.OrderPoints));
     }
 
     private static uint[] Rewind(bool valid) => StreamRunner.Packet(PacketOpcode.Rewind, valid ? 0x8000_0000u : 0u);
@@ -136,6 +137,24 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.Equal(SubmissionProgress.Complete, runner.Run(Rewind(valid: true), CreateInstanceCountPacket(3)));
         Assert.Equal(2, runner.Host.OrderPoints);
 
+        // When the guest made it valid is known where our library wrote the bit, for one pass.
+        const ulong packet = StreamRunner.CommandAddress + 0x7F0;
+        runner.Host.WriteWords(packet, Rewind(valid: true));
+        var before = GuestClock.Now;
+        GpuCommandInterpreter.NoteRewind(packet, valid: true);
+        var after = GuestClock.Step();
+        Assert.Equal(SubmissionProgress.Complete, runner.Interpreter.Process(new PacketCursorStack(), packet, 2));
+        Assert.InRange(runner.Host.OrderPointTime, before + 1, after - 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Interpreter.Process(new PacketCursorStack(), packet, 2));
+        Assert.True(runner.Host.OrderPointTime > after);
+        GpuCommandInterpreter.NoteRewind(packet, valid: true);
+        runner.Host.WriteWords(packet, Rewind(valid: false));
+        Assert.Equal(SubmissionProgress.Blocked, runner.Interpreter.Process(new PacketCursorStack(), packet, 2));
+        after = GuestClock.Step();
+        runner.Host.WriteWords(packet, Rewind(valid: true));
+        Assert.Equal(SubmissionProgress.Complete, runner.Interpreter.Process(new PacketCursorStack(), packet, 2));
+        Assert.True(runner.Host.OrderPointTime > after);
+
         runner.Host.DeferredLabelRead = (int _, ulong _, ulong _, out bool deferred, out ulong value) =>
         {
             deferred = true;
@@ -143,7 +162,7 @@ public sealed class GpuCommandInterpreterWaitTests
             return true;
         };
         Assert.Equal(SubmissionProgress.Complete, runner.Run(Wait32(3, Label, 1, 0xFFFF_FFFF)));
-        Assert.Equal(2, runner.Host.OrderPoints);
+        Assert.Equal(5, runner.Host.OrderPoints);
     }
 
     [Fact]
