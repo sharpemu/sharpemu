@@ -731,7 +731,7 @@ public sealed partial class RenderExecutor
         var draw = new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, arguments.VertexCount, arguments.InstanceCount, arguments.FirstInstance);
         ref var state = ref record.State;
         state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
-        if (!TryResolveDrawTargets(banks, in draw, ref state, record))
+        if (!TryResolveDrawTargets(banks, in draw, ref state, record, indirect: arguments.IndirectArgumentsAddress != 0))
         {
             TraceDrawTargets(banks, "no-targets");
             record.ResetBindings = true;
@@ -740,13 +740,6 @@ public sealed partial class RenderExecutor
         }
 
         record.TargetsResolved = true;
-        if (arguments.IndirectArgumentsAddress != 0 && state.ColorCount == 0 && !state.Depth.HasTarget)
-        {
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments);
-            return;
-        }
-
         if (!ResolveTopology(userConfig, autoDraw: true, out var topology))
         {
             TraceDrawDisposition(banks, in draw, "no-primitive-topology");
@@ -758,10 +751,10 @@ public sealed partial class RenderExecutor
 
         ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
-            (state.Programs.SolidClear is not null || (state.Programs.Available && MayBeMetadataClearQuad(banks, ref state))))
+            (state.Programs.SolidClear is not null || MayBeRetained(in state) || (state.Programs.Available && MayBeMetadataClearQuad(banks, ref state))))
         {
-            // A clear program stands in for the draw only when the draw has something to draw, and a metadata clear
-            // quad is recognized from its count and positions.
+            // A clear program stands in for the draw only when the draw has something to draw, a metadata clear quad is
+            // recognized from its count and positions, and the flip replays a retained draw with the counts it had here.
             Record(record);
             DrawAutoWithCpuArguments(submitId, banks, in arguments);
             return;

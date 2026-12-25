@@ -249,6 +249,11 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         var (_, _, arguments) = Assert.Single(_host.RetainedDraws);
         Assert.True(arguments.Indexed);
         Assert.Equal(6u, arguments.Indexed_.IndexCount);
+
+        _executor.DrawAuto(10, TargetlessBanks(), IndirectAuto(3));
+        Assert.Equal(1, _host.GuestReads);
+        Assert.Equal(3u, Assert.Single(_host.RetainedDraws.Skip(1)).Arguments.Auto.VertexCount);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indirect", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -270,6 +275,11 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+
+        _executor.DrawAuto(2, TargetlessBanks(), IndirectAuto(3));
+        Assert.Equal(0, _host.GuestReads);
+        Assert.Empty(_host.RetainedDraws);
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw_indirect", StringComparison.Ordinal));
     }
 
     [Theory]
