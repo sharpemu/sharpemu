@@ -6,6 +6,7 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Agc;
 
@@ -36,6 +37,8 @@ public static partial class AgcExports
         public ResolvedDispatch? Record;
         // The worker could not resolve the member: the run rolls back to it and the command thread runs it.
         public Gpu.Pipelines.KeptComputeProgram? Kept;
+        // Its full writes are already visible to command reads, so only its stream position waits.
+        public bool Published;
         public bool Refused;
         public bool Cancelled;
         // 1 once the worker no longer touches the member.
@@ -112,7 +115,7 @@ public static partial class AgcExports
         private bool CanRecordDeferredDispatch(DeferredDispatch deferred)
         {
             WaitDone(deferred);
-            return deferred.Cancelled || ValidateDispatchReads(deferred);
+            return deferred.Cancelled || (deferred.Record is not null && ValidateDispatchReads(deferred));
         }
 
         private void RecycleDispatch(DeferredDispatch deferred)
@@ -156,10 +159,10 @@ public static partial class AgcExports
                 return;
             }
 
-            var record = deferred.Record!;
-            if (!ValidateDispatchReads(deferred))
+            var record = deferred.Record;
+            if (record is null || !ValidateDispatchReads(deferred))
             {
-                _pool!.Return(record);
+                if (record is not null) _pool!.Return(record);
                 record = ResolveDispatchOnThisThread(deferred);
             }
 
@@ -180,6 +183,8 @@ public static partial class AgcExports
 
             var record = executor.ResolveDeferredDispatch(deferred.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                 program, serialOnly: true, inputs.IndirectArgumentsAddress, inputs.GpuThreadCounts) ?? throw _host.Fatal("The serial resolve of a deferred dispatch produced no record.");
+            if (deferred.Published && !RenderExecutor.MatchesDispatchWrites(record, deferred.Marks))
+                throw _host.Fatal($"A dispatch changed its published writes: shader=0x{inputs.Compute.Address:X16} sequence={deferred.Sequence}.");
             record.Sequence = deferred.Sequence;
             record.GuestSyncs = deferred.GuestSyncs;
             return record;
@@ -374,8 +379,6 @@ public static partial class AgcExports
                 var index = _issued;
                 item.Kept = kept;
                 item.ArgumentWindow = _owner._executor!.IndirectArguments;
-                item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
-                item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
                 item.SubmitId = site.SubmitId;
                 item.GuestSyncs = _owner._executor!.GuestSyncs;
                 item.Index = index;
@@ -391,14 +394,22 @@ public static partial class AgcExports
                 item.DispatchIndirectArgumentsBase = site.DispatchIndirectArgumentsBase;
                 state.FrameDispatchCount++;
                 item.Sequence = _owner.Sink!.EnqueueDeferred(item, isDraw: false);
-                if (index == 0)
+                item.Published = index == 0 && TryPublish(item);
+                if (!item.Published)
                 {
-                    // No release may pass the run's first member until the run closes (PendingGpuWrites.HoldFrom).
-                    _owner._executor!.PendingWrites.HoldFrom(item.Sequence);
+                    item.WindowGeneration = item.ArgumentWindow?.Generation ?? 0;
+                    item.ArgumentReads = item.ArgumentWindow?.WorkerReads ?? [];
+                    item.Marks.Clear();
+                    if (index == 0)
+                    {
+                        // No release may pass the run's first member until the run closes (PendingGpuWrites.HoldFrom).
+                        _owner._executor!.PendingWrites.HoldFrom(item.Sequence);
+                    }
+
+                    _items[index] = item;
+                    Volatile.Write(ref _issued, index + 1);
                 }
 
-                _items[index] = item;
-                Volatile.Write(ref _issued, index + 1);
                 _queue.Enqueue(item);
                 Interlocked.MemoryBarrier();
                 if (Volatile.Read(ref _parked) > 0)
@@ -407,6 +418,64 @@ public static partial class AgcExports
                 }
 
                 return DeferredIssue.Issued;
+            }
+
+            // Only descriptors fixed by the register snapshot survive a rebind without a rollback point.
+            private bool TryPublish(DeferredDispatch item)
+            {
+                var inputs = item.Inputs;
+                var entry = inputs.Entry!;
+                var plan = entry.Plan;
+                var arguments = inputs.IndirectArgumentsAddress;
+                if (item.ArgumentWindow is null || plan.ResourceBranches.Count != 0 ||
+                    plan.NormalizeBufferDescriptor is not null || plan.Info.Images.Exists(static image => image.Written) ||
+                    plan.DeviceAddressRanges.Any(static range => range.Written)) return false;
+
+                if (arguments == 0)
+                {
+                    if (entry.ConstantFill is not null || entry.BoundedFill is not null || entry.BoundedCopy is not null ||
+                        entry.HtileMaskShader is not null || entry.HtileMaskedFill is not null) return false;
+                }
+                else if (Volatile.Read(ref entry.LastPermutation) is not { } last ||
+                    last.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null) return false;
+
+                var data = inputs.Compute.UserScalars.ValueSpan((int)inputs.Compute.UserScalarCount);
+                Span<uint> words = stackalloc uint[4];
+                foreach (var buffer in plan.Info.Buffers)
+                {
+                    if (!buffer.Written) continue;
+                    if (arguments == 0 && buffer.Formatted) return false;
+                    var source = plan.DescriptorSources[(int)buffer.Source];
+                    if (source is not { DwordCount: 4, Heap: null, CallRecord: null, IndirectImage: null }) return false;
+                    for (var i = 0; i < words.Length; i++)
+                    {
+                        var value = source.Dwords[i];
+                        if (value.IsConstant) words[i] = value.ConstantU32;
+                        else if (value.Kind == ScalarValueKind.UserData && value.UserDataRegister - plan.UserDataBase < data.Length)
+                            words[i] = data[(int)(value.UserDataRegister - plan.UserDataBase)];
+                        else return false;
+                    }
+
+                    var descriptor = BufferDescriptorWords.From(words);
+                    if (descriptor.Type == 0 && descriptor.Address != 0 && descriptor.Footprint() is { } size and not 0)
+                        item.Marks.Add(new(descriptor.Address, size, PendingWriteKind.Buffer));
+                }
+
+                if (arguments != 0 && Overlaps(item.Marks, arguments, 12)) return false;
+                if (item.ArgumentWindow.HasReads)
+                    foreach (var mark in item.Marks)
+                        if (item.ArgumentWindow.Overlaps(mark.Address, mark.Size)) return false;
+
+                var metadata = arguments == 0 && (ulong)inputs.GroupsX * inputs.GroupsY * inputs.GroupsZ > 1 &&
+                    plan.Info.Images.Count == 0 && plan.Info.Samplers.Count == 0;
+                foreach (var mark in item.Marks)
+                {
+                    item.ArgumentWindow.BeforeShaderWrite(mark.Address, mark.Size);
+                    _owner._executor!.PendingWrites.Mark(mark.Address, mark.Size, item.Sequence, mark.Kind);
+                    if (metadata) _owner.Sink!.NoteMetadataWrite(item.Sequence, mark.Address, mark.Size);
+                }
+
+                return true;
             }
 
             public bool NoteTable(ulong address, ulong size)
@@ -528,7 +597,7 @@ public static partial class AgcExports
             {
                 SharpEmu.HLE.Host.HostLaneReservation.ApplyToHostWorkerThread();
                 VideoOut.RenderPhaseProfile.AttachResolveWorker();
-                while (!_stopping)
+                while (!_stopping || !_queue.IsEmpty)
                 {
                     if (!_queue.TryDequeue(out var item))
                     {
@@ -559,6 +628,15 @@ public static partial class AgcExports
             // On a worker, or on the command thread helping at a barrier.
             private void Process(RenderExecutor executor, DeferredDispatch item)
             {
+                if (item.Published)
+                {
+                    Resolve(executor, item);
+                    item.Checked = DeferredDispatchCheck.Holds;
+                    Interlocked.Exchange(ref item.Resolved, 1);
+                    item.Done.Set();
+                    return;
+                }
+
                 if (!Volatile.Read(ref item.Cancelled))
                 {
                     Resolve(executor, item);
@@ -719,6 +797,13 @@ public static partial class AgcExports
 
                     record.Sequence = item.Sequence;
                     record.GuestSyncs = item.GuestSyncs;
+                    if (item.Published)
+                    {
+                        if (RenderExecutor.MatchesDispatchWrites(record, item.Marks)) item.Record = record;
+                        else _owner._pool!.Return(record);
+                        return;
+                    }
+
                     RenderExecutor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
                     // Only the command thread can preserve the operand of a dispatch that overwrites its own counts.

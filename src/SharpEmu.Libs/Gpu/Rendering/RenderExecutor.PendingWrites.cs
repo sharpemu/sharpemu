@@ -129,6 +129,13 @@ public sealed partial class RenderExecutor
         if (record.State.PixelActive) CollectStageWrites(programs.PixelInput.Stage, into);
     }
 
+    internal static bool MatchesDispatchWrites(ResolvedDispatch record, List<PendingMark> published)
+    {
+        var marks = TakeMarkBatch();
+        CollectDispatchWrites(record, marks);
+        return record.Skipped || CollectionsMarshal.AsSpan(marks).SequenceEqual(CollectionsMarshal.AsSpan(published));
+    }
+
     // The marks a dispatch record would make, collected for a deferred dispatch's finalization.
     internal static void CollectDispatchWrites(ResolvedDispatch record, List<PendingMark> into)
     {

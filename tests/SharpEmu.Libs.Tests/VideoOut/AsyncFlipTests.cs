@@ -810,7 +810,9 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     [InlineData(true, 0x8041u)]
     [InlineData(true, 0x8061u)]
     [InlineData(false, 0x8041u, true)]
-    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false)
+    [InlineData(false, 0x8041u, false, true)]
+    [InlineData(true, 0x8061u, false, true)]
+    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false, bool registers = false)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
         using var stream = new FlipStream(fixture.Vulkan!);
@@ -824,11 +826,12 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         var output = header + 0x4000;
         var label = header + 0x8000;
         void Write(ulong address, params uint[] words) => memory.Write(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
-        // Load the output descriptor through s[0:1] and atomically add one.
-        Write(code, 0xF4080100, 0xFA000000, 0x7E000281, 0xE0C80000, 0x80010000, 0xBF810000);
+        // Atomically add one through a descriptor in s[0:3] or loaded through s[0:1].
+        if (registers) Write(code, 0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000);
+        else Write(code, 0xF4080100, 0xFA000000, 0x7E000281, 0xE0C80000, 0x80010000, 0xBF810000);
         Write(header, 0x34333231, 0x18);
         Write(header + 0x20, 0xE0);
-        Write(header + 0x44, 24);
+        Write(header + 0x44, registers ? 16u : 24u);
         Write(header + 0x5C, 2);
         Write(header + 0x100, 0x20C, 0, 0x20D, 0);
         Assert.Equal(0, AgcExports.CreateShader(new CpuContext(memory.Memory, Generation.Gen5) { [CpuRegister.Rsi] = header, [CpuRegister.Rdx] = code }));
@@ -843,19 +846,30 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
             var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
             compute.Address = code;
             compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
-            compute.UserScalarCount = 2;
-            compute.UserScalars.Set(0, (uint)table, UserScalarKind.Unknown);
-            compute.UserScalars.Set(1, (uint)(table >> 32), UserScalarKind.Unknown);
+            var address = registers ? output : table;
+            compute.UserScalarCount = registers ? (byte)4 : (byte)2;
+            compute.UserScalars.Set(0, (uint)address, UserScalarKind.Unknown);
+            compute.UserScalars.Set(1, (uint)(address >> 32), UserScalarKind.Unknown);
+            if (registers) compute.UserScalars.Set(2, 4, UserScalarKind.Unknown);
             var groups = indirect ? 0u : 1u;
             stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
-            compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
+            if (indirect && registers)
+            {
+                var window = stream.Interpreter.IndirectArguments!;
+                window.Fetch(table + 32, 12);
+                Assert.True(window.Overlaps(table + 32, 12));
+            }
+
+            if (registers) compute.UserScalars.Set(2, 64, UserScalarKind.Unknown);
+            else compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
             var runs = stream.Translation.DispatchRuns!;
             var arguments = indirect ? table + 32 : 0;
             Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), groups, groups, groups, initiator, arguments));
             try
             {
-                Assert.True(gate.Paused.Wait(TimeSpan.FromSeconds(3)));
-                Assert.False(stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+                if (!registers) Assert.True(gate.Paused.Wait(TimeSpan.FromSeconds(3)));
+                Assert.Equal(!registers, runs.IsOpen);
+                Assert.Equal(registers, stream.Translation.PendingWrites!.HasPending(output + 60, 4));
             }
             finally { gate.Resume.Set(); }
             Assert.Null(runs.Barrier());
@@ -866,10 +880,10 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
                 // A later writer to the same range must not hide the ordered one.
                 stream.Translation.Dispatch(1, 1, 1, 1, initiator);
             }
-            compute.UserScalars.Set(0, (uint)output + 16, UserScalarKind.Unknown);
+            compute.UserScalars.Set(0, registers ? (uint)next : (uint)output + 16, UserScalarKind.Unknown);
             stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
             if (!ordered) Assert.True(stream.Translation.PendingWrites.HasPending(next + 60, 4));
-            compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
+            compute.UserScalars.Set(0, registers ? (uint)output : (uint)table + 16, UserScalarKind.Unknown);
             if (indirect)
             {
                 Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), 0, 0, 0, initiator, output + 16));
