@@ -82,7 +82,7 @@ internal sealed class SliceHazards
             }
 
             var repeatedWrite = (state.Access & WriteAccess) != 0;
-            if ((state.Access != access || repeatedWrite) && (state.RepeatsAttachmentAccess(access) || state.ReadsAfterRead(access)))
+            if ((state.Access != access || repeatedWrite) && (state.RepeatsAttachmentAccess(access) || state.ReadsAfterRead(access) || state.CoversRead(access, stage)))
             {
                 if (GpuSyncProfile.Enabled)
                 {

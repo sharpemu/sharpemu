@@ -520,7 +520,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Entry = entry,
                 HasPush = hasPushData,
                 PushStages = pushStages,
-                Stores = template.WritesMemory,
+                Stores = template.WritesGuestMemory,
                 Indexed = template.Emission.Indexed,
                 IndexType = template.Index.Type,
                 VertexStreams = variant.VertexStreams,

@@ -964,7 +964,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x400);
         }
 
-        if (record.WritesMemory)
+        if (record.WritesGuestMemory)
         {
             _host.PrepareMemoryWritingDraw();
         }

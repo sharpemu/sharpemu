@@ -502,6 +502,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void ShaderWriteBarrier(PipelineStageFlags sourceStages) => Calls.Add($"write_barrier {sourceStages}");
 
+    public void PrepareMemoryWritingDraw() => Calls.Add("prepare_store");
     public void ShaderWriteHazardBarrier() => Calls.Add("write_hazard_barrier");
 
     public void ShaderAccessBarrier() => Calls.Add("access_barrier");

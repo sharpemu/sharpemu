@@ -312,6 +312,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         _executor.DrawAuto(1, TargetlessBanks(), Auto(3));
 
+        Assert.DoesNotContain("prepare_store", _host.Calls);
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
@@ -329,6 +330,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         _executor.DrawAuto(1, TargetlessBanks(), Auto(3));
 
+        Assert.Contains("prepare_store", _host.Calls);
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));

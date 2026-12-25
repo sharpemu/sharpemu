@@ -35,6 +35,10 @@ public readonly record struct ImageAccessState(PipelineStageFlags Stage, AccessF
     public bool ReadsAfterRead(AccessFlags access) =>
         Layout == ImageLayout.General && OnlyReadsOutsideAttachments(Access) && OnlyReadsOutsideAttachments(access);
 
+    // A sampled attachment can need just the attachment read on the next draw.
+    internal bool CoversRead(AccessFlags access, PipelineStageFlags stage) =>
+        Layout == ImageLayout.General && access != 0 && (Access & WriteAccess) == 0 && (access & ~Access) == 0 && (stage & ~Stage) == 0;
+
     public bool RepeatsAttachmentAccess(AccessFlags access) =>
         Layout == ImageLayout.General && Access == access && access != 0 && (access & ~AttachmentAccess) == 0;
 
