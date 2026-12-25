@@ -140,8 +140,9 @@ public sealed partial class GuestImageCache
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its
-        // allocation to the driver once the last descriptor and GPU use have retired.
-        discardBacking |= image.HeapChanged != null && (_nearBudget || _totalUsedMemory >= _memoryPressureBytes);
+        // allocation to the driver once the last descriptor and GPU use have retired. The size of the cache
+        // stands in for the card's budget where the driver reports none.
+        discardBacking |= image.HeapChanged != null && (_nearBudget || (!_hasBudget && _totalUsedMemory >= _memoryPressureBytes));
         RemoveFromIndex(imageIdentifier);
         if (discardBacking)
             image.DiscardBackingOnRetirement();
