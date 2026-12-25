@@ -1079,6 +1079,13 @@ public sealed unsafe partial class GuestImageCacheTests
         var colorId = harness.Acquire(ref color);
         harness.MarkGpuWritten(colorId);
 
+        var scratch = harness.Worker.Run(() =>
+        {
+            var buffer = harness.Cache.GetTransferRing(GpuBufferUsage.DeviceLocal, guestSize);
+            harness.Vulkan.Vk.CmdFillBuffer(new CommandBuffer(harness.Scheduler.Current.Handle), buffer.Handle, 0, 4, uint.MaxValue);
+            return buffer;
+        });
+        harness.Finish();
         var depth = AsDepthTarget(color, Format.D32Sfloat);
         depth.Description.Resources = new SubresourceCount(1, 4);
         depth.View = depth.View with { LevelCount = 1 };
@@ -1089,6 +1096,8 @@ public sealed unsafe partial class GuestImageCacheTests
         Assert.Equal(2u, native.Backing.MipLevels);
         Assert.Equal(color.Description.Resources, native.Description.Resources);
         Assert.True(native.IsGpuModified);
+        if (harness.Vulkan.DeviceInfo.DepthColorCopySupported)
+            Assert.Equal(Bytes(uint.MaxValue), harness.ReadBufferBytes(scratch, 0, 4));
         _ = harness.Read(layeredAddress, 1);
         Assert.True(harness.Image(depthId).IsGpuModified);
 
