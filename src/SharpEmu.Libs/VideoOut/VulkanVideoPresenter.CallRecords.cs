@@ -31,7 +31,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (sampler.MagnifyFilter < (uint)SamplerFilter.AnisotropicPoint && sampler.MinifyFilter < (uint)SamplerFilter.AnisotropicPoint)
                         modes &= ~(7u << 9);
                     var lod = sampler.MipFilter == (uint)SamplerMipFilter.None ? 0 : words[1] & 0xffffffu;
-                    var filters = sampler.LodBias | sampler.MagnifyFilter << 20 | sampler.MinifyFilter << 22 | sampler.MipFilter << 26;
+                    var filters = words[2] & 0xFFFFFu | sampler.MagnifyFilter << 20 | sampler.MinifyFilter << 22 | sampler.MipFilter << 26;
                     var border = sampler.BorderColorType << 30;
                     if (sampler.BorderColorType == (uint)SamplerBorderColor.FromTable)
                         border |= sampler.BorderColorIndex;
