@@ -12,6 +12,36 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed partial class GuestImageCacheTests
 {
+    // Ranges around the border of a GiB, compared with a list of the events.
+    [Fact]
+    public void LookupEventBlocks_FindEveryLaterEventAndNoneBesideTheirBlocks()
+    {
+        const ulong block = 16 * 1024;
+        var random = new System.Random(7);
+        var blocks = new LookupEventBlocks();
+        var events = new List<(ulong Begin, ulong End)>();
+        (ulong Begin, ulong End) Next()
+        {
+            var begin = (4UL << 30) - 64 * block + (ulong)random.NextInt64((long)(128 * block));
+            return (begin, begin + 1 + (ulong)random.NextInt64((long)(random.Next(8) == 0 ? 90 * block : 3 * block)));
+        }
+
+        for (var generation = 1; generation < 2000; generation++)
+        {
+            var noted = Next();
+            blocks.Note(noted.Begin, noted.End, (ulong)generation);
+            events.Add(noted);
+            var asked = Next();
+            var since = random.Next(generation + 1);
+            Assert.Equal(events.Skip(since).Any(entry => entry.Begin / block <= (asked.End - 1) / block && asked.Begin / block <= (entry.End - 1) / block),
+                blocks.ChangedSince(asked.Begin, asked.End, (ulong)since));
+        }
+
+        blocks.Note(ImagePageOwnerTable.AddressSpaceSize - 1, ImagePageOwnerTable.AddressSpaceSize, 2000);
+        Assert.True(blocks.ChangedSince(0, ImagePageOwnerTable.AddressSpaceSize, 1999));
+        Assert.False(blocks.ChangedSince(0, ImagePageOwnerTable.AddressSpaceSize, 2000));
+    }
+
     [Theory]
     [InlineData(null)]
     [InlineData("00000001,00000002")]
@@ -28,6 +58,11 @@ public sealed partial class GuestImageCacheTests
         var created = Sampled(address);
         created.TraceTextureDescriptor = descriptor;
         Assert.Equal(firstId, harness.Find(ref created));
+        for (var image = 0ul; image < 100; image++)
+        {
+            var elsewhere = Sampled(address + 0x10000 + image * 0x100);
+            harness.Find(ref elsewhere);
+        }
         var baseline = harness.Images.LookupMemoCounters;
 
         var repeated = Sampled(address);
@@ -37,8 +72,12 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(first.View, repeated.View);
 
         var stale = new ResourceSlotIdentifier(firstId.Index, firstId.Generation + 1);
-        harness.Images.AddPageOwner(address, stale);
-        Assert.True(harness.Images.RemovePageOwner(address, stale));
+        for (var change = 0ul; change < 100; change++)
+        {
+            var changed = address + (change << 30);
+            harness.Images.AddPageOwner(changed, stale);
+            Assert.True(harness.Images.RemovePageOwner(changed, stale));
+        }
         var afterChange = Sampled(address);
         afterChange.TraceTextureDescriptor = descriptor;
         Assert.Equal(firstId, harness.Find(ref afterChange));
