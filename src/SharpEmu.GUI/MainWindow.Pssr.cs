@@ -23,19 +23,35 @@ public partial class MainWindow
         LocalizedChoice.FromKey("Basic", "Options.Pssr.Upscaler.Basic"),
     ];
 
+    private readonly LocalizedChoice[] _pssrQualityChoices =
+    [
+        LocalizedChoice.FromKey("Off", "Common.Off"),
+        LocalizedChoice.FromKey("Quality", "Options.Pssr.Quality.Quality"),
+        LocalizedChoice.FromKey("Dlaa", "Options.Pssr.Quality.Dlaa"),
+    ];
+
     private void InitializePssrControls()
     {
         ConsoleModelBox.ItemsSource = _consoleModelChoices;
         PssrUpscalerBox.ItemsSource = _pssrUpscalerChoices;
+        PssrQualityBox.ItemsSource = _pssrQualityChoices;
         ConsoleModelBox.SelectionChanged += (_, _) =>
         {
             _settings.ConsoleModel = SelectedComboText(ConsoleModelBox, "PS5");
+            UpdatePssrQualityNotice();
             ScheduleSettingsSave();
         };
         PssrUpscalerBox.SelectionChanged += (_, _) =>
         {
             _settings.PssrUpscaler = SelectedComboText(PssrUpscalerBox, "Auto");
             UpdatePssrAutoChoice();
+            UpdatePssrQualityNotice();
+            ScheduleSettingsSave();
+        };
+        PssrQualityBox.SelectionChanged += (_, _) =>
+        {
+            _settings.PssrQuality = SelectedComboText(PssrQualityBox, "Off");
+            UpdatePssrQualityNotice();
             ScheduleSettingsSave();
         };
         DlssInstallButton.Click += async (_, _) => await InstallUpscalerAsync(SuperResolutionBackend.Dlss);
@@ -74,6 +90,7 @@ public partial class MainWindow
     {
         ConsoleModelBox.SelectedIndex = ChoiceIndex(_settings.ConsoleModel, _consoleModelChoices.Select(choice => choice.Value).ToArray());
         PssrUpscalerBox.SelectedIndex = ChoiceIndex(_settings.PssrUpscaler, _pssrUpscalerChoices.Select(choice => choice.Value).ToArray());
+        PssrQualityBox.SelectedIndex = ChoiceIndex(_settings.PssrQuality, _pssrQualityChoices.Select(choice => choice.Value).ToArray());
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();
         UpdateXessFilesStatus();
@@ -83,6 +100,7 @@ public partial class MainWindow
     {
         RefreshChoices(_consoleModelChoices);
         RefreshChoices(_pssrUpscalerChoices);
+        RefreshChoices(_pssrQualityChoices);
         UpdateDlssFilesStatus();
         UpdateFsrFilesStatus();
         UpdateXessFilesStatus();
@@ -103,6 +121,32 @@ public partial class MainWindow
         {
             DlssVendorNotice.Text = localization.Format("Options.Pssr.Dlss.NvidiaOnly", gpu);
         }
+    }
+
+    private void UpdatePssrQualityNotice()
+    {
+        var localization = Localization.Instance;
+        var pro = _settings.ConsoleModel == "PS5Pro";
+        PssrQualityBox.IsEnabled = !pro;
+        var backend = SuperResolutionSettings.Choose(
+            SuperResolutionSettings.Parse(_settings.PssrUpscaler), SharpEmu.Logging.HostSystemInfo.GpuVendor);
+        var filesFound = backend switch
+        {
+            SuperResolutionBackend.Dlss => DlssRuntimeFiles.Missing(DlssDirectory()).Count == 0,
+            SuperResolutionBackend.Fsr => FsrRuntimeFiles.Missing(FsrDirectory()).Count == 0,
+            SuperResolutionBackend.Xess => XessRuntimeFiles.Missing(XessDirectory()).Count == 0,
+            _ => true,
+        };
+        var notice = pro ? localization.Get("Options.Pssr.Quality.ProNotice")
+            : _settings.PssrQuality == "Off" ? null
+            : backend == SuperResolutionBackend.Basic ? localization.Get("Options.Pssr.Quality.NeedsUpscaler")
+            : filesFound ? null
+            : localization.Format("Options.Pssr.Quality.FilesMissing", backend switch
+            {
+                SuperResolutionBackend.Dlss => "DLSS", SuperResolutionBackend.Fsr => "FSR", _ => "XeSS",
+            });
+        PssrQualityNotice.Text = notice;
+        PssrQualityNotice.IsVisible = notice is not null;
     }
 
     private string UpscalerExecutableDirectory() =>
@@ -178,6 +222,7 @@ public partial class MainWindow
             : localization.Format("Options.Pssr.DlssFiles.Missing", directory) + Environment.NewLine +
               string.Join(Environment.NewLine, missing.Select(file => localization.Format("Options.Pssr.DlssFiles.MissingItem", file.Name, file.Source)));
         UpdatePssrAutoChoice();
+        UpdatePssrQualityNotice();
         DlssFilesCheckedText.IsVisible = _dlssFilesCheckedAt is not null;
         if (_dlssFilesCheckedAt is { } checkedAt)
         {
@@ -199,6 +244,7 @@ public partial class MainWindow
         FsrFilesStatusTitle.Text = localization.Get(found ? "Options.Pssr.FsrFiles.FoundTitle" : "Options.Pssr.FsrFiles.MissingTitle");
         FsrFilesStatusDetails.Text = directory + Environment.NewLine +
             string.Join(Environment.NewLine, found ? FsrRuntimeFiles.Required : missing);
+        UpdatePssrQualityNotice();
         FsrFilesCheckedText.IsVisible = _fsrFilesCheckedAt is not null;
         if (_fsrFilesCheckedAt is { } checkedAt)
         {
@@ -219,6 +265,7 @@ public partial class MainWindow
         XessFilesStatusTitle.Foreground = brush;
         XessFilesStatusTitle.Text = localization.Get(found ? "Options.Pssr.XessFiles.FoundTitle" : "Options.Pssr.XessFiles.MissingTitle");
         XessFilesStatusDetails.Text = Path.Combine(directory, XessRuntimeFiles.Library);
+        UpdatePssrQualityNotice();
         XessFilesCheckedText.IsVisible = _xessFilesCheckedAt is not null;
         if (_xessFilesCheckedAt is { } checkedAt)
         {

@@ -15,14 +15,16 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
 {
     private readonly Dictionary<(Format Color, Format Output), bool> _supportedFormats = [];
     private bool _initialized;
+    private bool _areaInitialized;
     private bool _warned;
     private Sampler _sampler;
     private DescriptorSetLayout _setLayout;
     private PipelineLayout _layout;
     private Pipeline _pipeline;
+    private Pipeline _areaPipeline;
 
     private readonly record struct BlitParameters(Vector2 FirstSample, Vector2 Step, Vector2 Minimum, Vector2 Maximum,
-        Extent2D OutputSize);
+        Extent2D OutputSize, Vector2 TexelSize);
 
     public bool TryUpscale(CommandBuffer command, SuperResolutionFrame frame, in ImageViewDescription color,
         in ImageViewDescription output)
@@ -45,7 +47,7 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
             (frame.Color.Usage & (uint)ImageUsageFlags.SampledBit) == 0 ||
             (output.Usage & ImageUsageFlags.StorageBit) == 0 ||
             !IsSupportedView(color) || !IsSupportedView(output) || !SupportsFormats(color.Format, output.Format) ||
-            !EnsurePipeline())
+            !EnsurePipeline(ref _initialized, ref _pipeline, BlitShaders.CreateJitterCompensatedBlit))
         {
             if (!_warned)
             {
@@ -62,9 +64,33 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
         // The guest projection moved the raster by jitter. Sample at the displaced position.
         var parameters = new BlitParameters((origin + jitter) / size + step * 0.5f, step,
             (origin + new Vector2(0.5f)) / size, (origin + extent - new Vector2(0.5f)) / size,
-            new Extent2D(frame.OutputWidth, frame.OutputHeight));
-        var source = new DescriptorImageInfo(_sampler, new ImageView(frame.Color.View), ImageLayout.General);
-        var destination = new DescriptorImageInfo(default, new ImageView(frame.Output.View), ImageLayout.General);
+            new Extent2D(frame.OutputWidth, frame.OutputHeight), Vector2.One / size);
+        Dispatch(command, _pipeline, frame.Color.View, frame.Output.View, parameters);
+        return true;
+    }
+
+    public bool TryExpand(CommandBuffer command, in SuperResolutionImage source, Extent2D sourceSize,
+        in SuperResolutionImage destination, Extent2D outputSize, in ImageViewDescription output)
+    {
+        if ((output.Usage & ImageUsageFlags.StorageBit) == 0 || !IsSupportedView(output) ||
+            !SupportsFormats((Format)source.Format, output.Format) ||
+            !EnsurePipeline(ref _areaInitialized, ref _areaPipeline, BlitShaders.CreateAreaUpscaleBlit))
+        {
+            return false;
+        }
+
+        var texel = Vector2.One / new Vector2(source.Width, source.Height);
+        var size = new Vector2(sourceSize.Width, sourceSize.Height);
+        var step = size / new Vector2(outputSize.Width, outputSize.Height);
+        Dispatch(command, _areaPipeline, source.View, destination.View,
+            new BlitParameters(step * 0.5f, step, texel * 0.5f, (size - new Vector2(0.5f)) * texel, outputSize, texel));
+        return true;
+    }
+
+    private void Dispatch(CommandBuffer command, Pipeline pipeline, ulong sourceView, ulong destinationView, BlitParameters parameters)
+    {
+        var source = new DescriptorImageInfo(_sampler, new ImageView(sourceView), ImageLayout.General);
+        var destination = new DescriptorImageInfo(default, new ImageView(destinationView), ImageLayout.General);
         var writes = stackalloc WriteDescriptorSet[2];
         writes[0] = new WriteDescriptorSet
         {
@@ -83,11 +109,10 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
             PImageInfo = &destination,
         };
 
-        vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
+        vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
         descriptors.CmdPushDescriptorSet(command, PipelineBindPoint.Compute, _layout, 0, 2, writes);
         vk.CmdPushConstants(command, _layout, ShaderStageFlags.ComputeBit, 0, (uint)sizeof(BlitParameters), &parameters);
-        vk.CmdDispatch(command, (frame.OutputWidth + 7) / 8, (frame.OutputHeight + 7) / 8, 1);
-        return true;
+        vk.CmdDispatch(command, (parameters.OutputSize.Width + 7) / 8, (parameters.OutputSize.Height + 7) / 8, 1);
     }
 
     private static bool IsSupportedView(in ImageViewDescription view) =>
@@ -110,14 +135,59 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
         return supported;
     }
 
-    private bool EnsurePipeline()
+    private bool EnsurePipeline(ref bool initialized, ref Pipeline pipeline, Func<byte[]> createShader)
     {
-        if (_initialized)
+        if (initialized)
         {
-            return _pipeline.Handle != 0;
+            return pipeline.Handle != 0;
         }
 
-        _initialized = true;
+        initialized = true;
+        if (_layout.Handle == 0 && !CreateLayout())
+        {
+            Dispose();
+            return false;
+        }
+
+        var spirv = createShader();
+        ShaderModule shader;
+        fixed (byte* code = spirv)
+        {
+            var info = new ShaderModuleCreateInfo
+            {
+                SType = StructureType.ShaderModuleCreateInfo,
+                CodeSize = (nuint)spirv.Length,
+                PCode = (uint*)code,
+            };
+            if (vk.CreateShaderModule(device, &info, null, out shader) != Result.Success)
+            {
+                return false;
+            }
+        }
+
+        fixed (byte* entry = "main\0"u8)
+        {
+            var info = new ComputePipelineCreateInfo
+            {
+                SType = StructureType.ComputePipelineCreateInfo,
+                Stage = new PipelineShaderStageCreateInfo
+                {
+                    SType = StructureType.PipelineShaderStageCreateInfo,
+                    Stage = ShaderStageFlags.ComputeBit,
+                    Module = shader,
+                    PName = entry,
+                },
+                Layout = _layout,
+            };
+            var result = vk.CreateComputePipelines(device, default, 1, &info, null, out var created);
+            vk.DestroyShaderModule(device, shader, null);
+            pipeline = result == Result.Success ? created : default;
+            return result == Result.Success;
+        }
+    }
+
+    private bool CreateLayout()
+    {
         vk.GetPhysicalDeviceFeatures(physicalDevice, out var features);
         if (!features.ShaderStorageImageWriteWithoutFormat)
         {
@@ -158,63 +228,19 @@ internal sealed unsafe class JitterCompensatedBlit(Vk vk, PhysicalDevice physica
             AddressModeV = SamplerAddressMode.ClampToEdge,
             AddressModeW = SamplerAddressMode.ClampToEdge,
         };
-        if (vk.CreatePipelineLayout(device, &layoutInfo, null, out _layout) != Result.Success ||
-            vk.CreateSampler(device, &samplerInfo, null, out _sampler) != Result.Success)
-        {
-            Dispose();
-            return false;
-        }
-
-        var spirv = BlitShaders.CreateJitterCompensatedBlit();
-        ShaderModule shader;
-        fixed (byte* code = spirv)
-        {
-            var info = new ShaderModuleCreateInfo
-            {
-                SType = StructureType.ShaderModuleCreateInfo,
-                CodeSize = (nuint)spirv.Length,
-                PCode = (uint*)code,
-            };
-            if (vk.CreateShaderModule(device, &info, null, out shader) != Result.Success)
-            {
-                Dispose();
-                return false;
-            }
-        }
-
-        fixed (byte* entry = "main\0"u8)
-        {
-            var info = new ComputePipelineCreateInfo
-            {
-                SType = StructureType.ComputePipelineCreateInfo,
-                Stage = new PipelineShaderStageCreateInfo
-                {
-                    SType = StructureType.PipelineShaderStageCreateInfo,
-                    Stage = ShaderStageFlags.ComputeBit,
-                    Module = shader,
-                    PName = entry,
-                },
-                Layout = _layout,
-            };
-            var result = vk.CreateComputePipelines(device, default, 1, &info, null, out _pipeline);
-            vk.DestroyShaderModule(device, shader, null);
-            if (result != Result.Success)
-            {
-                Dispose();
-                return false;
-            }
-        }
-
-        return true;
+        return vk.CreatePipelineLayout(device, &layoutInfo, null, out _layout) == Result.Success &&
+            vk.CreateSampler(device, &samplerInfo, null, out _sampler) == Result.Success;
     }
 
     public void Dispose()
     {
         vk.DestroyPipeline(device, _pipeline, null);
+        vk.DestroyPipeline(device, _areaPipeline, null);
         vk.DestroySampler(device, _sampler, null);
         vk.DestroyPipelineLayout(device, _layout, null);
         vk.DestroyDescriptorSetLayout(device, _setLayout, null);
         _pipeline = default;
+        _areaPipeline = default;
         _sampler = default;
         _layout = default;
         _setLayout = default;

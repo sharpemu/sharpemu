@@ -304,6 +304,10 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
         return true;
     }
 
+    public bool TryExpand(CommandBuffer command, SuperResolutionFrame staged, SuperResolutionFrame frame, in ImageViewDescription output) =>
+        _jitterCompensatedBlit.TryExpand(command, staged.Output, new Extent2D(staged.OutputWidth, staged.OutputHeight),
+            frame.Output, new Extent2D(frame.OutputWidth, frame.OutputHeight), output);
+
     public void Dispose()
     {
         _jitterCompensatedBlit.Dispose();

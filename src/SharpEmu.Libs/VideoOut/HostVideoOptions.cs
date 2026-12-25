@@ -115,6 +115,20 @@ public static class HostVideoHost
 
     internal static bool IsVideoConfigured => Volatile.Read(ref _videoConfigured);
 
+    internal static (int Width, int Height)? QueryDisplaySize()
+    {
+        var options = CurrentOptions;
+        if (options.WindowMode == HostWindowMode.ExclusiveFullscreen)
+        {
+            return (options.Width, options.Height);
+        }
+
+        var displays = HostDisplayCatalog.Query();
+        return displays[Math.Clamp(options.DisplayIndex, 0, displays.Count - 1)].DesktopMode is { } mode
+            ? (mode.Width, mode.Height)
+            : null;
+    }
+
     public static void ConfigureSplashFont(Stream font) => ShaderCacheProgressOverlay.SetFont(font);
 
     internal static bool IsHdrOutputSupported =>

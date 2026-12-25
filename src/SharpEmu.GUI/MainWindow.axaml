@@ -1823,14 +1823,19 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </StackPanel>
 
                   <Border Classes="optionsGroup">
-                    <Grid ColumnDefinitions="Auto,*" ColumnSpacing="12" Margin="18,14">
-                      <TextBlock Grid.Column="0"
+                    <Grid ColumnDefinitions="Auto,*" RowDefinitions="Auto,Auto" ColumnSpacing="12" RowSpacing="8" Margin="18,14">
+                      <TextBlock Grid.RowSpan="2" Grid.Column="0"
                                  Classes="materialSymbol"
                                  Text="warning"
                                  Foreground="{DynamicResource WarningBrush}"
                                  VerticalAlignment="Center" />
-                      <TextBlock Grid.Column="1"
-                                 Text="{Binding [Options.Pssr.ProOnly], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}"
+                      <TextBlock Grid.Row="0" Grid.Column="1"
+                                 Text="{Binding [Options.Pssr.Ps5Mode], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}"
+                                 Foreground="{DynamicResource WarningBrush}"
+                                 TextWrapping="Wrap"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Grid.Row="1" Grid.Column="1"
+                                 Text="{Binding [Options.Pssr.ProMode], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}"
                                  Foreground="{DynamicResource WarningBrush}"
                                  TextWrapping="Wrap"
                                  VerticalAlignment="Center" />
@@ -1854,6 +1859,21 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                         Classes="optionRow"
                                         Label="{Binding [Options.Pssr.AutoChoice.Label], Source={x:Static local:Localization.Instance}}"
                                         Description="" />
+                      <local:SettingRow x:Name="PssrQualityRow"
+                                        Classes="optionRow"
+                                        Label="{Binding [Options.Pssr.Quality.Label], Source={x:Static local:Localization.Instance}}"
+                                        Description="{Binding [Options.Pssr.Quality.Desc], Source={x:Static local:Localization.Instance}}">
+                        <ComboBox x:Name="PssrQualityBox"
+                                  Classes="optionValue"
+                                  ItemTemplate="{StaticResource LocalizedChoiceTemplate}"
+                                  HorizontalContentAlignment="Left"
+                                  VerticalAlignment="Center" />
+                      </local:SettingRow>
+                      <TextBlock x:Name="PssrQualityNotice"
+                                 Margin="24,0,24,14"
+                                 Foreground="{DynamicResource WarningBrush}"
+                                 IsVisible="False"
+                                 TextWrapping="Wrap" />
                     </StackPanel>
                   </Border>
 

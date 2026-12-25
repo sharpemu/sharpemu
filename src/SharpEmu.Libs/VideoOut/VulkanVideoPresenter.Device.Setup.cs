@@ -105,7 +105,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _streamline = StartStreamline();
-            if (SharpEmu.Libs.Kernel.ConsoleHardware.IsPro && SuperResolutionSettings.Backend == SuperResolutionBackend.Xess)
+            if (SuperResolutionSettings.Enabled && SuperResolutionSettings.Backend == SuperResolutionBackend.Xess)
             {
                 _xess = XessRuntime.Load(_vk, XessRuntimeFiles.DefaultDirectory, IsInstanceExtensionAvailable);
             }
@@ -161,7 +161,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private Task<bool>? _streamlineAttach;
         internal SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionService? _superResolution;
 
-        private static bool WantsFsr => SharpEmu.Libs.Kernel.ConsoleHardware.IsPro && SuperResolutionSettings.WantsFsr;
+        private static bool WantsFsr => SuperResolutionSettings.Enabled && SuperResolutionSettings.WantsFsr;
         internal bool FsrSeparateDepthStencilLayouts { get; private set; }
 
         private void BeginStreamlineAttach()
@@ -206,12 +206,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static SharpEmu.Libs.VideoOut.Upscaling.Streamline.StreamlineRuntime? StartStreamline()
         {
-            if (!SharpEmu.Libs.Kernel.ConsoleHardware.IsPro)
-            {
-                return null;
-            }
-
-            if (!SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
+            if (!SuperResolutionSettings.Enabled || !SuperResolutionSettings.WantsDlss)
             {
                 return null;
             }

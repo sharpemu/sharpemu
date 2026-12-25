@@ -7,8 +7,13 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 // shader, and the multisample depth readback the tests use to check it.
 public static class BlitShaders
 {
-    public static byte[] CreateJitterCompensatedBlit()
+    public static byte[] CreateJitterCompensatedBlit() => CreateComputeBlit(area: false);
+
+    public static byte[] CreateAreaUpscaleBlit() => CreateComputeBlit(area: true);
+
+    private static byte[] CreateComputeBlit(bool area)
     {
+        const uint floatFloor = 8; // GLSL.std.450 Floor
         const uint floatClamp = 43; // GLSL.std.450 FClamp
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -39,9 +44,10 @@ public static class BlitShaders
 
         var input = ImageBinding(inputType, 0);
         var output = ImageBinding(outputType, 1);
-        var pushType = module.TypeStruct(vec2, vec2, vec2, vec2, uvec2);
+        uint[] pushMembers = area ? [vec2, vec2, vec2, vec2, uvec2, vec2] : [vec2, vec2, vec2, vec2, uvec2];
+        var pushType = module.TypeStruct(pushMembers);
         module.AddDecoration(pushType, SpirvDecoration.Block);
-        for (uint index = 0; index < 5; index++)
+        for (uint index = 0; index < pushMembers.Length; index++)
         {
             module.AddMemberDecoration(pushType, index, SpirvDecoration.Offset, index * 8);
         }
@@ -66,8 +72,21 @@ public static class BlitShaders
         module.AddLabel(writeLabel);
 
         var pixelFloat = module.AddInstruction(SpirvOp.ConvertUToF, vec2, pixel);
-        var step = module.AddInstruction(SpirvOp.FMul, vec2, pixelFloat, LoadPush(vec2, 1));
+        var scale = LoadPush(vec2, 1);
+        var step = module.AddInstruction(SpirvOp.FMul, vec2, pixelFloat, scale);
         var uv = module.AddInstruction(SpirvOp.FAdd, vec2, LoadPush(vec2, 0), step);
+        if (area)
+        {
+            var positive = module.ConstantFloat(floatType, 0.5f);
+            var negative = module.ConstantFloat(floatType, -0.5f);
+            var half = module.ConstantComposite(vec2, positive, positive);
+            var seam = module.AddInstruction(SpirvOp.ExtInst, vec2, glsl, floatFloor, module.AddInstruction(SpirvOp.FAdd, vec2, uv, half));
+            var distance = module.AddInstruction(SpirvOp.FDiv, vec2, module.AddInstruction(SpirvOp.FSub, vec2, uv, seam), scale);
+            var offset = module.AddInstruction(SpirvOp.ExtInst, vec2, glsl, floatClamp, distance,
+                module.ConstantComposite(vec2, negative, negative), half);
+            uv = module.AddInstruction(SpirvOp.FMul, vec2, module.AddInstruction(SpirvOp.FAdd, vec2, seam, offset), LoadPush(vec2, 5));
+        }
+
         var clamped = module.AddInstruction(SpirvOp.ExtInst, vec2, glsl, floatClamp, uv, LoadPush(vec2, 2), LoadPush(vec2, 3));
         var source = module.AddInstruction(SpirvOp.Load, inputType, input);
         var color = module.AddInstruction(SpirvOp.ImageSampleExplicitLod, vec4, source, clamped, 2, module.ConstantFloat(floatType, 0));

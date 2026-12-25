@@ -54,6 +54,18 @@ public sealed class LaunchConfigurationTests
         Assert.Equal("Player", environment[LaunchConfiguration.DefaultProfileVariable]);
     }
 
+    [Theory]
+    [InlineData("Off", null)]
+    [InlineData("Quality", "quality")]
+    [InlineData("dlaa", "dlaa")]
+    [InlineData("Ultra", null)]
+    public void UpscalingQualityComesFromTheLauncherSettings(string setting, string? expected)
+    {
+        var environment = new LaunchConfiguration(EffectiveLaunchSettings.Defaults, [])
+            .BuildEnvironment(new GuiSettings { PssrQuality = setting });
+        Assert.Equal(expected, environment[SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.QualityVariable]);
+    }
+
     [Fact]
     public void CustomVariablesWinWithinFileAndScriptVariablesWinForCli()
     {
