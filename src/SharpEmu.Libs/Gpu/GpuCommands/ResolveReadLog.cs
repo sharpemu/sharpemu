@@ -117,6 +117,9 @@ public sealed class ResolveReadLog
     public long Publications;
     public long HostWrites;
 
+    // The bytes that stopped the resolve because an earlier GPU write still owned them.
+    internal GuestSpan Blocked;
+
     public void Add(ulong address, ReadOnlySpan<byte> bytes) => Add(address, bytes, clean: false);
 
     public void Add(ulong address, ReadOnlySpan<byte> bytes, bool clean)

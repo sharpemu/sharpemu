@@ -695,6 +695,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int ItemsStarted;
         public bool YieldRequested;
         public bool TakeoverRequested;
+        // The render thread waits for a segment of this slice.
+        public bool Awaited;
         public bool Dispatched;
         public long DispatchedAt;
         public int Origin;
@@ -1008,6 +1010,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!requested)
                 {
                     requested = true;
+                    Volatile.Write(ref slice.Awaited, true);
                     var available = slice.Items.Count - Volatile.Read(ref slice.ItemsStarted);
                     if (slice.Origin == 0 && available >= CommandThread.RestChunkItems &&
                         slice.Items.Count >= CommandThread.MinimumSliceItems + CommandThread.RestChunkItems && !slice.YieldRequested)
@@ -1770,10 +1773,33 @@ internal static unsafe partial class VulkanVideoPresenter
         private SliceRequests Requests => _segment?.Requests ?? throw SubmissionScheduler.Fatal("The recording host is not recording a slice.");
 
         private readonly AgcExports.CommandStreamTranslation.SliceResolver _sliceResolver = new();
+        private long _landingDeadline;
+
+        // Bytes a GPU write still owned when a draw resolved can land while the worker is ahead: it waits for them, up to 4 ms a
+        // slice and not while the render thread waits for this slice, and resolves the draw again.
+        private bool CanRecordDeferred(AgcExports.DeferredWork work, RenderSlice slice)
+        {
+            var ready = _presenter._translation.CanRecordDeferred(work, _sliceResolver);
+            var spinner = new SpinWait();
+            while (!ready && AgcExports.CommandStreamTranslation.BlockedRead(work) is { Size: > 0 } read)
+            {
+                while (_bufferCache.HasGpuDirtyBytes(read.Address, read.Size))
+                {
+                    if (_landingDeadline == 0) _landingDeadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 250;
+                    if (Volatile.Read(ref slice.Awaited) || System.Diagnostics.Stopwatch.GetTimestamp() > _landingDeadline) return false;
+                    spinner.SpinOnce(sleep1Threshold: -1);
+                }
+
+                ready = _presenter._translation.CanRecordDeferred(work, _sliceResolver, again: true);
+            }
+
+            return ready;
+        }
 
         internal void RecordSlice(RenderSlice slice)
         {
             slice.Host = this;
+            _landingDeadline = 0;
             _failedSliceLookups.Clear();
             _buffers = _bufferCache.Snapshot;
             SliceSegment? segment = null;
@@ -1795,7 +1821,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         var work = slice.Items[index].Work;
                         var isStore = slice.Items[index].Kind == CommandThread.Kind.Write;
                         var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index]) : null
-                            : !_presenter._translation.CanRecordDeferred(work, _sliceResolver) ? "unresolved draw"
+                            : !CanRecordDeferred(work, slice) ? "unresolved draw"
                             : !_presenter.HasBindlessHeap && AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap" : null;
                         if (reason is not null)
                         {

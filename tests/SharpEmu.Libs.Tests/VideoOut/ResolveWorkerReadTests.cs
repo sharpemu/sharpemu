@@ -5,9 +5,12 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut;
@@ -21,6 +24,56 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
     private readonly HeadlessVulkan? _vulkan;
 
     public ResolveWorkerReadTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
+
+    // A render worker records draws whose resolve met arguments an earlier GPU write still owned once these have landed. The
+    // render thread runs them when they do not land in time.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ADrawRecordsOnceTheGpuWrittenBytesItReadsHaveLanded(bool landed)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        // The CPU reads the arguments of an indirect quad list. A draw of no vertices needs no programs.
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+        banks.UserConfig.PrimitiveType = (uint)GuestPrimitiveType.QuadListLegacy;
+        var inline = 0;
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: work =>
+            {
+                inline++;
+                translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            var (buffer, offset) = presenter.Harness.Cache.ObtainBuffer(address, 16, isWritten: true);
+            buffer.Fill(offset, 16, 0);
+            for (var sequence = 1; sequence <= 8; sequence++)
+            {
+                var draw = new AgcExports.DeferredDraw
+                {
+                    Sequence = sequence, Banks = banks,
+                    AutoArguments = new DrawAutoArguments(0, 0, 0, 0, 0, 0, DrawOffsetSource.IndirectArguments, IndirectArgumentsAddress: address),
+                };
+                host.BeginWorkerResolve(sequence, draw.Reads);
+                draw.SerialReason = Assert.Throws<SerialResolveRequiredException>(() => host.TryReadGuest(address, new byte[16])).Message;
+                host.EndWorkerResolve();
+                draw.Done.Set();
+                cutter.Add(draw);
+            }
+
+            if (landed) Assert.True(presenter.Harness.Cache.DownloadToCpu(address, 16));
+            cutter.AsProducer(host.FlushSlice);
+            Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+            Assert.Equal((9, landed ? 0 : 8), (cutter.Run(), inline));
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
 
     // A compute ticket's take checks again only the reads its worker logged, so a read the worker cannot serve refuses the
     // ticket; a draw's worker still reports the failed read to the resource materializer.

@@ -342,6 +342,7 @@ internal static unsafe partial class VulkanVideoPresenter
             reads.Version = _bufferCache.GpuModifiedVersion;
             reads.Publications = _guestPublications.Ordinal;
             reads.HostWrites = _bufferCache.HostWrites.Ordinal;
+            reads.Blocked = default;
         }
 
         void ICommandStreamHost.BeginStrictWorkerResolve(long sequence, ResolveReadLog reads)
@@ -648,6 +649,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (IsGpuOwnedForWorkerRead(address, size))
             {
+                worker.Reads.Blocked = new(address, size);
                 throw new SerialResolveRequiredException("gpu owned read");
             }
 
