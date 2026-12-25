@@ -83,6 +83,8 @@ public sealed partial class GuestImageCacheTests
         Assert.False(harness.Images.Contains(identifier));
         Assert.Equal(0x2468ace0u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
         Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false, allowStream: false));
+        Assert.Equal(Bytes(0x2468ace0u), harness.ReadBufferBytes(buffer, offset, 4));
         harness.Shutdown();
     }
 
@@ -307,8 +309,10 @@ public sealed partial class GuestImageCacheTests
         harness.Images.SetLinearReadback(false);
         Assert.Equal(0x2468ace0u, harness.ReadUInt32(address + 0x6000));
         Assert.Equal(tick, harness.Scheduler.CurrentTick);
+        var before = harness.Cache.HostWrites.Ordinal;
         harness.Finish();
         Assert.Equal(0x13579bdfu, harness.ReadUInt32(address + 0x6000));
+        Assert.True(harness.Cache.HostWrites.WrittenSince(address + 0x6000, 4, before));
         Assert.True(harness.Images.Contains(imageIdentifier));
         Assert.True(harness.Image(imageIdentifier).IsGpuModified);
         Assert.False(harness.Images.IsReadbackScheduled(imageIdentifier));
