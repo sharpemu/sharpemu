@@ -1586,7 +1586,7 @@ public static partial class Gen5SpirvTranslator
                 {
                     result = EmitFloatResult(
                         instruction,
-                        EmitFloatMedian(GetFloatSource(instruction, 0), GetFloatSource(instruction, 1), GetFloatSource(instruction, 2)));
+                        EmitFloat32Median(GetFloatSource(instruction, 0), GetFloatSource(instruction, 1), GetFloatSource(instruction, 2)));
                     break;
                 }
                 case "VCubeidF32":
@@ -5731,6 +5731,36 @@ public static partial class Gen5SpirvTranslator
                     operation,
                     GetFloatSource(instruction, 0),
                     GetFloatSource(instruction, 1)));
+
+        private uint EmitFloat32Median(uint a, uint b, uint c)
+        {
+            for (var i = 0; i < 3; i++, (a, b, c) = (b, c, a))
+            {
+                if (!_module.TryGetFloatConstantBits(b, out var low) || !_module.TryGetFloatConstantBits(c, out var high))
+                {
+                    continue;
+                }
+
+                if (BitConverter.UInt32BitsToSingle(low) > BitConverter.UInt32BitsToSingle(high))
+                {
+                    (b, c, low, high) = (c, b, high, low);
+                }
+
+                // Both signed zeros are inside [negative, +0] and [-0, positive]. A NaN takes the lower bound.
+                if ((low == 0x8000_0000 && BitConverter.UInt32BitsToSingle(high) > 0) ||
+                    (high == 0 && BitConverter.UInt32BitsToSingle(low) < 0))
+                {
+                    var clamped = Ext(81, _floatType, a, b, c);
+                    var sign = BitwiseAnd(Bitcast(_uintType, a), UInt(0x8000_0000));
+                    var bits = SelectU(HasZeroExponent(clamped), sign, Bitcast(_uintType, clamped));
+                    return Bitcast(_floatType, SelectU(IsNan(a), UInt(low), bits));
+                }
+
+                break;
+            }
+
+            return EmitFloatMedian(a, b, c);
+        }
 
         // v_med3_f32 with a NaN operand is v_min3_f32 (RDNA2 ISA). Without one no intermediate is NaN, so plain FMin and FMax
         // give the median the NaN-ignoring forms would.

@@ -1009,6 +1009,8 @@ public sealed partial class SpirvModuleBuilder
     // The value of a 32-bit integer or boolean constant id.
     public bool TryGetConstantValue(uint id, out uint value) => TryConstant(id, out value);
 
+    public bool TryGetFloatConstantBits(uint id, out uint bits) => _floatConstantBits.TryGetValue(id, out bits);
+
     // Folds pure 32-bit integer and boolean instructions whose inputs are known constants, and
     // selections on a known condition, so translation-time constants (specialized descriptor
     // formats, swizzles, strides) do not reach the driver as runtime work.
