@@ -83,7 +83,8 @@ public sealed partial class ScalarValueGraph
             return count;
         }
         var count = Count();
-        var operands = new int[count][];
+        graph._values.EnsureCapacity(count);
+        var forward = new List<(ScalarValue[] Operands, int Slot, int Index)>();
         for (var i = 0; i < count; i++)
         {
             var kind = (ScalarValueKind)reader.ReadByte();
@@ -92,14 +93,20 @@ public sealed partial class ScalarValueGraph
             if (!Enum.IsDefined(kind) || !Enum.IsDefined(type) || !Enum.IsDefined(operation))
                 throw new InvalidDataException("Invalid graph snapshot node.");
             var payload = reader.ReadUInt64();
-            var refs = new int[Count(65536)];
-            for (var j = 0; j < refs.Length; j++) refs[j] = reader.ReadInt32();
-            operands[i] = refs;
-            var predecessors = new int[Count(65536)];
-            for (var j = 0; j < predecessors.Length; j++) predecessors[j] = reader.ReadInt32();
-            if (kind == ScalarValueKind.Phi ? predecessors.Length != refs.Length : predecessors.Length != 0)
+            var length = Count(65536);
+            ScalarValue[] operands = length == 0 ? [] : new ScalarValue[length];
+            for (var j = 0; j < length; j++)
+            {
+                var index = reader.ReadInt32();
+                if (index < i) operands[j] = Node(index);
+                else forward.Add((operands, j, index));
+            }
+            var predecessorCount = Count(65536);
+            if (predecessorCount != (kind == ScalarValueKind.Phi ? length : 0))
                 throw new InvalidDataException("Invalid graph snapshot phi.");
-            var value = ScalarValue.CreateInterned(kind, type, operation, payload, new ScalarValue[refs.Length]);
+            int[] predecessors = predecessorCount == 0 ? [] : new int[predecessorCount];
+            for (var j = 0; j < predecessors.Length; j++) predecessors[j] = reader.ReadInt32();
+            var value = ScalarValue.CreateInterned(kind, type, operation, payload, operands);
             if (kind == ScalarValueKind.Phi) value.SetPhiOperands(predecessors, value.Operands);
             graph._values.Add(value);
         }
@@ -111,9 +118,11 @@ public sealed partial class ScalarValueGraph
             return index == -1 ? null : Node(index);
         }
         ScalarValue Required() => Reference() ?? throw new InvalidDataException("Missing graph snapshot node.");
-        for (var i = 0; i < count; i++)
-            for (var j = 0; j < operands[i].Length; j++) graph._values[i].Operands[j] = Node(operands[i][j]);
+        foreach (var (operands, slot, index) in forward)
+            operands[slot] = Node(index);
         var internedCount = Count(count);
+        graph._interned.EnsureCapacity(internedCount);
+        graph._internedValues.EnsureCapacity(internedCount);
         for (var i = 0; i < internedCount; i++)
         {
             var value = Required();

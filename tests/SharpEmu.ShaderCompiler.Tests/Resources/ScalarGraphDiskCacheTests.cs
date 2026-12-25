@@ -151,6 +151,7 @@ public sealed class ScalarGraphDiskCacheTests
             restored.UnsignedMedianSources[8]);
         Assert.Equal(new[] { 1, 2 }, loop.PhiPredecessors);
         Assert.Same(restored.UserData(0), loop.Operands[0]);
+        Assert.Same(restored.UserData(0).Operands, restored.UserData(1).Operands);
         Assert.Same(restored.BranchConditions[4], restored.Undefined(ScalarValueType.U32));
         Assert.True(restored.TryGetUndefinedOrigin(restored.BranchConditions[4], out var origin));
         Assert.Equal((4u, "unsupported"), origin);
