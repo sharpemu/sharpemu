@@ -41,7 +41,7 @@ public sealed unsafe partial class DirectExecutionBackend
         protected override bool ReleaseHandle() => VirtualFree((void*)handle, 0, 0x8000);
     }
 
-    private static SafeWaitHandle? OpenThreadForContext(uint threadId)
+    internal static SafeWaitHandle? OpenThreadForContext(uint threadId)
     {
         if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64 || threadId == 0)
             return null;

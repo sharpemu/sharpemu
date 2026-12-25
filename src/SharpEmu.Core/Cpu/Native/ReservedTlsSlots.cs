@@ -8,7 +8,7 @@ namespace SharpEmu.Core.Cpu.Native;
 
 public static class ReservedTlsSlots
 {
-    private const int EmulatorSlotCount = 5;
+    private const int EmulatorSlotCount = 6;
 
     private static readonly ConcurrentQueue<uint> _slots = new();
 
