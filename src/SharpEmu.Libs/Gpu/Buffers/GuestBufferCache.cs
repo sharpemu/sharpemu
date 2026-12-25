@@ -539,10 +539,32 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void NoteShaderWriteAfterSubmit(GpuBuffer buffer, ulong address, ulong size)
     {
         if (!ReferenceEquals(buffer, FindOwner(address, size))) return;
+        _writtenAfterSubmit.Clear();
+        NoteGpuWriteUnlessCpuDirty(buffer, address, size, _writtenAfterSubmit);
+        // The CPU wrote between these runs after the binding had uploaded the range.
+        var next = address;
+        foreach (var run in _writtenAfterSubmit)
+        {
+            NoteDeviceAddressWrites(next, run.Address - next);
+            next = run.End;
+        }
+
+        NoteDeviceAddressWrites(next, address + size - next);
+    }
+
+    private readonly List<GuestSpan> _writtenAfterSubmit = [];
+
+    private void NoteGpuWriteUnlessCpuDirty(GpuBuffer buffer, ulong address, ulong size, List<GuestSpan> accepted)
+    {
         using var claim = _managedWrites.BeginGpuClaim(address, size);
-        buffer.NoteGpuWrite(buffer.Offset(address), size);
-        _tracker.MarkGpuDirtyPages(address, size);
-        TrackWrittenRange(buffer, address, size);
+        var first = accepted.Count;
+        _tracker.MarkGpuDirtyUnlessCpuDirty(address, size, accepted);
+        for (var range = first; range < accepted.Count; range++)
+        {
+            var run = accepted[range];
+            buffer.NoteGpuWrite(buffer.Offset(run.Address), run.Size);
+            TrackWrittenRange(buffer, run.Address, run.Size);
+        }
     }
 
     // Pages that device-address stores and atomics wrote (BdaFaultProcessor's write scan): each owner over them now holds GPU
@@ -570,15 +592,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // CPU below: they are the ones that upload exists for.
             if (_backing.IsBackedRange(start, finish - start))
                 _storeDiff.Track(start, finish - start);
-            using var claim = _managedWrites.BeginGpuClaim(start, finish - start);
-            var first = accepted.Count;
-            _tracker.MarkGpuDirtyUnlessCpuDirty(start, finish - start, accepted);
-            for (var range = first; range < accepted.Count; range++)
-            {
-                var run = accepted[range];
-                buffer.NoteGpuWrite(buffer.Offset(run.Address), run.Size);
-                TrackWrittenRange(buffer, run.Address, run.Size);
-            }
+            NoteGpuWriteUnlessCpuDirty(buffer, start, finish - start, accepted);
         }
 
         StartShaderByteMerges(address, end, accepted);

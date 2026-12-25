@@ -51,24 +51,31 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
     }
 
     // The guest CPU wrote a tracker page after its last upload: nothing says which bytes the shader changed, so that
-    // page stays with the CPU; the other tracker pages of the reported page turn GPU-owned.
-    [Fact]
-    public void AReportedPageTheCpuAlsoWroteKeepsTheCpuBytesThere()
+    // page stays with the CPU; the other tracker pages of the reported or bound page turn GPU-owned.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AShaderWrittenPageTheCpuAlsoWroteKeepsTheCpuBytesThere(bool bound)
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
-        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        var (buffer, _) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: bound));
         harness.Cache.InvalidateMemory(address + TrackerLayout.PageBytes, 4);
         Assert.True(harness.Cache.HasCpuDirtyPages(address + TrackerLayout.PageBytes, 4));
 
-        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+        harness.Worker.Run(() =>
+        {
+            if (bound) harness.Cache.NoteShaderWriteAfterSubmit(buffer, address, Page);
+            else harness.Cache.NoteDeviceAddressWrites(address, Page);
+        });
 
         Assert.True(harness.Cache.HasCpuDirtyPages(address + TrackerLayout.PageBytes, TrackerLayout.PageBytes));
         Assert.False(harness.Cache.HasGpuDirtyPages(address + TrackerLayout.PageBytes, TrackerLayout.PageBytes));
         Assert.True(harness.Cache.HasGpuDirtyPages(address, TrackerLayout.PageBytes));
         Assert.True(harness.Cache.HasGpuDirtyPages(address + 2 * TrackerLayout.PageBytes, 2 * TrackerLayout.PageBytes));
-        Assert.True(harness.Cache.TrackedPages >= 1);
+        // Of a binding only the page the CPU wrote needs its uploads compared.
+        Assert.Equal(bound ? 1 : Page / TrackerLayout.PageBytes, (ulong)harness.Cache.TrackedPages);
         harness.Shutdown();
     }
 }
