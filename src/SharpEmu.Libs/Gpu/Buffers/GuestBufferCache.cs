@@ -451,10 +451,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // GPU-dirty, yet guest memory lacks the shader's bytes until a download: only the resident buffer (whose uploads
         // of such pages send just the CPU's changes, StoreDiffUploads) holds both.
         if (!isWritten && allowStream && !requiresDeviceAddress &&
-            _tracker.HasCpuDirtyPages(guestAddress, size) &&
-            !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
-            (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
-            !_storeDiff.AnyTracked(guestAddress, size) &&
+            PrefersStreamCopy(guestAddress, size, isTexelBuffer) &&
             ImageCache?.QueryRegion(guestAddress, size).GpuImageBytes != true)
         {
             if (StreamUseExceeded(guestAddress, size) && !_tracker.IsCpuWriteHotRange(guestAddress, size))

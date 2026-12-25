@@ -26,9 +26,11 @@ public sealed class GuestPageTrackerTests : IDisposable
     {
         public List<(ulong Address, ulong Size, GuestPageProtection Protection)> Protects { get; } = new();
         public ulong? FailGpuProtectionAt { get; set; }
+        public Action? BeforeProtect { get; set; }
 
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection)
         {
+            BeforeProtect?.Invoke();
             if (FailGpuProtectionAt == address && protection == GuestPageProtection.None)
             {
                 FailGpuProtectionAt = null;
@@ -186,6 +188,14 @@ public sealed class GuestPageTrackerTests : IDisposable
         Assert.Equal((address + Page, Page * 5), _tracker.ExtendCpuDirtyRun(address + Page * 2, Page, address + Page, address + Page * 8, false, 64));
         Assert.Equal((address, Page * 3), _tracker.ExtendCpuDirtyRun(address + Page * 2, Page, address, address + Page * 8, false, 2));
         Assert.Equal((address + Page * 7, Page), _tracker.ExtendCpuDirtyRun(address + Page * 7, Page, address + Page * 6, address + Page * 8, false, 64));
+
+        _space.BeforeProtect = () =>
+        {
+            Assert.False(_tracker.IsCpuWriteHotRange(address, Page));
+            Assert.Equal((address, Page * 7), _tracker.ExtendCpuDirtyRun(address, Page, address, address + Page * 8, true, 64));
+        };
+        _tracker.MarkCpuDirtyPages(address + Page * 6, Page);
+        _space.BeforeProtect = null;
 
         _tracker.UntrackMemory(address, Page * 8);
         Release(address, Page * 8);

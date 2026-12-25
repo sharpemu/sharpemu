@@ -179,7 +179,7 @@ public sealed unsafe partial class GuestBufferCache
 
     // Whether today's obtain would copy the range into the stream ring instead of binding the cache.
     public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer) =>
-        _tracker.HasCpuDirtyPages(guestAddress, size) &&
+        _tracker.MayHaveCpuDirtyPages(guestAddress, size) &&
         !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
         (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
         !_storeDiff.AnyTracked(guestAddress, size);

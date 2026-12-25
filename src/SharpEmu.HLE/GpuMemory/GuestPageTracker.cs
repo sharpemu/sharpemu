@@ -136,7 +136,7 @@ public sealed partial class GuestPageTracker
             return (vaddr, size);
         }
 
-        using var _ = region.Lock.Hold();
+        // This only widens the request. The upload checks ownership under the region lock.
         return region.ExtendCpuDirtyRun(vaddr, size, lowerBound, upperBound, preserveHotPages, budgetPages);
     }
 
@@ -353,11 +353,7 @@ public sealed partial class GuestPageTracker
     public bool IsCpuWriteHotRange(ulong vaddr, ulong size)
     {
         RejectUploadCallbackReentry();
-        return !VisitRegions(vaddr, size, create: true, (region, offset, bytes) =>
-        {
-            using var _ = region.Lock.Hold();
-            return !region.IsCpuWriteHot(offset, bytes);
-        });
+        return !VisitRegions(vaddr, size, create: true, (region, offset, bytes) => !region.IsCpuWriteHot(offset, bytes));
     }
 
     public ulong CountCpuWriteHotBytes(ulong address, ulong size)

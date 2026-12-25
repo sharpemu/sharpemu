@@ -833,6 +833,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         var address = harness.MapBacked(0x10000, ReadWrite);
         harness.Write(address, Pattern(0x80, 3));
 
+        Assert.True(harness.Cache.PrefersStreamCopy(address, 0x80, false));
+        Assert.False(harness.Cache.HistoryTracker.HasRegion(address, Page));
         var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x80, isWritten: false));
 
         Assert.Equal(harness.Cache.GetUtilityBuffer(GpuBufferUsage.Stream).Handle.Handle, buffer.Handle.Handle);
