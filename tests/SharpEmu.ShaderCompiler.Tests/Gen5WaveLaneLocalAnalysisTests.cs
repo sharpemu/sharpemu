@@ -375,6 +375,17 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("outside a waterfall loop");
     }
 
+    [Fact]
+    public void UnreachableLaneReadIsChecked()
+    {
+        Lane();
+        var jump = Add(Branch(0, "SBranch", 0));
+        Add(ReadLane(0, 20, 2, 45));
+        Point(jump, Add(MoveVector(0, 4, 7)));
+
+        AssertRefused("V_READLANE");
+    }
+
     private Gen5CooperativeHalvesPlan? Cooperate(bool launchesEveryLane = true)
     {
         Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));

@@ -1203,14 +1203,10 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
             }
 
+            // Even unreachable blocks are emitted and must support the chosen wave lowering.
             var output = new State[count];
             for (var block = 0; block < count; block++)
             {
-                if (!reached[block])
-                {
-                    continue;
-                }
-
                 var state = input[block];
                 for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
                 {
