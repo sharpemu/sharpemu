@@ -181,6 +181,27 @@ public sealed class Gen5WaveLoweringTests
             instruction.Operands[1] == (uint)SpirvExecutionMode.MaximallyReconvergesKhr);
     }
 
+    // A one-wave image kernel is paired (32 invocations for 64 lanes), unless a group can end inside its wave: the lanes
+    // past the end would meet no barrier and answer no lane read.
+    [Theory]
+    [InlineData(ShaderCompileRequest.UnboundedThreadCount, 32u)]
+    [InlineData(41u, 64u)]
+    public void OneWaveImageKernelsArePairedWhenEveryGroupIsFull(uint limit, uint invocations)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            ReadLane(0, 20, 0, 33), Image(8, "ImageLoad", 8),
+            Vop2(16, "VAddU32", 2, Gen5Operand.Scalar(20), Gen5Operand.Vector(4)),
+            BufferAccess(20, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(28)));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = 64, ThreadCountX = limit,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var size = Assert.Single(Parse(shader.Spirv).Instructions, i => i.Op == SpirvOp.ExecutionMode &&
+            i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
+        Assert.Equal(invocations, size.Operands[2] * size.Operands[3] * size.Operands[4]);
+    }
+
     [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {
