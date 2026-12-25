@@ -293,10 +293,9 @@ public sealed class BindlessHeapTests
         Assert.Equal((ImageNumericClass.Float, ImageDimension.Dim2D, false), (image.NumericClass, image.Dimension, image.Cube));
     }
 
-    // Materialized the way the program cache chooses its path, a heap program still reports its heap: the fast path
-    // assembles no heap descriptors, and with an empty heap the shader's records read nothing.
+    // A heap program takes the fast path, and its snapshot is stale once the heap has moved.
     [Fact]
-    public void AHeapProgramKeepsItsHeapOnThePathTheCacheChooses()
+    public void AHeapProgramMaterializesFastUntilItsHeapMoves()
     {
         var plan = Extract(ResourceTrackerTests.LaneIndexedImageProgram(), stage: ShaderStage.Compute, bindlessHeap: true);
         var userData = new uint[64];
@@ -306,12 +305,12 @@ public sealed class BindlessHeapTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
 
-        var materialized = ResourceMaterializer.CanMaterializeFast(plan)
-            ? ResourceMaterializer.MaterializeFast(plan, Inputs(userData), ref snapshot, ref specialization, out _)
-            : ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization);
-
-        Assert.True(materialized);
+        Assert.True(ResourceMaterializer.CanMaterializeFast(plan));
+        Assert.True(ResourceMaterializer.MaterializeFast(plan, Inputs(userData), ref snapshot, ref specialization, out _));
         Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        Assert.True(ResourceMaterializer.RevalidateFast(snapshot));
+        userData[0] += 0x1000;
+        Assert.False(ResourceMaterializer.RevalidateFast(snapshot));
     }
 
     // A 3D read of a heap record also has the record's 2D-array element: a record that holds a 2D texture has a null 3D

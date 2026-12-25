@@ -335,10 +335,12 @@ internal sealed partial class MaterializationProgram
 
     private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder)
     {
-        var sourceWords = new int[plan.MaterializationSources.Count][];
+        // The descriptors of the heaps follow the materialized sources.
+        var count = plan.MaterializationSources.Count;
+        var sourceWords = new int[count + plan.HeapRecordSources.Count][];
         for (var index = 0; index < sourceWords.Length; index++)
         {
-            var source = plan.MaterializationSources[index];
+            var source = index < count ? plan.MaterializationSources[index] : plan.HeapRecordSources[index - count].Source;
             if (source >= plan.DescriptorSources.Count)
             {
                 return null;
@@ -722,7 +724,8 @@ internal sealed partial class MaterializationProgram
         {
             var registers = _sourceWords[source];
             output.Offsets[source] = cursor;
-            var inactive = activeSources.Length != 0 && !activeSources[plan.MaterializationSources[source]];
+            // Heaps are read whatever branches the program takes.
+            var inactive = activeSources.Length != 0 && source < plan.MaterializationSources.Count && !activeSources[plan.MaterializationSources[source]];
             for (var word = 0; word < registers.Length; word++)
             {
                 var register = registers[word];
@@ -794,8 +797,8 @@ internal sealed partial class MaterializationProgram
         Evaluate(inputs, scratch);
         var values = scratch.Values;
         var valid = scratch.Valid;
-        var evaluated = new List<DescriptorWords>(_sourceWords.Length);
-        for (var source = 0; source < _sourceWords.Length; source++)
+        var evaluated = new List<DescriptorWords>(plan.MaterializationSources.Count);
+        for (var source = 0; source < plan.MaterializationSources.Count; source++)
         {
             var registers = _sourceWords[source];
             var words = new uint[registers.Length];

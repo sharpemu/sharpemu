@@ -376,7 +376,8 @@ public static partial class ResourceMaterializer
     {
         var info = plan.Info;
         if (snapshot.Buffers.Length != info.Buffers.Count || snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length < info.Samplers.Count ||
-            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues))
+            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues) ||
+            !snapshot.Heaps.AsSpan().SequenceEqual(HeapsOf(plan, output)))
         {
             return Fail();
         }
@@ -439,10 +440,9 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    // The fast path assembles no bindless heap descriptors and evaluates only the planned ranges, so a program that reads
-    // heap records, or whose ranges the planner extends, takes the full path.
+    // The fast path evaluates only the planned ranges, so a program whose ranges the planner extends takes the full path.
     public static bool CanMaterializeFast(ShaderResourcePlan plan) =>
-        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.HeapRecordSources.Count == 0 &&
+        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 &&
         !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is not null;
 
     // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers and of the device record counts
@@ -788,6 +788,7 @@ public static partial class ResourceMaterializer
                 FlattenedResourceTable = table,
                 UserData = userData,
                 DeviceAddressRanges = ranges,
+                Heaps = HeapsOf(plan, output),
                 MipStatistics = statistics,
                 Origin = OriginOf(plan, inputs),
             };
@@ -808,7 +809,10 @@ public static partial class ResourceMaterializer
             samplers[index] = output.Source(bufferCount + imageCount + index).ToArray();
         }
 
-        var materialized = new MaterializedSnapshot { Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData };
+        var materialized = new MaterializedSnapshot
+        {
+            Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData, Heaps = HeapsOf(plan, output),
+        };
         return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, recordPixelMipStatistics, ref snapshot, ref specialization, out failure);
     }
 
@@ -955,6 +959,7 @@ public static partial class ResourceMaterializer
                 FlattenedResourceTable = materialized.FlattenedTable,
                 UserData = materialized.UserData,
                 DeviceAddressRanges = ranges,
+                Heaps = materialized.Heaps,
                 MipStatistics = statistics,
                 Origin = OriginOf(plan, inputs),
             };
@@ -1029,6 +1034,7 @@ public static partial class ResourceMaterializer
             FlattenedResourceTable = nextSnapshot.FlattenedTable,
             UserData = nextSnapshot.UserData,
             DeviceAddressRanges = ranges,
+            Heaps = nextSnapshot.Heaps,
             Origin = OriginOf(plan, inputs),
         };
         specialization = nextSpecialization;
@@ -1684,15 +1690,27 @@ public static partial class ResourceMaterializer
                 return Fail();
             }
 
-            var view = plan.HeapRecordSources[index];
-            heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
-            {
-                Demand = HeapViewDemand(plan.Hash, index),
-                PointeeOffset = view.PointeeOffset,
-            };
+            heaps[index] = HeapOf(plan, index, words[index].Dwords);
         }
 
         return true;
+    }
+
+    private static BindlessHeapDescriptor HeapOf(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words)
+    {
+        var view = plan.HeapRecordSources[index];
+        return BindlessHeapDescriptor.FromWords(view.Sampler, words, view.Immediate, view.R128) with
+        {
+            Demand = HeapViewDemand(plan.Hash, index),
+            PointeeOffset = view.PointeeOffset,
+        };
+    }
+
+    private static BindlessHeapDescriptor[] HeapsOf(ShaderResourcePlan plan, MaterializationProgram.Output output)
+    {
+        var heaps = plan.HeapRecordSources.Count == 0 ? [] : new BindlessHeapDescriptor[plan.HeapRecordSources.Count];
+        for (var index = 0; index < heaps.Length; index++) heaps[index] = HeapOf(plan, index, output.Source(plan.MaterializationSources.Count + index));
+        return heaps;
     }
 
     // The key of a program's heap view (BindlessHeapDescriptor.Demand): its program hash and view number, never 0.
