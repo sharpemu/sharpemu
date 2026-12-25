@@ -291,7 +291,7 @@ public static partial class Gen5SpirvTranslator
                     result = EmitHalfResult(
                         instruction,
                         destination,
-                        BitwiseAnd(Ext(58, _uintType, vector), UInt(0xFFFF)));
+                        BitwiseAnd(PackHalves(vector), UInt(0xFFFF)));
                     break;
                 }
                 case "VCvtF32F16":
@@ -2857,6 +2857,34 @@ public static partial class Gen5SpirvTranslator
                 _module.AddInstruction(SpirvOp.FConvert, half, value), _module.Constant(half, 0));
             var nan = SelectU(UCmp(SpirvOp.UGreaterThan, bits, UInt(0x7FFF_FFFF)), UInt(0xFE00), UInt(0x7E00));
             return SelectU(IsNan(value), nan, Bitcast(_uintType, narrowed));
+        }
+
+        private uint _packHalves;
+
+        // PackHalf2x16 leaves rounding to the driver. Guest conversions require ties to even.
+        private uint PackHalves(uint pair)
+        {
+            if (_request.NativeFloat16Conversions)
+            {
+                HalfType();
+                return Bitcast(_uintType, _module.AddInstruction(SpirvOp.FConvert, _half2Type, pair));
+            }
+
+            if (_packHalves == 0) _packHalves = _module.AllocateId();
+            return _module.AddInstruction(SpirvOp.FunctionCall, _uintType, _packHalves, pair);
+        }
+
+        private void EmitPackHalvesFunction()
+        {
+            if (_packHalves == 0) return;
+
+            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _vec2Type), 0, _packHalves);
+            var pair = _module.AddFunctionParameter(_vec2Type);
+            _module.AddLabel();
+            uint HalfBits(uint index) => EmitFloatToHalf(Bitcast(_uintType,
+                _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, pair, index)));
+            _module.AddStatement(SpirvOp.ReturnValue, BitwiseOr(HalfBits(0), ShiftLeftLogical(HalfBits(1), UInt(16))));
+            _module.EndFunction();
         }
 
         private uint HalfConstant(uint bits) => _module.Constant(HalfType(), bits);

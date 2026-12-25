@@ -107,8 +107,10 @@ public sealed class RuntimeBufferFormatTests
     {
         var plan = Extract(Program([.. Enumerable.Range(0, stores).Select(i => BufferStore((uint)i * 8, 0, i * 4, formatted: true)), EndProgram((uint)stores * 8)]), userDataCount: 4);
         SharedTranslationPolicy.AssignFormatSlots(plan.Info);
-        // main, the shared conversion and the write it shares with every other store of the binding
-        Assert.Equal([0u, control, 0u], FunctionControls(Compile(plan, ResourceSpecialization.Default(plan.Info)).Spirv));
+        var spirv = Compile(plan, ResourceSpecialization.Default(plan.Info)).Spirv;
+        // main, the shared conversion, its half conversion and the write it shares with every other store of the binding
+        Assert.Equal([0u, control, 0u, 0u], FunctionControls(spirv));
+        Gen5ScalarLaneTransferTests.ValidateWithInstalledSdk(spirv);
     }
 
     internal static List<uint> FunctionControls(byte[] spirv)

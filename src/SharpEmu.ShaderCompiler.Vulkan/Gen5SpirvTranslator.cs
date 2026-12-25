@@ -589,6 +589,7 @@ public static partial class Gen5SpirvTranslator
                 EmitRelativeRegisterReader(_readRelativeRegister, _vectorRegisterVariables);
                 EmitRelativeRegisterReader(_readUpperRelativeRegister, _upperVectorRegisterVariables);
                 EmitBoundFormatStoreFunctions();
+                EmitPackHalvesFunction();
                 EmitBoundFormatLoadFunctions();
                 EmitMaskedStoreFunctions();
                 // Last: any function above may store through a device address.
@@ -5628,7 +5629,7 @@ public static partial class Gen5SpirvTranslator
             {
                 var low = values[index];
                 var high = index + 1 < values.Length ? values[index + 1] : UInt(0);
-                var halves = Ext(58, _uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type,
+                var halves = PackHalves(_module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type,
                     Bitcast(_floatType, low), Bitcast(_floatType, high)));
                 var integers = BitwiseOr(BitwiseAnd(low, UInt(0xFFFF)), ShiftLeftLogical(BitwiseAnd(high, UInt(0xFFFF)), UInt(16)));
                 var packed = _module.AddInstruction(SpirvOp.Select, _uintType, integer, integers, halves);
@@ -6155,7 +6156,7 @@ public static partial class Gen5SpirvTranslator
                             _vec2Type,
                             Bitcast(_floatType, SaturateToHalfRange(value)),
                             Float(0f));
-                        return BitwiseAnd(Ext(58, _uintType, pair), UInt(0xFFFF));
+                        return BitwiseAnd(PackHalves(pair), UInt(0xFFFF));
                     }
 
                     return BitwiseAnd(value, UInt(mask));
@@ -8875,7 +8876,7 @@ public static partial class Gen5SpirvTranslator
                     _vec2Type,
                     Bitcast(_floatType, low),
                     Bitcast(_floatType, high));
-                return Ext(58, _uintType, pair);
+                return PackHalves(pair);
             }
 
             return BitwiseOr(

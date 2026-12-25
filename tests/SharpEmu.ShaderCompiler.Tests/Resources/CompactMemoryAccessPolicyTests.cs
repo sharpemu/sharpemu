@@ -123,8 +123,10 @@ public sealed class CompactMemoryAccessPolicyTests
         var standard = Compile(program, compact: false, ShaderStage.Vertex);
         Assert.True(compact.Length * 2 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
 
-        var pair = Compile(Program([.. code.Take(6), EndProgram(0x28)]), compact: false, ShaderStage.Vertex);
-        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(pair));
+        var pair = Program([.. code.Take(6), EndProgram(0x28)]);
+        // Entry and format decoder, plus one shared rounding function without native halves.
+        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(Compile(pair, false, ShaderStage.Vertex, nativeHalf: true)));
+        Assert.Equal([0u, 0u, 0u], RuntimeBufferFormatTests.FunctionControls(Compile(pair, false, ShaderStage.Vertex)));
     }
 
     // Ghost of Yotei's compute program F84BC15C66F7B4DB makes ~128 D16 xyzw and x formatted reads through V#s it loads
@@ -270,7 +272,7 @@ public sealed class CompactMemoryAccessPolicyTests
         return written;
     }
 
-    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute)
+    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute, bool nativeHalf = false)
     {
         var plan = Extract(program, userDataCount: 0, stage: stage);
         Assert.True(plan.Info.UsesDeviceAddresses);
@@ -279,7 +281,8 @@ public sealed class CompactMemoryAccessPolicyTests
         var layout = BindingLayout.Allocate(resources.Info, [], false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
             BindingLayout.ReadsShaderBase(program));
         Assert.Equal(compact, layout.Find(DescriptorBindingKind.DeviceAddressFallback) is not null);
-        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
+        var request = new ShaderCompileRequest(plan, resources, layout) { NativeFloat16Conversions = nativeHalf };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
         return shader.Spirv;
     }
