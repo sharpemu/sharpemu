@@ -881,7 +881,7 @@ public sealed partial class ResourceMaterializationCache
     private const int DrawHistoryCapacity = 65536;
     private readonly Dictionary<ulong, uint[]> _drawHistories = new();
 
-    private void NoteChurn(ulong drawKey, IReadOnlyList<uint> userData, ulong[]? learned, AddressRebase rebase)
+    private void NoteChurn(ulong drawKey, IReadOnlyList<uint> userData, ulong[]? learned, ShaderResourcePlan plan)
     {
         if (!_drawHistories.TryGetValue(drawKey, out var previous) || previous.Length != userData.Count)
         {
@@ -914,7 +914,7 @@ public sealed partial class ResourceMaterializationCache
             return;
         }
 
-        if (rebase.IsLearnable(changed))
+        if (RebaseOf(drawKey, plan).IsLearnable(changed))
             _totalChurnLearnable.Increment();
         else
             _totalChurnUnlearnable.Increment();
@@ -1174,10 +1174,26 @@ public sealed partial class ResourceMaterializationCache
         var normalization = NormalizationOf(plan);
         var drawKey = DrawKeyOf(plan, inputs);
         _learnedUserData.TryGetValue(drawKey, out var learned);
-        var rebase = RebaseOf(drawKey, plan);
-        var key = KeyOf(drawKey, inputs.UserData, learned, rebase.Active);
-        var found = TryFind(key, plan, inputs, rebase.Active, out var cached);
+        _rebases.TryGetValue(drawKey, out var rebase);
+        var key = KeyOf(drawKey, inputs.UserData, learned, rebase?.Active);
+        var found = TryFind(key, plan, inputs, rebase?.Active ?? [], out var cached);
         _lookupTicks = OutcomeTimingEnabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        if (!found && _sightings is { } sightings)
+        {
+            ref var sighting = ref sightings[key & (SightingSlots - 1)];
+            NoteChurn(drawKey, inputs.UserData, learned, plan);
+            if (sighting != key)
+            {
+                _outcome = MaterializeOutcome.FirstSighting;
+                sighting = key;
+                _totalFirstSightings.Increment();
+                return MaterializeUnrecorded(plan, inputs, ref snapshot, ref specialization, out failure);
+            }
+
+            sighting = 0;
+        }
+
+        rebase ??= RebaseOf(drawKey, plan);
         Entry? stale = null;
         (List<(int Buffer, uint Word)> Patches, ResourceSnapshot Snapshot, Entry From)? learning = null;
         if (found)
@@ -1351,21 +1367,7 @@ public sealed partial class ResourceMaterializationCache
                 return MaterializeUnrecorded(plan, inputs, ref snapshot, ref specialization, out failure);
             }
         }
-        else if (_sightings is { } sightings)
-        {
-            ref var sighting = ref sightings[key & (SightingSlots - 1)];
-            NoteChurn(drawKey, inputs.UserData, learned, rebase);
-            if (sighting != key)
-            {
-                _outcome = MaterializeOutcome.FirstSighting;
-                sighting = key;
-                _totalFirstSightings.Increment();
-                return MaterializeUnrecorded(plan, inputs, ref snapshot, ref specialization, out failure);
-            }
-
-            sighting = 0;
-        }
-        else
+        else if (_sightings is null)
         {
             _totalNotFound.Increment();
         }

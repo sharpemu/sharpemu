@@ -577,4 +577,19 @@ public sealed class ResourceMaterializationPerformanceTests
         Assert.Equal(2, cache.Misses);
         Assert.Equal([77u, 22, 33, 44], snapshot.FlattenedResourceTable);
     }
+
+    [Fact]
+    public void FirstSightingAllocatesOnlyForTheDraw()
+    {
+        const int count = 512;
+        var plan = Extract(Program([.. Enumerable.Range(0, count).Select(i => ScalarLoad((uint)i * 8, 0, 16, immediateOffset: i * 4)),
+            EndProgram(count * 8)]));
+        var memory = new TestWordMemory { Words = new uint[count] };
+        Assert.True(RunTable(new ResourceMaterializationCache(limitChurn: true), plan, memory, out _));
+        var cache = new ResourceMaterializationCache(limitChurn: true);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.True(RunTable(cache, plan, memory, out var snapshot));
+        Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < count * 32);
+        Assert.Equal(count, snapshot.FlattenedResourceTable.Length);
+    }
 }
