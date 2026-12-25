@@ -40,6 +40,20 @@ internal static unsafe partial class VulkanVideoPresenter
         bool MaterializationProgram.ILevelReader.CanSkipFullGuard =>
             OnCommandThread && !OnResolveWorker && _guestPublications.NoPendingRanges;
 
+        // Preparation batches round trips only across readback windows.
+        bool MaterializationProgram.ILevelReader.NeedsPreparation(MaterializationProgram.WordRun[] runs, ulong[] addresses)
+        {
+            if (!OnCommandThread || OnResolveWorker) return false;
+            var window = addresses[0] >> WordReadbackWindowShift;
+            foreach (ref readonly var run in runs.AsSpan())
+            {
+                var start = addresses[run.Start];
+                if (start >> WordReadbackWindowShift != window ||
+                    (start + (uint)(run.Bytes - sizeof(uint))) >> WordReadbackWindowShift != window) return true;
+            }
+            return false;
+        }
+
         bool MaterializationProgram.ILevelReader.TryLevel(MaterializationProgram.WordRun[] runs, ulong[] addresses,
             int[] targets, int[] offsets, ulong[] values, bool[] valid)
         {

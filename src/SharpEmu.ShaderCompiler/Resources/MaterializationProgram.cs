@@ -51,15 +51,14 @@ internal sealed partial class MaterializationProgram
     {
         bool TryReadBeforeDispatch(ulong address, Span<byte> bytes) => false;
         bool CanSkipFullGuard => false;
+        bool NeedsPreparation(WordRun[] runs, ulong[] addresses);
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
     }
 
-    [ThreadStatic] internal static bool IndirectRebind;
-
     // A recorder, a speculative read or a replacement delegate must still see every read.
-    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs, bool allowDirect = false) =>
-        (IndirectRebind || allowDirect) && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
+        !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive && !ResourceReadRecorder.Active &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
         ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
             ? host : null;
@@ -137,7 +136,6 @@ internal sealed partial class MaterializationProgram
             if (inputs.ReadResidentMemory is not { } resident || inputs.ReadMemory is null) return false;
             scratch.EnsureReads(reads.Length);
             var addresses = scratch.Addresses;
-            var prepare = inputs.ReadsClean ? null : inputs.PrepareWordReads;
             ulong previous = 0;
             foreach (var run in runs)
             {
@@ -182,14 +180,19 @@ internal sealed partial class MaterializationProgram
                 previous = address + (uint)(run.Bytes - sizeof(uint));
                 addresses[run.Start] = address;
                 scratch.NullBases[run.Start] = pointer;
-                if (prepare is not null)
-                    for (var i = run.Start + 1; i < run.End; i++) addresses[i] = address + (uint)offsets[i];
             }
 
             if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
                 reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid)) return true;
 
-            prepare?.Invoke(addresses.AsSpan(0, reads.Length));
+            if (!inputs.ReadsClean && inputs.PrepareWordReads is { } prepare &&
+                (prepare.Target is not ILevelReader host || host.NeedsPreparation(runs, addresses)))
+            {
+                foreach (var run in runs)
+                    for (var i = run.Start + 1; i < run.End; i++) addresses[i] = addresses[run.Start] + (uint)offsets[i];
+                prepare(addresses.AsSpan(0, reads.Length));
+            }
+
             var sampled = MaterializationTally.SamplingThread;
             var started = sampled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             foreach (var run in runs)
