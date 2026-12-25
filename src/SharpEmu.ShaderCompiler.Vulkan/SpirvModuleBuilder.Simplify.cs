@@ -17,17 +17,14 @@ public sealed partial class SpirvModuleBuilder
     private readonly Dictionary<uint, ulong> _wideConstantValues = [];
     private readonly Dictionary<uint, uint> _floatConstantBits = [];
     private readonly Dictionary<uint, Definition> _definitions = [];
-    // The current block's expressions. A snapshot (BlockState) and the blocks that inherit all of it share one table: it
-    // is copied before its first change and replaced instead of cleared, so neither a branch nor an inheriting block
-    // entry copies it.
-    private ExpressionTable _blockValues = new();
-    private bool _blockValuesShared;
-    // A copy of a shared table holds all of its entries with the same values: a shared table never changes again, and a
-    // copy only gains entries. A table is cleared only while unshared, so no other table names it as a base.
-    private const int MaxExpressionBases = 32;
-    private int _blockValuesSerial;
-    private int[] _blockValuesBases = [];
-    private int _nextExpressionSerial;
+    // A block can use the expressions of the blocks that dominate it, and no others. One table holds them, for one block at
+    // a time (_heldBlock). On its way to another block it drops what the blocks it leaves have added and takes what those
+    // it enters have: the arms of a branch follow one another, so most expressions come in once and go once.
+    private readonly Dictionary<InstructionKey, uint> _blockValues = [];
+    // Every expression with its value, block after block.
+    private readonly List<(InstructionKey Key, uint Value)> _addedValues = [];
+    private ExpressionBlock _block = new(null, 0);
+    private ExpressionBlock? _heldBlock;
     private readonly HashSet<uint> _localVariables = [];
     private readonly HashSet<uint> _escapedVariables = [];
     private readonly Dictionary<uint, uint> _elementBases = [];
@@ -62,61 +59,16 @@ public sealed partial class SpirvModuleBuilder
 
     private readonly record struct Definition(SpirvOp Opcode, uint Type, uint[] Operands);
 
-    // ExpressionSerial names the expression table; ExpressionBases are the tables it was copied from, nearest first.
-    private sealed record BlockState(Dictionary<uint, uint> Values, ExpressionTable Expressions,
-        int ExpressionSerial, int[] ExpressionBases);
+    private sealed record BlockState(Dictionary<uint, uint> Values, ExpressionBlock Expressions);
 
-    // A block expression table: an immutable base, shared with other tables, and the table's own entries, which never
-    // repeat a key of the base. A copy keeps the base and copies only the own entries; once those are many, the copy
-    // folds them into a new base. A table that shares an inherited table of thousands of entries copies a few.
-    private sealed class ExpressionTable
+    // The expressions one block added, a run of _addedValues, and the nearest block that dominates it; none for a block that
+    // knows nothing of the blocks before it.
+    private sealed class ExpressionBlock(ExpressionBlock? dominator, int first)
     {
-        private const int MaxOwnEntries = 512;
-
-        private Dictionary<InstructionKey, uint>? _base;
-        private Dictionary<InstructionKey, uint> _own = [];
-
-        public int Count => (_base?.Count ?? 0) + _own.Count;
-
-        public Dictionary<InstructionKey, uint>? Base => _base;
-
-        public Dictionary<InstructionKey, uint> Own => _own;
-
-        // A shared predecessor table is never modified. Its base can therefore also be the join's base.
-        public void InheritBase(Dictionary<InstructionKey, uint> inherited) => _base = inherited;
-
-        public bool TryGetValue(InstructionKey key, out uint value) =>
-            _own.TryGetValue(key, out value) || (_base is not null && _base.TryGetValue(key, out value));
-
-        public void Set(InstructionKey key, uint value) => _own[key] = value;
-
-        public void Clear()
-        {
-            _base = null;
-            _own.Clear();
-        }
-
-        public ExpressionTable Copy()
-        {
-            if (_own.Count < MaxOwnEntries)
-            {
-                return new ExpressionTable { _base = _base, _own = new Dictionary<InstructionKey, uint>(_own) };
-            }
-
-            if (_base is null)
-            {
-                return new ExpressionTable { _base = _own };
-            }
-
-            var merged = new Dictionary<InstructionKey, uint>(_base);
-            merged.EnsureCapacity(_base.Count + _own.Count);
-            foreach (var (key, value) in _own)
-            {
-                merged.Add(key, value);
-            }
-
-            return new ExpressionTable { _base = merged };
-        }
+        public readonly ExpressionBlock? Dominator = dominator;
+        public readonly int Depth = dominator is null ? 0 : dominator.Depth + 1;
+        public readonly int First = first;
+        public int Count;
     }
 
     private readonly struct InstructionKey : IEquatable<InstructionKey>
@@ -203,14 +155,14 @@ public sealed partial class SpirvModuleBuilder
         }
 
         var lookup = new InstructionKey(opcode, resultType, operands);
-        if (_blockValues.TryGetValue(lookup, out var existing))
+        if (BlockValues().TryGetValue(lookup, out var existing))
         {
             return existing;
         }
 
         var result = EmitResult(_functions, opcode, resultType, operands);
         var key = new InstructionKey(opcode, resultType, operands.ToArray());
-        WritableBlockValues().Set(key, result);
+        AddBlockValue(key, result);
         _definitions[result] = new Definition(opcode, resultType, key.Operands);
         return result;
     }
@@ -284,11 +236,11 @@ public sealed partial class SpirvModuleBuilder
         }
 
         var lookup = new InstructionKey(SpirvOp.AccessChain, resultType, operands);
-        if (!_blockValues.TryGetValue(lookup, out element))
+        if (!BlockValues().TryGetValue(lookup, out element))
         {
             element = EmitResult(_functions, SpirvOp.AccessChain, resultType, operands);
             var key = new InstructionKey(SpirvOp.AccessChain, resultType, operands.ToArray());
-            WritableBlockValues().Set(key, element);
+            AddBlockValue(key, element);
             _definitions[element] = new Definition(SpirvOp.AccessChain, resultType, key.Operands);
         }
 
@@ -309,13 +261,13 @@ public sealed partial class SpirvModuleBuilder
         if (operands.Length == 1 && IsImmutablePointer(pointer))
         {
             var lookup = new InstructionKey(SpirvOp.Load, resultType, operands);
-            if (_blockValues.TryGetValue(lookup, out var loaded))
+            if (BlockValues().TryGetValue(lookup, out var loaded))
             {
                 return loaded;
             }
 
             var value = EmitResult(_functions, SpirvOp.Load, resultType, operands);
-            WritableBlockValues().Set(new InstructionKey(SpirvOp.Load, resultType, operands.ToArray()), value);
+            AddBlockValue(new InstructionKey(SpirvOp.Load, resultType, operands.ToArray()), value);
             return value;
         }
 
@@ -595,8 +547,7 @@ public sealed partial class SpirvModuleBuilder
                 continue;
             }
 
-            state ??= new BlockState(new Dictionary<uint, uint>(_variableValues), ShareBlockValues(), _blockValuesSerial,
-                _blockValuesBases);
+            state ??= new BlockState(new Dictionary<uint, uint>(_variableValues), _block);
             if (!_incomingStates.TryGetValue(target, out var incoming))
             {
                 incoming = [];
@@ -618,33 +569,13 @@ public sealed partial class SpirvModuleBuilder
         }
 
         var first = incoming[0].State;
-        if (incoming.Count == 1)
+        var dominator = first.Expressions;
+        foreach (var (_, state) in incoming)
         {
-            // One predecessor: the block inherits every expression of its state.
-            InheritBlockValues(first);
-        }
-        else if (CommonExpressionBase(incoming) is { } common)
-        {
-            // Every incoming table is this one or a copy of it with more entries: their common expressions are its own.
-            InheritBlockValues(common);
-        }
-        else
-        {
-            if (first.Expressions.Base is { } inherited)
-            {
-                if (incoming.TrueForAll(edge => ReferenceEquals(edge.State.Expressions.Base, inherited)))
-                {
-                    _blockValues.InheritBase(inherited);
-                }
-                else
-                {
-                    InheritHeldExpressions(incoming, inherited);
-                }
-            }
-
-            InheritHeldExpressions(incoming, first.Expressions.Own);
+            dominator = CommonDominator(dominator, state.Expressions);
         }
 
+        _block = new ExpressionBlock(dominator, _addedValues.Count);
         if (!_loopHeaders.Contains(label))
         {
             foreach (var (pointer, value) in first.Values)
@@ -661,62 +592,52 @@ public sealed partial class SpirvModuleBuilder
         _inheritedLabels[label] = incoming.Count;
     }
 
-    private void InheritBlockValues(BlockState state)
+    private static ExpressionBlock? CommonDominator(ExpressionBlock? one, ExpressionBlock? other)
     {
-        _blockValues = state.Expressions;
-        _blockValuesShared = true;
-        _blockValuesSerial = state.ExpressionSerial;
-        _blockValuesBases = state.ExpressionBases;
+        while (!ReferenceEquals(one, other))
+        {
+            if (one is null || other is null) return null;
+            if (one.Depth >= other.Depth) one = one.Dominator;
+            else other = other.Dominator;
+        }
+
+        return one;
     }
 
-    // The incoming state whose expression table every incoming table is or was copied from, if one is.
-    private static BlockState? CommonExpressionBase(List<(uint Block, BlockState State)> incoming)
+    // The expressions the current block can use.
+    private Dictionary<InstructionKey, uint> BlockValues()
     {
-        var candidate = incoming[0].State;
-        foreach (var (_, state) in incoming)
+        if (ReferenceEquals(_heldBlock, _block))
         {
-            if (state.Expressions.Count < candidate.Expressions.Count)
-            {
-                candidate = state;
-            }
+            return _blockValues;
         }
 
-        foreach (var (_, state) in incoming)
+        var common = CommonDominator(_heldBlock, _block);
+        if (common is null)
         {
-            if (state.ExpressionSerial != candidate.ExpressionSerial &&
-                Array.IndexOf(state.ExpressionBases, candidate.ExpressionSerial) < 0)
-            {
-                return null;
-            }
+            _blockValues.Clear();
         }
 
-        return candidate;
+        for (var left = _heldBlock; common is not null && !ReferenceEquals(left, common); left = left!.Dominator)
+        {
+            for (var index = left!.First; index < left.First + left.Count; index++) _blockValues.Remove(_addedValues[index].Key);
+        }
+
+        for (var entered = _block; !ReferenceEquals(entered, common); entered = entered.Dominator!)
+        {
+            for (var index = entered.First; index < entered.First + entered.Count; index++)
+                _blockValues.Add(_addedValues[index].Key, _addedValues[index].Value);
+        }
+
+        _heldBlock = _block;
+        return _blockValues;
     }
 
-    private void InheritHeldExpressions(List<(uint Block, BlockState State)> incoming, Dictionary<InstructionKey, uint> expressions)
+    private void AddBlockValue(InstructionKey key, uint value)
     {
-        foreach (var (expression, value) in expressions)
-        {
-            if (HeldByOthers(incoming, expression, value))
-            {
-                _blockValues.Set(expression, value);
-            }
-        }
-    }
-
-    // Whether every incoming state after the first holds the first state's expression with the same value. A loop, not a
-    // closure and delegate per expression: blocks inherit thousands of expressions.
-    private static bool HeldByOthers(List<(uint Block, BlockState State)> incoming, InstructionKey expression, uint value)
-    {
-        for (var index = 1; index < incoming.Count; index++)
-        {
-            if (!incoming[index].State.Expressions.TryGetValue(expression, out var other) || other != value)
-            {
-                return false;
-            }
-        }
-
-        return true;
+        BlockValues().Add(key, value);
+        _addedValues.Add((key, value));
+        _block.Count++;
     }
 
     private uint MergeIncomingValue(uint pointer, uint value, List<(uint Block, BlockState State)> incoming)
@@ -799,41 +720,7 @@ public sealed partial class SpirvModuleBuilder
     private void ResetBlockState()
     {
         ResetMemoryState();
-        if (_blockValuesShared)
-        {
-            _blockValues = new ExpressionTable();
-            _blockValuesShared = false;
-        }
-        else
-        {
-            _blockValues.Clear();
-        }
-
-        _blockValuesSerial = ++_nextExpressionSerial;
-        _blockValuesBases = [];
-    }
-
-    // The expression table for a snapshot: the live dictionary itself, which is copied before its next change.
-    private ExpressionTable ShareBlockValues()
-    {
-        _blockValuesShared = true;
-        return _blockValues;
-    }
-
-    private ExpressionTable WritableBlockValues()
-    {
-        if (_blockValuesShared)
-        {
-            _blockValues = _blockValues.Copy();
-            _blockValuesShared = false;
-            var bases = new int[Math.Min(_blockValuesBases.Length + 1, MaxExpressionBases)];
-            bases[0] = _blockValuesSerial;
-            Array.Copy(_blockValuesBases, 0, bases, 1, bases.Length - 1);
-            _blockValuesBases = bases;
-            _blockValuesSerial = ++_nextExpressionSerial;
-        }
-
-        return _blockValues;
+        _block = new ExpressionBlock(null, _addedValues.Count);
     }
 
     private void NoteResultType(uint id, uint type) => _resultTypes[id] = type;
