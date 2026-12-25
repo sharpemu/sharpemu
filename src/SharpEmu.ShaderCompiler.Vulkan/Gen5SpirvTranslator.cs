@@ -11009,12 +11009,10 @@ public static partial class Gen5SpirvTranslator
 
         private void StoreBufferWord(int binding, uint dwordAddress, uint value)
         {
-            EmitConditional(
-                IsBufferWordInRange(binding, dwordAddress),
-                () =>
-                {
-                    Store(BufferWordPointer(binding, dwordAddress), value);
-                });
+            if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock && !_request.Bindings.UsesBufferLengths)
+                Store(BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), value);
+            else
+                EmitConditional(IsBufferWordInRange(binding, dwordAddress), () => Store(BufferWordPointer(binding, dwordAddress), value));
         }
 
         // A GLC DWORDX2 access: one 64-bit access when it is aligned and inside the pair view, else two dword accesses.

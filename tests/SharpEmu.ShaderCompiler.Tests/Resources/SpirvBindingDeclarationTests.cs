@@ -82,6 +82,15 @@ public sealed class SpirvBindingDeclarationTests
     }
 
     [Fact]
+    public void RobustDwordStoresUseTheDescriptorRange()
+    {
+        var (plan, resources, layout) = Prepare(Program(BufferStore(0, 4, dwords: 4), EndProgram(8)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { RobustBufferAccess2 = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.DoesNotContain((ushort)SpirvOp.ArrayLength, new SpirvModuleInspector(shader.Spirv).Opcodes);
+    }
+
+    [Fact]
     public void ThirtyTwoBufferBiasesHavePrivateLayout()
     {
         var instructions = new List<Gen5ShaderInstruction>();
