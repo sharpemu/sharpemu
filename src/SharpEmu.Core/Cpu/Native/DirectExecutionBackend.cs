@@ -6199,8 +6199,17 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		return LegacyGuestPriorities ? ThreadPriority.Normal : ThreadPriority.BelowNormal;
 	}
 
+	[ThreadStatic]
+	private static ulong? _appliedGuestAffinityMask;
+
 	private void ApplyGuestThreadAffinity(ulong guestAffinityMask)
 	{
+		if (_appliedGuestAffinityMask == guestAffinityMask)
+		{
+			return;
+		}
+
+		_appliedGuestAffinityMask = guestAffinityMask;
 		var hostAffinityMask = MapGuestThreadAffinity(guestAffinityMask);
 		if (hostAffinityMask == 0)
 		{
