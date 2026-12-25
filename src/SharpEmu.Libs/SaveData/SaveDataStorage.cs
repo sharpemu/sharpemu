@@ -64,7 +64,7 @@ public static class SaveDataStorage
         }
     }
 
-    private static void MergeDirectory(string sourceRoot, string destinationRoot)
+    internal static void MergeDirectory(string sourceRoot, string destinationRoot)
     {
         Directory.CreateDirectory(destinationRoot);
         foreach (var sourceFile in Directory.EnumerateFiles(sourceRoot))

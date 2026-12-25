@@ -43,8 +43,11 @@ public static class SaveDataExports
     // Emulator guard against corrupt or misread sizes, not a platform limit.
     private const ulong SaveDataMemoryMaxSize = 64UL * 1024 * 1024;
     private static readonly object _stateGate = new();
-    private static readonly Dictionary<int, string> _preparedTransactionResources = [];
+    // In the order of their prepares.
+    private static readonly OrderedDictionary<int, PreparedUpdate> _preparedTransactionResources = [];
+    private const uint PrepareModeEnableCancel = 1u << 1;
     private const uint UmountModeCommit = 1u << 0;
+    private const uint UmountModeCancel = 1u << 1;
     private static readonly HashSet<int> _transactionResources = [];
     private static int _nextTransactionResource = 1;
     private static string? _titleId;
@@ -105,6 +108,12 @@ public static class SaveDataExports
         string TitleId,
         string DirName);
     private sealed record MountEntry(string SlotDir, string DirName, int UserId, ulong Blocks);
+    private sealed class PreparedUpdate(MountEntry? mount, string? before)
+    {
+        public readonly MountEntry? Mount = mount;
+        // A copy of the slot from before the update, null when there is none.
+        public string? Before = before;
+    }
 
     private static void EnqueueEvent(
         uint type,
@@ -550,7 +559,8 @@ public static class SaveDataExports
             var titleRoot = ResolveTitleSaveRoot(0, ResolveConfiguredTitleId());
             if (Directory.Exists(titleRoot))
             {
-                total = SafeDirectorySize(titleRoot);
+                total = new DirectoryInfo(titleRoot).EnumerateFiles().Sum(static file => file.Length) +
+                    Directory.EnumerateDirectories(titleRoot).Where(static dir => !IsCopy(dir)).Sum(SafeDirectorySize);
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -678,7 +688,7 @@ public static class SaveDataExports
     [SysAbiExport(Nid = "8EA5OMIL1lQ", ExportName = "sceSaveDataGetConvertProgress", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataGetConvertProgress(CpuContext ctx) => SaveDataGetProgress(ctx);
 
-    // Cancels a prepared update. Writes go straight to the host directory, so only the prepared state is released.
+    // Cancels a prepared update: the slot holds again what it held when the update began.
     [SysAbiExport(Nid = "e6y3WMBYbiM", ExportName = "sceSaveDataCancel", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataCancel(CpuContext ctx)
     {
@@ -689,12 +699,10 @@ public static class SaveDataExports
             {
                 return SetReturn(ctx, OrbisSaveDataErrorResourceInvalid);
             }
-
-            _preparedTransactionResources.Remove(resource);
         }
 
         TraceSaveData($"cancel resource={resource}");
-        return SetReturn(ctx, 0);
+        return SetReturn(ctx, EndUpdates(update => update.Key == resource, cancel: true));
     }
 
     [SysAbiExport(Nid = "eBSSNIG6hMk", ExportName = "sceSaveDataGetEventInfo", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
@@ -718,7 +726,7 @@ public static class SaveDataExports
             {
                 foreach (var dir in Directory.EnumerateDirectories(titleRoot))
                 {
-                    if (!string.Equals(Path.GetFileName(dir), "sce_sdmemory", StringComparison.Ordinal))
+                    if (!string.Equals(Path.GetFileName(dir), "sce_sdmemory", StringComparison.Ordinal) && !IsCopy(dir))
                     {
                         count++;
                     }
@@ -1197,7 +1205,6 @@ public static class SaveDataExports
             }
 
             _transactionResources.Remove(resource);
-            _preparedTransactionResources.Remove(resource);
         }
 
         TraceSaveData($"delete_transaction_resource resource={resource}");
@@ -1215,14 +1222,99 @@ public static class SaveDataExports
         return UmountSaveData(ctx, ctx[CpuRegister.Rsi], mode);
     }
 
-    private static void CommitPreparedResources(string mountPoint)
+    private static string? CopySlot(string? slotDir, bool mayCancel)
     {
+        string? before = null;
+        try
+        {
+            // Without cancellation support only an empty slot needs a snapshot.
+            if (slotDir is not null && (mayCancel || Directory.EnumerateFileSystemEntries(slotDir).All(entry => Path.GetFileName(entry) == "sce_sys")))
+            {
+                before = Path.Combine(Path.GetDirectoryName(slotDir)!, $"{CopyPrefix}{Guid.NewGuid():N}");
+                SaveDataStorage.MergeDirectory(slotDir, before);
+                Directory.SetLastWriteTimeUtc(before, Directory.GetLastWriteTimeUtc(slotDir));
+            }
+            return before;
+        }
+        catch
+        {
+            DropCopy(before);
+            throw;
+        }
+    }
+
+    private const string CopyPrefix = "sce_update_";
+
+    // The title knows nothing of the copy, nor of the space it takes.
+    private static bool IsCopy(string path) => Path.GetFileName(path).StartsWith(CopyPrefix, StringComparison.Ordinal);
+
+    // What cannot be deleted stays behind: it costs space, and must not hold up the update.
+    private static void DropCopy(string? copy)
+    {
+        try
+        {
+            if (!Directory.Exists(copy)) return;
+            // Windows does not delete a file that the guest has made read-only.
+            foreach (var file in Directory.EnumerateFiles(copy, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(copy, recursive: true);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            if (exception is UnauthorizedAccessException unauthorized) SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+            TraceSaveData($"copy of a save left at '{copy}': {exception.Message}");
+        }
+    }
+
+    private static int EndUpdates(Func<KeyValuePair<int, PreparedUpdate>, bool> which, bool cancel)
+    {
+        lock (_mountGate)
         lock (_stateGate)
         {
-            foreach (var resource in _preparedTransactionResources.Where(prepared => prepared.Value == mountPoint).Select(prepared => prepared.Key).ToArray())
+            // All of one mount. The first copy holds the slot from before all of them.
+            var updates = _preparedTransactionResources.Where(which).ToArray();
+            if (updates.Length == 0) return 0;
+            var slot = updates[0].Value.Mount?.SlotDir;
+            var first = cancel ? Array.Find(updates, static update => update.Value.Before is not null).Value : null;
+            if (slot is not null && first is not null)
             {
-                _preparedTransactionResources.Remove(resource);
+                var aside = first.Before + "_cancelled";
+                if (_slotOperations.ContainsKey(slot) || _mounts.Values.Any(entry =>
+                    !ReferenceEquals(entry, first.Mount) && SlotPathComparer.Equals(entry.SlotDir, slot)))
+                    return OrbisSaveDataErrorMountBusy;
+                try
+                {
+                    // Nothing is deleted before the copy has its place, so a complete save is on the disk at every moment.
+                    if (Directory.Exists(slot)) Directory.Move(slot, aside);
+                    try
+                    {
+                        Directory.Move(first.Before!, slot);
+                    }
+                    catch when (Directory.Exists(aside))
+                    {
+                        Directory.Move(aside, slot);
+                        throw;
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    if (exception is UnauthorizedAccessException unauthorized) SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+                    return OrbisSaveDataErrorInternal;
+                }
+
+                DropCopy(aside);
             }
+
+            // Later copies of the slot hold what a cancel has taken back, and earlier ones lack what a commit keeps.
+            var prepared = _preparedTransactionResources.Values.ToArray();
+            foreach (var update in cancel ? prepared.SkipWhile(update => update != first) : prepared.Take(Array.IndexOf(prepared, updates[^1].Value) + 1))
+            {
+                if (!SlotPathComparer.Equals(update.Mount?.SlotDir, slot)) continue;
+                DropCopy(update.Before);
+                update.Before = null;
+            }
+
+            foreach (var (resource, _) in updates) _preparedTransactionResources.Remove(resource);
+            return 0;
         }
     }
 
@@ -1233,22 +1325,23 @@ public static class SaveDataExports
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
         }
 
-        if (mountPointAddress != 0 && TryReadFixedAscii(ctx, mountPointAddress, 16, out var mountPoint) &&
+        if (TryReadFixedAscii(ctx, mountPointAddress, 16, out var mountPoint) &&
             !string.IsNullOrEmpty(mountPoint))
         {
             lock (_mountGate)
             {
-                if (!_mounts.Remove(mountPoint))
+                if (!_mounts.TryGetValue(mountPoint, out var mount))
                 {
                     return SetReturn(ctx, OrbisSaveDataErrorNotFound);
                 }
 
+                if ((mode & (UmountModeCommit | UmountModeCancel)) != 0)
+                {
+                    var result = EndUpdates(update => ReferenceEquals(update.Value.Mount, mount), cancel: (mode & UmountModeCancel) != 0);
+                    if (result != 0) return SetReturn(ctx, result);
+                }
+                _mounts.Remove(mountPoint);
                 KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
-            }
-
-            if ((mode & UmountModeCommit) != 0)
-            {
-                CommitPreparedResources(mountPoint);
             }
 
             TraceSaveData($"umount mount='{mountPoint}' mode=0x{mode:X}");
@@ -1793,17 +1886,38 @@ public static class SaveDataExports
             return ctx.SetReturn(OrbisSaveDataErrorParameter);
         }
 
+        PreparedUpdate? update;
+        lock (_mountGate)
         lock (_stateGate)
         {
+            var mount = _mounts.GetValueOrDefault(mountPoint);
             if (!_transactionResources.Contains(resource))
             {
                 return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
             }
 
-            _preparedTransactionResources[resource] = mountPoint;
+            // Prepared again, an update still began where its first copy was made. A mount point that is gone names no other update.
+            if (!_preparedTransactionResources.TryGetValue(resource, out update) || update.Before is null ||
+                (mount is not null && !ReferenceEquals(update.Mount, mount)))
+            {
+                var previous = update?.Before;
+                try
+                {
+                    update = new PreparedUpdate(mount, CopySlot(mount?.SlotDir, (prepareMode & PrepareModeEnableCancel) != 0));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    if (exception is UnauthorizedAccessException unauthorized) SharpEmu.HLE.Host.Windows.SandboxAccessLog.ReportBlocked(unauthorized);
+                    return ctx.SetReturn(OrbisSaveDataErrorInternal);
+                }
+
+                DropCopy(previous);
+                _preparedTransactionResources.Remove(resource);
+                _preparedTransactionResources.Add(resource, update);
+            }
         }
 
-        TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X}");
+        TraceSaveData($"prepare mount_point={mountPoint} resource={resource} mode=0x{prepareMode:X} before='{update.Before}'");
         return ctx.SetReturn(0);
     }
 
@@ -1832,12 +1946,10 @@ public static class SaveDataExports
             {
                 return ctx.SetReturn(OrbisSaveDataErrorResourceInvalid);
             }
-
-            _preparedTransactionResources.Remove(resource);
         }
 
         TraceSaveData($"commit resource={resource} mode=0x{commitMode:X}");
-        return ctx.SetReturn(0);
+        return ctx.SetReturn(EndUpdates(update => update.Key == resource, cancel: false));
     }
 
     // Save data memory: a small per-user blob titles read and write without
