@@ -111,6 +111,35 @@ public sealed class RuntimeBufferFormatTests
         return controls;
     }
 
+    [Fact]
+    public void ALargeProgramGivesItsFormattedLoadsAndStoresSlotsOfTheirOwn()
+    {
+        var code = new List<Gen5ShaderInstruction>
+        {
+            BufferLoad(0x00, 0, dwords: 4, formatted: true),
+            BufferStore(0x08, 4, dwords: 4, formatted: true),
+        };
+        var pc = 0x10u;
+        for (var index = 0; index < SharedTranslationPolicy.LargeProgramInstructions; index++, pc += 8)
+        {
+            code.Add(MoveVector(pc, 20, (uint)index));
+        }
+
+        code.Add(EndProgram(pc));
+        var plan = Extract(Program([.. code]), userDataCount: 8);
+        Assert.Equal([0, 1], plan.Info.Buffers.Select(static buffer => buffer.FormatSlot).Order());
+
+        uint[] stored = [0x3000, 0, 64, (22u << 12) | 0xFAC];
+        var specialization = Materialize(plan, Rgba32Float, stored);
+        Assert.Equal(specialization, Materialize(plan, R32Uint, stored));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, [], false, false, false);
+        var data = new uint[layout.ShaderDataDwordCount];
+        layout.WriteBufferFormats(data, resources.Info.Buffers, [R32Uint, stored]);
+        Assert.Equal(R32Uint[3], data[layout.BufferFormatsDword + (uint)resources.Info.Buffers[0].FormatSlot]);
+        Assert.Equal(stored[3], data[layout.BufferFormatsDword + (uint)resources.Info.Buffers[1].FormatSlot]);
+    }
+
     private static ShaderResourcePlan Plan(ShaderStage stage = ShaderStage.Compute)
     {
         var plan = Extract(Program(
@@ -121,11 +150,13 @@ public sealed class RuntimeBufferFormatTests
         return plan;
     }
 
-    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words)
+    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words) => Materialize(plan, words, Output);
+
+    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words, uint[] output)
     {
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([.. words, .. Output]), ref snapshot, ref specialization));
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([.. words, .. output]), ref snapshot, ref specialization));
         return specialization;
     }
 

@@ -342,7 +342,7 @@ public sealed partial class ShaderResourcePlan
         // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
         if (stage == ShaderStage.Compute)
         {
-            var formatSlot = 0;
+            var formatSlot = plan.Info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
             foreach (var buffer in plan.Info.Buffers)
                 if (buffer.Formatted && !buffer.Written) buffer.FormatSlot = formatSlot++;
         }
