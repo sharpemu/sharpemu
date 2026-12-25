@@ -237,11 +237,14 @@ public static partial class AmprExports
             {
                 _counters[(command.Counter + 1) % CounterSlots] = (uint)(next >> 32);
                 _counters[low] = (uint)next;
-                return;
+            }
+            else
+            {
+                var mask = (uint)(FieldMask(bits) << shift);
+                _counters[low] = (_counters[low] & ~mask) | ((uint)next << shift);
             }
 
-            var mask = (uint)(FieldMask(bits) << shift);
-            _counters[low] = (_counters[low] & ~mask) | ((uint)next << shift);
+            Monitor.PulseAll(_counterGate);
         }
     }
 
@@ -268,10 +271,9 @@ public static partial class AmprExports
 
     private static void WaitForCounter(CounterCommand command)
     {
-        var spinWait = new SpinWait();
-        while (!IsCounterWaitMet(command))
+        lock (_counterGate)
         {
-            spinWait.SpinOnce();
+            while (!IsCounterWaitMet(command)) Monitor.Wait(_counterGate);
         }
     }
 
