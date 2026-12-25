@@ -812,7 +812,8 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     [InlineData(false, 0x8041u, true)]
     [InlineData(false, 0x8041u, false, true)]
     [InlineData(true, 0x8061u, false, true)]
-    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false, bool registers = false)
+    [InlineData(false, 0x8041u, false, false, true)]
+    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false, bool registers = false, bool retry = false)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
         using var stream = new FlipStream(fixture.Vulkan!);
@@ -820,11 +821,9 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         presenter.LoadRenderingCommands();
         presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
         var memory = presenter.Harness;
-        var header = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
-        var code = header + 0x1000;
-        var table = header + 0x2000;
-        var output = header + 0x4000;
-        var label = header + 0x8000;
+        var header = memory.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var (code, table) = (header + 0x1000, header + 0x2000);
+        var (output, next, label) = (header + 0x4000, header + 0x6000, header + 0x8000);
         void Write(ulong address, params uint[] words) => memory.Write(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
         // Atomically add one through a descriptor in s[0:3] or loaded through s[0:1].
         if (registers) Write(code, 0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000);
@@ -837,7 +836,6 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         Assert.Equal(0, AgcExports.CreateShader(new CpuContext(memory.Memory, Generation.Gen5) { [CpuRegister.Rsi] = header, [CpuRegister.Rdx] = code }));
         Write(table, (uint)output, (uint)(output >> 32), 4, 0, (uint)output, (uint)(output >> 32), 64, 0);
         Write(table + 32, 2, 1, 1, 1, 1, 1);
-        var next = output + 0x2000;
         Write(output + 16, (uint)next, (uint)(next >> 32), 64, 0);
         var gate = new RenderHostDeviceTests.PausingMemory(memory.Memory, table + 16, 1, "SharpEmu deferred dispatch");
         presenter.SetField("_guestMemory", gate);
@@ -848,23 +846,31 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
             compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
             var address = registers ? output : table;
             compute.UserScalarCount = registers ? (byte)4 : (byte)2;
-            compute.UserScalars.Set(0, (uint)address, UserScalarKind.Unknown);
-            compute.UserScalars.Set(1, (uint)(address >> 32), UserScalarKind.Unknown);
+            compute.UserScalars.SetRange(0, [(uint)address, (uint)(address >> 32)], UserScalarKind.Unknown);
             if (registers) compute.UserScalars.Set(2, 4, UserScalarKind.Unknown);
             var groups = indirect ? 0u : 1u;
-            stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            void Dispatch() => stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            Dispatch();
+            var runs = stream.Translation.DispatchRuns!;
+            var arguments = indirect ? table + 32 : 0;
             if (indirect && registers)
             {
                 var window = stream.Interpreter.IndirectArguments!;
                 window.Fetch(table + 32, 12);
                 Assert.True(window.Overlaps(table + 32, 12));
             }
-
+            void Issue(ulong counts) => Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), groups, groups, groups, initiator, counts));
+            if (retry)
+            {
+                // The previous dispatch still owns this descriptor. The following table is readable.
+                compute.UserScalars.Set(0, (uint)output, UserScalarKind.Unknown);
+                Issue(arguments);
+                Assert.NotNull(runs.Barrier());
+                runs.BreakChain();
+            }
             if (registers) compute.UserScalars.Set(2, 64, UserScalarKind.Unknown);
             else compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
-            var runs = stream.Translation.DispatchRuns!;
-            var arguments = indirect ? table + 32 : 0;
-            Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), groups, groups, groups, initiator, arguments));
+            Issue(arguments);
             try
             {
                 if (!registers) Assert.True(gate.Paused.Wait(TimeSpan.FromSeconds(3)));
@@ -881,21 +887,21 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
                 stream.Translation.Dispatch(1, 1, 1, 1, initiator);
             }
             compute.UserScalars.Set(0, registers ? (uint)next : (uint)output + 16, UserScalarKind.Unknown);
-            stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            Dispatch();
             if (!ordered) Assert.True(stream.Translation.PendingWrites.HasPending(next + 60, 4));
             compute.UserScalars.Set(0, registers ? (uint)output : (uint)table + 16, UserScalarKind.Unknown);
             if (indirect)
             {
-                Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), 0, 0, 0, initiator, output + 16));
+                Issue(output + 16);
                 Assert.NotNull(runs.Barrier());
             }
             Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 17, WaitForGpu: true)));
         }, waiting =>
         {
             Assert.Equal(ordered, waiting);
-            Assert.Equal(0u, BitConverter.ToUInt32(memory.Read(label, 4)));
+            Assert.Equal(0u, memory.ReadUInt32(label));
         });
-        Assert.Equal(17u, BitConverter.ToUInt32(memory.Read(label, 4)));
+        Assert.Equal(17u, memory.ReadUInt32(label));
         var buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(output, 4));
         Assert.Equal(indirect || ordered ? 3u : 2u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(output), 4)));
         buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(next, 4));

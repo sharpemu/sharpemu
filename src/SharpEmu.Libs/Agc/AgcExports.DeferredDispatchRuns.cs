@@ -786,11 +786,13 @@ public static partial class AgcExports
                 try
                 {
                     var inputs = item.Inputs;
-                    if (!pipelines.RunDeferredRebind(inputs, out var program) ||
+                    // A missing permutation or a busy descriptor can be available at the next dispatch.
+                    var rebound = pipelines.RunDeferredRebind(inputs, out var program);
+                    if (!rebound ||
                         executor.ResolveDeferredDispatch(item.SubmitId, inputs.Compute, inputs.GroupsX, inputs.GroupsY, inputs.GroupsZ, inputs.Initiator,
                             program, serialOnly: false, inputs.IndirectArgumentsAddress, inputs.GpuThreadCounts) is not { } record)
                     {
-                        item.Kept!.WorkerRefused = true;
+                        if (rebound) item.Kept!.WorkerRefused = true;
                         item.Refused = true;
                         return;
                     }
