@@ -69,7 +69,7 @@ internal sealed class DirectTableBuilder
     private string Run()
     {
         if (!ResourceMaterializer.CanMaterializeFast(_plan)) return "materialization";
-        if (_plan.WrittenRangeCount != 0) return "written_ranges";
+        if (_plan.WrittenRangeCount != 0 && (_plan.Stage != ShaderStage.Compute || _plan.ResourceBranches.Count != 0)) return "written_ranges";
         var count = _plan.MaterializationSources.Count;
         SourceWords = new int[count + _plan.HeapRecordSources.Count][];
         for (var index = 0; index < SourceWords.Length; index++)
@@ -104,7 +104,7 @@ internal sealed class DirectTableBuilder
         for (var index = 0; index < _plan.DeviceAddressRanges.Count; index++)
         {
             var range = _plan.DeviceAddressRanges[index];
-            if (range.Written || range.Handle != index) return "unplanned_range";
+            if ((range.Written && !range.Plannable) || range.Handle != index) return "unplanned_range";
             if (!range.Plannable)
             {
                 Constant(0, out RangeWords[index * 2]);

@@ -276,7 +276,7 @@ public sealed class CopyKernelTests
         var compute = banks.Shader.Compute;
         if (defer)
         {
-            var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8001, forDeferral: false));
+            var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8001));
             var inputs = new DeferredDispatchInputs();
             Assert.True(cache.ClaimDeferral(kept, compute, 1, 1, 1, 0x8001, inputs));
             Assert.True(cache.RunDeferredRebind(inputs, out var deferred));
@@ -287,7 +287,7 @@ public sealed class CopyKernelTests
             Assert.Null(Dispatch());
         }
 
-        Assert.False(ShaderPipelineCache.CanDefer(cache.FindWorkerRebind(compute, 0x8001, forDeferral: false)!));
+        Assert.False(ShaderPipelineCache.CanDefer(cache.FindWorkerRebind(compute, 0x8001)!));
         var recheck = Dispatch();
         Assert.NotNull(recheck);
         recheck.NoteRead();

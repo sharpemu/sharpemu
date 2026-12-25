@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.Vulkan;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -202,8 +203,59 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void NoteDirectSubmission() => _directMemory?.NoteSubmission();
 
+        private byte[]? _dispatchWords;
+
+        // Keep a live alias only for this dispatch. Where something is queued over the page, the command reader
+        // looks at the bytes themselves; the table takes them before it asks for the next group.
+        private struct DispatchMemory(Presenter owner, object? mapping) : IDirectTableMemory
+        {
+            private ulong _page = ulong.MaxValue;
+            private byte* _alias;
+            private int _lease;
+
+            public byte* Resolve(ulong address, uint bytes)
+            {
+                if (TryGetCleanReadPage(address, bytes, out var page, out _))
+                {
+                    if (page == _page) return _alias + (address - page);
+                    End();
+                    if (owner.TryResolveDirectPage(page, out var alias) && !owner._bufferCache.MayHoldShaderStores(page, CleanReadPageBytes) &&
+                        !owner._imageCache.HasGpuModifiedImageBytes(page, CleanReadPageBytes) && owner.TryEnterDirectBacking(out _lease, out var snapshot))
+                    {
+                        _alias = (byte*)alias;
+                        if (!ReferenceEquals(mapping, snapshot)) return null;
+                        _page = page;
+                        return _alias + (address - page);
+                    }
+                }
+
+                End();
+                var words = owner._dispatchWords ??= GC.AllocateUninitializedArray<byte>(DirectTable.MaximumGroupBytes, pinned: true);
+                return owner.TryReadDirectRange(address, words.AsSpan(0, (int)bytes)) ? (byte*)Unsafe.AsPointer(ref words[0]) : null;
+            }
+
+            public void End()
+            {
+                if (_alias != null) owner.LeaveDirectBacking(_lease);
+                _alias = null;
+                _page = ulong.MaxValue;
+            }
+        }
+
         public bool TryEvaluateDirect(DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers, DirectVertexInput? vertices)
         {
+            if (table.Compute)
+            {
+                if (!ReferenceEquals(_guestMemory, _guestBacking) || _gpuCommandProfile is { PerCommandMarkers: true } || GpuHangReport.Enabled)
+                    return false;
+                var live = new DispatchMemory(this, _guestBacking.BackingAliasSnapshot);
+                try
+                {
+                    fixed (uint* words = userData) return table.TryEvaluate(ref live, words, userData.Length, shaderBase, output, registers);
+                }
+                finally { live.End(); }
+            }
+
             var reader = _directMemory ??= new DirectMemoryReader(this);
             if (!reader.Begin()) return false;
             try

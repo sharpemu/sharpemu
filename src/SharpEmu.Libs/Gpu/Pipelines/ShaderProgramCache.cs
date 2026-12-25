@@ -1237,10 +1237,7 @@ internal sealed partial class ShaderProgramCache
 
         _imageDescriptorTrace.Record(source, materializedPlan, snapshot);
         var canRetryReplan = preparation is null && !replanRetry;
-        var permutation = Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Plan, materializedPlan) &&
-            ReferenceEquals(last.Specialization, specialization) && StartsAt(last.Bindings, pushDataCursor)
-            ? last
-            : FindPermutation(entry, materializedPlan, specialization, pushDataCursor);
+        var permutation = CurrentPermutation(entry, materializedPlan, specialization, pushDataCursor);
         if (permutation is null)
         {
             // A ready program serves while this one is prepared; it is never translated again for another specialization.
@@ -1371,6 +1368,13 @@ internal sealed partial class ShaderProgramCache
     private static uint ExportedComponents(Gen5ShaderProgram program, uint location) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
             .Where(export => export.Target == 32 + location).Aggregate(0u, (mask, export) => mask | export.EnableMask);
+
+    private static ProgramPermutation? CurrentPermutation(ProgramSourceEntry entry, ShaderResourcePlan plan,
+        ResourceSpecialization specialization, uint pushDataCursor) =>
+        Volatile.Read(ref entry.LastPermutation) is { } last && ReferenceEquals(last.Plan, plan) &&
+            ReferenceEquals(last.Specialization, specialization) && StartsAt(last.Bindings, pushDataCursor)
+            ? last
+            : FindPermutation(entry, plan, specialization, pushDataCursor);
 
     private static ProgramPermutation? FindPermutation(ProgramSourceEntry entry, ShaderResourcePlan plan,
         ResourceSpecialization specialization, uint pushDataCursor)

@@ -1373,14 +1373,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ, out ComputeProgram program,
         out string rejection)
     {
-        var input = ComputeStageInputResolver.Resolve(compute, source.Registered, dispatchInitiator, !_host.ComputeWave64Supported, dimensionX, dimensionY, dimensionZ,
-            gpuThreadCounts);
+        var options = ComputeOptions(source, systemRegisters, gpuThreadCounts, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+        var input = options.ComputeInfo!;
         var pushDataCursor = ComputePushDataCursor(input);
-        var options = new StageCompileOptions
-        {
-            ComputeInfo = input, ComputeSystemRegisters = systemRegisters,
-            ComputeDispatch = CountedDispatch(input, systemRegisters, dimensionX, dimensionY, dimensionZ, gpuThreadCounts),
-        };
         if (!_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out var handle, out var stage, out rejection))
         {
             program = null!;
@@ -1390,6 +1385,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         input.Stage = stage;
         program = new ComputeProgram { Program = handle, Input = input };
         return true;
+    }
+
+    private StageCompileOptions ComputeOptions(ShaderSource source, Gen5ComputeSystemRegisters systemRegisters, bool gpuThreadCounts,
+        ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ)
+    {
+        var input = ComputeStageInputResolver.Resolve(compute, source.Registered, dispatchInitiator, !_host.ComputeWave64Supported, dimensionX, dimensionY, dimensionZ,
+            gpuThreadCounts);
+        return new StageCompileOptions
+        {
+            ComputeInfo = input, ComputeSystemRegisters = systemRegisters,
+            ComputeDispatch = CountedDispatch(input, systemRegisters, dimensionX, dimensionY, dimensionZ, gpuThreadCounts),
+        };
     }
 
     // On a ticket worker, between BeginWorkerResolve and EndWorkerResolve.
@@ -1408,12 +1415,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // On the command thread: the kept program a dispatch would rebind, when a ticket worker may rebind it, or null.
-    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false) =>
-        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true, gpuThreadCounts);
-
     // Tickets can supply the rebind of a predicted kernel. A deferred run must leave the kernel
-    // prediction itself on the command thread.
-    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral, bool gpuThreadCounts = false)
+    // prediction itself on the command thread (CanDefer).
+    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false)
     {
         if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
@@ -1433,7 +1437,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         if (kept is not { Entry: { } entry, Source: not null } || entry.HasShaderCalls ||
-            (forDeferral && !CanDefer(kept)) ||
             !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
         {
             return null;
@@ -2321,6 +2324,8 @@ internal sealed class KeptGraphicsPrograms
 
 internal sealed class KeptComputeProgram
 {
+    public ShaderResourcePlan? DirectPlan;
+    public Direct.DirectTable? Table;
     public ComputeProgram? Program;
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;

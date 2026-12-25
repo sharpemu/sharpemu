@@ -307,14 +307,9 @@ public static partial class AgcExports
                     return DeferredIssue.Rewind;
                 }
 
-                if (_suppressed)
-                {
-                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Suppressed);
-                    return DeferredIssue.NotEligible;
-                }
-
                 var state = _owner.RequireCurrent();
-                var compute = _owner.RequireTypedRegisters(state).Shader.Compute;
+                var banks = _owner.RequireTypedRegisters(state);
+                var compute = banks.Shader.Compute;
                 var indirect = indirectArgumentsAddress != 0;
                 var gpuThreadCounts = indirect && _owner._executor!.GpuThreadCountsFor(initiator, indirectArgumentsAddress);
                 if (compute.Address == 0 || (indirect
@@ -326,19 +321,55 @@ public static partial class AgcExports
                     return DeferredIssue.NotEligible;
                 }
 
-                var kept = _owner._pipelines!.FindDeferrableKept(compute, initiator, gpuThreadCounts);
-                if (kept is null)
+                var kept = _owner._pipelines!.FindWorkerRebind(compute, initiator, gpuThreadCounts);
+                // An open run may still roll back, including the register writes after its first dispatch.
+                if (kept is not null && !IsOpen && DirectDrawsEnabled && _owner.Producing)
                 {
+                    if (ShaderPipelineCache.NeedsIdentityCheck(kept))
+                    {
+                        kept.Program = null;
+                        return DeferredIssue.NotEligible;
+                    }
+
+                    if (_owner._pipelines.TryDirectDispatch(_owner._host, kept, compute, groupsX, groupsY, groupsZ, indirect) is { } program)
+                    {
+                        state.FrameDispatchCount++;
+                        // As GpuCommandInterpreter.DispatchIndirectAt: a later dispatch of the record may still need the counts this one overwrites.
+                        var window = indirect ? _owner._executor!.IndirectArguments : null;
+                        if (window is not null) (window.DispatchOperand, window.Executing) = (window.Fetch(indirectArgumentsAddress, 12), (indirectArgumentsAddress, 12));
+                        try
+                        {
+                            _owner._executor!.Dispatch(site.SubmitId, banks, groupsX, groupsY, groupsZ, initiator, indirectArgumentsAddress, program);
+                        }
+                        finally
+                        {
+                            if (window is not null) (window.DispatchOperand, window.Executing) = (null, default);
+                        }
+
+                        return DeferredIssue.Issued;
+                    }
+                }
+
+                if (_suppressed)
+                {
+                    if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Suppressed);
+                    return DeferredIssue.NotEligible;
+                }
+
+                if (kept is null || !ShaderPipelineCache.CanDefer(kept))
+                {
+                    BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(_owner._pipelines.DeferralBlocker(compute, initiator));
                     return DeferredIssue.NotEligible;
                 }
 
+                // An open run takes any deferrable dispatch; a run's start can need several of them in a row.
                 var joins = _issued != 0;
                 _chain++;
                 if (StartsMixedRuns)
                 {
                     _lastKept = kept;
-                    if (++_sameCount < RunStart && !joins)
+                    if (++_sameCount < RunStartOf(kept) && !joins)
                     {
                         return DeferredIssue.NotEligible;
                     }
@@ -353,7 +384,7 @@ public static partial class AgcExports
                         return DeferredIssue.NotEligible;
                     }
                 }
-                else if (++_sameCount < RunStart && !joins)
+                else if (++_sameCount < RunStartOf(kept) && !joins)
                 {
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                     return DeferredIssue.NotEligible;

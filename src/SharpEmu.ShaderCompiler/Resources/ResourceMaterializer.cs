@@ -327,6 +327,11 @@ public static partial class ResourceMaterializer
             return Fail();
         }
 
+        return FinishOutput(plan, output);
+    }
+
+    internal static bool FinishOutput(ShaderResourcePlan plan, MaterializationProgram.Output output)
+    {
         var table = output.TableWords;
         foreach (var range in output.RangeValues)
         {
@@ -372,14 +377,19 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static bool SameAsOutput(ShaderResourcePlan plan, ResourceSnapshot snapshot, MaterializationProgram.Output output)
+    internal static bool SameAsOutput(ShaderResourcePlan plan, ResourceSnapshot snapshot, MaterializationProgram.Output output)
     {
         var info = plan.Info;
         if (snapshot.Buffers.Length != info.Buffers.Count || snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length < info.Samplers.Count ||
             !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues) ||
-            !snapshot.Heaps.AsSpan().SequenceEqual(HeapsOf(plan, output)))
+            snapshot.Heaps.Length != plan.HeapRecordSources.Count)
         {
             return Fail();
+        }
+
+        for (var index = 0; index < snapshot.Heaps.Length; index++)
+        {
+            if (snapshot.Heaps[index] != HeapOf(plan, index, output.Source(plan.MaterializationSources.Count + index))) return Fail();
         }
 
         for (var index = 0; index < info.Buffers.Count; index++)
@@ -546,13 +556,7 @@ public static partial class ResourceMaterializer
             _programRuns.Increment();
             _fastMaterializations.Increment();
             _lastFastOutcome = MaterializationTally.Outcome.FastMiss;
-            var memo = FindMemo(plan, output, out var statisticsDiffer);
-            if (sampled)
-            {
-                MaterializationTally.Lap(MaterializationTally.FastPhase.Memo);
-            }
-
-            var materialized = MaterializeFromOutput(plan, inputs, output, memo, statisticsDiffer, ref snapshot, ref specialization, out failure);
+            var materialized = MaterializeFromOutput(plan, inputs, output, ref snapshot, ref specialization, out failure, sampled);
             if (sampled)
             {
                 MaterializationTally.Lap(MaterializationTally.FastPhase.Assemble);
@@ -715,10 +719,15 @@ public static partial class ResourceMaterializer
         return distinct == imageCount ? groups.Count == 0 : matches;
     }
 
-    private static bool MaterializeFromOutput(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output,
-        SpecializationMemo? memo, bool statisticsDiffer, ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization,
-        out ResourceMaterializationFailure failure)
+    internal static bool MaterializeFromOutput(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output,
+        ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure, bool sampled = false)
     {
+        var memo = FindMemo(plan, output, out var statisticsDiffer);
+        if (sampled)
+        {
+            MaterializationTally.Lap(MaterializationTally.FastPhase.Memo);
+        }
+
         var info = plan.Info;
         var bufferCount = info.Buffers.Count;
         var imageCount = info.Images.Count;

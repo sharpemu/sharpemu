@@ -15,6 +15,7 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Pipelines;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler;
@@ -41,6 +42,105 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
     private static bool DefersGlobalBarriers =>
         (bool)PresenterUnderTest.RecordingHostType.GetField("DeferGlobalBarriers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+
+    private static (ShaderPipelineCache, RegisterBanks) DispatchWithScalars(uint[] shader, ReadOnlySpan<uint> scalars)
+    {
+        var guest = new PipelineTestGuest();
+        const ulong code = PipelineTestGuest.MemoryBase + 0x1000;
+        guest.RegisterProgram(code, code + 0x1000, shader);
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+        var compute = banks.Shader.Compute;
+        compute.Address = code;
+        compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+        compute.UserScalarCount = (byte)scalars.Length;
+        compute.UserScalars.SetRange(0, scalars, UserScalarKind.Unknown);
+        return (new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry), banks);
+    }
+
+    [Fact]
+    public void DirectDispatchUpdatesThePointCopyOfASharedSampler()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        // Two 2D images, one floating point and one integer, share s[16:19].
+        static uint[] Image(uint address, uint format) =>
+            [address, format << 20, 3 | 3 << 14, 9u << 28 | DescriptorConstants.IdentityDestinationSelect, 0, 0, 0, 0];
+        var (cache, banks) = DispatchWithScalars([0xF09C0F08, 0x00800400, 0xF09C0F08, 0x00820800, 0xBF810000],
+            [.. Image(0x1000, 22), .. Image(0x2000, 21), 0, 0xFFF000, 0, 0]);
+        var compute = banks.Shader.Compute;
+        var original = cache.GetComputeProgram(banks, 0x8041, 1, 1, 1).Input.Stage.Resources.Samplers;
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8041));
+        compute.UserScalars.Set(17, 0xFFE000, UserScalarKind.Unknown);
+        ComputeProgram? Resolve() => cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, 1, 1, 1, false);
+        var changed = Assert.IsType<ComputeProgram>(Resolve());
+        Assert.Same(changed, Resolve());
+        var samplers = changed.Input.Stage.Resources.Samplers;
+        Assert.Equal(0xFFF000u, original[1][1]);
+        Assert.Equal(0xFFE000u, samplers[0][1]);
+        Assert.Equal(0xFFE000u, samplers[1][1]);
+    }
+
+    // Images beside the exact extent of formatted stores stay where they are, however the dispatch is resolved.
+    [Fact]
+    public void DirectDispatchNamesTheExtentOfItsFormattedStores()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        // Every thread copies one word from the records of s[0:3] to those of s[4:7].
+        var (cache, banks) = DispatchWithScalars([0xD7460004, 0x04010C0C, 0xE00C2000, 0x80000004, 0xBF8C3F70, 0xE01C2000, 0x80010004, 0xBF810000],
+            [0x10000, 4 << 16, 6400, 0x14004, 0x20000, 4 << 16, 6400, 0x14004, 0, 0, 0, 0]);
+        var compute = banks.Shader.Compute;
+        compute.ThreadsX = 64;
+        compute.ThreadGroupIdXEnable = true;
+        var full = cache.GetComputeProgram(banks, 0x8041, 2, 1, 1).BoundedWrite;
+        Assert.Equal((0x20000UL, 512UL), (full!.Address, full.ByteCount));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8041));
+        foreach (var groups in new uint[] { 2, 3, 3 })
+        {
+            var direct = cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, groups, 1, 1, false)!.BoundedWrite;
+            Assert.Equal((0x20000UL, groups * 256UL), (direct!.Address, direct.ByteCount));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DirectDispatchRechecksWriteRanges(bool addressStore)
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        const uint initiator = 0x8061;
+        var (cache, banks) = DispatchWithScalars(addressStore
+            ? [0x7E020281, 0xDCC88000, 0x00000100, 0xBF810000]
+            : [0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000], [0x1000, 1, 4, 0]);
+        var compute = banks.Shader.Compute;
+        var small = cache.GetComputeProgram(banks, initiator, 1, 1, 1);
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, initiator));
+        ComputeProgram? Resolve(uint x) => cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, x, 1, 1, false);
+
+        var first = Assert.IsType<ComputeProgram>(Resolve(2));
+        compute.UserScalars.Set(0, 0x2000, UserScalarKind.Unknown);
+        var moved = Assert.IsType<ComputeProgram>(Resolve(3));
+        if (addressStore)
+        {
+            Assert.False(ShaderPipelineCache.CanDefer(kept));
+            var range = Assert.Single(moved.Input.Stage.Resources.DeviceAddressRanges);
+            Assert.True(range.Written && range.Planned);
+            Assert.Equal((uint)range.Base, moved.Input.Stage.Resources.FlattenedResourceTable[^3]);
+            Assert.NotEqual(first.Input.Stage.Resources.FlattenedResourceTable[^3], (uint)range.Base);
+            return;
+        }
+
+        Assert.Equal(0x1000u, first.Input.Stage.Resources.Buffers[0][0]);
+        Assert.Equal(0x2000u, moved.Input.Stage.Resources.Buffers[0][0]);
+        compute.UserScalars.Set(2, 16u << 20, UserScalarKind.Unknown);
+        Assert.Null(Resolve(3));
+        var large = cache.GetComputeProgram(banks, initiator, 3, 1, 1);
+        Assert.NotEqual(small.Program.Id, large.Program.Id);
+        var repeated = Assert.IsType<ComputeProgram>(Resolve(3));
+        Assert.Equal(large.Program.Id, repeated.Program.Id);
+        Assert.NotNull(repeated.Input.Stage.Program!.Bindings!.Find(DescriptorBindingKind.StoredPages));
+    }
 
     [Fact]
     public void IndirectCommandDataRechecksDirtyBytesAndPendingWritesOnTheSamePage()

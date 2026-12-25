@@ -50,7 +50,7 @@ public sealed class ComputeTicketTests
         var (cache, tickets) = CreateCache(workers: -1);
         using var pool = tickets;
         var compute = KeptBanks(cache, out _).Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
         var clean = compute.Copy();
         compute.UserScalars.Set(31, 0xfeed, UserScalarKind.Region);
         for (var pass = 0; pass < 2; pass++)
@@ -84,7 +84,7 @@ public sealed class ComputeTicketTests
         var banks = Banks();
         var first = cache.GetComputeProgram(banks, threadDimensions, 1, 1, 1);
         var compute = banks.Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, threadDimensions));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, threadDimensions));
         var inputs = new DeferredDispatchInputs();
         compute.UserScalars.Set(0, 1, UserScalarKind.Unknown);
         Assert.True(cache.ClaimDeferral(kept, compute, 2, 1, 1, threadDimensions, inputs));
@@ -109,14 +109,15 @@ public sealed class ComputeTicketTests
         var banks = Banks();
         cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
         var compute = banks.Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
         var info = kept.Entry!.Plan.Info;
         info.WritesDeviceAddresses = true;
-        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));
+        Assert.False(ShaderPipelineCache.CanDefer(kept));
+        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator));
         info.WritesDeviceAddresses = false;
         kept.WorkerRefused = true;
-        Assert.Null(cache.FindDeferrableKept(compute, Initiator));
-        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));
+        Assert.False(ShaderPipelineCache.CanDefer(kept));
+        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator));
     }
 
     [Fact]
@@ -126,7 +127,7 @@ public sealed class ComputeTicketTests
         var (cache, tickets) = CreateCache(workers: 0);
         using var pool = tickets;
         var compute = KeptBanks(cache, out _).Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
         tickets.Request(Owner, PacketAddress, compute, 2, 1, 1, Initiator);
         tickets.BeginDispatch(Owner, PacketAddress);
         var ticket = Assert.IsType<ComputeTickets.Ticket>(tickets.TryTake(kept, compute, Initiator, 2, 1, 1));
