@@ -117,6 +117,22 @@ public sealed class Gen5ExecFullAnalysisTests
         Assert.DoesNotContain(afterRestore, full);
     }
 
+    [Theory]
+    [InlineData("SMovB64")]
+    [InlineData("SOrSaveexecB64")]
+    public void TheSecondWordOfAWave32Copy_IsNoFullMask(string copy)
+    {
+        Scalar(copy, 20, copy == "SMovB64" ? Gen5Operand.Scalar(Exec) : Gen5Operand.Source(193));
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(21));
+        var masked = VectorAdd();
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(20));
+        var restored = VectorAdd();
+
+        var full = Gen5ExecFullAnalysis.Analyze(new Gen5ShaderProgram(0x1000, _program), wave32: true);
+        Assert.DoesNotContain(masked, full);
+        Assert.Contains(restored, full);
+    }
+
     private static Gen5InstructionControl CompareControl(bool useVop3, uint scalarDestination) =>
         useVop3
             ? new Gen5Vop3Control(0, 0, 0, false, 0, scalarDestination)

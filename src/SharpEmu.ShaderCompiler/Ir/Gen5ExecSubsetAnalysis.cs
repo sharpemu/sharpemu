@@ -164,7 +164,7 @@ public sealed class Gen5ExecSubsetAnalysis
         }
 
         var wide = Gen5ExecFullAnalysis.IsWide(opcode);
-        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, _wave32, out var scalarDestination);
         var copies = input.Copies & ~written;
         if (WritesExec(written))
         {
@@ -202,7 +202,7 @@ public sealed class Gen5ExecSubsetAnalysis
 
         var holds = input.Holds;
         var wide = Gen5ExecFullAnalysis.IsWide(opcode);
-        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, _wave32, out var scalarDestination);
         var copies = input.Copies & ~written;
         var sources = instruction.Sources;
         bool Subset(int source) => source < sources.Count && IsCopy(sources[source], input.Copies, holds);
