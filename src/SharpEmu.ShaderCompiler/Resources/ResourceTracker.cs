@@ -249,126 +249,55 @@ public sealed partial class ResourceTracker
     private string DescribeUndefinedLeaves(ScalarValue value)
     {
         var origins = new List<string>();
-        var seen = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        pending.Push(value);
-        while (pending.Count != 0 && origins.Count < 8)
+        AnyOperand([value], current =>
         {
-            var current = pending.Pop();
-            if (!seen.Add(current))
-            {
-                continue;
-            }
-
-            if (current.Kind == ScalarValueKind.Undefined &&
-                _graph.TryGetUndefinedOrigin(current, out var origin))
+            if (current.Kind == ScalarValueKind.Undefined && _graph.TryGetUndefinedOrigin(current, out var origin))
             {
                 var described = $"{origin.Opcode}@0x{origin.Pc:X}";
-                if (!origins.Contains(described))
-                {
-                    origins.Add(described);
-                }
-
-                continue;
+                if (!origins.Contains(described)) origins.Add(described);
             }
 
-            foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
-            }
-        }
+            return origins.Count == 8;
+        });
 
         return origins.Count == 0 ? string.Empty : $" (undefined from: {string.Join(", ", origins)})";
     }
 
-    // A value one lane picked for the wave (v_readfirstlane of a per-lane register, as a waterfall loop over a bindless
-    // descriptor index does) has no source the host can evaluate. Compute keeps rejecting it: its dense-table support
-    // proves a bound for the index first.
-    private static bool HasLaneChosenValue(ScalarValue value)
+    private readonly HashSet<ScalarValue> _seen = [];
+    private readonly Stack<ScalarValue> _pending = new();
+
+    // The words of one descriptor often reach the same phis. Visit each value once per question.
+    private bool AnyOperand(ReadOnlySpan<ScalarValue> words, Func<ScalarValue, bool> matches)
     {
-        var seen = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        pending.Push(value);
-        while (pending.Count != 0)
+        _seen.Clear();
+        _pending.Clear();
+        foreach (var word in words)
+            _pending.Push(word);
+        while (_pending.TryPop(out var current))
         {
-            var current = pending.Pop();
-            if (!seen.Add(current))
-            {
+            if (!_seen.Add(current))
                 continue;
-            }
-
-            if (current.Kind == ScalarValueKind.FirstLane && current.Operands.Length == 2 &&
-                current.Operands[0].Kind == ScalarValueKind.Undefined)
-            {
+            if (matches(current))
                 return true;
-            }
-
             foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
-            }
+                _pending.Push(operand);
         }
 
         return false;
     }
 
-    // A bindless descriptor: a heap entry read at an index the host cannot evaluate (a material id, a per-instance
-    // value or a lane's key), or a value one lane chose. It has no value when the draw is bound.
-    private bool IsReadAtRuntimeIndex(ScalarValue value)
-    {
-        var seen = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        pending.Push(value);
-        while (pending.TryPop(out var current))
-        {
-            if (!seen.Add(current))
-            {
-                continue;
-            }
+    // A value one lane picked for the wave has no source the host can evaluate.
+    private static bool IsLaneChosenValue(ScalarValue value) =>
+        value.Kind == ScalarValueKind.FirstLane && value.Operands.Length == 2 &&
+        value.Operands[0].Kind == ScalarValueKind.Undefined;
 
-            if (current.Kind is ScalarValueKind.ScalarBufferWord or ScalarValueKind.ScalarAddressWord or ScalarValueKind.FirstLane &&
-                !_plan.ValidateRuntimeValue(current))
-            {
-                return true;
-            }
+    private bool IsReadAtRuntimeIndex(ScalarValue value) =>
+        value.Kind is ScalarValueKind.ScalarBufferWord or ScalarValueKind.ScalarAddressWord or ScalarValueKind.FirstLane &&
+        !_plan.ValidateRuntimeValue(value);
 
-            foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
-            }
-        }
-
-        return false;
-    }
-
-    private bool HasUndefinedOrigin(ScalarValue value, string opcodePrefix)
-    {
-        var seen = new HashSet<ScalarValue>();
-        var pending = new Stack<ScalarValue>();
-        pending.Push(value);
-        while (pending.Count != 0)
-        {
-            var current = pending.Pop();
-            if (!seen.Add(current))
-            {
-                continue;
-            }
-
-            if (current.Kind == ScalarValueKind.Undefined &&
-                _graph.TryGetUndefinedOrigin(current, out var origin) &&
-                origin.Opcode.StartsWith(opcodePrefix, StringComparison.Ordinal))
-            {
-                return true;
-            }
-
-            foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
-            }
-        }
-
-        return false;
-    }
+    private bool HasUndefinedOrigin(ScalarValue value, string opcodePrefix) =>
+        value.Kind == ScalarValueKind.Undefined && _graph.TryGetUndefinedOrigin(value, out var origin) &&
+        origin.Opcode.StartsWith(opcodePrefix, StringComparison.Ordinal);
 
     // ---- descriptor sources ----
 
@@ -597,8 +526,8 @@ public sealed partial class ResourceTracker
         handle is { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 } &&
         handle.Operands.All(dword =>
             dword.Type == ScalarValueType.U32 &&
-            (_plan.ValidateRuntimeValue(dword) || DependsOnScalarMemoryWord(dword))) &&
-        handle.Operands.Any(DependsOnScalarMemoryWord);
+            (_plan.ValidateRuntimeValue(dword) || AnyOperand([dword], IsScalarMemoryWord))) &&
+        AnyOperand(handle.Operands, IsScalarMemoryWord);
 
     // countOnly: the address and word 3 are host-known and only the record count comes from the lanes.
     private bool IsLaneDerivedBufferHandle(ScalarValue? handle, out bool countOnly)
@@ -689,32 +618,9 @@ public sealed partial class ResourceTracker
         return hasLaneValue && derivedValues.All(grounded.Contains);
     }
 
-    private bool DependsOnScalarMemoryWord(ScalarValue value)
-    {
-        var pending = new Stack<ScalarValue>();
-        var visited = new HashSet<ScalarValue>();
-        pending.Push(value);
-        while (pending.TryPop(out var current))
-        {
-            if (!visited.Add(current))
-            {
-                continue;
-            }
-
-            if (current.Kind == ScalarValueKind.ScalarBufferWord ||
-                current.Kind == ScalarValueKind.ScalarAddressWord && !_plan.ValidateRuntimeValue(current))
-            {
-                return true;
-            }
-
-            foreach (var operand in current.Operands)
-            {
-                pending.Push(operand);
-            }
-        }
-
-        return false;
-    }
+    private bool IsScalarMemoryWord(ScalarValue value) =>
+        value.Kind == ScalarValueKind.ScalarBufferWord ||
+        value.Kind == ScalarValueKind.ScalarAddressWord && !_plan.ValidateRuntimeValue(value);
 
     private readonly LoopCarriedReads _loopCarriedReads;
 
@@ -723,7 +629,7 @@ public sealed partial class ResourceTracker
     private bool DependsOnLoopCarriedRead(ScalarValue value) => _loopCarriedReads.DependsOn(value);
 
     // A resource-table word stands for the flattened read it names.
-    private IEnumerable<ScalarValue> Dependencies(ScalarValue value) =>
+    private ScalarValue[] Dependencies(ScalarValue value) =>
         value.Kind == ScalarValueKind.ResourceTableWord && value.Payload < (ulong)_plan.TableReads.Count
             ? [_plan.TableReads[(int)value.Payload].Value]
             : value.Operands;
@@ -769,16 +675,16 @@ public sealed partial class ResourceTracker
             // join with the registers unwritten on the skip edge. Buffer handles or any other
             // validation failure still hard-fail, since those aren't safe to silently zero.
             var dynamicImageFallback = expected is (ScalarValueKind.ImageHandle or ScalarValueKind.SamplerHandle) &&
-                (controlDependent || HasUndefinedOrigin(source.Dwords[badDword], "BufferLoadFormat") ||
-                 (nonContiguousImage && source.Dwords.Any(dword => HasUndefinedOrigin(dword, "SAndB32"))) ||
+                (controlDependent || AnyOperand([source.Dwords[badDword]], value => HasUndefinedOrigin(value, "BufferLoadFormat")) ||
+                 (nonContiguousImage && AnyOperand(source.Dwords, value => HasUndefinedOrigin(value, "SAndB32"))) ||
                  (expected == ScalarValueKind.ImageHandle && _plan.Stage != ShaderStage.Compute &&
-                  source.Dwords.Any(HasLaneChosenValue)) ||
+                  AnyOperand(source.Dwords, IsLaneChosenValue)) ||
                  (expected == ScalarValueKind.SamplerHandle && source.Dwords.All(dword => dword.IsUndefined)));
             // Opted in, any image or sampler read from a heap at an index the host cannot evaluate reads as null too,
             // in every stage, so the work that uses it still runs.
             var bindlessFallback = !dynamicImageFallback && _bindlessNullDescriptors &&
                 expected is (ScalarValueKind.ImageHandle or ScalarValueKind.SamplerHandle) &&
-                source.Dwords.Any(IsReadAtRuntimeIndex);
+                AnyOperand(source.Dwords, IsReadAtRuntimeIndex);
             if (bindlessFallback)
             {
                 _nullBindlessPcs.Add(pc);
@@ -886,10 +792,10 @@ public sealed partial class ResourceTracker
             // descriptor in its registers. Once a scalar memory word is part
             // of the handle, lower the whole descriptor through device
             // addresses instead of trying to bind a partial host source.
-            return allowComputedWords && handle.Operands.Any(operand => HasRuntimeReadKind(operand, ScalarValueKind.ScalarAddressWord));
+            return allowComputedWords && AnyOperand(handle.Operands, value => value.Kind == ScalarValueKind.ScalarAddressWord);
         }
 
-        return handle.Operands.Any(operand => HasRuntimeRead(operand));
+        return AnyOperand(handle.Operands, value => value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord);
     }
 
     private bool IsRuntimeDescriptorDword(ScalarValue value) => IsRuntimeDescriptorDword(value, []);
@@ -960,22 +866,6 @@ public sealed partial class ResourceTracker
             visiting.Remove(value);
         }
     }
-
-    private static bool HasRuntimeRead(ScalarValue value) => HasRuntimeRead(value, []);
-
-    private static bool HasRuntimeReadKind(ScalarValue value, ScalarValueKind kind) => HasRuntimeReadKind(value, kind, []);
-
-    // Both searches keep every node they have seen. The search ends at the first match, so a node seen before was
-    // either explored without one or lies on the current path. Walking it again for every path that reaches it took
-    // exponential time on the phis of a shader with many branches.
-    private static bool HasRuntimeReadKind(ScalarValue value, ScalarValueKind kind, HashSet<ScalarValue> seen) =>
-        seen.Add(value) &&
-        (value.Kind == kind || value.Operands.Any(operand => HasRuntimeReadKind(operand, kind, seen)));
-
-    private static bool HasRuntimeRead(ScalarValue value, HashSet<ScalarValue> seen) =>
-        seen.Add(value) &&
-        (value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord ||
-         value.Operands.Any(operand => HasRuntimeRead(operand, seen)));
 
     // ---- dense tables ----
 
@@ -1275,7 +1165,7 @@ public sealed partial class ResourceTracker
                 access.Handle is { Kind: ScalarValueKind.BufferHandle } writeHandle)
             {
                 var writeSource = MakeSource(writeHandle, 4, false, false, memory.Pc);
-                if (writeSource.Dwords.Any(dword =>
+                if (AnyOperand(writeSource.Dwords, dword =>
                     HasUndefinedOrigin(dword, "VAdd3U32") ||
                     HasUndefinedOrigin(dword, "VCvtU32F32") ||
                     HasUndefinedOrigin(dword, "VRcpIflagF32")))

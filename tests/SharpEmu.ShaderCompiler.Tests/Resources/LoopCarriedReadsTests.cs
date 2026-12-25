@@ -35,6 +35,20 @@ public sealed class LoopCarriedReadsTests
         ScalarValue.MakeOperation(ScalarOperation.IAdd32, ScalarValueType.U32, left, right);
 
     [Fact]
+    public void PhisSharingTheirInputsDoNotAllocatePerPath()
+    {
+        const int count = 128;
+        var indices = Enumerable.Range(0, count).ToArray();
+        var inputs = indices.Select(i => ScalarValue.UserData((uint)i)).ToArray();
+        var phis = indices.Select(i => ScalarValue.Phi(i, ScalarValueType.U32)).ToArray();
+        foreach (var phi in phis) phi.SetPhiOperands(indices, inputs);
+        var sum = phis.Aggregate(Add);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.False(Reads().DependsOn(sum));
+        Assert.True(GC.GetAllocatedBytesForCurrentThread() - before < count * count * IntPtr.Size);
+    }
+
+    [Fact]
     public void APointerWalkIsLoopCarried()
     {
         var pointer = PointerWalk();
