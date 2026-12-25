@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
+
 namespace SharpEmu.ShaderCompiler.Ir;
 
 // The values M0 can hold at each V_MOVREL* instruction, when they follow from
@@ -18,13 +20,14 @@ public static class Gen5MoveRelativeOffsets
     private const int MaxDepth = 8;
     private const int MaxScanSteps = 4096;
 
-    // The program, the branches into each target pc, and whether a vector write at a pc reached every lane active at a
-    // later pc (null: no vector register is resolved).
+    // The program, the branches into each target pc, whether a vector write at a pc reached every lane active at a
+    // later pc (null: no vector register is resolved), and the relative move that uses the values.
     private sealed record Flow(
         IReadOnlyList<Gen5ShaderInstruction> Instructions,
         Dictionary<uint, int> Targets,
         Dictionary<uint, List<int>> Branches,
-        Func<uint, uint, bool>? WriteCoversRead)
+        Func<uint, uint, bool>? WriteCoversRead,
+        uint MovePc = 0)
     {
         // The loops (head index, register) being checked; see IsLoopKeeping.
         public readonly HashSet<(int Head, uint Register)> Assumed = [];
@@ -89,7 +92,7 @@ public static class Gen5MoveRelativeOffsets
             }
 
             var values = new HashSet<uint>();
-            var bounded = TryResolveRegister(flow, index, M0Register, 0, values);
+            var bounded = TryResolveRegister(flow with { MovePc = instructions[index].Pc }, index, M0Register, 0, values);
             flow.Analyzed[index] = bounded ? [.. values] : null;
             if (bounded)
             {
@@ -225,8 +228,10 @@ public static class Gen5MoveRelativeOffsets
             case "SMovB32" when sources.Count == 1:
                 return TryResolveOperand(flow, index, sources[0], depth, values);
             case "VReadfirstlaneB32" when sources.Count == 1 && sources[0].Kind == Gen5OperandKind.VectorRegister:
-                // Whichever lane is first, its value is one the register holds in every lane.
-                return TryResolveVector(flow, index, sources[0].Value, depth + 1, values);
+                // Whichever lane is first, its value is one the register holds in every lane. An empty EXEC reads lane zero;
+                // then the move runs in no lane either.
+                return flow.WriteCoversRead?.Invoke(instruction.Pc, flow.MovePc) == true &&
+                    TryResolveVector(flow, index, sources[0].Value, depth + 1, values);
             case "SBfeU32" when sources.Count == 2 && TryConstant(sources[1], out var field):
             {
                 var width = (int)((field >> 16) & 0x7F);
@@ -406,7 +411,7 @@ public static class Gen5MoveRelativeOffsets
             else
             {
                 var resolved = new HashSet<uint>();
-                offsets = TryResolveRegister(flow, index, M0Register, depth + 1, resolved) ? resolved : null;
+                offsets = TryResolveRegister(flow with { MovePc = instruction.Pc }, index, M0Register, depth + 1, resolved) ? resolved : null;
             }
 
             return offsets is null || offsets.Any(offset => ((relative.Value + offset) & (VectorRegisterCount - 1)) == register);
@@ -452,6 +457,10 @@ public static class Gen5MoveRelativeOffsets
             instruction.Control is null or Gen5Vop3Control
             {
                 AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0,
+            } or Gen5SdwaControl
+            {
+                DestinationSelect: 6, Source0Select: 6, Source1Select: 6,
+                AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false,
             } &&
             !opcode.Contains("64", StringComparison.Ordinal) &&
             !opcode.Contains("16", StringComparison.Ordinal);
@@ -503,12 +512,21 @@ public static class Gen5MoveRelativeOffsets
                 return TryCombineLanes(flow, index, sources[1], depth, values,
                     value => left ? value << (int)(shift & 31) : value >> (int)(shift & 31));
             }
-            case "VMulU32U24" or "VMulLoU32" or "VAddU32" when sources.Count == 2:
+            case "VCndmaskB32" when sources.Count >= 2:
+                return TryResolveLaneOperand(flow, index, sources[0], depth, values) &&
+                    TryResolveLaneOperand(flow, index, sources[1], depth, values);
+            case "VFfblB32" when sources.Count == 1:
+                return TryCombineLanes(flow, index, sources[0], depth, values,
+                    static value => value == 0 ? uint.MaxValue : (uint)BitOperations.TrailingZeroCount(value));
+            case "VLshlAddU32" when sources.Count == 3 && sources[0] == sources[2] && TryConstant(sources[1], out var scale):
+                return TryCombineLanes(flow, index, sources[0], depth, values, value => (value << (int)scale) + value);
+            case "VMulU32U24" or "VMulLoU32" or "VAddU32" or "VOrB32" when sources.Count == 2:
             {
                 Func<uint, uint, uint> apply = instruction.Opcode switch
                 {
                     "VMulU32U24" => static (a, b) => (a & 0xFFFFFF) * (b & 0xFFFFFF),
                     "VMulLoU32" => static (a, b) => a * b,
+                    "VOrB32" => static (a, b) => a | b,
                     _ => static (a, b) => a + b,
                 };
                 if (TryConstant(sources[0], out var left))

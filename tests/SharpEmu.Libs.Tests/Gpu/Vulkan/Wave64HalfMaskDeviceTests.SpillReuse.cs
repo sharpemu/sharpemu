@@ -254,6 +254,23 @@ public partial class Wave64HalfMaskDeviceTests
         }
     }
 
+    // V_READFIRSTLANE takes lane zero of an empty mask, and V_FFBL wrote no lane then: the offset is 3, not 1.
+    [Fact]
+    public void ARelativeReadFollowsTheIndexThatNoLaneWrote()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 6, 3));
+        Add(MoveVector(0, 11, 11));
+        Add(MoveVector(0, 13, 33));
+        Add(MoveScalar(0, Exec, 0));
+        Add(Vop1(0, "VFfblB32", 6, Operand(2)));
+        Add(ReadFirstLane(0, 124, 6));
+        Add(Sop1(0, "SMovB32", Exec, AllLanes));
+        Add(Vop1(0, "VMovrelsB32", 4, Gen5Operand.Vector(10)));
+        Assert.All(Run(sizeX: 32, sizeY: 1, waveSize: 32), value => Assert.Equal(33u, value));
+    }
+
     // The lane reads that pick a running lane's register over its spill slot: selects of a lane broadcast.
     private static int RunningLaneReads(byte[] spirv)
     {
