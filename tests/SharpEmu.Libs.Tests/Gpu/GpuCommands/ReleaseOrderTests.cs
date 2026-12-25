@@ -53,10 +53,18 @@ public sealed class ReleaseOrderTests
         }
     }
 
+    // The queue that ran last holds no other queue back, so a younger graphics submission can start before its next one.
+    private static void RunOnFirstCompute(RecordingCommandStreamHost host, CommandStreamQueue queue)
+    {
+        Enqueue(host, queue, FirstCompute, Compute + 0x200, 9, Instances(1));
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+    }
+
     [Fact]
     public void GraphicsReleaseLandsAfterAnOlderRunnableComputeSubmission()
     {
         var (host, queue) = NewQueue();
+        RunOnFirstCompute(host, queue);
         Enqueue(host, queue, FirstCompute, Compute, 1, Instances(5));
         Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1));
 
@@ -77,6 +85,7 @@ public sealed class ReleaseOrderTests
     public void ReleaseLandsWhileAnOlderComputeSubmissionWaitsForIt()
     {
         var (host, queue) = NewQueue();
+        RunOnFirstCompute(host, queue);
         Enqueue(host, queue, FirstCompute, Compute, 1, Wait32(3, Label, 1), Instances(5));
         Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1));
 

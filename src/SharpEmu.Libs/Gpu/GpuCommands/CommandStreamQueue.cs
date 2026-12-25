@@ -971,7 +971,8 @@ public sealed class CommandStreamQueue
         for (var offset = 0; offset < QueueCount; offset++)
         {
             var queueId = (_nextQueue + offset) % QueueCount;
-            if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value))
+            if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value) &&
+                !OlderStartsFirstLocked(head.Value, previous))
             {
                 return queueId;
             }
@@ -992,6 +993,31 @@ public sealed class CommandStreamQueue
 
         return -1;
     }
+
+    // Submissions of other queues start in the order the guest submitted them, so a short compute job the guest waits for does
+    // not run behind a long younger submission of a lower queue. Started submissions keep the round robin, and the next
+    // submission of the queue that ran last holds nobody. The older head can run itself, so one of the two always does.
+    private bool OlderStartsFirstLocked(CommandSubmission submission, int previous)
+    {
+        if (!CanStart(submission))
+        {
+            return false;
+        }
+
+        for (var queueId = 0; queueId < QueueCount; queueId++)
+        {
+            if (queueId != previous && _queues[queueId].First is { } head &&
+                head.Value.AdmissionOrdinal < submission.AdmissionOrdinal && CanStart(head.Value) && !head.Value.Blocked)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool CanStart(CommandSubmission submission) => !submission.Started &&
+        submission.Kind is not (CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary);
 
     // A head without a soft wait, or whose release completed on the GPU, whose deadline passed, or any head once the queue
     // stops.

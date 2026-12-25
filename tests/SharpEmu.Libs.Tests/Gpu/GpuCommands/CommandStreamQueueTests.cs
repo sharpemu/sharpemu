@@ -302,6 +302,23 @@ public sealed class CommandStreamQueueTests
     }
 
     [Fact]
+    public void AnOlderSubmissionOfAHigherQueueStartsBeforeAYoungerOne()
+    {
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, Graphics, 1, CreateInstanceCountPacket(1));
+        EnqueueCompute(host, queue, 0x28, Compute, 2, CreateInstanceCountPacket(1));
+        EnqueueCompute(host, queue, 0x20, Compute + 0x100, 3, CreateInstanceCountPacket(1));
+
+        for (var slice = 0; slice < 3; slice++)
+        {
+            Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        }
+
+        var order = host.Calls.Where(call => call.StartsWith("begin", StringComparison.Ordinal)).Select(call => call.Split(' ')[^1]);
+        Assert.Equal(["1", "2", "3"], order);
+    }
+
+    [Fact]
     public void ControlBarrier_RunsBetweenTheAcceptedSliceAndLaterAdmissions()
     {
         var (host, queue) = NewQueue();
