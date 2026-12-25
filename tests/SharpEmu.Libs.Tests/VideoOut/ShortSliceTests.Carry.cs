@@ -6,6 +6,7 @@ using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -16,6 +17,7 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -99,6 +101,37 @@ public sealed partial class ShortSliceTests
                 Assert.Equal(20, cutter.Run());
                 Assert.Equal(new byte[] { 1, 2, 3 }, seen);
                 Assert.Equal(workers ? 0 : 13, inline);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
+    public void AStoreBesideAnImageOnItsPageIsPostedAndOneInsideItIsNot()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var counter = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var texels = counter + 0x800;
+        var request = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(texels, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        presenter.Harness.Find(ref request);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter, record: _ => { });
+            cutter.BindToPresenter();
+            try
+            {
+                var stream = (IKernelWriteStream)presenter.Instance;
+                cutter.AsProducer(() =>
+                {
+                    Assert.Equal(KernelWriteRefusal.None, KernelWritePolicy.Check(stream, counter, 4));
+                    Assert.Equal(KernelWriteRefusal.Image, KernelWritePolicy.Check(stream, texels, 4));
+                });
             }
             finally { presenter.SetField("_commandThread", null!); }
         });
