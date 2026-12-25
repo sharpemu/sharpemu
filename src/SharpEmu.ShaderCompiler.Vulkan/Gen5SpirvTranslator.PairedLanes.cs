@@ -12,14 +12,36 @@ public static partial class Gen5SpirvTranslator
     // rendezvous counters. Ghost of Yotei 02.002 on an RTX 3080: one-wave kernels ran 23% and 34% faster emulated,
     // 512- and 1024-thread workgroups 17% and 80% slower. A one-group kernel that walks memory serially waits for each
     // access twice when paired (one host subgroup, both halves in turn): Ghost of Yotei's cs B5783DF9, one 64-thread
-    // group searching every triangle of a mesh, spends ~100 ms per frame. Unset (or =small) pairs only workgroups of
-    // more than one wave, =1 pairs every workgroup, =0 none.
-    public static bool PairsWave64Lanes(string? mode, ulong workgroupThreads) => mode switch
+    // group searching every triangle of a mesh, spends ~100 ms per frame. Unset (or =small) pairs workgroups of more than
+    // one wave and one-wave image kernels (ReadsMostlyImages), =1 pairs every workgroup, =0 none.
+    public static bool PairsWave64Lanes(string? mode, ulong workgroupThreads, Gen5ShaderProgram? program = null) => mode switch
     {
         "0" => false,
         "1" => true,
-        _ => workgroupThreads > 64,
+        _ => workgroupThreads > 64 || (program is not null && ReadsMostlyImages(program)),
     };
+
+    // An image kernel runs over a whole target and waits for its texels, not for arithmetic: paired, a host subgroup keeps
+    // twice the texels in flight and the halves exchange their masks without a workgroup barrier. A buffer access costs
+    // twice when paired, so a kernel with more than a few of them stays emulated. Ghost of Yotei on an RTX 3080, every
+    // one-wave kernel timed both ways: 0.6-0.9 times the emulated time for the kernels chosen here (village 2 ms per frame,
+    // boss fight 1.7 ms), 1.1-1.6 times for the buffer kernels.
+    private static bool ReadsMostlyImages(Gen5ShaderProgram program)
+    {
+        const int maximumBufferAccesses = 18;
+        var images = false;
+        var bufferAccesses = 0;
+        foreach (var instruction in program.Instructions)
+        {
+            images |= instruction.Control is Gen5ImageControl;
+            if (instruction.Control is Gen5BufferMemoryControl or Gen5GlobalMemoryControl && ++bufferAccesses > maximumBufferAccesses)
+            {
+                return false;
+            }
+        }
+
+        return images;
+    }
 
     private sealed partial class CompilationContext
     {

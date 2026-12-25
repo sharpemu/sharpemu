@@ -322,7 +322,7 @@ public static partial class Gen5SpirvTranslator
                 _waveLowering = new HalfWave64Lowering(this, cooperation);
             }
             else if (_stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32 &&
-                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ) ||
+                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ, request.Program) ||
                       (PairedWave64Mode != "0" && request.Program.Instructions.Any(Ir.Gen5WaveLaneLocalAnalysis.WaitsForTheWavesStores))))
             {
                 _pairedLanes = true;
