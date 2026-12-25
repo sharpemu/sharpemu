@@ -2884,6 +2884,12 @@ internal sealed partial class ShaderProgramCache
                 preferHeapRecords: record.PreferHeapRecords);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
             var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
+            if (ResourceMaterializer.RecordsRetiredRuntimeFormat(plan, specialization))
+            {
+                error = string.Empty;
+                return false;
+            }
+
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,

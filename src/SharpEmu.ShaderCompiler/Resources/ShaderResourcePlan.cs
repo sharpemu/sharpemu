@@ -258,7 +258,8 @@ public sealed partial class ShaderResourcePlan
         int dynamicUserData = -1, BufferDescriptorNormalizer? normalizeBufferDescriptor = null,
         ImageDescriptorNormalizer? normalizeImageDescriptor = null, Func<long>? imageNormalizationVersion = null,
         StableImageDescriptorLimits stableImageLimits = default, bool? scalarDataOnDevice = null,
-        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false)
+        bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
+        bool? runtimeBufferFormats = null)
     {
         // Mesh system inputs are not uniform user data, even when a GS pointer occupies s0:s1.
         var graph = ScalarGraphDiskCache.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize,
@@ -337,10 +338,11 @@ public sealed partial class ShaderResourcePlan
             plan.Info.UsesCallMarks = true;
         // Storage image selects as shader data (RuntimeImageSwizzle, SHARPEMU_RUNTIME_IMAGE_SWIZZLE unless the caller says).
         plan.Info.UsesRuntimeImageSwizzles = runtimeImageSwizzles ?? RuntimeImageSwizzle.Enabled;
-        // A compute program's formatted loads read their V#'s word 3 from shader data (BindingLayout.BufferFormatsDword), so
-        // one module serves every format a dispatch binds; the specialization keeps the invalid format for these buffers.
-        // Formatted stores and the graphics stages, whose vertex and mesh loads take specialized paths, keep it baked.
-        if (stage == ShaderStage.Compute)
+        // The formatted loads of a compute program with compact device access or a shared translation read their V#'s word 3
+        // from shader data (BindingLayout.BufferFormatsDword), so one module serves every format a dispatch binds; the
+        // specialization keeps the invalid format for these buffers. Other programs, other formatted stores and the graphics
+        // stages, whose vertex and mesh loads take specialized paths, keep it baked.
+        if (stage == ShaderStage.Compute && (runtimeBufferFormats ?? (plan.SharesTranslation || plan.Info.UsesDeviceAddressFallback)))
         {
             var formatSlot = plan.Info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
             foreach (var buffer in plan.Info.Buffers)

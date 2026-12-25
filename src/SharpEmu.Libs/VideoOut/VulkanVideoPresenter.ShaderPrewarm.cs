@@ -531,7 +531,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain,
                     prepared: Volatile.Read(ref _shaderPrewarmList)?.Prepared))
             {
-                NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
+                if (error.Length != 0)
+                {
+                    NoteShaderPrewarmFailure("cs", record.Hash, record.Address, error);
+                }
+
                 return false;
             }
 
