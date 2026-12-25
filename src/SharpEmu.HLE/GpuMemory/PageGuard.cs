@@ -113,8 +113,9 @@ public sealed class PageGuard : IDisposable
             {
                 using var profile = GpuMemoryAccessProfile.MeasureAccess(
                     GpuMemoryAccessProfile.Operation.PageLockWait, GpuMemoryAccessProfile.Operation.FaultPageLockWait);
-                do { Thread.SpinWait(1); }
-                while (Interlocked.CompareExchange(ref block.Lock, 1, 0) != 0);
+                var turns = 0;
+                do { RegionLock.WaitTurn(ref turns); }
+                while (Volatile.Read(ref block.Lock) != 0 || Interlocked.CompareExchange(ref block.Lock, 1, 0) != 0);
             }
         }
 
