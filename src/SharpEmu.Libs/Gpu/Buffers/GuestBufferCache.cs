@@ -1283,7 +1283,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
     {
-        // Metadata fills repeat every frame: the pattern buffer is pooled.
+        if (size <= int.MaxValue && _backing.TryEnterBackingAliasAccess(out var lease))
+        {
+            try
+            {
+                if (_backing.TryResolveBackingAlias(guestAddress, size, out var target))
+                {
+                    new Span<uint>((void*)target, (int)size / sizeof(uint)).Fill(value);
+                    return true;
+                }
+            }
+            finally { _backing.ExitBackingAliasAccess(lease); }
+        }
+
         var count = (int)Math.Min(size / sizeof(uint), 4096);
         var values = System.Buffers.ArrayPool<uint>.Shared.Rent(count);
         var written = 0UL;
