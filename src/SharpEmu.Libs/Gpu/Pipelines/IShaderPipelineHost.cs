@@ -254,4 +254,5 @@ internal interface IShaderPipelineHost
 
     // Whether TryCreateComputePipeline returns while the compile runs on another thread.
     bool CompilesComputePipelinesAsynchronously => false;
+    bool TranslatesComputeOnCompiler => false;
 }

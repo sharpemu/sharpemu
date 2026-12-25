@@ -149,8 +149,9 @@ internal sealed partial class RenderRecorder
                 {
                     while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                     {
-                        if (RunsNoGroup(record))
+                        if (program.TranslationRejected || RunsNoGroup(record))
                         {
+                            program.SpareCompile = true;
                             _host.ResetBindings();
                             return;
                         }

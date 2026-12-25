@@ -55,6 +55,10 @@ public class ShaderProgramInfo
     internal ShaderResourcePlan? Plan { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
+
+    internal volatile bool SpareCompile;
+    internal Lazy<ulong>? ComputeModule { get; set; }
+    internal bool TranslationRejected => ComputeModule?.IsValueCreated == true && ComputeModule.Value == 0;
     internal bool PixelProvokingVertexLast { get; init; }
     // Four component bits per color target (MRT0 in the low nibble) the pixel program exports.
     public uint PixelColorExportMasks { get; init; } = uint.MaxValue;

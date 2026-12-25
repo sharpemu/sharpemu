@@ -253,6 +253,7 @@ internal sealed partial class ShaderProgramCache
     // links a new layout on a worker and reports the program as not ready, so its dispatches are skipped as they are
     // while its module compiles; each program links one layout at a time.
     public bool DeferLinking { get; init; }
+    internal Action<ShaderSource, string>? ComputeTranslationFailed { get; set; }
 
     // While the newest program of a runtime-record caller compiles and an older ready program serves its dispatches, a
     // dispatch whose resolution selects the permutation still compiling (PendingPermutationServes) polls that compile and,
@@ -1224,7 +1225,7 @@ internal sealed partial class ShaderProgramCache
                 // Layout, translation and module of a new permutation: the guest clock stands still while the stream waits.
                 using var clockHold = GuestClockHold.Scope.Begin();
                 permutation = MakePermutation(source, options, entry, materializedPlan, specialization, pushDataCursor, key, sourceWasCached,
-                    snapshot, deferTranslation: hasShaderCalls && deferLinking);
+                    snapshot, hasShaderCalls, deferLinking);
             }
             catch (ShaderProgramPendingException) when (entry.RuntimeCallRecords)
             {
@@ -1278,14 +1279,18 @@ internal sealed partial class ShaderProgramCache
         }
 
         permutation.Bindings.AdvancePushData(ref pushDataCursor);
-        return permutation.Handle;
+        if (deferLinking || permutation.Program.ComputeModule is not { } module)
+            return permutation.Handle;
+        if (module.Value == 0)
+            throw new ShaderProgramRejectedException($"The compute shader translation failed: hash=0x{source.Hash:X16}.");
+        return permutation.Handle with { Module = module.Value };
     }
 
     // The permutation another thread added meanwhile, else one compiled under _gate; a deferred translation of a compute
     // program with shader calls leaves the program pending until its worker is done.
     private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
-        ResourceSnapshot snapshot, bool deferTranslation)
+        ResourceSnapshot snapshot, bool hasShaderCalls, bool deferLinking)
     {
         lock (_gate)
         {
@@ -1302,7 +1307,7 @@ internal sealed partial class ShaderProgramCache
 
             var programKey = key ?? KeyFor(source, options);
             ProgramPermutation permutation;
-            if (deferTranslation && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash))
+            if (deferLinking && hasShaderCalls && source.Stage == ShaderStage.Compute && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash))
             {
                 permutation = TakeDeferredPermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
             }
@@ -1310,7 +1315,8 @@ internal sealed partial class ShaderProgramCache
             {
                 // The draw waits while its permutation is translated, as it waits for a pipeline compile.
                 using var stall = HostCompileStall.Shared.Begin();
-                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot);
+                permutation = CompilePermutation(source, options, entry, specialization, pushDataCursor, programKey, sourceWasCached, snapshot,
+                    pipelineTranslation: deferLinking && !hasShaderCalls);
             }
 
             entry.AddPermutation(permutation);
@@ -2281,7 +2287,7 @@ internal sealed partial class ShaderProgramCache
         ProgramKey key,
         bool sourceWasCached,
         ResourceSnapshot snapshot,
-        DeferredTranslation? deferred = null)
+        DeferredTranslation? deferred = null, bool pipelineTranslation = false)
     {
         var program = entry.Program;
         var plan = entry.Plan;
@@ -2371,6 +2377,83 @@ internal sealed partial class ShaderProgramCache
         var permutationDump = ShaderPermutationDump.WriteInputs(
             source, key, sourceWasCached, _programs.Keys, entry.Permutations,
             specialization, request, pushDataCursor, _nextProgramId + 1);
+        Action? archive = null;
+        if (source.Stage == ShaderStage.Compute && options.TessellationHull is null &&
+            _host.ShaderPrewarm is { } prewarm &&
+            (!Gen5ShaderCallLinker.IsLinked(program) || entry.LinkedPrewarm is not null) &&
+            _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var capture))
+        {
+            var record = new ComputePrewarmRecord
+            {
+                Hash = source.Hash,
+                CodeSize = source.CodeSize,
+                Address = capture.Address,
+                ContinuationAddressOffset = source.ContinuationAddressOffset,
+                UserDataBase = source.UserDataBase,
+                UserDataCount = (uint)source.UserData.Length,
+                PushDataCursor = pushDataCursor,
+                Info = options.ComputeInfo!,
+                SystemRegisters = options.ComputeSystemRegisters,
+                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
+                Linked = entry.LinkedPrewarm,
+                DeviceRecordCounts = plan.DeviceRecordCounts is not null,
+                PreferHeapRecords = plan.PreferredHeapRecords,
+            };
+            archive = () => prewarm.RecordCompute(capture, record);
+        }
+
+        var translationKey = deferred is null && entry.Prepared is { } prepared && ReferenceEquals(prepared.Plan, plan)
+            ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
+            : null;
+        var id = Interlocked.Increment(ref _nextProgramId);
+        var background = pipelineTranslation && source.Stage == ShaderStage.Compute && options.TessellationHull is null &&
+            ComputeTranslationFailed is not null && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash);
+        uint? inputMask = null;
+        var module = background ? 0 : CompileModule(source, plan, request, key, specialization, translationKey, id,
+            snapshot, permutationDump, deferred, out inputMask);
+        var info = CreateProgramInfo(source, entry, resources, layout, request, inputMask);
+        if (background)
+        {
+            // Only immutable translation inputs cross to the pipeline worker. The dispatch keeps its own snapshot.
+            info.ComputeModule = new Lazy<ulong>(() =>
+            {
+                try
+                {
+                    var handle = CompileModule(source, plan, request, key, specialization, translationKey, id,
+                        null, null, null, out _);
+                    archive?.Invoke();
+                    return handle;
+                }
+                catch (ShaderProgramRejectedException error)
+                {
+                    ComputeTranslationFailed!(source, error.Message);
+                    return 0;
+                }
+            });
+        }
+        else
+        {
+            archive?.Invoke();
+        }
+
+        var permutation = new ProgramPermutation
+        {
+            Plan = plan,
+            Specialization = specialization,
+            Program = info,
+            Handle = new ShaderProgram(id, module),
+        };
+        if (source.Stage != ShaderStage.Compute)
+            RecordGraphicsProgram(source, options, entry, key, permutation, snapshot?.CompactImageSpecialization ?? specialization, pushDataCursor);
+        return permutation;
+    }
+
+    private ulong CompileModule(ShaderSource source, ShaderResourcePlan plan, ShaderCompileRequest request, ProgramKey key,
+        ResourceSpecialization specialization, string? translationKey, ulong id, ResourceSnapshot? snapshot,
+        string? permutationDump, DeferredTranslation? deferred, out uint? inputMask)
+    {
+        var resources = request.Resources;
+        var layout = request.Bindings;
         IGuestCompiledShader? compiled;
         string error;
         bool translated;
@@ -2382,9 +2465,6 @@ internal sealed partial class ShaderProgramCache
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramTranslation))
             {
-                var translationKey = entry.Prepared is { } prepared && ReferenceEquals(prepared.Plan, plan)
-                    ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
-                    : null;
                 translated = TranslationDiskCache.TryTranslate(_compiler, request,
                     translationKey ?? TranslationDiskCache.Key(key, source.UserDataBase, specialization, layout.AllocationCursor, request),
                     out compiled, out error);
@@ -2393,7 +2473,7 @@ internal sealed partial class ShaderProgramCache
 
         if (!translated || compiled is null)
         {
-            ShaderCallDump.Write(permutationDump, program, snapshot, plan.Memory, _host.TryReadCleanGuestWord);
+            ShaderCallDump.Write(permutationDump, request.Program, snapshot!, plan.Memory, _host.TryReadCleanGuestWord);
             throw new ShaderProgramRejectedException($"The shader program cannot be compiled: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} error={error}.");
         }
 
@@ -2465,13 +2545,19 @@ internal sealed partial class ShaderProgramCache
 
         _compiler.CountShaderCompilation();
         ShaderPermutationDump.WriteModule(permutationDump, compiled.Payload, compiled.PayloadFileExtension);
-        CompiledShaderDump.Write(source.Label, source.Address, source.Hash, compiled, program);
-        var id = Interlocked.Increment(ref _nextProgramId);
+        CompiledShaderDump.Write(source.Label, source.Address, source.Hash, compiled, request.Program);
         var module = _host.CreateShaderModule(compiled, source.Stage, source.Hash, id);
-        var info = CreateProgramInfo(source, entry, resources, layout, request, compiled.InputLocationMask);
+        inputMask = compiled.InputLocationMask;
+        return module;
+    }
+
+    private void RecordGraphicsProgram(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry, ProgramKey key,
+        ProgramPermutation permutation, ResourceSpecialization specialization, uint pushDataCursor)
+    {
+        var module = permutation.Handle.Module;
         if (source.Stage == ShaderStage.Pixel)
         {
-            _host.PixelProgramCreated(info, module);
+            _host.PixelProgramCreated(permutation.Program, module);
             if (_host.ShaderPrewarm is { } pixelPrewarm && options.PixelInfo is { } pixelInfo && !entry.HasShaderCalls &&
                 _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var pixelCapture))
             {
@@ -2491,9 +2577,9 @@ internal sealed partial class ShaderProgramCache
                     PerPixelSampleInputs = options.PixelPerPixelSampleInputs,
                     SampleZeroState = options.PixelSampleZeroState,
                     ProvokingVertexLast = options.PixelProvokingVertexLast,
-                    Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
-                    DeviceRecordCounts = plan.DeviceRecordCounts is not null,
-                    PreferHeapRecords = plan.PreferredHeapRecords,
+                    Specialization = specialization.Clone(),
+                    DeviceRecordCounts = permutation.Plan.DeviceRecordCounts is not null,
+                    PreferHeapRecords = permutation.Plan.PreferredHeapRecords,
                 };
                 pixelPrewarm.RecordPixel(pixelCapture, pixelRecord);
             }
@@ -2514,40 +2600,17 @@ internal sealed partial class ShaderProgramCache
                 ContinuationAddressOffset = source.ContinuationAddressOffset,
                 UserDataBase = source.UserDataBase,
                 UserDataCount = (uint)source.UserData.Length,
-                PushDataCursor = layout.AllocationCursor,
+                PushDataCursor = permutation.Bindings.AllocationCursor,
                 VertexInfo = options.VertexInfo,
                 MeshInfo = options.MeshInfo,
                 RequiredVertexOutputCount = options.RequiredVertexOutputCount,
                 PackedParameterMask = options.PackedParameterMask,
                 MeshOutputLocationMask = options.MeshOutputLocationMask,
-                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
-                DeviceRecordCounts = plan.DeviceRecordCounts is not null,
-                PreferHeapRecords = plan.PreferredHeapRecords,
+                Specialization = specialization.Clone(),
+                DeviceRecordCounts = permutation.Plan.DeviceRecordCounts is not null,
+                PreferHeapRecords = permutation.Plan.PreferredHeapRecords,
             });
             _host.VertexProgramRecorded(module, identity);
-        }
-
-        if (source.Stage == ShaderStage.Compute && options.TessellationHull is null &&
-            _host.ShaderPrewarm is { } prewarm &&
-            (!Gen5ShaderCallLinker.IsLinked(program) || entry.LinkedPrewarm is not null) &&
-            _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var capture))
-        {
-            prewarm.RecordCompute(capture, new ComputePrewarmRecord
-            {
-                Hash = source.Hash,
-                CodeSize = source.CodeSize,
-                Address = capture.Address,
-                ContinuationAddressOffset = source.ContinuationAddressOffset,
-                UserDataBase = source.UserDataBase,
-                UserDataCount = (uint)source.UserData.Length,
-                PushDataCursor = pushDataCursor,
-                Info = options.ComputeInfo!,
-                SystemRegisters = options.ComputeSystemRegisters,
-                Specialization = (snapshot?.CompactImageSpecialization ?? specialization).Clone(),
-                Linked = entry.LinkedPrewarm,
-                DeviceRecordCounts = plan.DeviceRecordCounts is not null,
-                PreferHeapRecords = plan.PreferredHeapRecords,
-            });
         }
 
         if (source.Stage is ShaderStage.Vertex or ShaderStage.Pixel && options.Tessellation is null && !entry.HasShaderCalls &&
@@ -2569,18 +2632,10 @@ internal sealed partial class ShaderProgramCache
                 UserDataCount = (uint)source.UserData.Length,
                 PushDataCursor = pushDataCursor,
                 Options = options,
-                Specialization = snapshot?.CompactImageSpecialization ?? specialization,
-                PreferHeapRecords = plan.PreferredHeapRecords,
+                Specialization = specialization,
+                PreferHeapRecords = permutation.Plan.PreferredHeapRecords,
             });
         }
-
-        return new ProgramPermutation
-        {
-            Plan = plan,
-            Specialization = specialization,
-            Program = info,
-            Handle = new ShaderProgram(id, module),
-        };
     }
 
     // The vertex or domain request of a program; the prewarm (TryCompileVertexPrewarm) builds the same one.

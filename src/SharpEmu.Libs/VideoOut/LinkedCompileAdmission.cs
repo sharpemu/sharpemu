@@ -28,6 +28,13 @@ internal sealed class LinkedCompileAdmission(Func<HostMemoryAvailability> readMe
 
     internal static long Estimate(long spirvBytes) => Math.Max(0, spirvBytes) * BytesPerSpirvByte;
 
+    internal static bool LowRam(HostMemoryAvailability memory, bool wasLow = false)
+    {
+        var low = Math.Clamp(memory.TotalPhysicalBytes / 16, 512L << 20, 2L << 30);
+        return memory.TotalPhysicalBytes > 0 && memory.AvailablePhysicalBytes >= 0 &&
+            (wasLow ? memory.AvailablePhysicalBytes < low + low / 2 : memory.AvailablePhysicalBytes <= low);
+    }
+
     // A speculative worker can wait before entering the driver. The first compile and demand work still make progress
     // under the usual commit guard. Both the pressure decision and the reservation use the same admission lock.
     public Result Admit(long spirvBytes, out HostMemoryAvailability memory, out long reserved, Source source = Source.Demand)
@@ -40,12 +47,7 @@ internal sealed class LinkedCompileAdmission(Func<HostMemoryAvailability> readMe
             reserved = _reserved;
             var available = memory.AvailableCommitBytes;
             var backgroundPrewarm = source == Source.BackgroundPrewarm;
-            if (backgroundPrewarm)
-            {
-                var low = Math.Clamp(memory.TotalPhysicalBytes / 16, 512L << 20, 2L << 30);
-                _lowRam = memory.TotalPhysicalBytes > 0 && memory.AvailablePhysicalBytes >= 0 &&
-                    (_lowRam ? memory.AvailablePhysicalBytes < low + low / 2 : memory.AvailablePhysicalBytes <= low);
-            }
+            if (backgroundPrewarm) _lowRam = LowRam(memory, _lowRam);
 
             var fits = available < 0 ? _running == 0 : available - _reserved >= estimate + MarginBytes;
             if (!fits || (large && _largeRunning))

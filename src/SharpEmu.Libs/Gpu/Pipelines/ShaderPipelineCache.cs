@@ -50,6 +50,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         _host = host;
         _registry = registry;
         _programs = new ShaderProgramCache(context, compiler, host) { DeferLinking = true };
+        if (host.TranslatesComputeOnCompiler)
+            _programs.ComputeTranslationFailed = (source, error) =>
+            {
+                if (_strictShaders) throw SubmissionScheduler.Fatal(error);
+                ReportShaderSkip(source, error);
+            };
         _programs.TryComputePipeline = (program, stage, input) =>
         {
             input.Stage = stage;

@@ -116,7 +116,7 @@ internal sealed class PresenterUnderTest : IDisposable
             "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode",
             "_sharedPipelineBinaries", "_pipelineBuilds", "_pendingGraphicsPipelines", "_graphicsLibraries", "_graphicsLibraryLock",
             "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines", "_computePrewarmBuilds",
-            "_releasedComputePrograms", "_pendingNativeClears",
+            "_linkedComputeCompiles", "_releasedComputePrograms", "_pendingNativeClears",
         })
         {
             var field = PresenterType.GetField(name, InstanceMembers)!;
@@ -213,6 +213,7 @@ internal sealed class PresenterUnderTest : IDisposable
 
     private void DestroyPipelineResources()
     {
+        InvokeMethod("DrainPendingComputePipelines");
         InvokeMethod("DestroyRenderPipelines");
         GetField<DescriptorHeap>("_descriptorHeap").Dispose();
     }

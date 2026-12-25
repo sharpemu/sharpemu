@@ -681,23 +681,20 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
             bool bindlessHeap, uint requiredSubgroupSize)
         {
-            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) ||
-                !_computePrewarmBuilds.TryGetValue(
-                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
-                    out var build))
-            {
+            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity))
                 return null;
-            }
 
-            // On the request's compile thread, off the command stream, as its own compile would run.
-            build.Task.Wait();
+            // The prewarm may already have finished while the worker translated this module.
+            var key = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize);
+            if (_computePrewarmBuilds.TryGetValue(key, out var build))
+                build.Task.Wait();
 
             if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
             {
                 return null;
             }
 
-            Interlocked.Increment(ref _prewarmedComputeJoined);
+            if (build is not null) Interlocked.Increment(ref _prewarmedComputeJoined);
             _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
             _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
             return prewarmed.Pipeline;
