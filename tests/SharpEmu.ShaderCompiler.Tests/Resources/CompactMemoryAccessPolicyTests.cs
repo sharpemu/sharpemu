@@ -204,6 +204,7 @@ public sealed class CompactMemoryAccessPolicyTests
             ReadFirstLane(8, 12, 2), MoveScalar(12, 13, (uint)(InputAddress >> 32)),
             ScalarLoad(16, 12, 16, count: 8), EndProgram(24));
         Assert.Equal(3, Opcodes(Compile(program, compact: true)).Count(op => op == SpirvOp.FunctionParameter));
+        Assert.Equal(2, Opcodes(Compile(program, compact: false)).Count(op => op == SpirvOp.AtomicOr));
     }
 
     [Fact]

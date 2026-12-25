@@ -11,6 +11,7 @@ namespace SharpEmu.ShaderCompiler.Resources;
 public sealed class ResourceTableReadPlanner
 {
     private readonly ScalarValueGraph _graph;
+    private readonly RuntimeValueValidator _validator;
     private readonly ShaderStage _stage;
     private readonly ulong _hash;
     private readonly bool _scalarDataOnDevice;
@@ -29,6 +30,7 @@ public sealed class ResourceTableReadPlanner
         DeviceRecordCountPlan? deviceRecordCounts)
     {
         _graph = graph;
+        _validator = new RuntimeValueValidator(graph, graph.UserDataBase, graph.UserDataCount, 0);
         _stage = stage;
         _hash = hash;
         _deviceRecordCounts = deviceRecordCounts;
@@ -84,13 +86,12 @@ public sealed class ResourceTableReadPlanner
             }
         }
 
-        var validatorReadCount = _reads.Count;
+        var validator = new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, _reads.Count);
         var hostValues = _scalarDataOnDevice ? HostConsumerValues() : null;
         foreach (var access in _graph.Accesses)
         {
             if (access?.Read is { Kind: ScalarValueKind.ScalarAddressWord } read &&
-                IsRawRead(read) && read.Operands[1].IsConstant &&
-                new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, validatorReadCount).Validate(read))
+                validator.IsRawRead(read) && read.Operands[1].IsConstant && validator.Validate(read))
             {
                 // Leave data-only reads in the shader. The existing scalar-address lowering and bounded
                 // DeviceAddressRangePlanner path own residency and producer visibility for these exact bytes.
@@ -154,9 +155,6 @@ public sealed class ResourceTableReadPlanner
         throw new ResourcePlanException(
             $"shader resource-table planning failed: hash=0x{_hash:X16} stage={_stage} pc=0x{pc:X8} {message}");
 
-    private bool IsRawRead(ScalarValue value) =>
-        new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, 0).IsRawRead(value);
-
     private void Collect(ScalarValue value, uint usePc)
     {
         if (value.IsConstant)
@@ -187,7 +185,7 @@ public sealed class ResourceTableReadPlanner
         }
 
         _visiting.RemoveAt(_visiting.Count - 1);
-        if (!IsRawRead(value))
+        if (!_validator.IsRawRead(value))
         {
             return;
         }
@@ -205,7 +203,7 @@ public sealed class ResourceTableReadPlanner
 
         // A read whose address depends on values the host cannot know (a loop over data the
         // shader loaded itself) cannot be flattened; the shader performs it on the device.
-        if (!new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, 0).Validate(value))
+        if (!_validator.Validate(value))
         {
             return;
         }

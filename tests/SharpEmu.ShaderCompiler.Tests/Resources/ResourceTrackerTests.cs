@@ -1403,4 +1403,16 @@ public sealed class ResourceTrackerTests
         Assert.NotNull(layout.Find(DescriptorBindingKind.GlobalDataShare));
         Assert.Null(BindingLayout.Allocate(plan.Info, [], BindingLayout.UsesGlobalDataShare(Program(DataShareWrite(0, gds: false), EndProgram(8))), false, false).Find(DescriptorBindingKind.GlobalDataShare));
     }
+
+    [Fact]
+    public void PointerChainsShareValidationOfEarlierLoads()
+    {
+        const int count = 64;
+        var program = Program([.. Enumerable.Range(0, count).Select(i => ScalarLoad((uint)i * 8, 0, 0, 2, i * 8)), EndProgram(count * 8)]);
+        var graph = ScalarValueGraph.Build(program, 0, 2);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var reads = ResourceTableReadPlanner.Plan(graph, ShaderStage.Compute, Hash);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, count * 4096);
+        Assert.Equal(count * 2, reads.Reads.Count);
+    }
 }

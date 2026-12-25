@@ -1803,7 +1803,7 @@ public static partial class Gen5SpirvTranslator
             error = string.Empty;
             var request = _request;
             var dynamicOffset = control.DynamicOffsetRegister is { } register ? LoadS(register) : UInt(0);
-            if (_compactMemoryAccess && TryEmitScalarDeviceRange(instruction, control, dynamicOffset))
+            if (TryEmitScalarDeviceRange(instruction, control, dynamicOffset))
             {
                 return true;
             }
@@ -1940,7 +1940,7 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A compact program's multi-dword scalar load whose every dword goes through the same device path reads them as one
+        // A multi-dword scalar load whose every dword goes through the same device path reads them as one
         // range: the descriptor is decoded once and the page table is read once or twice instead of once per dword. Planned
         // (flattened) dwords, key reads and bound buffers keep the per-dword path.
         private bool TryEmitScalarDeviceRange(Gen5ShaderInstruction instruction, Gen5ScalarMemoryControl control, uint dynamicOffset)
@@ -1951,6 +1951,9 @@ public static partial class Gen5SpirvTranslator
             {
                 return false;
             }
+
+            // Fault tracing needs the address of the first missing dword.
+            if (!_compactMemoryAccess && (count == 2 || request.TraceDeviceAddressFaults)) return false;
 
             var path = -1;
             for (var component = 0; component < count; component++)
@@ -1972,7 +1975,7 @@ public static partial class Gen5SpirvTranslator
                 var entryPath = entry.Kind == MemoryResourceKind.ScalarBuffer
                     ? entry.DeviceDescriptor ? 0 : entry.Resource == MemoryAccessInfo.NoResource ? 1 : -1
                     : entry.Kind == MemoryResourceKind.ScalarAddress ? 2 : -1;
-                if (entryPath < 0 || (component > 0 && entryPath != path))
+                if (entryPath < 0 || (!_compactMemoryAccess && entryPath != 2) || (component > 0 && entryPath != path))
                 {
                     return false;
                 }
