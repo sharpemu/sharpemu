@@ -354,8 +354,7 @@ public static partial class TileGeometry
             return false;
         }
 
-        if (kind == TileBlockKind.Depth64KB && GuestPixelFormats.RenderTargetBytesPerElement(format) != element.Bytes ||
-            kind == TileBlockKind.RenderTarget64KBGen5 && (element.TexelWidth != 1 || element.TexelHeight != 1))
+        if (kind == TileBlockKind.Depth64KB && GuestPixelFormats.RenderTargetBytesPerElement(format) != element.Bytes)
         {
             return false;
         }
