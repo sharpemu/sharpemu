@@ -49,6 +49,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     //  -1: the page stays unmapped; every item runs once on the render thread and the slice still completes.
     //  -2: the page is unmapped after the worker recorded the item; the segment must not join.
     //  -3: as -2, joined through the slice consumer; the item runs on the render thread.
+    //  -4: as -3, but another page is unmapped; the segment joins.
     //   1, 2: the page is unmapped after the worker's first or second read found it mapped, and mapped again before the item;
     //      the worker leaves the item to the render thread instead of failing or binding a null buffer.
     [Theory]
@@ -56,6 +57,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(-1)]
     [InlineData(-2)]
     [InlineData(-3)]
+    [InlineData(-4)]
     [InlineData(1)]
     [InlineData(2)]
     public void AWorkerItemFollowsTheMappingChangesBeforeItsJoin(int schedule)
@@ -68,6 +70,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var h = p.Harness;
         var size = h.Granularity;
         Assert.True(h.Memory.TryHoldRangeAtOrAbove(0x2_0020_0000, size, size, out var address));
+        var other = h.MapBacked(size, ReadWrite);
         var apertures = ((ulong Base, ulong Size)[])typeof(KernelRuntimeCompatExports)
             .GetField("_prtApertures", BindingFlags.NonPublic | BindingFlags.Static)!.GetValue(null)!;
         var oldAperture = apertures[2];
@@ -93,7 +96,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     Assert.False(h.Memory.CanRead(address, 1));
                 }
 
-                if (schedule is -3 or -2 or > 0)
+                if (schedule is -4 or -3 or -2 or > 0)
                 {
                     Map();
                     _ = h.Cache.ObtainBuffer(address, 4, isWritten: false, allowStream: false);
@@ -151,6 +154,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     var segments = ((IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!).Cast<object>().ToArray();
                     var reasons = segments.Select(segment => (string?)segment.GetType().GetField("SerialReason")!.GetValue(segment)).ToArray();
                     if (schedule == -3) Unmap();
+                    if (schedule == -4) h.Gpu.Unregister(other, size);
                     if (schedule == -2)
                     {
                         var segment = segments[0];
@@ -172,7 +176,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     Assert.Equal(9, cutter.Run(betweenItems: () => h.Worker.Relay.RunPendingCommands()));
                     h.Scheduler.Finish();
                     h.Scheduler.WaitForAllPriorityOperations();
-                    if (schedule == -3) Assert.Equal(1, inline);
+                    if (schedule is -4 or -3) Assert.Equal(schedule == -3 ? 1 : 0, inline);
                     if (schedule is 0 or -1)
                     {
                         Assert.Equal(items, inline);

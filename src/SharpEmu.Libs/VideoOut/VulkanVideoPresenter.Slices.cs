@@ -383,6 +383,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool NeedsBdaTouch;
         public bool WritesDeviceAddresses;
         public bool ReadsUnmappedMemory;
+        public bool CopiedIndirectArguments;
         public List<PendingColorMetadataUse>? PendingColorMetadataUses;
         public long PendingMetadataWriter;
         public List<GuestSpan>? GpuWordCopies;
@@ -501,6 +502,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
             ReadsUnmappedMemory = false;
+            CopiedIndirectArguments = false;
             PendingColorMetadataUses?.Clear();
             PendingMetadataWriter = 0;
             GpuWordCopies?.Clear();
@@ -1170,13 +1172,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool ValidateSegment(RenderSlice slice, SliceSegment segment)
         {
-            // A worker read guest mappings that have changed since the cut: an unmap keeps the cache buffers it bound, and a
-            // map can make a null binding stale, so the items are recorded again on this thread.
+            // A new mapping can make a null binding stale. An unmap can invalidate a buffer or its copied bytes.
             var requests = segment.Requests;
             var mapping = GuestGpuMemoryHook.Current;
+            var unmapped = false;
             if (slice.MappingVersion != (mapping?.SpanVersion ?? 0))
             {
-                if (slice.UnmapVersion != (mapping?.UnmapVersion ?? 0) || requests.ReadsUnmappedMemory)
+                unmapped = slice.UnmapVersion != (mapping?.UnmapVersion ?? 0);
+                if (requests.ReadsUnmappedMemory || (unmapped && !BindsMappedMemory(requests)))
                 {
                     return RefuseSegment(0);
                 }
@@ -1234,7 +1237,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // Arena reads depend on the source bytes even when the buffer registry has not changed.
             if (valid && requests.ArenaReads is { } arenaReads)
             {
-                valid = ValidateSliceArenaReads(requests, arenaReads);
+                valid = ValidateSliceArenaReads(requests, arenaReads, unmapped);
             }
 
             var buffersDone = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -1321,6 +1324,11 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        private bool BindsMappedMemory(SliceRequests requests) =>
+            !requests.CopiedIndirectArguments && requests.FrontendTextures.Count == 0 &&
+            requests.Buffers.TrueForAll(use => _guestMemory.CanRead(use.Address, use.Size)) &&
+            requests.SyncRanges.TrueForAll(range => _guestMemory.CanRead(range.Address, range.Size));
+
         private static bool RefuseSegment(int reason)
         {
             _segmentRefusals[reason].Increment();
@@ -1371,7 +1379,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal static long ArenaReadsCompared => _arenaReadsCompared.Take();
 
-        private bool ValidateSliceArenaReads(SliceRequests requests, List<SliceArenaRead> reads)
+        private bool ValidateSliceArenaReads(SliceRequests requests, List<SliceArenaRead> reads, bool unmapped)
         {
             var gpuVersion = _bufferCache.GpuModifiedVersion;
             var publicationOrdinal = GuestPublicationOrdinal;
@@ -1400,13 +1408,13 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if (!publicationsChanged && (!gpuWritten || read.GpuVersion == gpuVersion ||
+                if (!unmapped && !publicationsChanged && (!gpuWritten || read.GpuVersion == gpuVersion ||
                     (ArenaRangeStamps && !_bufferCache.GpuRangeChanges.WrittenSince(address, size, read.GpuRangeChange))))
                 {
                     continue;
                 }
 
-                // A write may already have landed in guest backing. Compare the bytes at the draw's
+                // A write may already have landed in guest backing, or a remap replaced it. Compare the bytes at the draw's
                 // stream position.
                 _arenaReadsCompared.Increment();
                 var bytes = requests.ArenaCopy(read);
@@ -1627,18 +1635,18 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.BeginUploadBatch();
             try
             {
-                if (requests.NeedsBdaSweep && requests.BdaSpans is { } spans)
+                // A worker captured these spans before this thread ran the relay's mapping changes between items.
+                // A guest munmap among them marks the buffers it covered CPU-dirty, and sweeping the captured spans
+                // then reads memory that is gone. Use the spans current at the join.
+                var (spans, mapping) = (requests.BdaSpans, requests.BdaMapping);
+                if (spans is not null && GuestGpuMemoryHook.Current is { } memory)
                 {
-                    // A worker captured these spans before this thread ran the relay's mapping changes between items.
-                    // A guest munmap among them marks the buffers it covered CPU-dirty, and sweeping the captured spans
-                    // then reads memory that is gone. Sweep the spans current at the join.
-                    var mapping = requests.BdaMapping;
-                    if (GuestGpuMemoryHook.Current is { } memory)
-                    {
-                        spans = Recording.DeviceAddressSpans(memory);
-                        mapping = Recording.DeviceAddressSpanMapping;
-                    }
+                    spans = Recording.DeviceAddressSpans(memory);
+                    mapping = Recording.DeviceAddressSpanMapping;
+                }
 
+                if (requests.NeedsBdaSweep && spans is not null)
+                {
                     if (!requests.BdaFullSweep && requests.BdaWindows.Count != 0)
                     {
                         GuestBufferCache.ClipSpansToWindows(spans, requests.BdaWindows, _prologueWindowSpans);
@@ -1649,9 +1657,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         _bufferCache.PrepareBda(spans, mapping);
                     }
                 }
-                else if (requests.NeedsBdaTouch && requests.BdaSpans is { } touched)
+                else if (requests.NeedsBdaTouch && spans is not null)
                 {
-                    _bufferCache.PrepareBoundedBda(touched, requests.BdaMapping);
+                    _bufferCache.PrepareBoundedBda(spans, mapping);
                 }
 
                 foreach (var (address, size) in requests.SyncRanges)

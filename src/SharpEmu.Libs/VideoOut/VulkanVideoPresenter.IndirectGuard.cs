@@ -200,6 +200,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
+            if (_worker) Requests.CopiedIndirectArguments = true;
             return TryUploadGuarded(System.Runtime.InteropServices.MemoryMarshal.AsBytes(slots), out guarded);
         }
 
@@ -225,6 +226,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 try
                 {
                     if (!thread.ReadOverlayBefore(address, bytes, ((IRenderHost)this).CurrentItemSequence)) return false;
+                    if (_worker) Requests.CopiedIndirectArguments = true;
                 }
                 catch (SerialResolveRequiredException)
                 {
