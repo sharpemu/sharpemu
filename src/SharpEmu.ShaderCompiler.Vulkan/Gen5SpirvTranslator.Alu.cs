@@ -2648,13 +2648,7 @@ public static partial class Gen5SpirvTranslator
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
                 Gen5InlineConstants.TryDecode(operand.Value, out var inline))
             {
-                var number = operand.Value switch
-                {
-                    >= 128 and <= 192 => (float)(operand.Value - 128),
-                    >= 193 and <= 208 => -(float)(operand.Value - 192),
-                    _ => BitConverter.UInt32BitsToSingle(inline),
-                };
-                bits = UInt(BitConverter.HalfToUInt16Bits((Half)number));
+                bits = UInt(BitConverter.HalfToUInt16Bits(InlineHalf(operand.Value, inline)));
             }
             else
             {
@@ -2932,15 +2926,8 @@ public static partial class Gen5SpirvTranslator
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
                 Gen5InlineConstants.TryDecode(operand.Value, out var inline))
             {
-                var number = operand.Value switch
-                {
-                    >= 128 and <= 192 => operand.Value - 128f,
-                    >= 193 and <= 208 => 192f - operand.Value,
-                    >= 240 and <= 248 => (float)(Half)BitConverter.UInt32BitsToSingle(inline),
-                    _ => BitConverter.UInt32BitsToSingle(inline),
-                };
-                bits = BitConverter.HalfToUInt16Bits((Half)number);
-                return (float)(Half)number == number;
+                bits = BitConverter.HalfToUInt16Bits(InlineHalf(operand.Value, inline));
+                return (bits & 0x7FFF) <= 0x7C00;
             }
 
             if (operand.Kind == Gen5OperandKind.LiteralConstant)
@@ -5301,10 +5288,10 @@ public static partial class Gen5SpirvTranslator
             var row = ShiftRightLogical(lane, UInt(4));
             // A bank is four consecutive lanes of each row (RDNA2 ISA, table 90).
             var bank = BitwiseAnd(ShiftRightLogical(lane, UInt(2)), UInt(3));
-            var rowEnabled = IsNotZero(BitwiseAnd(
+            var rowEnabled = control.RowMask == 15 ? _module.ConstantBool(true) : IsNotZero(BitwiseAnd(
                 UInt(control.RowMask),
                 ShiftLeftLogical(UInt(1), row)));
-            var bankEnabled = IsNotZero(BitwiseAnd(
+            var bankEnabled = control.BankMask == 15 ? _module.ConstantBool(true) : IsNotZero(BitwiseAnd(
                 UInt(control.BankMask),
                 ShiftLeftLogical(UInt(1), bank)));
             var sourceAllowsWrite = _module.ConstantBool(true);
@@ -5359,6 +5346,11 @@ public static partial class Gen5SpirvTranslator
                 : value;
         }
 
+        // Only floating inline literals change representation with the operand width.
+        private static Half InlineHalf(uint encoded, uint bits) => encoded is >= 240 and <= 248
+            ? (Half)BitConverter.UInt32BitsToSingle(bits)
+            : BitConverter.UInt16BitsToHalf((ushort)bits);
+
         private uint GetFloat16Source(
             Gen5ShaderInstruction instruction,
             int sourceIndex)
@@ -5366,22 +5358,9 @@ public static partial class Gen5SpirvTranslator
             var operand = instruction.Sources[sourceIndex];
             uint value;
             if (operand.Kind == Gen5OperandKind.EncodedConstant &&
-                operand.Value is >= 128 and <= 192)
+                Gen5InlineConstants.TryDecode(operand.Value, out var inline))
             {
-                value = Float(operand.Value - 128);
-            }
-            else if (operand.Kind == Gen5OperandKind.EncodedConstant &&
-                     operand.Value is >= 193 and <= 208)
-            {
-                value = Float(-(operand.Value - 192));
-            }
-            else if (operand.Kind == Gen5OperandKind.EncodedConstant &&
-                     Gen5InlineConstants.TryDecode(operand.Value, out var inline))
-            {
-                // A float constant of an f16 operand is its half: 1/(2 pi) is 0x3118, not the f32 0x3E22F983.
-                value = operand.Value is >= 240 and <= 248
-                    ? Float((float)(Half)BitConverter.UInt32BitsToSingle(inline))
-                    : Bitcast(_floatType, UInt(inline));
+                value = Float((float)InlineHalf(operand.Value, inline));
             }
             else
             {
@@ -5423,32 +5402,13 @@ public static partial class Gen5SpirvTranslator
 
         private uint GetFloatSource(
             Gen5ShaderInstruction instruction,
-            int sourceIndex)
-        {
-            var operand = instruction.Sources[sourceIndex];
-            uint value;
-            if (operand.Kind == Gen5OperandKind.EncodedConstant &&
-                operand.Value is >= 128 and <= 192)
-            {
-                value = Float(operand.Value - 128);
-            }
-            else if (operand.Kind == Gen5OperandKind.EncodedConstant &&
-                     operand.Value is >= 193 and <= 208)
-            {
-                value = Float(-(operand.Value - 192));
-            }
-            else
-            {
-                value = Bitcast(
-                    _floatType,
-                    GetRawSource(
-                        instruction,
-                        sourceIndex,
-                        applySdwaIntegerModifiers: false));
-            }
-
-            return ApplyFloatSourceModifiers(instruction, sourceIndex, value);
-        }
+            int sourceIndex) =>
+            ApplyFloatSourceModifiers(instruction, sourceIndex, Bitcast(
+                _floatType,
+                GetRawSource(
+                    instruction,
+                    sourceIndex,
+                    applySdwaIntegerModifiers: false)));
 
         private uint ApplyFloatSourceModifiers(Gen5ShaderInstruction instruction, int sourceIndex, uint value)
         {

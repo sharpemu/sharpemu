@@ -323,6 +323,28 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     [Fact]
+    public void IntegerInlineConstantsAreBitsInFloatOperands()
+    {
+        var nativeHalf = fixture.Vulkan?.NativeFloat16Conversions == true;
+        // v_max_f32 v0, 17, v1; v_add_f16 v0, 17, v1; v_cmp_nlt_f16 vcc, v1, 17; v_cndmask_b32 v0, 0, 1, vcc
+        Check([0x20000291], [new(0x3F800000, 0, 0, 0x3F800000)], nativeHalf: nativeHalf, preserveNan: nativeHalf);
+        Check([0x7E000280, 0x64000291], [new(0, 0, 0, 0x11), new(0x3C00, 0, 0, 0x3C00)], nativeHalf: nativeHalf, preserveNan: nativeHalf);
+        Check([0xD4EE006A, 0x00012301, 0xD5010000, 0x01A90280], [new(0x10, 0, 0, 0), new(0x3C00, 0, 0, 1)],
+            nativeHalf: nativeHalf, preserveNan: nativeHalf);
+    }
+
+    [Fact]
+    public void HalfToFloatReadsConstantsModifiersAndTheHighHalf()
+    {
+        const uint halves = 0xC0003C00; // -2 and 1
+        Check([0x7E0016F2], [new(0, 0, 0, 0x3F800000)]); // v_cvt_f32_f16 v0, 1.0
+        Check([0x7E001691], [new(0, 0, 0, 0x35880000)]); // v_cvt_f32_f16 v0, 17
+        Check([0xD58B0800, 0x00000101], [new(halves, 0, 0, 0xC0000000)]); // v1.h
+        Check([0xD58B0900, 0x00000101], [new(halves, 0, 0, 0x40000000)]); // |v1.h|
+        Check([0xD58B0000, 0x20000101], [new(halves, 0, 0, 0xBF800000)]); // -v1.l
+    }
+
+    [Fact]
     public void ScalarConditionalMovePreservesTheOldWordOnFalse()
     {
         Check([0xBF068108, 0xBE8A0509, 0x7E00020A],

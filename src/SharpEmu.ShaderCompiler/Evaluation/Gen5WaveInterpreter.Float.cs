@@ -144,7 +144,7 @@ internal sealed partial class Gen5WaveInterpreter
     }
 
     private bool TryReadFloatSource(in Gen5EvalOperand operand, int slot, ulong exec, out int row) =>
-        TryReadSource(operand, slot, exec, floatConstant: true, out row) && CheckFloats(row, exec);
+        TryReadSource(operand, slot, exec, out row) && CheckFloats(row, exec);
 
     // Lanes that are NaN, denormal, or a special the host may not preserve; the lane loop names the first one.
     private bool CheckFloats(int row, ulong exec)

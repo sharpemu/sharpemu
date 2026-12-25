@@ -22,9 +22,9 @@ internal sealed partial class Gen5WaveInterpreter
         var sources = SourceCount(op);
         var b = 0;
         var c = 0;
-        if (!TryReadSource(instruction.Source0, 0, exec, floatConstant: false, out var a) ||
-            (sources > 1 && !TryReadSource(instruction.Source1, 1, exec, floatConstant: false, out b)) ||
-            (sources > 2 && op != Gen5EvalOp.VectorMadU64U32 && !TryReadSource(instruction.Source2, 2, exec, floatConstant: false, out c)))
+        if (!TryReadSource(instruction.Source0, 0, exec, out var a) ||
+            (sources > 1 && !TryReadSource(instruction.Source1, 1, exec, out b)) ||
+            (sources > 2 && op != Gen5EvalOp.VectorMadU64U32 && !TryReadSource(instruction.Source2, 2, exec, out c)))
         {
             return false;
         }
@@ -285,8 +285,8 @@ internal sealed partial class Gen5WaveInterpreter
             return false;
         }
 
-        if (!TryReadSource(instruction.Source0, 0, exec, floatConstant: false, out var a) ||
-            !TryReadSource(instruction.Source1, 1, exec, floatConstant: false, out var b))
+        if (!TryReadSource(instruction.Source0, 0, exec, out var a) ||
+            !TryReadSource(instruction.Source1, 1, exec, out var b))
         {
             return false;
         }
