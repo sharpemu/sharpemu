@@ -4,6 +4,7 @@
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
@@ -35,6 +36,21 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.Equal("", refusal);
         _stage = new DirectStage(table!, new ShaderStageResources(new ShaderProgramInfo { Plan = _plan, Frontend = _frontend, Hash = Hash }, new ResourceSnapshot()), 0, 0);
         new uint[] { 0x1000, 0x1234, 256, 0x10, 0, 0, 0, 0, 0x2000, 1, 2, 3, 4, 0, 0, 0 }.CopyTo(_userData, 0);
+    }
+
+    [Fact]
+    public void ADirectDrawCountsTheTexturesItSamples()
+    {
+        var program = new ShaderProgramInfo { Plan = _plan, Frontend = _frontend, Hash = Hash, Images = [new ImageResourceInfo(Libs.Gpu.Rendering.ImageResourceClass.Sampled, false)] };
+        var stage = new DirectStage(_stage.Table, new ShaderStageResources(program, new ResourceSnapshot()), 0, 0);
+        new uint[] { 0x2000, 0, 0, 0, 0, 1u << 25, 7, 0 }.CopyTo(_words, 4);
+        var statistics = new MipStatistics();
+        var report = new byte[MipStatistics.ReportBytes];
+
+        fixed (uint* words = _words) stage.NoteSampledTextures(words, statistics);
+
+        Assert.True(statistics.TryWriteReport(report));
+        Assert.Equal(0x10000u | (7u << 24), BitConverter.ToUInt32(report, (int)MipStatistics.FirstCounterOffset + 7 * 8));
     }
 
     [Fact]

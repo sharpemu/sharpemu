@@ -105,7 +105,7 @@ internal sealed partial class RenderRecorder
                 {
                     _host.EndRendering();
                     input.Stage = originalHullStage with { TessellationData = data, TessellationBuffers = buffers };
-                    var bindings = _host.PrepareBindings(input.Stage);
+                    var bindings = PrepareBindings(input.Stage);
                     ranges[0] = buffers.Factors;
                     var rangeCount = 1;
                     if (indices.Size != 0) ranges[rangeCount++] = indices;

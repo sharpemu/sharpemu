@@ -822,12 +822,24 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (index == start) return 0;
+            NoteDirectTextures(batch, start, index);
             DirectDrawTally.Recorded.Add(index - start);
             _perfDrawCount.Add(records);
             PerfOverlay.RecordDraws(records);
             if (_presenter._batchDrawCount == 0) _presenter._batchOpenedAt = System.Diagnostics.Stopwatch.GetTimestamp();
             _presenter._batchDrawCount += records;
             return index - start;
+        }
+
+        private static void NoteDirectTextures(DirectBatch batch, int start, int end)
+        {
+            for (var index = start; index < end; index++)
+            {
+                ref readonly var draw = ref batch.Draws[index];
+                var state = draw.Variant.State;
+                state.Vertex!.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
+                state.Pixel?.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
+            }
         }
 
         private void CreateDirectTables()
