@@ -1487,6 +1487,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         dst.CopyFrom(command, src, srcOffset, dstOffset, size);
     }
 
+    internal bool TryReadBehindGpuWork(ulong address, Span<byte> destination)
+    {
+        if (AsyncReadback is not { } readback) return false;
+
+        var (buffer, offset) = ObtainBuffer(address, (ulong)destination.Length, isWritten: false);
+        var bytes = new byte[destination.Length];
+        readback.Read([new ReadbackPiece(buffer, offset, (ulong)bytes.Length)], _scheduler.Flush(), (_, read) => read.CopyTo(bytes));
+        bytes.CopyTo(destination);
+        return true;
+    }
+
     // Buffers are ordered and disjoint: the last one starting before the query end is the only candidate.
     public bool IsRegionRegistered(ulong guestAddress, ulong size)
     {

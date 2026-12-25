@@ -164,6 +164,9 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
+    // What a command recorded next would read there: the GPU finishes the work recorded so far first.
+    bool TryReadBehindGpuWork(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
+
     // The part of the range that is mapped from its start.
     ulong ClampMappedSize(ulong address, ulong size);
 

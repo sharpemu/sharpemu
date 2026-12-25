@@ -238,6 +238,11 @@ public sealed partial class ShortSliceTests
         var buffer = presenter.Run(() =>
         {
             var stage = MakeAtomicAddStage(presenter, output, out var program);
+            // While its pipeline compiles, only the render thread can tell whether a dispatch runs any group.
+            var pipelines = (IShaderPipelineProvider)typeof(AgcExports.CommandStreamTranslation)
+                .GetField("_pipelines", PresenterUnderTest.InstanceMembers)!.GetValue(translation)!;
+            Assert.True(SpinWait.SpinUntil(() => pipelines.TryCreateComputePipeline(
+                new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 }, program, out _), TimeSpan.FromSeconds(10)));
             var result = harness.Cache.GetBuffer(harness.Cache.FindBuffer(output, 4));
             var type = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!;
             AgcExports.DeferredWork Dispatch(long sequence, bool permute)

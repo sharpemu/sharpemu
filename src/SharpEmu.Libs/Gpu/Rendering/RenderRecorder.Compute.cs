@@ -148,6 +148,12 @@ internal sealed partial class RenderRecorder
                 {
                     while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                     {
+                        if (RunsNoGroup(record))
+                        {
+                            _host.ResetBindings();
+                            return;
+                        }
+
                         using var waitScope = VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait);
                         // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
                         // the draw waits for a host compile (HostCompileStall).
@@ -192,6 +198,15 @@ internal sealed partial class RenderRecorder
             _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
 
         _host.ResetBindings();
+    }
+
+    private bool RunsNoGroup(ResolvedDispatch record)
+    {
+        Span<uint> counts = stackalloc uint[3];
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(counts);
+        if (record.FetchedArguments is { } fetched) fetched.AsSpan(0, bytes.Length).CopyTo(bytes);
+        else if (record.IndirectArgumentsAddress == 0 || !_host.TryReadBehindGpuWork(record.IndirectArgumentsAddress, bytes)) return false;
+        return counts.Contains(0u);
     }
 
     private void RecordPreparedDispatch(ResolvedDispatch record, ComputeProgram computeProgram, ComputeInputInfo input, ShaderProgramInfo program,

@@ -124,6 +124,18 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 2, 1);
     }
 
+    [Fact]
+    public void AnIndirectDispatchWaitsForItsPipelineOnlyWhenItRunsGroups()
+    {
+        const ulong counts = RecordingRenderHost.MemoryBase + 0x60_0000;
+        _pipelines.PendingComputeCompletion = Task.FromException(new InvalidOperationException("Waited."));
+        _executor.Dispatch(5, Banks(), 0, 0, 0, 0x41, counts);
+        AssertNotDispatched();
+
+        Assert.True(_host.GuestMemory.TryWrite(counts, [4, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]));
+        Assert.Throws<InvalidOperationException>(() => _executor.Dispatch(6, Banks(), 0, 0, 0, 0x41, counts));
+    }
+
     // A program linked with its callees can take the driver minutes to compile: its dispatch is skipped while the module
     // compiles, before any command is recorded for it, and runs once the module is ready.
     [Fact]

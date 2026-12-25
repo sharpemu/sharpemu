@@ -126,6 +126,16 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x100));
         Assert.Equal((1L, 0L), (harness.Cache.PendingReadbacksApplied, harness.Cache.PendingReadbacksRetried));
         Assert.Equal(0x11223344u, BitConverter.ToUInt32(harness.Read(address + 0xF0, 4)));
+
+        // Only the resident buffer has a store through an address before its report.
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 12, 0x07070707);
+            var bytes = new byte[12];
+            Assert.True(harness.Cache.TryReadBehindGpuWork(address, bytes));
+            Assert.All(bytes, value => Assert.Equal(7, value));
+        });
         Detach(harness);
         harness.Shutdown();
     }
