@@ -2350,7 +2350,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var thread = _presenter._commandThread!;
             var writer = Math.Max(LatestPendingMetadataWrite(thread, request.Description),
-                image is null ? 0 : LatestPendingMetadataWrite(thread, image.Description));
+                image is null || !GuestImageCache.ReadsImageMetadata(request, image) ? 0 : LatestPendingMetadataWrite(thread, image.Description));
             if (writer != 0)
             {
                 if (writer < _segmentFirstSequence && TryDeferPendingColorMetadata(identifier, image, request, writer)) return;

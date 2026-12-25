@@ -1181,6 +1181,33 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void OnlyAUseThatNamesACmaskReadsTheCmaskOfAnImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Cmask;
+        target.Description.Metadata.Range = new GuestSpan(address + 0x10000, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        harness.Write(address + 0x10000, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            harness.Images.ApplyNativeColorClear(identifier, target);
+            var image = harness.Images.PeekImage(identifier)!;
+            var plain = target;
+            plain.Role = ImageRole.Texture;
+            plain.Description.Metadata = default;
+            Assert.True(GuestImageCache.ReadsImageMetadata(target, image));
+            Assert.False(GuestImageCache.ReadsImageMetadata(plain, image));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void JoinRegistersAColorTargetAgainThatItsSliceAlsoUsesExplicitly()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

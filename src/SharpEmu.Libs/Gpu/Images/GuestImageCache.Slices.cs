@@ -1049,7 +1049,7 @@ public sealed partial class GuestImageCache
     private static readonly bool UnreadCmaskKeepsJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_UNREAD_CMASK") != "0";
 
     // Only a color target that names a CMask reads it (ApplyNativeColorClear).
-    private static bool ReadsImageMetadata(in ImageRequest request, CachedImage image) =>
+    internal static bool ReadsImageMetadata(in ImageRequest request, CachedImage image) =>
         !UnreadCmaskKeepsJoins || image.Description.Metadata.Kind != MetadataKind.Cmask || request.Description.Metadata.Kind == MetadataKind.Cmask;
 
     private static bool HasDepthClear(IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? clears, ResourceSlotIdentifier image,
