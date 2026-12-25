@@ -16,8 +16,15 @@ public static partial class Gen5SpirvTranslator
         private static readonly bool LaneLocalWave64Enabled = !string.Equals(
             Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_LANE_LOCAL"), "0", StringComparison.Ordinal);
 
-        private bool CanRunHalfWaves(ShaderCompileRequest request, int[] physicalAxisOfLogical)
+        private uint _halfWaveBranchPc = NoBranchPc;
+        private const uint NoBranchPc = uint.MaxValue;
+
+        private bool CanRunHalfWaves(
+            ShaderCompileRequest request,
+            int[] physicalAxisOfLogical,
+            out Ir.Gen5CooperativeHalvesPlan? cooperation)
         {
+            cooperation = null;
             if (!LaneLocalWave64Enabled ||
                 physicalAxisOfLogical is not [0, 1, 2])
             {
@@ -29,11 +36,29 @@ public static partial class Gen5SpirvTranslator
                 .Select(static memory => memory.Pc)
                 .ToHashSet();
             var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            var partial = EmulatedWave64Lowering.GroupCanBePartial(this, threads);
             var singleWaveLds = request.EnableWave64PrivateSpills && threads == 64 && _physicalGroupAxisOfLogical is [0, 1, 2] &&
-                !EmulatedWave64Lowering.GroupCanBePartial(this, threads) && !request.Program.TessellationRegisters.LocalDataRing
+                !partial && !request.Program.TessellationRegisters.LocalDataRing
                 ? Math.Min(request.LocalDataShareDwords, LdsDwordCount) : 0;
-            return Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(request.Program, sharedFlatPcs, singleWaveLds, out _);
+            if (Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(request.Program, sharedFlatPcs, singleWaveLds, out _))
+            {
+                return true;
+            }
+
+            if (request.SubgroupVotesAsBallots && threads == 64 &&
+                Ir.Gen5WaveLaneLocalAnalysis.CanCooperate(
+                    request.Program, sharedFlatPcs, singleWaveLds, !partial, out var plan, out _))
+            {
+                cooperation = plan;
+                return true;
+            }
+
+            return false;
         }
+
+        private bool KeepsEmptyHalf => UsesHalfWaveSubgroups &&
+            (_canExpandLaunchMask || _waveLowering is HalfWave64Lowering { Cooperates: true } &&
+                EmulatedWave64Lowering.GroupCanBePartial(this, HalfWaveThreadCount));
 
         private bool UsesHalfWaveSubgroups => _waveLowering is HalfWave64Lowering && UsesSubgroupOperations();
 
@@ -88,22 +113,142 @@ public static partial class Gen5SpirvTranslator
 
         private sealed class HalfWave64Lowering : IWaveLowering
         {
-            private readonly CompilationContext _context;
+            private const uint ExchangeBankDwords = 4;
+            private const uint ExchangeDwords = 2 * ExchangeBankDwords;
 
-            public HalfWave64Lowering(CompilationContext context)
+            private readonly CompilationContext _context;
+            private readonly Ir.Gen5CooperativeHalvesPlan? _cooperation;
+            private uint _exchange;
+            private uint _exchangeElementPointer;
+            private uint _exchangeBank;
+            private uint _emittingPc = NoBranchPc;
+
+            public HalfWave64Lowering(CompilationContext context, Ir.Gen5CooperativeHalvesPlan? cooperation)
             {
                 _context = context;
+                _cooperation = cooperation;
             }
+
+            public bool Cooperates => _cooperation is not null;
+
+            public uint SharedExchangeBytes => Cooperates ? ExchangeDwords * sizeof(uint) : 0;
 
             public bool RequiresCrossSubgroupSynchronization => false;
 
             public uint ReserveLdsDwords(uint guestDwordCount) => guestDwordCount;
 
-            public void DeclareResources() { }
-            public void DeclareFunctionResources() { }
+            public void DeclareResources()
+            {
+                if (!Cooperates)
+                {
+                    return;
+                }
+
+                var module = _context._module;
+                _exchangeElementPointer = module.TypePointer(SpirvStorageClass.Workgroup, _context._uintType);
+                _exchange = module.AddGlobalVariable(
+                    module.TypePointer(SpirvStorageClass.Workgroup, module.TypeArray(_context._uintType, ExchangeDwords)),
+                    SpirvStorageClass.Workgroup);
+                module.AddName(_exchange, "waveHalvesExchange");
+                _context._interfaces.Add(_exchange);
+            }
+
+            public void DeclareFunctionResources()
+            {
+                if (Cooperates)
+                {
+                    _exchangeBank = _context.DeclareFunctionUint(_context.UInt(0));
+                    _context._module.AddName(_exchangeBank, "waveHalvesExchangeBank");
+                }
+            }
+
             public void BeginBlock() { }
-            public void BeforeInstruction(Gen5ShaderInstruction instruction) { }
+            public void BeforeInstruction(Gen5ShaderInstruction instruction) => _emittingPc = instruction.Pc;
             public void EndBlock() { }
+
+            private bool ReadsWave => _cooperation is { } plan && plan.WaveReads.Contains(_emittingPc);
+
+            private bool DecidesByWave =>
+                _cooperation is { } plan && _context._halfWaveBranchPc != NoBranchPc &&
+                plan.WaveBranches.Contains(_context._halfWaveBranchPc);
+
+            private uint TakeExchangeBank()
+            {
+                var context = _context;
+                var bank = context.Load(context._uintType, _exchangeBank);
+                context.Store(_exchangeBank, context.BitwiseXor(bank, context.UInt(ExchangeBankDwords)));
+                return bank;
+            }
+
+            private uint ExchangePointer(uint bank, uint slot) =>
+                _context._module.AddInstruction(
+                    SpirvOp.AccessChain, _exchangeElementPointer, _exchange, _context.IAdd(bank, slot));
+
+            private uint LoadExchanged(uint bank, uint slot) =>
+                _context.Load(_context._uintType, ExchangePointer(bank, slot));
+
+            private void PublishFromHalf(Action<uint> publish)
+            {
+                var context = _context;
+                var half = context.BitwiseAnd(context.Load(context._uintType, context._subgroupIdInput), context.UInt(1));
+                var leads = context._module.AddInstruction(
+                    SpirvOp.IEqual,
+                    context._boolType,
+                    context.Load(context._uintType, context._subgroupInvocationIdInput),
+                    context.UInt(0));
+                context.EmitConditional(leads, () => publish(half));
+                MeetOtherHalf();
+            }
+
+            private void MeetOtherHalf() => _context.EmitWave64Barrier();
+
+            private uint ActiveLanesOfHalf()
+            {
+                var context = _context;
+                var ballot = context._module.AddInstruction(
+                    SpirvOp.GroupNonUniformBallot,
+                    context._uvec4Type,
+                    context.UInt(3),
+                    context.Load(context._boolType, context._exec));
+                return context._module.AddInstruction(SpirvOp.CompositeExtract, context._uintType, ballot, 0);
+            }
+
+            private uint AnyInWave(uint condition)
+            {
+                var context = _context;
+                var ballot = context._module.AddInstruction(
+                    SpirvOp.GroupNonUniformBallot, context._uvec4Type, context.UInt(3), condition);
+                var lanes = context._module.AddInstruction(SpirvOp.CompositeExtract, context._uintType, ballot, 0);
+                var bank = TakeExchangeBank();
+                PublishFromHalf(half => context.Store(ExchangePointer(bank, half), lanes));
+                return context.IsNotZero(context.BitwiseOr(
+                    LoadExchanged(bank, context.UInt(0)), LoadExchanged(bank, context.UInt(1))));
+            }
+
+            private uint FirstActiveInWave(uint value)
+            {
+                var context = _context;
+                var active = ActiveLanesOfHalf();
+                var hasActive = context.IsNotZero(active);
+                var first = context._module.AddInstruction(
+                    SpirvOp.Select, context._uintType, hasActive, context.Ext(73, context._uintType, active), context.UInt(0));
+                var halfValue = context._module.AddInstruction(
+                    SpirvOp.GroupNonUniformBroadcast, context._uintType, context.UInt(3), value, first);
+                var bank = TakeExchangeBank();
+                PublishFromHalf(half =>
+                {
+                    context.Store(ExchangePointer(bank, half), halfValue);
+                    context.Store(ExchangePointer(bank, context.IAdd(half, context.UInt(2))), active);
+                });
+                var lowerActive = context.IsNotZero(LoadExchanged(bank, context.UInt(2)));
+                var upperActive = context.IsNotZero(LoadExchanged(bank, context.UInt(3)));
+                return context._module.AddInstruction(
+                    SpirvOp.Select,
+                    context._uintType,
+                    context.LogicalAnd(context.LogicalNot(lowerActive), upperActive),
+                    LoadExchanged(bank, context.UInt(1)),
+                    LoadExchanged(bank, context.UInt(0)));
+            }
 
             public void InitializeMasks()
             {
@@ -177,6 +322,11 @@ public static partial class Gen5SpirvTranslator
                     return value;
                 }
 
+                if (ReadsWave)
+                {
+                    return FirstActiveInWave(value);
+                }
+
                 var activeLanes = context._module.AddInstruction(
                     SpirvOp.GroupNonUniformBallot,
                     context._uvec4Type,
@@ -197,14 +347,30 @@ public static partial class Gen5SpirvTranslator
                     firstActiveLane);
             }
 
-            public uint BroadcastLane(uint value, uint lane) =>
-                throw new InvalidOperationException("a half-wave program reads no other lane");
+            public uint BroadcastLane(uint value, uint lane)
+            {
+                if (!ReadsWave)
+                {
+                    throw new InvalidOperationException("a half-wave program reads no other lane");
+                }
+
+                var context = _context;
+                var bank = TakeExchangeBank();
+                var selected = context._module.AddInstruction(
+                    SpirvOp.IEqual, context._boolType, context.GuestWaveLane(), lane);
+                context.EmitConditional(selected, () => context.Store(ExchangePointer(bank, context.UInt(0)), value));
+                MeetOtherHalf();
+                return LoadExchanged(bank, context.UInt(0));
+            }
 
             public uint BroadcastValue(uint writer, uint value, uint lane) =>
                 throw new InvalidOperationException("a half-wave program writes no other lane");
 
-            public uint WaveMaskAny(uint register, uint laneActive) =>
-                SubgroupAny(_context.Load(_context._boolType, laneActive));
+            public uint WaveMaskAny(uint register, uint laneActive)
+            {
+                var active = _context.Load(_context._boolType, laneActive);
+                return DecidesByWave ? AnyInWave(active) : SubgroupAny(active);
+            }
 
             public uint CurrentExecMask() =>
                 BooleanToWaveMask(_context.Load(_context._boolType, _context._exec));

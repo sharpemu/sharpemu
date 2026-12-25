@@ -310,9 +310,9 @@ public static partial class Gen5SpirvTranslator
             }
             else if (_stage == Gen5SpirvStage.Compute &&
                      request.HostComputeSubgroup32 &&
-                     CanRunHalfWaves(request, _physicalAxisOfLogical))
+                     CanRunHalfWaves(request, _physicalAxisOfLogical, out var cooperation))
             {
-                _waveLowering = new HalfWave64Lowering(this);
+                _waveLowering = new HalfWave64Lowering(this, cooperation);
             }
             else if (_stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32 &&
                      (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ) ||
@@ -328,8 +328,12 @@ public static partial class Gen5SpirvTranslator
             if (_stage == Gen5SpirvStage.Compute)
             {
                 var guestBytes = UsesLds() && !UsesLdsSpill ? ComputeLdsGuestDwordCount() * sizeof(uint) : 0u;
-                var exchangeBytes = _waveLowering is EmulatedWave64Lowering emulated
-                    ? emulated.ComputeExchangeDwords * (ulong)sizeof(uint) : 0;
+                var exchangeBytes = _waveLowering switch
+                {
+                    EmulatedWave64Lowering emulated => emulated.ComputeExchangeDwords * (ulong)sizeof(uint),
+                    HalfWave64Lowering halves => halves.SharedExchangeBytes,
+                    _ => 0ul,
+                };
                 if (guestBytes + exchangeBytes > request.MaxComputeSharedMemoryBytes)
                 {
                     if (guestBytes > request.MaxComputeSharedMemoryBytes || !request.HostComputeSubgroup32 || request.CooperativeWave64Workgroup)

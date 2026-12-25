@@ -1595,7 +1595,7 @@ public static partial class Gen5SpirvTranslator
                 var invocationInBounds = halfWaveIndex != 0 && (HalfWaveThreadCount % 32 != 0 || PadPartialWave)
                     ? _module.AddInstruction(SpirvOp.ULessThan, _boolType, halfWaveIndex, UInt(HalfWaveThreadCount))
                     : _module.ConstantBool(true);
-                var peer = _canExpandLaunchMask && UsesHalfWaveSubgroups ? BitwiseXor(halfWaveIndex, UInt(32)) : 0;
+                var peer = KeepsEmptyHalf ? BitwiseXor(halfWaveIndex, UInt(32)) : 0;
                 var peerId = peer != 0 ? HalfWaveLocalCoordinates(peer) : 0;
                 var peerInBounds = peer != 0 ? _module.AddInstruction(SpirvOp.ULessThan, _boolType, peer, UInt(HalfWaveThreadCount)) : 0;
                 for (uint component = 0; component < 3; component++)
@@ -2108,7 +2108,7 @@ public static partial class Gen5SpirvTranslator
                 var targetBlock = -1;
                 var hasTargetBlock = hasTarget && TryFindBlock(blocks, targetPc, out targetBlock);
                 var targetExits = hasTarget && IsExitBranchTarget(_request.Program.Instructions, targetPc);
-                var hasCondition = TryGetBranchCondition(terminator.Opcode, out var condition);
+                var hasCondition = TryGetBranchCondition(terminator, out var condition);
                 if (terminator.Control is ShaderCallMatchControl call)
                 {
                     var address = Pair64(LoadS(call.AddressRegister), LoadS(call.AddressRegister + 1));
@@ -2383,7 +2383,7 @@ public static partial class Gen5SpirvTranslator
                 {
                     if (emit)
                     {
-                        TryGetBranchCondition(terminator.Opcode, out var leaveLoop);
+                        TryGetBranchCondition(terminator, out var leaveLoop);
                         var breakLabel = _module.AllocateId();
                         var stayLabel = _module.AllocateId();
                         _module.AddStatement(SpirvOp.SelectionMerge, stayLabel, 0);
@@ -2406,7 +2406,7 @@ public static partial class Gen5SpirvTranslator
                     // of its own (if (!taken) { rest }): the branch to leave becomes a skip too.
                     if (emit)
                     {
-                        TryGetBranchCondition(terminator.Opcode, out var skips);
+                        TryGetBranchCondition(terminator, out var skips);
                         Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType, skips,
                             UInt((uint)target + 1), UInt(0)));
                     }
@@ -2427,7 +2427,7 @@ public static partial class Gen5SpirvTranslator
                     }
                     else
                     {
-                        TryGetBranchCondition(terminator.Opcode, out var skips);
+                        TryGetBranchCondition(terminator, out var skips);
                         var restLabel = _module.AllocateId();
                         var skipLabel = _module.AllocateId();
                         _module.AddStatement(SpirvOp.SelectionMerge, skipLabel, 0);
@@ -2459,7 +2459,7 @@ public static partial class Gen5SpirvTranslator
                         // Past the enclosing structure: a skip, which lands where an enclosing range reaches target.
                         if (emit)
                         {
-                            TryGetBranchCondition(terminator.Opcode, out var skips);
+                            TryGetBranchCondition(terminator, out var skips);
                             Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType, skips,
                                 UInt((uint)target + 1), UInt(0)));
                         }
@@ -2499,7 +2499,7 @@ public static partial class Gen5SpirvTranslator
                     }
                     else
                     {
-                        TryGetBranchCondition(terminator.Opcode, out var taken);
+                        TryGetBranchCondition(terminator, out var taken);
                         var thenLabel = _module.AllocateId();
                         var elseLabel = _module.AllocateId();
                         var joinLabel = _module.AllocateId();
@@ -2536,7 +2536,7 @@ public static partial class Gen5SpirvTranslator
                 }
                 else
                 {
-                    TryGetBranchCondition(terminator.Opcode, out var taken);
+                    TryGetBranchCondition(terminator, out var taken);
                     var bodyLabel = _module.AllocateId();
                     var mergeLabel = _module.AllocateId();
                     _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
@@ -2665,7 +2665,7 @@ public static partial class Gen5SpirvTranslator
             var stayLabel = 0u;
             if (conditional)
             {
-                TryGetBranchCondition(terminator.Opcode, out var taken);
+                TryGetBranchCondition(terminator, out var taken);
                 var continueLabel = _module.AllocateId();
                 stayLabel = _module.AllocateId();
                 _module.AddStatement(SpirvOp.SelectionMerge, stayLabel, 0);
@@ -2785,7 +2785,7 @@ public static partial class Gen5SpirvTranslator
             var again = _module.ConstantBool(true);
             if (terminator.Opcode != "SBranch")
             {
-                TryGetBranchCondition(terminator.Opcode, out again);
+                TryGetBranchCondition(terminator, out again);
             }
 
             if (_structuredLoopContinued != 0)
@@ -3057,9 +3057,10 @@ public static partial class Gen5SpirvTranslator
             return targetPc >= lastEndPc;
         }
 
-        private bool TryGetBranchCondition(string opcode, out uint condition)
+        private bool TryGetBranchCondition(Gen5ShaderInstruction terminator, out uint condition)
         {
-            condition = opcode switch
+            _halfWaveBranchPc = terminator.Pc;
+            condition = terminator.Opcode switch
             {
                 "SCbranchScc0" => LogicalNot(Load(_boolType, _scc)),
                 "SCbranchScc1" => Load(_boolType, _scc),
@@ -3074,6 +3075,7 @@ public static partial class Gen5SpirvTranslator
                 "SCbranchCdbgsysAndUser" => _module.ConstantBool(false),
                 _ => 0,
             };
+            _halfWaveBranchPc = NoBranchPc;
             return condition != 0;
         }
 
@@ -12442,7 +12444,7 @@ public static partial class Gen5SpirvTranslator
             _enableGraphicsSubgroupOperations &&
             ((_stage == Gen5SpirvStage.Mesh && _request.Mesh?.DeviceSubgroupLaneCount > 0) ||
              _request.CooperativeWave64Workgroup ||
-             _waveLowering is EmulatedWave64Lowering { NeedsBarrierParticipants: true } ||
+             _waveLowering is EmulatedWave64Lowering { NeedsBarrierParticipants: true } or HalfWave64Lowering { Cooperates: true } ||
              UsesSubgroupShuffle() ||
              UsesSubgroupBroadcast() ||
              UsesWaveControl() ||
