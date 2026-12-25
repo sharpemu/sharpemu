@@ -389,6 +389,43 @@ public sealed partial class ShortSliceTests
         harness.Shutdown();
     }
 
+    // The render thread runs the fill, and the worker has recorded what follows it.
+    [Fact]
+    public void AWorkerGoesOnBehindAMetadataFill()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var keys = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        presenter.Run(() =>
+        {
+            var stage = MakeAtomicAddStage(presenter, keys, out var module);
+            var fill = new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true,
+                Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } },
+                ImageClear = new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, 1024, 0), 0, 4096) };
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work => { inline++; translation.RunDeferred(work); });
+            cutter.BindToPresenter();
+            try
+            {
+                cutter.Call(() => { });
+                cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
+                    typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!, fill)!);
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                cutter.Run();
+                Assert.Equal(1, inline);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        harness.Shutdown();
+    }
+
     internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint))
     {
         decoded ??= Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));

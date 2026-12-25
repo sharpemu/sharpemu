@@ -640,6 +640,29 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void JoinKeepsAUseBehindAMetadataWriteBesideAStoreThroughAnAddress()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter);
+            cutter.BindToPresenter();
+            var (slice, segment) = NewSegment(presenter, presenter.Harness.Cache.RefreshSnapshot().Serial);
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var uses = requests.GetType().GetField("PendingColorMetadataUses")!;
+            var pending = (IList)Activator.CreateInstance(uses.FieldType)!;
+            pending.Add(Activator.CreateInstance(uses.FieldType.GetGenericArguments()[0]));
+            uses.SetValue(requests, pending);
+            requests.GetType().GetField("PendingMetadataWriter")!.SetValue(requests, -1L);
+            requests.GetType().GetField("WritesDeviceAddresses")!.SetValue(requests, true);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
     public void JoinSkipsDeferredValidationOnlyWhenEveryDrawReadUnderTheCurrentVersion()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

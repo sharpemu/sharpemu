@@ -1800,6 +1800,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             slice.Host = this;
             _landingDeadline = 0;
+            _handedBackWrite = 0;
             _failedSliceLookups.Clear();
             _buffers = _bufferCache.Snapshot;
             SliceSegment? segment = null;
@@ -2449,6 +2450,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private static readonly bool StopBeforeMetadataWrites = Environment.GetEnvironmentVariable("SHARPEMU_STOP_BEFORE_METADATA_WRITES") != "0";
 
         private long _segmentStartExecuted;
+        private long _handedBackWrite;
+
+        // The slice goes on behind a metadata write that the render thread runs, up to the first use of the written range.
+        private SerialRequiredException HandBackMetadataWrite(string reason)
+        {
+            if (_handedBackWrite == 0) _handedBackWrite = _itemSequence;
+            return Serial(reason, resumable: true);
+        }
 
         private void StopBeforePendingMetadataWrite(in ImageRequest request, CachedImage? image, ResourceSlotIdentifier identifier = default)
         {
@@ -2462,7 +2471,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 image is null || !GuestImageCache.ReadsImageMetadata(request, image) ? 0 : LatestPendingMetadataWrite(thread, image.Description));
             if (writer != 0)
             {
-                if (writer < _segmentFirstSequence && TryDeferPendingColorMetadata(identifier, image, request, writer)) return;
+                var handedBack = _handedBackWrite != 0 && writer >= _handedBackWrite;
+                if (writer < _segmentFirstSequence && !handedBack && TryDeferPendingColorMetadata(identifier, image, request, writer)) return;
                 throw new SerialRequiredException("pending metadata write", resumable: false, restAfter: writer);
             }
         }

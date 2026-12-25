@@ -2390,7 +2390,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? false : throw Serial("metadata clear");
+                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? false : throw HandBackMetadataWrite("metadata clear");
             }
 
             EnsureBatchedGuestCommands();
@@ -2448,7 +2448,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? throw Serial("dcc fill") : false;
+                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? throw HandBackMetadataWrite("dcc fill") : false;
             }
 
             return _imageCache.TryAbsorbDccFill(address, size, fillValue);
@@ -2463,7 +2463,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_worker)
             {
-                throw Serial("metadata fill");
+                throw HandBackMetadataWrite("metadata fill");
             }
 
             _bufferCache.FillDccMetadata(address, size, fillValue);

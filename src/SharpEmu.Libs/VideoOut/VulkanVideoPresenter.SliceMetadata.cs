@@ -199,13 +199,12 @@ internal static partial class VulkanVideoPresenter
                     return ReferenceEquals(_imageCache.PeekImage(image), use.Expected) && _imageCache.DccRedescriptionStillHolds(image, request, metadataBaseLayer);
             return false;
         }
-
         private bool PendingColorMetadataStillHolds(SliceRequests requests, bool native)
         {
             // This path waits in stream order through the ordinary cutter. It never runs a producer
             // early or reads back GPU-owned keys to make a recorded command usable.
+            // Stores of the segment through addresses are no more known to a lookup on the render thread before they are reported.
             if (_commandThread is not { } thread || thread.Executed < requests.PendingMetadataWriter) return false;
-            if (requests.WritesDeviceAddresses) return false;
             if (requests.PendingColorMetadataUses is not { Count: > 0 } uses) return false;
 
             foreach (var pending in uses)
