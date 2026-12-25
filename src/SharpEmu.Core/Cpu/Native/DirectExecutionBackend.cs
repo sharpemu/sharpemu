@@ -4483,6 +4483,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 
 		var wakeCount = 0;
+		GuestThreadState? claimed = null;
+		List<GuestThreadState>? moreClaimed = null;
 		using (LockGate("WakeBlockedThreads"))
 		{
 			foreach (var thread in _guestThreads.Values)
@@ -4507,8 +4509,23 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				thread.State = GuestThreadRunState.Ready;
 				thread.BlockReason = null;
 				thread.BlockDeadlineTimestamp = 0;
-				EnqueueReadyGuestThreadLocked(thread);
 				wakeCount++;
+				if (thread.ExecutorActive)
+				{
+					QueueReadyGuestThreadLocked(thread);
+					continue;
+				}
+
+				ProfileGuestThreadReady(thread);
+				ClaimGuestThreadLocked(thread);
+				if (claimed is null)
+				{
+					claimed = thread;
+				}
+				else
+				{
+					(moreClaimed ??= []).Add(thread);
+				}
 			}
 		}
 
@@ -4517,6 +4534,18 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			if (_logGuestThreads)
 			{
 				Console.Error.WriteLine($"[LOADER][INFO] guest_threads.wake key={wakeKey} count={wakeCount}");
+			}
+
+			if (claimed is not null)
+			{
+				ScheduleGuestThreadExecution(claimed, "wake");
+			}
+			if (moreClaimed is not null)
+			{
+				foreach (var thread in moreClaimed)
+				{
+					ScheduleGuestThreadExecution(thread, "wake");
+				}
 			}
 
 			// Pump or the readied thread waits for an import dispatch that never comes.
@@ -6356,7 +6385,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 	}
 
-	private void RunGuestThread(GuestThreadState thread, string reason)
+	private bool RunGuestThread(GuestThreadState thread, string reason, bool continuesInPlace = false)
 	{
 		if (_forcedGuestExit)
 		{
@@ -6371,8 +6400,9 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				thread.ExecutorActive = false;
 				RecordGuestThreadFlow(thread, GuestThreadFlowProfile.EventKind.ExecutorReleased);
 			}
-			return;
+			return false;
 		}
+		var continues = false;
 		ProfileGuestThreadRunStarted(thread);
 
 		lock (_guestThreadGate)
@@ -6461,7 +6491,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 							thread.State = GuestThreadRunState.Ready;
 							thread.BlockReason = null;
 							thread.BlockDeadlineTimestamp = 0;
-							EnqueueReadyGuestThreadLocked(thread);
+							QueueReadyGuestThreadLocked(thread);
 						}
 						break;
 					default:
@@ -6491,10 +6521,15 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				{
 					thread.HostThread = null;
 				}
+				if (continuesInPlace && thread.State == GuestThreadRunState.Ready)
+				{
+					ClaimGuestThreadLocked(thread);
+					continues = true;
+				}
 				// A signal can arrive after guest code blocks but before this
 				// executor releases the thread. Deliver that signal from the saved
 				// continuation after the thread becomes parked.
-				if (TryReleaseGuestThreadExecutorLocked(thread, out var pending))
+				else if (TryReleaseGuestThreadExecutorLocked(thread, out var pending))
 				{
 					pendingAfterExecutorRelease = pending;
 				}
@@ -6523,6 +6558,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 		// Reported once the executor is released, so the owner can restart the parked thread straight from this callback.
 		parkedRecycler?.OnEntryReturned(thread.ThreadHandle, thread.ExitValue);
+		return continues;
 	}
 
 	private bool TryReleaseGuestThreadExecutorLocked(
@@ -7751,11 +7787,23 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private void EnqueueReadyGuestThreadLocked(GuestThreadState thread)
 	{
+		QueueReadyGuestThreadLocked(thread);
+		Monitor.PulseAll(_guestThreadGate);
+	}
+
+	private void QueueReadyGuestThreadLocked(GuestThreadState thread)
+	{
 		ProfileGuestThreadReady(thread);
 		_readyGuestThreads.Enqueue(thread);
 		// All queue and count mutations hold this gate. Publish the count to lock-free readers.
 		Volatile.Write(ref _readyGuestThreadCount, _readyGuestThreadCount + 1);
-		Monitor.PulseAll(_guestThreadGate);
+	}
+
+	private void ClaimGuestThreadLocked(GuestThreadState thread)
+	{
+		thread.ExecutorActive = true;
+		thread.State = GuestThreadRunState.Running;
+		ProfileGuestThreadClaimed(thread);
 	}
 
 	// Dequeue every currently-ready guest thread and start a native thread for
@@ -7793,7 +7841,13 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				MapGuestThreadPriority(thread.Priority));
 		}
 		ProfileGuestThreadScheduled(thread);
-		runner.Schedule(() => RunGuestThread(thread, reason));
+		runner.Schedule(() =>
+		{
+			while (RunGuestThread(thread, reason, continuesInPlace: true))
+			{
+				ProfileGuestThreadScheduled(thread);
+			}
+		});
 	}
 
 	// Caller must hold _guestThreadGate. A guest wait can be satisfied before
@@ -7834,9 +7888,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				continue;
 			}
 
-			candidate.ExecutorActive = true;
-			candidate.State = GuestThreadRunState.Running;
-			ProfileGuestThreadClaimed(candidate);
+			ClaimGuestThreadLocked(candidate);
 			thread = candidate;
 			return true;
 		}
