@@ -249,7 +249,7 @@ public sealed unsafe class SamplerStore : IDisposable
         if (mipFilter != SamplerMipFilter.None)
         {
             minLod = words.MinLod / 256.0f;
-            maxLod = words.MaxLod / 256.0f;
+            maxLod = Math.Max(minLod, words.MaxLod / 256.0f);
         }
 
         // CreateSampler reports the approximation once per sampler; describing a sampler has no side effect.

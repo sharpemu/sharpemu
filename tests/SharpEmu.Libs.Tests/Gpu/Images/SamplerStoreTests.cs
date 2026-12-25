@@ -32,6 +32,9 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
 
         var flags = Words((1u << 20) | (2u << 29) | (1u << 31));
         Assert.Equal((2u, true, true), (flags.FilterMode, flags.ForceDegamma, flags.SkipDegamma));
+
+        var clamped = SamplerStore.DescribeSampler(Words(0, (0x100u << 12) | 0x280, 2u << 26), false, false);
+        Assert.Equal((2.5f, 2.5f), (clamped.MinLod, clamped.MaxLod));
     }
 
     // FORCE_DEGAMMA (word 0 bit 20) and SKIP_DEGAMMA (bit 31) are reported by name; other bits of the word ask for neither.
