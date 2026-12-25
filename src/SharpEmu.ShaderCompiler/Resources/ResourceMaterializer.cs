@@ -2200,26 +2200,25 @@ public static partial class ResourceMaterializer
     private static bool SampledArrayRead(ImageResource image) =>
         image.ResourceClass != ImageResourceClass.Storage && image.Dimension == ImageDimension.Dim2DArray;
 
-    // A null texture reads zero through every component of its placeholder. Keep a volume sample's
-    // coordinate count and binding type when the descriptor is absent, including on an untaken branch.
-    // Queries can observe the shape, and a real 2D descriptor still needs its own view.
+    // A null volume reads zero and discards stores. A query can still observe the placeholder's shape.
     private static ImageDimension NullImageDimension(ShaderResourcePlan plan, uint index, ImageResource image)
     {
         if (SampledArrayRead(image)) return ImageDimension.Dim2DArray;
-        if (image.Dimension != ImageDimension.Dim3D || image.ResourceClass != ImageResourceClass.Sampled ||
+        if (image.Dimension != ImageDimension.Dim3D || image.ResourceClass is not (ImageResourceClass.Sampled or ImageResourceClass.Storage) ||
             image.DepthCompare || image.Cube || plan.DescriptorSources[(int)image.Source].IndirectImage is not null)
             return ImageDimension.Dim2D;
 
-        var sampled = false;
+        var operation = image.ResourceClass == ImageResourceClass.Storage ? "ImageStore" : "ImageSample";
+        var accessed = false;
         for (var i = 0; i < plan.Memory.Count; i++)
         {
             var access = plan.Memory[i];
             if (access.Kind != MemoryResourceKind.Image || access.Resource != index) continue;
-            if (access.ImageDimension != ImageDimension.Dim3D || !access.Opcode.StartsWith("ImageSample", StringComparison.Ordinal))
+            if (access.ImageDimension != ImageDimension.Dim3D || !access.Opcode.StartsWith(operation, StringComparison.Ordinal))
                 return ImageDimension.Dim2D;
-            sampled = true;
+            accessed = true;
         }
-        return sampled ? ImageDimension.Dim3D : ImageDimension.Dim2D;
+        return accessed ? ImageDimension.Dim3D : ImageDimension.Dim2D;
     }
 
     private static ImageDimension DescriptorDimension(ReadOnlySpan<uint> descriptor, ImageResource image)
