@@ -14,7 +14,11 @@ public static partial class DispatchBufferFootprint
         Gen5ComputeSystemRegisters Registers);
 
     public static bool TryEvaluate(Gen5ShaderProgram program, IReadOnlyList<uint> userData, uint userDataBase,
-        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans)
+        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans) =>
+        TryEvaluate(program, userData, userDataBase, dispatch, accesses, 0, out spans);
+
+    internal static bool TryEvaluate(Gen5ShaderProgram program, IReadOnlyList<uint> userData, uint userDataBase,
+        Dispatch dispatch, IReadOnlySet<uint> accesses, UInt128 unknown, out Dictionary<uint, Span> spans)
     {
         spans = [];
         if (program.IsFusedProgram || program.FunctionBufferAccesses.Count != 0 ||
@@ -31,7 +35,8 @@ public static partial class DispatchBufferFootprint
         {
             var groupSteps = 0;
             var initial = new State(program.Instructions[0].Pc) { FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0 };
-            for (var index = 0; index < userData.Count; index++) initial.S[userDataBase + index] = Word.Of(userData[index]);
+            for (var index = 0; index < userData.Count; index++)
+                if ((unknown & (UInt128.One << index)) == 0) initial.S[userDataBase + index] = Word.Of(userData[index]);
             void SystemRegister(uint? register, uint value)
             {
                 if (register is < 106) initial.S[register.Value] = Word.Of(value);

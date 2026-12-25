@@ -110,9 +110,9 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(256ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
     }
 
-    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true) => new()
+    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true, uint[]? words = null) => new()
     {
-        UserData = UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
+        UserData = words ?? UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
         IsRangeMapped = (_, _) => mapped,
         ComputeState = new(64, 8, 1, 1, false, 0, 1)
         {
@@ -184,13 +184,23 @@ public sealed class DeviceRecordCountTests
         var reads = 0;
         bool Read(ulong address, out uint value) { reads++; value = 7; return true; }
         var plan = Plan(CountProgram());
-        Assert.Equal(256ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read))).Size);
-        Assert.Equal(512ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, groups: 4))).Size);
+        var words = (uint[])UserData.Clone();
+        ulong Size(uint groups = 2, bool mapped = true) =>
+            Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, groups, mapped, words: words))).Size;
+        Assert.Equal(256ul, Size());
+        Assert.Equal(512ul, Size(groups: 4));
         Assert.Equal(0, reads);
-        Assert.Equal(112ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, mapped: false))).Size);
+        Assert.Equal(112ul, Size(mapped: false));
         Assert.Equal(1, reads);
-        Assert.Equal(256ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read))).Size);
+        Assert.Equal(256ul, Size());
         Assert.Equal(1, reads);
+
+        plan.DeviceRecordCounts!.QueueProof = _ => false;
+        words[2] += 16;
+        Assert.Equal(256ul, Size());
+        Assert.Equal(1, reads);
+        words[1] = 32u << 16;
+        Assert.Equal(224ul, Size());
     }
 
     [Fact]
