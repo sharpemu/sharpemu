@@ -437,7 +437,7 @@ public sealed partial class RenderExecutor
             indexType);
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true);
+        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (!ApplyProgramAdaptations(banks, in draw, ref state, new TargetlessDrawArguments(submitId, true, arguments, default), record))
         {
             TraceDisposition("adapted");
@@ -1231,9 +1231,9 @@ public sealed partial class RenderExecutor
                 userConfig.PrimitiveType = (uint)GuestPrimitiveType.TriangleList;
             }
 
-            var taskLaunch = indirect && !indexed && MeshTaskLaunch.Active;
+            var taskLaunch = indirect && MeshTaskLaunch.Launches(indexed);
             state.Programs = _pipelines.GetMeshGraphicsPrograms(banks, userConfig, targetExportMapping, state.PixelActive, state.Depth.HasTarget,
-                taskLaunch);
+                taskLaunch, taskLaunch && indexed);
             return;
         }
 

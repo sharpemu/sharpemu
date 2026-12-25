@@ -85,6 +85,10 @@ internal static class MeshDrawPlanner
             return null;
         }
 
+        var sharedVertices = Math.Min(Math.Min((uint)group.VertexGroupSize, outputVertexCapacity), Math.Min(threadsPerGroup, MeshIndexGroups.MaximumVertices));
+        var sharedPrimitives = Math.Min(Math.Min((uint)group.PrimitiveGroupSize, outputPrimitiveCapacity), threadsPerGroup);
+        var sharesVertices = MeshIndexGroups.Enabled && !triangleStrip && !pointList && !lineList &&
+            sharedVertices >= 3 && sharedPrimitives > inputPrimitiveCountPerWorkgroup;
         return new MeshDrawPlan
         {
             Execution = new MeshExecutionLimits
@@ -110,6 +114,8 @@ internal static class MeshDrawPlanner
                 ProvokingVertex = context.RasterMode.ProvokingVertexLast ? 2u : 0u,
                 WaveSize = waveSize,
                 LocalDataShareDwords = localDataShareDwords,
+                SharedVertexCapacity = sharesVertices ? sharedVertices : 0,
+                SharedPrimitiveCapacity = sharesVertices ? sharedPrimitives : 0,
                 PositionExportControl = shaderInterface.VertexOutputControl,
             },
         };

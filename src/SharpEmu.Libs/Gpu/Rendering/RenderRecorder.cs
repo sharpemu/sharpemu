@@ -657,18 +657,22 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         ref readonly var indexSource = ref record.Index;
         using var preparation = _host.BeginPreparation();
         using var indirectMesh = meshInput is not null && emission.IndirectArgumentsAddress != 0
-            ? _host.PrepareIndirectMeshDraw(emission.Indexed
+            ? _host.PrepareIndirectMeshDraw((emission.Indexed
                 ? new IndirectMeshDrawRequest(emission.IndirectArgumentsAddress,
                     indexSource.Address, draw.Count, indexSource.Type == IndexType.Uint16 ? 2u : 4u,
                     topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
                 : IndirectMeshDrawRequest.ForAutomaticDraw(emission.IndirectArgumentsAddress,
-                    topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)
-                    with { TaskLaunched = meshInput.Geometry.TaskLaunched })
+                    topology == PrimitiveTopology.PointList, meshInput.Geometry.InputPrimitiveCountPerWorkgroup, meshInput.Execution)) with
+                {
+                    TaskLaunched = meshInput.Geometry.TaskLaunched,
+                    PackInstances = MeshInstancePacking.Enabled && topology is PrimitiveTopology.PointList or PrimitiveTopology.TriangleList,
+                })
             : null;
-        // Only an automatic indirect draw resolves a task-launched program; anything else is a broken join.
-        if (meshInput is { Geometry.TaskLaunched: true } && (emission.IndirectArgumentsAddress == 0 || emission.Indexed))
+        // Only an indirect draw resolves a task-launched program; anything else is a broken join.
+        if (meshInput is { Geometry.TaskLaunched: true } &&
+            (emission.IndirectArgumentsAddress == 0 || emission.Indexed != meshInput.Geometry.TaskIndexed))
         {
-            throw _host.Fatal("A task-launched mesh program reached a draw that is not automatic and indirect.");
+            throw _host.Fatal("A task-launched mesh program reached a draw of another kind.");
         }
 
         if (meshInput is null && indirectMesh is null && TryReplayDraw(record, ref state, inPlace, vertexInput, pixelInput, in indexSource, in emission, in draw))
@@ -679,6 +683,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         _replayValid = false;
         var meshVertexCount = draw.Count;
+        var sharedGroupCount = 0u;
         if (MeshDrawTrace.Active)
             MeshDrawTrace.Write("programs", $"mesh={meshInput is not null} vertexHash=0x{vertexInput.Stage.Program?.Hash:X16} pixelHash=0x{pixelInput.Stage.Program?.Hash:X16} pixelActive={state.PixelActive}");
         if (meshInput is not null)
@@ -689,6 +694,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             ulong indexAddress = 0;
+            MeshIndexGroupTable indexGroups = default;
+            var indexElementSize = emission.Indexed ? 4u : 0u;
+            var firstVertex = emission.Indexed ? 0 : emission.FirstVertex;
             if (emission.Indexed && indirectMesh is null)
             {
                 var byteCount = checked((int)indexSource.Size);
@@ -704,45 +712,42 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                     return;
                 }
 
-                byte[]? rentedBytes = null;
-                uint[]? rentedIndices = null;
-                try
+                if (DirectMeshIndices && !triangleStrip && !record.PrimitiveRestart && indexSource.HostData is null &&
+                    indexSource.Address % elementSize == 0 &&
+                    _host.TryGetMeshIndexAddress(indexSource.Address, indexSource.Size, out indexAddress))
                 {
-                    var bytes = indexSource.HostData is { } hostData ? hostData.AsSpan(0, byteCount)
-                        : (rentedBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount)).AsSpan(0, byteCount);
-                    if (indexSource.HostData is null && !_host.TryReadGuest(indexSource.Address, bytes))
-                        throw _host.Fatal("The mesh index buffer cannot be read.");
-                    rentedIndices = System.Buffers.ArrayPool<uint>.Shared.Rent(capacity);
-                    var written = pointList
-                        ? MeshIndexAssembly.ExpandPoints(bytes, rentedIndices.AsSpan(0, capacity), elementSize,
-                            emission.VertexOffset, record.PrimitiveRestart, elementSize == 2 ? ushort.MaxValue : uint.MaxValue)
-                        : MeshIndexAssembly.ExpandTriangles(bytes, rentedIndices.AsSpan(0, capacity),
-                        elementSize, emission.VertexOffset, triangleStrip, record.PrimitiveRestart,
-                        elementSize == 2 ? ushort.MaxValue : uint.MaxValue, context.RasterMode.ProvokingVertexLast);
-                    if (lineList) written &= ~1;
-                    meshVertexCount = checked((uint)written);
-                    if (written == 0)
+                    indexElementSize = elementSize;
+                    firstVertex = unchecked((uint)emission.VertexOffset);
+                    meshVertexCount = (uint)(lineList ? capacity & ~1 : capacity);
+                    if (TryGetIndexGroups(in indexSource, meshInput.Geometry, topology, meshVertexCount, elementSize, out indexGroups))
                     {
-                        IndexedDrawTrace.Write(record.IndexedTrace, "no-primitives", submitId, record.PacketAddress);
-                        return;
+                        indexElementSize = ShaderCompiler.MeshShaderConfiguration.IndexGroupTag;
+                        indexAddress = indexGroups.Address;
+                        sharedGroupCount = indexGroups.GroupCount;
                     }
-
-                    indexAddress = _host.UploadMeshVertexIndices(rentedIndices.AsSpan(0, written));
                 }
-                finally
+                else
                 {
-                    if (rentedIndices is not null) System.Buffers.ArrayPool<uint>.Shared.Return(rentedIndices);
-                    if (rentedBytes is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytes);
+                    indexAddress = ExpandMeshIndices(record, in indexSource, in emission, elementSize, byteCount, capacity, pointList, lineList, triangleStrip,
+                        out meshVertexCount);
+                }
+
+                if (meshVertexCount == 0)
+                {
+                    IndexedDrawTrace.Write(record.IndexedTrace, "no-primitives", submitId, record.PacketAddress);
+                    return;
                 }
             }
 
             // The programs may be kept for other draws: the mesh parameters of this draw go on a copy.
+            var localDataPool = vertexInput.Stage.Program is { Bindings.UsesMeshLocalDataPool: true } ? _host.GetMeshLocalDataPool() : 0;
             var meshStage = vertexInput.Stage with
             {
-                MeshDraw = indirectMesh is null
-                    ? new MeshDrawParameters(meshVertexCount, emission.Indexed ? 0 : emission.FirstVertex,
-                        emission.FirstInstance, emission.Indexed ? 4u : 0u, indexAddress)
-                    : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress),
+                MeshDraw = (indirectMesh is null
+                    ? new MeshDrawParameters(indexGroups.GroupCount != 0 ? meshInput.Geometry.SharedVertexCapacity | (meshInput.Geometry.SharedPrimitiveCapacity << 16) : meshVertexCount,
+                        firstVertex, emission.FirstInstance, indexElementSize, indexAddress,
+                        MeshInstancePacking.InstancesPerGroup(meshInput.Geometry, meshVertexCount, draw.InstanceCount) > 1 ? draw.InstanceCount : 0)
+                    : new MeshDrawParameters(0, 0, 0, uint.MaxValue, indirectMesh.ParametersAddress)) with { LocalDataPool = localDataPool },
             };
             vertexInput = vertexInput.WithoutStage();
             vertexInput.Stage = meshStage;
@@ -985,7 +990,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else if (meshInput is { } mesh)
         {
-            DrawMeshTasks(record, mesh, meshVertexCount);
+            DrawMeshTasks(record, mesh, meshVertexCount, sharedGroupCount);
         }
         else if (emission.IndirectArgumentsAddress != 0 && emission.Indexed)
         {
@@ -1420,16 +1425,62 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         return true;
     }
 
-    private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount)
+    private static readonly bool DirectMeshIndices = Environment.GetEnvironmentVariable("SHARPEMU_DIRECT_MESH_INDICES") != "0";
+
+    private ulong ExpandMeshIndices(ResolvedDraw record, in IndexSource indexSource, in DrawEmission emission, uint elementSize, int byteCount,
+        int capacity, bool pointList, bool lineList, bool triangleStrip, out uint vertexCount)
+    {
+        byte[]? rentedBytes = null;
+        uint[]? rentedIndices = null;
+        try
+        {
+            var bytes = indexSource.HostData is { } hostData ? hostData.AsSpan(0, byteCount)
+                : (rentedBytes = System.Buffers.ArrayPool<byte>.Shared.Rent(byteCount)).AsSpan(0, byteCount);
+            if (indexSource.HostData is null && !_host.TryReadGuest(indexSource.Address, bytes))
+                throw _host.Fatal("The mesh index buffer cannot be read.");
+            rentedIndices = System.Buffers.ArrayPool<uint>.Shared.Rent(capacity);
+            var restartIndex = elementSize == 2 ? ushort.MaxValue : uint.MaxValue;
+            var written = pointList
+                ? MeshIndexAssembly.ExpandPoints(bytes, rentedIndices.AsSpan(0, capacity), elementSize,
+                    emission.VertexOffset, record.PrimitiveRestart, restartIndex)
+                : MeshIndexAssembly.ExpandTriangles(bytes, rentedIndices.AsSpan(0, capacity), elementSize, emission.VertexOffset,
+                    triangleStrip, record.PrimitiveRestart, restartIndex, record.Context.RasterMode.ProvokingVertexLast);
+            if (lineList) written &= ~1;
+            vertexCount = checked((uint)written);
+            return written == 0 ? 0 : _host.UploadMeshVertexIndices(rentedIndices.AsSpan(0, written));
+        }
+        finally
+        {
+            if (rentedIndices is not null) System.Buffers.ArrayPool<uint>.Shared.Return(rentedIndices);
+            if (rentedBytes is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rentedBytes);
+        }
+    }
+
+    private bool TryGetIndexGroups(in IndexSource source, in GuestGeometryConfiguration geometry, PrimitiveTopology topology, uint indexCount,
+        uint elementSize, out MeshIndexGroupTable groups)
+    {
+        groups = default;
+        if (topology != PrimitiveTopology.TriangleList || geometry.SharedPrimitiveCapacity == 0 || geometry.TaskLaunched ||
+            indexCount / 3 <= geometry.InputPrimitiveCountPerWorkgroup)
+        {
+            return false;
+        }
+
+        return _host.TryGetMeshIndexGroups(new MeshIndexGroupRequest(source.Address, indexCount, elementSize,
+            geometry.SharedVertexCapacity, geometry.SharedPrimitiveCapacity), out groups);
+    }
+
+    private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount, uint sharedGroupCount)
     {
         ref readonly var draw = ref record.Draw;
         ref readonly var emission = ref record.Emission;
-        var primitiveCount = mesh.Geometry.InputPointList ? meshVertexCount
-            : mesh.Geometry.InputLineList ? meshVertexCount / 2
-            : mesh.Geometry.InputTriangleStrip ? (meshVertexCount >= 3 ? meshVertexCount - 2 : 0) : meshVertexCount / 3;
-        var groupCount = (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
-        var totalGroupCount = (ulong)groupCount * draw.InstanceCount;
-        if (groupCount > mesh.Execution.MaxGroupCountX || draw.InstanceCount > mesh.Execution.MaxGroupCountY ||
+        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
+        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, draw.InstanceCount);
+        var instanceGroupCount = (uint)(((ulong)draw.InstanceCount + instancesPerGroup - 1) / instancesPerGroup);
+        var groupCount = sharedGroupCount != 0 ? sharedGroupCount
+            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
+        var totalGroupCount = (ulong)groupCount * instanceGroupCount;
+        if (groupCount > mesh.Execution.MaxGroupCountX || instanceGroupCount > mesh.Execution.MaxGroupCountY ||
             totalGroupCount > mesh.Execution.MaxGroupTotalCount)
         {
             // Left out, as the GPU preparation leaves out an indirect draw over the limits.
@@ -1437,7 +1488,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if ((left & (left - 1)) == 0)
             {
                 Console.Error.WriteLine($"[GPU][WARN] A mesh draw over the device group limits was left out ({left} so far): " +
-                    $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount}/{mesh.Execution.MaxGroupCountY} " +
+                    $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount} instance_groups={instanceGroupCount}/{mesh.Execution.MaxGroupCountY} " +
                     $"total={totalGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
                     $"hash=0x{(record.State.Programs.VertexInput.Stage.Program?.Hash ?? 0ul):X16}.");
             }
@@ -1451,10 +1502,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 $"threads={mesh.Geometry.ThreadsPerGroup} ldsDwords={mesh.Geometry.LocalDataShareDwords}");
         }
 
-        _host.DrawMeshTasks(groupCount, draw.InstanceCount, 1);
+        _host.DrawMeshTasks(groupCount, instanceGroupCount, 1);
         if (MeshDrawTrace.Active)
         {
-            MeshDrawTrace.Write("command-recorded", $"groups={groupCount}/{draw.InstanceCount}/1 threads={mesh.Geometry.ThreadsPerGroup} wave={mesh.Geometry.WaveSize} lds={mesh.Geometry.LocalDataShareDwords} firstVertex={emission.FirstVertex} firstInstance={emission.FirstInstance}");
+            MeshDrawTrace.Write("command-recorded", $"groups={groupCount}/{instanceGroupCount}/1 threads={mesh.Geometry.ThreadsPerGroup} wave={mesh.Geometry.WaveSize} lds={mesh.Geometry.LocalDataShareDwords} firstVertex={emission.FirstVertex} firstInstance={emission.FirstInstance}");
             MeshDrawTrace.Recorded();
         }
     }

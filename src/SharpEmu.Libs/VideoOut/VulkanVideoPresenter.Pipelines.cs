@@ -97,6 +97,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private SampleCountFlags _noAttachmentSampleCounts;
         internal DescriptorHeap _descriptorHeap = null!;
         internal SharpEmu.Libs.Gpu.Buffers.ContentUploadArena _contentUploads = null!;
+        internal SharpEmu.Libs.Gpu.Rendering.MeshIndexGroupCache? _meshIndexGroups;
 
         uint IShaderPipelineHost.MaxPushDescriptors => _maxPushDescriptors;
 
@@ -1130,19 +1131,21 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private ShaderModule _meshTaskModule;
+        private ShaderModule _indexedMeshTaskModule;
         private static readonly object MeshTaskModuleGate = new();
 
         // The generic task stage of task-launched mesh pipelines; pipelines compile on worker threads.
-        private ShaderModule RequireMeshTaskModule()
+        private ShaderModule RequireMeshTaskModule(bool indexed)
         {
             lock (MeshTaskModuleGate)
             {
-                if (_meshTaskModule.Handle == 0)
+                ref var module = ref indexed ? ref _indexedMeshTaskModule : ref _meshTaskModule;
+                if (module.Handle == 0)
                 {
-                    _meshTaskModule = CreateShaderModule(SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.Create());
+                    module = CreateShaderModule(SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.Create(indexed));
                 }
 
-                return _meshTaskModule;
+                return module;
             }
         }
 
@@ -1158,6 +1161,7 @@ internal static unsafe partial class VulkanVideoPresenter
             values[2] = _meshShaderLimits.MaxGroupCountX;
             values[3] = _meshShaderLimits.MaxGroupCountY;
             values[4] = _meshShaderLimits.MaxGroupTotalCount;
+            values[5] = task.PackInstances ? 1u : 0u;
             uint[] ids =
             [
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecPrimitivesPerGroup,
@@ -1165,6 +1169,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupCountX,
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupCountY,
                 SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecMaxGroupTotalCount,
+                SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.SpecPackInstances,
             ];
             for (var index = 0; index < ids.Length; index++)
             {
@@ -1180,7 +1185,7 @@ internal static unsafe partial class VulkanVideoPresenter
             };
         }
 
-        private const int TaskSpecializationValues = 5;
+        private const int TaskSpecializationValues = 6;
 
         // The task stage of a task-launched mesh program's pipeline or pre-rasterization part; the graphics prewarm
         // builds the same one. entries and values hold TaskSpecializationValues each and, like specialization, outlive
@@ -1193,7 +1198,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SType = StructureType.PipelineShaderStageCreateInfo,
                 Stage = ShaderStageFlags.TaskBitExt,
-                Module = RequireMeshTaskModule(),
+                Module = RequireMeshTaskModule(task.Indexed),
                 PName = entryPoint,
                 PSpecializationInfo = specialization,
             };
@@ -1369,7 +1374,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             StageFlags = ShaderStageFlags.TaskBitExt,
             Offset = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes,
-            Size = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount * 4u,
+            Size = SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPushWordCount * 4u,
         };
 
         // A program that reads bindless heap records also binds the heap as set 1.
@@ -2701,7 +2706,9 @@ internal static unsafe partial class VulkanVideoPresenter
             lock (MeshTaskModuleGate)
             {
                 if (_meshTaskModule.Handle != 0) _vk.DestroyShaderModule(_device, _meshTaskModule, null);
+                if (_indexedMeshTaskModule.Handle != 0) _vk.DestroyShaderModule(_device, _indexedMeshTaskModule, null);
                 _meshTaskModule = default;
+                _indexedMeshTaskModule = default;
             }
 
             _rectangleStageCode.Clear();

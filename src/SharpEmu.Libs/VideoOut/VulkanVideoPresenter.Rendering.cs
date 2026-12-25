@@ -764,6 +764,27 @@ internal static unsafe partial class VulkanVideoPresenter
             return UploadHostBufferAddress(System.Runtime.InteropServices.MemoryMarshal.AsBytes(indices), "mesh index buffer");
         }
 
+        public bool TryGetMeshIndexAddress(ulong address, ulong size, out ulong deviceAddress)
+        {
+            var (buffer, offset) = _worker
+                ? ObtainBufferForSlice(address, size, isWritten: false, isTexelBuffer: false)
+                : _bufferCache.ObtainBuffer(address, size, false, requiresDeviceAddress: true);
+            deviceAddress = buffer.HasDeviceAddress ? checked(buffer.DeviceAddress + offset) : 0;
+            return deviceAddress != 0;
+        }
+
+        // The caller obtained the index buffer itself first, which completes the writes a table cannot take part in.
+        public bool TryGetMeshIndexGroups(in MeshIndexGroupRequest request, out MeshIndexGroupTable groups)
+        {
+            groups = default;
+            return _presenter._meshIndexGroups is { } cache && !(_worker && HasEarlierWrites(request.Address, request.ByteCount)) &&
+                cache.TryGet(in request, out groups);
+        }
+
+        private bool HasEarlierWrites(ulong address, ulong size) =>
+            _presenter._translation.PendingWrites is not { } pending || pending.MayHavePending(address, size) ||
+            _presenter._commandThread!.HasPendingRange(address, size);
+
         // A host buffer of the open preparation holds bytes that a shader reads through their device address; the draw
         // that consumes them retires it.
         private ulong UploadHostBufferAddress(ReadOnlySpan<byte> bytes, string label)

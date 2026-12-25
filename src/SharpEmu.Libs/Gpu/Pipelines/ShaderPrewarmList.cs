@@ -1229,7 +1229,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
                 // The ring item size follows the mesh record as an optional field (SerializeVertex).
                 if (vertexRecord && type == typeof(GuestGeometryConfiguration) &&
-                    property.Name == nameof(GuestGeometryConfiguration.ExportRingItemSize))
+                    property.Name is nameof(GuestGeometryConfiguration.ExportRingItemSize) or nameof(GuestGeometryConfiguration.TaskIndexed)
+                        or nameof(GuestGeometryConfiguration.SharedVertexCapacity) or nameof(GuestGeometryConfiguration.SharedPrimitiveCapacity))
                 {
                     continue;
                 }

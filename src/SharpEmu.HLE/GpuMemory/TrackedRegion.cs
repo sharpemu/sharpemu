@@ -29,6 +29,8 @@ public sealed class TrackedRegion
 
     public static long TakeHotUploadsSkipped() => Interlocked.Exchange(ref _hotUploadsSkipped, 0);
     private int _cpuDirtyVersion;
+    private const int PagesPerStamp = 16;
+    private readonly long[] _dirtiedAt = new long[(int)(BlockBytes / PageBytes) / PagesPerStamp];
 
     public int CpuDirtyVersion => Volatile.Read(ref _cpuDirtyVersion);
 
@@ -56,6 +58,31 @@ public sealed class TrackedRegion
     public RegionLock Lock { get; } = new();
 
     public ulong BaseAddress { get; }
+
+    public bool CpuDirtiedSince(ulong offset, ulong size, long epoch)
+    {
+        var last = (offset + size - 1) / PageBytes / PagesPerStamp;
+        for (var stamp = offset / PageBytes / PagesPerStamp; stamp <= last; stamp++)
+        {
+            if (Volatile.Read(ref _dirtiedAt[stamp]) > epoch)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private void StampDirtied(in PageMask pages, long epoch)
+    {
+        foreach (var (start, end) in pages)
+        {
+            for (var stamp = start / PagesPerStamp; stamp <= (end - 1) / PagesPerStamp; stamp++)
+            {
+                Volatile.Write(ref _dirtiedAt[stamp], epoch);
+            }
+        }
+    }
 
     public bool IsModified(WriteOrigin side, ulong offset, ulong size)
     {
@@ -474,7 +501,7 @@ public sealed class TrackedRegion
         {
             if (_summary is not null && (_cpuDirty & changed).Any)
             {
-                _summary.NoteDirtied(BaseAddress / BlockBytes);
+                StampDirtied(_cpuDirty & changed, _summary.NoteDirtied(BaseAddress / BlockBytes));
             }
 
             _publishedCpuDirty = _cpuDirty;

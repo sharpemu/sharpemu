@@ -891,6 +891,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
         }
 
+        HostWrites.Note(guestAddress, (ulong)data.Length);
         // Registered buffers are ordered and disjoint: walk only the ones the write overlaps.
         var end = guestAddress + (ulong)data.Length;
         for (var index = _registry.FindFirstOverlappingIndex(guestAddress);
@@ -1126,25 +1127,27 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Metadata fills repeat every frame: the pattern buffer is pooled.
         var count = (int)Math.Min(size / sizeof(uint), 4096);
         var values = System.Buffers.ArrayPool<uint>.Shared.Rent(count);
+        var written = 0UL;
         try
         {
             values.AsSpan(0, count).Fill(value);
             var bytes = MemoryMarshal.AsBytes(values.AsSpan(0, count));
-            for (ulong offset = 0; offset < size;)
+            while (written < size)
             {
-                var chunk = (int)Math.Min(size - offset, (ulong)bytes.Length);
-                if (!_backing.TryWriteBacking(guestAddress + offset, bytes[..chunk]))
+                var chunk = (int)Math.Min(size - written, (ulong)bytes.Length);
+                if (!_backing.TryWriteBacking(guestAddress + written, bytes[..chunk]))
                 {
                     return false;
                 }
 
-                offset += (ulong)chunk;
+                written += (ulong)chunk;
             }
 
             return true;
         }
         finally
         {
+            HostWrites.Note(guestAddress, written);
             System.Buffers.ArrayPool<uint>.Shared.Return(values);
         }
     }
@@ -1455,6 +1458,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal GuestPageTracker HistoryTracker => _tracker;
 
     public long GpuModifiedVersion => Volatile.Read(ref _gpuModifiedVersion);
+
+    public HostWriteStamps HostWrites { get; } = new();
 
     private static long _gpuVersionBumps;
 
@@ -3802,6 +3807,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 return;
             }
 
+            HostWrites.Note(address, size);
             using (WriteGpuModified())
                 _gpuModifiedRanges.Remove(address, size);
             BumpGpuModifiedVersion();

@@ -17,7 +17,12 @@ public sealed class CpuDirtySummary
 
     public long Epoch => Volatile.Read(ref _epoch);
 
-    public void NoteDirtied(ulong block) => Volatile.Write(ref _blockEpochs[block], Interlocked.Increment(ref _epoch));
+    public long NoteDirtied(ulong block)
+    {
+        var epoch = Interlocked.Increment(ref _epoch);
+        Volatile.Write(ref _blockEpochs[block], epoch);
+        return epoch;
+    }
 
     public long BlockEpoch(ulong block) => Volatile.Read(ref _blockEpochs[block]) + 1;
 

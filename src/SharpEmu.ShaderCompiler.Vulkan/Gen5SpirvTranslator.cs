@@ -887,7 +887,7 @@ public static partial class Gen5SpirvTranslator
             _stage == Gen5SpirvStage.Compute && _request.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null;
 
         // The storage classes an LDS barrier or atomic orders: workgroup memory, and uniform memory for an LDS in the slot buffer.
-        private uint LdsMemorySemantics => _ldsSpillBase != 0 ? 0x140u : 0x100u;
+        private uint LdsMemorySemantics => _ldsSpillBase != 0 || _meshLocalDataSlot != 0 ? 0x140u : 0x100u;
 
         private void DeclareLds()
         {
@@ -935,6 +935,13 @@ public static partial class Gen5SpirvTranslator
             }
             _ldsDwordCount = dwordCount;
             _ldsDwordMask = dwordCount - 1;
+            if (_stage == Gen5SpirvStage.Mesh && _request.Bindings.UsesMeshLocalDataPool)
+            {
+                _ldsGuestDwords = dwordCount;
+                DeclareMeshLocalDataPool();
+                return;
+            }
+
             _ldsGuestDwords = _stage switch
             {
                 Gen5SpirvStage.Mesh => dwordCount,
@@ -3761,10 +3768,11 @@ public static partial class Gen5SpirvTranslator
         // 4070: minimum 8 instead of 5; passes with the wrap, as before the bound check).
         private uint LdsPointer(uint index)
         {
-            if (_ldsRingBase != 0) return LocalDataRingPointer(index);
+            if (_ldsRingBase != 0 && _meshLocalDataSlot == 0) return LocalDataRingPointer(index);
             index = (_ldsDwordCount & _ldsDwordMask) == 0
                 ? BitwiseAnd(index, UInt(_ldsDwordMask))
                 : _module.AddInstruction(SpirvOp.UMod, _uintType, index, UInt(_ldsDwordCount));
+            if (_meshLocalDataSlot != 0) return MeshLocalDataPointer(index);
             return _ldsSpillBase != 0
                 ? BlockWordPointer(_ldsSpill, IAdd(Load(_uintType, _ldsSpillBase), index))
                 : _module.AddInstruction(SpirvOp.AccessChain, _ldsElementPointer, _lds, index);

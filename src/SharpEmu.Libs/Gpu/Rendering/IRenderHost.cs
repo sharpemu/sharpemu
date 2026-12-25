@@ -211,6 +211,21 @@ public interface IRenderHost
     ulong UploadMeshVertexIndices(ReadOnlySpan<uint> indices) =>
         throw new NotSupportedException("The renderer does not support indexed mesh inputs.");
 
+    bool TryGetMeshIndexAddress(ulong address, ulong size, out ulong deviceAddress)
+    {
+        deviceAddress = 0;
+        return false;
+    }
+
+    bool TryGetMeshIndexGroups(in MeshIndexGroupRequest request, out MeshIndexGroupTable groups)
+    {
+        groups = default;
+        return false;
+    }
+
+    // The address of the MeshLocalDataPool buffer, in units of its alignment.
+    uint GetMeshLocalDataPool() => throw new NotSupportedException("The renderer has no local data pool for mesh programs.");
+
     bool SupportsIndirectMeshDraw => false;
 
     IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request) =>

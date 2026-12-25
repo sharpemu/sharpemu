@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -26,7 +27,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(64u, false)]
     [InlineData(32u, true)]
     [InlineData(64u, true)]
-    public void MeshDrawRendersGuestInputsAndRetainsUploadedIndices(uint waveSize, bool indexed)
+    public void MeshDrawRendersGuestInputsWithoutUploadingIndices(uint waveSize, bool indexed)
         => RenderMeshDraw(waveSize, indexed);
 
     [Theory]
@@ -48,6 +49,29 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TaskLaunchedIndirectMeshDrawRendersGuestInputs(uint waveSize, bool gpuArguments)
         => RenderMeshDraw(waveSize, false, indirect: true, taskLaunched: true, gpuArguments: gpuArguments);
 
+    [Theory]
+    [InlineData(32u, false)]
+    [InlineData(64u, false)]
+    [InlineData(32u, true)]
+    [InlineData(64u, true)]
+    public void TaskLaunchedIndexedMeshDrawRendersGuestInputs(uint waveSize, bool wideIndices)
+        => RenderMeshDraw(waveSize, true, indirect: true, wideIndices: wideIndices, taskLaunched: true);
+
+    // The index buffer itself covers nothing; only the records of its groups hold the covering triangle.
+    [Theory]
+    [InlineData(32u)]
+    [InlineData(64u)]
+    public void IndexedMeshDrawReadsTheRecordsOfItsGroups(uint waveSize)
+        => RenderMeshDraw(waveSize, true, coveringInstance: 0, indexGroups: true);
+
+    private sealed class FixedIndexSource(byte[] indices) : IMeshIndexSource
+    {
+        public MeshIndexStamp Stamp => default;
+        public bool MayHaveUnpublishedWrites(ulong address, ulong size) => false;
+        public bool WrittenSince(ulong address, ulong size, in MeshIndexStamp stamp) => false;
+        public bool TryRead(ulong address, Span<byte> destination) => indices.AsSpan(0, destination.Length).TryCopyTo(destination);
+    }
+
     // A primitive the guest culls (bit 31 of its export) draws nothing, whether it is culled through CullPrimitiveEXT or,
     // when that output would not fit the device's output memory, through degenerate indices; one it keeps covers the target.
     [Theory]
@@ -58,10 +82,28 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void MeshDrawCullsThePrimitivesTheGuestCulls(bool culled, bool degenerateCulling) =>
         RenderMeshDraw(32, indexed: false, culled: culled, degenerateCulling: degenerateCulling);
 
+    // Two instances share a workgroup and the third is alone in the next one: each of them covers the target, and the
+    // instance after the last is not drawn.
+    [Theory]
+    [InlineData(0u, false, false)]
+    [InlineData(1u, false, false)]
+    [InlineData(2u, false, false)]
+    [InlineData(3u, false, false)]
+    [InlineData(1u, true, false)]
+    [InlineData(2u, true, false)]
+    [InlineData(3u, true, false)]
+    [InlineData(1u, true, true)]
+    [InlineData(2u, true, true)]
+    [InlineData(3u, true, true)]
+    public void MeshDrawPacksInstancesIntoAWorkgroup(uint coveringInstance, bool indirect, bool taskLaunched) =>
+        RenderMeshDraw(64, indexed: false, indirect: indirect, taskLaunched: taskLaunched, gpuArguments: indirect,
+            culled: coveringInstance == 3, coveringInstance: coveringInstance);
+
     private void RenderMeshDraw(uint waveSize, bool indexed, ulong? traceShaderAddress = null,
         bool indirect = false, bool wideIndices = false, bool taskLaunched = false, bool gpuArguments = false,
-        bool culled = false, bool degenerateCulling = false)
+        bool culled = false, bool degenerateCulling = false, uint? coveringInstance = null, bool indexGroups = false)
     {
+        var instances = (byte)(coveringInstance is null ? 1 : 3);
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
         if (!_vulkan.SupportsMeshShaders || !_vulkan.SupportsDynamicRendering || _vulkan.SubgroupSize != 32 ||
             (taskLaunched && !_vulkan.SupportsTaskShaders))
@@ -93,7 +135,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
-        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling);
+        var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed, indexGroups);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
         {
@@ -112,6 +154,26 @@ public sealed unsafe partial class RenderHostDeviceTests
                     new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
                         DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments }));
             }
+            else if (indexGroups)
+            {
+                harness.Write(indices, [.. Enumerable.Repeat(new byte[] { 9, 0 }, 15).SelectMany(index => index)]);
+                var source = new FixedIndexSource([9, 0, 8, 0, 7, 0, 8, 0, 7, 0, 6, 0, 5, 0, 5, 0, 1, 0, 1, 0, 2, 0, 3, 0, 9, 0, 9, 0, 9, 0]);
+                using var cache = new MeshIndexGroupCache(source, bytes => new GpuBuffer(_vulkan.DeviceInfo, harness.Scheduler,
+                    GpuMemoryPlacement.StreamRing, 0, GpuBuffer.AddressedFlags, bytes), startThread: false);
+                var request = new MeshIndexGroupRequest(indices, 15, 2, 4, 2);
+                Assert.False(cache.TryGet(request, out _));
+                cache.Update();
+                Assert.False(cache.TryGet(request, out _));
+                cache.BuildQueued();
+                Assert.True(cache.TryGet(request, out var groups));
+                Assert.Equal(3u, groups.GroupCount);
+                presenter.SetField("_meshIndexGroups", cache);
+                presenter.Run(() => executor.DrawIndexed(1, banks,
+                    new DrawIndexedArguments(0, 0, 15, indices, 0, 1, -1, 0, DrawOffsetSource.Packet)));
+                presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+                harness.Finish();
+                presenter.SetField("_meshIndexGroups", null);
+            }
             else
             {
                 harness.Write(indices, [1, 0, 2, 0, 3, 0]);
@@ -126,7 +188,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             if (gpuArguments)
             {
                 var sourceArguments = harness.MapBacked(0x10000, ReadWrite);
-                harness.Write(sourceArguments, [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+                harness.Write(sourceArguments, [3, 0, 0, 0, instances, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
                 presenter.Run(() => harness.Cache.CopyBuffer(arguments, sourceArguments, 16, false, false));
             }
             else
@@ -138,12 +200,12 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
         else
         {
-            presenter.Run(() => executor.DrawAuto(1, banks, Draw()));
+            presenter.Run(() => executor.DrawAuto(1, banks, Draw() with { InstanceCount = instances }));
         }
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
         presenter.Run(() => presenter.InvokeMethod("WaitForAllGuestSubmissions"));
-        if (indexed && !indirect) Assert.Equal(16UL, presenter.HostBuffers.CachedBytes);
+        if (indexed && !indirect) Assert.Equal(0UL, presenter.HostBuffers.CachedBytes);
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
         Assert.All(Enumerable.Range(0, (int)(Size * Size)), index =>
         {
@@ -154,29 +216,57 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false) : IShaderPipelineProvider
     {
         public bool MeshShadersSupported => true;
 
         public GraphicsPrograms GetMeshGraphicsPrograms(RegisterBanks banks, UserConfigRegisters userConfig,
             ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound)
         {
+            var groupPrimitives = coveringInstance is null ? 1u : 2u;
             var instructions = new List<Gen5ShaderInstruction>();
             void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
-            Add(Vopc(0, "VCmpEqU32", Operand(1), 5));
+            var vertex = 5u;
+            if (coveringInstance is { } instance)
+            {
+                vertex = 15;
+                Add(Vopc(0, "VCmpEqU32", Operand(instance), 8));
+                Add(Vop2(0, "VCndmaskB32", vertex, Operand(0), Gen5Operand.Vector(5)));
+            }
+            Add(Vopc(0, "VCmpEqU32", Operand(1), vertex));
             Add(Vop2(0, "VCndmaskB32", 10, Operand(BitConverter.SingleToUInt32Bits(-1)), Operand(BitConverter.SingleToUInt32Bits(3))));
-            Add(Vopc(0, "VCmpEqU32", Operand(2), 5));
+            Add(Vopc(0, "VCmpEqU32", Operand(2), vertex));
             Add(Vop2(0, "VCndmaskB32", 11, Operand(BitConverter.SingleToUInt32Bits(-1)), Operand(BitConverter.SingleToUInt32Bits(3))));
             Add(MoveVector(0, 12, 0));
             Add(MoveVector(0, 13, BitConverter.SingleToUInt32Bits(1)));
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(10), Gen5Operand.Vector(11), Gen5Operand.Vector(12), Gen5Operand.Vector(13)], [],
                 new Gen5ExportControl(12, 15, false, false, false)));
-            Add(MoveVector(0, 14, (1u << 10) | (2u << 20) | (culled ? 0x80000000u : 0u)));
+            if (coveringInstance is null)
+            {
+                Add(MoveVector(0, 14, (1u << 10) | (2u << 20) | (culled ? 0x80000000u : 0u)));
+            }
+            else
+            {
+                Add(Vop3(0, "VBfeU32", 14, Gen5Operand.Vector(0), Operand(2), Operand(9)));
+                Add(Vop3(0, "VBfeU32", 16, Gen5Operand.Vector(0), Operand(18), Operand(9)));
+                Add(Vop3(0, "VLshlOrU32", 14, Gen5Operand.Vector(16), Operand(10), Gen5Operand.Vector(14)));
+                Add(Vop3(0, "VLshlOrU32", 14, Gen5Operand.Vector(1), Operand(18), Gen5Operand.Vector(14)));
+            }
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Exp, "Exp", [0, 0],
                 [Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14), Gen5Operand.Vector(14)], [],
                 new Gen5ExportControl(20, 1, false, true, false)));
-            Add(MoveScalar(0, 124, 3 | (1u << 12)));
+            if (coveringInstance is null)
+            {
+                Add(MoveScalar(0, 124, 3 | (1u << 12)));
+            }
+            else
+            {
+                Add(Sop2(0, "SBfeU32", 4, Gen5Operand.Scalar(2), Operand((9u << 16) | 12)));
+                Add(Sop2(0, "SBfeU32", 5, Gen5Operand.Scalar(2), Operand((9u << 16) | 22)));
+                Add(Sop2(0, "SLshlB32", 5, Gen5Operand.Scalar(5), Operand(12)));
+                Add(Sop2(0, "SOrB32", 124, Gen5Operand.Scalar(4), Gen5Operand.Scalar(5)));
+            }
             Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SSendmsg", [0xBF900009], [], [], null));
             Add(EndProgram(0));
             var program = Program([.. instructions]);
@@ -186,8 +276,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             var request = new ShaderCompileRequest(plan, resources, layout)
             {
                 WaveSize = waveSize, LocalSizeX = waveSize,
-                Mesh = new MeshShaderConfiguration(3, 1, 0, 1, 3, 0, false, 32, TaskLaunched: taskLaunched,
-                    CullsByDegenerateIndices: degenerateCulling),
+                Mesh = new MeshShaderConfiguration(3 * groupPrimitives, groupPrimitives, 0, groupPrimitives, 3 * groupPrimitives, 0, false, 32, TaskLaunched: taskLaunched, TaskIndexed: taskLaunched && indexed,
+                    CullsByDegenerateIndices: degenerateCulling, IndexGroups: indexGroups),
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
             var meshProgram = new ShaderProgram(1, host.CreateShaderModule(
@@ -197,7 +287,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var meshInfo = new ShaderProgramInfo
             {
                 Stage = ShaderStageKind.Mesh, Hash = 1, Resources = resources, Bindings = layout,
-                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(1, false) : null,
+                MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true, Indexed: indexed) : null,
             };
             return new GraphicsPrograms
             {
@@ -211,8 +301,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     Geometry = new GuestGeometryConfiguration
                     {
-                        WaveSize = waveSize, ThreadsPerGroup = waveSize, InputPrimitiveCountPerWorkgroup = 1,
+                        WaveSize = waveSize, ThreadsPerGroup = waveSize, InputPrimitiveCountPerWorkgroup = groupPrimitives,
+                        InputVertexCountPerWorkgroup = 3 * groupPrimitives,
                         TaskLaunched = taskLaunched,
+                        TaskIndexed = taskLaunched && indexed,
+                        SharedVertexCapacity = indexGroups ? 4u : 0,
+                        SharedPrimitiveCapacity = indexGroups ? 2u : 0,
                     },
                     Execution = new MeshExecutionLimits { MaxGroupCountX = 65535, MaxGroupCountY = 65535, MaxGroupTotalCount = 65535 },
                 },

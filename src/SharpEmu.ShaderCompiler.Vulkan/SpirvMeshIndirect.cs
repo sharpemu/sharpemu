@@ -6,7 +6,7 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 public static class SpirvMeshIndirect
 {
     public const uint HeaderWords = 16;
-    public const uint PushWordCount = 11;
+    public const uint PushWordCount = 12;
 
     public static byte[] Create()
     {
@@ -101,15 +101,16 @@ public static class SpirvMeshIndirect
         var rangeValid = And(Compare(SpirvOp.ULessThanEqual, requestedFirst, capacity),
             Compare(SpirvOp.ULessThanEqual, requested, room));
         var nonzeroGroups = Select(Compare(SpirvOp.IEqual, groups, Constant(0)), Constant(1), groups);
+        var (instanceGroups, packedInstances) = PackInstances(module, uintType, boolType, LoadPush(11), perGroup, primitives, instances);
         var limitsValid = And(And(Compare(SpirvOp.ULessThanEqual, groups, LoadPush(6)),
-            Compare(SpirvOp.ULessThanEqual, instances, LoadPush(7))),
+            Compare(SpirvOp.ULessThanEqual, instanceGroups, LoadPush(7))),
             Compare(SpirvOp.LogicalOr, Compare(SpirvOp.IEqual, groups, Constant(0)),
-                Compare(SpirvOp.ULessThanEqual, instances, Operation(SpirvOp.UDiv, LoadPush(8), nonzeroGroups))));
+                Compare(SpirvOp.ULessThanEqual, instanceGroups, Operation(SpirvOp.UDiv, LoadPush(8), nonzeroGroups))));
         var execute = And(active, limitsValid);
         If(Compare(SpirvOp.IEqual, id, Constant(0)), () =>
         {
             Write(2, 0, Select(execute, groups, Constant(0)));
-            Write(2, 1, Select(execute, instances, Constant(0)));
+            Write(2, 1, Select(execute, instanceGroups, Constant(0)));
             Write(2, 2, Constant(1));
             Write(2, 4, Select(execute, vertices, Constant(0)));
             // An automatic draw counts its vertices from the first one; an indexed draw reads the expanded indices.
@@ -118,6 +119,7 @@ public static class SpirvMeshIndirect
             Write(2, 7, Select(automatic, Constant(0), Constant(4)));
             Write(2, 8, Select(automatic, Constant(0), LoadPush(9)));
             Write(2, 9, Select(automatic, Constant(0), LoadPush(10)));
+            Write(2, 10, packedInstances);
             var error = Select(limitsValid, Select(rangeValid, Constant(0), Constant(1)), Constant(2));
             Write(3, 0, Select(requestedActive, error, Constant(0)));
         });
@@ -129,5 +131,22 @@ public static class SpirvMeshIndirect
         module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [.. buffers, push, globalId]);
         module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 64, 1, 1);
         return module.Build();
+    }
+
+    // A primitive shader subgroup takes the primitives of as many whole instances as fit it.
+    internal static (uint InstanceGroups, uint PackedInstances) PackInstances(SpirvModuleBuilder module, uint uintType, uint boolType,
+        uint enabled, uint primitivesPerGroup, uint primitives, uint instances)
+    {
+        uint Constant(uint value) => module.Constant(uintType, value);
+        uint Operation(SpirvOp operation, uint left, uint right) => module.AddInstruction(operation, uintType, left, right);
+        uint Compare(SpirvOp operation, uint left, uint right) => module.AddInstruction(operation, boolType, left, right);
+        uint Select(uint condition, uint yes, uint no) => module.AddInstruction(SpirvOp.Select, uintType, condition, yes, no);
+        var hasPrimitives = Compare(SpirvOp.INotEqual, primitives, Constant(0));
+        var fitting = Operation(SpirvOp.UDiv, primitivesPerGroup, Select(hasPrimitives, primitives, Constant(1)));
+        var packs = Compare(SpirvOp.LogicalAnd, Compare(SpirvOp.LogicalAnd, hasPrimitives, Compare(SpirvOp.INotEqual, enabled, Constant(0))),
+            Compare(SpirvOp.UGreaterThan, fitting, Constant(1)));
+        var perGroup = Select(packs, fitting, Constant(1));
+        var partial = Select(Compare(SpirvOp.INotEqual, Operation(SpirvOp.UMod, instances, perGroup), Constant(0)), Constant(1), Constant(0));
+        return (Operation(SpirvOp.IAdd, Operation(SpirvOp.UDiv, instances, perGroup), partial), Select(packs, instances, Constant(0)));
     }
 }

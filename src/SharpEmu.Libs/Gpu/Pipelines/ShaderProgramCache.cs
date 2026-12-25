@@ -2263,7 +2263,8 @@ internal sealed partial class ShaderProgramCache
                     usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
                     usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
                         SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes,
-                            _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)));
+                            _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)),
+                    usesMeshLocalDataPool: UsesMeshLocalDataPool(_host, options.MeshInfo));
             }
             catch (ResourcePlanException exception)
             {
@@ -2604,8 +2605,14 @@ internal sealed partial class ShaderProgramCache
             limits.OutputPerVertexGranularity, limits.OutputPerPrimitiveGranularity, outputs.VertexLocations, outputs.Layer, outputs.Viewport);
     }
 
+    private static bool UsesMeshLocalDataPool(IShaderPipelineHost host, MeshDrawConfiguration? mesh) =>
+        mesh is not null && host.MeshLimits.FastSharedMemoryBytes is var fast and not 0 && mesh.Geometry.LocalDataShareDwords * sizeof(uint) is var bytes &&
+        bytes > fast && bytes <= MeshLocalDataPool.SlotBytes;
+
     private static uint MeshPayloadBytes(MeshShaderConfiguration mesh) =>
-        mesh.TaskLaunched ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount * 4 : 0u;
+        !mesh.TaskLaunched ? 0u
+            : (mesh.TaskIndexed ? SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPayloadWordCount
+                : SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PayloadWordCount) * 4;
 
     private static bool MeshOutputsFit(ShaderCompileRequest request, MeshShaderLimits limits)
     {
@@ -2651,7 +2658,10 @@ internal sealed partial class ShaderProgramCache
                 info.Geometry.LocalDataShareDwords, info.Geometry.InputTriangleStrip, info.Execution.DeviceSubgroupLaneCount,
                 info.Geometry.InputPointList, info.Geometry.InputLineList, TaskLaunched: info.Geometry.TaskLaunched,
                 CullsByDegenerateIndices: degenerateCulledPrimitives,
-                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u)),
+                ExportRingItemSize: info.Geometry.ExportRingItemSize.GetValueOrDefault(4u),
+                TaskIndexed: info.Geometry.TaskIndexed,
+                IndexGroups: MeshIndexGroups.Enabled && !info.Geometry.TaskLaunched && !info.Geometry.InputTriangleStrip &&
+                    !info.Geometry.InputPointList && !info.Geometry.InputLineList),
         };
     }
 
@@ -2742,7 +2752,7 @@ internal sealed partial class ShaderProgramCache
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
         bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
-        bool usesObjectId = false, bool usesLocalDataShareSpill = false) =>
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesMeshLocalDataPool = false) =>
         BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
@@ -2757,7 +2767,7 @@ internal sealed partial class ShaderProgramCache
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
             usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
-            usesLocalDataShareSpill: usesLocalDataShareSpill);
+            usesLocalDataShareSpill: usesLocalDataShareSpill, usesMeshLocalDataPool: usesMeshLocalDataPool);
 
     // A compute program whose LDS does not fit the device's shared memory, beside the wave exchange words the translator adds
     // there, keeps it in device memory (LocalDataShareSpill). A merged hull program keeps its LDS ring path.
@@ -3106,7 +3116,7 @@ internal sealed partial class ShaderProgramCache
 
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor, false,
                 usesMeshDrawParameters: record.Mesh, pushDataAtTop: PushDataAtTop(stage), tableBlocks: UsesTableBlocks(host, stage),
-                usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false);
+                usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false, usesMeshLocalDataPool: UsesMeshLocalDataPool(host, record.MeshInfo));
             var request = record.Mesh
                 ? BuildMeshRequest(host, plan, resources, layout, options)
                 : BuildVertexRequest(host, plan, resources, layout, options, vertexInputs);
@@ -3297,7 +3307,8 @@ internal sealed partial class ShaderProgramCache
 
     // What a task-launched mesh program's pipelines specialize the generic task stage with; the prewarm takes the same.
     internal static MeshTaskLaunchInfo? TaskLaunch(ShaderCompileRequest request) => request.Mesh is { TaskLaunched: true } mesh
-        ? new MeshTaskLaunchInfo(mesh.InputPrimitiveCountPerWorkgroup, mesh.InputPointList)
+        ? new MeshTaskLaunchInfo(mesh.InputPrimitiveCountPerWorkgroup, mesh.InputPointList,
+            MeshInstancePacking.Enabled && !mesh.InputTriangleStrip && !mesh.InputLineList, mesh.TaskIndexed)
         : null;
 }
 

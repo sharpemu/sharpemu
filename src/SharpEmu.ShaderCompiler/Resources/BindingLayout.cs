@@ -377,6 +377,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public bool UsesTessellationData { get; init; }
     public bool UsesMeshDrawParameters { get; init; }
     public bool UsesObjectId { get; init; }
+
+    // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters.
+    public bool UsesMeshLocalDataPool { get; init; }
     public bool UsesTableBlock { get; init; }
     public bool UsesFlattenedTable { get; init; }
     public uint BufferCount { get; init; }
@@ -424,7 +427,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
     public uint MeshDrawParametersDword => MipStatisticsDword + MipStatisticsCount;
 
-    public uint CallArgumentsDword => MeshDrawParametersDword + (UsesMeshDrawParameters ? 6u : 0u);
+    public const uint MeshDrawParameterCount = 7;
+
+    public uint MeshLocalDataPoolDword => MeshDrawParametersDword + (UsesMeshDrawParameters ? MeshDrawParameterCount : 0u);
+
+    public uint CallArgumentsDword => MeshLocalDataPoolDword + (UsesMeshLocalDataPool ? 1u : 0u);
 
     public uint CallTargetsDword => CallArgumentsDword + CallArgumentCount * 2;
 
@@ -713,7 +720,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesBufferLengths = false,
         bool usesTessellationData = false,
         bool usesObjectId = false,
-        bool usesLocalDataShareSpill = false)
+        bool usesLocalDataShareSpill = false,
+        bool usesMeshLocalDataPool = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
@@ -729,8 +737,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
         var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
-            (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? 6u : 0u) +
-            (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
+            (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? MeshDrawParameterCount : 0u) +
+            (usesMeshLocalDataPool ? 1u : 0u) + (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
             (usesObjectId ? 1u : 0u);
@@ -856,6 +864,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             MipStatisticsCount = mipStatisticsCount,
             UsesMeshDrawParameters = usesMeshDrawParameters,
             UsesObjectId = usesObjectId,
+            UsesMeshLocalDataPool = usesMeshLocalDataPool,
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
             BufferStrideCount = bufferStrideCount,
@@ -887,6 +896,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         MipStatisticsCount == other.MipStatisticsCount &&
         UsesMeshDrawParameters == other.UsesMeshDrawParameters &&
         UsesObjectId == other.UsesObjectId &&
+        UsesMeshLocalDataPool == other.UsesMeshLocalDataPool &&
         CallArgumentCount == other.CallArgumentCount &&
         CallTargetCount == other.CallTargetCount &&
         BufferStrideCount == other.BufferStrideCount &&
@@ -939,7 +949,8 @@ public static class BindingLayoutValidator
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
             layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
             usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId,
-            usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null);
+            usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
+            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool);
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(

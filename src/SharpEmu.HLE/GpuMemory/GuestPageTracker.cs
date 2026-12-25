@@ -226,6 +226,25 @@ public sealed partial class GuestPageTracker
         return block == (vaddr + size - 1) / BlockBytes && block < TrackerLayout.BlockCount ? _cpuDirtySummary.BlockEpoch(block) : 0;
     }
 
+    public bool CpuDirtiedSince(ulong vaddr, ulong size, long epoch)
+    {
+        ValidateRange(vaddr, size);
+        var end = vaddr + size;
+        while (vaddr < end)
+        {
+            var offset = vaddr % BlockBytes;
+            var bytes = Math.Min(BlockBytes - offset, end - vaddr);
+            if (Volatile.Read(ref _regions[vaddr / BlockBytes]) is not { } region || region.CpuDirtiedSince(offset, bytes, epoch))
+            {
+                return true;
+            }
+
+            vaddr += bytes;
+        }
+
+        return false;
+    }
+
     public bool HasGpuDirtyPages(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))

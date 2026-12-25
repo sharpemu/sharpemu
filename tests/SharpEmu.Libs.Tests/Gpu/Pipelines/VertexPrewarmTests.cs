@@ -381,7 +381,7 @@ public sealed class VertexPrewarmTests : IDisposable
     // A task-launched mesh program (s_endpgm) compiled by a program cache that records into the list, as a session's does: its
     // prewarm identity, the task launch of its program and the host it compiled for.
     internal static (ulong Identity, MeshTaskLaunchInfo? Task, IShaderPipelineHost Host) RecordTaskLaunchedMeshProgram(
-        ShaderPrewarmList list)
+        ShaderPrewarmList list, bool indexed = false)
     {
         var guest = new PipelineTestGuest(Compile);
         guest.Host.ShaderPrewarm = list;
@@ -397,6 +397,7 @@ public sealed class VertexPrewarmTests : IDisposable
                 {
                     WaveSize = 32, ThreadsPerGroup = 32, OutputVertexCapacity = 3, OutputPrimitiveCapacity = 1,
                     InputPrimitiveCountPerWorkgroup = 4, InputVertexCountPerWorkgroup = 3, InputPointList = true, TaskLaunched = true,
+                    TaskIndexed = indexed,
                 },
             },
         };
@@ -408,19 +409,21 @@ public sealed class VertexPrewarmTests : IDisposable
 
     // A task-launched mesh program is recorded as any other mesh program, and translated again from its record it takes
     // the task launch its session's pipelines specialize the generic task stage with.
-    [Fact]
-    public void ATaskLaunchedMeshProgramIsRecordedWithItsSessionsTaskLaunch()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATaskLaunchedMeshProgramIsRecordedWithItsSessionsTaskLaunch(bool indexed)
     {
         var state = new PreRasterizationState(0, 0, 0, false, false, true, false);
         MeshTaskLaunchInfo? runtime;
         IShaderPipelineHost host;
         using (var list = Open())
         {
-            (var identity, runtime, host) = RecordTaskLaunchedMeshProgram(list);
+            (var identity, runtime, host) = RecordTaskLaunchedMeshProgram(list, indexed);
             list.RecordPreRasterization(identity, state);
         }
 
-        Assert.Equal(new MeshTaskLaunchInfo(4, true), runtime);
+        Assert.Equal(new MeshTaskLaunchInfo(4, true, PackInstances: true, Indexed: indexed), runtime);
         using var reloaded = Open();
         var part = Assert.IsType<PreRasterizationPrewarmItem>(Assert.Single(reloaded.LoadedGraphicsPrewarm()));
         Assert.True(ShaderProgramCache.TryCompileVertexPrewarm(part.Program, part.Code, new FakeShaderCompiler(Compile), host,

@@ -46,6 +46,12 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _bufferCache.RunGarbageCollector();
             }
+
+            if (endsFrame)
+            {
+                _meshIndexGroups?.Update();
+                _meshLocalDataPool?.TouchResidency();
+            }
         }
 
         private void WaitForRenderWork()

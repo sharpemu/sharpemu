@@ -214,6 +214,8 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
         shaderData[offset + 3] = draw.IndexElementSize;
         shaderData[offset + 4] = (uint)draw.IndexAddress;
         shaderData[offset + 5] = (uint)(draw.IndexAddress >> 32);
+        shaderData[offset + 6] = draw.PackedInstanceCount;
+        if (layout.UsesMeshLocalDataPool) shaderData[(int)layout.MeshLocalDataPoolDword] = draw.LocalDataPool;
     }
 }
 
@@ -224,7 +226,11 @@ public readonly record struct MeshDrawParameters(
     uint FirstVertex,
     uint FirstInstance,
     uint IndexElementSize,
-    ulong IndexAddress);
+    ulong IndexAddress,
+    uint PackedInstanceCount = 0)
+{
+    public uint LocalDataPool { get; init; }
+}
 
 // The vertex buffer words of one fetch slot as the vertex program declares them.
 public readonly record struct VertexInputBuffer(ulong Address, uint Stride, uint RecordCount, bool PerInstance = false)
@@ -321,10 +327,14 @@ public readonly record struct GuestGeometryConfiguration
     public ClipSpaceTransform ClipSpace { get; init; }
     // The program is launched by the task stage (MeshTaskLaunch): it reads its draw parameters from the task payload.
     public bool TaskLaunched { get; init; }
+    public bool TaskIndexed { get; init; }
+    // The vertices and primitives of a group whose triangles share vertices; 0 when sharing does not make groups larger.
+    public uint SharedVertexCapacity { get; init; }
+    public uint SharedPrimitiveCapacity { get; init; }
 }
 
 // What the task stage of a task-launched mesh program is specialized with.
-public readonly record struct MeshTaskLaunchInfo(uint PrimitivesPerGroup, bool PointList);
+public readonly record struct MeshTaskLaunchInfo(uint PrimitivesPerGroup, bool PointList, bool PackInstances = false, bool Indexed = false);
 
 public sealed class PixelInputInfo
 {

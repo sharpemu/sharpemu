@@ -80,8 +80,13 @@ public readonly record struct MeshShaderConfiguration(
     // CullPrimitiveEXT output: chosen when that output's storage is all that keeps the program over the
     // device's output memory limit.
     bool CullsByDegenerateIndices = false,
-    uint ExportRingItemSize = 4)
+    uint ExportRingItemSize = 4,
+    bool TaskIndexed = false,
+    // A draw may name the records of its groups (index size IndexGroupTag) in place of an index buffer.
+    bool IndexGroups = false)
 {
+    public const uint IndexGroupTag = 3;
+
     public static uint[] ParameterLocations(Gen5ShaderProgram program, int requiredOutputCount) =>
         program.Instructions.Select(instruction => instruction.Control).OfType<Gen5ExportControl>()
             .Where(export => export.Target is >= 32 and < 64).Select(export => export.Target - 32)

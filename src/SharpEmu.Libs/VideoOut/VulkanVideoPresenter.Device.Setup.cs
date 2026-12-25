@@ -819,6 +819,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     meshProperties.MaxMeshOutputComponents)
                 {
                     MaxPayloadAndSharedMemoryBytes = meshProperties.MaxMeshPayloadAndSharedMemorySize,
+                    FastSharedMemoryBytes = MeshLocalDataPools && _physicalDeviceVendorId == NvidiaVendorId ? NvidiaFastMeshSharedMemoryBytes : 0,
                     MaxClipDistances = properties.Limits.MaxClipDistances,
                     MaxCullDistances = properties.Limits.MaxCullDistances,
                     MaxCombinedClipAndCullDistances = properties.Limits.MaxCombinedClipAndCullDistances,
@@ -1435,7 +1436,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.GetPhysicalDeviceProperties(_physicalDevice, out var taskLimitProperties);
             _supportsTaskShader = MeshTaskLaunch.Configured && _supportsMeshShader && meshFeatures.TaskShader &&
                 taskLimitProperties.Limits.MaxPushConstantsSize >=
-                    SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes + SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushWordCount * 4u;
+                    SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.PushOffsetBytes + SharpEmu.ShaderCompiler.Vulkan.SpirvMeshTask.IndexedPushWordCount * 4u;
             MeshTaskLaunch.DeviceSupported = _supportsTaskShader;
             if (MeshTaskLaunch.Configured)
             {
@@ -2145,6 +2146,12 @@ internal static unsafe partial class VulkanVideoPresenter
             CreateImageCache();
             _descriptorHeap = new DescriptorHeap(_deviceInfo, _scheduler);
             _contentUploads = new ContentUploadArena(_deviceInfo, _scheduler);
+            if (_supportsMeshShader && MeshIndexGroups.Enabled)
+            {
+                _meshIndexGroups = new MeshIndexGroupCache(_bufferCache, bytes =>
+                    new GpuBuffer(_deviceInfo, _scheduler, GpuMemoryPlacement.StreamRing, 0, GpuBuffer.AddressedFlags, bytes));
+            }
+
             CreateBindlessHeapLayout();
             CreateCommandStream();
             LoadDebugUtilsCommands();
