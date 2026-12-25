@@ -609,6 +609,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (_backing.IsBackedRange(start, finish - start))
                 _storeDiff.Track(start, finish - start);
             NoteGpuWriteUnlessCpuDirty(buffer, start, finish - start, accepted, reported: false);
+            Direct.GuestChangeStamps.Note(start, finish - start);
         }
 
         StartShaderByteMerges(address, end, accepted);

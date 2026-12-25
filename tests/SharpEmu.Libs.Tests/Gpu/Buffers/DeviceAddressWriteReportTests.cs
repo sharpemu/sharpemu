@@ -40,9 +40,12 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
             buffer.CopyFrom(harness.Scheduler.Current, staging, source, offset + 0x100, 4, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
         });
         Assert.False(harness.Cache.HasGpuDirtyPages(address, Page));
+        var stamp = SharpEmu.Libs.Gpu.Direct.GuestChangeStamps.OfPage(address >> 12);
 
         harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
 
+        // The command thread asks for a page it read directly again.
+        Assert.NotEqual(stamp, SharpEmu.Libs.Gpu.Direct.GuestChangeStamps.OfPage(address >> 12));
         Assert.True(harness.Cache.HasGpuDirtyPages(address, Page));
         Assert.False(harness.Cache.HasGpuDirtyPages(address + Page, Page));
         Assert.True(harness.Cache.TrySynchronizeCpuRead(address + 0x100, 4));
