@@ -69,6 +69,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             harness.Scheduler.Finish();
             Assert.True(host.HasGpuWrittenCommandData(address + 44, 8));
             Assert.False(host.HasGpuWrittenCommandData(address + 32, 12));
+
+            Assert.True(harness.Store.MarkCpuWrite(address, 8));
+            Assert.False(presenter.RenderHost.MayHoldGpuWrites(address, 8));
+            harness.Cache.NoteDeviceAddressWrites(address, 8);
+            Assert.False(host.HasGpuWrittenCommandData(address, 8));
+            Assert.True(presenter.RenderHost.MayHoldGpuWrites(address, 8));
         });
         harness.Shutdown();
     }

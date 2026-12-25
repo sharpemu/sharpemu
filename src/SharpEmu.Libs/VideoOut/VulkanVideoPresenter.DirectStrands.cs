@@ -1004,7 +1004,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 buffer = null;
                 offset = 0;
-                if (size == 0 || size > SlabBytes || _host.MayHoldGpuWrites(source, size) || _host._bufferCache.MayHoldShaderStores(source, size) ||
+                if (size == 0 || size > SlabBytes || _host.MayHoldGpuWrites(source, size) ||
                     _host._imageCache.QueryRegion(source, size).GpuImageBytes || !TryReserve((uint)size, out var block, out var address)) return false;
                 try
                 {
