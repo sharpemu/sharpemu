@@ -631,6 +631,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Bind(recipe, vertexSet, pixelSet);
                 if (recipe.HasPush) _host.PushDirectData(_command, recipe, words, vertexTable, pixelTable);
                 Emit(recipe, in draw, indices, firstIndex, records, guarded);
+                NoteDirectTextures(draw.Variant.State, words);
                 piece.Stores |= recipe.Stores;
                 piece.Draws++;
                 piece.Records += records;

@@ -807,8 +807,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         break;
                     }
 
-                    var recorded = TryRecordDirect(recipe, in draw, batch.Words + draw.Words);
+                    var words = batch.Words + draw.Words;
+                    var recorded = TryRecordDirect(recipe, in draw, words);
                     if (recorded < 0) break;
+                    NoteDirectTextures(draw.Variant.State, words);
                     records += recorded;
                 }
             }
@@ -821,7 +823,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (index == start) return 0;
-            NoteDirectTextures(batch, start, index);
             DirectDrawTally.Recorded.Add(index - start);
             _perfDrawCount.Add(records);
             PerfOverlay.RecordDraws(records);
@@ -830,15 +831,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return index - start;
         }
 
-        private static void NoteDirectTextures(DirectBatch batch, int start, int end)
+        private static void NoteDirectTextures(DirectState state, uint* words)
         {
-            for (var index = start; index < end; index++)
-            {
-                ref readonly var draw = ref batch.Draws[index];
-                var state = draw.Variant.State;
-                state.Vertex!.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
-                state.Pixel?.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
-            }
+            state.Vertex!.NoteSampledTextures(words, MipStatistics.Shared);
+            state.Pixel?.NoteSampledTextures(words, MipStatistics.Shared);
         }
 
         private void CreateDirectTables()
