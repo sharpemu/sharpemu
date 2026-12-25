@@ -838,8 +838,8 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferLengthPointer(int binding) =>
             _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _tableBufferLengths, UInt((uint)binding));
 
-        private uint TableBufferWordPointer(int binding, uint dwordAddress) =>
-            TableWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+        private uint TableBufferBase(int binding) =>
+            CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding));
 
         private uint TableWordPointer(uint origin, uint dwordAddress)
         {
@@ -1641,6 +1641,9 @@ public static partial class Gen5SpirvTranslator
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
                 var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, bytesInRange);
+                // If the first formatted word misses the view, only words wrapping past 2^32 can be in range.
+                if (index == 0 && allowed is not null)
+                    address = _module.AddInstruction(SpirvOp.Select, _ulongType, fits, address, ISub64(address, ULong(1ul << 32)));
                 inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
             }
 

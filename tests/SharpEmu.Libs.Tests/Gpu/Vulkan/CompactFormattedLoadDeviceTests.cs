@@ -75,6 +75,11 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                     BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(12), select | (format << 12));
                     var a = Run(harness, standardRunner, standard, page, secondPage ? second : null);
                     var b = Run(harness, compactRunner, compact, page, secondPage ? second : null);
+                    if (format == 75 && (select & 7) == 6 && dataBase == GuestBase + 512)
+                    {
+                        var expected = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(516));
+                        Assert.Equal((expected, expected), (a.Result[10], b.Result[10]));
+                    }
                     dispatches++;
                     for (var index = 0; index < a.Result.Length; index++)
                     {
@@ -201,7 +206,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             Vop2(24, "VMulU32U24", 5, Operand(7), Gen5Operand.Vector(0)),
         };
         uint pc = 32;
-        // Every stored register starts known: D16 reads keep the other half, and v18/v22/v23 are not read into.
+        // Every stored register starts known: D16 reads keep the other half, and v22/v23 are not read into.
         for (uint register = 8; register < 48; register++, pc += 8)
         {
             instructions.Add(MoveVector(pc, register, HiPreset));
@@ -224,6 +229,11 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             instructions.Add(BufferAccess(pc, opcode, 20, dwords: dwords, vectorData: data, offsetEnabled: true, vectorAddress: 5));
             pc += 8;
         }
+
+        // Z of a 32_32_32_32 element at -4 starts at byte 4.
+        instructions.Add(MoveVector(pc, 7, 0xFFFF_FFFCu));
+        instructions.Add(BufferAccess(pc + 8, "BufferLoadFormatX", 20, vectorData: 18, offsetEnabled: true, vectorAddress: 7));
+        pc += 16;
 
         // Raw scalar reads: eight dwords through the V# and eight from the V#'s address + 16, moved to v31..v46.
         instructions.Add(ScalarBufferLoad(pc, 20, 32, count: 8));

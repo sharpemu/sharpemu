@@ -4932,8 +4932,8 @@ public static partial class Gen5SpirvTranslator
             for (uint index = 0; index < control.DwordCount; index++)
             {
                 var value = _request.Bindings.UsesTableBlock && control.DwordCount > 1
-                    ? LoadTableBufferDword(bindingIndex, dwordAddress, index, control.Glc)
-                    : LoadBufferWord(bindingIndex, IAdd(dwordAddress, UInt(index)), control.Glc);
+                    ? LoadTableBufferDword(bindingIndex, dwordAddress, index)
+                    : LoadBufferWord(bindingIndex, IAdd(dwordAddress, UInt(index)));
                 StoreV(control.VectorData + index, value);
             }
 
@@ -5423,19 +5423,11 @@ public static partial class Gen5SpirvTranslator
                 return (SpliceUnalignedWord(address, Word(address), Word(IAdd(address, UInt(4)))), inside);
             }
 
-            return splitDescriptorFormat
-                ? DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: true, Fetch)
-                : ElementDeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, componentCount);
-        }
+            if (splitDescriptorFormat)
+            {
+                return DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: true, Fetch);
+            }
 
-        // A formatted device-buffer load: the element's dwords are read once, as one range.
-        private uint[] ElementDeviceBufferFormatLoadValues(
-            uint baseAddress,
-            uint size,
-            uint byteAddress,
-            uint descriptorWord3,
-            uint componentCount)
-        {
             if (_module.TryGetConstantValue(descriptorWord3, out _))
             {
                 return DecodeTypedElement(ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3),
@@ -5457,11 +5449,13 @@ public static partial class Gen5SpirvTranslator
                     words[0], words[1], words[2], words[3], words[4], byteAddress, size, descriptorWord3, UInt(componentCount));
             }
 
-            var values = new uint[componentCount];
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, decoded, destination);
-            }
+            return ExtractFormatComponents(decoded, componentCount);
+        }
+
+        private uint[] ExtractFormatComponents(uint vector, uint count)
+        {
+            var values = new uint[count];
+            for (uint i = 0; i < count; i++) values[i] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, i);
             return values;
         }
 
@@ -5526,12 +5520,7 @@ public static partial class Gen5SpirvTranslator
             var value = words[0];
             for (var candidate = 1; candidate < words.Length; candidate++)
             {
-                value = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, index, UInt((uint)candidate)),
-                    words[candidate],
-                    value);
+                value = SelectU(Equal(index, (uint)candidate), words[candidate], value);
             }
 
             return value;
@@ -5543,7 +5532,7 @@ public static partial class Gen5SpirvTranslator
         private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
             uint componentCount)
         {
-            if (_request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
+            if (_glcLoad || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
                 _module.TryGetConstantValue(descriptorWord3, out _))
             {
                 return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount);
@@ -5561,13 +5550,7 @@ public static partial class Gen5SpirvTranslator
             }
 
             var vector = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, function, byteAddress, descriptorWord3);
-            var values = new uint[componentCount];
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, destination);
-            }
-
-            return values;
+            return ExtractFormatComponents(vector, componentCount);
         }
 
         private void EmitBoundFormatLoadFunctions()
@@ -5590,14 +5573,12 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
-        // Convert each component with the descriptor's format and swizzle, then store it if requested.
         private uint[] EmitBoundFormatLoadBody(
             int bindingIndex,
             uint byteAddress,
             uint descriptorWord3,
             uint componentCount)
         {
-            uint[] values;
             if (_module.TryGetConstantValue(descriptorWord3, out var descriptor))
             {
                 Gfx10UnifiedFormat.TryDecodeBuffer(descriptor >> 12 & 127, out var data, out var number);
@@ -5609,23 +5590,20 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 var components = LoadKnownElement(bindingIndex, byteAddress, data, number, mask);
-                values = new uint[componentCount];
+                var values = new uint[componentCount];
                 for (var i = 0; i < values.Length; i++)
                 {
                     var selector = Selector(i);
                     values[i] = selector >= 4 ? components[selector - 4] : selector == 1 ? Gfx10FormatOne(UInt(number)) : UInt(0);
                 }
-            }
-            else
-            {
-                values = DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: false, (offset, bytes) =>
-                {
-                    var address = IAdd(byteAddress, offset);
-                    return (LoadUnalignedBufferWord(bindingIndex, address), IsBufferElementInRange(bindingIndex, address, ISubU(bytes, UInt(1))));
-                });
+                return values;
             }
 
-            return values;
+            return DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: false, (offset, bytes) =>
+            {
+                var address = IAdd(byteAddress, offset);
+                return (LoadUnalignedBufferWord(bindingIndex, address), IsBufferElementInRange(bindingIndex, address, ISubU(bytes, UInt(1))));
+            });
         }
 
         // The components a D16 format operation transfers (X to XYZW), or 0 for any other operation.
@@ -5712,7 +5690,7 @@ public static partial class Gen5SpirvTranslator
             var inside = IsBufferWordInRange(binding, IAdd(first, last));
             var origin = _request.Bindings.UsesTableBlock ? TableLoadOrigin(binding, first, inside) : 0;
             uint Word(uint index) => origin != 0
-                ? Load(_uintType, TableWordPointer(origin, index))
+                ? Load(_uintType, TableWordPointer(origin, index), _glcLoad)
                 : LoadBufferWord(binding, IAdd(first, index));
 
             var words = new uint[lastByte / 4 + 1];
@@ -5733,10 +5711,10 @@ public static partial class Gen5SpirvTranslator
             _module.AddInstruction(SpirvOp.Select, _ulongType, inside, TableBufferByteAddress(binding, first), Load(_ulongType, _tableBlock));
 
         // Raw loads can straddle the end of a buffer. Each word selects the buffer or the zero header.
-        private uint LoadTableBufferDword(int binding, uint first, uint index, bool volatileAccess = false)
+        private uint LoadTableBufferDword(int binding, uint first, uint index)
         {
-            var inside = UCmp(SpirvOp.UGreaterThan, TableBufferLength(binding), IAdd(first, UInt(index)));
-            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index)), volatileAccess);
+            var inside = IsBufferWordInRange(binding, IAdd(first, UInt(index)));
+            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index)), _glcLoad);
         }
 
         // Check the first and last dwords of the required range together.
@@ -6485,22 +6463,6 @@ public static partial class Gen5SpirvTranslator
 
         private uint Gfx10FormatOne(uint numberFormat) =>
             SelectU(LogicalOr(Equal(numberFormat, 4), Equal(numberFormat, 5)), UInt(1), UInt(0x3F800000));
-
-        private uint SelectUInt(
-            uint selector,
-            uint expected,
-            uint whenTrue,
-            uint whenFalse) =>
-            _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    selector,
-                    UInt(expected)),
-                whenTrue,
-                whenFalse);
 
         private uint LoadUnalignedBufferWord(int bindingIndex, uint byteAddress, uint byteCount = sizeof(uint))
         {
@@ -10410,14 +10372,14 @@ public static partial class Gen5SpirvTranslator
                 _ => _vec4Type,
             };
 
-        private uint LoadBufferWord(int binding, uint dwordAddress, bool volatileAccess = false)
+        private uint LoadBufferWord(int binding, uint dwordAddress)
         {
             // robustBufferAccess2 reads zero past the view's range, as the selects below do. A view ends on a whole dword
             // (StorageBufferViewRange), so the device bounds the load where ArrayLength does; a length of zero leaves both
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess);
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), _glcLoad);
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10427,7 +10389,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess);
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), _glcLoad);
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
@@ -10486,8 +10448,8 @@ public static partial class Gen5SpirvTranslator
                 },
                 () =>
                 {
-                    StoreV(register, LoadBufferWord(binding, dwordAddress, volatileAccess: true));
-                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1)), volatileAccess: true));
+                    StoreV(register, LoadBufferWord(binding, dwordAddress));
+                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1))));
                 });
         }
 
@@ -10585,12 +10547,10 @@ public static partial class Gen5SpirvTranslator
 
         // The device address of a dword of a table-block buffer.
         private uint TableBufferByteAddress(int binding, uint dwordAddress) =>
-            IAdd64(
-                CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)),
-                ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
+            IAdd64(TableBufferBase(binding), ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
 
         private uint BufferWordPointer(int binding, uint dwordAddress) =>
-            _request.Bindings.UsesTableBlock ? TableBufferWordPointer(binding, dwordAddress) :
+            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress) :
             _module.AddInstruction(
                 SpirvOp.AccessChain,
                 _storageUintPointer,
