@@ -442,8 +442,11 @@ public sealed class ComputeTicketTests
 
     // Guests set a dispatch's user data through register tables as often as through register writes; events and annotation
     // markers change no register.
-    [Fact]
-    public void TheScanFollowsShaderRegisterTablesAndPassesEventsAndMarkers()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void TheScanFollowsShaderRegisterTablesAndPassesEventsAndMarkers(bool pendingCommands, bool pendingTable)
     {
         var (_, tickets) = CreateCache(workers: 0);
         var requested = new List<string>();
@@ -452,6 +455,7 @@ public sealed class ComputeTicketTests
         runner.Host.ComputeTickets = tickets;
         const ulong nopTable = StreamRunner.TableAddress;
         const ulong indirectTable = StreamRunner.TableAddress + 0x100;
+        runner.Host.GpuWrittenCommandData = (address, _) => address == indirectTable ? pendingTable : pendingCommands;
         runner.Host.WriteWords(nopTable, new uint[] { ShaderRegisterOffset.ComputeUserData0, 0x22 });
         runner.Host.WriteWords(indirectTable, new uint[] { ShaderRegisterOffset.ComputeUserData0, 0x33 });
 
@@ -459,12 +463,13 @@ public sealed class ComputeTicketTests
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41),
             StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.ShaderRegisterTable, 1, StreamRunner.Low(nopTable), StreamRunner.High(nopTable)),
             StreamRunner.Packet(PacketOpcode.EventWrite, 0x0E),
+            StreamRunner.Packet(PacketOpcode.SetBase, 1, 0x1000, 0),
             StreamRunner.Packet(PacketOpcode.Nop, 0x6875_06ECu),
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 2, 1, 1, 0x41),
             StreamRunner.Packet(PacketOpcode.SetShaderRegisterIndirect, StreamRunner.Low(indirectTable), StreamRunner.High(indirectTable), 0, 1),
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 3, 1, 1, 0x41));
 
-        Assert.Equal(new[] { "22 2", "33 3" }, requested);
+        Assert.Equal(pendingCommands ? [] : pendingTable ? ["22 2"] : new[] { "22 2", "33 3" }, requested);
         Assert.Equal(0x33u, runner.Interpreter.TypedRegisters.Shader.Compute.UserScalars.ValueSpan(1)[0]);
     }
 

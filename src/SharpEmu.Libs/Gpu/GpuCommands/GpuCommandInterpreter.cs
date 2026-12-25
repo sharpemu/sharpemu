@@ -929,7 +929,7 @@ public sealed partial class GpuCommandInterpreter
 
     // bufferEnd, when nonzero, ends the command buffer the read starts into: the host may bring the rest of it in with this
     // read (ICommandStreamHost.TryReadCommandSpan).
-    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0)
+    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0, bool lookAhead = false)
     {
         if (!_submittedCommands.IsEmpty && address >= _submittedCommandAddress)
         {
@@ -941,6 +941,8 @@ public sealed partial class GpuCommandInterpreter
             }
         }
 
+        // Only the packet being executed should wait for a queued writer.
+        if (lookAhead && _host.HasGpuWrittenCommandData(address, (ulong)destination.Length)) return false;
         var span = CommandSpan(address, bufferEnd);
         return span > (ulong)destination.Length
             ? _host.TryReadCommandSpan(address, destination, span, operand: false)
