@@ -108,15 +108,19 @@ public sealed partial class ShaderResourcePlan
     internal object?[]? SpecializationMemos;
     internal int NextSpecializationMemo;
 
-    internal CompiledResourceEvaluator? CompiledEvaluator
+    // Only whole evaluations count toward compilation. Single values can reuse a compiled plan.
+    internal const int CompileAfterRequests = 64;
+    private int _compileRequests;
+
+    private bool RequestCompiled()
     {
-        get
-        {
-            if (Volatile.Read(ref _compiledEvaluatorState) == 2) return _compiledEvaluator;
-            if (Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
-            return null;
-        }
+        if (Volatile.Read(ref _compiledEvaluatorState) == 2) return true;
+        if (Interlocked.Increment(ref _compileRequests) >= CompileAfterRequests &&
+            Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
+        return false;
     }
+
+    internal CompiledResourceEvaluator? CompiledEvaluator => Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledEvaluator : null;
 
     internal CompiledResourceEvaluator? CompileEvaluatorNow()
     {
@@ -167,34 +171,13 @@ public sealed partial class ShaderResourcePlan
         }
     }
 
-    internal CompiledResourceTransaction? CompiledTransaction
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledTransaction : null;
-        }
-    }
+    internal CompiledResourceTransaction? CompiledTransaction => RequestCompiled() ? _compiledTransaction : null;
 
-    internal CompiledResourceTransaction? CompiledTableTransaction
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledTableTransaction : null;
-        }
-    }
+    internal CompiledResourceTransaction? CompiledTableTransaction => RequestCompiled() ? _compiledTableTransaction : null;
 
     // The compiled form of a branch plan's selected sources (CompiledBranchTransaction); null for other plans and
     // until the SRT compiler has built it.
-    internal CompiledBranchTransaction? CompiledBranches
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledBranches : null;
-        }
-    }
+    internal CompiledBranchTransaction? CompiledBranches => RequestCompiled() ? _compiledBranches : null;
 
     // The handles each memory access reads, after flattened reads were replaced.
     public MemoryAccessBinding?[] Accesses { get; private set; } = [];

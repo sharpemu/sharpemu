@@ -235,7 +235,13 @@ public sealed class CompiledResourceTransactionTests
     public void CacheKeepsFreshDependenciesAndPriorSnapshots()
     {
         var plan = CreatePlan(4, false);
-        plan.CompileEvaluatorNow();
+        var inputs = new Memory().Inputs(true);
+        for (var request = 0; request < ShaderResourcePlan.CompileAfterRequests; request++)
+        {
+            Assert.Null(plan.CompiledEvaluator);
+            Assert.True(ResourceMaterializer.TryEvaluateTable(plan, inputs, out _));
+        }
+        Assert.True(SpinWait.SpinUntil(() => plan.CompiledEvaluator is not null, TimeSpan.FromSeconds(60)));
         Assert.NotNull(plan.CompiledTransaction);
         var cache = new ResourceMaterializationCache();
         var memory = new Memory();
