@@ -375,35 +375,20 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var stores = sequence != 0 ? _commandThread : null;
-            var first = 0;
-            if (!published && !hostWritten && _guestBacking is { } backing && ReferenceEquals(backing, _guestMemory) &&
-                CompareScannedReads(reads, backing, stores, ref first) is { } match)
-            {
-                return match;
-            }
-
             Span<byte> current = stackalloc byte[256];
-            for (var index = first; index < reads.Count; index++)
+            for (var index = 0; index < reads.Count; index++)
             {
-                // Without a new publication or host write, reads on pages with no GPU-write history are skipped below anyway.
-                if (!published && !hostWritten)
-                {
-                    index = reads.SkipUnwrittenPages(_bufferCache.HistoryTracker, index);
-                    if (index == reads.Count) break;
-                }
-
-                var bytes = reads.Bytes(index, out var address);
-                var size = (ulong)bytes.Length;
-                if (published && HasPendingMemoryPublication(address, size))
-                {
-                    return false;
-                }
-
-                if (!(published && _guestPublications.AddedSince(address, size, reads.Publications)) &&
-                    !(hostWritten && hostWrites.WrittenSince(address, size, reads.HostWrites)) &&
-                    !_bufferCache.EverGpuWritten(address, size))
+                var (address, size) = reads.Range(index);
+                var added = published && _guestPublications.AddedSince(address, size, reads.Publications);
+                if (!added && !(hostWritten && hostWrites.WrittenSince(address, size, reads.HostWrites)) &&
+                    !(_bufferCache.GpuRangeChanges.WrittenSince(address, size, reads.Version) && _bufferCache.EverGpuWritten(address, size)))
                 {
                     continue;
+                }
+
+                if (added && HasPendingMemoryPublication(address, size))
+                {
+                    return false;
                 }
 
                 if (_bufferCache.HasGpuDirtyBytes(address, size))
@@ -411,6 +396,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
+                var bytes = reads.Bytes(index, out _);
                 var rented = bytes.Length > current.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
                 try
                 {
@@ -434,43 +420,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return true;
-        }
-
-        // Compares the reads left by the history scan in place under one backing lease, without copying them. Null
-        // when the lease or an address cannot be resolved: the caller then repeats the ordinary walk.
-        private bool? CompareScannedReads(ResolveReadLog reads, IGuestBackedSpace backing, CommandThread? stores, ref int index)
-        {
-            var tracker = _bufferCache.HistoryTracker;
-            index = reads.SkipUnwrittenPages(tracker, 0);
-            if (index == reads.Count) return true;
-            if (!backing.TryEnterBackingAliasAccess(out var lease)) return null;
-            try
-            {
-                do
-                {
-                    var bytes = reads.Bytes(index, out var address);
-                    var size = (ulong)bytes.Length;
-                    if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
-                        size > TrackerLayout.SpaceBytes - address) return null;
-                    // The scan stops at a single-page read only when its page has a GPU write; a read that crosses
-                    // pages stops before that test and still needs it.
-                    if (address % TrackerLayout.PageBytes + size <= TrackerLayout.PageBytes ||
-                        _bufferCache.EverGpuWritten(address, size))
-                    {
-                        if (_bufferCache.HasGpuDirtyBytes(address, size)) return false;
-                        if (stores is not null && stores.HasPendingStores(address, size)) return null;
-                        if (!backing.TryResolveBackingAlias(address, size, out var alias) || alias == 0) return null;
-                        if (!new ReadOnlySpan<byte>((void*)alias, bytes.Length).SequenceEqual(bytes)) return false;
-                    }
-
-                    index = reads.SkipUnwrittenPages(tracker, index + 1);
-                } while (index < reads.Count);
-                return true;
-            }
-            finally
-            {
-                backing.ExitBackingAliasAccess(lease);
-            }
         }
 
         SharpEmu.Libs.Gpu.Pipelines.ComputeTickets? ICommandStreamHost.ComputeTickets => _translation.ComputeTicketPool;

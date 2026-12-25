@@ -397,11 +397,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public long? CleanBufferEpoch;
         public bool Graphics;
         public RecordedBufferReadPlan? BufferReadPlan;
+        // The oldest versions the guest reads of the items began at, and the pieces of guest memory they touch.
         public long? ReadsVersion;
         public long ReadPublications;
         public long ReadHostWrites;
         public long ReadFrontendVersion;
-        public bool MixedReadsVersions;
+        public readonly HashSet<ulong> ReadPieces = [];
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorUses = new();
         // Native color clears the worker passed because only their registration was not current; the join applies them.
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorEntries = new();
@@ -524,7 +525,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ReadPublications = 0;
             ReadHostWrites = 0;
             ReadFrontendVersion = 0;
-            MixedReadsVersions = false;
+            ReadPieces.Clear();
             NativeColorUses.Clear();
             NativeColorEntries.Clear();
             DccRedescriptions.Clear();
@@ -1292,10 +1293,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            if (!requests.MixedReadsVersions && (requests.ReadsVersion is not { } version ||
-                (version == _bufferCache.GpuModifiedVersion && requests.ReadPublications == _guestPublications.Ordinal &&
-                 requests.ReadHostWrites == _bufferCache.HostWrites.Ordinal &&
-                 requests.ReadFrontendVersion == _translation.KnownFrontendImageVersion)))
+            if (requests.ReadsVersion is not { } version ||
+                (requests.ReadFrontendVersion == _translation.KnownFrontendImageVersion && ReadsUntouched(requests, version)))
             {
                 _validateDeferredSkipped.Increment();
             }
@@ -1579,6 +1578,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
+            return true;
+        }
+
+        // Whether nothing changed hands and nothing was queued since where any item read, so that no item has to be looked at.
+        private bool ReadsUntouched(SliceRequests requests, long version)
+        {
+            var published = requests.ReadPublications != _guestPublications.Ordinal;
+            var (gpuChanges, hostWrites) = (_bufferCache.GpuRangeChanges, _bufferCache.HostWrites);
+            if (!published && version == gpuChanges.Ordinal && requests.ReadHostWrites == hostWrites.Ordinal) return true;
+            const int shift = HostWriteStamps.GranuleShift;
+            foreach (var piece in requests.ReadPieces)
+                if (gpuChanges.WrittenSince(piece << shift, 1 << shift, version) || hostWrites.WrittenSince(piece << shift, 1 << shift, requests.ReadHostWrites) ||
+                    (published && _guestPublications.AddedSince(piece << shift, 1 << shift, requests.ReadPublications))) return false;
             return true;
         }
 
@@ -2131,18 +2143,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (requests.ReadsVersion is not { } version)
-            {
-                requests.ReadsVersion = reads.Version;
-                requests.ReadPublications = reads.Publications;
-                requests.ReadHostWrites = reads.HostWrites;
-                requests.ReadFrontendVersion = frontendVersion;
-            }
-            else if (version != reads.Version || requests.ReadPublications != reads.Publications || requests.ReadHostWrites != reads.HostWrites ||
-                     requests.ReadFrontendVersion != frontendVersion)
-            {
-                requests.MixedReadsVersions = true;
-            }
+            reads.CollectPieces(requests.ReadPieces);
+            var first = requests.ReadsVersion is null;
+            requests.ReadsVersion = Math.Min(requests.ReadsVersion ?? reads.Version, reads.Version);
+            requests.ReadPublications = first ? reads.Publications : Math.Min(requests.ReadPublications, reads.Publications);
+            requests.ReadHostWrites = first ? reads.HostWrites : Math.Min(requests.ReadHostWrites, reads.HostWrites);
+            requests.ReadFrontendVersion = first ? frontendVersion : Math.Min(requests.ReadFrontendVersion, frontendVersion);
         }
 
         internal bool WaitForWork(SemaphoreSlim available)

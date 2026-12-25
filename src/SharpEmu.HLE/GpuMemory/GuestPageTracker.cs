@@ -318,11 +318,6 @@ public sealed partial class GuestPageTracker
         return false;
     }
 
-    // The one bit MayHaveGpuWrittenPages tests for a range inside this page.
-    internal bool MayHaveGpuWrittenPage(ulong page) =>
-        Volatile.Read(ref _regions[page / TrackerLayout.PagesPerBlock]) is { } region &&
-        region.WasGpuWrittenPage((int)(page % TrackerLayout.PagesPerBlock));
-
     public bool IsGpuOwned(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))

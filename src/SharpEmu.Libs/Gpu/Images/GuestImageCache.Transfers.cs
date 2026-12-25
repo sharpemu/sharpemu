@@ -1112,8 +1112,7 @@ public sealed unsafe partial class GuestImageCache
 
             // A clean resolve page checks host writes even when the buffer has no GPU write history.
             _bufferCache.HostWrites.Note(range.Address, range.Size);
-            // A buffer over the range holds what the memory was before.
-            ((HLE.GpuMemory.IGuestBufferStore)_bufferCache).MarkCpuWriteLanded(range.Address, range.Size);
+            _bufferCache.NoteImageBytesLanded(range.Address, range.Size);
             if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-published", range.Address, range.Size, "completion-callback=true");
         });
         // Completion actions wait for the priority readback before freeing spill buffers.

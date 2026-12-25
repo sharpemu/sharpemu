@@ -5,13 +5,15 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 
 public sealed class HostWriteStamps
 {
-    private const int GranuleShift = 16;
-    private const int SlotBits = 12;
-    private const ulong MaxGranulesPerRange = 256;
+    internal const int GranuleShift = 14;
+    private const int BlockShift = 20;
+    private const ulong MaxGranulesPerRange = 1024;
 
-    private readonly long[] _granules = new long[1 << SlotBits];
+    // Granules far apart share a slot, which only costs a needless look.
+    private readonly long[] _granules = new long[1 << 16];
+    // The blocks of ranges wider than one.
+    private readonly long[] _blocks = new long[1 << 12];
     private long _ordinal;
-    private long _everything;
 
     public long Ordinal => Volatile.Read(ref _ordinal);
 
@@ -23,17 +25,12 @@ public sealed class HostWriteStamps
         }
 
         var ordinal = Interlocked.Increment(ref _ordinal);
-        var first = address >> GranuleShift;
-        var last = (address + size - 1) >> GranuleShift;
-        if (last < first || last - first >= MaxGranulesPerRange)
+        var (slots, shift) = size <= 1UL << BlockShift ? (_granules, GranuleShift) : (_blocks, BlockShift);
+        var first = address >> shift;
+        var count = Math.Min(((address + size - 1) >> shift) - first + 1, (ulong)slots.Length);
+        for (var index = 0UL; index < count; index++)
         {
-            RaiseTo(ref _everything, ordinal);
-            return;
-        }
-
-        for (var granule = first; granule <= last; granule++)
-        {
-            RaiseTo(ref _granules[Slot(granule)], ordinal);
+            RaiseTo(ref Slot(slots, first + index), ordinal);
         }
     }
 
@@ -44,11 +41,6 @@ public sealed class HostWriteStamps
             return false;
         }
 
-        if (Volatile.Read(ref _everything) > ordinal)
-        {
-            return true;
-        }
-
         var first = address >> GranuleShift;
         var last = (address + size - 1) >> GranuleShift;
         if (last < first || last - first >= MaxGranulesPerRange)
@@ -58,7 +50,8 @@ public sealed class HostWriteStamps
 
         for (var granule = first; granule <= last; granule++)
         {
-            if (Volatile.Read(ref _granules[Slot(granule)]) > ordinal)
+            if (Volatile.Read(ref Slot(_granules, granule)) > ordinal ||
+                Volatile.Read(ref Slot(_blocks, granule >> (BlockShift - GranuleShift))) > ordinal)
             {
                 return true;
             }
@@ -67,7 +60,7 @@ public sealed class HostWriteStamps
         return false;
     }
 
-    private static int Slot(ulong granule) => (int)(granule & ((1UL << SlotBits) - 1));
+    private static ref long Slot(long[] slots, ulong index) => ref slots[index & (ulong)(slots.Length - 1)];
 
     private static void RaiseTo(ref long target, long value)
     {

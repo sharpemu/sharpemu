@@ -663,7 +663,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void JoinSkipsDeferredValidationOnlyWhenEveryDrawReadUnderTheCurrentVersion()
+    public void JoinLooksAtTheDrawsOnlyWhenSomethingTouchedWhatTheyRead()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -689,22 +689,29 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 2, skipped.Total);
 
+            // A draw began to read before the GPU took over the buffer: only reads near it are looked at.
             requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)(harness.Cache.GpuModifiedVersion - 1));
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
+            var pieces = (HashSet<ulong>)requestsType.GetField("ReadPieces")!.GetValue(requests)!;
+            pieces.Add((address + 0x8000) >> HostWriteStamps.GranuleShift);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 3, skipped.Total);
+            pieces.Add(address >> HostWriteStamps.GranuleShift);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(before + 3, skipped.Total);
 
+            // The same for bytes the host wrote.
+            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
             harness.Cache.HostWrites.Note(address + 0x100, 4);
-            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 3, skipped.Total);
+            pieces.Remove(address >> HostWriteStamps.GranuleShift);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(before + 4, skipped.Total);
 
-            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, harness.Cache.HostWrites.Ordinal);
-            requestsType.GetField("MixedReadsVersions")!.SetValue(requests, true);
+            // Words queued for guest memory after the reads began.
+            presenter.GetField<PendingGuestPublications>("_guestPublications").Add(0, address + 0x8000, 4);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 4, skipped.Total);
         });
         harness.Shutdown();
     }
@@ -1393,6 +1400,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(harness.Memory.TryWrite(address, bytes));
         var reads = new SharpEmu.Libs.Gpu.GpuCommands.ResolveReadLog { Publications = -1 };
         reads.Add(address, bytes);
+        var ranges = new[] { 0x4000UL, 2UL << 20 }.Select(size => (harness.MapBacked(size, ImageCacheTestSupport.ReadWrite), size)).ToArray();
         var host = (SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)presenter.Instance;
         presenter.Run(() =>
         {
@@ -1416,13 +1424,21 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             foreach (var word in new[] { written - 2, address, written }) log.Add(word, 0u);
             host.EndWorkerResolve();
             log.Version = -1;
-            Assert.Equal(90, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 0));
-            Assert.Equal(92, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 91));
             Assert.False(host.ValidateWorkerReads(log));
             Assert.True(harness.Cache.TryWriteOverGpuBytes(written, new byte[4]));
             Assert.True(host.ValidateWorkerReads(log));
             harness.Write(written, BitConverter.GetBytes(0x10000u));
             Assert.False(host.ValidateWorkerReads(log));
+
+            foreach (var (taken, size) in ranges)
+            {
+                host.BeginWorkerResolve(1, log = new ResolveReadLog());
+                log.Add(taken + size - 4, 0u);
+                host.EndWorkerResolve();
+                Assert.True(host.ValidateWorkerReads(log));
+                _ = harness.Cache.ObtainBuffer(taken, size, isWritten: true, allowStream: false);
+                Assert.False(host.ValidateWorkerReads(log));
+            }
         });
         harness.Shutdown();
     }

@@ -79,7 +79,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             cache._gpuModifiedGate.ExitWriteLock();
         }
     }
-    private long _gpuModifiedVersion;
     private readonly GuestPageTracker _tracker;
     private readonly GuestWriteReservations _managedWrites;
     private readonly TransferRing _stageCapacity;
@@ -679,8 +678,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 readback.Complete(ticket, abandon ? null : (piece, bytes) =>
                 {
                     var merge = pages[piece];
-                    if (ReferenceEquals(FindOwner(merge.Page, StoreDiffUploads.PageBytes), merge.Buffer))
-                        _storeDiff.MergeShaderBytes(merge.Page, merge.Begin, bytes, _backing.TryWriteBacking);
+                    if (!ReferenceEquals(FindOwner(merge.Page, StoreDiffUploads.PageBytes), merge.Buffer)) return;
+                    _storeDiff.MergeShaderBytes(merge.Page, merge.Begin, bytes, _backing.TryWriteBacking);
+                    BumpGpuModifiedVersion(merge.Page, StoreDiffUploads.PageBytes);
                 });
                 foreach (var merge in pages)
                     merge.Buffer.ReleaseForeignRead();
@@ -1629,7 +1629,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
     internal GuestPageTracker HistoryTracker => _tracker;
 
-    public long GpuModifiedVersion => Volatile.Read(ref _gpuModifiedVersion);
+    public long GpuModifiedVersion => GpuRangeChanges.Ordinal;
 
     public HostWriteStamps HostWrites { get; } = new();
 
@@ -1638,11 +1638,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // The changes of the GPU-modified ranges, by where they happened.
     internal HostWriteStamps GpuRangeChanges { get; } = new();
 
+    // The range changed hands between the GPU and guest memory, or bytes of the GPU landed in it.
     private void BumpGpuModifiedVersion(ulong address, ulong size)
     {
         GpuRangeChanges.Note(address, size);
-        Interlocked.Increment(ref _gpuModifiedVersion);
         Interlocked.Increment(ref _gpuVersionBumps);
+    }
+
+    // Bytes of a GPU image landed in guest memory. A buffer over the range holds what the memory was before.
+    internal void NoteImageBytesLanded(ulong address, ulong size)
+    {
+        ((IGuestBufferStore)this).MarkCpuWriteLanded(address, size);
+        BumpGpuModifiedVersion(address, size);
     }
 
     public static long TakeGpuVersionBumps() => Interlocked.Exchange(ref _gpuVersionBumps, 0);
