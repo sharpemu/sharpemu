@@ -747,7 +747,7 @@ public static partial class AmprExports
         SplitAmmMappingAtLocked(end);
         var segments = new List<(ulong Start, ulong Length, bool Backed)>();
         var cursor = command.Address;
-        var index = FirstAmmMappingAtOrAfterLocked(command.Address);
+        var index = FirstAmmRunEndingAfterLocked(command.Address);
         ulong unbacked = 0;
         while (cursor < end)
         {
@@ -899,7 +899,7 @@ public static partial class AmprExports
         var groupStart = 0UL;
         var groupLength = 0UL;
         var groupHost = 0;
-        for (var index = FirstAmmMappingAtOrAfterLocked(address); index < _ammMappings.Count && _ammMappings[index].Address < end; index++)
+        for (var index = FirstAmmRunEndingAfterLocked(address); index < _ammMappings.Count && _ammMappings[index].Address < end; index++)
         {
             var mapping = _ammMappings[index];
             var updated = (mapping.Protection & ~mask) | (protection & mask);
@@ -966,7 +966,7 @@ public static partial class AmprExports
                 return result;
             }
 
-            InsertAmmMappingLocked(new AmmMapping(address, run.Length, run.Offset, run.Auto, protection, run.Type));
+            _ammMappings.Insert(FirstAmmRunEndingAfterLocked(address), new AmmMapping(address, run.Length, run.Offset, run.Auto, protection, run.Type));
             address += run.Length;
         }
 
@@ -984,8 +984,8 @@ public static partial class AmprExports
         }
 
         var end = address + size;
-        var first = _ammMappings.FindIndex(mapping => mapping.Address + mapping.Length > address);
-        if (first < 0 || _ammMappings[first].Address >= end)
+        var first = FirstAmmRunEndingAfterLocked(address);
+        if (first == _ammMappings.Count || _ammMappings[first].Address >= end)
         {
             return 0;
         }
@@ -1000,7 +1000,7 @@ public static partial class AmprExports
 
         SplitAmmMappingAtLocked(address);
         SplitAmmMappingAtLocked(end);
-        first = FirstAmmMappingAtOrAfterLocked(address);
+        first = FirstAmmRunEndingAfterLocked(address);
         while (first < _ammMappings.Count && _ammMappings[first].Address < end)
         {
             var mapping = _ammMappings[first];
@@ -1011,20 +1011,11 @@ public static partial class AmprExports
         return 0;
     }
 
-    private static void InsertAmmMappingLocked(AmmMapping mapping) =>
-        _ammMappings.Insert(FirstAmmMappingAtOrAfterLocked(mapping.Address), mapping);
-
-    private static int FirstAmmMappingAtOrAfterLocked(ulong address)
-    {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address >= address);
-        return index < 0 ? _ammMappings.Count : index;
-    }
-
     // Splits the mapping that spans the address in two there.
     private static void SplitAmmMappingAtLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address < address && address < mapping.Address + mapping.Length);
-        if (index < 0)
+        var index = FirstAmmRunEndingAfterLocked(address);
+        if (index == _ammMappings.Count || _ammMappings[index].Address >= address)
         {
             return;
         }
@@ -1048,7 +1039,7 @@ public static partial class AmprExports
         SplitAmmMappingAtLocked(end);
         runs = [];
         var cursor = address;
-        for (var index = FirstAmmMappingAtOrAfterLocked(address); cursor < end; index++)
+        for (var index = FirstAmmRunEndingAfterLocked(address); cursor < end; index++)
         {
             if (index >= _ammMappings.Count || _ammMappings[index].Address != cursor)
             {
