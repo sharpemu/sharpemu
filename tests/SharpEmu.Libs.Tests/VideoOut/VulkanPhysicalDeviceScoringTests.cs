@@ -57,6 +57,18 @@ public sealed class VulkanPhysicalDeviceScoringTests
         Assert.Equal(-1000, VulkanVideoPresenter.ScorePhysicalDevice(properties, "Radeon Graphics", "nvidia"));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void QuadGradientsInComputeNeedALowerLevelBound(bool resourceMinLod)
+    {
+        var subgroup = new PhysicalDeviceSubgroupProperties
+        {
+            SupportedOperations = SubgroupFeatureFlags.QuadBit, SupportedStages = ShaderStageFlags.ComputeBit,
+        };
+        Assert.Equal(resourceMinLod, VulkanVideoPresenter.ComputeSubgroupQuadFor(subgroup, new() { ShaderResourceMinLod = resourceMinLod }));
+    }
+
     [Fact]
     public void AmdIntegratedGpuIsLastResortOnWindows()
     {

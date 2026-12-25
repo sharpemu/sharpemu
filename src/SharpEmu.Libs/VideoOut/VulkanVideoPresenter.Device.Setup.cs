@@ -832,6 +832,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             _fragmentSubgroupQuad = (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&
                 (subgroup.SupportedStages & ShaderStageFlags.FragmentBit) != 0;
+            _computeSubgroupQuad = ComputeSubgroupQuadFor(subgroup, _vk.GetPhysicalDeviceFeatures(_physicalDevice));
             SetNativeSubgroupCapabilities(subgroup.SubgroupSize, subgroup.SupportedStages);
             SetMipStatisticsCapabilities(true, subgroup.SupportedOperations, subgroup.SupportedStages);
             _fixedComputeSubgroup32 = subgroup.SubgroupSize == RdnaSubgroupSize &&

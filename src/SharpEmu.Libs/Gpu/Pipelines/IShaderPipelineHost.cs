@@ -138,6 +138,9 @@ internal interface IShaderPipelineHost
     // The device was created with VK_KHR_shader_fma shaderFmaFloat16 (ShaderCompileRequest.SupportsFmaFloat16).
     bool SupportsFmaFloat16 => false;
 
+    // Subgroup quad operations in compute programs (ShaderCompileRequest.ComputeSubgroupQuad).
+    bool ComputeSubgroupQuad => false;
+
     // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
     bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;

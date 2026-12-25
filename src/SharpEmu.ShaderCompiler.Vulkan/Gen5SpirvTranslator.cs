@@ -7434,6 +7434,18 @@ public static partial class Gen5SpirvTranslator
                     addressCursor,
                     coordinateComponentCount,
                     resource.Cube);
+                if (UseComputeQuad && !hasGradients && !hasZeroLod && !hasLod)
+                {
+                    (gradientX, gradientY) = ComputeQuadGradients(SpatialCoordinates(resource, coordinates), spatialComponentCount, lodOrBias);
+                    hasGradients = true;
+                }
+                else if (_stage == Gen5SpirvStage.Compute && !hasGradients && !hasZeroLod && !hasLod &&
+                    Interlocked.Exchange(ref _levelZeroReported, 1) == 0)
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] The quads of a compute program cannot be read here, so its samples without a level take level 0: shader=0x{_request.Hash:X16}");
+                }
+
                 // Non-pixel samples require explicit derivatives or a level of detail.
                 // Use level zero when the instruction supplies neither.
                 var explicitLod = hasGradients || hasZeroLod || hasLod ||
@@ -11767,6 +11779,8 @@ public static partial class Gen5SpirvTranslator
              _waveLowering is EmulatedWave64Lowering { NeedsBarrierParticipants: true } or HalfWave64Lowering { Cooperates: true } ||
              UsesSubgroupShuffle() ||
              UsesSubgroupBroadcast() ||
+             (UseComputeQuad && _request.Program.Instructions.Any(static instruction =>
+                 instruction.Opcode.StartsWith("ImageSample", StringComparison.Ordinal))) ||
              UsesWaveControl() ||
              // These need the invocation's lane in the guest wave. V_WRITELANE picks its lane by it: without the lane
              // inputs every invocation is lane 0, and a write to any other lane was dropped.

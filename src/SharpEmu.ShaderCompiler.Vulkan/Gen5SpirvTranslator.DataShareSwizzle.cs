@@ -5,12 +5,39 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
+    private static int _levelZeroReported;
+
     private sealed partial class CompilationContext
     {
         private uint _quadInvocationInput;
 
         // A quad is the same four pixels in every subgroup size, so it needs no subgroup that stands for a guest wave.
         private bool UseFragmentQuad => _stage == Gen5SpirvStage.Pixel && _request.FragmentSubgroupQuad;
+
+        private bool UseComputeQuad => _stage == Gen5SpirvStage.Compute && _request.ComputeSubgroupQuad &&
+            _waveLowering is NativeWave32Lowering or NativeWave64Lowering or HalfWave64Lowering;
+
+        // Compute quads take implicit gradients from the first row and column of four consecutive lanes.
+        private (uint X, uint Y) ComputeQuadGradients(uint coordinates, uint components, uint bias)
+        {
+            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
+            var type = components == 1 ? _floatType : _module.TypeVector(_floatType, components);
+            uint At(uint lane) => _module.AddInstruction(SpirvOp.GroupNonUniformQuadBroadcast, type, UInt(3), coordinates, UInt(lane));
+            var origin = At(0);
+            var scale = bias == 0 ? 0 : Ext(29, _floatType, bias); // Exp2
+            if (scale != 0 && components != 1)
+            {
+                scale = _module.AddInstruction(SpirvOp.CompositeConstruct, type, [.. Enumerable.Repeat(scale, (int)components)]);
+            }
+
+            uint Toward(uint lane)
+            {
+                var difference = _module.AddInstruction(SpirvOp.FSub, type, At(lane), origin);
+                return scale == 0 ? difference : _module.AddInstruction(SpirvOp.FMul, type, difference, scale);
+            }
+
+            return (Toward(1), Toward(2));
+        }
 
         private uint FragmentQuadLane()
         {

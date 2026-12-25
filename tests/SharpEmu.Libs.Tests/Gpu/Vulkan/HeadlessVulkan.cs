@@ -66,6 +66,19 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             return subgroup.SubgroupSize;
         }
     }
+
+    // As on the presenter's device (ShaderCompileRequest.ComputeSubgroupQuad).
+    public bool ComputeSubgroupQuad
+    {
+        get
+        {
+            var subgroup = new PhysicalDeviceSubgroupProperties { SType = StructureType.PhysicalDeviceSubgroupProperties };
+            var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &subgroup };
+            Vk.GetPhysicalDeviceProperties2(Physical, &properties);
+            return SharpEmu.Libs.VideoOut.VulkanVideoPresenter.ComputeSubgroupQuadFor(subgroup, Vk.GetPhysicalDeviceFeatures(Physical));
+        }
+    }
+
     public bool SupportsImageInt64Atomics { get; private init; }
     public bool SupportsBufferInt64Atomics { get; private init; }
 

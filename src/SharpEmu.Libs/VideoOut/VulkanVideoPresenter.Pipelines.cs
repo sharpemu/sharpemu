@@ -196,6 +196,7 @@ internal static unsafe partial class VulkanVideoPresenter
             : 0u;
 
         private bool _fragmentSubgroupQuad;
+        private bool _computeSubgroupQuad;
 
         bool IShaderPipelineHost.FragmentSubgroupQuad => _fragmentSubgroupQuad;
         bool IShaderPipelineHost.GraphicsSubgroupOperationsEnabled => GraphicsSubgroupOperationsEnabled;
@@ -210,6 +211,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
         bool IShaderPipelineHost.SupportsFmaFloat16 => _supportsFmaFloat16;
+        bool IShaderPipelineHost.ComputeSubgroupQuad => _computeSubgroupQuad;
         bool IShaderPipelineHost.SubgroupVotesAsBallots => _subgroupVotesAsBallots;
 
         private bool _subgroupVotesAsBallots;

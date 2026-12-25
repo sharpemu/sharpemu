@@ -151,7 +151,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint[] registers, uint threadCount, bool imageInt64Atomics = false,
             Func<ResourceSpecialization, ResourceSpecialization>? specialize = null, ImageTestHarness? harness = null,
-            StableImageDescriptorLimits imageLimits = default)
+            StableImageDescriptorLimits imageLimits = default, bool computeQuad = false)
         {
             Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64, stableImageLimits: imageLimits);
             var snapshot = new ResourceSnapshot();
@@ -169,6 +169,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             Request = new ShaderCompileRequest(Plan, Resources, layout)
             {
                 LocalSizeX = threadCount, ThreadCountX = threadCount, SupportsImageInt64Atomics = imageInt64Atomics,
+                ComputeSubgroupQuad = computeQuad,
             };
             Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request, out var shader, out var error), error);
             _ownsHarness = harness is null;
@@ -1490,6 +1491,60 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         Assert.Equal(7u, image.Description.Resources.Levels);
         for (var i = 0; i < cases.Length; i++)
             Assert.Equal((float)cases[i].Expected, BitConverter.UInt32BitsToSingle(run.ResultWord(i)));
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    // Lane n samples n steps to the right, so the second lane is one step away from the first and the third is two: a quad
+    // twice as wide as the step. Each level holds its own number.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ComputeSamplesTakeTheirLevelFromFourNeighbouringLanes(bool quads)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan) || (quads && !vulkan.ComputeSubgroupQuad)) return;
+        var cases = new (string Opcode, float Texels, uint Expected)[]
+            { ("ImageSample", 0.5f, 0), ("ImageSample", 2, 2), ("ImageSampleB", 2, 3), ("ImageSampleLz", 2, 0) };
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 64, 64, lastLevel: 6, maxMip: 6);
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        void Add(Func<uint, Gen5ShaderInstruction> instruction)
+        {
+            code.Add(instruction(pc));
+            pc += 8;
+        }
+
+        for (uint i = 0; i < 8; i++) Add(at => MoveScalar(at, FirstImageRegister + i, words[i]));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        Add(at => Vop2(at, "VMulU32U24", 8, Operand(16), Gen5Operand.Vector(0)));
+        Add(at => Vop1(at, "VCvtF32U32", 9, Gen5Operand.Vector(0)));
+        for (var i = 0; i < cases.Length; i++)
+        {
+            var (opcode, texels, _) = cases[i];
+            var x = opcode == "ImageSampleB" ? 11u : 10u;
+            Add(at => MoveVector(at, 10, BitConverter.SingleToUInt32Bits(1))); // the bias, or replaced by x
+            Add(at => Vop2(at, "VMulF32", x, Operand(BitConverter.SingleToUInt32Bits(texels / 64)), Gen5Operand.Vector(9)));
+            Add(at => MoveVector(at, x + 1, 0));
+            Add(at => Image(at, opcode, FirstImageRegister, SamplerRegister, dmask: 1, vectorAddress: 10));
+            Add(at => BufferAccess(at, "BufferStoreDword", ResultRegister, i * 4, offsetEnabled: true, vectorAddress: 8));
+        }
+
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan, Program([.. code]), UserData(), 4, computeQuad: quads);
+        var request = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        var image = run.Harness.CreateImage(request.Description);
+        var copies = ImageTestHarness.WholeImageCopies(image.Description, 0);
+        var texelsByLevel = new float[ImageTestHarness.WholeImageBytes(image.Description) / 4];
+        foreach (var copy in copies)
+            Array.Fill(texelsByLevel, (float)copy.ImageSubresource.MipLevel, (int)copy.BufferOffset / 4,
+                (int)(copy.ImageExtent.Width * copy.ImageExtent.Height));
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texelsByLevel), copies);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] =
+            [new() { ImageView = image.GetOrCreateView(request.View), ImageLayout = ImageLayout.General }] };
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest, maxLod: 6)]),
+            cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
+        for (var word = 0; word < 16; word++)
+            Assert.Equal(quads ? (float)cases[word % 4].Expected : 0, BitConverter.UInt32BitsToSingle(run.ResultWord(word)));
         run.Harness.AssertNoValidationMessages();
     }
 
