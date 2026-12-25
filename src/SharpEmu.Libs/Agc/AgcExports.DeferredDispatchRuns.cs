@@ -11,7 +11,7 @@ namespace SharpEmu.Libs.Agc;
 
 public static partial class AgcExports
 {
-    // A direct dispatch the command thread issued to the deferred dispatch workers. It is queued at its stream position at
+    // A dispatch the command thread issued to the deferred dispatch workers. It is queued at its stream position at
     // issue; Done is set when the finalizer, in stream order, found it valid or cancelled it. A cancelled member records
     // nothing: the command thread runs it again after the rollback.
     internal sealed record DeferredDispatch : DeferredWork
@@ -185,9 +185,8 @@ public static partial class AgcExports
             return record;
         }
 
-        // Issues, resolves and finalizes deferred dispatch runs. From the third direct dispatch of one kept compute program
-        // in a row, the command thread copies each dispatch's compute registers and queues it at its stream position; an open
-        // run then takes every deferrable dispatch, whatever its program. Workers rebind and decode the members in any order.
+        // The command thread queues each eligible dispatch with its compute registers at its stream position.
+        // Workers rebind and decode the members in any order.
         // Whichever thread finishes a member finalizes every member that is ready, in stream order, under the finalize lock:
         // it checks the member's reads against the marks of the members before it and publishes the member's own write
         // marks. A shader table the command thread applied during the run is logged; a member found to write one, or a
@@ -203,7 +202,10 @@ public static partial class AgcExports
             internal static readonly bool ChecksOnWorkers = Environment.GetEnvironmentVariable("SHARPEMU_PARALLEL_RUN_VALIDATION") != "0";
 
             private static readonly int RunStart =
-                StartsMixedRuns && int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_RUN_START"), out var start) && start >= 1 ? start : 3;
+                StartsMixedRuns && int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_RUN_START"), out var start) && start >= 1 ? start : 1;
+
+            // Only the command thread finds the exact extent of formatted stores (ShaderPipelineCache.WithPrediction).
+            private static int RunStartOf(KeptComputeProgram kept) => kept.Stores is null ? RunStart : Math.Max(RunStart, 3);
 
             private readonly CommandStreamTranslation _owner;
             private readonly Thread[] _threads;
@@ -258,7 +260,7 @@ public static partial class AgcExports
 
             public bool StopsTicketScan => !_suppressed;
 
-            public DeferredChain Chain => new(_lastKept, _sameCount, _sameCount >= RunStart);
+            public DeferredChain Chain => new(_lastKept, _sameCount, _lastKept is { } last && _sameCount >= RunStartOf(last));
 
             public DeferredChain Extend(DeferredChain chain, object? program, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator) =>
                 RunsNothing(compute, initiator, groupsX, groupsY, groupsZ) ? default : ExtendIndirect(chain, program);
@@ -271,7 +273,7 @@ public static partial class AgcExports
                 }
 
                 var length = StartsMixedRuns || ReferenceEquals(kept, chain.Program) ? chain.Length + 1 : 1;
-                return new DeferredChain(kept, length, length >= RunStart);
+                return new DeferredChain(kept, length, length >= RunStartOf(kept));
             }
 
             private bool RunsNothing(ComputeStageRegisters compute, uint initiator, uint groupsX, uint groupsY, uint groupsZ) =>
@@ -322,12 +324,10 @@ public static partial class AgcExports
                 var kept = _owner._pipelines!.FindDeferrableKept(compute, initiator, gpuThreadCounts);
                 if (kept is null)
                 {
-                    BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(_owner._pipelines.DeferralBlocker(compute, initiator));
                     return DeferredIssue.NotEligible;
                 }
 
-                // An open run takes any deferrable dispatch; only a run's start needs three of one program in a row.
                 var joins = _issued != 0;
                 _chain++;
                 if (StartsMixedRuns)
@@ -721,6 +721,9 @@ public static partial class AgcExports
                     record.GuestSyncs = item.GuestSyncs;
                     RenderExecutor.CollectDispatchWrites(record, item.Marks);
                     item.Record = record;
+                    // Only the command thread can preserve the operand of a dispatch that overwrites its own counts.
+                    if (item.ArgumentWindow is not null && record.IndirectArgumentsAddress != 0 &&
+                        Overlaps(item.Marks, record.IndirectArgumentsAddress, 12)) item.Refused = true;
                     foreach (var read in item.ArgumentReads)
                     {
                         if (read.Invalidated || !Overlaps(item.Marks, read.Address, (uint)read.Size)) continue;

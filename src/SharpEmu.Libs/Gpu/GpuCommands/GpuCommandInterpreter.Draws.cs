@@ -436,6 +436,9 @@ public sealed partial class GpuCommandInterpreter
 
     private const uint DispatchInitiatorUseThreadDimensions = 1u << 5;
 
+    private bool DispatchCountsOnGpu(uint initiator) => _host.ResolvesIndirectDispatchOnGpu &&
+        ((initiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu);
+
     // Group counts written by an earlier shader are only in GPU memory; reading them
     // here waits for the GPU. When the host dispatches indirectly they stay there, and
     // thread counts too when the host converts them to groups on the GPU.
@@ -451,8 +454,7 @@ public sealed partial class GpuCommandInterpreter
         }
         try
         {
-            if (_host.ResolvesIndirectDispatchOnGpu &&
-                ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 || _host.ResolvesIndirectThreadDispatchOnGpu))
+            if (DispatchCountsOnGpu(dispatchInitiator))
             {
                 DispatchDirect(0, 0, 0, dispatchInitiator, argumentsAddress);
                 return;
@@ -700,8 +702,8 @@ public sealed partial class GpuCommandInterpreter
             return false;
         }
 
-        if (!_host.ResolvesIndirectDispatchOnGpu ||
-            ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && !_host.ResolvesIndirectThreadDispatchOnGpu))
+        // The saved counts of a record that is overwritten since are the command thread's.
+        if (!DispatchCountsOnGpu(dispatchInitiator) || IndirectArguments?.HasSaved(argumentsAddress, 12) == true)
         {
             runs.BreakChain();
             return runs.Active && CloseRunInHandler();

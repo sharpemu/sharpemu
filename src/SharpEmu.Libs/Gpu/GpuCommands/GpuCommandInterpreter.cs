@@ -679,17 +679,20 @@ public sealed partial class GpuCommandInterpreter
         _ => false,
     };
 
-    private static bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
+    private bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
         !IsRunPacket(header, payload) || (argumentsHeld && PacketHeader.Opcode(header) == PacketOpcode.EventWrite &&
             (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10);
 
     // The packets a deferred dispatch run may hold: shader register writes in the compute range only (a rollback restores
     // the compute registers), shader register tables (an entry outside the compute range closes the run first), the events
     // that only queue a GPU barrier in stream order or do nothing, inert NOPs and markers but flips, and direct dispatches.
-    private static bool IsRunPacket(uint header, ReadOnlySpan<uint> payload)
+    private bool IsRunPacket(uint header, ReadOnlySpan<uint> payload)
     {
         switch (PacketHeader.Opcode(header))
         {
+            case PacketOpcode.AcquireMemory:
+            case PacketOpcode.Nop when PacketHeader.CustomCode(header) == PacketCustomCode.AcquireMemory:
+                return RunsNativeCommands && !_indirectArguments.HasReads;
             case PacketOpcode.EventWrite:
                 return !payload.IsEmpty && IsRunEvent(payload[0]);
             case PacketOpcode.SetShaderRegister:
@@ -702,13 +705,7 @@ public sealed partial class GpuCommandInterpreter
                 return DeferredIndirectDispatch;
             case PacketOpcode.Nop:
                 var custom = PacketHeader.CustomCode(header);
-                if (custom is PacketCustomCode.ShaderRegisterTable or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker)
-                {
-                    return true;
-                }
-
-                return custom == PacketCustomCode.Zero &&
-                    (payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic || !MarkerHasSideEffect(payload[0] & 0xFFFu));
+                return custom == PacketCustomCode.ShaderRegisterTable || IsInertNop(custom, PacketHeader.Length(header), payload);
             default:
                 return false;
         }

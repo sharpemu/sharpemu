@@ -133,24 +133,41 @@ public sealed class DeferredDispatchRunTests
 
     private static uint[] Dispatch(uint groups) => StreamRunner.Packet(PacketOpcode.DispatchDirect, groups, 1, 1, 0x41);
 
-    [Fact]
-    public void RollbackRunsThePacketsAgainFromThePoisonedMemberWithItsRegisters()
+    [Theory]
+    [InlineData(5)]
+    [InlineData(4)]
+    [InlineData(3)]
+    public void RollbackRunsThePacketsAgainFromThePoisonedMemberWithItsRegisters(int length)
     {
         var runner = new StreamRunner();
         var runs = new FakeRuns(runner.Interpreter) { RewindTo = 1 };
         runner.Host.DispatchRuns = runs;
+        runner.Host.ResolvesIndirectDispatchOnGpu = true;
+        var setBase = StreamRunner.Packet(PacketOpcode.SetBase, 1, 0x4000, 0);
+        setBase[0] |= 2;
+        var nextBase = StreamRunner.Packet(PacketOpcode.SetBase, 1, 0x6000, 0);
+        nextBase[0] |= 2;
+        var first = length switch
+        {
+            3 => StreamRunner.Packet(PacketOpcode.DispatchIndirect, 16, 0x41),
+            4 => StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x4010, 0, 0x41),
+            _ => Dispatch(1),
+        };
 
         runner.Run(
-            UserData(0xA), Dispatch(1),
-            UserData(0xB), Dispatch(2),
-            UserData(0xC), Dispatch(3),
+            setBase, UserData(0xA), first,
+            UserData(0xB), length == 3 ? StreamRunner.Packet(PacketOpcode.DispatchIndirect, 32, 0x41) : Dispatch(2),
+            nextBase, UserData(0xC), Dispatch(3),
             StreamRunner.Packet(PacketOpcode.SetShaderRegister, PixelProgramLow, 0x1234));
 
         // The three members went to the engine; the barrier at the pixel register rolled the run back to member 1, whose
         // packets ran again on the stream with the registers member 0 was issued under.
         Assert.Equal(3, runs.Issued.Count);
+        Assert.Equal(length == 5 ? 0UL : 0x4010UL, runs.IndirectArguments[0]);
         Assert.Equal(new[] { 0xAu, 0xBu, 0xCu }, runs.Issued.Select(static entry => entry.Compute.UserScalars.ValueSpan(1)[0]));
-        Assert.Equal(new[] { "dispatch 0 2 1 1 41", "dispatch 0 3 1 1 41" }, runner.Host.Calls);
+        var second = length == 3 ? "dispatch 0 0 0 0 41 @4020" : "dispatch 0 2 1 1 41";
+        Assert.Equal(new[] { second, "dispatch 0 3 1 1 41" }, runner.Host.Calls);
+        Assert.Equal(0x6000UL, runner.Interpreter.DispatchIndirectArgumentsBase);
         Assert.Equal(0xCu, runner.Interpreter.Registers.Shader[ComputeUserData0]);
         Assert.Equal(0xCu, runner.Interpreter.TypedRegisters.Shader.Compute.UserScalars.ValueSpan(1)[0]);
         Assert.Equal(0x1234u, runner.Interpreter.Registers.Shader[PixelProgramLow]);
@@ -182,6 +199,26 @@ public sealed class DeferredDispatchRunTests
         Assert.False(runs.Active);
     }
 
+    // A dispatch that writes the record it fetched leaves the counts of before to the next fetch, and only the command thread has them.
+    [Fact]
+    public void ADispatchWithSavedCountsStaysOnTheCommandThread()
+    {
+        const ulong record = StreamRunner.DataAddress;
+        var runner = new StreamRunner();
+        runner.Host.ArgumentWrites = new();
+        runner.Host.ResolvesIndirectDispatchOnGpu = true;
+        runner.Host.WriteWords(record, [72, 1, 1]);
+        var runs = new FakeRuns(runner.Interpreter) { OpensAt = 2 };
+        runner.Host.DispatchRuns = runs;
+        runner.Host.OnDispatch = () => runner.Interpreter.IndirectArguments!.BeforeShaderWrite(record, 12);
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0, 0x41);
+
+        runner.Run(DispatchBase(record), dispatch, dispatch);
+
+        Assert.Empty(runs.Issued);
+        Assert.Equal(2, runner.Host.Calls.Count);
+    }
+
     [Fact]
     public void RunCloseAtTheBufferEndKeepsEveryMember()
     {
@@ -196,6 +233,12 @@ public sealed class DeferredDispatchRunTests
         Assert.Equal(1, runs.Barriers);
         Assert.False(runs.Active);
         Assert.Equal(0xBu, runner.Interpreter.Registers.Shader[ComputeUserData0]);
+
+        var wait = StreamRunner.Packet(PacketOpcode.Nop, new uint[16]);
+        wait[1] = SharpEmu.Libs.VideoOut.VideoOutExports.WaitFlipPadMagic;
+        wait[2] = 0x5A5A;
+        runner.Run(Dispatch(1), wait, Dispatch(2));
+        Assert.Equal(3, runs.Barriers); // The wait and the second buffer end each close a run.
     }
 
     [Fact]
@@ -205,11 +248,13 @@ public sealed class DeferredDispatchRunTests
         var runs = new FakeRuns(runner.Interpreter);
         runner.Host.DispatchRuns = runs;
 
-        runner.Run(UserData(0xA), Dispatch(1), StreamRunner.Packet(PacketOpcode.EventWrite, CacheFlushEvent), UserData(0xB), Dispatch(2));
+        runner.Run(UserData(0xA), Dispatch(1), StreamRunner.Packet(PacketOpcode.EventWrite, CacheFlushEvent),
+            StreamRunner.Packet(PacketOpcode.AcquireMemory, 1u << 25, 0, 0, 0, 0, 0),
+            StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.AcquireMemory, 0, 0, 0, 0, 0, 0, 1),
+            UserData(0xB), Dispatch(2));
 
-        // The event queued its barrier in stream order without closing the run; only the buffer end did.
         Assert.Equal(2, runs.Issued.Count);
-        Assert.Equal(new[] { "barrier" }, runner.Host.Calls);
+        Assert.Equal(new[] { "barrier", "barrier", "barrier" }, runner.Host.Calls);
         Assert.Equal(1, runs.Barriers);
     }
 
@@ -228,7 +273,8 @@ public sealed class DeferredDispatchRunTests
         Assert.Equal(0x1234u, runner.Interpreter.Registers.Shader[PixelProgramLow]);
     }
 
-    private static readonly uint[] Acquire = StreamRunner.Packet(PacketOpcode.AcquireMemory, 0, 0, 0, 0, 0, 0);
+    // No run holds a store.
+    private static readonly uint[] Store = StreamRunner.Packet(PacketOpcode.WriteData, 5u << 8, StreamRunner.Low(StreamRunner.LabelAddress), StreamRunner.High(StreamRunner.LabelAddress), 1);
 
     private static (List<uint> Requested, FakeRuns Runs) RunWithTickets(params uint[][] packets)
     {
@@ -249,7 +295,7 @@ public sealed class DeferredDispatchRunTests
     [Fact]
     public void TheTicketScanStopsOnlyWhereARunOpens()
     {
-        var (requested, runs) = RunWithTickets(Dispatch(1), Acquire, Dispatch(2), Acquire, Dispatch(3), Acquire, Dispatch(4), UserData(0xA), Dispatch(5),
+        var (requested, runs) = RunWithTickets(Dispatch(1), Store, Dispatch(2), Store, Dispatch(3), Store, Dispatch(4), UserData(0xA), Dispatch(5),
             StreamRunner.Packet(PacketOpcode.EventWrite, CacheFlushEvent), Dispatch(6), Dispatch(7));
 
         Assert.Equal(new uint[] { 2, 3, 4, 5 }, requested);
@@ -259,7 +305,7 @@ public sealed class DeferredDispatchRunTests
     [Fact]
     public void AnIndirectDispatchCountsTowardTheRunThatStopsTheTicketScan()
     {
-        var (requested, runs) = RunWithTickets(Dispatch(1), Acquire, Dispatch(2), DispatchBase(StreamRunner.DataAddress),
+        var (requested, runs) = RunWithTickets(Dispatch(1), Store, Dispatch(2), DispatchBase(StreamRunner.DataAddress),
             StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x10, 0x41), Dispatch(3), Dispatch(4));
 
         Assert.Equal(new uint[] { 2, 0 }, requested);

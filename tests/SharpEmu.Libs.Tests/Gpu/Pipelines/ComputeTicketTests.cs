@@ -101,7 +101,7 @@ public sealed class ComputeTicketTests
     }
 
     [Fact]
-    public void AProgramAWorkerRefusedIsNotDeferredAgain()
+    public void ProgramsWithDeviceStoresOrWorkerRefusalsAreNotDeferred()
     {
         using var fatal = new FatalScope();
         var (cache, tickets) = CreateCache(workers: 0);
@@ -110,6 +110,10 @@ public sealed class ComputeTicketTests
         cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
         var compute = banks.Shader.Compute;
         var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var info = kept.Entry!.Plan.Info;
+        info.WritesDeviceAddresses = true;
+        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));
+        info.WritesDeviceAddresses = false;
         kept.WorkerRefused = true;
         Assert.Null(cache.FindDeferrableKept(compute, Initiator));
         Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));

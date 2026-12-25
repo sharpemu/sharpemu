@@ -166,15 +166,7 @@ public sealed partial class RenderExecutor
 
         if (indirectArgumentsAddress == 0)
         {
-            record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
-            record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
-            record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
-            record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ConstantFill ??= BoundedFill(computeProgram);
+            DecodeDirectDispatch(record, computeProgram, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.DeviceCopy = PostedWordCopyEnabled && record.BoundedCopy is { LargeLinearCopy: true };
             if (!record.DeviceCopy && record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
@@ -358,7 +350,20 @@ public sealed partial class RenderExecutor
     internal static bool IsEmptyDirectDispatch(ComputeStageRegisters compute, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ) =>
         IsEmptyDispatch(compute, (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0, groupsX, groupsY, groupsZ);
 
-    // The record of a deferred direct dispatch from its rebound program, built as Dispatch builds it after the program
+    private void DecodeDirectDispatch(ResolvedDispatch record, ComputeProgram computeProgram, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
+    {
+        var input = computeProgram.Input;
+        record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
+        record.MetadataClearHasExclusiveOr = input.Stage.Program!.HasBitwiseExclusiveOr;
+        record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ) ?? BoundedFill(computeProgram);
+        record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+    }
+
+    // The record of a deferred dispatch from its rebound program, built as Dispatch builds it after the program
     // lookup. On a worker (serialOnly false), a program that is not plain, a decoded fill, copy or clear, or a linked program
     // returns null: the member rolls back to the command thread. On the render thread (serialOnly true) every case is
     // recorded as Dispatch records it, but a decoded word copy stays in the record instead of being posted.
@@ -370,7 +375,7 @@ public sealed partial class RenderExecutor
         record.Skipped = true;
         record.SubmitId = submitId;
         record.ShaderAddress = compute.Address;
-        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, 0))
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, indirectArgumentsAddress))
         {
             return record;
         }
@@ -417,29 +422,22 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (indirectArgumentsAddress == 0 &&
-            NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
-        {
-            return record;
-        }
-
         if (indirectArgumentsAddress == 0)
         {
-            record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
-            record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
-            record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
-            record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ConstantFill ??= BoundedFill(computeProgram);
-            if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
-                                record.ImageClear is not null || record.MaskedHtileClear is not null))
-            {
-                _pool.Return(record);
-                return null;
-            }
+            if (NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator)) return record;
+            DecodeDirectDispatch(record, computeProgram, groupsX, groupsY, groupsZ, dispatchInitiator);
+        }
+        else if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        {
+            _pool.Return(record);
+            return null;
+        }
+
+        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                            record.ImageClear is not null || record.MaskedHtileClear is not null))
+        {
+            _pool.Return(record);
+            return null;
         }
 
         if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && !gpuThreadCounts)

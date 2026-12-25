@@ -805,6 +805,74 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         }
     }
 
+    [Theory]
+    [InlineData(false, 0x8041u)]
+    [InlineData(true, 0x8041u)]
+    [InlineData(true, 0x8061u)]
+    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        var presenter = stream.Presenter;
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var memory = presenter.Harness;
+        var header = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var code = header + 0x1000;
+        var table = header + 0x2000;
+        var output = header + 0x4000;
+        var label = header + 0x8000;
+        void Write(ulong address, params uint[] words) => memory.Write(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+        // Load the output descriptor through s[0:1] and atomically add one.
+        Write(code, 0xF4080100, 0xFA000000, 0x7E000281, 0xE0C80000, 0x80010000, 0xBF810000);
+        Write(header, 0x34333231, 0x18);
+        Write(header + 0x20, 0xE0);
+        Write(header + 0x44, 24);
+        Write(header + 0x5C, 2);
+        Write(header + 0x100, 0x20C, 0, 0x20D, 0);
+        Assert.Equal(0, AgcExports.CreateShader(new CpuContext(memory.Memory, Generation.Gen5) { [CpuRegister.Rsi] = header, [CpuRegister.Rdx] = code }));
+        Write(table, (uint)output, (uint)(output >> 32), 4, 0, (uint)output, (uint)(output >> 32), 64, 0);
+        Write(table + 32, 2, 1, 1, 1, 1, 1);
+        var gate = new RenderHostDeviceTests.PausingMemory(memory.Memory, table + 16, 1, "SharpEmu deferred dispatch");
+        presenter.SetField("_guestMemory", gate);
+        stream.Run(() =>
+        {
+            var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
+            compute.Address = code;
+            compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+            compute.UserScalarCount = 2;
+            compute.UserScalars.Set(0, (uint)table, UserScalarKind.Unknown);
+            compute.UserScalars.Set(1, (uint)(table >> 32), UserScalarKind.Unknown);
+            var groups = indirect ? 0u : 1u;
+            stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
+            var runs = stream.Translation.DispatchRuns!;
+            var arguments = indirect ? table + 32 : 0;
+            Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), groups, groups, groups, initiator, arguments));
+            try
+            {
+                Assert.True(gate.Paused.Wait(TimeSpan.FromSeconds(3)));
+                Assert.False(stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+            }
+            finally { gate.Resume.Set(); }
+            Assert.Null(runs.Barrier());
+            Assert.True(stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+            if (indirect)
+            {
+                Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), 0, 0, 0, initiator, output + 16));
+                Assert.NotNull(runs.Barrier());
+            }
+            Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 17, WaitForGpu: true)));
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.Equal(0u, BitConverter.ToUInt32(memory.Read(label, 4)));
+        });
+        Assert.Equal(17u, BitConverter.ToUInt32(memory.Read(label, 4)));
+        var buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(output, 4));
+        Assert.Equal(indirect ? 3u : 2u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(output), 4)));
+    }
+
     private sealed class FlipStream : IDisposable, IEndOfPipeSink
     {
         private static readonly Type ThreadType = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;

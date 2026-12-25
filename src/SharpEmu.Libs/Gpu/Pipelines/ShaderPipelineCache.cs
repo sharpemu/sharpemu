@@ -1402,8 +1402,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ticket.Source = source;
     }
 
-    // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
-    // (as a ticket worker could), or null.
+    // On the command thread: the kept program a dispatch would rebind, when a ticket worker may rebind it, or null.
     internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false) =>
         FindWorkerRebind(compute, dispatchInitiator, forDeferral: true, gpuThreadCounts);
 
@@ -1438,7 +1437,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return kept;
     }
 
-    internal static bool CanDefer(KeptComputeProgram workerRebind) => workerRebind.Kernel is null && !workerRebind.WorkerRefused;
+    // A device-address store can escape the ranges checked against later tables and indirect operands.
+    internal static bool CanDefer(KeptComputeProgram kept) =>
+        kept.Kernel is not { CanDefer: false } && !kept.WorkerRefused && kept.Entry is { Plan.Info.WritesDeviceAddresses: false };
 
     internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
     {
@@ -1474,12 +1475,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         return entry.HasShaderCalls ? Diagnostics.DispatchRunTally.Deferral.ShaderCalls
-            : kept.Kernel is not null ? Diagnostics.DispatchRunTally.Deferral.Kernel
+            : kept.Kernel is { CanDefer: false } ? Diagnostics.DispatchRunTally.Deferral.Kernel
             : !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan) ? Diagnostics.DispatchRunTally.Deferral.NotFast
             : Diagnostics.DispatchRunTally.Deferral.NoKept;
     }
 
-    // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
+    // On the command thread: takes a dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
     // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
     // deferral so that dispatch resolves on the command thread and runs the check.
@@ -1503,6 +1504,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
+        // Count a deferred use toward the next kernel prediction.
+        if (kept.Kernel?.ShouldEvaluate() == true) return false;
         kept.Rebinds++;
         _computeRebound.Increment();
         inputs.Entry = kept.Entry;

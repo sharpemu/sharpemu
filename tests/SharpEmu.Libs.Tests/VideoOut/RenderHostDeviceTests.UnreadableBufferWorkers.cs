@@ -20,7 +20,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 public sealed unsafe partial class RenderHostDeviceTests
 {
     // Guest memory that holds a recording worker after its given read of one address, until the test releases it.
-    private sealed class PausingMemory(ICpuMemory memory, ulong target, int pauseAt) : ICpuMemory
+    internal sealed class PausingMemory(ICpuMemory memory, ulong target, int pauseAt, string worker = "SharpEmu render worker") : ICpuMemory
     {
         internal readonly ManualResetEventSlim Paused = new(), Resume = new();
         public int RangeChecks { get; private set; }
@@ -30,7 +30,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         {
             var readable = memory.CanRead(address, size);
             if (address == target) RangeChecks++;
-            if (address == target && Thread.CurrentThread.Name?.StartsWith("SharpEmu render worker") == true &&
+            if (address == target && Thread.CurrentThread.Name?.StartsWith(worker) == true &&
                 Interlocked.Increment(ref _reads) == pauseAt)
             {
                 Paused.Set();
