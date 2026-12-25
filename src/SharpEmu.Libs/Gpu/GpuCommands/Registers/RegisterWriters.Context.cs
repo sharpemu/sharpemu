@@ -24,7 +24,6 @@ internal static partial class RegisterWriters
                      TaBcBaseAddr, TaBcBaseAddrHi, CbDccControl, PaSuPointSize, PaSuPointMinMax,
                      VgtPrimitiveIdReset, PaSuVtxCntl, PaScFovWindowLr, PaScFovWindowTb, PaScModeCntl1,
                      PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PsShaderSampleExclusionMask, PaScBinnerCntl0, PaScBinnerCntl1,
-                     PaScConservativeRasterizationCntl,
                  })
         {
             direct[offset] = IgnoreContextValue;
@@ -180,7 +179,7 @@ internal static partial class RegisterWriters
                      DbDfsmControl, DbRmiL2CacheControl, CbRmiGl2CacheControl, TaBcBaseAddr, TaBcBaseAddrHi, PaSuPointSize, PaSuPointMinMax,
                      VgtPrimitiveIdReset, PaScFovWindowLr, PaScFovWindowTb, PaScFsrEnable,
                      FsrRecursions0, FsrRecursions1, PaScModeCntl1, PaScAaMaskX0Y0X1Y0, PaScAaMaskX0Y1X1Y1, PaSuVtxCntl, PsShaderSampleExclusionMask,
-                     PaScBinnerCntl0, PaScBinnerCntl1, PaScConservativeRasterizationCntl,
+                     PaScBinnerCntl0, PaScBinnerCntl1,
                      SxPsDownconvertControl, SxPsDownconvert, SxBlendOptEpsilon, SxBlendOptControl,
                      PaScTileSteeringOverride, PaSuSmallPrimFilterCntl, PaScNggModeCntl, VgtVertexReuseBlockCntl, PaClNggCntl, PaScLineStipple, PaScLineCntl, PaClVrsCntl,
                  })
@@ -259,7 +258,9 @@ internal static partial class RegisterWriters
         indirect[PaScWindowOffset] = WindowOffsetEntry;
         indirect[PaScWindowScissorTl] = WindowScissorTopLeftEntry;
         indirect[PaScWindowScissorBr] = WindowScissorBottomRightEntry;
-        indirect[PaSuScModeCntl] = static (banks, _, value) => banks.Context.RasterMode = RasterModeRegisters.Decode(value);
+        indirect[PaSuScModeCntl] = static (banks, _, value) =>
+            banks.Context.RasterMode = RasterModeRegisters.Decode(value) with { OverRasterize = banks.Context.RasterMode.OverRasterize };
+        indirect[PaScConservativeRasterizationCntl] = static (banks, _, value) => banks.Context.RasterMode.OverRasterize = RegisterField.Bit(value, 0);
         for (var offset = PaSuPolyOffsetDbFmtCntl; offset <= PaSuPolyOffsetBackOffset; offset++)
         {
             indirect[offset] = PolygonOffsetEntry;

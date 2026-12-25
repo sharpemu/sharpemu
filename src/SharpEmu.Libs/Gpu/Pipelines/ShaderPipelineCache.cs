@@ -2133,6 +2133,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.CullFront = !rectangleList && mode.CullFront;
         parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
         parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
+        parameters.OverRasterize = mode.OverRasterize && parameters.PolygonMode == PolygonMode.Fill &&
+            topology is not (PrimitiveTopology.PointList or PrimitiveTopology.LineList or PrimitiveTopology.LineStrip);
         for (var index = 0; index < colors.Length; index++)
         {
             var slot = colors[index].Slot;

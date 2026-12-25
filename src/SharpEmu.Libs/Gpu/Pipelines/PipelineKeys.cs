@@ -20,6 +20,7 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     private const int PrimitiveRestartOffset = 6;
     private const int SamplesOffset = 7;
     private const int ProvokingVertexLastOffset = SamplesOffset + 2;
+    private const int OverRasterizeOffset = SamplesOffset + 3;
     private const int SampleShadingOffset = 11;
     private const int WithDepthOffset = 12;
     private const int DepthBoundsTestOffset = 13;
@@ -101,10 +102,11 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     public bool NegativeOneToOne { get => GetBool(NegativeOneToOneOffset); set => SetBool(NegativeOneToOneOffset, value); }
     public bool DepthClipEnable { get => GetBool(DepthClipEnableOffset); set => SetBool(DepthClipEnableOffset, value); }
     internal bool ProvokingVertexLast { get => GetBool(ProvokingVertexLastOffset); set => SetBool(ProvokingVertexLastOffset, value); }
+    internal bool OverRasterize { get => GetBool(OverRasterizeOffset); set => SetBool(OverRasterizeOffset, value); }
     public PrimitiveTopology Topology { get => (PrimitiveTopology)GetUInt(TopologyOffset); set => SetUInt(TopologyOffset, (uint)value); }
     public bool PrimitiveRestartEnable { get => GetBool(PrimitiveRestartOffset); set => SetBool(PrimitiveRestartOffset, value); }
     // The sample count sits in the low byte of its word; the color attachments' count, when mixed with a larger depth
-    // count, sits in the next byte (0 otherwise). The third byte records the provoking vertex mode. Older lists read first.
+    // count, sits in the next byte (0 otherwise). The third byte records the provoking vertex mode, the fourth over-rasterization. Older lists read first and off.
     public uint Samples { get => GetUInt(SamplesOffset) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFFu) | (value & 0xFF)); }
     internal uint ColorSamples { get => (GetUInt(SamplesOffset) >> 8) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFF00u) | ((value & 0xFF) << 8)); }
     public bool SampleShadingEnable { get => GetBool(SampleShadingOffset); set => SetBool(SampleShadingOffset, value); }

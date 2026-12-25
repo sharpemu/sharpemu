@@ -1563,6 +1563,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var depthClipControlExtension = (byte*)SilkMarshal.StringToPtr(DepthClipControlExtensionName);
             var depthClipEnableExtension = (byte*)SilkMarshal.StringToPtr(DepthClipEnableExtensionName);
             var provokingVertexExtension = (byte*)SilkMarshal.StringToPtr(ProvokingVertexExtensionName);
+            _supportsConservativeRasterization = IsDeviceExtensionAvailable(ConservativeRasterizationExtensionName);
+            if (!_supportsConservativeRasterization)
+                Console.Error.WriteLine($"[LOADER][WARN] GPU does not support {ConservativeRasterizationExtensionName}: draws that ask for it cover fewer pixels.");
+            var conservativeRasterizationExtension = (byte*)SilkMarshal.StringToPtr(ConservativeRasterizationExtensionName);
             // The guest viewport may map depth outside [0, 1], and a float depth buffer keeps those values.
             _supportsDepthRangeUnrestricted = IsDeviceExtensionAvailable(DepthRangeUnrestrictedExtensionName);
             var depthRangeUnrestrictedExtension = (byte*)SilkMarshal.StringToPtr(DepthRangeUnrestrictedExtensionName);
@@ -1645,6 +1649,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_supportsLastProvokingVertex)
                 {
                     extensions[extensionCount++] = provokingVertexExtension;
+                }
+
+                if (_supportsConservativeRasterization)
+                {
+                    extensions[extensionCount++] = conservativeRasterizationExtension;
                 }
 
                 if (_supportsDepthRangeUnrestricted)
@@ -2144,6 +2153,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)depthClipControlExtension);
                 SilkMarshal.Free((nint)depthClipEnableExtension);
                 SilkMarshal.Free((nint)provokingVertexExtension);
+                SilkMarshal.Free((nint)conservativeRasterizationExtension);
                 SilkMarshal.Free((nint)depthRangeUnrestrictedExtension);
                 SilkMarshal.Free((nint)depthClampControlExtension);
                 SilkMarshal.Free((nint)shaderObjectExtension);

@@ -2022,15 +2022,22 @@ internal static unsafe partial class VulkanVideoPresenter
                         ViewportCount = 1,
                         ScissorCount = 1,
                     };
+                    var overRasterization = new PipelineRasterizationConservativeStateCreateInfoEXT
+                    {
+                        SType = StructureType.PipelineRasterizationConservativeStateCreateInfoExt,
+                        ConservativeRasterizationMode = ConservativeRasterizationModeEXT.OverestimateExt,
+                    };
+                    var overRasterize = parameters.OverRasterize && _supportsConservativeRasterization ? &overRasterization : null;
                     var provokingVertex = new PipelineRasterizationProvokingVertexStateCreateInfoEXT
                     {
                         SType = StructureType.PipelineRasterizationProvokingVertexStateCreateInfoExt,
+                        PNext = overRasterize,
                         ProvokingVertexMode = ProvokingVertexModeEXT.LastVertexExt,
                     };
                     var depthClip = new PipelineRasterizationDepthClipStateCreateInfoEXT
                     {
                         SType = StructureType.PipelineRasterizationDepthClipStateCreateInfoExt,
-                        PNext = parameters.ProvokingVertexLast ? &provokingVertex : null,
+                        PNext = parameters.ProvokingVertexLast ? &provokingVertex : overRasterize,
                         DepthClipEnable = parameters.DepthClipEnable,
                     };
                     var rasterization = new PipelineRasterizationStateCreateInfo

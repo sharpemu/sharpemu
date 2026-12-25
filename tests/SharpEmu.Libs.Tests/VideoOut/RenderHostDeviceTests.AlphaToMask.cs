@@ -41,6 +41,38 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
     }
 
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: a triangle inside the first pixel misses its center.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void OverRasterization_CoversEveryPixelATriangleTouches(bool overRasterize, bool libraries)
+    {
+        if (!Ready() || !_vulkan.SupportsConservativeRasterization || (libraries && !_vulkan.SupportsGraphicsPipelineLibrary)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_graphicsPipelineLibraries", libraries);
+        var harness = presenter.Harness;
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        const float pixel = 2f / Size;
+        harness.Write(vertices, Triangle(-1f + 0.1f * pixel, -1f + 0.1f * pixel, -1f + 0.3f * pixel, -1f + 0.1f * pixel, -1f + 0.1f * pixel, -1f + 0.3f * pixel));
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var banks = Banks(target);
+        banks.Context.RasterMode.OverRasterize = overRasterize;
+        banks.Context.RasterMode.CullFront = true;
+        banks.Context.Clip.NearZClipDisable = banks.Context.Clip.FarZClipDisable = true;
+        var programs = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: SpirvFixedShaders.CreateSolidFragment(0f, 0f, 1f, 1f), vertexShader: CreatePositionVertexShader(z: 0f));
+        presenter.Run(() => new RenderExecutor(presenter.RenderHost, programs).DrawAuto(1, banks, Draw()));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var colors = harness.ReadImageBytes(TargetImage(presenter, target));
+        var covered = Enumerable.Range(0, (int)(Size * Size)).Count(index => Pixel(colors, (uint)index % Size, (uint)index / Size) == Blue);
+        harness.Shutdown();
+        Assert.Equal(overRasterize ? 1 : 0, covered);
+    }
+
     private DepthOrderResult? DrawCutoutOverFirstDepth(bool alphaToMask, bool withColor, float alpha)
     {
         if (!Ready()) return null;

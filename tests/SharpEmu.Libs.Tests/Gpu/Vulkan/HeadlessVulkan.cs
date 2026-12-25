@@ -53,6 +53,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsFragmentShaderBarycentric { get; private init; }
     public bool SupportsStencilExport { get; private init; }
     public bool SupportsFillRectangle { get; private init; }
+    public bool SupportsConservativeRasterization { get; private init; }
     public bool SupportsMeshShaders { get; private init; }
     public bool SupportsTaskShaders { get; private init; }
     public bool SupportsSecondaryScopes { get; private init; }
@@ -672,6 +673,9 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         const string fillRectangleExtension = "VK_NV_fill_rectangle";
         var fillRectangle = HasDeviceExtensions(vk, physical, [fillRectangleExtension]);
         if (fillRectangle) extensionNames.Add(fillRectangleExtension);
+        const string conservativeExtension = "VK_EXT_conservative_rasterization";
+        var conservativeRasterization = HasDeviceExtensions(vk, physical, [conservativeExtension]);
+        if (conservativeRasterization) extensionNames.Add(conservativeExtension);
         // The extension carries samplerFilterMinmax without the Vulkan 1.2 feature block, which the promoted feature
         // structures chained here exclude.
         const string samplerFilterMinmaxExtension = "VK_EXT_sampler_filter_minmax";
@@ -746,6 +750,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsFragmentShaderBarycentric = barycentric,
             SupportsStencilExport = useStencilExport,
             SupportsFillRectangle = fillRectangle,
+            SupportsConservativeRasterization = conservativeRasterization,
             SupportsMeshShaders = meshShaders,
             SupportsTaskShaders = taskShaders,
             SupportsSecondaryScopes = maintenance7Features.Maintenance7,
