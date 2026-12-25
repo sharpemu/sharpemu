@@ -553,8 +553,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return _imageCache.FindImage(ref request, exactFormat);
             }
 
-            if (_imageCache.TryFindImageForSlice(ref request, exactFormat, out var found, nativeClearFollows))
+            var metadataBaseLayer = request.View.BaseLayer;
+            if (_imageCache.TryFindImageForSlice(ref request, exactFormat, out var found, nativeClearFollows, out var redescribes))
             {
+                if (redescribes) NoteDccRedescription(found, in request, metadataBaseLayer);
                 return found;
             }
 

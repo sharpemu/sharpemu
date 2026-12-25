@@ -60,6 +60,37 @@ public sealed partial class GuestImageCache
         (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size) ||
          HoldsStreamedOutLevels(description));
 
+    // Gives the image the DCC of the request. False when no key can hold a clear for the request to consume.
+    private bool DescribeDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    {
+        ref readonly var description = ref request.Description;
+        var address = description.Metadata.Range.Address;
+        using var held = _lock.Hold();
+        var image = _slots.TryGet(imageIdentifier);
+        if (image == null)
+        {
+            return false;
+        }
+
+        var previous = image.Description.Metadata;
+        var described = previous.Equals(description.Metadata);
+        image.Description.Metadata = description.Metadata;
+        // The request decides: a one-level view of an image that a texture grew into a mip chain still takes its fast clear on that level.
+        if (description.Metadata.Range.Size == 0 || description.Resources.Levels != 1)
+        {
+            return false;
+        }
+
+        var removed = _surfaceMetadata.Remove(address, out var registration);
+        if (!described || removed || !RedescribedDccKeepsJoins)
+        {
+            NoteMetadataChange(address, clearOnly: RedescribedDccKeepsJoins && described && !removed, redescribed: RedescribesDcc(in previous, address, registration));
+        }
+
+        RefreshHtileRanges(address);
+        return true;
+    }
+
     private unsafe void MaterializeDccClear(
         ResourceSlotIdentifier imageIdentifier,
         in ImageRequest request,
@@ -73,30 +104,9 @@ public sealed partial class GuestImageCache
 
         var description = request.Description;
         var range = description.Metadata.Range;
-        using (var held = _lock.Hold())
+        if (!DescribeDcc(imageIdentifier, in request))
         {
-            var image = _slots.TryGet(imageIdentifier);
-            if (image == null)
-            {
-                return;
-            }
-
-            var previous = image.Description.Metadata;
-            var described = previous.Equals(description.Metadata);
-            image.Description.Metadata = description.Metadata;
-            // The request decides: a one-level view of an image that a texture grew into a mip chain still takes its fast clear on that level.
-            if (range.Size == 0 || description.Resources.Levels != 1)
-            {
-                return;
-            }
-
-            var removed = _surfaceMetadata.Remove(range.Address, out var registration);
-            if (!described || removed || !RedescribedDccKeepsJoins)
-            {
-                NoteMetadataChange(range.Address, clearOnly: RedescribedDccKeepsJoins && described && !removed, redescribed: RedescribesDcc(in previous, range.Address, registration));
-            }
-
-            RefreshHtileRanges(range.Address);
+            return;
         }
 
         var layers = description.TransferLayers;

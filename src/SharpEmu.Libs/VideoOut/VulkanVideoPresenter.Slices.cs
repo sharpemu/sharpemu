@@ -39,7 +39,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter _slicesSerial = new();
     private static readonly ThreadCounter _slicesInvalid = new();
     private static readonly string[] SegmentRefusalNames =
-        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata"];
+        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata", "dcc_descriptions"];
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
@@ -398,6 +398,29 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorUses = new();
         // Native color clears the worker passed because only their registration was not current; the join applies them.
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorEntries = new();
+        // Lookups that only describe the DCC of their image again; the join does it.
+        public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request, uint MetadataBaseLayer)> DccRedescriptions = new();
+
+        // The join applies these in order, so the last use of the keys decides who owns them.
+        public void DescribeDccLast(ResourceSlotIdentifier image, in ImageRequest request, uint metadataBaseLayer)
+        {
+            var last = LastDccDescription(request.Description.Metadata.Range.Address);
+            if (last < 0 || DccRedescriptions[last].Image != image || DccRedescriptions[last].MetadataBaseLayer != metadataBaseLayer ||
+                !SameRequest(DccRedescriptions[last].Request, request))
+                DccRedescriptions.Add((image, request, metadataBaseLayer));
+        }
+
+        public void RestoreNativeDccLast(ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            if (LastDccDescription(request.Description.Metadata.Range.Address) >= 0) DescribeDccLast(image, request, 0);
+        }
+
+        private int LastDccDescription(ulong keys)
+        {
+            var index = DccRedescriptions.Count - 1;
+            while (index >= 0 && DccRedescriptions[index].Request.Description.Metadata.Range.Address != keys) index--;
+            return index;
+        }
         // One clear entry per depth view with HTILE first acquired in the segment, and their keys for the join's image check.
         public readonly List<SliceDepthClear> DepthClears = new();
         public readonly List<(ResourceSlotIdentifier Image, ImageViewDescription View)> DepthClearKeys = new();
@@ -489,6 +512,7 @@ internal static unsafe partial class VulkanVideoPresenter
             MixedReadsVersions = false;
             NativeColorUses.Clear();
             NativeColorEntries.Clear();
+            DccRedescriptions.Clear();
             DepthClears.Clear();
             DepthClearKeys.Clear();
             HtileMarks.Clear();
@@ -1168,6 +1192,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         var range = request.Description.Metadata.Range;
                         if (copy.Address < range.End && range.Address < copy.End) return RefuseSegment(1);
                     }
+
+                    foreach (var (_, request, _) in requests.DccRedescriptions)
+                        if (RangesOverlap(request.Description.Metadata.Range, copy)) return RefuseSegment(1);
                 }
             }
 
@@ -1265,10 +1292,26 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseSegment(9);
             }
 
+            foreach (var (image, request, metadataBaseLayer) in requests.DccRedescriptions)
+            {
+                if (request.Description.Metadata.NativeColorClear) continue;
+                var keys = request.Description.Metadata.Range;
+                if (HasPendingMemoryPublication(keys.Address, keys.Size) || !_imageCache.DccRedescriptionStillHolds(image, request, metadataBaseLayer))
+                {
+                    return RefuseSegment(11);
+                }
+            }
+
             // Last, so nothing refuses the segment after its entries are applied.
             if ((changedNative || requests.NativeColorEntries.Count != 0) && !ApplyNativeColorEntries(slice, segment, changedNative))
             {
                 return RefuseSegment(8);
+            }
+
+            foreach (var (image, request, _) in requests.DccRedescriptions)
+            {
+                if (request.Description.Metadata.NativeColorClear) _imageCache.ApplyNativeColorClear(image, request);
+                else _imageCache.RedescribeDcc(image, request);
             }
 
             return true;
@@ -1687,7 +1730,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                     var depthClearMark = -1;
                     var htileMarkCount = 0;
-                    int pendingMark = 0, nativeUses = 0, nativeEntries = 0;
+                    int pendingMark = 0, nativeUses = 0, nativeEntries = 0, redescriptions = 0;
                     long pendingWriter = 0;
                     _deferredMetadataForItem = false;
                     try
@@ -1738,6 +1781,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         pendingWriter = segment.Requests.PendingMetadataWriter;
                         nativeUses = segment.Requests.NativeColorUses.Count;
                         nativeEntries = segment.Requests.NativeColorEntries.Count;
+                        redescriptions = segment.Requests.DccRedescriptions.Count;
                         depthClearMark = segment.Requests.DepthClears.Count;
                         htileMarkCount = segment.Requests.HtileMarks.Count;
                         _itemSequence = slice.Items[index].Sequence;
@@ -1791,6 +1835,11 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (depthClearMark >= 0 && segment!.Requests.HtileMarks.Count > htileMarkCount)
                         {
                             segment.Requests.HtileMarks.RemoveRange(htileMarkCount, segment.Requests.HtileMarks.Count - htileMarkCount);
+                        }
+
+                        if (depthClearMark >= 0)
+                        {
+                            segment!.Requests.DccRedescriptions.RemoveRange(redescriptions, segment.Requests.DccRedescriptions.Count - redescriptions);
                         }
 
                         DropPendingColorMetadata(segment!.Requests, pendingMark, pendingWriter, nativeUses, nativeEntries);
@@ -2218,11 +2267,24 @@ internal static unsafe partial class VulkanVideoPresenter
             else _imageCache.ApplyNativeColorClear(imageIdentifier, request);
         }
 
+        private void NoteDccRedescription(ResourceSlotIdentifier image, in ImageRequest request, uint metadataBaseLayer)
+        {
+            var requests = Requests;
+            if (requests.WritesRange(request.Description.Metadata.Range))
+            {
+                throw Serial("dcc description", resumable: true);
+            }
+
+            requests.DescribeDccLast(image, request, metadataBaseLayer);
+        }
+
         private void ApplyNativeColorClearForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
         {
             // A clear whose only change would be its registration passes: no slice holds a clear code, so the serial
             // apply records nothing, and the join runs it in stream order. Its use is not part of the join's settled check.
-            switch (_imageCache.PredictNativeColorClear(imageIdentifier, request))
+            var prediction = _imageCache.PredictNativeColorClear(imageIdentifier, request);
+            Requests.RestoreNativeDccLast(imageIdentifier, request);
+            switch (prediction)
             {
                 case NativeColorClearPrediction.Settled:
                     Requests.NativeColorUses.Add((imageIdentifier, request));
