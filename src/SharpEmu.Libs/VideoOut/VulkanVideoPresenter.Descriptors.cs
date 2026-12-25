@@ -1531,16 +1531,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Buffer), byte> _unmappedBufferStarts = new();
 
-        private bool IsUnmappedBufferStart(PreparedStageBindings prepared, int index, ulong address)
+        private void NoteUnmappedBufferStart(PreparedStageBindings prepared, int index, ulong address)
         {
-            if (_guestMemory.CanRead(address, 1))
-            {
-                return false;
-            }
-
             if (IsUnresidentPrtPage(address))
             {
-                return true;
+                return;
             }
 
             if (_unmappedBufferStarts.TryAdd((prepared.Program.Hash, index), 0))
@@ -1553,8 +1548,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"user_data=[{string.Join(",", prepared.Stage.Resources.UserData.Select(word => $"{word:X8}"))}]" +
                     $"{DescribeUserDataPointers(prepared.Stage.Resources.UserData)}.");
             }
-
-            return true;
         }
 
         private string DescribeUserDataPointers(uint[] userData)
@@ -1664,21 +1657,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 var descriptor = BufferDescriptorWords.From(words);
                 var requested = descriptor.Footprint() ?? throw SubmissionScheduler.Fatal(
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
-                if (descriptor.Address == 0 || requested == 0 || IsUnmappedBufferStart(prepared, index, descriptor.Address))
-                {
-                    if (descriptor.Address != 0 && requested != 0)
-                    {
-                        NoteUnreadableBufferBinding();
-                    }
-                    sources[index] = (descriptor, default, 0);
-                    continue;
-                }
-
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
                 // A remembered sparse range keeps its marker: its size runs over unmapped pages.
                 var sparse = remembered && memo.Buffer == GuestBufferCache.SparseBindingId;
-                var size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse);
+                var size = 0UL;
+                if (descriptor.Address != 0 && requested != 0)
+                {
+                    // A worker can lose the mapping between its start probe and the full range check.
+                    if ((!_worker && !remembered) || _guestMemory.CanRead(descriptor.Address, 1))
+                        size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
+                    if (size == 0)
+                    {
+                        NoteUnmappedBufferStart(prepared, index, descriptor.Address);
+                        NoteUnreadableBufferBinding();
+                    }
+                }
+                if (size == 0)
+                {
+                    sources[index] = (descriptor, default, 0);
+                    continue;
+                }
+
                 PublishImagesUnderAccess(prepared.Resources.Info.Buffers[index], descriptor.Address, size, program.Stage == ShaderStageKind.Compute);
                 if (remembered && memo.RegionStamp == _bufferCache.RegionStamp(descriptor.Address, requested))
                 {

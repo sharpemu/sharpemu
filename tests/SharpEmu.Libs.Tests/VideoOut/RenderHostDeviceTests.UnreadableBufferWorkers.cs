@@ -23,11 +23,13 @@ public sealed unsafe partial class RenderHostDeviceTests
     private sealed class PausingMemory(ICpuMemory memory, ulong target, int pauseAt) : ICpuMemory
     {
         internal readonly ManualResetEventSlim Paused = new(), Resume = new();
+        public int RangeChecks { get; private set; }
         private int _reads;
 
         public bool CanRead(ulong address, ulong size)
         {
             var readable = memory.CanRead(address, size);
+            if (address == target) RangeChecks++;
             if (address == target && Thread.CurrentThread.Name?.StartsWith("SharpEmu render worker") == true &&
                 Interlocked.Increment(ref _reads) == pauseAt)
             {

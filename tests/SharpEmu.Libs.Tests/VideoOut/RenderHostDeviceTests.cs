@@ -643,6 +643,9 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ReadWrite);
+        var memory = new PausingMemory(presenter.Harness.Memory, address, 0);
+        presenter.SetField("_guestMemory", memory);
         var info = new ShaderResourceInfo { Buffers = [new BufferResource { Read = true, Source = 17, FirstUsePc = 0x4C }] };
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 3, info);
         var first = new ResourceSnapshot { Buffers = [[0x600, 0xF000, 32, 0]] };
@@ -665,6 +668,9 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             var updated = Prepare(next);
             Assert.Equal(BufferDescriptorWords.From(first.Buffers[0]), captured[0].Descriptor);
             Assert.Equal(BufferDescriptorWords.From(next.Buffers[0]), updated[0].Descriptor);
+            var mapped = Prepare(new ResourceSnapshot { Buffers = [[(uint)address, (uint)(address >> 32), 32, 0]] });
+            Assert.Equal(32UL, mapped[0].MappedSize);
+            Assert.Equal(1, memory.RangeChecks);
         });
         presenter.Harness.Shutdown();
     }
