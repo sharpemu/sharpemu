@@ -3294,6 +3294,7 @@ internal sealed partial class ShaderProgramCache
             InstanceOffsetScalarRegister = entry.EmbeddedFetch?.InstanceOffsetScalarRegister ?? ShaderProgramInfo.NoScalarRegister,
             UsesDeviceAddresses = info.UsesDeviceAddresses,
             WritesDeviceAddresses = info.WritesDeviceAddresses,
+            CountsThroughDeviceAddresses = info.CountsThroughDeviceAddresses,
             DeviceAddressReadsBounded = entry.Plan.DeviceAddressReadsBounded,
             DeviceAddressReadsWindowed = entry.Plan.DeviceAddressReadsWindowed,
             DeviceAddressWindowBytes = entry.Plan.DeviceAddressWindowBytes,

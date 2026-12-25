@@ -141,6 +141,17 @@ public sealed class RecordingBuffer
     {
         get
         {
+            var handle = RenderingHandle;
+            if (!_checkedWindow && !_rendering.IsRendering) NativeAccesses++;
+            return handle;
+        }
+    }
+
+    // Draws that store to guest buffers end the count pass at the rendering host.
+    internal nint RenderingHandle
+    {
+        get
+        {
             if (IsInvalid)
             {
                 throw SubmissionScheduler.Fatal("The command buffer is not recording.");
@@ -154,7 +165,6 @@ public sealed class RecordingBuffer
 
             FlushPendingBarrier();
             _handleWasRequested = true;
-            if (!_checkedWindow) NativeAccesses++;
             return Buffer;
         }
     }

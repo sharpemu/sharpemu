@@ -1199,6 +1199,7 @@ public sealed partial class ResourceTracker
         if (memory.Access is MemoryAccess.Write or MemoryAccess.Atomic)
         {
             _info.WritesDeviceAddresses = true;
+            _info.CountsThroughDeviceAddresses |= memory.Access == MemoryAccess.Atomic;
         }
     }
 

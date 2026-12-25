@@ -349,6 +349,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (piece.Guards.Handle != 0)
             {
                 EndRendering();
+                RequestGuestMemoryBarrier(ShaderWriteHazardRequest);
                 var guards = piece.Guards;
                 _vk.CmdExecuteCommands(BeginBatchedGuestCommands(), 1, &guards);
                 NativeBindingEpoch.Advance();
@@ -501,10 +502,7 @@ internal static unsafe partial class VulkanVideoPresenter
             private CommandBuffer _guards;
             private bool _guarding;
             private int _guardBuffers;
-            private GpuBuffer? _guarded;
             private uint* _guardWords;
-            private ulong _guardBase;
-            private ulong _guardEnd;
             private int _guardSlot;
             private int _guardRecords;
             private int _slab;
@@ -689,7 +687,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!TryReserveData(recipe.Vertex, out vertexData) || (recipe.Pixel is { } shaded && !TryReserveData(shaded, out pixelData))) return StrandHole.Table;
 
                 var buffers = (vertexBlock == null ? 0 : recipe.Vertex.BufferCount) + (pixelBlock == null ? 0 : recipe.Pixel!.BufferCount);
-                if (_open && (!Continues(recipe, index, buffers) || (counts is not null && _record.Pieces[_record.PieceCount].Stores))) Finish();
+                // The count passes of a piece all run before its draws. It has only one: the slots of a second can come round to those of the first.
+                if (_open && (!Continues(recipe, index, buffers) || (counts is not null &&
+                    (_record.Pieces[_record.PieceCount].Stores || (_guarding && _guardRecords + records > IndirectGuardPipeline.BatchRecords))))) Finish();
                 if (!_open) Begin(recipe, index);
                 ref var piece = ref _record.Pieces[_record.PieceCount];
                 var guarded = default(BufferBinding);
@@ -797,7 +797,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 _dynamic = 0;
                 _indexBuffer = 0;
                 _boundStreamCount = 0;
-                _guarded = null;
                 _guarding = false;
             }
 
@@ -855,28 +854,24 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 guarded = default;
                 ReadOnlySpan<uint> offsets = draw.Offsets;
-                var offset = source.Offset(draw.Arguments);
-                var size = DrawArgumentBytes(recipe.Indexed, offsets);
-                if (records > IndirectGuardPipeline.BatchRecords) return false;
-                if (!ReferenceEquals(_guarded, source) || _guardRecords + records > IndirectGuardPipeline.BatchRecords || offset < _guardBase || offset + size > _guardEnd)
+                if (records > IndirectGuardPipeline.BatchRecords || !source.HasDeviceAddress) return false;
+                if (!_guarding)
                 {
-                    if (!_guarding)
-                    {
-                        _guards = RentCommands(_record.Store.Guards, _guardBuffers);
-                        BeginOutsideScope(_guards);
-                        _guarding = true;
-                    }
-
-                    if (!TryOpenGuards(_guards, source, offset) || offset + size > _guardEnd) return false;
+                    _guards = RentCommands(_record.Store.Guards, _guardBuffers);
+                    BeginOutsideScope(_guards);
+                    _guarding = true;
+                    _guardRecords = IndirectGuardPipeline.BatchRecords;
                 }
 
+                if (_guardRecords + records > IndirectGuardPipeline.BatchRecords && !TryOpenGuards(_guards)) return false;
                 var pipeline = _host._presenter.GetOrCreateIndirectGuardPipeline();
                 guarded = pipeline.ScratchSlot(_guardSlot + _guardRecords);
                 for (var record = 0; record < records; record++)
                 {
-                    var from = offset + (offsets.IsEmpty ? 0u : offsets[record]);
-                    pipeline.WriteDrawRecord(new Span<uint>(_guardWords + SpirvIndirectGuard.BatchHeaderWords + _guardRecords * SpirvIndirectGuard.PushWordCount, (int)SpirvIndirectGuard.PushWordCount),
-                        recipe.Indexed, checked((uint)((from - _guardBase) / sizeof(uint))), _guardSlot + _guardRecords, draw.Count);
+                    var from = source.DeviceAddress + source.Offset(draw.Arguments) + (offsets.IsEmpty ? 0u : offsets[record]);
+                    var words = new Span<uint>(_guardWords + SpirvIndirectGuard.BatchHeaderWords + _guardRecords * SpirvIndirectGuard.RecordWords, (int)SpirvIndirectGuard.RecordWords);
+                    pipeline.WriteDrawRecord(words, recipe.Indexed, (uint)from, _guardSlot + _guardRecords, draw.Count);
+                    words[9] = (uint)(from >> 32);
                     _guardRecords++;
                 }
 
@@ -896,23 +891,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 Check(_vk.BeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
             }
 
-            private bool TryOpenGuards(CommandBuffer command, GpuBuffer source, ulong offset)
+            private bool TryOpenGuards(CommandBuffer command)
             {
+                // The words are bound as a storage buffer.
+                var alignment = (uint)_host._deviceInfo.MinStorageBufferOffsetAlignment;
+                _slabUsed = (_slabUsed + alignment - 1) & ~(alignment - 1);
                 if (!TryReserve((uint)IndirectGuardPipeline.BatchWordBytes, out var words, out var target)) return false;
                 words[0] = 0;
-                var pipeline = _host._presenter.GetOrCreateIndirectGuardPipeline();
-                var device = _host._deviceInfo;
-                var alignment = Math.Max(1, device.MinStorageBufferOffsetAlignment);
                 var buffer = _record.Store.Slabs[_slab].Buffer;
-                _guardBase = offset / alignment * alignment;
-                var length = Math.Min(device.MaxStorageBufferRange & ~3u, (source.Size - _guardBase) & ~3ul);
-                _guardEnd = _guardBase + length;
-                var read = new BufferBinding(source.Handle.Handle, _guardBase);
-                var written = new BufferBinding(buffer.Handle.Handle, target - buffer.DeviceAddress);
-                _guardSlot = pipeline.RecordDrawBatch(command, read, length, written);
+                _guardSlot = _host._presenter.GetOrCreateIndirectGuardPipeline().RecordBatch(command, buffer, target - buffer.DeviceAddress);
                 _guardWords = words;
                 _guardRecords = 0;
-                _guarded = source;
                 return true;
             }
 

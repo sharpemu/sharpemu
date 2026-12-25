@@ -50,6 +50,10 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TaskLaunchedIndirectMeshDrawRendersGuestInputs(uint waveSize, bool gpuArguments)
         => RenderMeshDraw(waveSize, false, indirect: true, taskLaunched: true, gpuArguments: gpuArguments);
 
+    [Fact]
+    public void AWorkerLaunchesAnIndirectMeshDrawFromGpuCounts() =>
+        RenderMeshDraw(32, indexed: false, indirect: true, gpuArguments: true);
+
     [Theory]
     [InlineData(32u, false)]
     [InlineData(64u, false)]
@@ -151,9 +155,10 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Write(sourceArguments, [3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
                     255, 255, 255, 255, 0, 0, 0, 0]);
                 presenter.Run(() => harness.Cache.CopyBuffer(arguments, sourceArguments, 20, false, false));
-                presenter.Run(() => executor.DrawIndexed(1, banks,
-                    new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
-                        DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments }));
+                var draw = new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
+                    DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments };
+                presenter.Run(() => executor.DrawIndexed(1, banks, draw));
+                if (taskLaunched) RecordOnAWorker(presenter, provider, worker => worker.DrawIndexed(2, banks, draw));
             }
             else if (indexGroups)
             {
@@ -197,7 +202,9 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Write(arguments, [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             }
 
-            presenter.Run(() => executor.DrawAuto(1, banks, Draw() with { IndirectArgumentsAddress = arguments }));
+            var draw = Draw() with { IndirectArgumentsAddress = arguments };
+            presenter.Run(() => executor.DrawAuto(1, banks, draw));
+            if (gpuArguments) RecordOnAWorker(presenter, provider, worker => worker.DrawAuto(2, banks, draw));
         }
         else
         {

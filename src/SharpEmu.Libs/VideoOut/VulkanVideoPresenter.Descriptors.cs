@@ -2298,7 +2298,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private const uint TableBlockAlignment = 16;
 
-        private BufferView UploadDwords(uint[] data, string label, ShaderProgramInfo program, bool byIdentity)
+        private BufferView UploadDwords(uint[] data, string label, ShaderProgramInfo program, bool byIdentity, bool writable = false)
         {
             if (data.Length == 0)
             {
@@ -2307,7 +2307,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(data);
             var alignment = Math.Max(TransientDataAlignment, (uint)_presenter._minStorageBufferOffsetAlignment);
-            if (!_worker && _contentUploads is { } arena &&
+            if (!writable && !_worker && _contentUploads is { } arena &&
                 (byIdentity ? arena.TryUpload(data, alignment, out var arenaBuffer, out var arenaOffset) : arena.TryUpload(bytes, alignment, out arenaBuffer, out arenaOffset)))
             {
                 return new BufferView(arenaBuffer, arenaOffset, (ulong)bytes.Length);
@@ -2365,7 +2365,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (layout.Find(DescriptorBindingKind.ShaderData) is not null)
             {
-                prepared.Descriptors.ShaderData = UploadDwords(shaderData, "shader data", program, byIdentity: false);
+                prepared.Descriptors.ShaderData = UploadDwords(shaderData, "shader data", program, byIdentity: false, writable: prepared.Stage.GpuThreadLimits);
             }
 
             if (layout.Find(DescriptorBindingKind.CallRecords) is not null)

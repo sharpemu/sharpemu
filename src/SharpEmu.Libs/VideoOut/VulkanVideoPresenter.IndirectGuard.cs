@@ -48,16 +48,10 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         public bool GuardsIndirectArguments => _presenter._pushDescriptorApi is not null;
 
-        public BufferBinding GuardIndirectDispatch(
-            IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-            ReadOnlySpan<int> physicalAxisOfLogical) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical, null);
+        private readonly DispatchChain _chain = new();
+        DispatchChain IRenderHost.DispatchChain => _chain;
 
-        BufferBinding IRenderHost.GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-            ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) =>
-            GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical, chain);
-
-        private BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-            ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain? chain)
+        public BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress, ReadOnlySpan<int> physicalAxisOfLogical)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             if (physicalAxisOfLogical is not [0, 1, 2] && _worker)
@@ -88,17 +82,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             EndRendering();
-            if (chain is not null && TryGuardDispatchInBatch(src, address, physicalAxisOfLogical, chain, out var batched))
-            {
-                return batched;
-            }
-
+            if (source is not null && TryBatchDispatch(source, src.Offset, address, physicalAxisOfLogical, [], null, out var batched)) return batched;
             var command = BeginBatchedGuestCommands();
-            if (chain is not null && source is not null && TryOpenDispatchBatch(command, source, src, physicalAxisOfLogical, chain, out batched))
-            {
-                return batched;
-            }
-
             var argumentsOrdered = CurrentRecording().HandleRecordedFullBarrier;
             return _presenter.GetOrCreateIndirectGuardPipeline()
                 .RecordDispatch(command, src, physicalAxisOfLogical, argumentsOrdered);
@@ -125,33 +110,17 @@ internal static unsafe partial class VulkanVideoPresenter
             BufferBinding arguments, uint boundIndexRange, ReadOnlySpan<uint> offsets)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            if (TryGuardDrawInBatch(arguments, indexed: true, boundIndexRange, offsets, out var guarded))
-            {
-                return guarded;
-            }
-
+            if (TryGuardDrawInBatch(arguments, true, boundIndexRange, offsets, out var guarded, open: true)) return guarded;
             EndRendering();
-            var command = BeginBatchedGuestCommands();
-            var pipeline = _presenter.GetOrCreateIndirectGuardPipeline();
-            return TryOpenDrawBatch(command, pipeline, arguments, indexed: true, boundIndexRange, offsets, out guarded)
-                ? guarded
-                : pipeline.RecordDrawIndexed(command, arguments, boundIndexRange, offsets);
+            return _presenter.GetOrCreateIndirectGuardPipeline().RecordDrawIndexed(BeginBatchedGuestCommands(), arguments, boundIndexRange, offsets);
         }
 
         public BufferBinding GuardIndirectDraw(BufferBinding arguments)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-            if (TryGuardDrawInBatch(arguments, indexed: false, 0, [], out var guarded))
-            {
-                return guarded;
-            }
-
+            if (TryGuardDrawInBatch(arguments, false, 0, [], out var guarded, open: true)) return guarded;
             EndRendering();
-            var command = BeginBatchedGuestCommands();
-            var pipeline = _presenter.GetOrCreateIndirectGuardPipeline();
-            return TryOpenDrawBatch(command, pipeline, arguments, indexed: false, 0, [], out guarded)
-                ? guarded
-                : pipeline.RecordDrawAuto(command, arguments);
+            return _presenter.GetOrCreateIndirectGuardPipeline().RecordDrawAuto(BeginBatchedGuestCommands(), arguments);
         }
 
         public bool TryGuardIndirectDrawInScope(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
@@ -258,101 +227,82 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The guarded draws of one rendering scope share one guard pass. The draw that must end the scope records a pass for
-        // up to BatchRecords records and writes its own; the scope it begins next takes the batch, and the later guarded
-        // draws of that scope write their words (host memory, read when the submission runs) and draw from their slots. The
-        // pass read the arguments before the scope, so a scope whose draw may write memory, and an ended scope, take no more.
-        private IndirectGuardPipeline? _drawBatchPipeline;
-        private bool _drawBatchPending;
-        private long _drawBatchScope = -1;
-        private ulong _drawBatchSource;
-        private ulong _drawBatchBase;
-        private ulong _drawBatchEnd;
-        private int _drawBatchFirstSlot;
-        private int _drawBatchRecords;
-        private GpuBuffer? _drawBatchWords;
-        private ulong _drawBatchWordsOffset;
-        // The buffer ObtainBuffer returned last: its size bounds the batch's argument window.
         private GpuBuffer? _lastObtainedBuffer;
+        private IndirectGuardPipeline _batchPipeline = null!;
+        private GpuBuffer _batchWords = null!;
+        private ulong _batchOffset;
+        private long _batchGeneration;
+        private long _batchAccesses;
+        private int _firstSlot;
+        private int _batchCount;
 
-        private IndirectGuardPipeline? _dispatchBatchPipeline;
-        private RecordingBuffer? _dispatchBatchRecording;
-        private long _dispatchBatchGeneration;
-        private long _dispatchBatchAccesses;
-        private ulong _dispatchBatchSource;
-        private ulong _dispatchBatchBase;
-        private ulong _dispatchBatchEnd;
-        private int _dispatchBatchFirstSlot;
-        private int _dispatchBatchRecords;
-        private GpuBuffer? _dispatchBatchWords;
-        private ulong _dispatchBatchWordsOffset;
-        private const ulong DispatchArgumentBytes = 3u * sizeof(uint);
+        private Span<uint> BatchWords => System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+            _batchWords.Mapped.Slice((int)_batchOffset, (int)IndirectGuardPipeline.BatchWordBytes));
 
-        private bool TryGuardDispatchInBatch(BufferBinding src, ulong address, ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain,
-            out BufferBinding guarded)
+        // The first item records the pass. Later items can append until a command may have written their input.
+        private bool TryBatch(ulong address, ulong bytes, int count, bool open, BufferBinding? limits = null)
         {
-            guarded = default;
             var recording = CurrentRecording();
-            if (_dispatchBatchRecording != recording || _dispatchBatchGeneration != recording.Generation ||
-                _dispatchBatchAccesses != recording.NativeAccesses || _dispatchBatchRecords == IndirectGuardPipeline.BatchRecords ||
-                src.Handle != _dispatchBatchSource || (src.Offset & 3) != 0 || src.Offset < _dispatchBatchBase ||
-                src.Offset + DispatchArgumentBytes > _dispatchBatchEnd || !chain.HoldsGuardedArguments(address, DispatchArgumentBytes))
+            if (_batchGeneration == recording.Generation && _batchAccesses == recording.NativeAccesses && !_renderingWritesMemory &&
+                _batchCount + count <= IndirectGuardPipeline.BatchRecords && _chain.HoldsGuardedArguments(address, bytes) &&
+                (limits is null || limits.Value.Handle == _batchWords.Handle.Handle))
             {
-                return false;
+                if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardsShared.Increment();
+                return true;
             }
 
-            guarded = WriteDispatchRecord(src, physicalAxisOfLogical);
-            if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardsShared.Increment();
-            return true;
-        }
-
-        private bool TryOpenDispatchBatch(CommandBuffer command, GpuBuffer source, BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical,
-            DispatchChain chain, out BufferBinding guarded)
-        {
-            guarded = default;
-            var alignment = _deviceInfo.MinStorageBufferOffsetAlignment;
-            var limit = _deviceInfo.MaxStorageBufferRange & ~3u;
-            var begin = source.Size <= limit ? 0 : src.Offset / alignment * alignment;
-            var end = begin + Math.Min(limit, (source.Size - begin) & ~3ul);
-            if ((src.Offset & 3) != 0 || src.Offset + DispatchArgumentBytes > end || !TryReserveBatchWords(out var words, out var wordsOffset))
-            {
-                return false;
-            }
-
-            var pipeline = _presenter.GetOrCreateIndirectGuardPipeline();
-            words.Mapped.Slice((int)wordsOffset, sizeof(uint)).Clear();
-            _dispatchBatchFirstSlot = pipeline.RecordDispatchBatch(command, new BufferBinding(src.Handle, begin), end - begin,
-                new BufferBinding(words.Handle.Handle, wordsOffset));
-            var recording = CurrentRecording();
-            _dispatchBatchPipeline = pipeline;
-            _dispatchBatchRecording = recording;
-            _dispatchBatchGeneration = recording.Generation;
-            _dispatchBatchAccesses = recording.NativeAccesses;
-            _dispatchBatchSource = src.Handle;
-            _dispatchBatchBase = begin;
-            _dispatchBatchEnd = end;
-            _dispatchBatchWords = words;
-            _dispatchBatchWordsOffset = wordsOffset;
-            _dispatchBatchRecords = 0;
-            chain.NoteGuardPass();
+            if (!open || !TryReserveBatchWords(out var words, out var offset) ||
+                (limits is { } target && target.Handle != words.Handle.Handle)) return false;
+            EndRendering();
+            RequestGuestMemoryBarrier(ShaderWriteHazardRequest);
+            _batchPipeline = _presenter.GetOrCreateIndirectGuardPipeline();
+            _batchWords = words;
+            _batchOffset = offset;
+            _batchCount = 0;
+            _firstSlot = _batchPipeline.RecordBatch(BeginBatchedGuestCommands(), words, offset);
+            _batchGeneration = recording.Generation;
+            _batchAccesses = recording.NativeAccesses;
+            _chain.NoteGuardPass();
             if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardPasses.Increment();
-            guarded = WriteDispatchRecord(src, physicalAxisOfLogical);
             return true;
         }
 
-        private BufferBinding WriteDispatchRecord(BufferBinding src, ReadOnlySpan<int> physicalAxisOfLogical)
+        private Span<uint> BatchRecord(ulong source, int index = 0)
         {
-            var words = _dispatchBatchWords!;
-            var region = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
-                words.Mapped.Slice((int)_dispatchBatchWordsOffset, (int)IndirectGuardPipeline.BatchWordBytes));
-            var record = _dispatchBatchRecords++;
-            var slot = _dispatchBatchFirstSlot + record;
-            _dispatchBatchPipeline!.WriteDispatchRecord(
-                region.Slice((int)(SpirvIndirectGuard.BatchHeaderWords + record * SpirvIndirectGuard.PushWordCount), (int)SpirvIndirectGuard.PushWordCount),
-                checked((uint)((src.Offset - _dispatchBatchBase) / sizeof(uint))), slot, physicalAxisOfLogical);
-            region[0] = (uint)_dispatchBatchRecords;
-            words.Flush(_dispatchBatchWordsOffset, BatchWordsReservation);
-            return _dispatchBatchPipeline.ScratchSlot(slot);
+            var record = _batchCount + index;
+            const int size = (int)SpirvIndirectGuard.RecordWords;
+            var words = BatchWords.Slice((int)SpirvIndirectGuard.BatchHeaderWords + record * size, size);
+            words[9] = (uint)(source >> 32);
+            return words;
+        }
+
+        private void PublishBatch(int count)
+        {
+            _batchCount += count;
+            BatchWords[0] = (uint)_batchCount;
+            _batchWords.Flush(_batchOffset, BatchWordsReservation);
+        }
+
+        private bool TryBatchDispatch(GpuBuffer source, ulong offset, ulong address, ReadOnlySpan<int> axes, ReadOnlySpan<uint> sizes,
+            BufferBinding? limits, out BufferBinding guarded)
+        {
+            guarded = default;
+            if (!source.HasDeviceAddress || (offset & 3) != 0 || axes.Length != 3 ||
+                (uint)axes[0] > 2 || (uint)axes[1] > 2 || (uint)axes[2] > 2 || !TryBatch(address, 12, 1, open: true, limits)) return false;
+            var input = source.DeviceAddress + offset;
+            var slot = _firstSlot + _batchCount;
+            var words = BatchRecord(input);
+            _batchPipeline.WriteDispatchRecord(words, (uint)input, slot, axes);
+            if (!sizes.IsEmpty)
+            {
+                words[0] = SpirvIndirectGuard.KindThreads;
+                for (var i = 0; i < 3; i++) words[10 + i] = Math.Max(1u, sizes[i]);
+                words[13] = limits is { } target ? checked((uint)(target.Offset / sizeof(uint))) : uint.MaxValue;
+            }
+
+            PublishBatch(1);
+            guarded = _batchPipeline.ScratchSlot(slot);
+            return true;
         }
 
         private const ulong BatchWordsReservation = (IndirectGuardPipeline.BatchWordBytes + 255) & ~255ul;
@@ -389,95 +339,31 @@ internal static unsafe partial class VulkanVideoPresenter
             return span;
         }
 
-        // Dword-aligned records whose words all lie inside the batch's source window.
-        private static bool FitsDrawBatchWindow(BufferBinding arguments, bool indexed, ReadOnlySpan<uint> offsets, ulong windowBase, ulong windowEnd)
+        private bool TryGuardDrawInBatch(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
+            out BufferBinding guarded, bool open = false)
         {
-            if ((arguments.Offset & 3) != 0 || arguments.Offset < windowBase || arguments.Offset > windowEnd ||
-                DrawArgumentBytes(indexed, offsets) > windowEnd - arguments.Offset)
-            {
-                return false;
-            }
-
+            guarded = default;
+            var count = Math.Max(1, offsets.Length);
+            var bytes = DrawArgumentBytes(indexed, offsets);
+            if (_lastObtainedBuffer is not { HasDeviceAddress: true } source || source.Handle.Handle != arguments.Handle ||
+                count > IndirectGuardPipeline.BatchRecords || (!open && !_renderingActive) || (arguments.Offset & 3) != 0 ||
+                arguments.Offset > source.Size || bytes > source.Size - arguments.Offset) return false;
             foreach (var offset in offsets)
             {
                 if ((offset & 3) != 0) return false;
             }
 
+            if (!TryBatch(source.CpuAddress + arguments.Offset, bytes, count, open)) return false;
+            var first = _firstSlot + _batchCount;
+            for (var i = 0; i < count; i++)
+            {
+                var input = source.DeviceAddress + arguments.Offset + (offsets.IsEmpty ? 0u : offsets[i]);
+                _batchPipeline.WriteDrawRecord(BatchRecord(input, i), indexed, (uint)input, first + i, boundIndexRange);
+            }
+
+            PublishBatch(count);
+            guarded = _batchPipeline.ScratchSlot(first);
             return true;
-        }
-
-        private bool TryGuardDrawInBatch(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets,
-            out BufferBinding guarded)
-        {
-            guarded = default;
-            if (!_renderingActive || _drawBatchScope != _renderingScopesBegun || _renderingWritesMemory ||
-                arguments.Handle != _drawBatchSource || _drawBatchRecords + (offsets.IsEmpty ? 1 : offsets.Length) > IndirectGuardPipeline.BatchRecords ||
-                !FitsDrawBatchWindow(arguments, indexed, offsets, _drawBatchBase, _drawBatchEnd))
-            {
-                return false;
-            }
-
-            guarded = WriteDrawRecords(arguments, indexed, boundIndexRange, offsets);
-            return true;
-        }
-
-        private bool TryOpenDrawBatch(CommandBuffer command, IndirectGuardPipeline pipeline, BufferBinding arguments, bool indexed,
-            uint boundIndexRange, ReadOnlySpan<uint> offsets, out BufferBinding guarded)
-        {
-            guarded = default;
-            var alignment = _deviceInfo.MinStorageBufferOffsetAlignment;
-            var srcBase = arguments.Offset / alignment * alignment;
-            // An unaligned record keeps the single pass, which rejects it.
-            if (_lastObtainedBuffer is not { } source || source.Handle.Handle != arguments.Handle || source.Size <= srcBase)
-            {
-                return false;
-            }
-
-            var srcEnd = srcBase + Math.Min(_deviceInfo.MaxStorageBufferRange & ~3u, (source.Size - srcBase) & ~3ul);
-            if ((offsets.IsEmpty ? 1 : offsets.Length) > IndirectGuardPipeline.BatchRecords ||
-                !FitsDrawBatchWindow(arguments, indexed, offsets, srcBase, srcEnd))
-            {
-                return false;
-            }
-
-            if (!TryReserveBatchWords(out var words, out var wordsOffset)) return false;
-
-            _drawBatchPipeline = pipeline;
-            _drawBatchSource = arguments.Handle;
-            _drawBatchBase = srcBase;
-            _drawBatchEnd = srcEnd;
-            _drawBatchWords = words;
-            _drawBatchWordsOffset = wordsOffset;
-            _drawBatchRecords = 0;
-            words.Mapped.Slice((int)wordsOffset, sizeof(uint)).Clear();
-            _drawBatchFirstSlot = pipeline.RecordDrawBatch(command, new BufferBinding(arguments.Handle, srcBase),
-                _drawBatchEnd - srcBase, new BufferBinding(words.Handle.Handle, wordsOffset));
-            // The scope this draw begins next takes the batch (BeginRendering); any other EndRendering drops it.
-            _drawBatchPending = true;
-            guarded = WriteDrawRecords(arguments, indexed, boundIndexRange, offsets);
-            return true;
-        }
-
-        private BufferBinding WriteDrawRecords(BufferBinding arguments, bool indexed, uint boundIndexRange, ReadOnlySpan<uint> offsets)
-        {
-            var words = _drawBatchWords!;
-            var region = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
-                words.Mapped.Slice((int)_drawBatchWordsOffset, (int)IndirectGuardPipeline.BatchWordBytes));
-            var first = _drawBatchRecords;
-            var records = offsets.IsEmpty ? 1 : offsets.Length;
-            for (var index = 0; index < records; index++)
-            {
-                var job = _drawBatchRecords++;
-                var srcWord = checked((uint)((arguments.Offset - _drawBatchBase + (offsets.IsEmpty ? 0u : offsets[index])) / sizeof(uint)));
-                _drawBatchPipeline!.WriteDrawRecord(
-                    region.Slice((int)(SpirvIndirectGuard.BatchHeaderWords + job * SpirvIndirectGuard.PushWordCount),
-                        (int)SpirvIndirectGuard.PushWordCount),
-                    indexed, srcWord, _drawBatchFirstSlot + job, boundIndexRange);
-            }
-
-            region[0] = (uint)_drawBatchRecords;
-            words.Flush(_drawBatchWordsOffset, BatchWordsReservation);
-            return _drawBatchPipeline!.ScratchSlot(_drawBatchFirstSlot + first);
         }
     }
 }

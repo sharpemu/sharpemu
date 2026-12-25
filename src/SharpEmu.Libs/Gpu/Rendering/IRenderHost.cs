@@ -342,8 +342,7 @@ public interface IRenderHost
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
 
-    internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);
+    internal DispatchChain? DispatchChain => null;
 
     // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
     void DispatchIndirect(BufferBinding arguments) =>

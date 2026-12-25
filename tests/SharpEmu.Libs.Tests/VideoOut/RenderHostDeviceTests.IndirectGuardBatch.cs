@@ -44,6 +44,15 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     [Fact]
+    public void DrawsShareThePassOfAPermutedDispatch()
+    {
+        if (RunBatchScenario(false, false, null, dispatchFirst: true) is not { } run) return;
+        Assert.Equal([1u, 2u, 9u], run.Slots[0][..3]);
+        Assert.Equal([true, true, true], run.ActiveAfter[1..]);
+        Assert.Equal([7u, 2u, 1u, 4u, 0u], run.Slots[2]);
+    }
+
+    [Fact]
     public void AMemoryWritingDrawEndsTheBatchSoTheNextGuardedDrawRunsItsOwnPass()
     {
         if (RunBatchScenario(writingDrawBeforeThird: true, endScopeBeforeFourth: false, rewriteFourth: null) is not { } run) return;
@@ -89,7 +98,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
     }
 
-    private (uint[][] Slots, bool[] ActiveAfter)? RunBatchScenario(bool writingDrawBeforeThird, bool endScopeBeforeFourth, uint[]? rewriteFourth)
+    private (uint[][] Slots, bool[] ActiveAfter)? RunBatchScenario(bool writingDrawBeforeThird, bool endScopeBeforeFourth, uint[]? rewriteFourth, bool dispatchFirst = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return null;
         using var fatal = new FatalScope();
@@ -135,8 +144,10 @@ public sealed unsafe partial class RenderHostDeviceTests
                         host.BeginRendering(in state);
                     }
 
-                    guarded[draw] = host.GuardIndirectIndexedDraw(arguments with { Offset = arguments.Offset + (ulong)draw * 20 },
-                        BatchBoundIndexRange, []);
+                    guarded[draw] = dispatchFirst && draw == 0
+                        ? host.GuardIndirectDispatch(null, address + 60, [2, 0, 1])
+                        : host.GuardIndirectIndexedDraw(arguments with { Offset = arguments.Offset + (ulong)draw * 20 }, BatchBoundIndexRange,
+                            draw == 0 ? new uint[64] : []);
                     activeAfter[draw] = presenter.GetField<bool>("_renderingActive");
                     host.BeginRendering(in state);
                 }
@@ -148,7 +159,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 SType = StructureType.MemoryBarrier,
                 SrcAccessMask = AccessFlags.ShaderWriteBit,
-                DstAccessMask = AccessFlags.TransferReadBit | AccessFlags.HostReadBit,
+                DstAccessMask = AccessFlags.TransferReadBit,
             };
             _vulkan!.Vk.CmdPipelineBarrier(command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.TransferBit, 0, 1,
                 &toTransfer, 0, null, 0, null);

@@ -1629,8 +1629,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            // A draw guard batch recorded for this draw (no scope open since) goes to the scope it begins.
-            var takesDrawBatch = _drawBatchPending && !_renderingActive;
             EndRendering();
             // A scope whose first draw writes memory never defers a guest flush: a flush inside it ends the scope
             // and orders all preceding draws. After the segment entry barrier it needs no speculative barrier.
@@ -1642,7 +1640,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 RequestGuestMemoryBarrier(GlobalMemoryBarrier);
             }
 
-            var command = BeginBatchedGuestCommands();
+            var command = BeginImageCommands();
             _commandBuffer = command;
             if (DeferGlobalBarriers && !BatchBarriers)
             {
@@ -1730,10 +1728,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.CmdBeginRendering(command, &rendering);
             }
             _renderingScopesBegun++;
-            if (takesDrawBatch)
-            {
-                _drawBatchScope = _renderingScopesBegun;
-            }
 
             _keptTextureSets[0] = null;
             _keptTextureSets[1] = null;
@@ -1760,8 +1754,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void EndRendering()
         {
-            _drawBatchPending = false;
-            _drawBatchScope = -1;
             if (!_renderingActive)
             {
                 return;
@@ -1770,7 +1762,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderingActive = false;
             var completed = _renderingState;
             _renderingState = default;
-            var command = new CommandBuffer(CurrentRecording().Handle);
+            if (_renderingWritesMemory) _batchGeneration = 0;
+            var command = new CommandBuffer(CurrentRecording().RenderingHandle);
             EndWorkerQuery(command);
             if (!_worker)
             {

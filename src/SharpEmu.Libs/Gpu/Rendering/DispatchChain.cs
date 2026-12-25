@@ -28,6 +28,8 @@ internal sealed class DispatchChain
     private bool _recordSharesMemory;
     private bool _indirect;
     private bool _recordUnknownAccesses;
+    // It counts through an address.
+    private bool _recordCountsAnywhere;
     private bool _recordArgumentsGuarded;
     private bool _dropped;
     private bool _guestSynced = true;
@@ -90,7 +92,8 @@ internal sealed class DispatchChain
             return keep;
         }
 
-        var countsOverStore = (_storedAnywhere && _recordAtomic.Count != 0) || Overlaps(_recordAtomic, _written) || Overlaps(_recordAtomic, _unorderedStores);
+        var countsOverStore = (_storedAnywhere && _recordAtomic.Count != 0) || Overlaps(_recordAtomic, _written) || Overlaps(_recordAtomic, _unorderedStores) ||
+            (_recordCountsAnywhere && (_storedAnywhere || _written.Count != 0 || _unorderedStores.Count != 0));
         var images = (_recordReadsImages && _wroteImages) || (_recordWritesImages && (_wroteImages || _readImages));
         if (_conservative || _recordConservative || _read.Count > MaxSpans || _written.Count > MaxSpans || _atomic.Count > MaxSpans)
         {
@@ -257,6 +260,7 @@ internal sealed class DispatchChain
         _recordProgram = 0;
         _recordArguments.Clear();
         _recordUnknownAccesses = false;
+        _recordCountsAnywhere = false;
         _recordSharesMemory = false;
         if (stage.Program is not { } program)
         {
@@ -276,14 +280,16 @@ internal sealed class DispatchChain
             _recordSharesMemory = true;
         }
 
-        // Runtime callees and heap accesses can touch resources outside the snapshot below: a guest wait orders them
-        // against every other dispatch. It still names the counters of the program itself.
-        if (program.CallRecordCallees.Count != 0 || program.Bindings is { UsesBindlessHeap: true } ||
-            stage.CallRecordRanges is { Length: > 0 })
+        // Runtime callees can reach buffers outside the snapshot. It still names the counters of the program itself.
+        if (program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is { Length: > 0 })
         {
             _recordConservative = true;
-            _recordUnknownAccesses = true;
+            _recordUnknownAccesses = program.CallRecordCallees.Any(static callee => callee.Buffers.Any(static buffer => buffer.Written)) ||
+                stage.CallRecordRanges?.Any(static range => range.Written) == true;
         }
+
+        // The heap holds images. Buffer writes that could reach counts still have descriptors.
+        _recordConservative |= program.Bindings is { UsesBindlessHeap: true };
 
         var buffers = resources.Buffers;
         for (var index = 0; index < program.Buffers.Length && index < buffers.Length; index++)
@@ -304,7 +310,7 @@ internal sealed class DispatchChain
             {
                 // No records (a zero footprint): every access is out of range, so loads return zero and stores drop.
                 _recordConservative = true;
-                _recordUnknownAccesses |= descriptor.Footprint() is null;
+                _recordUnknownAccesses |= descriptor.Footprint() is null && (program.Buffers[index].Written || program.Buffers[index].Atomic);
                 continue;
             }
 
@@ -364,10 +370,12 @@ internal sealed class DispatchChain
             }
         }
 
-        if (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0)
+        // The ranges leave out what a program stores through descriptors it finds at run time.
+        if (program.WritesDeviceAddresses || (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0))
         {
             _recordConservative = true;
-            _recordUnknownAccesses = true;
+            _recordUnknownAccesses |= program.WritesDeviceAddresses;
+            _recordCountsAnywhere = program.CountsThroughDeviceAddresses;
         }
 
         if (record.IndirectArgumentsAddress != 0)

@@ -62,6 +62,7 @@ public class ShaderProgramInfo
     public int InstanceOffsetScalarRegister { get; init; } = NoScalarRegister;
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
+    public bool CountsThroughDeviceAddresses { get; init; }
     public bool DeviceAddressReadsBounded { get; init; }
 
     // See ShaderResourcePlan.DeviceAddressReadsWindowed.

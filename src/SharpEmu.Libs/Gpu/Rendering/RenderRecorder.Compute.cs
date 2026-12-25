@@ -14,6 +14,7 @@ internal sealed partial class RenderRecorder
     private ComputeProgram? _keptComputeProgram;
     private PipelineHandle _keptComputePipeline;
     private DispatchChain? _dispatchChain;
+    private DispatchChain Chain => _dispatchChain ??= _host.DispatchChain ?? new();
 
     public void BeginRecording() => _dispatchChain?.BeginRecording();
 
@@ -248,14 +249,14 @@ internal sealed partial class RenderRecorder
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
-            var chain = _dispatchChain ??= new DispatchChain();
+            var chain = Chain;
             var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
-                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input), chain)
+                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
                 : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
             var stage = input.Stage;
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded: guardedDispatch.Handle != 0))
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded: guardedDispatch.Handle != 0 || threadDispatch is not null))
             {
                 _host.ShaderWriteHazardBarrier();
             }
@@ -395,7 +396,7 @@ internal sealed partial class RenderRecorder
             return DispatchMiss(11);
         }
 
-        var chain = _dispatchChain ??= new DispatchChain();
+        var chain = Chain;
         if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
         {
             _host.ShaderWriteHazardBarrier();

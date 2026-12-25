@@ -21,7 +21,8 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void IndirectMeshResourcesSurviveAbandonmentAndCompletion(bool record, bool invalid)
+    [InlineData(true, false, true)]
+    public void IndirectMeshResourcesSurviveAbandonmentAndCompletion(bool record, bool invalid, bool submittedBefore = false)
     {
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
         if (!_vulkan.SupportsMeshShaders)
@@ -42,12 +43,14 @@ public sealed unsafe partial class RenderHostDeviceTests
             0, 0, 0, 0, 0, 0, 0, 0]);
         var request = new IndirectMeshDrawRequest(memory, memory + 64, 8, 2, false, 1,
             new MeshExecutionLimits { MaxGroupCountX = 64, MaxGroupCountY = 64, MaxGroupTotalCount = 64 });
+        if (submittedBefore) request = IndirectMeshDrawRequest.ForAutomaticDraw(memory, false, 1, request.Limits);
         presenter.Run(() =>
         {
             for (var index = 0; index < 3; index++)
             {
                 using var preparation = presenter.RenderHost.BeginPreparation();
                 using var draw = presenter.RenderHost.PrepareIndirectMeshDraw(request);
+                if (submittedBefore) presenter.InvokeMethod("FlushBatchedGuestCommands");
                 if (record) draw.Prepare();
             }
             harness.Scheduler.Finish();

@@ -5,6 +5,7 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.VideoOut;
@@ -26,11 +27,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public IIndirectMeshDraw PrepareIndirectMeshDraw(in IndirectMeshDrawRequest request)
         {
-            if (_worker && !request.TaskLaunched)
-            {
-                throw Serial("indirect mesh draw", resumable: true);
-            }
-
             _ = RequirePreparation();
             if (!SupportsIndirectMeshDraw) throw SubmissionScheduler.Fatal("The Vulkan device has no indirect mesh command.");
             if (request.TaskLaunched)
@@ -38,6 +34,35 @@ internal static unsafe partial class VulkanVideoPresenter
                 return PrepareTaskLaunchedMeshDraw(in request);
             }
 
+            if (request.Automatic && request.IndexAddress == 0 && request.IndexCapacity == 0 &&
+                request.PrimitivesPerGroup is > 0 and <= IndirectMeshDrawRequest.MaximumIndexCapacity &&
+                (request.ArgumentsAddress & 3) == 0 && GuardsIndirectArguments)
+            {
+                var (buffer, offset) = _worker
+                    ? ObtainBufferForSlice(request.ArgumentsAddress, 16, isWritten: false, isTexelBuffer: false)
+                    : _bufferCache.ObtainBuffer(request.ArgumentsAddress, 16, false);
+                if (buffer.HasDeviceAddress && TryBatch(request.ArgumentsAddress, 16, 1, open: true))
+                {
+                    var slot = _firstSlot + _batchCount;
+                    var input = buffer.DeviceAddress + offset;
+                    var words = BatchRecord(input);
+                    words[0] = SpirvIndirectGuard.KindMesh;
+                    words[1] = (uint)input;
+                    words[2] = (uint)slot * IndirectArgumentGuard.SlotWords;
+                    words[3] = request.Limits.MaxGroupCountX;
+                    words[4] = request.Limits.MaxGroupCountY;
+                    words[5] = request.Limits.MaxGroupTotalCount;
+                    words[6] = request.PointList ? 1u : 3u;
+                    words[7] = request.PrimitivesPerGroup;
+                    words[10] = request.PackInstances ? 1u : 0u;
+                    words[8] = (uint)(slot + IndirectGuardPipeline.BatchRecords) * IndirectArgumentGuard.SlotWords;
+                    if (!_worker) _scheduler.QueueCompletionAction(new RetainedMeshInput(buffer, offset).Dispose);
+                    PublishBatch(1);
+                    return new BatchMeshDraw(this, _batchPipeline.ScratchSlot(slot), _batchPipeline.MeshParameters(slot));
+                }
+            }
+
+            if (_worker) throw Serial("indirect mesh draw", resumable: true);
             var arguments = RetainMeshInput(request.ArgumentsAddress, request.Automatic ? 16ul : 20ul);
             RetainedMeshInput? indices = null;
             MeshIndirectPipeline.PreparedDraw? resources = null;
@@ -252,6 +277,34 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private sealed class BatchMeshDraw(RecordingHost owner, BufferBinding command, ulong parameters) : IIndirectMeshDraw
+        {
+            public ulong ParametersAddress => parameters;
+
+            // What the draw binds can submit the pass before the draw: its record was counted with it, and the barrier behind the pass
+            // covers later submissions.
+            public void Prepare() { }
+
+            public void Draw() => owner.DrawIndirectMesh(command);
+            public void Dispose() { }
+        }
+
+        private void DrawIndirectMesh(BufferBinding launch)
+        {
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
+            var command = BeginBatchedGuestCommands();
+            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
+            MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
+            CountSamples(command);
+            _presenter._cmdDrawMeshTasksIndirect(command, new Silk.NET.Vulkan.Buffer(launch.Handle), launch.Offset, 1, 12);
+            TraceOcclusionDraw();
+            if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
+            _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.MeshDraw,
+                _boundGraphicsPipeline?.Id ?? 0, 0, 0, 0,
+                _profileMeshDrawState with { Width = _renderingState.Width, Height = _renderingState.Height });
+            CountDraw();
+        }
+
         private sealed class PreparedIndirectMesh(RecordingHost owner, MeshIndirectPipeline.PreparedDraw resources,
             RetainedMeshInput arguments, RetainedMeshInput? indices, ulong argumentsAddress, uint capacity) : IIndirectMeshDraw
         {
@@ -291,20 +344,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public void Draw()
             {
-                using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
                 if (!_recorded || _disposed || _tick != owner._scheduler.CurrentTick)
                     throw SubmissionScheduler.Fatal("The indirect mesh draw lost its recording lifetime.");
-                var command = owner.BeginBatchedGuestCommands();
-                owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
-                owner.MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
-                owner.CountSamples(command);
-                owner._presenter._cmdDrawMeshTasksIndirect(command, resources.CommandBuffer, 0, 1, 12);
-                owner._presenter._occlusionQueries?.TraceDraw();
-                if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);
-                owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.MeshDraw,
-                    owner._boundGraphicsPipeline?.Id ?? 0, 0, 0, 0,
-                    owner._profileMeshDrawState with { Width = owner._renderingState.Width, Height = owner._renderingState.Height });
-                owner.CountDraw();
+                owner.DrawIndirectMesh(new BufferBinding(resources.CommandBuffer.Handle, 0));
             }
 
             public void Dispose()

@@ -109,7 +109,7 @@ public sealed class DispatchChainTests : IDisposable
     }
 
     // Counters are cleared by a dispatch in front, without a wait: the counts need the clear done. That holds behind another dispatch, too, and for
-    // a program with images in the heap or with callees. Counts over counts share the chain.
+    // a program with images in the heap or with callees. Counts over counts share the chain, and so does what only stores, or reads, at an unknown place.
     [Theory]
     [InlineData("the clear", 2)]
     [InlineData("other memory", 1)]
@@ -118,6 +118,11 @@ public sealed class DispatchChainTests : IDisposable
     [InlineData("the clear, with callees", 2)]
     [InlineData("a clear anywhere", 2)]
     [InlineData("a clear anywhere, behind another dispatch", 2)]
+    [InlineData("a clear by a callee", 2)]
+    [InlineData("reads by a callee", 1)]
+    [InlineData("the clear, from anywhere", 2)]
+    [InlineData("the clear, from anywhere, behind another dispatch", 2)]
+    [InlineData("stores from anywhere", 1)]
     [InlineData("counts", 1)]
     public void CountsOverAClearKeepTheirBarrier(string over, int barriers)
     {
@@ -125,13 +130,20 @@ public sealed class DispatchChainTests : IDisposable
         if (over.StartsWith("a clear anywhere"))
             DispatchStage(1, new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true, WritesDeviceAddresses = true },
                 new ResourceSnapshot { Buffers = [other] }));
+        else if (over.EndsWith("by a callee"))
+            DispatchStage(1, Stage(new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Buffers = [Written], CallRecordCallees = [new([], [new(0, Written: over.StartsWith("a clear"))], 16)],
+            }, [other]));
         else Dispatch(1, [over == "counts" ? Atomic : Written, Written], [counters, other]);
         if (over == "counts" || over.EndsWith("behind another dispatch")) DispatchStage(2, OtherProgram(Written, other));
+        var anywhere = over.Contains("from anywhere");
         var counts = new ShaderProgramInfo
         {
-            Stage = ShaderStageKind.Compute, Buffers = [Atomic], Bindings = over.EndsWith("heap") ? new BindingLayout { UsesBindlessHeap = true } : null,
+            Stage = ShaderStageKind.Compute, Buffers = [anywhere ? Written : Atomic], Bindings = over.EndsWith("heap") ? new BindingLayout { UsesBindlessHeap = true } : null,
+            UsesDeviceAddresses = anywhere, WritesDeviceAddresses = anywhere, CountsThroughDeviceAddresses = over.StartsWith("the clear, from anywhere"),
         };
-        DispatchStage(3, Stage(counts, [over == "other memory" ? BufferDescriptor(BufferB, 4, 16) : counters]) with
+        DispatchStage(3, Stage(counts, [over == "other memory" || anywhere ? BufferDescriptor(BufferB, 4, 16) : counters]) with
         {
             CallRecordRanges = over.EndsWith("callees") ? [new(1, BufferB, 64, true, true)] : null,
         });
@@ -263,6 +275,20 @@ public sealed class DispatchChainTests : IDisposable
         chain.Commit(deferred: false, promotions: 0);
 
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
+    }
+
+    // The program names a buffer it writes and a range it reads. What it stores through other addresses can be what the next dispatch reads.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoreAnywhereBesideARangeKeepsTheBarrierOfAGuestWaitOnly(bool wait)
+    {
+        DispatchStage(1, new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true, WritesDeviceAddresses = true },
+            new ResourceSnapshot { Buffers = [BufferDescriptor(BufferB, 4, 16)], DeviceAddressRanges = [new(0, BufferB + 0x1000, 4, Planned: true, Written: false)] }));
+        if (wait) _executor.NoteGuestSync();
+        Dispatch(2, [Read], [BufferDescriptor(BufferA, 4, 16)]);
+
+        Assert.Equal(wait ? 2 : 1, HazardBarriers);
     }
 
     [Theory]
