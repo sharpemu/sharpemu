@@ -41,6 +41,7 @@ public sealed class Gen5ExecSubsetAnalysisTests
     {
         Kill();
         Scalar("SMovB32", 107, Gen5Operand.Scalar(Exec));
+        Add("SCmpkEqU32", Gen5ShaderEncoding.Sopk, [Gen5Operand.Scalar(107)], [Gen5Operand.Source(129)]);
         var write = VectorAdd();
         Add("VCmpLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
         Add("VAddcU32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(5)], [Gen5Operand.Vector(6), Gen5Operand.Vector(7)]);

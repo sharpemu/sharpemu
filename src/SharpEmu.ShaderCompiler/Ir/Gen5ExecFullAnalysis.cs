@@ -199,7 +199,8 @@ public static class Gen5ExecFullAnalysis
         UInt128 written = 0;
         foreach (var destination in instruction.Destinations)
         {
-            if (destination.Kind != Gen5OperandKind.ScalarRegister)
+            // A compare with a constant names the register it reads as its destination.
+            if (destination.Kind != Gen5OperandKind.ScalarRegister || opcode.StartsWith("SCmpk", StringComparison.Ordinal))
             {
                 continue;
             }
