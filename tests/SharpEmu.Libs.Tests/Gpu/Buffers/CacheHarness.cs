@@ -327,6 +327,8 @@ internal sealed class CacheHarness : IDisposable
         {
             Images.Shutdown();
             Cache.Shutdown();
+            Cache.AsyncReadback?.Dispose();
+            Cache.AsyncReadback = null;
         }
         catch (Exception)
         {

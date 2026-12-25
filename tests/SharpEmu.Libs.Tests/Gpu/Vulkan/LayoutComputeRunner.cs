@@ -72,7 +72,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
 
         var sizes = stackalloc DescriptorPoolSize[5];
         sizes[0] = new DescriptorPoolSize(DescriptorType.StorageBuffer, 256);
-        sizes[1] = new DescriptorPoolSize(DescriptorType.SampledImage, 64);
+        sizes[1] = new DescriptorPoolSize(DescriptorType.SampledImage, 128);
         sizes[2] = new DescriptorPoolSize(DescriptorType.StorageImage, 64);
         sizes[3] = new DescriptorPoolSize(DescriptorType.Sampler, 64);
         sizes[4] = new DescriptorPoolSize(DescriptorType.UniformBuffer, 128);

@@ -687,6 +687,7 @@ public sealed class Gen5MeshShaderTests
     [InlineData(64u, 0u, 63u, "dpp", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "dpp8", ShaderStage.Compute)]
     [InlineData(64u, 0u, 63u, "dpp8", ShaderStage.Compute)]
+    [InlineData(64u, 32u, 31u, "dpp8", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "VPermlane16B32", ShaderStage.Compute)]
     [InlineData(64u, 0u, 63u, "VPermlane16B32", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "VPermlanex16B32", ShaderStage.Compute)]
@@ -716,6 +717,8 @@ public sealed class Gen5MeshShaderTests
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = waveSize, LocalSizeX = 192,
+            HostComputeSubgroup32 = stage == ShaderStage.Compute && hostSubgroupSize == 32,
+            CooperativeWave64Workgroup = stage == ShaderStage.Compute && hostSubgroupSize == 32,
             Mesh = stage == ShaderStage.Mesh
                 ? new MeshShaderConfiguration(192, 64, 0, 62, 64, 0, true, hostSubgroupSize) : null,
         };
