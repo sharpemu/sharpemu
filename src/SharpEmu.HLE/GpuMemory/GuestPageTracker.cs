@@ -245,6 +245,11 @@ public sealed partial class GuestPageTracker
         return false;
     }
 
+    // Whether the range, all of its pages clean at that CpuDirtyEpoch, still holds the same bytes: a store turns a clean page
+    // dirty first, and only pages the GPU wrote take a download.
+    public bool IsUnchangedSince(ulong vaddr, ulong size, long epoch) =>
+        !CpuDirtiedSince(vaddr, size, epoch) && !MayHaveGpuWrittenPages(vaddr, size);
+
     public bool HasGpuDirtyPages(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))

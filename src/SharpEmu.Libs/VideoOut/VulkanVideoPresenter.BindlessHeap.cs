@@ -202,7 +202,8 @@ internal static unsafe partial class VulkanVideoPresenter
             DescriptorBindingFlags.UpdateAfterBindBit | DescriptorBindingFlags.PartiallyBoundBit |
             DescriptorBindingFlags.UpdateUnusedWhilePendingBit;
 
-        // Records are read again after this many submission ticks, so a rewritten record gets its new view.
+        // The entries of a large view are looked at again after this many submission ticks, once a frame at most: ScanWrittenRecords
+        // finds the rewritten records, and an image is touched once a frame.
         private const ulong HeapRevalidationTicks = 16;
 
         // Set 1 exists on every device that supports it: programs linked with run-time call records read their records
@@ -387,6 +388,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _heapMemoryEpoch++;
             _heapPointerEpoch++;
+            // Only the command thread's items tell of the stream's own stores.
+            if (_commandThread is null) _heapTableStores++;
         }
 
         // Render thread: a command write or transfer of the stream landed on these bytes.
@@ -410,6 +413,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_heapSpans?.Overlaps(address, size) == true)
             {
+                _heapTableStores++;
                 NoteHeapMemoryChanged();
                 return;
             }
@@ -514,7 +518,16 @@ internal static unsafe partial class VulkanVideoPresenter
             public byte[] Scratch = [];
             public ulong[] Pointees = [];
             public long PointerEpoch;
+            // The CPU-dirty epoch and the stream's stores into tables from before the words were read out of clean pages.
+            public (long Dirtied, long Stores) Clean = (-1, 0);
+            // Scans in a row that found records rewritten.
+            public int Rewritten = RewrittenScans;
         }
+
+        // Scanning a smaller table costs less than keeping its pages clean.
+        private const ulong WatchedHeapBytes = 64 * 1024;
+        private const int RewrittenScans = 4;
+        private long _heapTableStores;
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
         private int _heapRequestReports;
@@ -934,7 +947,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     // A sampler view has no frame scan: its held records are compared at each new epoch instead.
                     var small = region.View.Records <= EagerHeapRecords;
                     if ((entries is not null || _heapRegionEntries.TryGetValue(region, out entries)) &&
-                        (moved || tick - entries.ValidatedTick >= (small ? 1 : HeapRevalidationTicks) ||
+                        (moved || (tick - entries.ValidatedTick >= (small ? 1 : HeapRevalidationTicks) &&
+                             (small || entries.TouchedCollection != _imageCache.CollectionTick)) ||
                          (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
                     {
                         RevalidateHeapRegion(region, entries);
@@ -978,6 +992,33 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var bytes = records * size;
+            var start = view.DescriptorAddress(heap, 0);
+            var reach = (ulong)(records - 1) * view.Stride + (ulong)size;
+            var clean = (Dirtied: -1L, _heapTableStores);
+            if (heap.PointeeOffset is null && reach >= WatchedHeapBytes &&
+                ImageDescription.IsValidRange(new(start, reach)) && _guestMemory.CanRead(start, reach))
+            {
+                if (scan.Heap == heap && scan.View == view && scan.Clean.Stores == _heapTableStores &&
+                    _bufferCache.HistoryTracker.IsUnchangedSince(start, reach, scan.Clean.Dirtied))
+                {
+                    return;
+                }
+
+                // Bound as a buffer, the table has clean pages until the next store into them. A new table, or one that changes
+                // from scan to scan, is not worth it.
+                if (scan.Rewritten < RewrittenScans)
+                {
+                    _ = BeginBatchedGuestCommands();
+                    _ = _bufferCache.ObtainBuffer(start, reach, isWritten: false, allowStream: false);
+                }
+
+                var dirtied = _bufferCache.CpuDirtyEpoch;
+                if (!_bufferCache.MayHaveCpuDirtyPages(start, reach))
+                {
+                    clean.Dirtied = dirtied;
+                }
+            }
+
             if (scan.Scratch.Length != bytes)
             {
                 scan.Scratch = new byte[bytes];
@@ -1055,41 +1096,33 @@ internal static unsafe partial class VulkanVideoPresenter
 
             scan.Heap = heap;
             scan.View = view;
+            scan.Clean = clean;
             if (rescan)
             {
                 HeapRevalidationScans.Increment();
             }
 
             // The guest's bytes only: a record a transfer or a shader left on the GPU compares as it was before.
-            var start = view.DescriptorAddress(heap, 0);
-            var reach = (ulong)(records - 1) * view.Stride + (ulong)size;
             if (_bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
             {
                 HeapGpuDirtyScans.Increment();
             }
 
-            // Most compares find no record changed: one compare of the whole view first.
-            if (next.SequenceEqual(scan.Words))
+            var last = scan.Words.AsSpan();
+            var changed = last.CommonPrefixLength(next) / size;
+            if (changed == records)
             {
+                scan.Rewritten = 0;
                 return;
             }
 
-            // Revalidation can remove an entry or add a new image class at this index.
-            // Traverse the entries that existed before this scan in record order.
-            var held = _heapRegionEntries.TryGetValue(region, out var entries)
-                ? entries.Snapshot ??= [.. entries.Order]
-                : Array.Empty<HeapEntry>();
-            var heldIndex = 0;
-            var last = scan.Words.AsSpan();
-            for (var record = 0; record < records; record++)
+            scan.Rewritten++;
+
+            var slots = region.Slots;
+            for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
             {
                 var before = last.Slice(record * size, size);
                 var now = next.Slice(record * size, size);
-                if (before.SequenceEqual(now))
-                {
-                    continue;
-                }
-
                 if (rescan)
                 {
                     ChangedHeapRecords.Increment();
@@ -1097,10 +1130,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var words = MemoryMarshal.Cast<byte, uint>(now);
                 var index = view.First + (uint)record;
-                while (heldIndex < held.Length && held[heldIndex].Index <= index)
+                for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
                 {
-                    var entry = held[heldIndex++];
-                    if (entry.Index == index)
+                    var slot = BitOperations.TrailingZeroCount(remaining);
+                    if (_heapEntries.TryGetValue((slot, index), out var entry))
                     {
                         RevalidateHeapEntry(entry, words);
                     }
@@ -1155,12 +1188,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
-            var entry = AddHeapEntry(slot, index, region, written: true);
+            // A guest store during an earlier lookup may already have changed this record.
+            AddHeapEntry(slot, index, region, written: true, full);
             HeapWritten.Increment();
-            if (!entry.Resolved)
-            {
-                RemoveWrittenEntry(entry);
-            }
         }
 
         // Whether only the record scan asked for the element: no shader has marked its record yet. Once one has, the element
@@ -1276,7 +1306,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private HeapEntry AddHeapEntry(int slot, uint index, BindlessHeapViewTable.Region region, bool written = false)
+        private void AddHeapEntry(int slot, uint index, BindlessHeapViewTable.Region region, bool written = false, uint[]? words = null)
         {
             HeapMarked.Increment();
             var entry = new HeapEntry { Slot = slot, Index = index, Region = region, Written = written };
@@ -1298,9 +1328,8 @@ internal static unsafe partial class VulkanVideoPresenter
             entries.Order.Insert(position, entry);
             entries.Snapshot = null;
             entries.Records = null;
-            entry.Words = ReadHeapRecord(entry);
+            entry.Words = words ?? ReadHeapRecord(entry);
             ResolveHeapEntry(entry);
-            return entry;
         }
 
         // A view gives its elements up: they read null again, and a later view that takes them starts unmarked.
@@ -2300,14 +2329,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (scanOnly && !image.Binding.IsTarget)
                 {
-                    foreach (var entry in entries.ToArray())
-                    {
-                        if (IsScanOnly(entry))
-                        {
-                            ResolveHeapEntry(entry);
-                        }
-                    }
-
+                    Rebind(entries, unmarkedOnly: true);
                     if (!_heapEntriesByImage.TryGetValue(image, out entries) || entries.Count == 0)
                     {
                         continue;
@@ -2318,6 +2340,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || HoldsRetiredBacking(image, entries) ||
                     !_imageCache.TryGetImage(first.ImageIdentifier, out var found) || !ReferenceEquals(found, image))
                 {
+                    Rebind(entries, unmarkedOnly: false);
+                    continue;
+                }
+
+                void Rebind(List<HeapEntry> held, bool unmarkedOnly)
+                {
+                    if (held.Count == 1)
+                    {
+                        ResolveHeapEntry(held[0]);
+                        return;
+                    }
+
                     // An element that named a view of a retired backing takes a view of the new backing in the descriptor
                     // the exchange reserved; the write of the last such element releases the retired backing.
                     // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
@@ -2327,9 +2361,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     // results kept before it are dropped.
                     var resolvedBy = new Dictionary<RebindKey, HeapEntry>();
                     var lookupGeneration = _imageCache.LookupGeneration;
-                    foreach (var entry in entries.ToArray())
+                    foreach (var entry in held.ToArray())
                     {
-                        var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, IsScanOnly(entry), entry.Words);
+                        var unmarked = IsScanOnly(entry);
+                        if (unmarkedOnly && !unmarked) continue;
+                        var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, unmarked, entry.Words);
                         if (lookupGeneration == _imageCache.LookupGeneration && resolvedBy.TryGetValue(key, out var source) &&
                             source.BackingGeneration == source.Image!.BackingGeneration)
                         {
@@ -2349,8 +2385,6 @@ internal static unsafe partial class VulkanVideoPresenter
                             resolvedBy[key] = entry;
                         }
                     }
-
-                    continue;
                 }
 
                 // A read of a kept target pair's memory sees the target the GPU wrote last: an element that can view that one as

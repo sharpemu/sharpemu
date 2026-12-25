@@ -4,6 +4,7 @@
 namespace SharpEmu.Libs.VideoOut;
 
 using System.IO.Hashing;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
@@ -588,13 +589,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 shaderData[layout.ShaderBaseDword + 1] = (uint)(stage.ShaderBase >> 32);
             }
 
-            // A stage prepared without its heap views reads the null element.
-            for (var view = 0u; view < layout.HeapViewCount; view++)
-            {
-                shaderData[layout.HeapViewsDword + view * HeapView.DwordCount] = HeapView.None.Word0;
-                shaderData[layout.HeapViewsDword + view * HeapView.DwordCount + 1] = HeapView.None.Word1;
-            }
-
             stage.WriteDispatchThreadLimits(shaderData);
             stage.WriteMeshDrawParameters(shaderData);
             stage.WriteObjectId(shaderData);
@@ -1151,6 +1145,7 @@ internal static unsafe partial class VulkanVideoPresenter
             (stage.Stage with { TessellationData = data }).WriteTessellationData(stage.ShaderData);
         }
 
+        [SkipLocalsInit]
         public IPreparedBindings PrepareBindings(ShaderStageResources stage)
         {
             if (MeshDrawTrace.Active) MeshDrawTrace.Write("stage-binding", $"stage={stage.Program?.Stage} hash=0x{stage.Program?.Hash:X16} shaderBase=0x{stage.ShaderBase:X16} userData={string.Join(",", stage.Resources.UserData.Select(value => value.ToString("X8")))}");
