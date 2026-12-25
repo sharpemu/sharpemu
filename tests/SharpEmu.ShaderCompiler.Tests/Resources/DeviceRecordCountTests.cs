@@ -282,6 +282,20 @@ public sealed class DeviceRecordCountTests
     }
 
     [Fact]
+    public void DppCarryCanActivateAStore()
+    {
+        var program = Program(Sop1(0, "SMovB64", 106, Operand(0)),
+            Vop2(4, "VSubbU32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(0)) with
+            {
+                Words = [0, 0], Control = new Gen5DppControl(0, false, false, 0, 0, 15, 15),
+            },
+            Sop1(12, "SMovB64", 126, Gen5Operand.Scalar(106)),
+            BufferAccess(16, "BufferStoreDword", 0, indexEnabled: true), EndProgram(24));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch, new HashSet<uint> { 16 }, out var spans));
+        Assert.Equal(116ul, spans[16].Size);
+    }
+
+    [Fact]
     public void PartialExecWritesPreserveInactiveLanesInTheBound()
     {
         var program = Program(Vop1(0, "VMovB32", 1, Operand(100)),

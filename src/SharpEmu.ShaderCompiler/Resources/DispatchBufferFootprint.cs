@@ -240,7 +240,7 @@ public static partial class DispatchBufferFootprint
             // Modifiers/permutations are not interpreted. Poison the full destination, including SDWA preserve bits.
             if (dest.Kind != Gen5OperandKind.VectorRegister) return false;
             state.Write(dest, Word.Unknown);
-            if (opcode == "VAddI32") state.S[106] = state.S[107] = Word.Unknown;
+            if (opcode == "VAddI32" || instruction.WritesCarry) state.S[106] = state.S[107] = Word.Unknown;
             if (instruction.Control is Gen5Vop3Control { ScalarDestination: { } poisonScalar })
             {
                 if (poisonScalar >= 127) return false;

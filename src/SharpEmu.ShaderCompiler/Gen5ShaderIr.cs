@@ -381,6 +381,12 @@ public sealed record Gen5ShaderInstruction(
     public ulong? AddressOffset { get; init; }
 
     public ulong ProgramOffset => AddressOffset ?? Pc;
+
+    private bool ReadsCarry => Opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" or
+        "VAddCoCiU32" or "VSubCoCiU32" or "VSubrevCoCiU32";
+    internal bool ReadsLaneMask => Opcode == "VCndmaskB32" || ReadsCarry;
+    internal bool WritesCarry => ReadsCarry || Opcode is "VAddCoU32" or "VSubCoU32" or "VSubrevCoU32";
+
     public uint DestinationWidth => Opcode is "SBcnt1I32B64" or "SFF1I32B64" or "SFlbitI32B64"
         ? 1u : Opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u;
 }

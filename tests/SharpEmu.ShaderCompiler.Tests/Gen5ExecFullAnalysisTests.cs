@@ -94,16 +94,20 @@ public sealed class Gen5ExecFullAnalysisTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void CompareIntoScalarDestination_InvalidatesSavedMask(bool wave32, bool useVop3)
+    [InlineData(false, Gen5ShaderEncoding.Vopc)]
+    [InlineData(false, Gen5ShaderEncoding.Vop3)]
+    [InlineData(false, Gen5ShaderEncoding.Vop2)]
+    [InlineData(true, Gen5ShaderEncoding.Vopc)]
+    [InlineData(true, Gen5ShaderEncoding.Vop3)]
+    [InlineData(true, Gen5ShaderEncoding.Vop2)]
+    public void WritingVcc_InvalidatesSavedMask(bool wave32, Gen5ShaderEncoding encoding)
     {
         Scalar("SMovB64", 106, Gen5Operand.Scalar(Exec));
-        Add("VCmpNltF32", useVop3 ? Gen5ShaderEncoding.Vop3 : Gen5ShaderEncoding.Vopc, [],
-            [Gen5Operand.Vector(20), new Gen5Operand(Gen5OperandKind.EncodedConstant, 244)],
-            control: CompareControl(useVop3, 106));
+        if (encoding == Gen5ShaderEncoding.Vop2)
+            Add("VAddcU32", encoding, [Gen5Operand.Vector(0)], [Gen5Operand.Vector(1), Gen5Operand.Vector(2)]);
+        else
+            Add("VCmpNltF32", encoding, [], [Gen5Operand.Vector(20), new Gen5Operand(Gen5OperandKind.EncodedConstant, 244)],
+                control: CompareControl(encoding == Gen5ShaderEncoding.Vop3, 106));
         var beforeRestore = VectorAdd();
         Scalar("SMovB64", Exec, Gen5Operand.Scalar(106));
         var afterRestore = VectorAdd();

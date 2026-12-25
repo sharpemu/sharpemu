@@ -252,17 +252,6 @@ public static class Gen5WaveLaneLocalAnalysis
         "SCselectB32", "SCselectB64",
     };
 
-    private static readonly HashSet<string> LaneSelectOpcodes = new(StringComparer.Ordinal)
-    {
-        "VCndmaskB32", "VAddcU32", "VAddCoCiU32", "VSubbU32", "VSubCoCiU32", "VSubbrevU32", "VSubrevCoCiU32",
-    };
-
-    private static readonly HashSet<string> CarryOutOpcodes = new(StringComparer.Ordinal)
-    {
-        "VAddcU32", "VAddCoCiU32", "VSubbU32", "VSubCoCiU32", "VSubbrevU32", "VSubrevCoCiU32",
-        "VAddCoU32", "VSubCoU32", "VSubrevCoU32",
-    };
-
     public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, out string reason) =>
         IsLaneLocal(program, sharedFlatPcs, 0, out reason);
 
@@ -473,7 +462,7 @@ public static class Gen5WaveLaneLocalAnalysis
             case Family.Vop1:
                 break;
             case Family.Vop2:
-                if (LaneSelectOpcodes.Contains(opcode))
+                if (instruction.ReadsLaneMask)
                 {
                     select = 2;
                     if (mapped.Count < 3)
@@ -482,7 +471,7 @@ public static class Gen5WaveLaneLocalAnalysis
                     }
                 }
 
-                if (CarryOutOpcodes.Contains(opcode))
+                if (instruction.WritesCarry)
                 {
                     carry = Operand.Scalar(VccLo);
                 }
@@ -506,7 +495,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
 
                 mapped = UsedSources(instruction, Vop3SourceCount(instruction));
-                if (LaneSelectOpcodes.Contains(opcode))
+                if (instruction.ReadsLaneMask)
                 {
                     select = 2;
                 }
