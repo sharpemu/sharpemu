@@ -863,7 +863,7 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < heaps.Length; index++)
             {
                 ref readonly var heap = ref heaps[index];
-                var table = heap.Sampler ? _heapSamplerViews : _heapImageViews;
+                var table = ViewsOf(heap);
                 var region = table.Acquire(heap, tick, completed, _heapRegionReleased!, out var moved, out var grownFrom, frame);
                 // A packed heap that outgrew its run gets the elements of the old one at once.
                 if (region is not null && grownFrom is not null)
@@ -1350,6 +1350,48 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapFeedback!.Fill((ulong)requestWord * sizeof(uint), sizeof(uint), 0);
         }
 
+        // Render workers read the heap once the render thread has made it.
+        internal bool HasBindlessHeap => _heapSet.Handle != 0;
+
+        private BindlessHeapViewTable ViewsOf(in BindlessHeapDescriptor heap) => heap.Sampler ? _heapSamplerViews : _heapImageViews;
+
+        internal HeapView? ViewOfHeap(in BindlessHeapDescriptor heap) => ViewsOf(heap).ViewOf(heap);
+
+        // Before a segment joins: the heap as the items of the segment need it. They hold only where the elements of their
+        // views are, since a shader reads a descriptor when it runs. False when that has changed, or when the heap has taken in an image
+        // the segment writes without a barrier for it.
+        private bool PrepareSliceHeaps(SliceSegment segment)
+        {
+            PrepareBindlessHeap(segment);
+            var heaps = segment.Requests.Heaps;
+            Span<uint> words = stackalloc uint[(int)HeapView.DwordCount];
+            foreach (var (heap, _) in heaps)
+            {
+                WriteHeapViews([heap], words);
+            }
+
+            // A store of the segment into a heap changes records its items read.
+            var epoch = _heapMemoryEpoch;
+            foreach (var store in segment.Requests.Stores)
+            {
+                NoteStreamWrite(store.Address, store.Size);
+            }
+
+            // After all of them, because two views can take one run by turns when the table is full.
+            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => ViewOfHeap(use.Heap) is { } view &&
+                view.Records >= use.View.Records && view with { Records = use.View.Records } == use.View);
+        }
+
+        // The submission that holds a segment reads the heap, maybe a later one than the join looked at it for.
+        private void NoteSliceHeapUse(SliceRequests requests)
+        {
+            foreach (var (heap, _) in requests.Heaps)
+            {
+                _heapLastBoundTick = _scheduler.CurrentTick;
+                ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
+            }
+        }
+
         public void BindBindlessHeap(CommandBuffer command, PipelineBindPoint bindPoint, PipelineLayout layout)
         {
             var set = _heapSet;
@@ -1359,7 +1401,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _vk.CmdBindDescriptorSets(command, bindPoint, layout, BindlessHeap.DescriptorSet, 1, &set, 0, null);
-            _heapLastBoundTick = _scheduler.CurrentTick;
+            // A worker's segment counts as a reader when it is submitted (NoteSliceHeapUse).
+            if (!SubmissionScheduler.ReadOnlyThread) _heapLastBoundTick = _scheduler.CurrentTick;
         }
 
         // Takes the marks of the completed copies in the order they started, then starts another copy when a slot is free

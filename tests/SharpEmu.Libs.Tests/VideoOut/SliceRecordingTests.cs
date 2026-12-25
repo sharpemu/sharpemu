@@ -308,6 +308,33 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void SliceHazards_AHeapReadWaitsForWhatTheSliceWroteToImagesOfTheHeap()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var (held, other, target, later) = (harness.CreateImage(CachedImageTests.Color2D(16, 16)), harness.CreateImage(CachedImageTests.Color2D(16, 16)),
+            harness.CreateImage(CachedImageTests.Color2D(16, 16)), harness.CreateImage(CachedImageTests.Color2D(16, 16)));
+        held.HeapChanged = target.HeapChanged = later.HeapChanged = static _ => { };
+        var hazards = new SliceHazards();
+        List<ImageMemoryBarrier2> Write(CachedImage image) => hazards.Transition(image, AccessFlags.ShaderWriteBit, PipelineStageFlags.ComputeShaderBit, out _);
+        Write(held);
+        Write(other);
+        Write(target);
+
+        var barrier = Assert.Single(hazards.TransitionForHeapRead(image => image == target, out var stages));
+        Assert.Equal((held.Backing.Handle.Handle, PipelineStageFlags.ComputeShaderBit), (barrier.Image.Handle, stages));
+        Assert.Equal([other], hazards.OutsideHeap);
+        Assert.Empty(hazards.TransitionForHeapRead(image => image == target, out _));
+
+        hazards.AfterHeapRead = true;
+        Assert.Single(Write(later));
+        Assert.Single(Write(held));
+        other.KeptAlias = later;
+        Assert.Throws<SerialRequiredException>(() => hazards.TransitionForHeapRead(static _ => false, out _));
+        held.HeapChanged = target.HeapChanged = later.HeapChanged = null;
+    }
+
+    [Fact]
     public void SliceHazards_FirstAccessNeedsNoBarrierAndRepeatedShaderWritesDo()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

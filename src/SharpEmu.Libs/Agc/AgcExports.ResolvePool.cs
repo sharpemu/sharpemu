@@ -417,7 +417,7 @@ public static partial class AgcExports
                 (deferred.IndirectOffsets is null || deferred.Record.IndirectOffsets is not null) && ValidateDeferredReads(deferred);
         }
 
-        // A resolved item whose programs read the bindless heap (set 1): only the render thread binds the heap.
+        // A resolved item whose programs read the bindless heap (set 1).
         internal static bool ReadsBindlessHeap(DeferredWork work) => work switch
         {
             DeferredDraw { Record: { } draw } => DrawReadsHeap(draw),

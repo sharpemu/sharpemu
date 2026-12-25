@@ -64,7 +64,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void InSlice(Action action) => AsProducer(() => ThreadType.GetMethod("PostInSlice")!.Invoke(_thread, [action, null, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
         internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
-        internal void Write(ulong address, byte value) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, new[] { value }, false]));
+        internal void Write(ulong address, params byte[] data) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, data, false]));
         internal int Run(int maxItems = int.MaxValue, Action? betweenItems = null) =>
             _run(long.MaxValue, maxItems, betweenItems ?? (() => { }));
         internal List<(int Count, ManualResetEventSlim Done, object Slice)> Cut()

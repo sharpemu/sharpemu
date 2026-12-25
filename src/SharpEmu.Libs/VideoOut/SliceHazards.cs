@@ -18,7 +18,58 @@ internal sealed class SliceHazards
     private readonly Dictionary<CachedImage, ImageAccessState> _states = new(ReferenceEqualityComparer.Instance);
     private readonly List<ImageMemoryBarrier2> _barriers = new();
 
-    public void Reset() => _states.Clear();
+    // An earlier item of the slice reads the bindless heap, which can sample any image it holds.
+    public bool AfterHeapRead { get; set; }
+
+    // The images ordered as if the heap did not hold them, which the join has to find true.
+    public HashSet<CachedImage> OutsideHeap { get; } = new(ReferenceEqualityComparer.Instance);
+
+    public void Reset()
+    {
+        _states.Clear();
+        OutsideHeap.Clear();
+    }
+
+    // Before an item that reads the bindless heap: what the slice wrote to images of the heap becomes readable, but for the item's
+    // own targets. The returned list is reused by the next call.
+    public List<ImageMemoryBarrier2> TransitionForHeapRead(Func<CachedImage, bool> isTarget, out PipelineStageFlags sourceStages)
+    {
+        _barriers.Clear();
+        sourceStages = 0;
+        foreach (var (image, state) in _states)
+        {
+            if (state.Access == AccessFlags.ShaderReadBit || isTarget(image))
+            {
+                continue;
+            }
+
+            var written = (state.Access & WriteAccess) != 0;
+            if (written && (image.KeptAlias is { HeapChanged: not null } || image.DimensionTwin is { HeapChanged: not null }))
+            {
+                // The heap may have to read this image in place of the other one, which only the item's turn finds out.
+                throw new SerialRequiredException("heap alias", resumable: true);
+            }
+
+            if (image.HeapChanged is null)
+            {
+                OutsideHeap.Add(image);
+            }
+            else if (written)
+            {
+                AddBarrier(image, state, AccessFlags.ShaderReadBit);
+                sourceStages |= state.Stage;
+                _states[image] = HeapRead;
+            }
+            else
+            {
+                _states[image] = state.WithoutAspects() with { Stage = state.Stage | HeapRead.Stage, Access = state.Access | HeapRead.Access };
+            }
+        }
+
+        return _barriers;
+    }
+
+    private static readonly ImageAccessState HeapRead = new(StagesOf(AccessFlags.ShaderReadBit), AccessFlags.ShaderReadBit, ImageLayout.General);
 
     public static PipelineStageFlags StagesOf(AccessFlags access)
     {
@@ -52,7 +103,14 @@ internal sealed class SliceHazards
             next = DepthAspectRule.Begin(next, depth);
         }
 
-        if (_states.TryGetValue(image, out var state))
+        var known = _states.TryGetValue(image, out var state);
+        if (!known && AfterHeapRead && access != AccessFlags.ShaderReadBit)
+        {
+            if (image.HeapChanged is null) OutsideHeap.Add(image);
+            else (known, state) = (true, HeapRead);
+        }
+
+        if (known)
         {
             if (state.AspectsKnown && !named)
             {

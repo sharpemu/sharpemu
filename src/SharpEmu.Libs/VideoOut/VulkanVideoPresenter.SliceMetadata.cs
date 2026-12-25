@@ -133,6 +133,7 @@ internal static partial class VulkanVideoPresenter
             var requests = segment.Requests;
             var data = clear.Request.Description.Data;
             if (requests.WritesDeviceAddresses || requests.NeedsBdaSweep || requests.NeedsBdaTouch ||
+                (requests.Heaps.Count != 0 && clear.Expected.HeapChanged is not null) ||
                 requests.GpuWordCopies is { Count: not 0 } || !_bufferCache.HasBufferOwner(keys) ||
                 _imageCache.QueryRegion(keys.Address, keys.Size).ImageBytes || HasPendingMemoryPublication(data.Address, data.Size))
                 return false;

@@ -17,6 +17,7 @@ using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using VkBuffer = Silk.NET.Vulkan.Buffer;
 
@@ -39,7 +40,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter _slicesSerial = new();
     private static readonly ThreadCounter _slicesInvalid = new();
     private static readonly string[] SegmentRefusalNames =
-        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata", "dcc_descriptions"];
+        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata", "dcc_descriptions", "heap_views"];
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
@@ -287,6 +288,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
         public readonly List<SliceStore> Stores = new();
+        public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
+        public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
         public SliceImageValidationProof ImageProof;
         private const int BufferSlotBits = 8;
@@ -498,6 +501,8 @@ internal static unsafe partial class VulkanVideoPresenter
             _imageIndex?.Clear();
             _previousImageUses.Clear();
             Resources.Clear();
+            Heaps.Clear();
+            OutsideHeap.Clear();
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
@@ -549,6 +554,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong Htile;
         public uint BaseLayer;
         public uint ClearWord;
+        public bool AfterHeapRead;
         public bool HasArea;
         public uint Width;
         public uint Height;
@@ -1122,6 +1128,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueueSubmit))
                 {
                     if (segment.Requests.WritesDeviceAddresses) _bufferCache.NoteDeviceAddressWriter();
+                    NoteSliceHeapUse(segment.Requests);
                     _ = _scheduler.FlushDeferred([segment.Buffer!]);
                 }
 
@@ -1185,6 +1192,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 _segmentsKeptAcrossMaps.Increment();
+            }
+
+            // First, because it can make or replace images the checks below look at.
+            if (requests.Heaps.Count != 0 && !PrepareSliceHeaps(segment))
+            {
+                return RefuseSegment(12);
             }
 
             // A copy may now target keys a later item in this segment sampled. Replay it in stream order.
@@ -1531,7 +1544,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // A clear the join records ahead of the segment needs the area of its view's first rendering, and no other use of its
-        // image in the segment: a sampled use there would see the clear before its turn.
+        // image in the segment: a sampled use there, or an earlier one through the bindless heap, would see the clear before
+        // its turn.
         private bool DepthClearsAppliable(SliceRequests requests)
         {
             foreach (var entry in requests.DepthClears)
@@ -1541,7 +1555,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                if (!entry.HasArea)
+                if (!entry.HasArea || (entry.AfterHeapRead && entry.Expected.HeapChanged is not null))
                 {
                     return false;
                 }
@@ -1769,13 +1783,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     _deferredMetadataForItem = false;
                     try
                     {
-                        // An item whose programs read the bindless heap is refused by PrepareBindings on a worker: it goes to
-                        // the render thread before any recording, like an unresolved draw.
+                        // The first item that reads the bindless heap makes it, which only the render thread can.
                         var work = slice.Items[index].Work;
                         var isStore = slice.Items[index].Kind == CommandThread.Kind.Write;
                         var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index]) : null
                             : !_presenter._translation.CanRecordDeferred(work, _sliceResolver) ? "unresolved draw"
-                            : AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap" : null;
+                            : !_presenter.HasBindlessHeap && AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap" : null;
                         if (reason is not null)
                         {
                             if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
@@ -1818,6 +1831,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         redescriptions = segment.Requests.DccRedescriptions.Count;
                         depthClearMark = segment.Requests.DepthClears.Count;
                         htileMarkCount = segment.Requests.HtileMarks.Count;
+                        _hazards!.AfterHeapRead = segment.Requests.Heaps.Count != 0;
                         _itemSequence = slice.Items[index].Sequence;
                         if (work is SharpEmu.Libs.Agc.AgcExports.GlobalBarrierWork)
                         {
@@ -1984,6 +1998,29 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private void TransitionForHeapRead()
+        {
+            var barriers = _hazards!.TransitionForHeapRead(_isTarget ??= image => BindingOf(image).IsTarget, out var source);
+            if (barriers.Count != 0)
+            {
+                RecordImageBarriers(barriers, source, SliceHazards.StagesOf(AccessFlags.ShaderReadBit), BeginBatchedGuestStateCommands());
+            }
+        }
+
+        private Func<CachedImage, bool>? _isTarget;
+
+        // Where the elements of the item's heaps are now. The join brings them up to date (PrepareSliceHeaps).
+        private void WriteHeapViewsForSlice(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)
+        {
+            foreach (ref readonly var heap in heaps)
+            {
+                var view = _presenter.ViewOfHeap(heap) ?? throw Serial("heap view", resumable: true);
+                (words[0], words[1]) = (view.Word0, view.Word1);
+                words = words[(int)HeapView.DwordCount..];
+                if (!Requests.Heaps.Contains((heap, view))) Requests.Heaps.Add((heap, view));
+            }
+        }
+
         private bool OverlapsSegmentStore(ulong address, ulong size, int first = 0, bool unbackedOnly = false)
         {
             var end = size > ulong.MaxValue - address ? ulong.MaxValue : address + size;
@@ -2108,6 +2145,7 @@ internal static unsafe partial class VulkanVideoPresenter
             segment.Buffer = _workerBuffer;
             segment.DrawCount = _sliceDrawCount;
             var requests = segment.Requests;
+            requests.OutsideHeap.AddRange(_hazards!.OutsideHeap);
             if (segment.Count != 0 && requests.Buffers.Count >= 2)
                 (requests.BufferReadPlan ??= new()).Build(requests.Buffers);
             slice.Segments.Enqueue(segment);
@@ -2420,6 +2458,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            RecordImageBarriers(barriers, source, stage, command);
+        }
+
+        private void RecordImageBarriers(List<ImageMemoryBarrier2> barriers, PipelineStageFlags source, PipelineStageFlags stage, CommandBuffer command)
+        {
             EndRendering(ScopeBreak.SliceImage);
             fixed (ImageMemoryBarrier2* pointer = CollectionsMarshal.AsSpan(barriers))
             {
@@ -2508,12 +2551,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // A pending HTILE clear passes when the segment holds a clear entry for the view: the join records the clear ahead
-            // of the segment. The draw's own depth clear, or an earlier use of the image other than as depth, stops the worker.
+            // of the segment. The draw's own depth clear, or an earlier use of the image other than as depth, which a read of
+            // the bindless heap can be, stops the worker.
             var layer = resolution.Request.View.BaseLayer;
             var pending = false;
             if (resolution.HasHtile && (resolution.DepthClearEnabled || _imageCache.IsMetadataCleared(resolution.HtileAddress, layer)))
             {
-                if (resolution.DepthClearEnabled || HasNonDepthUse(depth.Image))
+                if (resolution.DepthClearEnabled || HasNonDepthUse(depth.Image) ||
+                    (_hazards is { AfterHeapRead: true } && Image(depth.Image).HeapChanged is not null))
                 {
                     throw Serial("depth clear");
                 }
@@ -2561,6 +2606,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     Htile = resolution.HtileAddress,
                     BaseLayer = layer,
                     ClearWord = BitConverter.SingleToUInt32Bits(depth.Target.State.DepthClearValue),
+                    AfterHeapRead = _hazards is { AfterHeapRead: true },
                 });
                 Requests.DepthClearKeys.Add((depth.Image, resolution.Request.View));
             }

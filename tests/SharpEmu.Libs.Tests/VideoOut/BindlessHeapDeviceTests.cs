@@ -4,12 +4,18 @@
 using System.Reflection;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
@@ -20,8 +26,9 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 [Collection(SchedulingStateCollection.Name)]
 public sealed unsafe class BindlessHeapDeviceTests
 {
-    // Fetch one texel through the row selected by feedback[0]. Red and green produce 1 and 2.
-    private static byte[] CreateTextureReadShader()
+    // Fetch one texel through the row selected by feedback[0]. Red and green produce 1 and 2. With the offset of a heap view
+    // in the push data the view selects the row, and the first guest buffer takes the result.
+    private static byte[] CreateTextureReadShader(uint? viewOffset = null)
     {
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -35,27 +42,44 @@ public sealed unsafe class BindlessHeapDeviceTests
         var coordinate = module.TypeVector(uintType, 2);
         var pixel = module.TypeVector(floatType, 4);
         var image = module.TypeImage(floatType, SpirvImageDim.Dim2D, false, false, false, 1, SpirvImageFormat.Unknown);
-        uint Variable(SpirvStorageClass storage, uint type, uint binding)
+        var heapSet = viewOffset is null ? 0 : BindlessHeap.DescriptorSet;
+        uint Variable(SpirvStorageClass storage, uint type, uint binding, uint set)
         {
             var variable = module.AddGlobalVariable(module.TypePointer(storage, type), storage);
-            module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            module.AddDecoration(variable, SpirvDecoration.DescriptorSet, set);
             module.AddDecoration(variable, SpirvDecoration.Binding, binding);
             return variable;
         }
-        var images = Variable(SpirvStorageClass.UniformConstant, module.TypeRuntimeArray(image), 0);
+        var images = Variable(SpirvStorageClass.UniformConstant, module.TypeRuntimeArray(image), 0, heapSet);
         var words = module.TypeRuntimeArray(uintType);
         module.AddDecoration(words, SpirvDecoration.ArrayStride, 4);
         var block = module.TypeStruct(words);
         module.AddDecoration(block, SpirvDecoration.Block);
         module.AddMemberDecoration(block, 0, SpirvDecoration.Offset, 0);
-        var feedback = Variable(SpirvStorageClass.StorageBuffer, block, BindlessHeap.FeedbackBinding);
+        var feedback = Variable(SpirvStorageClass.StorageBuffer, block, BindlessHeap.FeedbackBinding, heapSet);
+        List<uint> variables = [images, feedback];
+        if (viewOffset is { } offset)
+        {
+            var push = module.TypeStruct(uintType);
+            module.AddDecoration(push, SpirvDecoration.Block);
+            module.AddMemberDecoration(push, 0, SpirvDecoration.Offset, offset);
+            variables.Add(module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.PushConstant, push), SpirvStorageClass.PushConstant));
+            variables.Add(Variable(SpirvStorageClass.StorageBuffer, block,
+                BindingLayout.NativeBindingIndex(ShaderStage.Compute, DescriptorBindingKind.Buffers), 0));
+        }
+
         var zero = module.Constant(uintType, 0);
         var one = module.Constant(uintType, 1);
         var wordPointer = module.TypePointer(SpirvStorageClass.StorageBuffer, uintType);
         var main = module.BeginFunction(module.TypeVoid(), module.TypeFunction(module.TypeVoid()));
         module.AddLabel();
         uint Word(uint at) => module.AddInstruction(SpirvOp.AccessChain, wordPointer, feedback, zero, at);
-        var row = module.AddInstruction(SpirvOp.Load, uintType, Word(zero));
+        var row = viewOffset is null
+            ? module.AddInstruction(SpirvOp.Load, uintType, Word(zero))
+            : module.AddInstruction(SpirvOp.IAdd, uintType, module.Constant(uintType, BindlessHeap.DescriptorRow(0)),
+                module.AddInstruction(SpirvOp.BitwiseAnd, uintType, module.AddInstruction(SpirvOp.Load, uintType,
+                    module.AddInstruction(SpirvOp.AccessChain, module.TypePointer(SpirvStorageClass.PushConstant, uintType), variables[2], zero)),
+                    module.Constant(uintType, HeapView.ElementMask)));
         var descriptor = module.AddInstruction(SpirvOp.Load, uintType, Word(row));
         var pointer = module.AddInstruction(SpirvOp.AccessChain, module.TypePointer(SpirvStorageClass.UniformConstant, image), images, descriptor);
         var view = module.AddInstruction(SpirvOp.Load, image, pointer);
@@ -66,10 +90,11 @@ public sealed unsafe class BindlessHeapDeviceTests
         var red = module.AddInstruction(SpirvOp.CompositeExtract, floatType, texel, 0);
         var green = module.AddInstruction(SpirvOp.CompositeExtract, floatType, texel, 1);
         var value = module.AddInstruction(SpirvOp.FAdd, floatType, red, module.AddInstruction(SpirvOp.FAdd, floatType, green, green));
-        module.AddStatement(SpirvOp.Store, Word(one), module.AddInstruction(SpirvOp.ConvertFToU, uintType, value));
+        var result = viewOffset is null ? Word(one) : module.AddInstruction(SpirvOp.AccessChain, wordPointer, variables[3], zero, zero);
+        module.AddStatement(SpirvOp.Store, result, module.AddInstruction(SpirvOp.ConvertFToU, uintType, value));
         module.AddStatement(SpirvOp.Return);
         module.EndFunction();
-        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [images, feedback]);
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [.. variables]);
         module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 1, 1, 1);
         return module.Build();
     }
@@ -93,6 +118,122 @@ public sealed unsafe class BindlessHeapDeviceTests
         }
         presenter.InvokeMethod("EnsureBindlessHeap");
         return true;
+    }
+
+    // A worker records dispatches that sample the one record of a heap, red (1) or green (2), and the join brings the heap
+    // up to date for them. The render thread runs them when the heap's elements have moved since, or when a store between
+    // the dispatches rewrites the record. Each dispatch binds a storage image of its own, which the heap could hold: the
+    // next one waits for it, and its own image waits for the reads in front of it.
+    [Theory]
+    [InlineData("record", 0, 2u, 2u)]
+    [InlineData("run", 16, 1u, 1u)]
+    [InlineData("store", 16, 1u, 2u)]
+    [InlineData("image", 16, 0u, 0u)]
+    public void AWorkerRecordsDispatchesThatReadTheHeap(string changes, int refused, uint first, uint last)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var (table, output, images) = (harness.MapBacked(0x10000, access), harness.MapBacked(0x10000, access), harness.MapBacked(0x10000, access));
+        byte[] Record(uint texel)
+        {
+            var texture = harness.MapBacked(0x10000, access);
+            harness.Write(texture, MemoryMarshal.AsBytes(Enumerable.Repeat(texel, 0x400).ToArray().AsSpan()).ToArray());
+            return MemoryMarshal.AsBytes(RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
+        }
+
+        var (red, green) = (Record(0xFF0000FF), Record(0xFF00FF00));
+        harness.Write(table, red);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            var host = (ICommandStreamHost)presenter.Instance;
+            var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+            presenter.SetField("_translation", translation);
+            var heap = new BindlessHeapDescriptor(false, table, 1, BindlessHeap.ImageRecordBytes, Demand: 1);
+            var resources = new ShaderResourceInfo
+            {
+                UsesBindlessHeap = true, HeapViewCount = 1, Buffers = [new BufferResource { Written = true, MaxByteExtent = sizeof(uint) }],
+                Images = [new ImageResource
+                {
+                    ResourceClass = SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Storage, NumericClass = ImageNumericClass.Uint,
+                    Dimension = ImageDimension.Dim2D, Written = true,
+                }],
+            };
+            var layout = BindingLayout.Allocate(resources, [], false, false, false);
+            var info = new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Hash = 0x8AC0, Resources = new SpecializedResourceInfo { Info = resources }, Bindings = layout,
+                Buffers = [new BufferResourceInfo(false, true, false, false, false, sizeof(uint))],
+            };
+            var program = new ShaderProgram(1, ((IShaderPipelineHost)presenter.Instance).CreateShaderModule(new VulkanCompiledGuestShader(
+                CreateTextureReadShader(sizeof(uint) * (layout.PushDataStartDword + layout.HeapViewsDword))), ShaderStage.Compute, info.Hash, 1));
+            var work = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!;
+            _ = harness.Cache.ObtainBuffer(output, 0x10000, isWritten: true);
+            var (inline, sequence) = (0, 0);
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+            {
+                inline++;
+                translation.RunDeferred(item);
+            });
+            cutter.BindToPresenter();
+            void Dispatch(int index) => cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(work, new ResolvedDispatch
+            {
+                Sequence = ++sequence, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true,
+                Program = new ComputeProgram
+                {
+                    Program = program,
+                    Input = new ComputeInputInfo
+                    {
+                        ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1,
+                        Stage = new ShaderStageResources(info, new ResourceSnapshot
+                        {
+                            Heaps = [heap], Buffers = [[(uint)output + ((uint)index * 256), (uint)(output >> 32), sizeof(uint), 0]],
+                            Images = [RegisterWords.Texture(images + ((ulong)index * 0x1000), GuestPixelFormat.Bits32UInt, 4, 4)],
+                        }),
+                    },
+                },
+            })!);
+            uint Result(int index)
+            {
+                Assert.True(harness.Cache.TrySynchronizeCpuRead(output, 0x10000));
+                return BitConverter.ToUInt32(harness.ReadBacking(output + ((ulong)index * 256), sizeof(uint)));
+            }
+
+            try
+            {
+                // The render thread gives the heap its run and makes the images.
+                for (var index = 0; index < 16; index++) Dispatch(index);
+                cutter.Run();
+                Assert.Equal(1u, Result(0));
+                inline = 0;
+                var barriers = ImageAccessState.Barriers.Total;
+                for (var index = 0; index < 16; index++)
+                {
+                    if (changes == "store" && index == 8) cutter.Write(table, green);
+                    Dispatch(index);
+                }
+
+                cutter.AsProducer(host.FlushSlice);
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                Assert.Equal(0, ImageAccessState.Barriers.Total - barriers);
+                if (changes == "record") harness.Write(table, green);
+                if (changes == "image") harness.Write(table, MemoryMarshal.AsBytes(RegisterWords.Texture(images, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+                if (changes == "run") presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Request(heap.Demand, 100);
+                presenter.InvokeMethod("NoteHeapMemoryChanged");
+                cutter.Run();
+                Assert.Equal((refused, first, last), (inline, Result(0), Result(15)));
+            }
+            finally
+            {
+                presenter.SetField("_commandThread", null!);
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
     }
 
     [Fact]

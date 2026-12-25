@@ -1187,13 +1187,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var layout = program.Bindings!;
             var snapshot = stage.Resources;
             var info = resources.Info;
-            if (layout.UsesBindlessHeap)
+            if (layout.UsesBindlessHeap && _worker)
             {
-                if (_worker)
-                {
-                    throw Serial("bindless heap", resumable: true);
-                }
-
+                TransitionForHeapRead();
+            }
+            else if (layout.UsesBindlessHeap)
+            {
                 // One preparation object serves every draw: the first stage of a draw that reads set 1 prepares the heap again.
                 if (!ReadsBindlessHeap(preparation.Stages))
                 {
@@ -1213,7 +1212,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw SubmissionScheduler.Fatal($"The heap views do not match the layout: views={snapshot.Heaps.Length} layout={layout.HeapViewCount} hash=0x{program.Hash:X16}.");
                 }
 
-                _presenter.WriteHeapViews(snapshot.Heaps, heapViews);
+                if (_worker) WriteHeapViewsForSlice(snapshot.Heaps, heapViews);
+                else _presenter.WriteHeapViews(snapshot.Heaps, heapViews);
             }
 
             if (layout.Find(DescriptorBindingKind.CallMarks) is not null)
@@ -3141,11 +3141,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     writes[..vertexWrites]);
                 if (entry.UsesBindlessHeap)
                 {
-                    if (_worker)
-                    {
-                        throw Serial("bindless heap", resumable: true);
-                    }
-
                     NoteSetBinding(command, bindPoint, entry.Layout);
                     _presenter.BindBindlessHeap(command, bindPoint, entry.Layout);
                 }
