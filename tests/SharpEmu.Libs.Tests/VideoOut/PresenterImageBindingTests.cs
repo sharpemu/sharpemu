@@ -3,7 +3,6 @@
 
 using System.Collections;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Buffers.Binary;
 using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE.Host;
@@ -1342,6 +1341,14 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                     presenter.SetField("_workerBuffer", presenter.Harness.Scheduler.Current);
                     presenter.SetField("_hazards", hazards);
                     presenter.SetField("_worker", true);
+                    var host = presenter.RenderHost;
+                    var reset = RecordingHostType.GetMethod("ResetImageBindings", InstanceMembers)!.CreateDelegate<Action>(host);
+                    host.BindRenderTarget(identifier);
+                    reset();
+                    var start = GC.GetAllocatedBytesForCurrentThread();
+                    host.BindRenderTarget(identifier);
+                    reset();
+                    Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
                 }
 
                 var uses = pattern switch

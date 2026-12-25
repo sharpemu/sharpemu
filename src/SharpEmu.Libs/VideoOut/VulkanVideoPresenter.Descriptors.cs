@@ -133,6 +133,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private sealed class DescriptorScratch
         {
             public readonly RenderScratchPool<TextureResource> Images = new();
+            public GuestImageCache.RememberedTexture[] Remembered = [];
             public readonly RenderScratchPool<Sampler> Samplers = new();
             public readonly RenderScratchPool<byte> SamplerClasses = new();
             public readonly RenderScratchPool<uint> ShaderData = new();
@@ -523,19 +524,12 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 // A repeated slot remembers what the slot it repeats remembers.
                 var repeats = memo.Repeats;
-                var count = textures.Length;
-                if (repeats is not null)
+                ref var remembered = ref Scratch.Remembered;
+                if (remembered.Length < textures.Length)
                 {
-                    count = 0;
-                    for (var index = 0; index < textures.Length; index++)
-                    {
-                        count += repeats[index] < 0 ? 1 : 0;
-                    }
+                    remembered = new GuestImageCache.RememberedTexture[textures.Length];
                 }
 
-                Span<GuestImageCache.RememberedTexture> remembered = count <= 64
-                    ? stackalloc GuestImageCache.RememberedTexture[count]
-                    : new GuestImageCache.RememberedTexture[count];
                 var cursor = 0;
                 for (var index = 0; index < textures.Length; index++)
                 {
@@ -550,9 +544,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         !ImageDescription.IsEmptyRange(texture.Request.Description.Data), range.Address, range.End);
                 }
 
+                var distinct = remembered.AsSpan(0, cursor);
                 if (!(_worker
-                        ? _imageCache.TryRememberedSetForSlice(remembered, ref generation)
-                        : _imageCache.TryTouchRememberedSet(remembered, ref generation)))
+                        ? _imageCache.TryRememberedSetForSlice(distinct, ref generation)
+                        : _imageCache.TryTouchRememberedSet(distinct, ref generation)))
                 {
                     memo.Invalidate();
                     Interlocked.Increment(ref _stageMemoStale);

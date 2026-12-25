@@ -1763,12 +1763,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly SliceDescriptorHeap? _sliceDescriptors;
         private readonly SliceHazards? _hazards;
         private readonly RenderRecorder? _workerRecorder;
-        private readonly Dictionary<CachedImage, BindingBox> _workerBindings = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<CachedImage, ImageBindingState> _workerBindings = new(ReferenceEqualityComparer.Instance);
 
-        private sealed class BindingBox
-        {
-            public ImageBindingState Value;
-        }
         private SliceSegment? _segment;
         private BufferSnapshot _buffers = BufferSnapshot.Empty;
         private int _sliceDrawCount;
@@ -2248,13 +2244,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return ref image.Binding;
             }
 
-            if (!_workerBindings.TryGetValue(image, out var box))
-            {
-                box = new BindingBox();
-                _workerBindings.Add(image, box);
-            }
-
-            return ref box.Value;
+            // A binding is consumed before the next image lookup can grow the dictionary.
+            return ref CollectionsMarshal.GetValueRefOrAddDefault(_workerBindings, image, out _);
         }
 
         private ResourceSlotIdentifier FindBuffer(ulong address, ulong size)
