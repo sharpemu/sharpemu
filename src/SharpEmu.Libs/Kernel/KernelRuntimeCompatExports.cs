@@ -80,6 +80,8 @@ public static partial class KernelRuntimeCompatExports
 
     private const ulong UsleepStepMicroseconds = 10_000;
     private const ulong UsleepSpinLimitMicroseconds = 50;
+    private static readonly ulong PreciseUsleepMicroseconds =
+        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_USLEEP_PRECISE_US"), out var precise) ? precise : 0;
 
     private static readonly bool _stopwatchTicksAreNanoseconds =
         Stopwatch.Frequency == 1_000_000_000L;
@@ -116,6 +118,14 @@ public static partial class KernelRuntimeCompatExports
         // The sleep lasts in guest time: one the guest clock hold overlaps continues until that much guest time has passed.
         var sleepStart = GuestClockHold.GuestStopwatchTicks();
         var sleepGeneration = GuestClockHold.Generation;
+
+        if (micros <= PreciseUsleepMicroseconds)
+        {
+            HostHighResolutionSleep.YieldMicroseconds(micros);
+            GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, StopwatchTicks(micros));
+            ctx[CpuRegister.Rax] = 0;
+            return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+        }
 
         // An audio producer that runs behind the device naps for the time it asks (a timer wait takes about 0.5 ms).
         if (micros > UsleepSpinLimitMicroseconds && Audio.AudioOut2Exports.TryBeginPreciseNap(micros))
@@ -2219,6 +2229,7 @@ public static partial class KernelRuntimeCompatExports
             GuestClockHold.FinishSleep(HostCompileStall.Shared, requested, sleepStart, sleepGeneration, duration);
         else
             HostCompileStall.Shared.HoldLongSleep(requested);
+
         WriteRemainingTime(ctx, remainAddress, 0, 0);
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;

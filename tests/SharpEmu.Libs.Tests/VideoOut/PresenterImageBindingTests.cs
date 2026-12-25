@@ -260,7 +260,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         for (var index = 0; index < 3; index++)
         {
             var texture = Activator.CreateInstance(TextureResourceType, true)!;
-            TextureResourceType.GetField("Request")!.SetValue(texture,
+            SetRequest(texture,
                 new ImageRequest { View = default(ImageViewDescription) with { Format = index == 1 ? Format.R32Sfloat : Format.R32Uint } });
             TextureResourceType.GetField("IsHostMovie")!.SetValue(texture, index == 2);
             images.SetValue(texture, index);
@@ -274,7 +274,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
         method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
-        TextureResourceType.GetField("Request")!.SetValue(images.GetValue(0),
+        SetRequest(images.GetValue(0),
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
         method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
@@ -315,7 +315,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 0, 0, 1);
             var binding = presenter.InvokeMethod("ResolveImageBinding", resource, words, new ShaderProgramInfo(), 0)!;
             var identifier = (ResourceSlotIdentifier)GetFieldValue(binding, "ImageIdentifier");
-            var request = (ImageRequest)GetFieldValue(binding, "Request");
+            var request = RequestOf(binding);
             var image = harness.Images.GetImage(identifier);
             sampledImage = image;
             var view = harness.Images.AcquireTextureView(identifier, request);
@@ -830,7 +830,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                 depth.GetType().GetField("ClearStencilValue")!.SetValue(depth, (byte)0x40);
             }
             var image = (CachedImage)GetFieldValue(depth, "Image");
-            var request = (ImageRequest)GetFieldValue(depth, "Request");
+            var request = RequestOf(depth);
             request.Role = ImageRole.Texture;
             request.View = request.View with
             {
@@ -840,7 +840,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             };
             var binding = Activator.CreateInstance(TextureResourceType, nonPublic: true)!;
             TextureResourceType.GetField("CachedImage")!.SetValue(binding, image);
-            TextureResourceType.GetField("Request")!.SetValue(binding, request);
+            SetRequest(binding, request);
             TextureResourceType.GetField("View")!.SetValue(binding, image.GetOrCreateView(request.View));
             var bindings = Array.CreateInstance(TextureResourceType, 1);
             bindings.SetValue(binding, 0);
@@ -936,7 +936,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         };
         state.ColorAttachments[0] = new RenderingAttachment(
             (ImageView)GetFieldValue(attachment, "View"),
-            ((ImageRequest)GetFieldValue(attachment, "Request")).View.Format,
+            RequestOf(attachment).View.Format,
             clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3,
             true, false, false, false, false);
         presenter.RenderHost.BeginRendering(in state);
@@ -944,6 +944,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     }
 
     private static object GetFieldValue(object target, string name) => target.GetType().GetField(name, InstanceMembers)!.GetValue(target)!;
+
+    private static ImageRequest RequestOf(object target) => target.GetType().GetField("Request", InstanceMembers) is { } field
+        ? (ImageRequest)field.GetValue(target)!
+        : ((TextureResolutionBox)GetFieldValue(target, "RequestSource")).Value.Request;
+
+    private static void SetRequest(object texture, ImageRequest request) =>
+        TextureResourceType.GetMethod("ReplaceRequest", InstanceMembers)!.Invoke(texture, [request]);
 
     private static GuestRenderTarget ColorTarget(ulong address, uint width = 64, uint height = 64, uint sliceMax = 0, uint sliceStart = 0) =>
         new(address, width, height, 0, 0, Registers: RegisterWords.Color(address, width, height, sliceMax: sliceMax, sliceStart: sliceStart));
@@ -977,7 +984,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
         var resource = presenter.Run(() => AcquireTexture(presenter, texture));
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(resource, "View")).Handle);
-        var request = (ImageRequest)GetFieldValue(resource, "Request");
+        var request = RequestOf(resource);
         var expected = numericClass switch
         {
             TextureNumericClass.Uint => Format.R32Uint,
@@ -1004,9 +1011,9 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
         var sampledResource = presenter.Run(() => AcquireTexture(presenter, sampled));
         var storageResource = presenter.Run(() => AcquireTexture(presenter, storage));
-        var mapping = ((ImageRequest)GetFieldValue(sampledResource, "Request")).View.Mapping;
+        var mapping = RequestOf(sampledResource).View.Mapping;
         Assert.Equal([ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero, ComponentSwizzle.Zero], new[] { mapping.R, mapping.G, mapping.B, mapping.A });
-        Assert.Equal(default(ComponentMapping), ((ImageRequest)GetFieldValue(storageResource, "Request")).View.Mapping);
+        Assert.Equal(default(ComponentMapping), RequestOf(storageResource).View.Mapping);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(sampledResource, "View")).Handle);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(storageResource, "View")).Handle);
         Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), GetFieldValue(storageResource, "CachedImage"));
@@ -1027,7 +1034,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
         var resource = presenter.Run(() => AcquireTexture(presenter, texture));
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(resource, "View")).Handle);
-        var request = (ImageRequest)GetFieldValue(resource, "Request");
+        var request = RequestOf(resource);
         Assert.Equal(ImageViewType.Type3D, request.View.Type);
         presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
         presenter.Harness.Finish();
@@ -1048,7 +1055,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
         var resource = presenter.Run(() => AcquireTexture(presenter, texture));
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(resource, "View")).Handle);
-        var request = (ImageRequest)GetFieldValue(resource, "Request");
+        var request = RequestOf(resource);
         Assert.Equal(ImageViewType.Type1D, request.View.Type);
         presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
         presenter.Harness.Finish();
@@ -1065,7 +1072,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             Descriptor: [], Shape: new ShaderImageShape(false, false, false, false, TextureNumericClass.Float) with { Multisampled = true });
 
         var resource = presenter.Run(() => AcquireTexture(presenter, texture));
-        var request = (ImageRequest)GetFieldValue(resource, "Request");
+        var request = RequestOf(resource);
         var image = (CachedImage)GetFieldValue(resource, "CachedImage");
         Assert.Equal(request.Description.Samples, image.Backing.Samples);
         presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
@@ -1083,7 +1090,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
         var resource = presenter.Run(() => AcquireTexture(presenter, texture));
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(resource, "View")).Handle);
-        var request = (ImageRequest)GetFieldValue(resource, "Request");
+        var request = RequestOf(resource);
         Assert.Equal(Format.D32Sfloat, request.View.Format);
         presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
         presenter.Harness.Finish();
@@ -1211,7 +1218,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             var acquired = AcquireTexture(presenter, Texture(address));
             var identifier = (ResourceSlotIdentifier)GetFieldValue(acquired, "ImageIdentifier");
             var image = (CachedImage)GetFieldValue(acquired, "CachedImage");
-            var request = (ImageRequest)GetFieldValue(acquired, "Request");
+            var request = RequestOf(acquired);
             presenter.InvokeMethod("ResetImageBindings");
             image.Transition(ImageAccessState.GuestStorageAccess, null, presenter.Command);
 
@@ -1245,7 +1252,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
                     var binding = Activator.CreateInstance(TextureResourceType, true)!;
                     TextureResourceType.GetField("CachedImage")!.SetValue(binding, image);
                     TextureResourceType.GetField("ImageIdentifier")!.SetValue(binding, identifier);
-                    TextureResourceType.GetField("Request")!.SetValue(binding, request);
+                    SetRequest(binding, request);
                     TextureResourceType.GetField("IsStorage")!.SetValue(binding, uses[index]);
                     bindings.SetValue(binding, index);
                 }
@@ -1428,16 +1435,16 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         presenter.Run(() =>
         {
             var level1 = AcquireTexture(presenter, Storage(1));
-            var level1View = ((ImageRequest)GetFieldValue(level1, "Request")).View;
+            var level1View = RequestOf(level1).View;
             Assert.Equal(1u, level1View.BaseLevel);
             Assert.Equal(1u, level1View.LevelCount);
 
             var level0 = AcquireTexture(presenter, Storage(0));
-            Assert.Equal(0u, ((ImageRequest)GetFieldValue(level0, "Request")).View.BaseLevel);
+            Assert.Equal(0u, RequestOf(level0).View.BaseLevel);
             Assert.NotEqual(((ImageView)GetFieldValue(level0, "View")).Handle, ((ImageView)GetFieldValue(level1, "View")).Handle);
 
             var stacked = AcquireTexture(presenter, Storage(1, baseLevel: 1));
-            Assert.Equal(2u, ((ImageRequest)GetFieldValue(stacked, "Request")).View.BaseLevel);
+            Assert.Equal(2u, RequestOf(stacked).View.BaseLevel);
 
             using var fatal = new FatalScope();
             Assert.Throws<SchedulerFatalException>(() => AcquireTexture(presenter, Storage(3)));

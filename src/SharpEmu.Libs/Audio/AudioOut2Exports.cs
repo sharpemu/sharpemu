@@ -272,6 +272,7 @@ public static class AudioOut2Exports
         public uint Passthrough;
 
         public byte[]? PcmData;
+        public byte[]? SparePcm;
 
     }
 
@@ -822,15 +823,19 @@ public static class AudioOut2Exports
                     return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
                 }
 
-                pcmData = new byte[byteLength];
+                pcmData = RentPortPcmSnapshot(port, byteLength);
                 if (!ctx.Memory.TryRead(pcmAddress, pcmData))
                 {
+                    RecyclePortPcmSnapshot(port, pcmData);
                     return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
                 }
             }
 
             port.PcmAddress = pcmAddress;
-            Volatile.Write(ref port.PcmData, pcmData);
+            if (Interlocked.Exchange(ref port.PcmData, pcmData) is { } replaced)
+            {
+                RecyclePortPcmSnapshot(port, replaced);
+            }
             var n = Interlocked.Increment(ref _attributePcmTraceCount);
             if (n <= 8 || n % 500 == 0)
             {
@@ -1560,23 +1565,28 @@ public static class AudioOut2Exports
                     if (ControllerTakes(port))
                     {
                         var padBytes = frames * ch * bps;
-                        if (TakePortPcmSnapshot(port) is { } padPcm && padPcm.Length >= padBytes)
+                        if (TakePortPcmSnapshot(port) is { } padPcm)
                         {
-                            if (controllerMix is null)
+                            if (padPcm.Length >= padBytes)
                             {
-                                controllerMix = ArrayPool<float>.Shared.Rent(frames * ControllerChannelCount);
-                                controllerMix.AsSpan(0, frames * ControllerChannelCount).Clear();
+                                if (controllerMix is null)
+                                {
+                                    controllerMix = ArrayPool<float>.Shared.Rent(frames * ControllerChannelCount);
+                                    controllerMix.AsSpan(0, frames * ControllerChannelCount).Clear();
+                                }
+
+                                MixPortIntoController(
+                                    padPcm.AsSpan(0, padBytes),
+                                    controllerMix,
+                                    frames,
+                                    ch,
+                                    bps,
+                                    isFloat,
+                                    port.Gain,
+                                    (port.PortType & 0xFF) == AudioOut2PortTypePadSpeaker ? 0 : 2);
                             }
 
-                            MixPortIntoController(
-                                padPcm.AsSpan(0, padBytes),
-                                controllerMix,
-                                frames,
-                                ch,
-                                bps,
-                                isFloat,
-                                port.Gain,
-                                (port.PortType & 0xFF) == AudioOut2PortTypePadSpeaker ? 0 : 2);
+                            RecyclePortPcmSnapshot(port, padPcm);
                         }
 
                         continue;
@@ -1586,17 +1596,22 @@ public static class AudioOut2Exports
                     {
                         hapticPorts++;
                         var hapticBytes = frames * ch * bps;
-                        if (TakePortPcmSnapshot(port) is { } hapticPcm && hapticPcm.Length >= hapticBytes)
+                        if (TakePortPcmSnapshot(port) is { } hapticPcm)
                         {
-                            HapticRumble.MeasurePeaks(
-                                hapticPcm.AsSpan(0, hapticBytes),
-                                frames,
-                                ch,
-                                bps,
-                                isFloat,
-                                port.Gain,
-                                ref hapticLeft,
-                                ref hapticRight);
+                            if (hapticPcm.Length >= hapticBytes)
+                            {
+                                HapticRumble.MeasurePeaks(
+                                    hapticPcm.AsSpan(0, hapticBytes),
+                                    frames,
+                                    ch,
+                                    bps,
+                                    isFloat,
+                                    port.Gain,
+                                    ref hapticLeft,
+                                    ref hapticRight);
+                            }
+
+                            RecyclePortPcmSnapshot(port, hapticPcm);
                         }
 
                         continue;
@@ -1608,39 +1623,46 @@ public static class AudioOut2Exports
                         continue;
                     }
 
-                    if (!TryGetStereoGains(
-                            port.PortType,
+                    try
+                    {
+                        if (!TryGetStereoGains(
+                                port.PortType,
+                                ch,
+                                port.Gain,
+                                port.Ambisonics,
+                                port.Passthrough,
+                                out var leftGain,
+                                out var rightGain))
+                        {
+                            continue;
+                        }
+
+                        var byteLength = checked(frames * ch * bps);
+                        if (byteLength <= 0 || byteLength > checked(frames * 16 * sizeof(float)))
+                        {
+                            continue;
+                        }
+
+                        if (pcmData.Length < byteLength)
+                        {
+                            continue;
+                        }
+
+                        MixPortIntoStereo(
+                            pcmData.AsSpan(0, byteLength),
+                            mix.AsSpan(0, frames * 2),
+                            frames,
                             ch,
-                            port.Gain,
-                            port.Ambisonics,
-                            port.Passthrough,
-                            out var leftGain,
-                            out var rightGain))
-                    {
-                        continue;
+                            bps,
+                            isFloat,
+                            leftGain,
+                            rightGain);
+                        mixedPorts++;
                     }
-
-                    var byteLength = checked(frames * ch * bps);
-                    if (byteLength <= 0 || byteLength > checked(frames * 16 * sizeof(float)))
+                    finally
                     {
-                        continue;
+                        RecyclePortPcmSnapshot(port, pcmData);
                     }
-
-                    if (pcmData.Length < byteLength)
-                    {
-                        continue;
-                    }
-
-                    MixPortIntoStereo(
-                        pcmData.AsSpan(0, byteLength),
-                        mix.AsSpan(0, frames * 2),
-                        frames,
-                        ch,
-                        bps,
-                        isFloat,
-                        leftGain,
-                        rightGain);
-                    mixedPorts++;
                 }
 
                 if (controllerMix is not null && ControllerBackend is { } controller)
@@ -2036,6 +2058,12 @@ public static class AudioOut2Exports
 
     private static byte[]? TakePortPcmSnapshot(PortState port) =>
         Interlocked.Exchange(ref port.PcmData, null);
+
+    private static void RecyclePortPcmSnapshot(PortState port, byte[] snapshot) =>
+        Interlocked.CompareExchange(ref port.SparePcm, snapshot, null);
+
+    private static byte[] RentPortPcmSnapshot(PortState port, int byteLength) =>
+        Interlocked.Exchange(ref port.SparePcm, null) is { } spare && spare.Length == byteLength ? spare : new byte[byteLength];
 
     internal static void SetStreamFactoryForTests(Func<uint, IHostAudioStream?>? streamFactory) =>
         Volatile.Write(ref _streamFactoryForTests, streamFactory);

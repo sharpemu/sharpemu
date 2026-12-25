@@ -9,7 +9,10 @@ internal sealed class FlexibleBackingPool
 {
     internal readonly record struct Block(ulong Address, ulong Size, ulong Offset);
 
+    private static readonly bool SkipFreshClear = Environment.GetEnvironmentVariable("SHARPEMU_FLEXIBLE_SKIP_FRESH_CLEAR") != "0";
+
     private readonly SortedList<ulong, ulong> _free = new();
+    private readonly SortedList<ulong, ulong> _neverMapped = new();
     private readonly List<Block> _blocks = new();
     private readonly ulong _offset;
     private readonly ulong _size;
@@ -18,6 +21,7 @@ internal sealed class FlexibleBackingPool
     {
         _offset = offset;
         _size = size;
+        if (SkipFreshClear && size != 0) _neverMapped.Add(offset, size);
         Reset();
     }
 
@@ -58,7 +62,7 @@ internal sealed class FlexibleBackingPool
         for (var index = 0; index < planned.Count; index++)
         {
             var block = planned[index];
-            if (space.TryClearBacking(block.Offset, block.Size) &&
+            if (ClearMappedBefore(space, block.Offset, block.Size) &&
                 space.TryMapBacked(block.Address, block.Size, block.Offset, protection, out _))
                 continue;
 
@@ -70,6 +74,7 @@ internal sealed class FlexibleBackingPool
 
         foreach (var block in planned)
         {
+            RemoveNeverMapped(block.Offset, block.Size);
             var freeSize = _free[block.Offset];
             _free.Remove(block.Offset);
             if (block.Size < freeSize)
@@ -110,6 +115,41 @@ internal sealed class FlexibleBackingPool
         _blocks.Clear();
         _blocks.AddRange(remaining);
         Used -= removed;
+    }
+
+    private bool ClearMappedBefore(IGuestBackedSpace space, ulong start, ulong size)
+    {
+        var end = start + size;
+        var cursor = start;
+        foreach (var (neverStart, neverSize) in _neverMapped)
+        {
+            var neverEnd = neverStart + neverSize;
+            if (neverEnd <= cursor) continue;
+            if (neverStart >= end) break;
+            if (neverStart > cursor && !space.TryClearBacking(cursor, neverStart - cursor)) return false;
+            cursor = neverEnd;
+            if (cursor >= end) return true;
+        }
+
+        return space.TryClearBacking(cursor, end - cursor);
+    }
+
+    private void RemoveNeverMapped(ulong start, ulong size)
+    {
+        var end = start + size;
+        var overlapping = new List<(ulong Start, ulong End)>();
+        foreach (var (neverStart, neverSize) in _neverMapped)
+        {
+            if (neverStart >= end) break;
+            if (neverStart + neverSize > start) overlapping.Add((neverStart, neverStart + neverSize));
+        }
+
+        foreach (var (neverStart, neverEnd) in overlapping)
+        {
+            _neverMapped.Remove(neverStart);
+            if (neverStart < start) _neverMapped.Add(neverStart, start - neverStart);
+            if (end < neverEnd) _neverMapped.Add(end, neverEnd - end);
+        }
     }
 
     private void AddFree(ulong start, ulong size)

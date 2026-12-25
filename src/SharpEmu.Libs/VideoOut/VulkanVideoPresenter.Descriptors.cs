@@ -255,8 +255,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public ulong Generation;
             public ulong Begin;
             public ulong End;
-            public TextureRequestResolution Resolution;
-            public TextureRequestResolution OriginalResolution;
+            public TextureResolutionBox Resolution;
+            public TextureResolutionBox OriginalResolution;
             public ResourceSlotIdentifier Found;
             public uint MetadataBaseLayer;
             public bool CompletesLookup;
@@ -875,13 +875,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 memo = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(memos, key);
                 known = true;
             }
-            var originalResolution = known ? memo.OriginalResolution : ResolveDirectTexture(words, shape, program, index);
+            var originalSource = known ? memo.OriginalResolution : null;
+            TextureRequestResolution built = default;
+            if (originalSource is null)
+            {
+                built = ResolveDirectTexture(words, shape, program, index);
+            }
+
+            ref readonly var originalResolution = ref (originalSource is not null ? ref originalSource.Value : ref built);
             TraceImageLookup(image, words, program, index, originalResolution.Request);
             CompleteOverlappingPublications(originalResolution.Request.Description.Data.Address,
                 originalResolution.Request.Description.Data.Size, includeLabels: false);
             SynchronizeColorMetadata(originalResolution.Request);
             EnsureBatchedGuestCommands();
-            TextureRequestResolution resolution;
+            TextureResolutionBox resolutionSource;
             ResourceSlotIdentifier imageIdentifier;
             if (known &&
                 (memo.NullImage
@@ -897,20 +904,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     _nullImageHits.Increment();
                 }
 
-                resolution = memo.Resolution;
+                resolutionSource = memo.Resolution;
                 imageIdentifier = memo.Found;
                 if (memo.CompletesLookup)
                 {
                     if (_worker)
                     {
-                        if (!_imageCache.CompleteLookupIsNoopForSlice(imageIdentifier, resolution.Request))
+                        if (!_imageCache.CompleteLookupIsNoopForSlice(imageIdentifier, resolutionSource.Value.Request))
                         {
-                            throw FailedLookup(resolution.Request.Description.Data.Address, "dcc lookup", "repeated dcc lookup");
+                            throw FailedLookup(resolutionSource.Value.Request.Description.Data.Address, "dcc lookup", "repeated dcc lookup");
                         }
                     }
                     else
                     {
-                        _imageCache.CompleteLookup(imageIdentifier, resolution.Request, memo.MetadataBaseLayer);
+                        _imageCache.CompleteLookup(imageIdentifier, resolutionSource.Value.Request, memo.MetadataBaseLayer);
                     }
                 }
             }
@@ -920,11 +927,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 var keptPlaceholder = known && memo.NullImage && NullImageMemo == NullImageMemoMode.Verify
                     ? memo.Found : ResourceSlotIdentifier.Invalid;
                 GuestImageCache.CountBindingMemo(hit: false);
-                resolution = originalResolution;
-                var request = resolution.Request;
+                var request = originalResolution.Request;
                 var metadataBaseLayer = request.View.BaseLayer;
-                imageIdentifier = LookUpImage(ref request, resolution.ExactFormat, nativeClearFollows: true);
-                resolution = resolution with { Request = request };
+                imageIdentifier = LookUpImage(ref request, originalResolution.ExactFormat, nativeClearFollows: true);
+                originalSource ??= new TextureResolutionBox(built);
+                resolutionSource = originalSource.Holds(request) ? originalSource
+                    : known && memo.Resolution.Holds(request) ? memo.Resolution
+                    : new TextureResolutionBox(originalSource.Value with { Request = request });
                 var nullImage = ImageDescription.IsEmptyRange(request.Description.Data);
                 if (keptPlaceholder.IsValid)
                 {
@@ -945,8 +954,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         Generation = _imageCache.LookupGeneration,
                         Begin = remembered.Address,
                         End = remembered.End,
-                        Resolution = resolution,
-                        OriginalResolution = originalResolution,
+                        Resolution = resolutionSource,
+                        OriginalResolution = originalSource,
                         Found = imageIdentifier,
                         MetadataBaseLayer = metadataBaseLayer,
                         CompletesLookup = !nullImage && (request.Description.Metadata.Kind == MetadataKind.Dcc ||
@@ -956,6 +965,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
+            ref readonly var resolution = ref resolutionSource.Value;
             _imageCache.TraceTextureMetadata(resolution.Request);
             if (Gpu.Images.ImageClearTrace.Enabled)
             {
@@ -996,7 +1006,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var texture = RentTextureResource();
             texture.Address = descriptor.BaseAddress;
             texture.ImageIdentifier = imageIdentifier;
-            texture.Request = resolution.Request;
+            texture.RequestSource = resolutionSource;
             texture.IsStorage = storage;
             texture.DestinationSelect = words[3] & 0xFFFu;
             texture.Width = descriptor.Width;
@@ -1006,18 +1016,23 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Binding descriptions are large (an image request carries its whole mip layout) and one is made
         // per shader image per draw, so they are reused once the submission that read them has retired.
-        // One pool serves the render thread and the recording workers, which rent; the render thread returns every
-        // binding when its submission retires. A pool per host left the workers' pools empty, so each binding a worker
-        // made was a new object that lived as long as its submission (seconds in a slow scene) and died in generation 2.
-        // Sized for the bindings of every draw still in flight; a smaller cap drops returns during busy scenes and the
-        // pool allocates again.
-        private const int MaxPooledTextureResources = 1 << 17;
+        // Sized for the bindings of every draw still in flight (a few frames of a thousand draws each);
+        // a smaller cap drops returns during busy scenes and the pool allocates again.
+        private const int MaxPooledTextureResources = 32768;
+        private const int TextureResourceBatch = 64;
+        private static readonly SharedObjectPool<TextureResource> SharedTextureResources = new(MaxPooledTextureResources, TextureResourceBatch);
+        private Stack<TextureResource>? _texturePool;
 
         private TextureResource RentTextureResource()
         {
-            if (_presenter.PooledTextures.TryDequeue(out var texture))
+            var local = _texturePool ??= new Stack<TextureResource>(TextureResourceBatch);
+            if (local.Count == 0)
             {
-                Interlocked.Decrement(ref _presenter.PooledTextureCount);
+                SharedTextureResources.TakeBatch(local);
+            }
+
+            if (local.TryPop(out var texture))
+            {
                 texture.InPool = false;
                 return texture;
             }
@@ -1042,15 +1057,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (Volatile.Read(ref _presenter.PooledTextureCount) >= MaxPooledTextureResources)
-            {
-                return;
-            }
-
             texture.Reset();
             texture.InPool = true;
-            Interlocked.Increment(ref _presenter.PooledTextureCount);
-            _presenter.PooledTextures.Enqueue(texture);
+            if (!SharedTextureResources.Return(texture))
+            {
+                texture.InPool = false;
+            }
         }
 
         // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
@@ -2602,7 +2614,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     image = AcquireStencilStorage(binding, image);
                     binding.Preparation?.Invalidate();
-                    binding.Request = binding.Request with { View = view with { LevelCount = 1 } };
+                    binding.ReplaceRequest(binding.Request with { View = view with { LevelCount = 1 } });
                     binding.View = image.GetOrCreateView(binding.Request.View with { Aspect = ImageAspectFlags.ColorBit });
                     binding.MipViews = [];
                 }
@@ -2628,7 +2640,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (binding.IsStorage)
                     {
-                        binding.Request = binding.Request with { View = view with { LevelCount = 1 } };
+                        binding.ReplaceRequest(binding.Request with { View = view with { LevelCount = 1 } });
                     }
 
                     binding.View = _worker ? AcquireTextureViewForSlice(binding.ImageIdentifier, in binding.Request) : _imageCache.AcquireTextureView(binding.ImageIdentifier, binding.Request);
@@ -3157,14 +3169,5 @@ internal static unsafe partial class VulkanVideoPresenter
                 RenderTrace.Write($"Bindings committed bindPoint={bindPoint} pipeline={pipeline.Pipeline} writes={writeIndex} push={entry.UsesPushDescriptors} pushData={hasPushData}");
             }
         }
-    }
-
-    private sealed partial class Presenter
-    {
-        // Pooled shader image bindings, shared by the render thread and the recording workers (RecordingHost.RentTextureResource).
-        private System.Collections.Concurrent.ConcurrentQueue<TextureResource>? _pooledTextures;
-        internal System.Collections.Concurrent.ConcurrentQueue<TextureResource> PooledTextures =>
-            _pooledTextures ?? LazyInitializer.EnsureInitialized(ref _pooledTextures);
-        internal int PooledTextureCount;
     }
 }

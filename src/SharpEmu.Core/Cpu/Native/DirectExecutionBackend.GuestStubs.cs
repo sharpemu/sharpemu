@@ -13,7 +13,7 @@ namespace SharpEmu.Core.Cpu.Native;
 
 public sealed unsafe partial class DirectExecutionBackend
 {
-	private const uint GuestStubAllocationSize = 1024;
+	internal const uint GuestStubAllocationSize = 1024;
 
 	private const ulong GuestStubLowestAddress = 0x10000;
 

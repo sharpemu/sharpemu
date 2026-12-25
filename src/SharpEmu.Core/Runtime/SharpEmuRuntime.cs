@@ -117,6 +117,8 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
             viewHost: HostViewMemory.Create(),
             preReserveGuestAddressSpace: true,
             adoptStartupAddressReservations: options.AdoptStartupAddressReservations);
+
+        virtualMemory.StartBackingAliasTrim();
         if (SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.Enabled &&
             SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.WantsDlss)
         {

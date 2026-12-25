@@ -37,6 +37,19 @@ public sealed class GuestContextTransferValidationTests
         Assert.Contains("not mapped guest memory", error);
     }
 
+    [Fact]
+    public void MappedExecuteOnlyInstructionPointer_IsAcceptedWithoutReadingIt()
+    {
+        var memory = new ExecuteOnlyMemory(MemoryBase, 0x1000);
+        var continuation = CreateContinuation(MemoryBase + 0x100, MemoryBase + 0x800);
+
+        Assert.True(DirectExecutionBackend.TryValidateGuestContextTransferTarget(
+            memory,
+            continuation,
+            out var error));
+        Assert.Null(error);
+    }
+
     [Theory]
     [InlineData(0UL, MemoryBase + 0x800)]
     [InlineData(MemoryBase + 0x100, 0UL)]
@@ -50,6 +63,15 @@ public sealed class GuestContextTransferValidationTests
             continuation,
             out var error));
         Assert.Contains("invalid guest context transfer target", error);
+    }
+
+    private sealed class ExecuteOnlyMemory(ulong start, ulong length) : ICpuMemory
+    {
+        public bool TryRead(ulong virtualAddress, Span<byte> destination) => false;
+
+        public bool TryWrite(ulong virtualAddress, ReadOnlySpan<byte> source) => false;
+
+        public bool CanRead(ulong address, ulong size) => address >= start && size <= length && address - start <= length - size;
     }
 
     private static GuestCpuContinuation CreateContinuation(ulong rip, ulong rsp) =>

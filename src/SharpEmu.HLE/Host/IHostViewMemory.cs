@@ -46,6 +46,12 @@ public interface IHostViewMemory
     // left it out would silently report nothing.
     IReadOnlyList<HostPageAccess> QueryAccess(ulong address, ulong size);
 
+    // Whether each page from the address on is in the working set. False when the host cannot tell.
+    bool TryQueryResident(ulong address, Span<bool> resident) => false;
+
+    // Takes the pages out of the working set; their contents stay with their backing and return on the next access.
+    bool ReleaseFromWorkingSet(ulong address, ulong size) => false;
+
     // Releases every private commit and placeholder that remains inside an owned range.
     bool FreeOwnedRange(ulong address, ulong size);
 }

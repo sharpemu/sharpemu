@@ -78,6 +78,9 @@ internal static class KernelPthreadState
         return Threads.TryGetValue(threadHandle, out identity);
     }
 
+    internal static ulong KnownThreadUniqueId(ulong threadHandle) =>
+        Threads.TryGetValue(threadHandle, out var identity) ? identity.UniqueId : 0;
+
     internal static bool TryGetCurrentThreadIdentity(
         out ulong threadHandle,
         out ThreadIdentity identity)
@@ -125,7 +128,7 @@ internal static class KernelPthreadState
         // Let the native pthread_getspecific stub answer on host threads the
         // guest scheduler does not own, using the very handle this method just
         // made authoritative for them.
-        GuestFastPath.BindHostThread(_currentThreadHandle);
+        GuestFastPath.BindHostThread(_currentThreadHandle, _currentThreadUniqueId);
     }
 
     private static ulong AllocateThreadHandle(ulong uniqueId, string name)

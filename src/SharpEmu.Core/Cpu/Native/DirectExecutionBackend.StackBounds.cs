@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 
 namespace SharpEmu.Core.Cpu.Native;
@@ -12,18 +13,45 @@ public sealed partial class DirectExecutionBackend
     private const byte HostMxcsrOffset = 3 * sizeof(ulong);
     private const byte HostFpuControlWordOffset = HostMxcsrOffset + sizeof(uint);
 
+    private const int MaximumCommittedStackRuns = 16;
+
+    private sealed record CommittedStackRuns(ulong RegionSize, ulong CommitSize, (ulong Bottom, ulong Top)[] Runs);
+
+    private static readonly ConcurrentDictionary<ulong, CommittedStackRuns> _committedStackRuns = new();
+
     internal static unsafe bool TryGetGuestStackBounds(ulong stackPointer, out ulong bottom, out ulong top)
     {
-        if (OperatingSystem.IsWindows() &&
-            QueryVirtualMemoryInformation(-1, (void*)stackPointer, 0, out var allocation,
+        StackMemoryRegionInformation allocation = default;
+        var allocationKnown = OperatingSystem.IsWindows() &&
+            QueryVirtualMemoryInformation(-1, (void*)stackPointer, 0, out allocation,
                 (nuint)sizeof(StackMemoryRegionInformation), null) != 0 &&
-            ((allocation.Flags & 1) == 0 || allocation.CommitSize == allocation.RegionSize) &&
             allocation.RegionSize != 0 && allocation.RegionSize <= ulong.MaxValue - allocation.AllocationBase &&
-            stackPointer >= allocation.AllocationBase && stackPointer - allocation.AllocationBase < allocation.RegionSize)
+            stackPointer >= allocation.AllocationBase && stackPointer - allocation.AllocationBase < allocation.RegionSize;
+        if (allocationKnown && ((allocation.Flags & 1) == 0 || allocation.CommitSize == allocation.RegionSize))
         {
             bottom = allocation.AllocationBase;
             top = bottom + allocation.RegionSize;
             return true;
+        }
+
+        CommittedStackRuns? known = null;
+        if (allocationKnown &&
+            _committedStackRuns.TryGetValue(allocation.AllocationBase, out known) &&
+            known.RegionSize == allocation.RegionSize && known.CommitSize == allocation.CommitSize)
+        {
+            foreach (var run in known.Runs)
+            {
+                if (stackPointer >= run.Bottom && stackPointer < run.Top)
+                {
+                    bottom = run.Bottom;
+                    top = run.Top;
+                    return true;
+                }
+            }
+        }
+        else
+        {
+            known = null;
         }
 
         bottom = top = 0;
@@ -36,7 +64,20 @@ public sealed partial class DirectExecutionBackend
 
         bottom = region.BaseAddress;
         top = region.BaseAddress + region.RegionSize;
-        return stackPointer >= bottom && stackPointer < top;
+        if (stackPointer < bottom || stackPointer >= top)
+        {
+            return false;
+        }
+
+        if (allocationKnown)
+        {
+            var runs = known?.Runs ?? [];
+            var kept = runs.Length < MaximumCommittedStackRuns ? runs : runs[1..];
+            _committedStackRuns[allocation.AllocationBase] =
+                new CommittedStackRuns(allocation.RegionSize, allocation.CommitSize, [.. kept, (bottom, top)]);
+        }
+
+        return true;
     }
 
     private static unsafe void EmitStackBound(byte* code, ref int offset, byte register, uint field, bool store)

@@ -105,7 +105,7 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         public ulong Address;
         public ResourceSlotIdentifier ImageIdentifier;
-        public ImageRequest Request;
+        public TextureResolutionBox RequestSource = TextureResolutionBox.Empty;
         public CachedImage? CachedImage;
         public uint MipLevel;
         public Image Image;
@@ -133,11 +133,15 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool InPool;
         public StagePreparationMemo? Preparation;
 
+        public ref readonly ImageRequest Request => ref RequestSource.Value.Request;
+
+        public void ReplaceRequest(in ImageRequest request) => RequestSource = TextureResolutionBox.Of(request);
+
         public void CopyBindingFrom(TextureResource source)
         {
             Address = source.Address;
             ImageIdentifier = source.ImageIdentifier;
-            Request = source.Request;
+            RequestSource = source.RequestSource;
             MipLevel = source.MipLevel;
             IsStorage = source.IsStorage;
             DestinationSelect = source.DestinationSelect;
@@ -157,7 +161,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Address = 0;
             ImageIdentifier = default;
-            Request = default;
+            RequestSource = TextureResolutionBox.Empty;
             CachedImage = null;
             MipLevel = 0;
             Image = default;
@@ -650,7 +654,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 Address = texture.Address,
                 ImageIdentifier = imageIdentifier,
-                Request = request,
+                RequestSource = new TextureResolutionBox(resolution),
                 MipLevel = texture.MipLevel,
                 IsStorage = texture.IsStorage,
                 SamplerState = texture.Sampler,
@@ -698,7 +702,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             $"The storage mip is outside the bound view: address=0x{binding.Address:X16} baseLevel={view.BaseLevel} mip={binding.MipLevel} levels={view.LevelCount}.");
                     }
 
-                    binding.Request = binding.Request with { View = view with { BaseLevel = view.BaseLevel + binding.MipLevel, LevelCount = 1 } };
+                    binding.ReplaceRequest(binding.Request with { View = view with { BaseLevel = view.BaseLevel + binding.MipLevel, LevelCount = 1 } });
                 }
 
                 var image = Image(binding.ImageIdentifier);

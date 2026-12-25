@@ -77,8 +77,12 @@ public static partial class AgcExports
     // What the last draw decided about its retained geometry; tests read it.
     internal static GeometrySnapshotDecision LastGeometrySnapshotDecisionForTests { get; private set; }
 
-    internal static IReadOnlyDictionary<uint, uint> GetGeometryCaptureRegistersForTests(ICpuMemory memory) =>
-        new Dictionary<uint, uint>(_submittedGpuStates.GetValue(CanonicalMemory(memory), static _ => new SubmittedGpuState()).GeometryCapture.ShRegisters);
+    internal static IReadOnlyDictionary<uint, uint> GetGeometryCaptureRegistersForTests(ICpuMemory memory)
+    {
+        var gpuState = _submittedGpuStates.GetValue(CanonicalMemory(memory), static _ => new SubmittedGpuState());
+        DrainDeferredPrepass(gpuState);
+        return new Dictionary<uint, uint>(gpuState.GeometryCapture.ShRegisters);
+    }
 
     // Builds the snapshots of one draw as the prepass would, for tests of the execution-time check.
     internal static object CreateGeometrySnapshotsForTests(

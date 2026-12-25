@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -20,6 +22,19 @@ public struct TextureRequestResolution(ImageRequest request, bool exactFormat, F
     public bool ExactFormat = exactFormat;
     public Format ViewFormat = viewFormat;
     public uint Swizzle = swizzle;
+}
+
+public sealed class TextureResolutionBox(in TextureRequestResolution value)
+{
+    public static readonly TextureResolutionBox Empty = new(default);
+
+    public readonly TextureRequestResolution Value = value;
+
+    public static TextureResolutionBox Of(in ImageRequest request) => new(new TextureRequestResolution(request, false, default, 0));
+
+    public bool Holds(in ImageRequest request) =>
+        MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<ImageRequest, byte>(ref Unsafe.AsRef(in Value.Request)), Unsafe.SizeOf<ImageRequest>())
+            .SequenceEqual(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<ImageRequest, byte>(ref Unsafe.AsRef(in request)), Unsafe.SizeOf<ImageRequest>()));
 }
 
 public static partial class ImageRequestBuilders

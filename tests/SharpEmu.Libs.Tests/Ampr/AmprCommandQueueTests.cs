@@ -119,6 +119,21 @@ public sealed class AmprCommandQueueTests
     }
 
     [Fact]
+    public void ASubmissionWithoutAnIdIsNotKeptForAWait()
+    {
+        var context = CreateContext();
+        var buffer = Build(context, 0, [Write(Output, 6)]);
+        var kept = KernelAprCompatExports.SubmittedCommandBufferCount;
+
+        context[CpuRegister.Rdi] = buffer;
+        context[CpuRegister.Rsi] = 0x7107;
+        Assert.Equal(0, KernelAprCompatExports.KernelAprSubmitCommandBuffer(context));
+
+        Assert.True(SpinWait.SpinUntil(() => Read(context, Output) == 6UL, Timeout));
+        Assert.Equal(kept, KernelAprCompatExports.SubmittedCommandBufferCount);
+    }
+
+    [Fact]
     public void WaitingAgainForAFinishedSubmissionSucceeds()
     {
         const ulong resultAddress = MemoryBase + 0x900;

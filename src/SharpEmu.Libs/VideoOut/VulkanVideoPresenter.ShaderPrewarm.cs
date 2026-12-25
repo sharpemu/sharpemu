@@ -101,7 +101,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var directory = Path.GetDirectoryName(VulkanPipelineCacheStorage.ResolvePath(
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH")));
-            if (string.IsNullOrEmpty(directory) || ShaderPrewarmList.Open(directory) is not { } list)
+            if (string.IsNullOrEmpty(directory) || ShaderPrewarmList.Open(directory, buildsWholePipelines: !_graphicsPipelineLibraries) is not { } list)
             {
                 _loadedPrewarmCache = [];
                 return false;

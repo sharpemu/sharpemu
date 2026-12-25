@@ -275,6 +275,38 @@ public sealed unsafe class HostViewMemoryTests
     }
 
     [Fact]
+    public void AnOnDemandBackingCommitsTheRangeAViewMaps()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var views = HostViewMemory.Create();
+        Assert.True(views.TryCreateDemandCommittedBacking(BackingSize, out var created, out _));
+        using var backing = created!;
+        var hole = HoleSize(views);
+        var baseAddress = ReserveFreeHole(views, hole);
+        var page = views.PageSize;
+        Assert.Empty(views.QueryAccess(backing.AliasBase, 2 * page));
+        Assert.True(views.SplitHole(baseAddress, page));
+
+        Assert.True(views.TryMapView(backing, baseAddress, 0, page, HostPageProtection.ReadWrite, out _));
+
+        try
+        {
+            Assert.Single(views.QueryAccess(backing.AliasBase, page));
+            Assert.Empty(views.QueryAccess(backing.AliasBase + page, page));
+        }
+        finally
+        {
+            Assert.True(views.UnmapView(baseAddress, page));
+            Assert.True(views.JoinHoles(baseAddress, hole));
+            Assert.True(views.FreeHole(baseAddress, hole));
+        }
+    }
+
+    [Fact]
     public void InjectedAliasFailure_ReleasesThePartialObject()
     {
         if (!Supported)
