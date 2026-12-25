@@ -11,7 +11,9 @@ internal sealed partial class MaterializationProgram
 {
     private const ulong AddressMask = 0x0000_FFFF_FFFF_FFFFul;
     private const int MinimumRunWords = 2;
-    private const int MaximumRunBytes = 64 * 1024;
+    private const ulong ReadPageBytes = 0x1000;
+    private static readonly ulong MaximumGapBytes =
+        ulong.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_READ_RUN_GAP"), out var gap) && gap <= 2048 ? gap : 256;
 
     private enum StepKind : byte
     {
@@ -84,8 +86,8 @@ internal sealed partial class MaterializationProgram
                     ref readonly var next = ref reads[end];
                     var offset = RelativeOffset(next);
                     if (first.Kind != next.Kind || first.Low != next.Low || first.High != next.High || first.Offset != next.Offset ||
-                        first.Records != next.Records || first.Word3 != next.Word3 || offset < last || offset - last > sizeof(uint) ||
-                        offset - origin >= MaximumRunBytes)
+                        first.Records != next.Records || first.Word3 != next.Word3 || offset < last ||
+                        offset - last > sizeof(uint) + (long)MaximumGapBytes || offset - origin >= (long)ReadPageBytes)
                         break;
                     // V# loads add the dynamic offset before alignment, and reject negative immediates.
                     if (first.Kind == ScalarValueKind.ScalarBufferWord && (first.Immediate < 0 || next.Immediate < 0 ||
@@ -169,6 +171,8 @@ internal sealed partial class MaterializationProgram
                         return false;
                 }
 
+                if ((address ^ (address + (uint)run.Bytes - 1)) >= ReadPageBytes) return false;
+
                 // The normal reader can merge adjacent reads from different pointers, and
                 // dynamic read order sorts by address. Fall back before invoking any host hook.
                 if (run.Start != 0 && (address - previous <= sizeof(uint) || (!StaticReadOrder && address < previous)))
@@ -185,30 +189,35 @@ internal sealed partial class MaterializationProgram
                 reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid)) return true;
 
             prepare?.Invoke(addresses.AsSpan(0, reads.Length));
+            var sampled = MaterializationTally.SamplingThread;
+            var started = sampled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             foreach (var run in runs)
             {
                 var address = addresses[run.Start];
-                if (run.Bytes > sizeof(uint))
+                var bytes = scratch.ReadBuffer(run.Bytes);
+                if (resident(address, bytes, inputs.ReadsClean))
                 {
-                    var bytes = scratch.ReadBuffer(run.Bytes);
-                    if (resident(address, bytes, inputs.ReadsClean))
+                    MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Run);
+                    if (run.LinearTarget >= 0)
                     {
-                        if (run.LinearTarget >= 0)
-                        {
-                            StoreLinear(in run, bytes, scratch);
-                            continue;
-                        }
-                        for (var i = run.Start; i < run.End; i++)
-                        {
-                            scratch.Values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
-                            scratch.Valid[targets[i]] = true;
-                        }
+                        StoreLinear(in run, bytes, scratch);
                         continue;
                     }
+                    for (var i = run.Start; i < run.End; i++)
+                    {
+                        scratch.Values[targets[i]] = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[offsets[i]..]);
+                        scratch.Valid[targets[i]] = true;
+                    }
+                    continue;
                 }
+                MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.RefusedRun);
                 for (var i = run.Start; i < run.End; i++)
+                {
+                    MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Word);
                     ReadWord(inputs, address + (uint)offsets[i], scratch.NullBases[run.Start], reads[i].Absolute, targets[i], scratch.Values, scratch.Valid);
+                }
             }
+            if (sampled) MaterializationTally.NoteReadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - started);
             return true;
         }
     }
@@ -966,36 +975,51 @@ internal sealed partial class MaterializationProgram
             prepare(addresses.AsSpan(0, count));
         }
 
-        var resident = inputs.ReadResidentMemory;
+        var resident = inputs.ReadMemory is not null ? inputs.ReadResidentMemory : null;
+        var sampled = MaterializationTally.SamplingThread;
+        var started = sampled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         var start = 0;
         while (start < count)
         {
-            var end = start + 1;
-            var words = 1;
-            while (end < count && addresses[end] - addresses[end - 1] <= sizeof(uint) && addresses[end] - addresses[start] < MaximumRunBytes &&
-                   (bases[end] & ~3ul) != 0 && (bases[start] & ~3ul) != 0)
+            var end = RunEnd(addresses, bases, start, count);
+            if (resident is not null && (bases[start] & ~3ul) != 0)
             {
-                if (addresses[end] != addresses[end - 1])
+                if (ReadRun(resident, inputs.ReadsClean, scratch, start, end))
                 {
-                    words++;
+                    MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Run);
+                    start = end;
+                    continue;
                 }
 
-                end++;
-            }
-
-            if (words >= MinimumRunWords && resident is not null && inputs.ReadMemory is not null && ReadRun(resident, inputs.ReadsClean, scratch, start, end))
-            {
-                start = end;
-                continue;
+                MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.RefusedRun);
             }
 
             for (var index = start; index < end; index++)
             {
+                MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Word);
                 ReadWord(inputs, addresses[index], bases[index], absolute[index], targets[index], values, valid);
             }
 
             start = end;
         }
+
+        if (sampled)
+        {
+            MaterializationTally.NoteReadTicks(System.Diagnostics.Stopwatch.GetTimestamp() - started);
+        }
+    }
+
+    private static int RunEnd(ulong[] addresses, ulong[] bases, int start, int count)
+    {
+        var end = start + 1;
+        var page = addresses[start] & ~(ReadPageBytes - 1);
+        while (end < count && addresses[end] - addresses[end - 1] <= sizeof(uint) + MaximumGapBytes && (addresses[end] & ~(ReadPageBytes - 1)) == page &&
+               (bases[end] & ~3ul) != 0 && (bases[start] & ~3ul) != 0)
+        {
+            end++;
+        }
+
+        return end;
     }
 
     private static bool ReadRun(ResidentGuestBytesReader reader, bool clean, Scratch scratch, int start, int end)

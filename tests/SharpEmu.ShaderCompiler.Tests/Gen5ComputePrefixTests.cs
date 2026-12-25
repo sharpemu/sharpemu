@@ -17,7 +17,7 @@ public sealed class Gen5ComputePrefixTests
     public void StructuredLoopChecksActiveStateAndAllowsInteriorEntry(ShaderStage stage)
     {
         var program = ResourceTestProgram.Program(
-            ResourceTestProgram.Branch(0, "SBranch", 2),
+            ResourceTestProgram.Branch(0, "SCbranchScc0", 2),
             ResourceTestProgram.MoveScalar(4, 20, 0),
             ResourceTestProgram.Branch(8, "SBranch", 0),
             ResourceTestProgram.MoveScalar(12, 21, 1),

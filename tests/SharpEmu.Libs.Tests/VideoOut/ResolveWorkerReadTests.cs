@@ -62,4 +62,58 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         Assert.Equal(0, drawReads.Count);
         Assert.Equal(0, ticketReads.Count);
     }
+
+    // A remembered page serves later reads without the per-run publication check, so a page with a publication pending
+    // anywhere on it is not remembered: a later read of the published range still sends the draw to the stream.
+    [Fact]
+    public void APageWithAPendingPublicationIsNotRememberedForDirectReads()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var contents = Enumerable.Range(0, 0x1000).Select(index => (byte)(index * 7)).ToArray();
+        Assert.True(harness.Memory.TryWrite(address, contents));
+        var threadType = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
+        presenter.SetField("_commandThread", Activator.CreateInstance(threadType,
+            presenter.Instance, presenter.GetField<CommandStreamQueue>("_commandStream"), harness.Memory, (Action<AgcExports.DeferredWork>)(_ => { }),
+            (Func<SliceResult>)(() => SliceResult.NoWork))!);
+        presenter.SetField("_translation", RuntimeHelpers.GetUninitializedObject(typeof(AgcExports.CommandStreamTranslation)));
+        var host = (ICommandStreamHost)presenter.Instance;
+        var reader = (IShaderPipelineHost)presenter.Instance;
+        var bytes = new byte[4];
+
+        host.BeginWorkerResolve(5, new ResolveReadLog());
+        try
+        {
+            Assert.True(reader.TryReadResidentGuestBytes(address + 0x40, bytes, false));
+        }
+        finally
+        {
+            host.EndWorkerResolve();
+        }
+
+        var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+        pending.AddWrite(33, address + 0x800, 4);
+        var reads = new ResolveReadLog();
+        host.BeginWorkerResolve(6, reads);
+        try
+        {
+            Assert.True(reader.TryReadResidentGuestBytes(address + 0x40, bytes, false));
+            Assert.Equal(contents.AsSpan(0x40, 4).ToArray(), bytes);
+            var refusal = Assert.Throws<SerialResolveRequiredException>(() => reader.TryReadResidentGuestBytes(address + 0x800, bytes, false));
+            Assert.Equal("pending publication read", refusal.Message);
+        }
+        finally
+        {
+            host.EndWorkerResolve();
+        }
+
+        Assert.Equal(1, reads.Count);
+        presenter.SetField("_commandThread", null!);
+        harness.Shutdown();
+    }
+
 }

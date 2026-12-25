@@ -13,6 +13,9 @@ internal static class DescriptorBindingAliases
             image.Atomic, image.DepthCompare, image.R128);
     }
 
+    internal static bool SameUse(IReadOnlyList<ImageResource>? uses, int left, int right) =>
+        uses is null || (left < uses.Count ? ImageUse.Of(uses[left]) : default) == (right < uses.Count ? ImageUse.Of(uses[right]) : default);
+
     private sealed class WordComparer : IEqualityComparer<(uint[] Words, ImageSpecialization View, ImageUse Use)>
     {
         public bool Equals((uint[] Words, ImageSpecialization View, ImageUse Use) left, (uint[] Words, ImageSpecialization View, ImageUse Use) right) =>

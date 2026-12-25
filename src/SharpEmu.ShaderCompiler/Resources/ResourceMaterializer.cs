@@ -165,6 +165,7 @@ public static partial class ResourceMaterializer
         public required uint[][] KeyImages;
         public required uint[][] KeySamplers;
         public required uint[] KeyBuffers;
+        public required ulong KeyHash;
         public required uint[][] Buffers;
         public required uint[] FlattenedTable;
         public required uint[][] Images;
@@ -212,10 +213,14 @@ public static partial class ResourceMaterializer
     public static string TakeFastReport() => FormattableString.Invariant(
         $"fast_materializations={_fastMaterializations.Take()} fast_specialization_hits={_fastSpecializationHits.Take()} fast_statistics_hits={_fastStatisticsHits.Take()} fast_buffer_descriptors_reused={_fastBufferDescriptorsReused.Take()} fast_table_words_reused={_fastTableWordsReused.Take()}");
 
-    private sealed record FastOrigin(ShaderResourcePlan Plan, ResourceRuntimeInputs Inputs);
+    private sealed class FastOrigin(ShaderResourcePlan plan, ResourceRuntimeInputs inputs)
+    {
+        public ShaderResourcePlan Plan => plan;
+        public ResourceRuntimeInputs Inputs => inputs;
+        public ResourceReadSet? Reads;
+    }
 
-    private static object OriginOf(ShaderResourcePlan plan, ResourceRuntimeInputs inputs) =>
-        ReferenceEquals(inputs.OriginPlan, plan) ? inputs : new FastOrigin(plan, inputs);
+    private static object OriginOf(ShaderResourcePlan plan, ResourceRuntimeInputs inputs) => new FastOrigin(plan, inputs);
 
     [ThreadStatic]
     private static MaterializationTally.Outcome _lastFastOutcome;
@@ -226,6 +231,23 @@ public static partial class ResourceMaterializer
     public static MaterializationTally.Outcome LastFastOutcome => _lastFastOutcome;
 
     public static bool LastRevalidateRefused => _lastRevalidateRefused;
+
+    public static bool TryProveUnchanged(ResourceSnapshot snapshot)
+    {
+        if (snapshot.Origin is not FastOrigin { Reads: { } reads } origin || origin.Inputs.ProveReads is not { } prove)
+        {
+            return false;
+        }
+
+        if (reads.Holds(prove))
+        {
+            return true;
+        }
+
+        origin.Reads = null;
+        MaterializationTally.NoteProof(MaterializationTally.ProofEvent.Stale);
+        return false;
+    }
 
     // A fast snapshot is still current when its plan evaluates to the same words again; null when
     // the snapshot did not come from the fast path.
@@ -252,7 +274,31 @@ public static partial class ResourceMaterializer
         var output = TakeOutput();
         try
         {
-            return EvaluateInto(plan, inputs, output) && SameAsOutput(plan, snapshot, output);
+            if (inputs.ProveReads is null || plan.NormalizeImageDescriptor is not null || snapshot.Origin is not FastOrigin origin)
+            {
+                return EvaluateInto(plan, inputs, output) && SameAsOutput(plan, snapshot, output);
+            }
+
+            var previous = ResourceReadRecorder.Begin();
+            bool evaluated;
+            ResourceReadSet? reads;
+            try
+            {
+                evaluated = EvaluateInto(plan, inputs, output);
+            }
+            finally
+            {
+                reads = ResourceReadRecorder.End(previous);
+            }
+
+            var current = evaluated && SameAsOutput(plan, snapshot, output);
+            origin.Reads = current ? reads : null;
+            if (current)
+            {
+                MaterializationTally.NoteProof(reads is null ? MaterializationTally.ProofEvent.Unprovable : MaterializationTally.ProofEvent.Built);
+            }
+
+            return current;
         }
         finally
         {
@@ -464,6 +510,7 @@ public static partial class ResourceMaterializer
         }
 
         var output = TakeOutput();
+        var sampled = MaterializationTally.BeginFastSample();
         try
         {
             bool evaluated;
@@ -491,19 +538,186 @@ public static partial class ResourceMaterializer
                 return MaterializeFastFromSnapshot(plan, inputs, ref snapshot, ref specialization, out failure);
             }
 
+            if (sampled)
+            {
+                MaterializationTally.Lap(MaterializationTally.FastPhase.Evaluate);
+            }
+
             _programRuns.Increment();
             _fastMaterializations.Increment();
             _lastFastOutcome = MaterializationTally.Outcome.FastMiss;
-            return MaterializeFromOutput(plan, inputs, output, ref snapshot, ref specialization, out failure);
+            var memo = FindMemo(plan, output, out var statisticsDiffer);
+            if (sampled)
+            {
+                MaterializationTally.Lap(MaterializationTally.FastPhase.Memo);
+            }
+
+            var materialized = MaterializeFromOutput(plan, inputs, output, memo, statisticsDiffer, ref snapshot, ref specialization, out failure);
+            if (sampled)
+            {
+                MaterializationTally.Lap(MaterializationTally.FastPhase.Assemble);
+            }
+
+            return materialized;
         }
         finally
         {
+            if (sampled)
+            {
+                MaterializationTally.EndFastSample(_lastFastOutcome == MaterializationTally.Outcome.FastHit);
+            }
+
             _programOutput = output;
         }
     }
 
+    private static SpecializationMemo? FindMemo(ShaderResourcePlan plan, MaterializationProgram.Output output, out bool statisticsDiffer)
+    {
+        statisticsDiffer = false;
+        var memos = Volatile.Read(ref plan.SpecializationMemos);
+        if (memos is null)
+        {
+            return null;
+        }
+
+        var info = plan.Info;
+        var bufferCount = info.Buffers.Count;
+        var imageCount = info.Images.Count;
+        var samplerCount = info.Samplers.Count;
+        var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
+        var hash = OutputKeyHash(output, bufferCount, imageCount, samplerCount);
+        if (memos is not null)
+        {
+            foreach (var candidate in memos)
+            {
+                if (candidate is SpecializationMemo entry &&
+                    ServesOutput(entry, output, hash, bufferCount, imageCount, samplerCount, recordPixelMipStatistics, info.Images, out statisticsDiffer))
+                {
+                    return entry;
+                }
+            }
+        }
+
+        statisticsDiffer = false;
+        return null;
+    }
+
+    private static bool ServesOutput(SpecializationMemo memo, MaterializationProgram.Output output, ulong hash, int bufferCount, int imageCount,
+        int samplerCount, bool recordPixelMipStatistics, IReadOnlyList<ImageResource> uses, out bool statisticsDiffer)
+    {
+        statisticsDiffer = false;
+        return memo.KeyHash == hash && memo.RecordsPixelMipStatistics == recordPixelMipStatistics &&
+            MatchesOutput(memo, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
+            (!statisticsDiffer || memo.StatisticsKeepGroups() ||
+                SameImageGroups(memo.Specialization.ImageDescriptorGroups, output, bufferCount, imageCount, memo.Specialization.Images, uses));
+    }
+
+    private const ulong KeyHashSeed = 0xCBF2_9CE4_8422_2325ul;
+
+    private static ulong MixKey(ulong hash, uint word) => (hash ^ word) * 0x0000_0100_0000_01B3ul;
+
+    private static ulong MixImageKey(ulong hash, ReadOnlySpan<uint> words)
+    {
+        for (var word = 0; word < words.Length; word++)
+        {
+            var mask = word == 5 ? ResourceSnapshot.MipStatisticsEnableWordMask : word == 6 ? ResourceSnapshot.MipStatisticsSlotWordMask : 0u;
+            hash = MixKey(hash, words[word] & ~mask);
+        }
+
+        return hash;
+    }
+
+    private static ulong MixWords(ulong hash, ReadOnlySpan<uint> words)
+    {
+        foreach (var word in words)
+        {
+            hash = MixKey(hash, word);
+        }
+
+        return hash;
+    }
+
+    internal static ulong OutputKeyHash(MaterializationProgram.Output output, int bufferCount, int imageCount, int samplerCount)
+    {
+        var hash = KeyHashSeed;
+        for (var index = 0; index < bufferCount; index++)
+        {
+            var words = output.Source(index);
+            if (words.Length == 4)
+            {
+                hash = MixKey(MixKey(hash, words[1] >> 16), words[3]);
+            }
+        }
+
+        for (var index = 0; index < samplerCount; index++)
+        {
+            hash = MixWords(hash, output.Source(bufferCount + imageCount + index));
+        }
+
+        for (var index = 0; index < imageCount; index++)
+        {
+            hash = MixImageKey(hash, output.Source(bufferCount + index));
+        }
+
+        return hash;
+    }
+
+    internal static ulong MemoKeyHash(uint[] keyBuffers, uint[][] keySamplers, uint[][] keyImages)
+    {
+        var hash = MixWords(KeyHashSeed, keyBuffers);
+        foreach (var words in keySamplers)
+        {
+            hash = MixWords(hash, words);
+        }
+
+        foreach (var words in keyImages)
+        {
+            hash = MixImageKey(hash, words);
+        }
+
+        return hash;
+    }
+
+    internal static bool SameImageGroups(List<uint> groups, MaterializationProgram.Output output, int bufferCount, int imageCount,
+        IReadOnlyList<ImageSpecialization>? views = null, IReadOnlyList<ImageResource>? uses = null)
+    {
+        if (imageCount < 2)
+        {
+            return groups.Count == 0;
+        }
+
+        var distinct = 0;
+        var matches = groups.Count == imageCount;
+        for (var index = 0; index < imageCount; index++)
+        {
+            var group = index;
+            if (views is null || views[index].IndirectRoot == DescriptorConstants.NoIndex)
+            {
+                var words = output.Source(bufferCount + index);
+                for (var earlier = 0; earlier < index; earlier++)
+                {
+                    if ((views is null || (views[earlier].IndirectRoot == DescriptorConstants.NoIndex && views[earlier].Equals(views[index]))) &&
+                        DescriptorBindingAliases.SameUse(uses, earlier, index) && output.Source(bufferCount + earlier).SequenceEqual(words))
+                    {
+                        group = earlier;
+                        break;
+                    }
+                }
+            }
+
+            distinct += group == index ? 1 : 0;
+            if (matches && groups[index] != (uint)group)
+            {
+                matches = false;
+            }
+        }
+
+        return distinct == imageCount ? groups.Count == 0 : matches;
+    }
+
     private static bool MaterializeFromOutput(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output,
-        ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure)
+        SpecializationMemo? memo, bool statisticsDiffer, ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization,
+        out ResourceMaterializationFailure failure)
     {
         var info = plan.Info;
         var bufferCount = info.Buffers.Count;
@@ -511,23 +725,6 @@ public static partial class ResourceMaterializer
         var samplerCount = info.Samplers.Count;
         var memos = Volatile.Read(ref plan.SpecializationMemos);
         var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
-        SpecializationMemo? memo = null;
-        var statisticsDiffer = false;
-        if (memos is not null)
-        {
-            foreach (var candidate in memos)
-            {
-                if (candidate is SpecializationMemo entry && entry.RecordsPixelMipStatistics == recordPixelMipStatistics &&
-                    MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
-                    (!statisticsDiffer || entry.StatisticsKeepGroups() || entry.Specialization.ImageDescriptorGroups.SequenceEqual(
-                        OutputImageGroups(output, bufferCount, imageCount, entry.Specialization.Images, info.Images))))
-                {
-                    memo = entry;
-                    break;
-                }
-            }
-        }
-
         var buffers = memo?.Buffers ?? (bufferCount == 0 ? Array.Empty<uint[]>() : new uint[bufferCount][]);
         var reusedDescriptors = 0;
         for (var index = 0; index < bufferCount; index++)
@@ -814,6 +1011,7 @@ public static partial class ResourceMaterializer
                 KeyImages = keyImages,
                 KeySamplers = keySamplers,
                 KeyBuffers = keyBuffers,
+                KeyHash = MemoKeyHash(keyBuffers, keySamplers, keyImages),
                 RecordsPixelMipStatistics = recordPixelMipStatistics,
                 Buffers = nextSnapshot.Buffers,
                 FlattenedTable = nextSnapshot.FlattenedTable,
@@ -2150,11 +2348,10 @@ public static partial class ResourceMaterializer
                 Array.Clear(words);
             }
 
-            // A buffer whose format the shader reads at run time keeps the invalid format, whatever the dispatch binds.
-            var formatted = info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], (words[3] >> 12) & 0x7F);
-            buffers.Add(new BufferSpecialization(
-                formatted ? (words[3] >> 12) & 0x7F : DescriptorConstants.InvalidFormat,
-                formatted ? words[3] & 0xFFF : DescriptorConstants.IdentityDestinationSelect));
+            var format = (words[3] >> 12) & 0x7F;
+            buffers.Add(info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], format)
+                ? new BufferSpecialization(format, words[3] & 0xFFF)
+                : RuntimeBufferFormat);
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -2590,6 +2787,9 @@ public static partial class ResourceMaterializer
     private static bool HasRuntimeFormat(BufferResource buffer, uint format) => buffer.FormatSlot >= 0 &&
         (!buffer.Written || format == 0 || Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out _));
 
+    private static readonly BufferSpecialization RuntimeBufferFormat =
+        new(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
+
     public static ResourceSpecialization CanonicalPrewarm(ShaderResourcePlan plan, ResourceSpecialization specialization)
     {
         var canonical = RuntimeImageSwizzle.Canonical(plan, specialization);
@@ -2617,16 +2817,19 @@ public static partial class ResourceMaterializer
         return IndexSampledTables(plan, canonical, null);
     }
 
+    private static bool SeparatesSamplers(ShaderResourcePlan plan) =>
+        plan.Stage != ShaderStage.Compute || plan.SharesTranslation;
+
     private static bool CanUseIndependentBindings(ShaderResourcePlan plan, ResourceSpecialization specialization) =>
         (specialization.ImageDescriptorGroups.Count != 0 ||
-         (plan.Stage != ShaderStage.Compute && specialization.SamplerDescriptorGroups.Count != 0)) &&
+         (SeparatesSamplers(plan) && specialization.SamplerDescriptorGroups.Count != 0)) &&
         plan.ImageLimits.FitsMaterialized(plan, specialization);
 
     private static void UseIndependentBindings(ShaderResourcePlan plan, ResourceSpecialization specialization)
     {
         specialization.ImageDescriptorGroups.Clear();
         // The graphics budget includes all point and comparison copies on both sides of the link.
-        if (plan.Stage != ShaderStage.Compute) specialization.SamplerDescriptorGroups.Clear();
+        if (SeparatesSamplers(plan)) specialization.SamplerDescriptorGroups.Clear();
     }
 
     private static byte CompareSamplerUses(ImageResource image, List<ImageSpecialization> images, uint index)

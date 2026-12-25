@@ -254,9 +254,52 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool Strict;
             public ResolveReadLog Reads = null!;
             public CleanReadPages? CleanReads;
-            public ulong DirectPage = ulong.MaxValue;
-            public nint DirectAlias;
+            private const int DirectPageCapacity = 16;
+
+            public readonly ulong[] DirectPages = new ulong[DirectPageCapacity];
+            public readonly nint[] DirectAliases = new nint[DirectPageCapacity];
+            public int DirectCount;
+            public int DirectNext;
             public object? DirectSnapshot;
+
+            public void ForgetDirectPages()
+            {
+                DirectCount = 0;
+                DirectNext = 0;
+            }
+
+            public bool TryFindDirectPage(ulong page, out nint alias)
+            {
+                for (var index = 0; index < DirectCount; index++)
+                {
+                    if (DirectPages[index] == page)
+                    {
+                        alias = DirectAliases[index];
+                        return true;
+                    }
+                }
+
+                alias = 0;
+                return false;
+            }
+
+            public void RememberDirectPage(ulong page, nint alias, object snapshot)
+            {
+                if (!ReferenceEquals(DirectSnapshot, snapshot))
+                {
+                    ForgetDirectPages();
+                    DirectSnapshot = snapshot;
+                }
+                else if (TryFindDirectPage(page, out _))
+                {
+                    return;
+                }
+
+                DirectPages[DirectNext] = page;
+                DirectAliases[DirectNext] = alias;
+                DirectNext = (DirectNext + 1) % DirectPages.Length;
+                DirectCount = Math.Min(DirectCount + 1, DirectPages.Length);
+            }
         }
 
         [ThreadStatic]
@@ -295,7 +338,7 @@ internal static unsafe partial class VulkanVideoPresenter
             worker.Ticket = sequence == long.MaxValue;
             worker.Strict = false;
             worker.Reads = reads;
-            worker.DirectPage = ulong.MaxValue;
+            worker.ForgetDirectPages();
             reads.Version = _bufferCache.GpuModifiedVersion;
             reads.Publications = _guestPublications.Ordinal;
         }

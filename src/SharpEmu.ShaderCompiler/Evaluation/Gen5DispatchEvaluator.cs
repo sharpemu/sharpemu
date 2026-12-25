@@ -182,6 +182,12 @@ public static class Gen5DispatchEvaluator
             return Gen5EvaluationRefusal.Threads;
         }
 
+        // A leading exit bounds the groups that run by a value only the first wave reads; the budget then counts what runs.
+        if (Gen5LeadingExit.Find(program, request) is not null)
+        {
+            return Gen5EvaluationRefusal.None;
+        }
+
         if (threads > (ulong)request.ThreadBudget)
         {
             return Gen5EvaluationRefusal.ThreadLimit;

@@ -436,6 +436,22 @@ public static partial class Gen5SpirvTranslator
                 EmitInitialState();
                 EmitLdsSpillBase();
                 profile.Switch(ShaderTranslationProfile.Part.Emission);
+                var structuredReason = "structuring off";
+                var structuredBlocks = blocks;
+                var mayStructure = !_request.CooperativeWave64Workgroup && !_directMeshBlocks && _stage != Gen5SpirvStage.Mesh &&
+                    StructuredControlFlow && blocks.Count > 0;
+                var structuredProgram = mayStructure && TryStructureProgram(blocks, emit: false, out structuredReason);
+                if (mayStructure && !structuredProgram && TryReorderBlocks(blocks, out structuredBlocks))
+                {
+                    _anyForwardBranch = true;
+                    structuredProgram = TryStructureProgram(structuredBlocks, emit: false, out structuredReason);
+                }
+
+                ShaderTranslationProfile.RecordFlow(
+                    _request.CooperativeWave64Workgroup ? "cooperative" : _directMeshBlocks ? "mesh" :
+                    structuredProgram ? (ReferenceEquals(structuredBlocks, blocks) ? "structured" : "reordered") :
+                    structuredForward ? "forward" : "dispatcher",
+                    structuredReason, _request.Program.Instructions.Count, blocks.Count);
                 if (_request.CooperativeWave64Workgroup)
                 {
                     // The waves of a merged hull branch independently and meet at its barriers.
@@ -445,8 +461,7 @@ public static partial class Gen5SpirvTranslator
                 {
                     if (!TryEmitDirectMeshBlocks(blocks, out error)) return false;
                 }
-                else if (_stage != Gen5SpirvStage.Mesh && StructuredControlFlow && blocks.Count > 0 &&
-                    TryStructureProgram(blocks, emit: false, out _))
+                else if (structuredProgram)
                 {
                     // As the dispatcher does before its first block: an out-of-bounds invocation runs nothing.
                     var runLabel = _module.AllocateId();
@@ -455,7 +470,7 @@ public static partial class Gen5SpirvTranslator
                     _module.AddStatement(SpirvOp.SelectionMerge, doneLabel, 0);
                     _module.AddStatement(SpirvOp.BranchConditional, isActive, runLabel, doneLabel);
                     _module.AddLabel(runLabel);
-                    if (!TryStructureProgram(blocks, emit: true, out error))
+                    if (!TryStructureProgram(structuredBlocks, emit: true, out error))
                     {
                         return false;
                     }
@@ -1805,11 +1820,11 @@ public static partial class Gen5SpirvTranslator
             var start = blocks.Count;
             for (var index = 0; index < blocks.Count; index++)
             {
-                var terminator = _request.Program.Instructions[blocks[index].EndIndex - 1];
+                var terminator = TerminatorOf(blocks[index]);
                 if (!IsBranch(terminator.Opcode)) continue;
                 if (!TryGetBranchTargetPc(terminator, out var target)) return 0;
                 if (IsExitBranchTarget(_request.Program.Instructions, target)) continue;
-                if (!TryFindBlock(blocks, target, out var destination)) return 0;
+                if (!TryFindOrderedBlock(blocks, target, out var destination)) return 0;
                 if (destination <= index) start = Math.Min(start, destination);
             }
             return start;
@@ -2176,7 +2191,7 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
 
-            return TryFindBlock(blocks, targetPc, out target);
+            return TryFindOrderedBlock(blocks, targetPc, out target);
         }
 
         // Emits (or, without emit, only checks) blocks [begin, end). A branch from the range's last
@@ -2193,11 +2208,15 @@ public static partial class Gen5SpirvTranslator
             int latch = -1)
         {
             error = string.Empty;
-            var instructions = _request.Program.Instructions;
             var index = begin;
             var skipsAtEntry = _pendingSkips.Count;
             while (index < end)
             {
+                if (latch >= 0)
+                {
+                    LeaveLoopForPendingSkips(skipsAtEntry, latch, emit);
+                }
+
                 // A skip lands on a block this range runs in order; one from an enclosing range cannot land inside.
                 var landed = false;
                 for (var skip = _pendingSkips.Count - 1; skip >= skipsAtEntry; skip--)
@@ -2256,7 +2275,7 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
-                var terminator = instructions[blocks[index].EndIndex - 1];
+                var terminator = TerminatorOf(blocks[index]);
                 var next = index + 1;
                 if (terminator.Opcode == "SEndpgm")
                 {
@@ -2308,7 +2327,7 @@ public static partial class Gen5SpirvTranslator
 
                     if (!resolved || !(branchTarget == next || (next == end && branchTarget == leave)))
                     {
-                        if (branchTarget > next && !(latch >= 0 && branchTarget >= end) &&
+                        if (branchTarget > next && (_anyForwardBranch || !(latch >= 0 && branchTarget >= end)) &&
                             terminator.Control is not ShaderCallFaultControl)
                         {
                             if (emit)
@@ -2433,9 +2452,9 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                if (target > end || (latch >= 0 && target == end))
+                if (target > end || (latch >= 0 && target == end) || (_anyForwardBranch && SkipLandsInside(index, target)))
                 {
-                    if (latch < 0 && target > end)
+                    if (_anyForwardBranch || (latch < 0 && target > end))
                     {
                         // Past the enclosing structure: a skip, which lands where an enclosing range reaches target.
                         if (emit)
@@ -2462,11 +2481,12 @@ public static partial class Gen5SpirvTranslator
 
                 // if/else: the skipped range ends with an s_branch over the taken range. An s_branch to leave joins
                 // at the end of this range, which exits there too; the taken range then runs to that end.
-                var thenLast = instructions[blocks[target - 1].EndIndex - 1];
+                var thenLast = TerminatorOf(blocks[target - 1]);
                 if (target < blocks.Count && target - 1 > index && thenLast.Opcode == "SBranch" &&
                     TryResolveBranchBlock(blocks, thenLast, out var joinTarget) &&
                     ((joinTarget > target && joinTarget <= end && !(latch >= 0 && joinTarget == end)) ||
-                     (exitsAtLeave && joinTarget == leave)))
+                     (exitsAtLeave && joinTarget == leave)) &&
+                    !(_anyForwardBranch && EntersElse(blocks, next, target, Math.Min(joinTarget, end))))
                 {
                     var elseEnd = joinTarget <= end ? joinTarget : end;
                     if (!emit)
@@ -2675,10 +2695,9 @@ public static partial class Gen5SpirvTranslator
         private bool TryFindLoopLatch(IReadOnlyList<ShaderBlock> blocks, int header, int end, out int latch)
         {
             latch = -1;
-            var instructions = _request.Program.Instructions;
             for (var index = end - 1; index >= header; index--)
             {
-                var terminator = instructions[blocks[index].EndIndex - 1];
+                var terminator = TerminatorOf(blocks[index]);
                 if ((IsStructuredCondition(terminator.Opcode) || terminator.Opcode == "SBranch") &&
                     TryResolveBranchBlock(blocks, terminator, out var target) && target == header)
                 {
@@ -2700,12 +2719,21 @@ public static partial class Gen5SpirvTranslator
             var outerContinue = _structuredLoopContinue;
             var outerLatchConditional = _structuredLoopLatchConditional;
             var outerContinued = _structuredLoopContinued;
+            var outerLeaves = _structuredLoopLeaves;
+            _structuredLoopLeaves = [];
             try
             {
-                return TryStructureLoopCore(blocks, header, latch, emit, out error);
+                if (!TryStructureLoopCore(blocks, header, latch, emit, out error))
+                {
+                    return false;
+                }
+
+                _pendingSkips.AddRange(_structuredLoopLeaves);
+                return true;
             }
             finally
             {
+                _structuredLoopLeaves = outerLeaves;
                 _structuredLoopExit = outerExit;
                 _structuredLoopMerge = outerMerge;
                 _structuredLoopHeader = outerHeader;
@@ -2719,7 +2747,7 @@ public static partial class Gen5SpirvTranslator
         {
             _structuredLoopExit = latch + 1;
             _structuredLoopHeader = header;
-            _structuredLoopLatchConditional = _request.Program.Instructions[blocks[latch].EndIndex - 1].Opcode != "SBranch";
+            _structuredLoopLatchConditional = TerminatorOf(blocks[latch]).Opcode != "SBranch";
             _structuredLoopContinued = 0;
             if (!emit)
             {
@@ -2753,7 +2781,7 @@ public static partial class Gen5SpirvTranslator
 
             _module.AddStatement(SpirvOp.Branch, continueLabel);
             _module.AddLabel(continueLabel);
-            var terminator = _request.Program.Instructions[blocks[latch].EndIndex - 1];
+            var terminator = TerminatorOf(blocks[latch]);
             var again = _module.ConstantBool(true);
             if (terminator.Opcode != "SBranch")
             {
@@ -12616,6 +12644,9 @@ public static partial class Gen5SpirvTranslator
         private readonly record struct ShaderBlock(
             uint StartPc,
             int StartIndex,
-            int EndIndex);
+            int EndIndex)
+        {
+            public Gen5ShaderInstruction? Jump { get; init; }
+        }
     }
 }

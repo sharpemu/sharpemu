@@ -63,6 +63,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // The compute prewarm does not skip this way: the translation cache serves its translations and the session takes the
         // pipelines it builds, so it runs every session unless CanSkipShaderPrewarm certifies the whole cache (a list without
         // linked records whose cache and recording stamps match); skipping it otherwise moves its pipelines to first use.
+        private const int MaxComputePrewarmWorkers = 12;
+
         private static readonly bool PrewarmBinarySkip = Environment.GetEnvironmentVariable("SHARPEMU_PREWARM_BINARY_SKIP") != "0";
 
         // A linked permutation can be a whole-module compile of many minutes and gigabytes of driver memory, so the prewarm the
@@ -167,7 +169,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var work = new ShaderPrewarmQueue<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)>(pending,
                 static item => item.Record.Linked is null ? null : item.Record.Hash);
-            var workerCount = Math.Clamp(Environment.ProcessorCount / 4, 1, 4);
+            var workerCount = Math.Clamp(Environment.ProcessorCount / 2, 1, MaxComputePrewarmWorkers);
             var host = (IShaderPipelineHost)this;
             var sharedInt64Atomics = host.SharedInt64AtomicsEnabled;
             var execGuardElision = host.ExecGuardElisionEnabled;
@@ -480,11 +482,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PRIVATE_SPILLS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_SHADER_MAX_STEPS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_CF"),
+                Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_REORDER"),
                 Environment.GetEnvironmentVariable("SHARPEMU_STRUCTURED_FORWARD_BLOCKS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_EXEC_GUARD_ELISION"),
                 Environment.GetEnvironmentVariable("SHARPEMU_EXEC_SELECT_ELIMINATION"),
                 Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_EXEC_GUARDS"),
                 Environment.GetEnvironmentVariable("SHARPEMU_PREWARM_LINKED"),
+                Environment.GetEnvironmentVariable("SHARPEMU_SHARED_TRANSLATION"),
                 _deviceConfigurationSignature,
                 driverSignature.TrimEnd('\n'));
 

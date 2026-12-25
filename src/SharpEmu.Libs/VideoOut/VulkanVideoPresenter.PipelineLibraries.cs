@@ -232,6 +232,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (libraries is { LinkedFromLibraries: true } && !expandRectangles &&
                 CreateLinkedGraphicsPipeline(libraries, description, info, baseDynamicState, out pipeline, out milliseconds) == Result.Success)
             {
+                libraries.FastLinked = true;
                 return Result.Success;
             }
 

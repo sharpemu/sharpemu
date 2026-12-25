@@ -521,7 +521,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     PackedParameterMask = pixelSource is null ? 0u : pair.PixelInput.PackedParameterMask,
                 },
             pair.Vertex,
-            mesh is null ? vertexInfo : null,
+            mesh is not null ? null : tessellated ? vertexInfo : pair.VertexInput.Info,
             (int)attributeCount,
             ref pushDataCursor,
             out vertexProgram,

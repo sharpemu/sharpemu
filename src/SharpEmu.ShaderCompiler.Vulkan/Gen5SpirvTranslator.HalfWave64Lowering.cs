@@ -67,6 +67,25 @@ public static partial class Gen5SpirvTranslator
                     _module.AddInstruction(SpirvOp.UDiv, _uintType, index, UInt(size)));
         }
 
+        private bool ReadsLanesThroughBallot =>
+            _waveLowering is HalfWave64Lowering && _subgroupInvocationIdInput != 0;
+
+        private uint IsSubgroupLaneReadable(uint targetLane)
+        {
+            _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+            var readable = _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallot,
+                _uvec4Type,
+                UInt(3),
+                Load(_boolType, _exec));
+            return _module.AddInstruction(
+                SpirvOp.GroupNonUniformBallotBitExtract,
+                _boolType,
+                UInt(3),
+                readable,
+                BitwiseAnd(targetLane, UInt(31)));
+        }
+
         private sealed class HalfWave64Lowering : IWaveLowering
         {
             private readonly CompilationContext _context;
@@ -164,12 +183,18 @@ public static partial class Gen5SpirvTranslator
                     context.UInt(3),
                     context.Load(context._boolType, context._exec));
                 var activeLow = context._module.AddInstruction(SpirvOp.CompositeExtract, context._uintType, activeLanes, 0);
+                var firstActiveLane = context._module.AddInstruction(
+                    SpirvOp.Select,
+                    context._uintType,
+                    context._module.AddInstruction(SpirvOp.IEqual, context._boolType, activeLow, context.UInt(0)),
+                    context.UInt(0),
+                    context.Ext(73, context._uintType, activeLow));
                 return context._module.AddInstruction(
                     SpirvOp.GroupNonUniformBroadcast,
                     context._uintType,
                     context.UInt(3),
                     value,
-                    context.Ext(73, context._uintType, activeLow));
+                    firstActiveLane);
             }
 
             public uint BroadcastLane(uint value, uint lane) =>

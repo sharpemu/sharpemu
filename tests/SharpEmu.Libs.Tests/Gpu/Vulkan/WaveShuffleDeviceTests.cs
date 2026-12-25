@@ -27,7 +27,10 @@ public sealed class WaveShuffleDeviceTests(HeadlessVulkanFixture fixture, ITestO
     [InlineData("Permlane16", true)]
     [InlineData("Permlanex16", true)]
     [InlineData("Reduction", true)]
-    public void Wave64Shuffle_PreservesUpperHalf(string operation, bool hostSubgroup32)
+    [InlineData("Dpp8", true, true)]
+    [InlineData("Dpp16", true, true)]
+    [InlineData("Permlanex16", true, true)]
+    public void Wave64Shuffle_PreservesUpperHalf(string operation, bool hostSubgroup32, bool emulated = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -85,7 +88,7 @@ public sealed class WaveShuffleDeviceTests(HeadlessVulkanFixture fixture, ITestO
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = 8, LocalSizeY = 8, ThreadCountX = 8, ThreadCountY = 8, WaveSize = 64,
-            HostComputeSubgroup32 = hostSubgroup32,
+            HostComputeSubgroup32 = hostSubgroup32, CooperativeWave64Workgroup = emulated,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

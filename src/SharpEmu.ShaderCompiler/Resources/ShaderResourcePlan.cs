@@ -63,6 +63,8 @@ public sealed partial class ShaderResourcePlan
     internal StableImageDescriptorLimits ImageLimits { get; private set; }
     internal bool FixedDenseStorageTables { get; private set; }
 
+    internal bool SharesTranslation { get; private set; }
+
     internal RawReadPrefetchPlan? RawReadPrefetch { get; set; }
     private readonly object _compileGate = new();
     private CompiledResourceEvaluator? _compiledEvaluator;
@@ -309,6 +311,8 @@ public sealed partial class ShaderResourcePlan
         plan.DescriptorSources = tracked.Sources;
         plan.Info = tracked.Info;
         plan.Info.NonUniformImageIndexing = bindlessHeap;
+        plan.SharesTranslation = SharedTranslationPolicy.Prefers(program, stage);
+        if (plan.SharesTranslation) SharedTranslationPolicy.AssignFormatSlots(plan.Info);
         plan.NullBindlessDescriptorPcs = tracked.NullBindlessDescriptorPcs;
         plan.PreferredHeapRecords = preferHeapRecords && bindlessHeap;
         plan.HeapRecords = tracked.HeapRecords;

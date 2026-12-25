@@ -63,6 +63,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // Laid out for pipeline libraries, and linked from them unless built whole: SetLayout is the vertex stage's set 0,
         // PixelSetLayout the pixel stage's set 2.
         public bool LinkedFromLibraries;
+        public bool FastLinked;
+        public Pipeline FastLinkedPipeline;
         public DescriptorSetLayout PixelSetLayout;
         public DescriptorSetDemand PixelDemand;
         public string VertexSetSignature = "";
@@ -236,8 +238,34 @@ internal static unsafe partial class VulkanVideoPresenter
 
         SampleCountFlags IShaderPipelineHost.NoAttachmentSampleCounts => _noAttachmentSampleCounts;
 
-        // A range the GPU wrote is downloaded first, so the word is what the guest CPU would read.
         public bool TryReadGuestWord(ulong address, out uint word)
+        {
+            var read = ReadGuestWord(address, out word);
+            ResourceReadRecorder.NoteWord(address, word, read, clean: false);
+            return read;
+        }
+
+        private ResourceProofReader? _proofReader;
+
+        ResourceProofReader? IShaderPipelineHost.ProofReader => _proofReader ??= ReadForProof;
+
+        private bool ReadForProof(ulong address, Span<byte> destination, bool clean)
+        {
+            if (HasPendingMemoryPublication(address, (ulong)destination.Length))
+            {
+                return false;
+            }
+
+            if (OnResolveWorker)
+            {
+                return ReadResidentBytesOnResolveWorker(address, destination, clean);
+            }
+
+            return OnCommandThread ? ReadResidentBytesOnCommandThread(address, destination, clean, wait: false) : ReadResidentGuestBytes(address, destination, clean);
+        }
+
+        // A range the GPU wrote is downloaded first, so the word is what the guest CPU would read.
+        private bool ReadGuestWord(ulong address, out uint word)
         {
             if (OnResolveWorker)
             {
@@ -338,8 +366,15 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool TryRefuseStrictRead() => ResourceMaterializer.SpeculativeReadActive && OnResolveWorker &&
             (_resolveWorker!.Ticket || _resolveWorker.Strict) && ResourceMaterializer.TryRefuseSpeculativeRead();
 
-        // Refused while a GPU buffer or image write may still own the range.
         public bool TryReadCleanGuestWord(ulong address, out uint word)
+        {
+            var read = ReadCleanGuestWord(address, out word);
+            ResourceReadRecorder.NoteWord(address, word, read, clean: true);
+            return read;
+        }
+
+        // Refused while a GPU buffer or image write may still own the range.
+        private bool ReadCleanGuestWord(ulong address, out uint word)
         {
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.CleanGuestRead);
             word = 0;
@@ -438,12 +473,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (ResourceMaterializer.SpeculativeReadRefused) return false;
             var size = (ulong)destination.Length;
             var worker = _resolveWorker!;
-            if (!scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && directPage == worker.DirectPage &&
+            if (!scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && worker.TryFindDirectPage(directPage, out var directAlias) &&
                 ReferenceEquals(_guestBacking.BackingAliasSnapshot, worker.DirectSnapshot) && _guestBacking.TryEnterBackingAliasAccess(out var lease))
             {
                 try
                 {
-                    new ReadOnlySpan<byte>((byte*)(worker.DirectAlias + (nint)(address - directPage)), destination.Length).CopyTo(destination);
+                    new ReadOnlySpan<byte>((byte*)(directAlias + (nint)(address - directPage)), destination.Length).CopyTo(destination);
                 }
                 finally
                 {
@@ -769,16 +804,19 @@ internal static unsafe partial class VulkanVideoPresenter
         // The same ownership rules as the two word readers, checked once for a whole range.
         public bool TryReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
         {
-            if (OnResolveWorker)
+            var read = OnResolveWorker ? ReadResidentBytesOnResolveWorker(address, destination, clean)
+                : OnCommandThread ? ReadResidentBytesOnCommandThread(address, destination, clean)
+                : ReadResidentGuestBytes(address, destination, clean);
+            if (read)
             {
-                return ReadResidentBytesOnResolveWorker(address, destination, clean);
+                ResourceReadRecorder.NoteBytes(address, destination, clean);
             }
 
-            if (OnCommandThread)
-            {
-                return ReadResidentBytesOnCommandThread(address, destination, clean);
-            }
+            return read;
+        }
 
+        private bool ReadResidentGuestBytes(ulong address, Span<byte> destination, bool clean)
+        {
             var size = (ulong)destination.Length;
             CompletePendingPublicationsForResourceRead(address, size);
             if (clean || !IsCleanReadPage(address, size))
@@ -836,14 +874,13 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!DirectPageReads || !TryGetCleanReadPage(address, size, out var page, out var slot) || Reads is not { } pages ||
                 pages.Tags[slot = TaggedSlot(pages, page, slot)] != page + 1 || pages.Aliases[slot] == 0 ||
-                _guestBacking.BackingAliasSnapshot is not { } snapshot || !ReferenceEquals(pages.Snapshots[slot], snapshot))
+                _guestBacking.BackingAliasSnapshot is not { } snapshot || !ReferenceEquals(pages.Snapshots[slot], snapshot) ||
+                HasPendingMemoryPublication(page, CleanReadPageBytes))
             {
                 return;
             }
 
-            worker.DirectPage = page;
-            worker.DirectAlias = (nint)pages.Aliases[slot];
-            worker.DirectSnapshot = snapshot;
+            worker.RememberDirectPage(page, (nint)pages.Aliases[slot], snapshot);
         }
 
         private bool TryGetAliasPointer(ulong address, ulong size, out byte* pointer)
@@ -1407,6 +1444,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.Id = Interlocked.Increment(ref _nextPipelineId);
             _pipelineEntries.TryAdd(entry.Id, entry);
             transferOwnership?.Invoke();
+            QueueOptimizedPipeline(entry);
             if (_gpuCommandProfile is not null)
             {
                 Console.Error.WriteLine($"[PERF][GPU_PIPELINE] pipeline={entry.Id} vertex=0x{entry.ProfileVertexHash:X16} pixel=0x{entry.ProfilePixelHash:X16} compute=0x{entry.ProfileComputeHash:X16}");
@@ -2682,7 +2720,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _meshIndirectPipeline = null;
             foreach (var entry in _pipelineEntries.Values)
             {
-                foreach (var pipeline in new[] { entry.Pipeline, entry.StripVariant, entry.ListVariant, entry.RectangleVariant })
+                foreach (var pipeline in new[] { entry.Pipeline, entry.FastLinkedPipeline, entry.StripVariant, entry.ListVariant, entry.RectangleVariant })
                 {
                     if (pipeline.Handle != 0)
                     {
