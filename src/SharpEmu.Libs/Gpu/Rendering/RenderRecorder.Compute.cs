@@ -15,6 +15,8 @@ internal sealed partial class RenderRecorder
     private PipelineHandle _keptComputePipeline;
     private DispatchChain? _dispatchChain;
 
+    public void BeginRecording() => _dispatchChain?.BeginRecording();
+
     public void Record(ResolvedDispatch record)
     {
         try

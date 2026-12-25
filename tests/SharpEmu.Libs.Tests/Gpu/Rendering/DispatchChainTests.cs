@@ -60,16 +60,16 @@ public sealed class DispatchChainTests : IDisposable
     }
 
     // The guest put no wait or cache event between these dispatches, so on the GPU they run concurrently and it does not
-    // rely on their order: whatever their buffers share, the second barrier is dropped.
+    // rely on their order: whatever their shaders share, the second barrier is dropped.
     [Theory]
     [InlineData("write-write-same-program")]
     [InlineData("write-write-two-programs")]
     [InlineData("read-after-write")]
     [InlineData("write-after-read")]
-    [InlineData("atomic-after-write")]
     [InlineData("read-after-atomic")]
     [InlineData("buffer-with-no-records")]
-    public void BufferAccessesTheGuestLeftUnorderedShareTheChain(string overlap)
+    [InlineData("image-read-after-write")]
+    public void AccessesTheGuestLeftUnorderedShareTheChain(string overlap)
     {
         var a16 = BufferDescriptor(BufferA, 4, 16);
         switch (overlap)
@@ -90,13 +90,13 @@ public sealed class DispatchChainTests : IDisposable
                 Dispatch(1, [Read, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
                 Dispatch(2, [Written], [BufferDescriptor(BufferA + 0x10, 4, 4)]);
                 break;
-            case "atomic-after-write":
-                Dispatch(1, [Written], [a16]);
-                Dispatch(2, [Atomic], [a16]);
-                break;
             case "read-after-atomic":
                 Dispatch(1, [Atomic], [a16]);
                 Dispatch(2, [Read], [BufferDescriptor(BufferA + 0x20, 4, 4)]);
+                break;
+            case "image-read-after-write":
+                DispatchStage(1, WithImage(Written, a16, written: true));
+                DispatchStage(2, WithImage(Read, a16, written: false));
                 break;
             default:
                 // Same bytes as the chain write, but no records: the dispatch reaches none of them.
@@ -106,6 +106,37 @@ public sealed class DispatchChainTests : IDisposable
         }
 
         Assert.Equal(1, HazardBarriers);
+    }
+
+    // Counters are cleared by a dispatch in front, without a wait: the counts need the clear done. That holds behind another dispatch, too, and for
+    // a program with images in the heap or with callees. Counts over counts share the chain.
+    [Theory]
+    [InlineData("the clear", 2)]
+    [InlineData("other memory", 1)]
+    [InlineData("the clear, behind another dispatch", 2)]
+    [InlineData("the clear, with the heap", 2)]
+    [InlineData("the clear, with callees", 2)]
+    [InlineData("a clear anywhere", 2)]
+    [InlineData("a clear anywhere, behind another dispatch", 2)]
+    [InlineData("counts", 1)]
+    public void CountsOverAClearKeepTheirBarrier(string over, int barriers)
+    {
+        var (counters, other) = (BufferDescriptor(BufferA, 4, 16), BufferDescriptor(BufferB + 0x1000, 4, 16));
+        if (over.StartsWith("a clear anywhere"))
+            DispatchStage(1, new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true, WritesDeviceAddresses = true },
+                new ResourceSnapshot { Buffers = [other] }));
+        else Dispatch(1, [over == "counts" ? Atomic : Written, Written], [counters, other]);
+        if (over == "counts" || over.EndsWith("behind another dispatch")) DispatchStage(2, OtherProgram(Written, other));
+        var counts = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Buffers = [Atomic], Bindings = over.EndsWith("heap") ? new BindingLayout { UsesBindlessHeap = true } : null,
+        };
+        DispatchStage(3, Stage(counts, [over == "other memory" ? BufferDescriptor(BufferB, 4, 16) : counters]) with
+        {
+            CallRecordRanges = over.EndsWith("callees") ? [new(1, BufferB, 64, true, true)] : null,
+        });
+
+        Assert.Equal(barriers, HazardBarriers);
     }
 
     // The guest waited or released a completion between the dispatches: it may rely on their order, so the barrier stays.
@@ -144,12 +175,9 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(barriers, HazardBarriers);
     }
 
-    // The emulator itself orders written images and the indirect arguments it reads before a dispatch's shaders run: the
-    // barrier stays when both dispatches use an image and one of them writes it, when an earlier dispatch of the chain read
-    // unguarded arguments, and when the dispatch reads its arguments from bytes written in the chain, also in front of a
-    // dropped barrier.
+    // Global data share and indirect arguments need ordering even without a guest wait.
     [Theory]
-    [InlineData("image")]
+    [InlineData("shared-memory")]
     [InlineData("arguments")]
     [InlineData("argument-read")]
     [InlineData("argument-read-after-a-dropped-barrier")]
@@ -159,9 +187,10 @@ public sealed class DispatchChainTests : IDisposable
         var reader = Stage(Program(ShaderStageKind.Compute, buffers: [Read, Written]), buffers: [a16, BufferDescriptor(BufferB, 4, 16)]);
         switch (earlier)
         {
-            case "image":
-                DispatchStage(1, WithImage(Written, a16, written: true));
-                DispatchStage(2, WithImage(Read, a16, written: false));
+            case "shared-memory":
+                Dispatch(1, [Written], [a16]);
+                var layout = new BindingLayout { UsesBindlessHeap = true, Descriptors = [new(DescriptorBindingKind.GlobalDataShare, [])] };
+                DispatchStage(2, Stage(Program(ShaderStageKind.Compute, [Written], bindings: layout), [a16]));
                 break;
             case "arguments":
                 DispatchIndirect(1, Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [a16]), BufferB + 0x1000);
@@ -196,12 +225,13 @@ public sealed class DispatchChainTests : IDisposable
     }
 
     [Fact]
-    public void AnImageWriteInFrontOfADroppedBarrierKeepsTheNextImageBarrier()
+    public void AnImageWriteInFrontOfADroppedBarrierIsOrderedByTheNextGuestWait()
     {
         var a16 = BufferDescriptor(BufferA, 4, 16);
         DispatchStage(1, WithImage(Written, a16, written: true));
         Dispatch(2, [Read, Written], [a16, BufferDescriptor(BufferB, 4, 16)]);
         Assert.Equal(1, HazardBarriers);
+        _executor.NoteGuestSync();
         DispatchStage(3, WithImage(Read, BufferDescriptor(BufferB + 0x1000, 4, 16), written: false));
 
         Assert.Equal(2, HazardBarriers);
@@ -235,36 +265,30 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
     }
 
-    // A write of unknown extent may reach anything, indirect arguments included.
-    [Fact]
-    public void AnUnplannedWriteKeepsTheBarrier()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUnplannedWriteKeepsTheBarrierOfAGuestWaitOnly(bool wait)
     {
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
+        if (wait) _executor.NoteGuestSync();
         DispatchStage(2, new(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true },
             new ResourceSnapshot { Buffers = [BufferDescriptor(BufferB, 4, 16)], DeviceAddressRanges = [new(1, 0, 0, false, true)] }));
 
-        Assert.Equal(2, HazardBarriers);
+        Assert.Equal(wait ? 2 : 1, HazardBarriers);
     }
 
-    [Fact]
-    public void SameProgramAtomicsOverOneSpanShareTheChain()
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 2)]
+    public void SameProgramAtomicsShareTheChainUntilAGuestWait(bool wait, int barriers)
     {
         DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
+        if (wait) _executor.NoteGuestSync();
         Dispatch(2, [Atomic], [BufferDescriptor(BufferA, 4, 16)]);
 
-        Assert.Equal(1, HazardBarriers);
-    }
-
-    [Fact]
-    public void APromotionBetweenSameProgramWritersStartsANewChain()
-    {
-        DispatchChain.SameProgramWrites = true;
-        Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        _host.Promotions++;
-        Dispatch(2, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-
-        Assert.Equal(2, HazardBarriers);
+        Assert.Equal(barriers, HazardBarriers);
     }
 
     [Fact]
@@ -286,9 +310,11 @@ public sealed class DispatchChainTests : IDisposable
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void RuntimeCalleeAccessesKeepTheBarrierOnEitherSideOfTheChain(bool calleeFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void RuntimeCalleeAccessesKeepTheBarrierOfAGuestWaitOnly(bool calleeFirst, bool wait)
     {
         var caller = new ShaderProgramInfo
         {
@@ -306,13 +332,15 @@ public sealed class DispatchChainTests : IDisposable
         {
             CallRecords = [(0x1000, BufferA)],
         };
-        DispatchWithHiddenAccesses(hidden, calleeFirst);
+        DispatchWithHiddenAccesses(hidden, calleeFirst, wait);
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void BindlessImageAccessesKeepTheBarrierOnEitherSideOfTheChain(bool heapFirst)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void BindlessImageAccessesKeepTheBarrierOfAGuestWaitOnly(bool heapFirst, bool wait)
     {
         // The heap may read an image written by a previous dispatch, or write an image
         // the next dispatch reads. Neither image is in the caller's explicit image list.
@@ -322,18 +350,17 @@ public sealed class DispatchChainTests : IDisposable
             Buffers = [Written],
             Bindings = new BindingLayout { UsesBindlessHeap = true },
         };
-        DispatchWithHiddenAccesses(Stage(caller, [BufferDescriptor(BufferB, 4, 16)]), heapFirst);
+        DispatchWithHiddenAccesses(Stage(caller, [BufferDescriptor(BufferB, 4, 16)]), heapFirst, wait);
     }
 
-    private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst)
+    private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst, bool wait)
     {
         var ordinary = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);
-        _pipelines.Compute = ComputeProgram(hiddenFirst ? hidden : ordinary);
-        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
-        _pipelines.Compute = ComputeProgram(hiddenFirst ? ordinary : hidden);
-        _executor.Dispatch(2, Banks(), 1, 1, 1, 0x41);
+        DispatchStage(1, hiddenFirst ? hidden : ordinary);
+        if (wait) _executor.NoteGuestSync();
+        DispatchStage(2, hiddenFirst ? ordinary : hidden);
 
-        Assert.Equal(2, HazardBarriers);
+        Assert.Equal(wait ? 2 : 1, HazardBarriers);
     }
 
     [Fact]
@@ -349,13 +376,23 @@ public sealed class DispatchChainTests : IDisposable
         Assert.True(window >= 0 && _host.Calls.IndexOf("dispatch 1 1 1") > window && _host.Calls.IndexOf("checked_end") > _host.Calls.IndexOf("dispatch 1 1 1"));
     }
 
-    [Fact]
-    public void APromotionOutsideTheChainStartsANewOne()
+    [Theory]
+    [InlineData(true, false, BufferA, 1)]
+    [InlineData(true, false, BufferB, 1)]
+    [InlineData(true, true, BufferB, 2)]
+    [InlineData(true, true, BufferA, 2)]
+    [InlineData(false, true, BufferA, 2)]
+    public void ANewChainOrdersTheFirstWriterAfterAWait(bool promote, bool wait, ulong second, int barriers)
     {
+        DispatchChain.SameProgramWrites = true;
         Dispatch(1, [Written], [BufferDescriptor(BufferA, 4, 16)]);
-        _host.Promotions++;
-        Dispatch(2, [Written], [BufferDescriptor(BufferB, 4, 16)]);
+        if (promote) _host.Promotions++;
+        if (wait) _executor.NoteGuestSync();
+        Dispatch(2, [Written], [BufferDescriptor(second, 4, 16)]);
+        Assert.Equal(barriers, HazardBarriers);
 
+        if (!wait) _executor.NoteGuestSync();
+        Dispatch(3, [Written], [BufferDescriptor(BufferB + 0x1000, 4, 16)]);
         Assert.Equal(2, HazardBarriers);
     }
 

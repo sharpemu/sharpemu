@@ -2067,6 +2067,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _workerPools ??= new WorkerCommandPools(_scheduler, this);
             _workerBuffer = _workerPools.Take(_spareBuffers!, Environment.TickCount64);
             _scheduler.BeginRecording(_workerBuffer);
+            _workerRecorder?.BeginRecording();
             _workerBuffer.RequestMemoryBarrier(GlobalMemoryBarrier);
             _hazards!.Reset();
             _workerBindings.Clear();
