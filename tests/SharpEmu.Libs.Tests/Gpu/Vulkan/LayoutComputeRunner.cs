@@ -325,7 +325,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             var bound = boundBuffers.TryGetValue(DescriptorBindingKind.Buffers, out var tableBuffers) ? tableBuffers : [];
             var table = flattenedTable ?? [];
             var block = new uint[layout.TableFlattenedDword + table.Length];
-            block[0] = (uint)table.Length;
+            BindingLayout.WriteTableHeader(block, (uint)table.Length);
             for (var index = 0; index < layout.BufferCount; index++)
             {
                 var buffer = index < bound.Length ? bound[index] : CreateBuffer(16);

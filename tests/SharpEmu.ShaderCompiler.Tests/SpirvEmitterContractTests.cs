@@ -13,6 +13,13 @@ namespace SharpEmu.ShaderCompiler.Tests;
 public sealed class SpirvEmitterContractTests
 {
     [Fact]
+    public void TableRecordOffsetNeedsOneConstant()
+    {
+        var code = Compile(Request(Program(BufferLoad(0, 4), EndProgram(8)), tableBlock: true));
+        Assert.Single(Instructions(code), i => i.Op == SpirvOp.Constant && i.Words[2] == BindingLayout.TableBlockHeaderDwords);
+    }
+
+    [Fact]
     public void DontInlineCallKeepsItsInputStoreAndReloadsItsWrittenPrivateRegister()
     {
         var m = new SpirvModuleBuilder();

@@ -122,6 +122,9 @@ public sealed class CompactMemoryAccessPolicyTests
         var compact = Compile(program, compact: true, ShaderStage.Vertex);
         var standard = Compile(program, compact: false, ShaderStage.Vertex);
         Assert.True(compact.Length * 2 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+
+        var pair = Compile(Program([.. code.Take(6), EndProgram(0x28)]), compact: false, ShaderStage.Vertex);
+        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(pair));
     }
 
     // Ghost of Yotei's compute program F84BC15C66F7B4DB makes ~128 D16 xyzw and x formatted reads through V#s it loads

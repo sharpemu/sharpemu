@@ -1084,7 +1084,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             private void WriteStage(DirectRecipeStage stage, uint* words, uint* block, int draw, bool pixel)
             {
-                block[0] = (uint)stage.FlattenedWords;
+                BindingLayout.WriteTableHeader(new Span<uint>(block, (int)BindingLayout.TableBlockHeaderDwords), (uint)stage.FlattenedWords);
                 var target = block + BindingLayout.TableBlockHeaderDwords;
                 var descriptor = words + stage.WordOffset;
                 var record = _record;

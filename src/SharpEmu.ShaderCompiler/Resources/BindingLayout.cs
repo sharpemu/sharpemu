@@ -408,8 +408,16 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public IReadOnlyList<uint> UserDataRegisters { get; init; } = [];
     public IReadOnlyList<DescriptorBinding> Descriptors { get; init; } = [];
 
-    public const uint TableBlockHeaderDwords = 1;
+    // Out-of-range loads read up to five consecutive zero words from the aligned header.
+    public const int TableFlattenedLengthDword = 7;
+    public const uint TableBlockHeaderDwords = TableFlattenedLengthDword + 1;
     public const uint TableBufferDwords = 4;
+
+    public static void WriteTableHeader(Span<uint> block, uint length)
+    {
+        block[..TableFlattenedLengthDword].Clear();
+        block[TableFlattenedLengthDword] = length;
+    }
 
     public uint TableBlockDword => MemoryOffsetDword;
 

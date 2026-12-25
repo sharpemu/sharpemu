@@ -5,6 +5,14 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 internal static class SpirvNormalized
 {
+    // The leading whole repetitions fit exactly in a float. The next two supply the rounding bit.
+    public static (uint Copies, float High, float Low) DecodeScale(int width)
+    {
+        var digits = 24 / width * width;
+        var unit = MathF.ScaleB(1, -digits);
+        return (((1u << digits) - 1) / ((1u << width) - 1), unit, unit * unit * (1 + unit));
+    }
+
     // Repeat the binary digits of code / (2^width - 1) and round once to binary32.
     public static uint DecodeMagnitude(SpirvModuleBuilder module, uint glsl, uint code, uint width)
     {

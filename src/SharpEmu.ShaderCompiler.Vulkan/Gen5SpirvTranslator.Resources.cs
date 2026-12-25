@@ -802,7 +802,7 @@ public static partial class Gen5SpirvTranslator
                 Store(_tableBlock, Pair64(LoadShaderDataDword(UInt(layout.TableBlockDword)), LoadShaderDataDword(UInt(layout.TableBlockDword + 1))));
                 if (layout.UsesFlattenedTable)
                 {
-                    Store(_tableFlattenedLength, LoadTableWord(UInt(0)));
+                    Store(_tableFlattenedLength, LoadTableWord(UInt(BindingLayout.TableFlattenedLengthDword)));
                 }
 
                 for (uint buffer = 0; buffer < layout.BufferCount; buffer++)
@@ -820,7 +820,7 @@ public static partial class Gen5SpirvTranslator
         private uint PhysicalWordPointer(uint baseAddress, uint dwordIndex)
         {
             var basePointer = _module.AddInstruction(SpirvOp.ConvertUToPtr, _physicalUintPointer, baseAddress);
-            var pointer = _module.AddInstruction(SpirvOp.PtrAccessChain, _physicalUintPointer, basePointer, Widen(dwordIndex));
+            var pointer = _module.AddInstruction(SpirvOp.PtrAccessChain, _physicalUintPointer, basePointer, dwordIndex);
             _physicalPointers.Add(pointer);
             return pointer;
         }
@@ -833,15 +833,19 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferLengthPointer(int binding) =>
             _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _tableBufferLengths, UInt((uint)binding));
 
-        private uint TableBufferWordPointer(int binding, uint dwordAddress)
+        private uint TableBufferWordPointer(int binding, uint dwordAddress) =>
+            TableWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+
+        private uint TableWordPointer(uint origin, uint dwordAddress)
         {
             if (!_usesBufferAtomics && !_usesGlcBufferLoads)
             {
-                return PhysicalWordPointer(CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)), dwordAddress);
+                // Guest indices can set the sign bit. The host table itself fits in a signed index.
+                return PhysicalWordPointer(origin, Widen(dwordAddress));
             }
 
             // The words of a table-block buffer are as Coherent as a bound buffer of the same program (DeclareBufferArray).
-            var pointer = CoherentDeviceWordPointer(TableBufferByteAddress(binding, dwordAddress));
+            var pointer = CoherentDeviceWordPointer(IAdd64(origin, ShiftLeftLogical64(Widen(dwordAddress), ULong(2))));
             _physicalPointers.Add(pointer);
             return pointer;
         }
@@ -1842,12 +1846,18 @@ public static partial class Gen5SpirvTranslator
                     if (entry.Resource != MemoryAccessInfo.NoResource)
                     {
                         var bindingIndex = (int)entry.Resource;
-                        // A scalar load ignores the two low bits of the base and of the offset alike.
-                        var byteAddress = BitwiseAnd(
-                            IAdd(dynamicOffset, UInt(unchecked((uint)control.ImmediateOffsetBytes))),
-                            UInt(~3u));
-                        byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);
-                        value = LoadBufferWord(bindingIndex, IAdd(ShiftRightLogical(byteAddress, UInt(2)), UInt((uint)component)));
+                        var offset = IAdd(dynamicOffset, UInt(unchecked((uint)control.ImmediateOffsetBytes)));
+                        if (request.Bindings.UsesTableBlock && instruction.Destinations.Count > 1)
+                        {
+                            // A scalar load ignores both low bits, including the entire table bias.
+                            var first = IAdd(ShiftRightLogical(offset, UInt(2)), UInt((uint)component & ~3u));
+                            value = LoadTableBufferDword(bindingIndex, first, (uint)component & 3);
+                        }
+                        else
+                        {
+                            var address = ApplyGuestBufferByteBias(bindingIndex, BitwiseAnd(offset, UInt(~3u)));
+                            value = LoadBufferWord(bindingIndex, IAdd(ShiftRightLogical(address, UInt(2)), UInt((uint)component)));
+                        }
                     }
                     else
                     {

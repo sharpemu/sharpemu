@@ -2229,7 +2229,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var words = _tableBlockWords.AsSpan(0, length);
-            words[0] = (uint)flattened.Length;
+            BindingLayout.WriteTableHeader(words, (uint)flattened.Length);
             for (var index = 0; index < info.Buffers.Count; index++)
             {
                 var (descriptor, bufferIdentifier, size) = prepared.BufferSources[index];

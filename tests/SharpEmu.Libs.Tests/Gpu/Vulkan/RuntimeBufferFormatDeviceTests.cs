@@ -17,7 +17,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     private const uint RangeBytes = 32;
-    private static readonly uint[] Offsets = [0, 3, 24, 40];
+    private static readonly uint[] Offsets = [0, 3, 24, 40, uint.MaxValue];
     private static readonly uint[] Selects =
     [
         DescriptorConstants.IdentityDestinationSelect,

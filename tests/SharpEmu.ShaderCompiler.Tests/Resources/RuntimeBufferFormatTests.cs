@@ -98,7 +98,7 @@ public sealed class RuntimeBufferFormatTests
         Assert.All(controls, control => Assert.Equal(0u, control & 2));
     }
 
-    private static List<uint> FunctionControls(byte[] spirv)
+    internal static List<uint> FunctionControls(byte[] spirv)
     {
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(spirv);
         var controls = new List<uint>();

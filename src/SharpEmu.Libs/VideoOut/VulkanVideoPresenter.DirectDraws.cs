@@ -1351,7 +1351,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (stage.TableDword < 0) return true;
             var block = (uint*)ReserveDirectTable(stage.BlockBytes, out address);
             if (block == null) return MissDirect(DirectMiss.Table);
-            block[0] = (uint)stage.FlattenedWords;
+            BindingLayout.WriteTableHeader(new Span<uint>(block, (int)BindingLayout.TableBlockHeaderDwords), (uint)stage.FlattenedWords);
             var target = block + BindingLayout.TableBlockHeaderDwords;
             var descriptor = words + stage.WordOffset;
             var buffers = _directBuffers;
