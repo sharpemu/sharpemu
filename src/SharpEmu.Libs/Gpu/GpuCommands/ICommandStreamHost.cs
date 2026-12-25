@@ -170,6 +170,9 @@ public interface ICommandStreamHost
         return TryReadGuestWaitOperand(address, destination);
     }
 
+    // What a wait of the queue would read now, without an effect and without waiting. False when only the wait can tell.
+    bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) => false;
+
     // Draws resolve ahead of the stream on this many worker threads; zero resolves them on the stream thread.
     int ResolveWorkerCount => 0;
 

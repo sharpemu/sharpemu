@@ -6,8 +6,8 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
 
-// A release the CPU can observe lands after the older compute submissions that can still run, a soft wait included, and
-// never waits for one that is blocked.
+// A release or a flip the CPU can observe lands after the compute submissions handed in before the stream reached it that can
+// still run, a soft wait included, and never waits for one that is blocked. For a compute queue only older ones count.
 [Collection(CommandStreamQueueStateCollection.Name)]
 public sealed class ReleaseOrderTests
 {
@@ -98,13 +98,13 @@ public sealed class ReleaseOrderTests
     {
         var (host, queue) = NewQueue(softWaits: true);
         Enqueue(host, queue, null, Graphics, 1, Release32(Label, 1));
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(1u, host.ReadDword(Label));
         Enqueue(host, queue, FirstCompute, Compute, 2, Wait32(3, Label, 1), Instances(5));
         Enqueue(host, queue, null, SecondGraphics, 3, Release32(SecondLabel, 1));
 
-        // The first release lands; the compute wait it meets is soft while that release has not completed on the GPU and
-        // the graphics queue can run.
-        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
-        Assert.Equal(1u, host.ReadDword(Label));
+        // The compute wait the first release has met is soft while that release has not completed on the GPU and the graphics
+        // queue can run.
         Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
         Assert.Equal(1u, queue.GetInterpreter(1).InstanceCount);
 
@@ -152,12 +152,109 @@ public sealed class ReleaseOrderTests
         Assert.True(settle < 4, $"the queue did not settle after {settle} slices");
     }
 
-    [Fact]
-    public void ReleaseWithoutOlderComputeWorkLandsAtOnce()
+    // The graphics queue kicks compute work with a label and ends the frame with a label or a flip. The CPU waits for that end alone
+    // and then gives the memory of the compute work away.
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false, true)]
+    [InlineData(true, true, true, true)]
+    public void TheEndOfAFrameLandsAfterTheComputeWorkItKicked(bool graphicsFirst, bool flips, bool peeks, bool request = false)
     {
         var (host, queue) = NewQueue();
-        Enqueue(host, queue, null, Graphics, 1, Release32(Label, 1));
-        Enqueue(host, queue, FirstCompute, Compute, 2, Instances(5));
+        host.PeeksWaits = peeks;
+        void Kicked() => Enqueue(host, queue, FirstCompute, Compute, 1, Wait32(3, SecondLabel, 7), Instances(5));
+        if (!graphicsFirst)
+        {
+            Kicked();
+            queue.ProcessOne();
+        }
+
+        Enqueue(host, queue, null, Graphics, 2, Release32(SecondLabel, 7), Instances(2),
+            flips ? StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.Flip, 1, 0, 1, 0, 0) : Release32(Label, 7));
+        // What another CPU thread asks for in between runs behind the graphics commands alone.
+        var asked = 0;
+        if (request) Assert.True(queue.TryEnqueueControlBarrier(() => asked++, static () => { }));
+        if (graphicsFirst) Kicked();
+        bool Ended() => flips ? host.Calls.Any(static call => call.StartsWith("prepare_flip")) : host.ReadDword(Label) == 7;
+
+        for (var slice = 0; slice < 24 && !Ended(); slice++) queue.ProcessOne();
+        Assert.Equal((true, 5u, 0), (Ended(), queue.GetInterpreter(1).InstanceCount, asked));
+        while (queue.ProcessOne() != SliceResult.NoWork) { }
+        Assert.Equal(request ? 1 : 0, asked);
+    }
+
+    // Two older submissions meet each other's waits in turns, more often than a release checks without anything getting on.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReleaseLandsAfterOlderWorkThatTakesManyTurns(bool peeks)
+    {
+        const uint turns = 400;
+        var (host, queue) = NewQueue();
+        host.PeeksWaits = peeks;
+        List<uint[]> ping = [], pong = [];
+        for (uint turn = 1; turn <= turns; turn++)
+        {
+            ping.AddRange([Release32(SecondLabel, turn), Wait32(3, SecondLabel + 4, turn)]);
+            pong.AddRange([Wait32(3, SecondLabel, turn), Release32(SecondLabel + 4, turn)]);
+        }
+
+        Enqueue(host, queue, FirstCompute, Graphics + 0x2_0000, 1, [.. ping]);
+        Enqueue(host, queue, FirstCompute + 1, Graphics + 0x4_0000, 2, [.. pong, Instances(5)]);
+        Enqueue(host, queue, null, Graphics, 3, Release32(Label, 1));
+
+        for (var slice = 0; slice < 16 * turns && host.ReadDword(Label) == 0; slice++) queue.ProcessOne();
+        Assert.Equal((1u, 5u), (host.ReadDword(Label), queue.GetInterpreter(2).InstanceCount));
+    }
+
+    // Work the host holds back goes on once the host lets it. The release stays blocked until then instead of landing or spinning.
+    [Fact]
+    public void ReleaseWaitsForWorkTheHostHoldsBack()
+    {
+        var (host, queue) = NewQueue();
+        var held = true;
+        host.DeferredLabelRead = (int _, ulong address, ulong _, out bool deferred, out ulong value) =>
+        {
+            (deferred, value) = (false, 0);
+            return !held || address != SecondLabel;
+        };
+        Enqueue(host, queue, FirstCompute, Compute, 1, Wait32(3, SecondLabel, 0), Instances(5));
+        Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1));
+
+        for (var slice = 0; slice < 24 && queue.ProcessOne() != SliceResult.AllBlocked; slice++) { }
+        Assert.Equal((SliceResult.AllBlocked, 0u), (queue.ProcessOne(), host.ReadDword(Label)));
+        held = false;
+        queue.NotifyPublicationCompleted();
+        for (var slice = 0; slice < 24 && host.ReadDword(Label) == 0; slice++) queue.ProcessOne();
+        Assert.Equal((1u, 5u), (host.ReadDword(Label), queue.GetInterpreter(1).InstanceCount));
+    }
+
+    // A CPU that hands in the next compute work whenever the last is done does not hold a release up.
+    [Fact]
+    public void ReleaseLandsWhileTheCpuGoesOnHandingInComputeWork()
+    {
+        var (host, queue) = NewQueue();
+        uint handedIn = 5;
+        Enqueue(host, queue, FirstCompute, Compute, handedIn, Instances(handedIn));
+        Enqueue(host, queue, null, Graphics, 100, Release32(Label, 1));
+        for (var slice = 0; slice < 24 && host.ReadDword(Label) == 0; slice++)
+        {
+            queue.ProcessOne();
+            if (queue.GetInterpreter(1).InstanceCount == handedIn) Enqueue(host, queue, FirstCompute, Compute, ++handedIn, Instances(handedIn));
+        }
+
+        Assert.Equal(1u, host.ReadDword(Label));
+    }
+
+    // Two compute queues must not wait for each other.
+    [Fact]
+    public void ComputeReleaseWithoutOlderComputeWorkLandsAtOnce()
+    {
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, FirstCompute, Graphics, 1, Release32(Label, 1));
+        Enqueue(host, queue, FirstCompute + 1, Compute, 2, Instances(5));
 
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
         Assert.Equal(1u, host.ReadDword(Label));

@@ -1082,6 +1082,16 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);
 
+        public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination)
+        {
+            if (!OnCommandThread || _pendingFlipDecision is not null ||
+                !_guestPublications.TryOverlayLabels(queueId, address, destination, out var covered, out _)) return false;
+            if (covered == (1 << destination.Length) - 1) return true;
+            var size = (ulong)destination.Length;
+            return covered == 0 && !HasGpuWrittenCommandData(address, size) && _guestMemory.CanRead(address, size) &&
+                _commandThread!.ReadOverlay(address, destination);
+        }
+
         internal static readonly bool ReadbacksOff =
             string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_GPU_READBACKS"), "off", StringComparison.OrdinalIgnoreCase);
 

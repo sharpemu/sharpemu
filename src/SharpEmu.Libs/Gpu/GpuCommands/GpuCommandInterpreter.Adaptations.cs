@@ -29,7 +29,7 @@ public sealed partial class GpuCommandInterpreter
         // A compare-swap loop applies once per try and suspends while the compare fails.
         if (_host.MustHoldForCrossQueueOrder(QueueId))
         {
-            Suspend();
+            SuspendForHost();
             return 8;
         }
         if (!atomic.TryApply(_host.TryReadGuestOperand, _host.Memory, out var priorValue, out _, out var comparePassed))
@@ -79,7 +79,7 @@ public sealed partial class GpuCommandInterpreter
         {
             if (_host.MustHoldForCrossQueueOrder(QueueId))
             {
-                Suspend();
+                SuspendForHost();
                 return 3;
             }
             if (!Packets.MemorySemaphorePacket.TrySignal(_host.TryReadGuestOperand, _host.Memory, semaphore.Address, semaphore.WriteSignal, out _))
@@ -94,7 +94,7 @@ public sealed partial class GpuCommandInterpreter
         // A wait takes one token, or suspends until a signal adds one.
         if (_host.MustHoldForCrossQueueOrder(QueueId))
         {
-            Suspend();
+            SuspendForHost();
             return 3;
         }
         if (!Packets.MemorySemaphorePacket.TryConsume(_host.TryReadGuestOperand, _host.Memory, semaphore.Address, out var priorValue))

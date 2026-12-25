@@ -159,6 +159,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
     // Deterministically inject a completion after the predicate bytes were copied, before requeue.
     public Action<ulong>? AfterWaitOperandRead { get; set; }
 
+    // Whether a look at a wait tells what it would read.
+    public bool PeeksWaits { get; set; } = true;
+    public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) => PeeksWaits && GuestMemory.TryRead(address, destination);
+
     public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination)
     {
         var read = TryReadGuestOperand(address, destination);

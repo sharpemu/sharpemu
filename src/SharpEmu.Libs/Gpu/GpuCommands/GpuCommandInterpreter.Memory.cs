@@ -170,7 +170,7 @@ public sealed partial class GpuCommandInterpreter
         // the label. The transfer runs after that queue-order dependency completes.
         if (_host.MustHoldTransfer(QueueId, destination, destinationIsGds ? 0 : byteCount))
         {
-            Suspend();
+            SuspendForHost();
             return;
         }
 

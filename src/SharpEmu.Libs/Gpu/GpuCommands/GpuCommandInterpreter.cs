@@ -258,6 +258,8 @@ public sealed partial class GpuCommandInterpreter
 
         execution.Suspended = false;
         execution.MadeProgress = false;
+        _unmetWait = null;
+        HeldByHost = false;
         _suspendedForLanding = false;
         // A soft wait of a submission that will not run again (dropped, cancelled or discarded) ends here.
         if (_softWait is { } soft && !ReferenceEquals(soft.Execution, execution))
@@ -350,6 +352,15 @@ public sealed partial class GpuCommandInterpreter
         bufferEnd > address ? Math.Min(bufferEnd - address, MaxCommandSpanBytes) : 0;
 
     public void Suspend() => RequireExecution().Suspended = true;
+
+    // Stops at a packet that the host lets pass later, whatever the guest does.
+    private void SuspendForHost()
+    {
+        HeldByHost = true;
+        Suspend();
+    }
+
+    internal bool HeldByHost { get; private set; }
 
     // A paired wait must still observe this queue's immediate label store when the CPU
     // resets the live address for the next frame between the two packets (Dead Cells).
