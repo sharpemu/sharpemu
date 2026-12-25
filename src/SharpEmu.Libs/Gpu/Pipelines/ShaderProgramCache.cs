@@ -425,6 +425,21 @@ internal sealed partial class ShaderProgramCache
         _isRangeMapped = context.Memory.CanRead;
         _compiler = compiler;
         _host = host;
+        if (host.SupportsBindlessHeap && host.HeapRecordPath is { } path)
+        {
+            try
+            {
+                var file = new FileInfo(path);
+                if (!file.Exists || file.Length <= 1024 * 1024)
+                {
+                    _heapPrograms = new();
+                    if (file.Exists)
+                        foreach (var key in File.ReadLines(path))
+                            _heapPrograms.TryAdd(key, 0);
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
         _readGuestWord = host.TryReadGuestWord;
         _prepareGuestWordReads = host.PrepareGuestWordReads;
         _readCleanGuestWord = host.TryReadCleanGuestWord;
@@ -1871,10 +1886,28 @@ internal sealed partial class ShaderProgramCache
         return false;
     }
 
-    // A program an earlier session had to replan (PreferHeapRecords) is planned so from the start, as its prewarm record is.
+    // The programs that outgrew their image bindings, for a start without a prewarm list.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte>? _heapPrograms;
+
+    private static string HeapKey(ShaderSource source) =>
+        $"{(byte)source.Stage:X2}{source.Hash:X16}{source.CodeSize:X8}{source.ContinuationAddressOffset:X16}{source.UserDataBase:X8}{source.UserData.Length:X8}";
+
     private bool PrefersHeapRecords(ShaderSource source) =>
-        _host.SupportsBindlessHeap &&
-        _host.ShaderPrewarm?.PrefersHeapRecords(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true;
+        _host.SupportsBindlessHeap && (_host.ShaderPrewarm?.PrefersHeapRecords(source.Hash, source.CodeSize, source.ContinuationAddressOffset)
+            ?? _heapPrograms?.ContainsKey(HeapKey(source)) == true);
+
+    private void RememberHeapRecords(ShaderSource source)
+    {
+        if (_heapPrograms is null || _host.HeapRecordPath is not { } path) return;
+        var key = HeapKey(source);
+        if (!_heapPrograms.TryAdd(key, 0)) return;
+        try
+        {
+            new FileInfo(path).Directory?.Create();
+            File.AppendAllText(path, key + "\n");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
 
     // An indirect image table binds every image it can select, and this program's selects more than a draw may bind. Plans
     // it again so the sampled images the bindless heap can serve are heap records, read at run time through descriptor set 1,
@@ -1922,6 +1955,7 @@ internal sealed partial class ShaderProgramCache
             Console.Error.WriteLine(
                 $"[GPU][INFO] Shader reads its image descriptors from the bindless heap at run time: stage={source.Label} hash=0x{source.Hash:X16} " +
                 $"shader=0x{source.Address:X16} ({reason}).");
+            RememberHeapRecords(source);
             entry.Plan = plan;
             entry.ClearPermutations();
             return true;

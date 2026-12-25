@@ -90,6 +90,7 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     public bool ShaderStencilExportSupported { get; set; }
 
     public ShaderPrewarmList? ShaderPrewarm { get; set; }
+    public string? HeapRecordPath { get; set; }
 
     public List<(ulong Module, ulong Identity)> RecordedVertexPrograms { get; } = new();
 

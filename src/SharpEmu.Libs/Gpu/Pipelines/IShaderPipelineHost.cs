@@ -142,6 +142,7 @@ internal interface IShaderPipelineHost
     bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;
     ShaderPrewarmList? ShaderPrewarm => null;
+    string? HeapRecordPath => null;
     bool PerVertexPixelInputsSupported => true;
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool ShaderStencilExportSupported => false;

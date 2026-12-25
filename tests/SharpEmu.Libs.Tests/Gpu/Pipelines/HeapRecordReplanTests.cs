@@ -84,6 +84,29 @@ public sealed class HeapRecordReplanTests : IDisposable
     }
 
     [Fact]
+    public void ANewSessionStartsWithTheHeapPlanEvenWhenTheTableShrank()
+    {
+        _guest.Host.SupportsBindlessHeap = true;
+        var path = _guest.Host.HeapRecordPath = Path.GetTempFileName();
+        try
+        {
+            _guest.RegisterProgram(Code, Header, CapturedShaders.MaterialTablePixelShader);
+            foreach (var count in new uint[] { 200, 3 })
+            {
+                WriteScene(count);
+                var cache = new ShaderProgramCache(_guest.Context, _guest.Compiler, _guest.Host);
+                var cursor = 0u;
+                cache.GetOrCompile(_guest.Source(Code, ShaderStage.Pixel, UserData()), PixelOptions(), ref cursor, out _);
+                Assert.True(_guest.Compiler.Requests.Last().Resources.Info.UsesBindlessHeap);
+            }
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
     public void ATableThatFitsStaysOnItsPlannedBinding()
     {
         _guest.Host.SupportsBindlessHeap = true;

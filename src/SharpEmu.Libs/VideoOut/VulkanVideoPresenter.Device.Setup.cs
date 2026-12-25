@@ -34,6 +34,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private delegate* unmanaged<CommandBuffer, DebugUtilsLabelEXT*, void> _cmdBeginDebugUtilsLabel;
         private delegate* unmanaged<CommandBuffer, DebugUtilsLabelEXT*, void> _cmdInsertDebugUtilsLabel;
         private delegate* unmanaged<CommandBuffer, void> _cmdEndDebugUtilsLabel;
+        public string? HeapRecordPath { get; private set; }
         private Instance _instance;
         private SurfaceKHR _surface;
         private DebugUtilsMessengerEXT _debugMessenger;
@@ -130,6 +131,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 VideoOutExports.GetApplicationTitleId(),
                 Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH"));
             SharpEmu.ShaderCompiler.Resources.ShaderAnalysisCache.UseGameFolder(gameCache + ".analysis");
+            HeapRecordPath = gameCache + ".heap-plans";
             // Its entries are the translator's output for their requests, so every build with the same translator shares
             // them (TranslationDiskCache.Translator); the device's features are request fields, part of each key.
             TranslationDiskCache.UseGameFolder(gameCache + ".translations", typeof(SharpEmu.Libs.Gpu.Vulkan.VulkanGuestGpuBackend).FullName);
@@ -140,6 +142,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     Environment.GetEnvironmentVariable("SHARPEMU_VK_PIPELINE_CACHE_PATH")) + ".binaries");
             }
 
+            // The program cache reads the heap preferences and driver cache mode when the stream is created.
+            CreateCommandStream();
             FinishStreamlineAttach();
             var fsr = WantsFsr
                 ? FsrRuntime.Start(_vk, _instance, _physicalDevice, _device, FsrRuntimeFiles.DefaultDirectory)
@@ -2204,7 +2208,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             CreateBindlessHeapLayout();
-            CreateCommandStream();
             LoadDebugUtilsCommands();
             if (!_vk.TryGetDeviceExtension(_instance, _device, out _swapchainApi))
             {
