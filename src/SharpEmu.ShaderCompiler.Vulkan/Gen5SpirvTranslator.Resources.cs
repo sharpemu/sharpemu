@@ -2969,7 +2969,7 @@ public static partial class Gen5SpirvTranslator
 
             resource = new SpirvImageResource(
                 elementPointer,
-                imageClass.ImageType,
+                imageValue,
                 objectType,
                 imageClass.ComponentType,
                 _module.TypeVector(imageClass.ComponentType, 4),

@@ -298,7 +298,7 @@ public static partial class Gen5SpirvTranslator
 
         private readonly record struct SpirvImageResource(
             uint Variable,
-            uint ImageType,
+            uint ImageValue,
             uint ObjectType,
             uint ComponentType,
             uint VectorType,
@@ -7464,7 +7464,6 @@ public static partial class Gen5SpirvTranslator
                         : Float(0);
                     coordinates = ApplyDynamicSampleOffset(
                         resource,
-                        imageObject,
                         coordinates,
                         offset,
                         offsetLod);
@@ -7516,7 +7515,7 @@ public static partial class Gen5SpirvTranslator
 
                     var depth = hasZeroLod && resource.Dimension == SpirvImageDim.Dim2D && !resource.Cube &&
                         resource.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction
-                        ? CompareColorAtZeroLod(resource, imageObject, coordinates, constantOffset, reference, CompareSample)
+                        ? CompareColorAtZeroLod(resource, coordinates, constantOffset, reference, CompareSample)
                         : CompareSample(imageObject);
                     sampled = _module.AddInstruction(
                         SpirvOp.CompositeConstruct,
@@ -7892,11 +7891,10 @@ public static partial class Gen5SpirvTranslator
             uint sampledImage,
             uint coordinate)
         {
-            var imageValue = Load(resource.ImageType, resource.Variable);
             var width = _module.AddInstruction(
                 SpirvOp.ImageQuerySizeLod,
                 _intType,
-                imageValue,
+                resource.ImageValue,
                 _module.Constant(_intType, 0));
             var widthFloat = _module.AddInstruction(
                 SpirvOp.ConvertSToF,
@@ -7974,7 +7972,7 @@ public static partial class Gen5SpirvTranslator
         {
             if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.VolumeGathers);
-            var imageValue = ExtractImage(resource, sampledImage);
+            var imageValue = resource.ImageValue;
             var vec3Int = _module.TypeVector(_intType, 3);
             var vec3Float = _module.TypeVector(_floatType, 3);
             var size = _module.AddInstruction(
@@ -8061,15 +8059,6 @@ public static partial class Gen5SpirvTranslator
         // level it tests a 2x2-texel corner of the footprint, so patches behind a thin occluder (a character's legs) drop out of the list.
         private static readonly bool GatherCompareLod = Environment.GetEnvironmentVariable("SHARPEMU_GATHER_COMPARE_LOD") != "0";
 
-        // The image of a sampled image. One a lane picked among candidates (NonUniformImage) stays NonUniform, so the
-        // size and level queries that read it see each lane's own descriptor.
-        private uint ExtractImage(SpirvImageResource resource, uint sampledImage)
-        {
-            var image = _module.AddInstruction(SpirvOp.Image, resource.ImageType, sampledImage);
-            if (resource.NonUniformImage) _module.AddDecoration(image, SpirvDecoration.NonUniform);
-            return image;
-        }
-
         // reference != 0: each texel is the depth comparison against it (in the sampler, or emulated when
         // emulatedCompare >= 0), as image_gather4_c* returns.
         private uint EmitGatherAtLevel(
@@ -8082,7 +8071,7 @@ public static partial class Gen5SpirvTranslator
             int emulatedCompare = -1,
             uint texelOffset = 0)
         {
-            var imageValue = ExtractImage(resource, sampledImage);
+            var imageValue = resource.ImageValue;
             var lastLevel = _module.AddInstruction(
                 SpirvOp.ISub,
                 _intType,
@@ -8973,7 +8962,6 @@ public static partial class Gen5SpirvTranslator
 
         private uint ApplyDynamicSampleOffset(
             SpirvImageResource resource,
-            uint sampledImage,
             uint coordinates,
             uint texelOffset,
             uint lod)
@@ -8996,7 +8984,7 @@ public static partial class Gen5SpirvTranslator
                 queryComponentCount == 1
                     ? _intType
                     : _module.TypeVector(_intType, queryComponentCount);
-            var image = ExtractImage(resource, sampledImage);
+            var image = resource.ImageValue;
             var signedLod = _module.AddInstruction(
                 SpirvOp.ConvertFToS,
                 _intType,
@@ -11426,12 +11414,12 @@ public static partial class Gen5SpirvTranslator
             return UInt(0);
         }
 
-        private uint CompareColorAtZeroLod(SpirvImageResource resource, uint sampledImage, uint coordinates,
+        private uint CompareColorAtZeroLod(SpirvImageResource resource, uint coordinates,
             uint offset, uint reference, Func<uint, uint> compareSample)
         {
             var packed = LoadShaderDataDwordAtEntry(_request.Bindings.CompareSamplersDword + resource.CompareSampler / 8);
             var linear = BitwiseAnd(packed, UInt(8u << (int)(resource.CompareSampler % 8 * 4)));
-            var image = ExtractImage(resource, sampledImage);
+            var image = resource.ImageValue;
             var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _intType, image);
             // A single exposed mip has the same footprint regardless of sampler and view LOD clamps.
             var useGather = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType,
