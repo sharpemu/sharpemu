@@ -394,6 +394,8 @@ public static partial class KernelRuntimeCompatExports
 
     internal static ulong TscFrequency => _kernelTscFrequency;
 
+    internal static ulong HostTscFrequency => _hostTscFrequency;
+
     internal static ulong GuestTscMultiplier => _guestTscMultiplier;
 
     internal static bool HostTscIsRdtsc => _rdtscReader is not null;

@@ -3399,7 +3399,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private unsafe void* TryAllocateNearEntry(nuint size) => TryAllocateNearAddress(_entryPoint, size);
 
-	private static unsafe void* TryAllocateNearAddress(ulong address, nuint size)
+	internal static unsafe void* TryAllocateNearAddress(ulong address, nuint size)
 	{
 		ulong baseAddress = address & ~(AllocationGranularity - 1);
 		ulong lowLimit = baseAddress > NearEntryWindow ? baseAddress - NearEntryWindow : 0;
@@ -7301,6 +7301,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			_mainExecutionThreadHandle = OpenThreadForContext(GetCurrentThreadId());
 			StartStallWatchdog();
 			StartReadyThreadDispatcher();
+			StartIdleThreadMonitor();
 			ulong num6 = ulong.MaxValue;
 			try
 			{
@@ -7357,6 +7358,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		finally
 		{
 			Interlocked.Exchange(ref _mainExecutionThreadHandle, null)?.Dispose();
+			StopIdleThreadMonitor();
 			StopReadyThreadDispatcher();
 			StopStallWatchdog();
 			ActiveEntryReturnSentinelRip = 0uL;
@@ -8003,7 +8005,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 
 	private static uint TlsAlloc() =>
-		OperatingSystem.IsWindows() ? Win32TlsAlloc() : PosixHostStubs.TlsAlloc();
+		OperatingSystem.IsWindows() ? ReservedTlsSlots.Take() : PosixHostStubs.TlsAlloc();
 
 	private static bool TlsFree(uint dwTlsIndex) =>
 		OperatingSystem.IsWindows() ? Win32TlsFree(dwTlsIndex) : PosixHostStubs.TlsFree(dwTlsIndex);
@@ -8037,9 +8039,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private static bool CloseHandle(nint hObject) =>
 		OperatingSystem.IsWindows() && Win32CloseHandle(hObject);
-
-	[DllImport("kernel32.dll", EntryPoint = "TlsAlloc")]
-	private static extern uint Win32TlsAlloc();
 
 	[DllImport("kernel32.dll", EntryPoint = "TlsFree")]
 	private static extern bool Win32TlsFree(uint dwTlsIndex);
