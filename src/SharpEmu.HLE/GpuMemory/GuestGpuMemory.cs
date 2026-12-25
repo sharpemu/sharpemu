@@ -686,10 +686,14 @@ public sealed class GuestGpuMemory : IDisposable
             return;
         }
 
-        CoverPendingRanges();
+        if (!_changingMappings) CoverPendingRanges();
     }
 
     private readonly List<GuestSpan> _pendingCoverage = new();
+
+    // A mapping change covers what it maps at its end: making buffers records GPU work, which each later unmap of the change
+    // would have to finish.
+    private bool _changingMappings;
 
     // On the GPU queue once it records, as buffers need: the ranges waiting for coverage get their owners. Ranges an unmap
     // removed since are skipped by the coverage itself (it covers mapped spans only).
@@ -913,7 +917,10 @@ public sealed class GuestGpuMemory : IDisposable
             {
                 var spans = SpanVersion;
                 var unmaps = UnmapVersion;
-                change();
+                _changingMappings = true;
+                try { change(); }
+                finally { _changingMappings = false; }
+
                 // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
                 // views; a second version tells it that the change has finished since.
                 if (SpanVersion != spans)
@@ -926,6 +933,8 @@ public sealed class GuestGpuMemory : IDisposable
                     Interlocked.Increment(ref _unmapVersion);
                 }
             }
+
+            if (scheduler is { Active: true }) CoverPendingRanges();
         }
     }
 

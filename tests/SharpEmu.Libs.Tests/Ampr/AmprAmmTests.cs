@@ -709,6 +709,8 @@ public sealed class AmprAmmTests
         using var device = new HeadlessVulkanFixture();
         if (!GatePrerequisites.Ready(device.Vulkan)) return;
         using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
+        // What a buffer maps gets its owners, as in a session: making them adds no drain.
+        gpu.Cache.GpuMemory = gpu.Gpu;
         var relay = new MappingTestRelay(gpu);
         gpu.Gpu.AttachGpuQueue(relay, gpu.Scheduler);
         var previous = GuestGpuMemoryHook.Current;
