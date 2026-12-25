@@ -1026,28 +1026,26 @@ public static partial class Gen5SpirvTranslator
                 _ => SpirvImageFormat.Unknown,
             };
 
+        private uint DeclareSubgroupInvocationInput()
+        {
+            var input = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Input, _uintType), SpirvStorageClass.Input);
+            _module.AddDecoration(input, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.SubgroupLocalInvocationId);
+            if (_stage == Gen5SpirvStage.Pixel)
+            {
+                // Vulkan requires integer fragment inputs, including subgroup
+                // built-ins, to use flat interpolation.
+                _module.AddDecoration(input, SpirvDecoration.Flat);
+            }
+
+            _interfaces.Add(input);
+            return input;
+        }
+
         private void DeclareStageInterface()
         {
             if (UsesSubgroupOperations())
             {
-                var subgroupPointer =
-                    _module.TypePointer(SpirvStorageClass.Input, _uintType);
-                _subgroupInvocationIdInput = _module.AddGlobalVariable(
-                    subgroupPointer,
-                    SpirvStorageClass.Input);
-                _module.AddDecoration(
-                    _subgroupInvocationIdInput,
-                    SpirvDecoration.BuiltIn,
-                    (uint)SpirvBuiltIn.SubgroupLocalInvocationId);
-                if (_stage == Gen5SpirvStage.Pixel)
-                {
-                    // Vulkan requires integer fragment inputs, including subgroup
-                    // built-ins, to use flat interpolation.
-                    _module.AddDecoration(
-                        _subgroupInvocationIdInput,
-                        SpirvDecoration.Flat);
-                }
-                _interfaces.Add(_subgroupInvocationIdInput);
+                _subgroupInvocationIdInput = DeclareSubgroupInvocationInput();
 
                 // LocalInvocationIndex is a compute-stage built-in. Graphics
                 // stages can still use native subgroup operations, but they
@@ -1055,7 +1053,7 @@ public static partial class Gen5SpirvTranslator
                 if ((_stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh) && _waveLaneCount == 64 && !UsesHalfWaveSubgroups)
                 {
                     _localInvocationIndexInput = _module.AddGlobalVariable(
-                        subgroupPointer,
+                        _module.TypePointer(SpirvStorageClass.Input, _uintType),
                         SpirvStorageClass.Input);
                     _module.AddDecoration(
                         _localInvocationIndexInput,

@@ -120,8 +120,11 @@ public sealed unsafe partial class RenderHostDeviceTests
 
     // The same G-buffer shaders take screen-space derivatives with quad DPP (quad_perm [0,0,0,0] and [1,1,1,1],
     // BOUND_CTRL set). A one-pixel primitive's quad is one live lane and three helpers; the helpers are launched
-    // host invocations, so their values must still be read.
+    // host invocations, even if a subgroup cannot represent a guest wave.
     [Theory]
+    [InlineData(32u, "dpp", 0x00u, 0x55u, false)]
+    [InlineData(32u, "dpp", 0xA0u, 0xF5u, false)]
+    [InlineData(64u, "ds", 0x8000u, 0x8055u, false)]
     [InlineData(32u, "dpp", 0x00u, 0x55u)]
     [InlineData(64u, "dpp", 0x00u, 0x55u)]
     [InlineData(32u, "dpp", 0xA0u, 0xF5u)]
@@ -129,7 +132,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(32u, "ds", 0x001Eu, 0x003Eu)]
     [InlineData(32u, "ds", 0x804Eu, 0x801Bu)]
     public void QuadDerivative_ReadsHelperLanesOfAPartialFragmentSubgroup(
-        uint waveSize, string operation, uint left, uint right)
+        uint waveSize, string operation, uint left, uint right, bool waves = true)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -144,6 +147,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.Vk.GetPhysicalDeviceProperties2(_vulkan.Physical, &properties);
         var nativeQuad = (subgroup.SupportedStages & ShaderStageFlags.FragmentBit) != 0 &&
             (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0;
+        if (!waves && !nativeQuad) return;
         Gen5ShaderInstruction QuadRead(uint pc, uint destination, uint control) =>
             operation == "ds"
                 ? DataShare(pc, "DsSwizzleB32", false, [Gen5Operand.Vector(0)], [destination], control & 255, control >> 8)
@@ -171,7 +175,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             PixelInputAddress = 1u << 8,
             PixelInputEnable = 1u << 8,
             PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
-            EnableGraphicsSubgroupOperations = true,
+            EnableGraphicsSubgroupOperations = waves,
             FragmentSubgroupQuad = nativeQuad,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
