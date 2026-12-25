@@ -182,11 +182,16 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
             throw SubmissionScheduler.Fatal("The linked shader call has invalid shader data.");
         }
 
-        var offset = (int)layout.CallArgumentsDword;
-        foreach (var address in (CallArguments ?? []).Concat(CallTargets ?? []))
+        WriteAddresses(shaderData, (int)layout.CallArgumentsDword, CallArguments);
+        WriteAddresses(shaderData, (int)layout.CallTargetsDword, CallTargets);
+
+        static void WriteAddresses(Span<uint> data, int offset, ReadOnlySpan<ulong> addresses)
         {
-            shaderData[offset++] = (uint)address;
-            shaderData[offset++] = (uint)(address >> 32);
+            foreach (var address in addresses)
+            {
+                data[offset++] = (uint)address;
+                data[offset++] = (uint)(address >> 32);
+            }
         }
     }
 
