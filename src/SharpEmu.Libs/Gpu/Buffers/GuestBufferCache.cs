@@ -2596,7 +2596,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             for (var attempt = 0; ; attempt++)
             {
                 var allowPending = attempt < MaxAsyncReadbackAttempts;
-                var markHot = attempt == 0 && slotWaits == 0 && !isWrite;
+                var markHot = attempt == 0 && slotWaits == 0;
                 var waitForSlot = slotWaits < MaxReadbackSlotWaits;
                 PendingDownload? pending = null;
                 var slotsBusy = false;
@@ -3244,7 +3244,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var buffer = _registry.GetBuffer(FindBuffer(guestAddress, size));
         var copies = CollectReadbackWindow(buffer, guestAddress, size, out var windowBegin, out var windowEnd);
 
-        if (!isWrite && allowPending && TakeEagerReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload) is { } eager)
+        if (allowPending && TakeEagerReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload) is { } eager)
         {
             return eager with { GuestAddress = guestAddress, Size = size, IsWrite = isWrite, Source = source };
         }
