@@ -915,7 +915,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             throw FailedLookup(resolutionSource.Value.Request.Description.Data.Address, "dcc lookup", "repeated dcc lookup");
                         }
 
-                        if (redescribes) NoteDccRedescription(imageIdentifier, resolutionSource.Value.Request, memo.MetadataBaseLayer);
+                        if (redescribes || FollowsNativeKeys(in resolutionSource.Value.Request)) NoteDccRedescription(imageIdentifier, resolutionSource.Value.Request, memo.MetadataBaseLayer);
                     }
                     else
                     {

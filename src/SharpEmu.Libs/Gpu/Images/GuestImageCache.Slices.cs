@@ -551,6 +551,16 @@ public sealed partial class GuestImageCache
             (DccClearMaterializationIsNoop(image, in request) || OnlyRedescribesDcc(image, in request, metadataBaseLayer));
     }
 
+    // The native checks of the join decide the rest of a native use.
+    internal bool HoldsUnclearedDcc(in ImageSliceUse use)
+    {
+        using var held = _lock.Read();
+        var keys = use.Request.Description.Metadata.Range.Address;
+        return _slots.TryGet(use.Image) is { } image && ReferenceEquals(image, use.Expected) &&
+            use.Request.Description.Metadata.Kind == MetadataKind.Dcc &&
+            RedescribesDcc(in image.Description.Metadata, keys, _surfaceMetadata.GetValueOrDefault(keys));
+    }
+
     internal void RedescribeDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) => DescribeDcc(imageIdentifier, in request);
 
     private bool DccKeysHoldNoClear(in ImageRequest request, uint baseLayer)

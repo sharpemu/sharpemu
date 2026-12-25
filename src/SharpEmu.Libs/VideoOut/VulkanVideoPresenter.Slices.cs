@@ -415,6 +415,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (LastDccDescription(request.Description.Metadata.Range.Address) >= 0) DescribeDccLast(image, request, 0);
         }
 
+        // Keys the slice used natively: a later explicit use has to describe them again even when its own lookup changed nothing.
+        public readonly HashSet<ulong> NativeKeys = new();
+
         private int LastDccDescription(ulong keys)
         {
             var index = DccRedescriptions.Count - 1;
@@ -513,6 +516,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorUses.Clear();
             NativeColorEntries.Clear();
             DccRedescriptions.Clear();
+            NativeKeys.Clear();
             DepthClears.Clear();
             DepthClearKeys.Clear();
             HtileMarks.Clear();
@@ -1443,7 +1447,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (use.Request.Description.Metadata.NativeColorClear &&
                         !HasRecordedNativeColorUse(requests, use) && !IsNativeColorEntry(requests, use)) return false;
                 foreach (var (image, request) in _changedColors!)
-                    if (SharesKeys(requests, image, request) || !Appliable(image, request)) return false;
+                    if ((KeepsKeyOrder ? SharesKeysUnordered(requests, image, request) : SharesKeys(requests, image, request)) || !Appliable(image, request)) return false;
             }
             foreach (var (image, request) in requests.NativeColorEntries)
                 if (!Appliable(image, request)) return false;
@@ -1464,6 +1468,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     case NativeColorClearPrediction.ClearCode:
                         if (!changedNative || HasPendingMemoryPublication(keys.Address, keys.Size) ||
                             FindImageUse(requests, image, request) is not { } use ||
+                            (KeepsKeyOrder && SharesKeys(requests, image, request)) ||
                             !CanApplyColorClear(slice, segment, use, keys)) return false;
                         clears = true;
                         break;
@@ -1497,6 +1502,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 if ((use.Image != image || !SliceRequests.SameRequest(use.Request, request)) &&
                     (RangesOverlap(keys, ColorMetadataRange(use.Request.Description)) || RangesOverlap(keys, ColorMetadataRange(use.Expected.Description))))
                     return true;
+            return requests.GpuWordCopies?.Exists(copy => RangesOverlap(keys, copy)) == true;
+        }
+
+        // The registrations and descriptions of one image's keys are applied in the order of their uses; another image, a use
+        // that does not name the keys and a copy into them have no place in that order.
+        private static bool SharesKeysUnordered(SliceRequests requests, ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            var keys = ColorMetadataRange(request.Description);
+            foreach (var use in requests.Images)
+            {
+                var requested = RangesOverlap(keys, ColorMetadataRange(use.Request.Description));
+                if (use.Image == image
+                    ? !requested && RangesOverlap(keys, ColorMetadataRange(use.Expected.Description))
+                    : requested || RangesOverlap(keys, ColorMetadataRange(use.Expected.Description)))
+                    return true;
+            }
+
             return requests.GpuWordCopies?.Exists(copy => RangesOverlap(keys, copy)) == true;
         }
 
@@ -2278,12 +2300,16 @@ internal static unsafe partial class VulkanVideoPresenter
             requests.DescribeDccLast(image, request, metadataBaseLayer);
         }
 
+        private bool FollowsNativeKeys(in ImageRequest request) => KeepsKeyOrder &&
+            request.Description.Metadata is { Kind: MetadataKind.Dcc, NativeColorClear: false } metadata && Requests.NativeKeys.Contains(metadata.Range.Address);
+
         private void ApplyNativeColorClearForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
         {
             // A clear whose only change would be its registration passes: no slice holds a clear code, so the serial
             // apply records nothing, and the join runs it in stream order. Its use is not part of the join's settled check.
             var prediction = _imageCache.PredictNativeColorClear(imageIdentifier, request);
             Requests.RestoreNativeDccLast(imageIdentifier, request);
+            Requests.NativeKeys.Add(request.Description.Metadata.Range.Address);
             switch (prediction)
             {
                 case NativeColorClearPrediction.Settled:
