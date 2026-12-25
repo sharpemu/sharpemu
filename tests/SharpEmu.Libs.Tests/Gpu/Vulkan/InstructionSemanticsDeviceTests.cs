@@ -300,6 +300,12 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
     public void RoundPackedHalfToNearestEven() =>
         Check([0x7E000280, 0x7E001501], [new(0x3F803000, 0, 0, 0x3C02), new(0x3F801000, 0, 0, 0x3C00)]);
 
+    [Theory]
+    [InlineData(0x1234FF80u, 0xFFFFFF80u)]
+    [InlineData(0xFFFFFF7Fu, 127u)]
+    public void ScalarSignExtendByte(uint value, uint expected) =>
+        Check([0xBE821908, 0x7E000202], [new(value, 0, 0, expected)]);
+
     [Fact]
     public void ScalarBitFieldMask64KeepsTheCondition()
     {

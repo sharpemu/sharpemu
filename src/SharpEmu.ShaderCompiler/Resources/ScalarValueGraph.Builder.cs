@@ -794,10 +794,11 @@ public sealed partial class ScalarValueGraph
                     state.Scc = NotZero(magnitude);
                     return;
                 }
+                case "SSextI32I8":
                 case "SSextI32I16":
                     state.WriteScalar(destinationRegister, _graph.Operation(
                         ScalarOperation.BitFieldSExtract, ScalarValueType.U32, left,
-                        _graph.Constant(0u), _graph.Constant(16u)));
+                        _graph.Constant(0u), _graph.Constant(opcode == "SSextI32I8" ? 8u : 16u)));
                     return;
                 case "SWqmB32":
                     state.WriteScalar(destinationRegister, Unary(ScalarOperation.QuadMask32, left));
