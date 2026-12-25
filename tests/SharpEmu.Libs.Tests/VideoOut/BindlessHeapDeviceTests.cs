@@ -122,13 +122,15 @@ public sealed unsafe class BindlessHeapDeviceTests
 
     // A worker records dispatches that sample the one record of a heap, red (1) or green (2), and the join brings the heap
     // up to date for them. The render thread runs them when the heap's elements have moved since, or when a store between
-    // the dispatches rewrites the record. Each dispatch binds a storage image of its own, which the heap could hold: the
-    // next one waits for it, and its own image waits for the reads in front of it.
+    // the dispatches rewrites the record. Each dispatch binds a storage image of its own. The heap does not hold them, so none
+    // of them needs a barrier, unless a record names one of them before the join. The dispatches mark calls too, and the
+    // join takes the marks once. A write of the GPU to their call record sends them to the render thread as well.
     [Theory]
     [InlineData("record", 0, 2u, 2u)]
     [InlineData("run", 16, 1u, 1u)]
     [InlineData("store", 16, 1u, 2u)]
     [InlineData("image", 16, 0u, 0u)]
+    [InlineData("call", 16, 1u, 1u)]
     public void AWorkerRecordsDispatchesThatReadTheHeap(string changes, int refused, uint first, uint last)
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
@@ -147,6 +149,9 @@ public sealed unsafe class BindlessHeapDeviceTests
 
         var (red, green) = (Record(0xFF0000FF), Record(0xFF00FF00));
         harness.Write(table, red);
+        // A buffer descriptor is all the callee's record holds.
+        var call = harness.MapBacked(0x10000, access);
+        harness.Write(call, [.. BitConverter.GetBytes(output), .. BitConverter.GetBytes((ulong)sizeof(uint))]);
         presenter.Run(() =>
         {
             if (!CreateHeap(presenter)) return;
@@ -156,7 +161,8 @@ public sealed unsafe class BindlessHeapDeviceTests
             var heap = new BindlessHeapDescriptor(false, table, 1, BindlessHeap.ImageRecordBytes, Demand: 1);
             var resources = new ShaderResourceInfo
             {
-                UsesBindlessHeap = true, HeapViewCount = 1, Buffers = [new BufferResource { Written = true, MaxByteExtent = sizeof(uint) }],
+                UsesBindlessHeap = true, HeapViewCount = 1, UsesCallMarks = true,
+                Buffers = [new BufferResource { Written = true, MaxByteExtent = sizeof(uint) }],
                 Images = [new ImageResource
                 {
                     ResourceClass = SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Storage, NumericClass = ImageNumericClass.Uint,
@@ -168,6 +174,7 @@ public sealed unsafe class BindlessHeapDeviceTests
             {
                 Stage = ShaderStageKind.Compute, Hash = 0x8AC0, Resources = new SpecializedResourceInfo { Info = resources }, Bindings = layout,
                 Buffers = [new BufferResourceInfo(false, true, false, false, false, sizeof(uint))],
+                CallRecordCallees = [new CallRecordCallee([], [new CallRecordBuffer(0, false)], 16)],
             };
             var program = new ShaderProgram(1, ((IShaderPipelineHost)presenter.Instance).CreateShaderModule(new VulkanCompiledGuestShader(
                 CreateTextureReadShader(sizeof(uint) * (layout.PushDataStartDword + layout.HeapViewsDword))), ShaderStage.Compute, info.Hash, 1));
@@ -193,7 +200,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                         {
                             Heaps = [heap], Buffers = [[(uint)output + ((uint)index * 256), (uint)(output >> 32), sizeof(uint), 0]],
                             Images = [RegisterWords.Texture(images + ((ulong)index * 0x1000), GuestPixelFormat.Bits32UInt, 4, 4)],
-                        }),
+                        }) { CallTargets = [0x5000], CallRecords = [(0x5000, call)] },
                     },
                 },
             })!);
@@ -209,6 +216,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                 for (var index = 0; index < 16; index++) Dispatch(index);
                 cutter.Run();
                 Assert.Equal(1u, Result(0));
+                harness.Scheduler.Finish();
                 inline = 0;
                 var barriers = ImageAccessState.Barriers.Total;
                 for (var index = 0; index < 16; index++)
@@ -222,16 +230,25 @@ public sealed unsafe class BindlessHeapDeviceTests
                 Assert.Equal(0, ImageAccessState.Barriers.Total - barriers);
                 if (changes == "record") harness.Write(table, green);
                 if (changes == "image") harness.Write(table, MemoryMarshal.AsBytes(RegisterWords.Texture(images, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
+                if (changes == "call")
+                {
+                    var (buffer, offset) = harness.Cache.ObtainBuffer(call, 16, isWritten: true);
+                    buffer.Fill(offset + 8, 4, 8);
+                }
+
                 if (changes == "run") presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Request(heap.Demand, 100);
                 presenter.InvokeMethod("NoteHeapMemoryChanged");
                 cutter.Run();
                 Assert.Equal((refused, first, last), (inline, Result(0), Result(15)));
+                harness.Scheduler.Finish();
+                Assert.Equal(2L, presenter.GetField<long>("_callMarkSnapshots"));
             }
             finally
             {
                 presenter.SetField("_commandThread", null!);
                 harness.Scheduler.Finish();
                 presenter.InvokeMethod("DestroyBindlessHeap");
+                presenter.InvokeMethod("DestroyCallMarks");
             }
         });
     }

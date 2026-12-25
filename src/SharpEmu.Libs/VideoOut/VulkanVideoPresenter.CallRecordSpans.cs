@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -83,7 +84,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public CallRecordSpan[] Spans = new CallRecordSpan[16];
         }
 
-        private CallRecordScratch? _callRecordScratch;
+        // Render workers prepare records too.
+        [ThreadStatic] private static CallRecordScratch? _callRecordScratch;
 
         // The words table the shader's call entries search and the memory their callees read through the records.
         internal (uint[] Words, DeviceAddressRange[] Ranges) PrepareCallRecords(ShaderProgramInfo program, ShaderStageResources stage) =>
@@ -92,7 +94,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 : PrepareCallRecordsSpanned(program, stage);
 
         // PrepareCallRecordsOriginal with each record read once over its span (see above).
-        private (uint[] Words, DeviceAddressRange[] Ranges) PrepareCallRecordsSpanned(ShaderProgramInfo program, ShaderStageResources stage)
+        internal (uint[] Words, DeviceAddressRange[] Ranges) PrepareCallRecordsSpanned(ShaderProgramInfo program, ShaderStageResources stage)
         {
             var callees = program.CallRecordCallees;
             var targets = stage.CallTargets ?? [];
@@ -133,7 +135,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         Array.Resize(ref scratch.Bytes, Math.Max(scratch.Bytes.Length * 2, scratch.ByteCount + span.Length));
                     }
 
-                    if (_guestMemory.TryRead(argument + span.First, scratch.Bytes.AsSpan(scratch.ByteCount, span.Length)))
+                    if (TryReadRecord(argument + span.First, scratch.Bytes.AsSpan(scratch.ByteCount, span.Length)))
                     {
                         bytes = scratch.ByteCount;
                         scratch.ByteCount += span.Length;
@@ -367,11 +369,15 @@ internal static unsafe partial class VulkanVideoPresenter
             var target = MemoryMarshal.AsBytes(destination);
             if (row.Bytes < 0)
             {
-                return _guestMemory.TryRead(row.Argument + immediate, target);
+                return TryReadRecord(row.Argument + immediate, target);
             }
 
             scratch.Bytes.AsSpan(row.Bytes + (int)(immediate - row.First), target.Length).CopyTo(target);
             return true;
         }
+
+        private bool TryReadRecord(ulong address, Span<byte> bytes) =>
+            !OnResolveWorker ? _guestMemory.TryRead(address, bytes)
+            : ReadOnResolveWorker(address, bytes) ? true : throw new SerialResolveRequiredException("unreadable call record");
     }
 }

@@ -387,6 +387,9 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool WritesDeviceAddresses;
         public bool ReadsUnmappedMemory;
         public bool CopiedIndirectArguments;
+        public bool MarksCalls;
+        // The guest bytes items were recorded with, and the items' sequences.
+        public readonly List<(ResolveReadLog Reads, long Sequence)> ItemReads = [];
         public List<PendingColorMetadataUse>? PendingColorMetadataUses;
         public long PendingMetadataWriter;
         public List<GuestSpan>? GpuWordCopies;
@@ -508,6 +511,8 @@ internal static unsafe partial class VulkanVideoPresenter
             WritesDeviceAddresses = false;
             ReadsUnmappedMemory = false;
             CopiedIndirectArguments = false;
+            MarksCalls = false;
+            ItemReads.Clear();
             PendingColorMetadataUses?.Clear();
             PendingMetadataWriter = 0;
             GpuWordCopies?.Clear();
@@ -1296,6 +1301,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 valid = ValidateDeferredItems(slice, segment);
             }
 
+            if (valid && requests.ItemReads.Count != 0)
+                valid = requests.ItemReads.TrueForAll(item => ValidateWorkerReads(item.Reads, item.Sequence));
             if (RenderPhaseProfile.Enabled) _validateDeferredTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - buffersDone);
             if (!valid)
             {
@@ -1338,7 +1345,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool BindsMappedMemory(SliceRequests requests) =>
-            !requests.CopiedIndirectArguments && requests.FrontendTextures.Count == 0 &&
+            !requests.CopiedIndirectArguments && requests.ItemReads.Count == 0 && requests.FrontendTextures.Count == 0 &&
             requests.Buffers.TrueForAll(use => _guestMemory.CanRead(use.Address, use.Size)) &&
             requests.SyncRanges.TrueForAll(range => _guestMemory.CanRead(range.Address, range.Size));
 
@@ -1642,6 +1649,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Recording.EndRendering();
             EnsureBatchedGuestCommands();
+            if (requests.MarksCalls) PollCallMarks();
             RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
             var uploadsBefore = _bufferCache.UploadsRecorded;
             var pairsBefore = _bufferCache.UploadBarrierPairs;
@@ -2008,6 +2016,30 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private Func<CachedImage, bool>? _isTarget;
+
+        // The call records as the item will find them; the join reads them again. Images and samplers of records get elements of
+        // the bindless heap, which only the render thread gives.
+        private (uint[] Words, DeviceAddressRange[] Ranges) PrepareCallRecordsForSlice(ShaderProgramInfo program, ShaderStageResources stage)
+        {
+            if (program.CallRecordCallees.Any(static callee => callee.Fields.Length != 0)) throw Serial("call records", resumable: true);
+            ICommandStreamHost host = _presenter;
+            var reads = new ResolveReadLog();
+            host.BeginWorkerResolve(_itemSequence, reads);
+            try
+            {
+                var prepared = _presenter.PrepareCallRecordsSpanned(program, stage);
+                Requests.ItemReads.Add((reads, _itemSequence));
+                return prepared;
+            }
+            catch (SerialResolveRequiredException)
+            {
+                throw Serial("call records", resumable: true);
+            }
+            finally
+            {
+                host.EndWorkerResolve();
+            }
+        }
 
         // Where the elements of the item's heaps are now. The join brings them up to date (PrepareSliceHeaps).
         private void WriteHeapViewsForSlice(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words)

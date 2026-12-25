@@ -1218,12 +1218,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (layout.Find(DescriptorBindingKind.CallMarks) is not null)
             {
-                if (_worker)
-                {
-                    throw Serial("call marks", resumable: true);
-                }
-
-                _presenter.PollCallMarks();
+                // The join takes the marks in front of the segment, as its first dispatch that marks would.
+                if (!_worker) _presenter.PollCallMarks();
+                else if (_presenter.HasCallMarks) Requests.MarksCalls = true;
+                else throw Serial("call marks", resumable: true);
             }
 
             // Making the fallback records its address into the render thread's command buffer, before this dispatch.
@@ -1322,12 +1320,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (program.CallRecordCallees.Count != 0)
             {
-                if (_worker)
-                {
-                    throw Serial("call records", resumable: true);
-                }
-
-                (prepared.CallRecordWords, prepared.CallRecordRanges) = _presenter.PrepareCallRecords(program, stage);
+                (prepared.CallRecordWords, prepared.CallRecordRanges) = _worker
+                    ? PrepareCallRecordsForSlice(program, stage)
+                    : _presenter.PrepareCallRecords(program, stage);
             }
 
             using (DescriptorStallProfile.Measure(DescriptorStallProfile.Operation.FindAddressBuffers, program.Hash, info.Buffers.Count, info.Images.Count, info.Samplers.Count))
@@ -3002,7 +2997,7 @@ internal static unsafe partial class VulkanVideoPresenter
                                     bufferInfos[bufferIndex++] = _presenter.MipStatisticsDescriptor();
                                     break;
                                 case DescriptorBindingKind.CallMarks:
-                                    bufferInfos[bufferIndex++] = _worker ? throw Serial("call marks", resumable: true) : _presenter.CallMarksDescriptor();
+                                    bufferInfos[bufferIndex++] = _presenter.CallMarksDescriptor();
                                     break;
                                 case DescriptorBindingKind.DeviceAddressFallback:
                                 {

@@ -30,6 +30,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         long Gpu.Pipelines.IShaderPipelineHost.CallMarkedAt(uint bit) => Volatile.Read(ref _callMarkedAt[bit & (CallMarks.Bits - 1)]);
 
+        internal bool HasCallMarks => Volatile.Read(ref _callMarks) is not null;
+
         internal DescriptorBufferInfo CallMarksDescriptor()
         {
             var marks = _callMarks ?? throw SubmissionScheduler.Fatal("A program marks calls before the call marks exist.");
