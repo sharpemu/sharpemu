@@ -526,6 +526,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly Dictionary<(int Slot, uint Index), HeapEntry> _heapEntries = new();
         private readonly Dictionary<CachedImage, List<HeapEntry>> _heapEntriesByImage = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<CachedImage> _heapChangedImages = new(ReferenceEqualityComparer.Instance);
+        // Images guest threads wrote, for the commands behind the next point where guest memory may have changed for them. The
+        // commands before it would upload a texture again at every write of the guest that fills it.
+        private readonly HashSet<CachedImage> _heapGuestWrittenImages = new(ReferenceEqualityComparer.Instance);
+        private long _heapGuestWritesEpoch;
         // The image arrays share their elements (a record has one element in each), and so do the two sampler arrays.
         private readonly BindlessHeapViewTable _heapImageViews = new(BindlessHeap.CallRecordFirstIndex);
         private readonly BindlessHeapViewTable _heapSamplerViews = new(BindlessHeap.CallRecordFirstIndex);
@@ -717,9 +721,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapNullSampler = _samplerStore.GetSampler(new SamplerDescriptorWords(nullSampler), integerView: false);
             _heapImageChanged = image =>
             {
+                var guestWrite = image.Registered && SharpEmu.HLE.GuestThreadExecution.IsGuestThread;
                 lock (_heapChangedImages)
                 {
-                    _heapChangedImages.Add(image);
+                    (guestWrite ? _heapGuestWrittenImages : _heapChangedImages).Add(image);
                 }
             };
             if (_imageCache is { } images)
@@ -2217,6 +2222,13 @@ internal static unsafe partial class VulkanVideoPresenter
             CachedImage[] changed;
             lock (_heapChangedImages)
             {
+                if (_heapGuestWritesEpoch != _heapMemoryEpoch)
+                {
+                    _heapGuestWritesEpoch = _heapMemoryEpoch;
+                    _heapChangedImages.UnionWith(_heapGuestWrittenImages);
+                    _heapGuestWrittenImages.Clear();
+                }
+
                 if (_heapChangedImages.Count == 0)
                 {
                     return;

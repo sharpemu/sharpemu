@@ -78,7 +78,7 @@ public sealed unsafe class BindlessHeapDeviceTests
     {
         presenter.LoadRenderingCommands();
         presenter.SetField("_bindlessHeapSupported", true);
-        foreach (var name in new[] { "_heapEntriesByImage", "_heapEntries", "_heapRegionEntries", "_heapChangedImages", "_callRecordEntries" })
+        foreach (var name in new[] { "_heapEntriesByImage", "_heapEntries", "_heapRegionEntries", "_heapChangedImages", "_heapGuestWrittenImages", "_callRecordEntries" })
         {
             presenter.SetField(name, Activator.CreateInstance(PresenterUnderTest.PresenterType.GetField(name, PresenterUnderTest.InstanceMembers)!.FieldType)!);
         }
@@ -1521,6 +1521,22 @@ public sealed unsafe class BindlessHeapDeviceTests
             Assert.Equal(streamed[0], texels[0]);
             Assert.Equal(streamed[1], texels[1]);
             Assert.Equal(0u, texels[2]);
+
+            // What a guest thread writes is uploaded behind the next order point, however often it writes.
+            for (var write = 0; write < 2; write++)
+            {
+                var previous = GuestThreadExecution.EnterGuestThread(1);
+                harness.Images.InvalidateMemory(address, 4);
+                GuestThreadExecution.RestoreGuestThread(previous);
+                presenter.Run(() => presenter.InvokeMethod("RefreshChangedHeapImages"));
+                Assert.True(image.IsCpuDirty);
+                presenter.Run(() =>
+                {
+                    presenter.InvokeMethod("NoteHeapMemoryChanged");
+                    presenter.InvokeMethod("RefreshChangedHeapImages");
+                });
+                Assert.False(image.IsCpuDirty);
+            }
         }
         finally
         {

@@ -229,7 +229,11 @@ public sealed unsafe partial class CachedImage
             return;
         }
 
-        HeapChanged?.Invoke(this);
+        // The bindless heap reads in these states itself, so an upload that ends in one is no change for it.
+        if (access is not (AccessFlags.ShaderReadBit or ReadyAccess))
+        {
+            HeapChanged?.Invoke(this);
+        }
 
         // Attachment accesses inside one rendering scope are already ordered by rasterization
         // order, so a barrier that only repeats an attachment write in the same layout matters
