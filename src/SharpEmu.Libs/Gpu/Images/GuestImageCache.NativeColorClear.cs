@@ -66,7 +66,10 @@ public sealed unsafe partial class GuestImageCache
             IncludeMetadataWriteRange(metadata.Range.Address, metadata.Range.Size);
             // A new metadata use must not retain another surface's clear state or ownership.
             var changed = false;
-            if (!_surfaceMetadata.TryGetValue(metadata.Range.Address, out var registration) ||
+            _surfaceMetadata.TryGetValue(metadata.Range.Address, out var registration);
+            var redescribed = metadataKind == SurfaceMetadataKind.Dcc &&
+                RedescribesDcc(in _slots[imageIdentifier].Description.Metadata, metadata.Range.Address, registration);
+            if (registration is null ||
                 registration.Invalidated || registration.Kind != metadataKind || !registration.NativeColorClear)
             {
                 registration = new SurfaceMetadata { Kind = metadataKind };
@@ -81,7 +84,7 @@ public sealed unsafe partial class GuestImageCache
             registration.SliceCount = layers;
             if (changed)
             {
-                NoteMetadataChange(metadata.Range.Address);
+                NoteMetadataChange(metadata.Range.Address, redescribed: redescribed);
             }
             // Native bytes own the clear state. Do not reuse deferred fill flags.
             registration.ClearMask = 0;

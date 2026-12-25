@@ -635,7 +635,7 @@ public sealed partial class GuestImageCache
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage && recorded.Kind == MetadataKind.Dcc && metadata.Range.Size == 0)
         {
             InertDccKeys lastInert = default;
-            if (!SampledDccKeysAreInert(image.Description, request, ref lastInert)) return false;
+            if (!DccKeysAreInert(image.Description, request, ref lastInert)) return false;
         }
 
         return DccClearMaterializationIsNoop(image, request);
@@ -959,7 +959,7 @@ public sealed partial class GuestImageCache
             var request = use.Request;
             var requestChanged = request.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
                 request.Description.Metadata.Range.Address, MetadataKeyRangeSize(request.Description), ReadsKeyBytes(request.Description.Metadata.Kind));
-            var imageChanged = image.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+            var imageChanged = image.Description.HasMetadata && ReadsImageMetadata(request, image) && !MetadataUnchangedSince(metadataGeneration,
                 image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
             if (!requestChanged && !imageChanged) continue;
 
@@ -975,6 +975,12 @@ public sealed partial class GuestImageCache
 
         return true;
     }
+
+    private static readonly bool UnreadCmaskKeepsJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_UNREAD_CMASK") != "0";
+
+    // Only a color target that names a CMask reads it (ApplyNativeColorClear).
+    private static bool ReadsImageMetadata(in ImageRequest request, CachedImage image) =>
+        !UnreadCmaskKeepsJoins || image.Description.Metadata.Kind != MetadataKind.Cmask || request.Description.Metadata.Kind == MetadataKind.Cmask;
 
     private static bool HasDepthClear(IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? clears, ResourceSlotIdentifier image,
         in ImageViewDescription view)

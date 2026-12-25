@@ -81,6 +81,8 @@ public sealed partial class GuestImageCache
                 return;
             }
 
+            var previous = image.Description.Metadata;
+            var described = previous.Equals(description.Metadata);
             image.Description.Metadata = description.Metadata;
             // The request decides: a one-level view of an image that a texture grew into a mip chain still takes its fast clear on that level.
             if (range.Size == 0 || description.Resources.Levels != 1)
@@ -88,8 +90,12 @@ public sealed partial class GuestImageCache
                 return;
             }
 
-            _surfaceMetadata.Remove(range.Address);
-            NoteMetadataChange(range.Address);
+            var removed = _surfaceMetadata.Remove(range.Address, out var registration);
+            if (!described || removed || !RedescribedDccKeepsJoins)
+            {
+                NoteMetadataChange(range.Address, clearOnly: RedescribedDccKeepsJoins && described && !removed, redescribed: RedescribesDcc(in previous, range.Address, registration));
+            }
+
             RefreshHtileRanges(range.Address);
         }
 
@@ -197,6 +203,11 @@ public sealed partial class GuestImageCache
                 {
                     var keys = _dccKeyFills.Newest(address, sliceSize);
                     late = keys >= 0 && writtenBefore[(int)slice] > keys;
+                    if (RedescribedDccKeepsJoins)
+                    {
+                        NoteMetadataChange(range.Address, clearOnly: true);
+                    }
+
                     // The fill below consumes the keys and their record; a display surface keeps both for its next lookup.
                     if (request.Role != ImageRole.DisplaySurface)
                     {
@@ -466,8 +477,9 @@ public sealed partial class GuestImageCache
     // ClearOnly marks an event that changed only clear state: a slice's clear bit, a register clear or a tracked DCC fill.
     // Size 0 names one registration by its address; a nonzero size is a range of metadata bytes written in guest memory
     // (NoteMetadataBytesWritten) and matches every metadata range it overlaps.
-    private readonly (long Generation, ulong Address, ulong Size, bool ClearOnly)[] _metadataEvents =
-        new (long, ulong, ulong, bool)[MetadataEventSlots];
+    private readonly (long Generation, ulong Address, ulong Size, bool ClearOnly, bool Redescribed)[] _metadataEvents =
+        new (long, ulong, ulong, bool, bool)[MetadataEventSlots];
+    private static readonly bool RedescribedDccKeepsJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_REDESCRIBED_DCC") != "0";
     private long _metadataGeneration = 1;
     private static long _metadataByteWrites;
     private static long _metadataByteWriteMatches;
@@ -492,7 +504,7 @@ public sealed partial class GuestImageCache
         return parts.Count == 0 ? "none" : string.Join(",", parts);
     }
 
-    private void NoteMetadataChange(ulong address, bool clearOnly = false,
+    private void NoteMetadataChange(ulong address, bool clearOnly = false, bool redescribed = false,
         [System.Runtime.CompilerServices.CallerMemberName] string caller = "", [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
         if (RenderPhaseProfile.Enabled)
@@ -500,13 +512,13 @@ public sealed partial class GuestImageCache
             _metadataChangeSites.AddOrUpdate(FormattableString.Invariant($"{caller}@{line}"), 1, static (_, count) => count + 1);
         }
 
-        AppendMetadataEvent(address, 0, clearOnly);
+        AppendMetadataEvent(address, 0, clearOnly, redescribed);
     }
 
-    private void AppendMetadataEvent(ulong address, ulong size, bool clearOnly)
+    private void AppendMetadataEvent(ulong address, ulong size, bool clearOnly, bool redescribed = false)
     {
         var generation = _metadataGeneration + 1;
-        _metadataEvents[generation & (MetadataEventSlots - 1)] = (generation, address, size, clearOnly);
+        _metadataEvents[generation & (MetadataEventSlots - 1)] = (generation, address, size, clearOnly, redescribed);
         Volatile.Write(ref _metadataGeneration, generation);
     }
 
@@ -576,7 +588,7 @@ public sealed partial class GuestImageCache
     // lookup (keyWrites); HTile reads no key bytes, so its state changes only through events at its registration's address.
     private static bool ReadsKeyBytes(MetadataKind kind) => kind != MetadataKind.Htile;
 
-    private static bool EventMatches(in (long Generation, ulong Address, ulong Size, bool ClearOnly) entry, ulong address, ulong size,
+    private static bool EventMatches(in (long Generation, ulong Address, ulong Size, bool ClearOnly, bool Redescribed) entry, ulong address, ulong size,
         bool keyWrites = true) =>
         entry.Size == 0
             ? entry.Address == address
@@ -620,7 +632,7 @@ public sealed partial class GuestImageCache
     }
 
     // Whether every metadata event at the address since the generation changed only clear state.
-    private bool OnlyClearsSince(long generation, ulong address, ulong size = 0, bool keyWrites = true)
+    private bool OnlyClearsSince(long generation, ulong address, ulong size = 0, bool keyWrites = true, bool redescribedHolds = false)
     {
         var current = _metadataGeneration;
         if (current - generation >= MetadataEventSlots)
@@ -631,7 +643,7 @@ public sealed partial class GuestImageCache
         for (var at = current; at > generation; at--)
         {
             var entry = _metadataEvents[at & (MetadataEventSlots - 1)];
-            if (EventMatches(entry, address, size, keyWrites) && !entry.ClearOnly)
+            if (EventMatches(entry, address, size, keyWrites) && !entry.ClearOnly && !(redescribedHolds && entry.Redescribed))
             {
                 return false;
             }
@@ -680,7 +692,16 @@ public sealed partial class GuestImageCache
         var metadata = description.Metadata;
         var address = metadata.Range.Address;
         if (OnlyClearsSince(generation, address, MetadataKeyRangeSize(description), ReadsKeyBytes(metadata.Kind)))
-            return clearApplied || !AnyCoveredSliceClear(address, request.View);
+        {
+            if (clearApplied || !AnyCoveredSliceClear(address, request.View)) return true;
+            if (!RedescribedDccKeepsJoins || metadata.Kind != MetadataKind.Dcc) return false;
+        }
+
+        if (RedescribedDccKeepsJoins && metadata.Kind == MetadataKind.Dcc &&
+            OnlyClearsSince(generation, address, MetadataKeyRangeSize(description), redescribedHolds: true))
+        {
+            return HoldsNoTrackedClear(_surfaceMetadata.GetValueOrDefault(address)) && DccKeysAreInert(description, request, ref lastInert);
+        }
 
         if (metadata.Kind != MetadataKind.Dcc || request.Role is not (ImageRole.Texture or ImageRole.StorageImage) ||
             !OnlyClearsSince(generation, address, keyWrites: false))
@@ -703,8 +724,15 @@ public sealed partial class GuestImageCache
             return false;
         }
 
-        return SampledDccKeysAreInert(description, request, ref lastInert);
+        return DccKeysAreInert(description, request, ref lastInert);
     }
+
+    // A target and a texture of one surface name the same keys with different fields: telling them apart changes no contents.
+    private static bool RedescribesDcc(in MetadataDescription previous, ulong address, SurfaceMetadata? registration) =>
+        previous.Kind == MetadataKind.Dcc && previous.Range.Address == address && HoldsNoTrackedClear(registration);
+
+    private static bool HoldsNoTrackedClear(SurfaceMetadata? registration) =>
+        registration is null || (registration.Kind == SurfaceMetadataKind.Dcc && !registration.Invalidated && registration.ClearMask == 0 && registration.FillSize == 0);
 
     // An implicit render-target DCC range has a key allocation for every physical layer.
     private static ulong MetadataKeyRangeSize(in ImageDescription description)
@@ -718,9 +746,9 @@ public sealed partial class GuestImageCache
     }
 
     // Reuse only the last all-layer proof during this validation, while the cache read lock is held.
-    private readonly record struct InertDccKeys(ulong Address, ulong SliceSize, uint Layers, Format Format, bool Native);
+    private readonly record struct InertDccKeys(ulong Address, ulong SliceSize, uint Layers, Format Format, bool Native, bool ClearsToRegister);
 
-    private bool SampledDccKeysAreInert(in ImageDescription description, in ImageRequest request, ref InertDccKeys lastInert)
+    private bool DccKeysAreInert(in ImageDescription description, in ImageRequest request, ref InertDccKeys lastInert)
     {
         var metadata = description.Metadata;
         var range = metadata.Range;
@@ -735,7 +763,8 @@ public sealed partial class GuestImageCache
             return false;
 
         var format = range.Size == 0 ? description.PixelFormat : request.ColorMetadataFormat;
-        var keys = new InertDccKeys(range.Address, sliceSize, layers, format, metadata.NativeColorClear);
+        var clearsToRegister = request.Role == ImageRole.ColorTarget;
+        var keys = new InertDccKeys(range.Address, sliceSize, layers, format, metadata.NativeColorClear, clearsToRegister);
         if (keys == lastInert) return true;
         Span<byte> first = stackalloc byte[1];
         for (uint slice = 0; slice < layers; slice++)
@@ -745,7 +774,7 @@ public sealed partial class GuestImageCache
             var code = first[0];
             var decodes = metadata.NativeColorClear
                 ? NativeColorClear.TryDecode(code, format, metadata.ColorAlphaOnLeastSignificantBits, out _)
-                : PackedClearValue.TryDecodeDccColor(format, code * 0x01010101u, metadata, allowClearToRegister: false, out _);
+                : PackedClearValue.TryDecodeDccColor(format, code * 0x01010101u, clearsToRegister ? request.Description.Metadata : metadata, clearsToRegister, out _);
             if (decodes && (!TryCheckUniformDccKey(address, sliceSize, code, out var uniform) || uniform)) return false;
         }
 

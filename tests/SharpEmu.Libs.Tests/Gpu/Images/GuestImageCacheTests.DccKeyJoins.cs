@@ -307,6 +307,43 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A target in BGRA order reads its clear keys at the lookup, a texture of it as a native clear: each lookup describes the
+    // surface its own way. That alone keeps a recorded target use; keys that hold a clear by then do not.
+    [Fact]
+    public void SliceJoin_KeepsATargetUseWhileTheSurfaceIsAlsoReadAsATexture()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var keys = address + 0x10000;
+        harness.Write(keys, Enumerable.Repeat((byte)0xff, 4096).ToArray());
+        var target = AsColorTarget(LinearRequest(address, 4, Format.B8G8R8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(keys, 4096);
+        var texture = target;
+        texture.Role = ImageRole.Texture;
+        texture.View = texture.View with { Usage = ImageUsageFlags.SampledBit };
+        texture.Description.Metadata.NativeColorClear = true;
+        var identifier = harness.Acquire(ref target);
+        List<ImageSliceUse> uses = [new(identifier, harness.Image(identifier), target)];
+        var lookup = harness.Images.LookupGeneration;
+        var generation = harness.Images.MetadataGeneration;
+        for (var round = 0; round < 2; round++)
+        {
+            Assert.Equal(identifier, harness.Find(ref texture));
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, texture));
+            Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation));
+            Assert.Equal(identifier, harness.Find(ref target));
+            Assert.True(harness.Images.ValidateSliceImages(uses, lookup, generation));
+        }
+
+        Assert.False(harness.Images.MetadataUnchangedSinceForTest(generation, keys));
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(keys, 4096, 0x40404040u));
+        Assert.False(harness.Images.ValidateSliceImages(uses, lookup, generation));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void SliceJoin_RecordsANativeCmaskColorUseAgainAfterAClearFillOverItsCmask()
     {
