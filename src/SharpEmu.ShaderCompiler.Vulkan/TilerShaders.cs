@@ -562,7 +562,7 @@ public static class TilerShaders
         uint encoded;
         if (d32)
         {
-            encoded = SpirvNormalized.DecodeMagnitude(builder, shaderModule.GlslInstructionSet, value, shaderModule.GetUnsignedConstant(16));
+            encoded = SpirvNormalized.DecodeMagnitude(builder, value, 16);
         }
         else
         {

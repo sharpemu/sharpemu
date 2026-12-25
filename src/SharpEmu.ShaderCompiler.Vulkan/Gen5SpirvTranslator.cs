@@ -8397,7 +8397,7 @@ public static partial class Gen5SpirvTranslator
                     packed,
                     UInt(componentOffsets[component]),
                     UInt(componentBits[component]));
-                channels[component] = SpirvNormalized.DecodeMagnitude(_module, _glsl, bits, UInt(componentBits[component]));
+                channels[component] = SpirvNormalized.DecodeMagnitude(_module, bits, (int)componentBits[component]);
             }
 
             return _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, channels);
@@ -10188,11 +10188,11 @@ public static partial class Gen5SpirvTranslator
             var packed = LoadV(instruction.Sources[component >> 1].Value);
             var code = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, UInt((uint)(component & 1) * 16), UInt(16));
             if (!signed)
-                return Bitcast(_floatType, SpirvNormalized.DecodeMagnitude(_module, _glsl, code, UInt(16)));
+                return Bitcast(_floatType, SpirvNormalized.DecodeMagnitude(_module, code, 16));
 
             var negative = IsNotZero(BitwiseAnd(code, UInt(0x8000)));
             var absolute = SelectU(negative, Ext(38, _uintType, ISubU(UInt(0x10000), code), UInt(32767)), code);
-            var magnitude = SpirvNormalized.DecodeMagnitude(_module, _glsl, absolute, UInt(15));
+            var magnitude = SpirvNormalized.DecodeMagnitude(_module, absolute, 15);
             return Bitcast(_floatType, BitwiseOr(magnitude, SelectU(negative, UInt(0x80000000), UInt(0))));
         }
 

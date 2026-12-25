@@ -192,7 +192,12 @@ public sealed class Gen5PixelOutputMappingTests
         var instructions = ReadInstructions(shader.Spirv);
         Assert.DoesNotContain(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] is 60 or 61 or 62);
         Assert.Contains(instructions, i => i.Opcode == SpirvOp.BitFieldUExtract);
-        Assert.Contains(instructions, i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 75);
+        var precise = instructions.Where(i => i.Opcode == SpirvOp.Decorate && i.Operands[1] == (uint)SpirvDecoration.NoContraction)
+            .Select(i => i.Operands[0]).ToHashSet();
+        var products = instructions.Where(i => i.Opcode == SpirvOp.FMul && precise.Contains(i.Operands[1]))
+            .Select(i => i.Operands[1]).ToHashSet();
+        Assert.Contains(instructions, i => i.Opcode == SpirvOp.FAdd && precise.Contains(i.Operands[1])
+            && products.Contains(i.Operands[2]) && products.Contains(i.Operands[3]) && i.Operands[2] != i.Operands[3]);
         var snormMaximum = instructions.Where(i => i.Opcode == SpirvOp.Constant && i.Operands.Length == 3 && i.Operands[2] == 32767)
             .Select(i => i.Operands[1]).ToHashSet();
         var clampsMagnitude = instructions.Any(i => i.Opcode == SpirvOp.ExtInst && i.Operands[3] == 38 && snormMaximum.Contains(i.Operands[^1]));
