@@ -25,7 +25,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     private readonly record struct TickWork(Action Callback, ulong Tick, bool MemoryPublication = false, bool Presentation = false,
         bool PriorityAction = false, long ReaderStamp = 0);
-    private readonly record struct ParkedWork(Action Callback, long Generation, ulong Tick = 0, bool MemoryPublication = false);
     private readonly record struct SubmissionTraceEntry(ulong Tick, uint Op, ulong SubmitId,
         uint Arg0, uint Arg1, uint Arg2, uint Arg3, ulong Arg4);
     private readonly SubmissionTraceEntry[] _submissionHistory = new SubmissionTraceEntry[32];
@@ -40,7 +39,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private readonly Action<ulong>? _completed;
     private readonly Queue<TickWork> _pending = new();
     private readonly Queue<TickWork> _priority = new();
-    private readonly Queue<ParkedWork> _parked = new();
+    private readonly Queue<(Action Callback, long Generation)> _parked = new();
     private long _cutGeneration;
     internal readonly HandleReaders HandleReaders = new();
     private readonly SortedSet<long> _unjoinedCuts = new();
@@ -283,7 +282,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _state = OperationState.Draining;
             while (_parked.Count != 0)
             {
-                Unpark(_parked.Dequeue());
+                EnqueueCompletion(_parked.Dequeue().Callback);
             }
         }
 
@@ -727,33 +726,32 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             var joined = _unjoinedCuts.Count == 0 ? _cutGeneration : _unjoinedCuts.Min - 1;
             while (_parked.Count != 0 && _parked.Peek().Generation <= joined)
             {
-                Unpark(_parked.Dequeue());
+                EnqueueCompletion(_parked.Dequeue().Callback);
             }
         }
     }
 
-    private void Unpark(ParkedWork parked)
+    private void EnqueueCompletion(Action operation)
     {
-        var tick = parked.MemoryPublication ? parked.Tick : CurrentTick;
-        _pendingTailTick = _pending.Count == 0 ? tick : Math.Max(_pendingTailTick, tick);
-        _pending.Enqueue(new TickWork(parked.Callback, tick, parked.MemoryPublication, ReaderStamp: HandleReaders.Stamp));
+        _pending.Enqueue(new TickWork(operation, CurrentTick, ReaderStamp: HandleReaders.Stamp));
+        _pendingTailTick = CurrentTick;
     }
 
-    public void QueueCompletionAction(Action operation)
+    // releases: false for results that a publication queued later depends on; they do not wait for the slices cut ahead.
+    public void QueueCompletionAction(Action operation, bool releases = true)
     {
         RequireActiveScheduler();
         lock (_operationLock)
         {
             if (_state == OperationState.Open)
             {
-                if (_unjoinedCuts.Count != 0)
+                if (releases && _unjoinedCuts.Count != 0)
                 {
-                    _parked.Enqueue(new ParkedWork(operation, _cutGeneration));
+                    _parked.Enqueue((operation, _cutGeneration));
                 }
                 else
                 {
-                    _pending.Enqueue(new TickWork(operation, CurrentTick, ReaderStamp: HandleReaders.Stamp));
-                    _pendingTailTick = CurrentTick;
+                    EnqueueCompletion(operation);
                 }
 
                 _enqueueSequence++;
@@ -784,7 +782,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     internal bool IsLastQueuedPublication(ulong sequence, ulong dependencyTick, ulong tick)
     {
         lock (_operationLock)
-            return _enqueueSequence == sequence && _parked.Count == 0 && _pending.Count != 0 && Math.Max(dependencyTick, _pendingTailTick) == tick;
+            return _enqueueSequence == sequence && _pending.Count != 0 && Math.Max(dependencyTick, _pendingTailTick) == tick;
     }
 
     internal ulong QueueMemoryPublication(Action operation, ulong dependencyTick, out ulong sequence)
@@ -799,17 +797,9 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             if (dependencyTick > CurrentTick)
                 throw Fatal("Cannot publish memory for an unknown submission tick.");
             // Keep ready results behind earlier work without attaching them to an unused future tick.
-            var tick = _pending.Count == 0 && _parked.Count == 0 ? dependencyTick : Math.Max(dependencyTick, _pendingTailTick);
-            if (_parked.Count != 0)
-            {
-                _parked.Enqueue(new ParkedWork(operation, _cutGeneration, tick, MemoryPublication: true));
-            }
-            else
-            {
-                _pending.Enqueue(new TickWork(operation, tick, MemoryPublication: true));
-                _pendingTailTick = tick;
-            }
-
+            var tick = _pending.Count == 0 ? dependencyTick : Math.Max(dependencyTick, _pendingTailTick);
+            _pending.Enqueue(new TickWork(operation, tick, MemoryPublication: true));
+            _pendingTailTick = tick;
             sequence = ++_enqueueSequence;
             return tick;
         }

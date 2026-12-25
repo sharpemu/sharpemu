@@ -481,7 +481,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                         $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
             });
             _faultAreas[area] = 0;
-        });
+        }, releases: false);
 
         _faultAreas[_currentArea++] = _scheduler.CurrentTick;
         _currentArea %= MaxPendingFaults;

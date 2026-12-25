@@ -275,7 +275,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             var submitted = block;
             _inFlight.Add(block);
             block.SubmittedTick = scheduler.CurrentTick;
-            scheduler.QueueCompletionAction(() => Complete(submitted, scheduler));
+            scheduler.QueueCompletionAction(() => Complete(submitted, scheduler), releases: false);
         }
         _recorded.Clear();
         if (HasGpuResults && !LazyGpuDumps) _current = null;

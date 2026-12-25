@@ -659,6 +659,31 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     }
 
     [Fact]
+    public void ParserPassesARecordedFlipWhileALabelIsOpen()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var publications = stream.Presenter.GetField<PendingGuestPublications>("_guestPublications");
+        var older = publications.AddOrdering(0);
+        publications.Register(older, stream.Presenter.Harness.Scheduler.CurrentTick);
+        Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, true, out var request));
+        stream.Run(() =>
+        {
+            stream.Host.PrepareRecordedGpuFlip(0, stream.Handle, 0, request, 0, 5);
+            Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Flip, 1, FlipIndex: 0, FlipRequestId: request)));
+            stream.Host.Flush();
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.False(stream.Host.IsFlipDone(stream.Handle, 0));
+            publications.Publish(older, static () => { });
+        });
+        Assert.Equal(request, surface.Dequeue());
+        VideoOutExports.MarkFlipPresented(request);
+    }
+
+    [Fact]
     public async Task ParserPassesTheFrameBoundaryWhileGuestWaitsForCapture()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;

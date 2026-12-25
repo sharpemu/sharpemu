@@ -259,15 +259,16 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        private static bool HasSignal(EndOfPipeWriteKind kind) => kind is EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or
+            EndOfPipeWriteKind.Interrupt64 or EndOfPipeWriteKind.InterruptWriteBack32 or EndOfPipeWriteKind.InterruptWriteBack64 or
+            EndOfPipeWriteKind.Flip or EndOfPipeWriteKind.FlipWithWrite32 or EndOfPipeWriteKind.FlipWithInterruptWriteBack32;
+
         private void RecordDeferredSignal(PendingGuestPublications.Entry entry, EndOfPipeWrite write)
         {
             try
             {
                 using var completionScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandEndOfPipe);
-                var hasSignal = write.Kind is EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or
-                    EndOfPipeWriteKind.Interrupt64 or EndOfPipeWriteKind.InterruptWriteBack32 or
-                    EndOfPipeWriteKind.InterruptWriteBack64 or EndOfPipeWriteKind.Flip or
-                    EndOfPipeWriteKind.FlipWithWrite32 or EndOfPipeWriteKind.FlipWithInterruptWriteBack32;
+                var hasSignal = HasSignal(write.Kind);
                 _ = CurrentRecording();
                 var dependency = _guestPublications.PredecessorTick(entry);
                 if (hasSignal || write.WaitForGpu)

@@ -1488,9 +1488,7 @@ internal static partial class VulkanVideoPresenter
             {
                 var landed = 0;
                 for (var i = segment.First; i < end; i++)
-                {
                     if (slice.Items[i].Work is null) RunAttached(slice.Items[i], segment, ref landed);
-                }
             }
 
             var last = slice.Items[end - 1];

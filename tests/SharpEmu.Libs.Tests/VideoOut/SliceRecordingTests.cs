@@ -553,7 +553,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void CompletionActionsParkWhileSlicesAreCutAndReleaseWhenTheyJoin()
+    public void OnlyReleasesParkWhileSlicesAreCutUntilTheyJoin()
     {
         var device = new FakeTickDevice { CompleteOnSubmit = true };
         using var scheduler = NewActiveScheduler(device);
@@ -561,9 +561,12 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
 
         var generation = scheduler.BeginSliceCut();
         scheduler.QueueCompletionAction(() => ran.Add("parked"));
+        scheduler.QueueCompletionAction(() => ran.Add("query"), releases: false);
+        scheduler.QueueMemoryPublication(() => ran.Add("label"));
         scheduler.Flush();
         scheduler.RunCompletedOperations();
-        Assert.Empty(ran);
+        Assert.Equal(["query", "label"], ran);
+        ran.Clear();
 
         scheduler.NoteSliceJoined(generation);
         scheduler.RunCompletedOperations();

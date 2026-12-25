@@ -1711,11 +1711,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (OnCommandThread)
             {
-                // A recorded AGC request already owns its slot. CaptureFlip reads the last
-                // registered graphics publication in FIFO order, before the separately
-                // queued completion can register itself. Later parser reservations have no tick.
-                if (((queueId == 0 && index >= 0) || !_guestPublications.HasQueue(queueId)) &&
-                    _translation.TryEndFrameBeforeCapture(handle, index))
+                // An open label of the queue holds back the picture and the completion of such a flip, not the stream.
+                if (_translation.TryEndFrameBeforeCapture(handle, index))
                 {
                     PostGpuFlip(handle, index, mode, argument, recordedId: requestId);
                     return;
