@@ -49,6 +49,7 @@ internal sealed partial class MaterializationProgram
 
     internal interface ILevelReader
     {
+        bool TryReadBeforeDispatch(ulong address, Span<byte> bytes) => false;
         bool CanSkipFullGuard => false;
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
@@ -57,8 +58,8 @@ internal sealed partial class MaterializationProgram
     [ThreadStatic] internal static bool IndirectRebind;
 
     // A recorder, a speculative read or a replacement delegate must still see every read.
-    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
-        IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+    private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs, bool allowDirect = false) =>
+        (IndirectRebind || allowDirect) && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
         ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
             ? host : null;
@@ -131,7 +132,7 @@ internal sealed partial class MaterializationProgram
             ? (read.Immediate + read.ConstantOffset) & ~3L
             : (read.Immediate & ~3L) + (read.ConstantOffset & ~3u);
 
-        public bool TryRead(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
+        public bool TryRead(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch, bool singleLevel)
         {
             if (inputs.ReadResidentMemory is not { } resident || inputs.ReadMemory is null) return false;
             scratch.EnsureReads(reads.Length);
@@ -195,7 +196,8 @@ internal sealed partial class MaterializationProgram
             {
                 var address = addresses[run.Start];
                 var bytes = scratch.ReadBuffer(run.Bytes);
-                if (resident(address, bytes, inputs.ReadsClean))
+                if (resident(address, bytes, inputs.ReadsClean) ||
+                    (singleLevel && runs.Length == 1 && LevelReader(inputs)?.TryReadBeforeDispatch(address, bytes) == true))
                 {
                     MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Run);
                     if (run.LinearTarget >= 0)
@@ -689,9 +691,11 @@ internal sealed partial class MaterializationProgram
         Array.Copy(_constants, values, _registerCount);
         Array.Copy(_constantValid, valid, _registerCount);
         Span<ulong> operands = stackalloc ulong[8];
+        // Level zero holds registers. Only a single span covering every memory input can use a pre-dispatch snapshot.
+        var singleLevel = _levels.Length == 2;
         foreach (var level in _levels)
         {
-            if (level.Reads.Length != 0 && !(level.Layout?.TryRead(level.Reads, inputs, scratch) ?? false))
+            if (level.Reads.Length != 0 && !(level.Layout?.TryRead(level.Reads, inputs, scratch, singleLevel) ?? false))
             {
                 ReadLevel(level.Reads, inputs, scratch);
             }

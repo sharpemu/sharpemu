@@ -809,7 +809,8 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     [InlineData(false, 0x8041u)]
     [InlineData(true, 0x8041u)]
     [InlineData(true, 0x8061u)]
-    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator)
+    [InlineData(false, 0x8041u, true)]
+    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
         using var stream = new FlipStream(fixture.Vulkan!);
@@ -833,6 +834,8 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         Assert.Equal(0, AgcExports.CreateShader(new CpuContext(memory.Memory, Generation.Gen5) { [CpuRegister.Rsi] = header, [CpuRegister.Rdx] = code }));
         Write(table, (uint)output, (uint)(output >> 32), 4, 0, (uint)output, (uint)(output >> 32), 64, 0);
         Write(table + 32, 2, 1, 1, 1, 1, 1);
+        var next = output + 0x2000;
+        Write(output + 16, (uint)next, (uint)(next >> 32), 64, 0);
         var gate = new RenderHostDeviceTests.PausingMemory(memory.Memory, table + 16, 1, "SharpEmu deferred dispatch");
         presenter.SetField("_guestMemory", gate);
         stream.Run(() =>
@@ -857,6 +860,16 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
             finally { gate.Resume.Set(); }
             Assert.Null(runs.Barrier());
             Assert.True(stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+            if (ordered)
+            {
+                stream.Host.NoteGuestSync();
+                // A later writer to the same range must not hide the ordered one.
+                stream.Translation.Dispatch(1, 1, 1, 1, initiator);
+            }
+            compute.UserScalars.Set(0, (uint)output + 16, UserScalarKind.Unknown);
+            stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            if (!ordered) Assert.True(stream.Translation.PendingWrites.HasPending(next + 60, 4));
+            compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
             if (indirect)
             {
                 Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), 0, 0, 0, initiator, output + 16));
@@ -865,12 +878,14 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
             Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 17, WaitForGpu: true)));
         }, waiting =>
         {
-            Assert.False(waiting);
+            Assert.Equal(ordered, waiting);
             Assert.Equal(0u, BitConverter.ToUInt32(memory.Read(label, 4)));
         });
         Assert.Equal(17u, BitConverter.ToUInt32(memory.Read(label, 4)));
         var buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(output, 4));
-        Assert.Equal(indirect ? 3u : 2u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(output), 4)));
+        Assert.Equal(indirect || ordered ? 3u : 2u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(output), 4)));
+        buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(next, 4));
+        Assert.Equal(1u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(next), 4)));
     }
 
     private sealed class FlipStream : IDisposable, IEndOfPipeSink

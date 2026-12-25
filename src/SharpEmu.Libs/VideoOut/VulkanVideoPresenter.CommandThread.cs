@@ -145,6 +145,13 @@ internal static partial class VulkanVideoPresenter
         private Item? _landingStore;
         private int _landingThread, _landingWaiters;
         private long _enqueued;
+        private long _dispatchGeneration, _orderedThrough;
+
+        internal void OrderDispatches() => _orderedThrough = _enqueued;
+
+        // The native argument window ends on waits, releases, acquires and parser synchronizations.
+        internal long OrderedThrough => _pendingContext is null && _orderedThrough < _enqueued &&
+            _presenter._translation.IndirectArguments?.Generation == _dispatchGeneration ? _orderedThrough : long.MaxValue;
         private long _executed;
         private long _waitingForSequence = long.MaxValue;
         // What the producer sleeps on: room in the queue, or its synchronous item.
@@ -1016,6 +1023,12 @@ internal static partial class VulkanVideoPresenter
 
             // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
             item.Sequence = _enqueued + 1;
+            if (item.Work is not { IsDispatch: true }) _orderedThrough = item.Sequence;
+            else if (_presenter._translation?.IndirectArguments is { } window && window.Generation != _dispatchGeneration)
+            {
+                OrderDispatches();
+                _dispatchGeneration = window.Generation;
+            }
             _handoff.Add(item);
             Interlocked.Exchange(ref _enqueued, item.Sequence);
             if (_consumerIdle || item.Sync)
@@ -1900,7 +1913,11 @@ internal static partial class VulkanVideoPresenter
 
         // A wait met by a guest label or a rewind made valid: the deferred items queued after it observe guest memory before
         // they run, or before the prologue of the segment that records them, as an item the stream posts does.
-        public void NoteOrderPoint() => Interlocked.Increment(ref _orderPoints);
+        public void NoteOrderPoint()
+        {
+            OrderDispatches();
+            Interlocked.Increment(ref _orderPoints);
+        }
 
         internal long OrderPoints => Volatile.Read(ref _orderPoints);
 

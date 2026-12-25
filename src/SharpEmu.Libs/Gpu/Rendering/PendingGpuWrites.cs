@@ -298,6 +298,8 @@ public sealed class PendingGpuWrites
     // Leaves out the stores that only a report places.
     internal bool HasUnplacedUntilRecorded => Volatile.Read(ref _unplaced) > Released;
 
+    internal bool HasUnknownExtent => HasUnplaced || Volatile.Read(ref _everythingSince) > Released;
+
     public long Generation => Volatile.Read(ref _generation);
 
     private const int RemarkSlots = 64;
