@@ -1058,6 +1058,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
+            if (thread.TryReadQueuedStore(address, destination)) return true;
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
             if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size) &&
@@ -1420,6 +1421,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     _commandThread.NoteKnownWrite(new SharpEmu.Libs.Gpu.Rendering.KnownGpuWrite(destination, words, words.Length), sequence, CommandThread.ShadowSource.Copy);
                     Diagnostics.CommandThreadTally.NoteSmallTransfer(copy: true);
+                }
+                else if (!destinationIsGds && !sourceIsGds)
+                {
+                    // Until the render thread gets to the copy, its target reads as its source.
+                    _commandThread.NoteDeviceCopy(destination, source, size, sequence);
                 }
 
                 return;

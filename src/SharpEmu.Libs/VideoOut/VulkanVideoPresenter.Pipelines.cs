@@ -437,7 +437,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var size = (ulong)destination.Length;
             return !HasPendingMemoryPublication(address, size) && _guestMemory.CanRead(address, size) &&
-                !(_translation.PendingWrites is { } pending && pending.HasPending(address, size)) &&
+                !(_translation.PendingWrites is { } pending && (pending.HasUnplaced || pending.HasPending(address, size))) &&
                 !IsGpuOwnedForCleanRead(address, size) && !_bufferCache.MayHoldShaderStores(address, size) &&
                 _guestMemory.TryRead(address, destination);
         }
@@ -766,6 +766,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
+            if (!clean && thread.TryReadQueuedStore(address, destination)) return true;
             if (wait)
             {
                 thread.WaitForPendingRange(address, size);

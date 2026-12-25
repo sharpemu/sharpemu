@@ -844,6 +844,23 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        // A covering store replaces all older bytes. Later partial stores still apply in stream order.
+        public bool TryReadQueuedStore(ulong address, Span<byte> destination)
+        {
+            var size = (ulong)destination.Length;
+            if (!HasPendingStores(address, size)) return false;
+            lock (_writeLock)
+            {
+                var sequence = 0L;
+                foreach (var write in !_storePages.HasLarge && _storesByPage.TryGetValue(address >> StorePageShift, out var queued) ? queued : _pendingWrites)
+                    if (write.Address <= address && address + size <= write.Address + (ulong)write.Length) sequence = write.Sequence;
+                if (sequence == 0 || HasPendingRangeAfter(address, size, sequence) || (_presenter._translation.PendingWrites is { } pending &&
+                    (pending.HasUnplaced || pending.HasPendingBetween(address, size, sequence, long.MaxValue)))) return false;
+                ApplyPendingStoresLocked(address, destination, 0);
+                return true;
+            }
+        }
+
         private bool TryReadWithPendingStoresLockFree(ulong address, Span<byte> destination, long beforeSequence, out bool read)
         {
             for (var attempt = 0; attempt < LockFreeReadAttempts; attempt++)
