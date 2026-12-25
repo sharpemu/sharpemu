@@ -60,6 +60,8 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
 
     public bool HasUnsubmitted => _recorded.Count != 0;
 
+    internal long RecordedCount(int queueId) => GroupOf(queueId).Recorded;
+
     internal ulong SubmittedTick(int queueId) => GroupOf(queueId).SubmittedTick;
 
     private Group GroupOf(int queueId)
@@ -77,18 +79,23 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         _groups[queueId] = new Group();
     }
 
-    public bool Dump(int queueId, Action<ulong> publish)
+    public bool Dump(int queueId, Action<ulong> publish) => Dump(queueId, GroupOf(queueId).Recorded, publish);
+
+    // The dump counts the first recorded queries of the queue's group.
+    public bool Dump(int queueId, long recorded, Action<ulong> publish)
     {
         if (_active)
             throw SubmissionScheduler.Fatal("An occlusion query must end before the counter is dumped.");
         var group = GroupOf(queueId);
-        if (group.Completed == group.Recorded && group.Dumps.Count == 0)
+        if (group.Completed > recorded)
+            throw SubmissionScheduler.Fatal("A query after an occlusion dump completed before the dump was queued.");
+        if (group.Completed == recorded && group.Dumps.Count == 0)
         {
             publish(group.Sum);
             return true;
         }
 
-        group.Dumps.Enqueue((group.Recorded, publish));
+        group.Dumps.Enqueue((recorded, publish));
         return false;
     }
 

@@ -1720,7 +1720,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 PStencilAttachment = depthStencil.HasStencil ? &stencil : null,
             };
             if (_occlusionCounting && _worker)
-                BeginWorkerQuery(command);
+                PrepareWorkerQueries(command);
             else if (_occlusionCounting)
                 _presenter._occlusionQueries?.Begin(command, _presenter._occlusionQueueId, Gpu.GpuCommands.VisibilityResultTrace.Enabled
                     ? _presenter.CommandStream.GetInterpreter(_presenter._occlusionQueueId).TypedRegisters.Context.DepthCountControl : 0);
@@ -1770,15 +1770,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var completed = _renderingState;
             _renderingState = default;
             var command = new CommandBuffer(CurrentRecording().Handle);
+            EndWorkerQuery(command);
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 _vk.CmdEndRendering(command);
             }
-            if (_worker)
-            {
-                EndWorkerQuery(command);
-            }
-            else
+            if (!_worker)
             {
                 _presenter._occlusionQueries?.End(command);
             }
@@ -1995,6 +1992,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.Draw);
+                CountWorkerSamples(command);
                 _vk.CmdDraw(command, count, instanceCount, firstVertex, firstInstance);
             }
             TraceOcclusionDraw();
@@ -2029,6 +2027,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexed);
+                CountWorkerSamples(command);
                 _vk.CmdDrawIndexed(command, indexCount, instanceCount, firstIndex, vertexOffset, firstInstance);
             }
             TraceOcclusionDraw(indexCount);
@@ -2075,6 +2074,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndexedIndirect);
+                CountWorkerSamples(command);
                 _vk.CmdDrawIndexedIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 20);
             }
             TraceOcclusionDraw();
@@ -2103,6 +2103,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.DrawIndirect);
+                CountWorkerSamples(command);
                 _vk.CmdDrawIndirect(command, new VkBuffer(arguments.Handle), arguments.Offset, 1, 16);
             }
             TraceOcclusionDraw();
@@ -2122,6 +2123,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var command = BeginBatchedGuestCommands();
             _gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
             MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
+            CountWorkerSamples(command);
             _presenter._cmdDrawMeshTasks(command, groupCountX, groupCountY, groupCountZ);
             TraceOcclusionDraw();
             if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);

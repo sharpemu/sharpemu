@@ -103,7 +103,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     }
 
     // Writes the ready bit and the group sum to a slot and returns its offset in DumpValues.
-    public ulong RecordGpuDump(int queueId)
+    public ulong RecordGpuDump(int queueId, long recorded)
     {
         if (_gpuDevice is null) throw SubmissionScheduler.Fatal("Occlusion GPU results are not enabled.");
         if (!LazyGpuDumps) ReduceThroughObservation();
@@ -116,7 +116,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
         if (LazyGpuDumps)
         {
             var group = GroupOf(queueId);
-            _lazyDumps[slot] = new LazyDump(group, group.Recorded);
+            _lazyDumps[slot] = new LazyDump(group, recorded);
             _lazyDeferred.Increment();
             return slot;
         }

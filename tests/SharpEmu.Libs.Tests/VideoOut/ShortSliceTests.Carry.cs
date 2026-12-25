@@ -56,6 +56,56 @@ public sealed partial class ShortSliceTests
     }
 
     [Fact]
+    public void ASliceSpansItsLabelsInOrder()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var label = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Harness.Write(label, new byte[4]);
+        presenter.Run(() =>
+        {
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                host.EmitGlobalBarrier();
+            });
+            cutter.BindToPresenter();
+            var seen = new List<byte>();
+            for (byte group = 1; group <= 3; group++)
+            {
+                for (var i = 0; i < 4; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Write(label, group);
+                cutter.InSlice(() => seen.Add(presenter.Harness.Read(label, 1)[0]));
+            }
+
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Call(() => { });
+            var slices = cutter.Cut();
+            var workers = presenter.GetField<object?>("_workers") is not null;
+            if (workers)
+            {
+                var slice = Assert.Single(slices);
+                Assert.Equal(19, slice.Count);
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+            }
+
+            try
+            {
+                Assert.Equal(20, cutter.Run());
+                Assert.Equal(new byte[] { 1, 2, 3 }, seen);
+                Assert.Equal(workers ? 0 : 13, inline);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
     public void ASubmissionContextIsPostedWithTheFirstItemOfItsSlice()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;

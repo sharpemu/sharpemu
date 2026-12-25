@@ -43,6 +43,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 foreach (var publication in Publications) publication();
             }
         }
+
+        // Joins the open batch when the publication would take its tick right behind it.
+        private ulong QueueBatchedPublication(int queue, Action publication, ulong dependency)
+        {
+            if (_signalBatch is { } open && open.Queue == queue &&
+                _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(publication))
+                return open.Tick;
+            var batch = new SignalBatch(queue);
+            batch.Publications.Add(publication);
+            batch.Tick = _scheduler.QueueMemoryPublication(batch.Publish, dependency, out batch.Sequence);
+            _signalBatch = batch;
+            return batch.Tick;
+        }
+
         public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasOverlap(address, size);
 
         public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
@@ -224,7 +238,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var captured = write;
             try
             {
-                if (OnCommandThread) _commandThread!.Post(() => RecordDeferredSignal(entry, captured));
+                if (OnCommandThread && captured.FlipRequestId == 0) _commandThread!.PostInSlice(() => RecordDeferredSignal(entry, captured));
+                else if (OnCommandThread) _commandThread!.Post(() => RecordDeferredSignal(entry, captured));
                 else RecordDeferredSignal(entry, captured);
             }
             catch (Exception exception)
@@ -278,22 +293,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 });
                 ulong tick;
-                if (!isFlip && _signalBatch is { } open && open.Queue == entry.Queue &&
-                    _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(publication))
-                    tick = open.Tick;
-                else if (isFlip)
+                if (isFlip)
                 {
                     _signalBatch = null;
                     tick = _scheduler.QueueMemoryPublication(publication, dependency);
                 }
-                else
-                {
-                    var batch = new SignalBatch(entry.Queue);
-                    batch.Publications.Add(publication);
-                    tick = _scheduler.QueueMemoryPublication(batch.Publish, dependency, out batch.Sequence);
-                    batch.Tick = tick;
-                    _signalBatch = batch;
-                }
+                else tick = QueueBatchedPublication(entry.Queue, publication, dependency);
                 _guestPublications.Register(entry, tick);
                 if (tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
                 // A device query per label is costly; the render loop runs later completions.

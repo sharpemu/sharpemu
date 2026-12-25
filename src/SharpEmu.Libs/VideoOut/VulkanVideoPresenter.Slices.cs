@@ -598,6 +598,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly SliceRequests Requests;
         public int First;
         public int Count;
+        public int Attached;
         public string? SerialReason;
         public bool StopsRecording;
         public bool YieldedPrefix;
@@ -606,6 +607,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public long Opened;
         public RecordingBuffer? Buffer;
         public List<VulkanOcclusionQueries.Block>? QueryBlocks;
+        public List<(int Item, int Queries)>? Dumps;
         public int DrawCount;
     }
 
@@ -632,8 +634,9 @@ internal static unsafe partial class VulkanVideoPresenter
     private sealed class RenderSlice
     {
         public readonly List<CommandThread.Item> Items = new();
-        public int Stores;
-        public int Deferred => Items.Count - Stores;
+        // Stores and labels: the worker records around them and the render thread runs them at the join.
+        public int Attached;
+        public int Deferred => Items.Count - Attached;
         public readonly ConcurrentQueue<SliceSegment> Segments = new();
         public readonly ManualResetEventSlim Progress = new(false);
         public readonly ManualResetEventSlim Done = new(false);
@@ -1092,6 +1095,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _ = _scheduler.FlushDeferred([segment.Buffer!]);
                 }
 
+                var firstQuery = _occlusionQueries?.RecordedCount(_occlusionQueueId) ?? 0;
                 if (segment.QueryBlocks is { } blocks)
                 {
                     segment.QueryBlocks = null;
@@ -1103,6 +1107,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 EnsureBatchedGuestCommands();
                 RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
+                // Every dump takes its place among the queries before anything between two dumps can submit and complete them.
+                foreach (var (item, count) in segment.Dumps ?? [])
+                {
+                    slice.Items[item].Dump!(firstQuery + count);
+                }
 
                 slice.Submitted = true;
                 _bufferCache.OnBatchSubmitted();
@@ -1672,7 +1681,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         // An item whose programs read the bindless heap is refused by PrepareBindings on a worker: it goes to
                         // the render thread before any recording, like an unresolved draw.
                         var work = slice.Items[index].Work;
-                        var reason = work is null ? SliceStoreRefusal(slice.Items[index])
+                        var isStore = slice.Items[index].Kind == CommandThread.Kind.Write;
+                        var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index]) : null
                             : !_presenter._translation.CanRecordDeferred(work, _sliceResolver) ? "unresolved draw"
                             : AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap" : null;
                         if (reason is not null)
@@ -1703,7 +1713,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         }
                         if (work is null)
                         {
-                            RecordSliceStore(slice.Items[index]);
+                            if (isStore) RecordSliceStore(slice.Items[index]);
+                            else if (slice.Items[index].Dump is not null) RecordSliceDump(segment, index);
+                            segment.Attached++;
                             segment.Count++;
                             continue;
                         }
@@ -1976,6 +1988,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _hasBoundDepth = false;
             _attachments.Clear();
             _workerQueryBlock = null;
+            _segmentQueries = 0;
             _depthClearRecordedSeparately = false;
             _boundGraphicsPipeline = null;
             _sliceDrawCount = 0;

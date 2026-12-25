@@ -1356,10 +1356,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 var queued = write;
                 Action record = () => RecordEndOfPipe(in queued);
                 // These forms annotate the recording. The actual guest store has its own
-                // ordered item. Keep completion actions and soft-wait landing points as cuts.
-                if (write.Landing is null && write.Kind is (EndOfPipeWriteKind.Write32 or EndOfPipeWriteKind.Write64 or
-                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64))
-                    _commandThread!.PostBetweenSegments(record);
+                // ordered item. Keep completion actions as cuts.
+                if (write.Kind is EndOfPipeWriteKind.Write32 or EndOfPipeWriteKind.Write64 or
+                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64)
+                    _commandThread!.PostInSlice(record);
                 else
                     _commandThread!.Post(record);
                 return;

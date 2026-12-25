@@ -61,6 +61,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void Add(AgcExports.DeferredWork work) => AsProducer(() => _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch));
         internal void Call(Action action) => AsProducer(() => _post(action, "test"));
         internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]));
+        internal void InSlice(Action action) => AsProducer(() => ThreadType.GetMethod("PostInSlice")!.Invoke(_thread, [action, null, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
         internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
         internal void Write(ulong address, byte value) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, new[] { value }, false]));
