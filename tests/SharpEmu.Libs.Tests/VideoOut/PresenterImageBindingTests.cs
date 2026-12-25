@@ -1113,8 +1113,16 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         Assert.Equal(default(ComponentMapping), RequestOf(storageResource).View.Mapping);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(sampledResource, "View")).Handle);
         Assert.NotEqual(0UL, ((ImageView)GetFieldValue(storageResource, "View")).Handle);
-        Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), GetFieldValue(storageResource, "CachedImage"));
-        presenter.Run(() => presenter.InvokeMethod("ResetImageBindings"));
+        var image = (CachedImage)GetFieldValue(storageResource, "CachedImage");
+        Assert.NotSame(GetFieldValue(sampledResource, "CachedImage"), image);
+        presenter.Run(() =>
+        {
+            var bindings = Array.CreateInstance(TextureResourceType, 1);
+            bindings.SetValue(storageResource, 0);
+            presenter.InvokeMethod("TransitionStageTextures", bindings, null);
+            Assert.Empty(image.GetBarriers(ImageAccessState.GuestStorageAccess, PipelineStageFlags.ComputeShaderBit, null, guest: true).Barriers);
+            presenter.InvokeMethod("ResetImageBindings");
+        });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();
     }

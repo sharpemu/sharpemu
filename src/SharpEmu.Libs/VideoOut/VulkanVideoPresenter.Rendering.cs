@@ -1147,7 +1147,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 ref var imageBinding = ref BindingOf(image);
                 if (ImageDescription.IsEmptyRange(image.Description.Data))
                 {
-                    TransitionImage(image, storage || imageBinding.ShaderWrite ? AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit : AccessFlags.ShaderReadBit, range, command);
+                    var writes = storage || imageBinding.ShaderWrite;
+                    TransitionImage(image, writes ? ImageAccessState.GuestStorageAccess : AccessFlags.ShaderReadBit, range, command, guest: writes);
                 }
                 else if (depthImage is not null && ReferenceEquals(image, depthImage))
                 {
