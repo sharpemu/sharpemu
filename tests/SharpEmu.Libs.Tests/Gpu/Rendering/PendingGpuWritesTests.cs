@@ -13,11 +13,9 @@ public sealed class PendingGpuWritesTests
     public void ATargetBatchRenewsLiveEntriesAndMarksSweptOnesAgain()
     {
         var pending = new PendingGpuWrites();
-        var batch = new PendingGpuWrites.PairTargets(pending);
-        batch.Marks.Add(new PendingMark(0x1000, 4, PendingWriteKind.Target));
-        batch.Marks.Add(new PendingMark(0x2000, 4, PendingWriteKind.Target));
-        batch.Publish(1);
-        batch.Publish(2);
+        PendingMark[] marks = [new(0x1000, 4, PendingWriteKind.Target), new(0x2000, 4, PendingWriteKind.Target)];
+        pending.MarkBatch(marks, 1);
+        pending.MarkBatch(marks, 2);
         pending.Release(1);
         Assert.True(pending.HasPending(0x1000, 4));
         Assert.True(pending.HasPending(0x2000, 4));
@@ -25,7 +23,7 @@ public sealed class PendingGpuWritesTests
         pending.Release(2);
         for (uint i = 0; i < 513; i++) pending.Mark(0x4000 + i * 4, 4, 2);
         Assert.False(pending.HasPending(0x1000, 4));
-        batch.Publish(3);
+        pending.MarkBatch(marks, 3);
         Assert.True(pending.HasPending(0x1000, 4));
         Assert.True(pending.HasPendingBetween(0x2000, 4, 2, 4));
     }

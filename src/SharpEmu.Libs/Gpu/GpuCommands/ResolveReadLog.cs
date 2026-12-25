@@ -50,6 +50,7 @@ public sealed class ResolveReadLog
     // The GPU-modified version of the buffer cache when the reads began.
     public long Version;
     public long Publications;
+    public long HostWrites;
 
     public void Add(ulong address, ReadOnlySpan<byte> bytes) => Add(address, bytes, clean: false);
 

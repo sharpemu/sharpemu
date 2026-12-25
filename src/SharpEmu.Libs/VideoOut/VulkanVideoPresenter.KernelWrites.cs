@@ -104,6 +104,141 @@ internal static partial class VulkanVideoPresenter
             return KernelWriteRefusal.None;
         }
 
+        private const int StoreComparePage = 4096;
+        private const int StoreComparePagesPerBatch = 64;
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storesCompared = new();
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storesUnchanged = new();
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storeBytesUnchanged = new();
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storeBytesWritten = new();
+
+        internal bool TryLandChangedStoreBytes(ulong address, ReadOnlySpan<byte> data)
+        {
+            var size = (ulong)data.Length;
+            if (size == 0 || size > ulong.MaxValue - address || _bufferCache.ImageCache is null || _bufferCache.MayHaveImageBytes(address, size) ||
+                (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) || _bufferCache.HasGpuDirtyBytes(address, size))
+            {
+                return false;
+            }
+
+            _storesCompared.Increment();
+            var written = 0;
+            for (var from = 0; from < data.Length;)
+            {
+                if (!TryCompareStorePages(address, data, from, out var changed, out var to))
+                {
+                    return false;
+                }
+
+                var runStart = -1;
+                var offset = from;
+                for (var page = 0; offset < to; page++)
+                {
+                    var end = StorePageEnd(address, data.Length, offset);
+                    var differs = (changed & (1UL << page)) != 0;
+                    if (differs && runStart < 0)
+                    {
+                        runStart = offset;
+                    }
+                    else if (!differs && runStart >= 0)
+                    {
+                        if (!_guestMemory.TryWrite(address + (ulong)runStart, data[runStart..offset]))
+                        {
+                            return false;
+                        }
+
+                        written += offset - runStart;
+                        runStart = -1;
+                    }
+
+                    offset = end;
+                }
+
+                if (runStart >= 0)
+                {
+                    if (!_guestMemory.TryWrite(address + (ulong)runStart, data[runStart..to]))
+                    {
+                        return false;
+                    }
+
+                    written += to - runStart;
+                }
+
+                from = to;
+            }
+
+            if (written == 0)
+            {
+                _storesUnchanged.Increment();
+            }
+
+            _storeBytesWritten.Add(written);
+            _storeBytesUnchanged.Add(data.Length - written);
+            return true;
+        }
+
+        private static int StorePageEnd(ulong address, int length, int offset)
+        {
+            var boundary = ((address + (ulong)offset) & ~(ulong)(StoreComparePage - 1)) + StoreComparePage;
+            return (int)Math.Min((ulong)length, boundary - address);
+        }
+
+        private unsafe bool TryCompareStorePages(ulong address, ReadOnlySpan<byte> data, int from, out ulong changed, out int to)
+        {
+            changed = 0;
+            to = from;
+            var backing = _guestBacking;
+            var lease = 0;
+            var aliased = backing is not null && backing.TryEnterBackingAliasAccess(out lease);
+            try
+            {
+                Span<byte> current = stackalloc byte[StoreComparePage];
+                for (var page = 0; page < StoreComparePagesPerBatch && to < data.Length; page++)
+                {
+                    var end = StorePageEnd(address, data.Length, to);
+                    var length = end - to;
+                    var pageAddress = address + (ulong)to;
+                    ReadOnlySpan<byte> bytes;
+                    if (aliased && backing!.TryResolveBackingAlias(pageAddress, (ulong)length, out var alias) && alias != 0)
+                    {
+                        bytes = new ReadOnlySpan<byte>((void*)alias, length);
+                    }
+                    else
+                    {
+                        if (aliased)
+                        {
+                            aliased = false;
+                            backing!.ExitBackingAliasAccess(lease);
+                        }
+
+                        if (!_guestMemory.TryRead(pageAddress, current[..length]))
+                        {
+                            return false;
+                        }
+
+                        bytes = current[..length];
+                    }
+
+                    if (!bytes.SequenceEqual(data.Slice(to, length)))
+                    {
+                        changed |= 1UL << page;
+                    }
+
+                    to = end;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (aliased)
+                {
+                    backing!.ExitBackingAliasAccess(lease);
+                }
+            }
+        }
+
+        internal bool LandStoreForTest(ulong address, byte[] data) => TryLandChangedStoreBytes(address, data);
+
         // On the render thread at the store's stream position: a store into GPU-dirty pages lands on both copies.
         internal bool TryApplyKernelWriteOverGpuBytes(ulong address, ReadOnlySpan<byte> data)
         {

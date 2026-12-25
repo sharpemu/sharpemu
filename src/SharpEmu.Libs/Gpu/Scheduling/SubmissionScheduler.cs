@@ -663,6 +663,12 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     {
         ThrowIfDeferredSubmitFailed();
         _timeline.RefreshCompletedTick();
+        RunKnownCompletedOperations();
+    }
+
+    public void RunKnownCompletedOperations()
+    {
+        ThrowIfDeferredSubmitFailed();
         for (;;)
         {
             bool onlyWakes;

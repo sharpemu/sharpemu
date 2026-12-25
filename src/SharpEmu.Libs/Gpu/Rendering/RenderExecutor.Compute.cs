@@ -353,6 +353,8 @@ public sealed partial class RenderExecutor
     }
 
     // Whether a direct dispatch runs no group (Dispatch records it skipped).
+    internal static bool UsesThreadDimensions(uint dispatchInitiator) => (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0;
+
     internal static bool IsEmptyDirectDispatch(ComputeStageRegisters compute, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ) =>
         IsEmptyDispatch(compute, (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0, groupsX, groupsY, groupsZ);
 
@@ -361,7 +363,7 @@ public sealed partial class RenderExecutor
     // returns null: the member rolls back to the command thread. On the render thread (serialOnly true) every case is
     // recorded as Dispatch records it, but a decoded word copy stays in the record instead of being posted.
     internal ResolvedDispatch? ResolveDeferredDispatch(ulong submitId, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ,
-        uint dispatchInitiator, ComputeProgram computeProgram, bool serialOnly)
+        uint dispatchInitiator, ComputeProgram computeProgram, bool serialOnly, ulong indirectArgumentsAddress = 0, bool gpuThreadCounts = false)
     {
         var record = _pool.RentDispatch();
         record.Debug = new DebugInformation(RecordedOperation.DispatchDirect, submitId, groupsX, groupsY, groupsZ, dispatchInitiator, compute.Address);
@@ -389,7 +391,7 @@ public sealed partial class RenderExecutor
                 record.GroupsX = groupsX;
                 record.GroupsY = groupsY;
                 record.GroupsZ = groupsZ;
-                record.IndirectArgumentsAddress = 0;
+                record.IndirectArgumentsAddress = indirectArgumentsAddress;
                 return record;
             }
 
@@ -415,21 +417,13 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
+        if (indirectArgumentsAddress == 0 &&
+            NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
         {
             return record;
         }
 
-        record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
-        record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
-        record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
-        record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
-                            record.ImageClear is not null || record.MaskedHtileClear is not null))
+        if (indirectArgumentsAddress == 0)
         {
             record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
             record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
@@ -438,6 +432,7 @@ public sealed partial class RenderExecutor
             record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.ConstantFill ??= BoundedFill(computeProgram);
             if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
                                 record.ImageClear is not null || record.MaskedHtileClear is not null))
@@ -447,8 +442,9 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0)
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && !gpuThreadCounts)
         {
+            indirectArgumentsAddress = 0;
             groupsX = GroupsFromThreads(groupsX, compute.ThreadsX);
             groupsY = GroupsFromThreads(groupsY, compute.ThreadsY);
             groupsZ = GroupsFromThreads(groupsZ, compute.ThreadsZ);
@@ -465,8 +461,8 @@ public sealed partial class RenderExecutor
         record.GroupsX = groupsX;
         record.GroupsY = groupsY;
         record.GroupsZ = groupsZ;
-        record.IndirectArgumentsAddress = 0;
-        record.GpuThreadCounts = false;
+        record.IndirectArgumentsAddress = indirectArgumentsAddress;
+        record.GpuThreadCounts = gpuThreadCounts;
         record.HasStorageWrites = hasStorageWrites;
         if (!serialOnly)
         {

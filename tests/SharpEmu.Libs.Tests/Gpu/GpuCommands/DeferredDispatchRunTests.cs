@@ -22,7 +22,11 @@ public sealed class DeferredDispatchRunTests
 
         public List<(DeferredIssueSite Site, ComputeStageRegisters Compute)> Issued { get; } = new();
 
+        public List<ulong> IndirectArguments { get; } = new();
+
         public int RewindTo { get; set; } = -1;
+
+        public int RefusedMember { get; set; } = -1;
 
         public int Barriers { get; private set; }
 
@@ -36,7 +40,7 @@ public sealed class DeferredDispatchRunTests
 
         public bool WouldDefer(ComputeStageRegisters compute, uint initiator) => false;
 
-        public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+        public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator, ulong indirectArgumentsAddress = 0)
         {
             if (_suppressed)
             {
@@ -44,6 +48,7 @@ public sealed class DeferredDispatchRunTests
             }
 
             Issued.Add((site, interpreter.TypedRegisters.Shader.Compute.Copy()));
+            IndirectArguments.Add(indirectArgumentsAddress);
             _open = true;
             return DeferredIssue.Issued;
         }
@@ -58,6 +63,24 @@ public sealed class DeferredDispatchRunTests
             }
 
             _open = false;
+            if (RefusedMember >= 0)
+            {
+                var (refusedSite, refusedCompute) = Issued[RefusedMember];
+                RefusedMember = -1;
+                _suppressed = true;
+                return new DeferredRewind
+                {
+                    Depth = refusedSite.Depth,
+                    CursorAddress = refusedSite.CursorAddress,
+                    Offset = refusedSite.PacketOffset,
+                    Compute = refusedCompute,
+                    RawUndoMark = refusedSite.RawUndoMark,
+                    UserDataMarker = refusedSite.UserDataMarker,
+                    DrawIndirectArgumentsBase = refusedSite.DrawIndirectArgumentsBase,
+                    DispatchIndirectArgumentsBase = refusedSite.DispatchIndirectArgumentsBase,
+                };
+            }
+
             if (RewindTo < 1)
             {
                 return null;
@@ -71,10 +94,12 @@ public sealed class DeferredDispatchRunTests
             {
                 Depth = site.Depth,
                 CursorAddress = site.CursorAddress,
-                Offset = site.PacketOffset + 5,
+                Offset = site.PacketOffset + site.PacketDwords,
                 Compute = compute,
                 RawUndoMark = site.RawUndoMark,
                 UserDataMarker = site.UserDataMarker,
+                DrawIndirectArgumentsBase = site.DrawIndirectArgumentsBase,
+                DispatchIndirectArgumentsBase = site.DispatchIndirectArgumentsBase,
             };
         }
 
@@ -90,6 +115,13 @@ public sealed class DeferredDispatchRunTests
     }
 
     private static uint[] UserData(uint value) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, ComputeUserData0, value);
+
+    private static uint[] DispatchBase(ulong address)
+    {
+        var packet = StreamRunner.Packet(PacketOpcode.SetBase, 1, StreamRunner.Low(address), StreamRunner.High(address));
+        packet[0] |= 2;
+        return packet;
+    }
 
     private static uint[] Dispatch(uint groups) => StreamRunner.Packet(PacketOpcode.DispatchDirect, groups, 1, 1, 0x41);
 
@@ -114,6 +146,31 @@ public sealed class DeferredDispatchRunTests
         Assert.Equal(0xCu, runner.Interpreter.Registers.Shader[ComputeUserData0]);
         Assert.Equal(0xCu, runner.Interpreter.TypedRegisters.Shader.Compute.UserScalars.ValueSpan(1)[0]);
         Assert.Equal(0x1234u, runner.Interpreter.Registers.Shader[PixelProgramLow]);
+        Assert.False(runs.Active);
+    }
+
+    [Fact]
+    public void AnIndirectDispatchJoinsTheRunAndARollbackRestoresItsArgumentsBase()
+    {
+        const ulong firstBase = StreamRunner.DataAddress;
+        const ulong secondBase = StreamRunner.DataAddress + 0x100;
+        var runner = new StreamRunner();
+        runner.Host.ResolvesIndirectDispatchOnGpu = true;
+        var runs = new FakeRuns(runner.Interpreter) { RefusedMember = 1 };
+        runner.Host.DispatchRuns = runs;
+
+        runner.Run(
+            DispatchBase(firstBase),
+            UserData(0xA), Dispatch(1),
+            StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x10, 0x41),
+            DispatchBase(secondBase),
+            UserData(0xB), Dispatch(2),
+            StreamRunner.Packet(PacketOpcode.SetShaderRegister, PixelProgramLow, 0x1234));
+
+        Assert.Equal(new ulong[] { 0, firstBase + 0x10, 0 }, runs.IndirectArguments);
+        Assert.Equal(firstBase, runs.Issued[1].Site.DispatchIndirectArgumentsBase);
+        Assert.Equal(new[] { $"dispatch 0 0 0 0 41 @{firstBase + 0x10:X}", "dispatch 0 2 1 1 41" }, runner.Host.Calls);
+        Assert.Equal(secondBase, runner.Interpreter.DispatchIndirectArgumentsBase);
         Assert.False(runs.Active);
     }
 

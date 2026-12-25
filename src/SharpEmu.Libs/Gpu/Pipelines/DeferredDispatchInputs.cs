@@ -19,6 +19,7 @@ internal sealed class DeferredDispatchInputs
     public uint GroupsY;
     public uint GroupsZ;
     public uint Initiator;
+    public ulong IndirectArgumentsAddress;
 
     public void Reset()
     {

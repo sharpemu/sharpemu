@@ -55,6 +55,31 @@ public sealed partial class ShortSliceTests
         });
     }
 
+    [Fact]
+    public void ASubmissionContextIsPostedWithTheFirstItemOfItsSlice()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            cutter.BindToPresenter();
+            var seen = new List<ulong>();
+            cutter.AsProducer(() =>
+            {
+                host.BeginSubmission(1, 17, null);
+                host.BeginSubmission(2, 18, null);
+                cutter.BetweenSegments(() => seen.Add(presenter.GetField<SubmissionContext>("_submissionContext").SubmissionId));
+            });
+
+            Assert.Equal(2, cutter.Run());
+            Assert.Equal([18UL], seen);
+        });
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -110,9 +135,12 @@ public sealed partial class ShortSliceTests
             cutter.Add(Dispatch(1, false));
             for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             cutter.Write(args, 7);
-            cutter.AsProducer(() => host.BeginSubmission(0, 16, null));
-            cutter.AsProducer(() => host.BeginSubmission(1, 17, null));
-            cutter.BetweenSegments(Observe);
+            cutter.AsProducer(() =>
+            {
+                host.BeginSubmission(0, 16, null);
+                host.BeginSubmission(1, 17, null);
+                cutter.BetweenSegments(Observe);
+            });
             for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             cutter.Add(Dispatch(5, refuseSecond));
             cutter.Write(args, 11);

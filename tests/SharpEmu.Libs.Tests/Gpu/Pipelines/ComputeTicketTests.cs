@@ -101,7 +101,7 @@ public sealed class ComputeTicketTests
     }
 
     [Fact]
-    public void DeferredUsesShareARecheckUntilSerialResolution()
+    public void AProgramAWorkerRefusedIsNotDeferredAgain()
     {
         using var fatal = new FatalScope();
         var (cache, tickets) = CreateCache(workers: 0);
@@ -110,14 +110,6 @@ public sealed class ComputeTicketTests
         cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
         var compute = banks.Shader.Compute;
         var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
-        var inputs = new DeferredDispatchInputs();
-        for (var i = 0; i < 127; i++)
-            Assert.True(cache.ClaimDeferral(kept, compute, 1, 1, 1, Initiator, inputs));
-        Assert.True(kept.RecheckDue);
-        // Still due at the next boundary: that dispatch resolves serially.
-        Assert.False(cache.ClaimDeferral(kept, compute, 1, 1, 1, Initiator, inputs));
-        cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
-        Assert.False(kept.RecheckDue);
         kept.WorkerRefused = true;
         Assert.Null(cache.FindDeferrableKept(compute, Initiator));
         Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));

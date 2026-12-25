@@ -1302,12 +1302,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             keptList.Add(kept);
         }
 
+        var resolvedEntry = program.Available && !program.Consumed && source is not null ? ShaderProgramCache.LastEntry : null;
+        VerifyDeferredRecheck(kept, source, systemRegisters, resolvedEntry);
         kept.Source = source;
         kept.RecheckDue = false;
         kept.SystemRegisters = systemRegisters;
         kept.Kernel = decoded is not null && program.Available && !program.Consumed ? KernelFor(decoded) : null;
         kept.Stores = kept.Kernel is null && decoded is not null && program.Available && !program.Consumed ? StoresFor(decoded) : null;
-        kept.Entry = program.Available && !program.Consumed && source is not null ? ShaderProgramCache.LastEntry : null;
+        kept.Entry = resolvedEntry;
         KeepComputeProgram(kept, program, compute, dimensionX, dimensionY, dimensionZ);
         return WithPrediction(program, kept.Kernel, kept.Stores, source, systemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
     }
@@ -1354,8 +1356,11 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return program;
     }
 
-    private static ShaderSource RebindSource(ShaderSource kept, ComputeStageRegisters compute) =>
-        kept with { UserData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute").ToArray() };
+    private static ShaderSource RebindSource(ShaderSource kept, ComputeStageRegisters compute)
+    {
+        var userData = UserData(compute.UserScalars, compute.UserScalarCount, probeWrittenRegisters: false, compute.Address, "compute");
+        return userData.SequenceEqual(kept.UserData) ? kept : kept with { UserData = userData.ToArray() };
+    }
 
     // The rebind of a kept program's entry for new user data and dimensions. It touches no kept state, so a ticket worker runs
     // it as well (reads recorded between BeginWorkerResolve and EndWorkerResolve).
@@ -1399,12 +1404,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
     // (as a ticket worker could), or null.
-    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator) =>
-        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true);
+    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false) =>
+        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true, gpuThreadCounts);
 
     // Tickets can supply the rebind of a predicted kernel. A deferred run must leave the kernel
     // prediction itself on the command thread.
-    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral)
+    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral, bool gpuThreadCounts = false)
     {
         if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
@@ -1415,19 +1420,22 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         KeptComputeProgram? kept = null;
         foreach (var candidate in keptList)
         {
-            if (candidate.Registrations == registrations && candidate.DispatchInitiator == dispatchInitiator && !candidate.GpuThreadCounts &&
-                SameComputeShape(candidate.Registers, compute))
+            if (candidate.Registrations == registrations && candidate.DispatchInitiator == dispatchInitiator &&
+                candidate.GpuThreadCounts == gpuThreadCounts && SameComputeShape(candidate.Registers, compute))
             {
                 kept = candidate;
                 break;
             }
         }
 
-        return kept is { Entry: { HasShaderCalls: false } entry, Source: not null } &&
-            (!forDeferral || (kept.Kernel is null && !kept.WorkerRefused)) &&
-            SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan)
-            ? kept
-            : null;
+        if (kept is not { Entry: { } entry, Source: not null } || entry.HasShaderCalls ||
+            (forDeferral && (kept.Kernel is not null || kept.WorkerRefused)) ||
+            !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
+        {
+            return null;
+        }
+
+        return kept;
     }
 
     internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
@@ -1474,16 +1482,23 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
     // deferral so that dispatch resolves on the command thread and runs the check.
     internal bool ClaimDeferral(KeptComputeProgram kept, ComputeStageRegisters compute, uint dimensionX, uint dimensionY, uint dimensionZ,
-        uint dispatchInitiator, DeferredDispatchInputs inputs)
+        uint dispatchInitiator, DeferredDispatchInputs inputs, ulong indirectArgumentsAddress = 0)
     {
         if ((kept.Rebinds + 1) % IdentityRecheckPeriod == 0)
         {
-            if (kept.RecheckDue)
+            if (DeferredRecheck == DeferredRecheckMode.Off)
+            {
+                if (kept.RecheckDue)
+                {
+                    return false;
+                }
+
+                kept.RecheckDue = true;
+            }
+            else if (!RecheckDeferredIdentity(kept, compute))
             {
                 return false;
             }
-
-            kept.RecheckDue = true;
         }
 
         kept.Rebinds++;
@@ -1496,11 +1511,79 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         inputs.GroupsY = dimensionY;
         inputs.GroupsZ = dimensionZ;
         inputs.Initiator = dispatchInitiator;
+        inputs.IndirectArgumentsAddress = indirectArgumentsAddress;
         compute.CopyTo(inputs.Compute);
         // Only a kept Program reads the last dispatch's user scalars and dimensions. The next
         // synchronous resolve refreshes them together in KeepComputeProgram.
         kept.Program = null;
         return true;
+    }
+
+    internal enum DeferredRecheckMode
+    {
+        Off,
+        On,
+        Verify,
+    }
+
+    internal static readonly DeferredRecheckMode DeferredRecheck = Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_RECHECK") switch
+    {
+        "0" => DeferredRecheckMode.Off,
+        "verify" => DeferredRecheckMode.Verify,
+        _ => DeferredRecheckMode.On,
+    };
+
+    private static readonly SharpEmu.Logging.SharpEmuLogger RecheckLog = SharpEmu.Logging.SharpEmuLog.For("Perf");
+    private static long _deferredRechecks;
+    private static long _deferredRecheckChanges;
+    private static long _deferredRecheckDifferences;
+
+    private bool RecheckDeferredIdentity(KeptComputeProgram kept, ComputeStageRegisters compute)
+    {
+        if (kept.RecheckDue)
+        {
+            return false;
+        }
+
+        _deferredRechecks++;
+        var header = _registry.RequireEntry(compute.Address, "compute");
+        var holds = kept.Source is { } source && EqualityComparer<RegisteredShader>.Default.Equals(header.Shader, source.Registered) &&
+            IdentityOf(header, compute.Address, "compute") == source.Hash;
+        if (holds && DeferredRecheck == DeferredRecheckMode.On)
+        {
+            return true;
+        }
+
+        if (!holds)
+        {
+            _deferredRecheckChanges++;
+        }
+
+        kept.Rebinds++;
+        kept.RecheckDue = true;
+        kept.VerifiedEntry = holds ? kept.Entry : null;
+        kept.VerifiedSource = holds ? kept.Source : null;
+        return false;
+    }
+
+    private static void VerifyDeferredRecheck(KeptComputeProgram kept, ShaderSource? source, Gen5ComputeSystemRegisters systemRegisters, ProgramSourceEntry? entry)
+    {
+        if (kept.VerifiedSource is not { } verified)
+        {
+            return;
+        }
+
+        var sameSource = source is not null && SameSourceButUserData(verified, source);
+        var sameEntry = ReferenceEquals(kept.VerifiedEntry, entry);
+        var sameRegisters = kept.SystemRegisters == systemRegisters;
+        if (!(sameSource && sameEntry && sameRegisters) && Interlocked.Increment(ref _deferredRecheckDifferences) <= 8)
+        {
+            RecheckLog.Warn(FormattableString.Invariant($"[PERF][RECHECK] a rechecked compute program resolved differently: hash=0x{verified.Hash:X16} ") +
+                FormattableString.Invariant($"source={sameSource} entry={sameEntry} registers={sameRegisters}"));
+        }
+
+        kept.VerifiedSource = null;
+        kept.VerifiedEntry = null;
     }
 
     // A deferred member's rebind: on a worker between BeginWorkerResolve and EndWorkerResolve, or on the render thread.
@@ -1516,9 +1599,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ReferenceEquals(ticket.Kept, kept) && ReferenceEquals(ticket.Entry, kept.Entry) && ticket.Registrations == ShaderHeaderRegistry.Registrations &&
         ticket.Initiator == dispatchInitiator && ticket.GroupsX == dimensionX && ticket.GroupsY == dimensionY && ticket.GroupsZ == dimensionZ &&
         ticket.GpuThreadCounts == kept.GpuThreadCounts && ticket.SystemRegisters == kept.SystemRegisters &&
-        kept.Source is { } source && ticket.BaseSource is { } baseSource &&
-        baseSource.Registered == source.Registered && baseSource.Hash == source.Hash && baseSource.UserDataBase == source.UserDataBase && baseSource.Stage == source.Stage &&
+        kept.Source is { } source && ticket.BaseSource is { } baseSource && SameSourceButUserData(baseSource, source) &&
         SameComputeShape(ticket.Compute, compute) && SameUserScalars(ticket.Compute.UserScalars, compute.UserScalars, compute.UserScalarCount);
+
+    private static bool SameSourceButUserData(ShaderSource left, ShaderSource right) =>
+        ReferenceEquals(left, right) ||
+        (EqualityComparer<RegisteredShader>.Default.Equals(left.Registered, right.Registered) && left.Hash == right.Hash &&
+            left.UserDataBase == right.UserDataBase && left.Stage == right.Stage);
 
     private ComputeProgram TakeComputeTicket(ComputeTickets tickets, ComputeTickets.Ticket ticket, KeptComputeProgram kept, ProgramSourceEntry entry,
         ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ, bool indirect)
@@ -2233,6 +2320,8 @@ internal sealed class KeptComputeProgram
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.
     public bool RecheckDue;
+    public ProgramSourceEntry? VerifiedEntry;
+    public ShaderSource? VerifiedSource;
     public volatile bool WorkerRefused;
     public long Registrations;
     public uint DispatchInitiator;

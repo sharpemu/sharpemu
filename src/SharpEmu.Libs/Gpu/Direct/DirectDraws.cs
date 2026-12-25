@@ -370,7 +370,7 @@ internal static unsafe class DirectDraws
         variant.Template.CopyFrom(record);
         variant.Template.IndirectOffsets = null;
         var marks = new List<PendingMark>();
-        executor.CollectDrawTargets(record, marks);
+        RenderExecutor.CollectDrawTargets(record, marks);
         variant.TargetMarks = [.. marks];
         variant.TargetSpans = [.. marks.Select(static mark => new GuestSpan(mark.Address, mark.Size))];
         var digest = new DirectDigest(default);

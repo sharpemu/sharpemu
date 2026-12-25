@@ -630,15 +630,25 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 1, skipped.Total);
 
+            var hostWrites = harness.Cache.HostWrites.Ordinal;
             requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
+            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 2, skipped.Total);
 
             requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)(harness.Cache.GpuModifiedVersion - 1));
+            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(before + 2, skipped.Total);
+
+            harness.Cache.HostWrites.Note(address + 0x100, 4);
+            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
+            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 2, skipped.Total);
 
             requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
+            requestsType.GetField("ReadHostWrites")!.SetValue(requests, harness.Cache.HostWrites.Ordinal);
             requestsType.GetField("MixedReadsVersions")!.SetValue(requests, true);
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 2, skipped.Total);

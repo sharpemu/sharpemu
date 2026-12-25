@@ -116,7 +116,7 @@ public sealed class ComputeTickets : IDisposable
     private readonly Action<ResolveReadLog> _beginWorker;
     private readonly Action _endWorker;
     private readonly Func<ResolveReadLog, bool> _validate;
-    private readonly BlockingCollection<Ticket>? _queue;
+    private readonly Scheduling.WorkQueue<Ticket>? _queue;
     private readonly List<Ticket>? _manual;
     private readonly Thread[] _threads;
     private readonly Queue<Ticket> _lead = new();
@@ -152,7 +152,7 @@ public sealed class ComputeTickets : IDisposable
         _threads = [];
         if (workers > 0)
         {
-            _queue = new BlockingCollection<Ticket>();
+            _queue = new Scheduling.WorkQueue<Ticket>();
             _threads = new Thread[workers];
             for (var index = 0; index < workers; index++)
             {

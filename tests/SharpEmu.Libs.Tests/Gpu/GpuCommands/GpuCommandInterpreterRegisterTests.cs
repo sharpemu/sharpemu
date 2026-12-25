@@ -216,6 +216,43 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
+    public void NativeTables_StampTheirGroupsOnce()
+    {
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        runner.Host.WriteWords(Table, Pairs((0x8E, 0xF), (0x8E, 0x3)));
+        var before = banks.Stamp(RegisterStamp.ColorTargets);
+        var untouched = banks.Stamp(RegisterStamp.DepthTargets);
+
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 2));
+
+        Assert.Equal(0x3u, banks.Context.RenderTargetMask);
+        Assert.True(banks.Stamp(RegisterStamp.ColorTargets) > before);
+        Assert.Equal(untouched, banks.Stamp(RegisterStamp.DepthTargets));
+    }
+
+    [Fact]
+    public void NativeTables_SkipContextEntriesThatRepeatTheirValue()
+    {
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        runner.Host.WriteWords(Table, Pairs((0x8E, 0xF)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        var stamp = banks.Stamp(RegisterStamp.ColorTargets);
+        var snapshot = banks.Snapshot();
+
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+
+        Assert.Equal(stamp, banks.Stamp(RegisterStamp.ColorTargets));
+        Assert.Same(snapshot.Context, banks.Context);
+        runner.Host.WriteWords(Table, Pairs((0x8E, 0x3)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 1));
+        Assert.True(banks.Stamp(RegisterStamp.ColorTargets) > stamp);
+        Assert.Equal(0x3u, banks.Context.RenderTargetMask);
+        Assert.Equal(0xFu, snapshot.Context.RenderTargetMask);
+    }
+
+    [Fact]
     public void NativeTables_ApplyPairsWithSkipsAndBounds()
     {
         var runner = new StreamRunner();

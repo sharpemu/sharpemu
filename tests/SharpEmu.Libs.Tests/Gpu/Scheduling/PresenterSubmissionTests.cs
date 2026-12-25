@@ -699,6 +699,52 @@ public sealed class PresenterSubmissionTests
         Assert.NotSame(standalone, Next(0));
     }
 
+    [Fact]
+    public void CollectingCompletedSubmissionsReadsTheTimelineOnce()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        Set(presenter, "_commandStream", new CommandStreamQueue((ICommandStreamHost)presenter));
+        foreach (var name in new[]
+        {
+            "_batchResources", "_batchRetireBuffers",
+            "_pendingGuestSubmissions",
+            "_deferredGuestImageVersionDestroys",
+        })
+        {
+            var field = PresenterType.GetField(name, InstanceMembers)!;
+            field.SetValue(presenter, Activator.CreateInstance(field.FieldType, nonPublic: true));
+        }
+
+        Set(presenter, "_batchOpen", true);
+        Set(presenter, "_activeGuestQueue", new VulkanGuestQueueIdentity("test.queue", 7));
+        ((IList)Get(presenter, "_batchResources")).Add(NewNested("SubmissionUploadResources"));
+
+        var device = new FakeTickDevice();
+        using var scheduler = new SubmissionScheduler(
+            device,
+            (IRenderingState)presenter,
+            PresenterType.GetMethod("PrepareGuestSubmission", InstanceMembers)!.CreateDelegate<Action<SubmitBundle>>(presenter),
+            PresenterType.GetMethod("CompleteGuestSubmission", InstanceMembers)!.CreateDelegate<Action<ulong>>(presenter));
+        Set(presenter, "_scheduler", scheduler);
+        scheduler.Begin(new SubmissionContext { QueueName = "test.queue", SubmissionId = 7 });
+        Invoke(presenter, "FlushBatchedGuestCommands");
+
+        var reads = TimelineReads(device);
+        Invoke(presenter, "CollectCompletedGuestSubmissions", false);
+        Assert.Equal(reads + 1, TimelineReads(device));
+        Assert.Single(((IEnumerable)Get(presenter, "_pendingGuestSubmissions")).Cast<object>());
+
+        device.Complete(1);
+        device.CompleteOnSubmit = true;
+        reads = TimelineReads(device);
+        Invoke(presenter, "CollectCompletedGuestSubmissions", false);
+        Assert.Equal(reads + 1, TimelineReads(device));
+        Assert.Empty((IEnumerable)Get(presenter, "_pendingGuestSubmissions"));
+        Assert.Equal(1UL, Get(presenter, "_completedTimeline"));
+    }
+
+    private static int TimelineReads(FakeTickDevice device) => device.Log.Count(entry => entry == "read");
+
     private static object NewNested(string name) =>
         Activator.CreateInstance(typeof(VulkanVideoPresenter).GetNestedType(name, BindingFlags.NonPublic)!, nonPublic: true)!;
 

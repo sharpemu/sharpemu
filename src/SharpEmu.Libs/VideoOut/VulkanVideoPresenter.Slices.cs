@@ -392,6 +392,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public RecordedBufferReadPlan? BufferReadPlan;
         public long? ReadsVersion;
         public long ReadPublications;
+        public long ReadHostWrites;
         public long ReadFrontendVersion;
         public bool MixedReadsVersions;
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorUses = new();
@@ -483,6 +484,7 @@ internal static unsafe partial class VulkanVideoPresenter
             BufferReadPlan?.Clear();
             ReadsVersion = null;
             ReadPublications = 0;
+            ReadHostWrites = 0;
             ReadFrontendVersion = 0;
             MixedReadsVersions = false;
             NativeColorUses.Clear();
@@ -1222,6 +1224,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (!requests.MixedReadsVersions && (requests.ReadsVersion is not { } version ||
                 (version == _bufferCache.GpuModifiedVersion && requests.ReadPublications == _guestPublications.Ordinal &&
+                 requests.ReadHostWrites == _bufferCache.HostWrites.Ordinal &&
                  requests.ReadFrontendVersion == _translation.KnownFrontendImageVersion)))
             {
                 _validateDeferredSkipped.Increment();
@@ -1927,9 +1930,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 requests.ReadsVersion = reads.Version;
                 requests.ReadPublications = reads.Publications;
+                requests.ReadHostWrites = reads.HostWrites;
                 requests.ReadFrontendVersion = frontendVersion;
             }
-            else if (version != reads.Version || requests.ReadPublications != reads.Publications ||
+            else if (version != reads.Version || requests.ReadPublications != reads.Publications || requests.ReadHostWrites != reads.HostWrites ||
                      requests.ReadFrontendVersion != frontendVersion)
             {
                 requests.MixedReadsVersions = true;
