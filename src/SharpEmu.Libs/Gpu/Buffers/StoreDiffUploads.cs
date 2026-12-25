@@ -314,7 +314,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
+    // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload. A whole page
+    // gets a shadow, so that its next upload spares what a shader has stored there since.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
         if (Volatile.Read(ref _trackedCount) == 0 || bytes.IsEmpty)
@@ -323,16 +324,18 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         var end = address + (ulong)bytes.Length;
         lock (_lock)
         {
-            if (_shadows.Count == 0)
-                return;
-
             for (var page = address & ~PageMask; page < end; page += PageBytes)
             {
-                if (!_shadows.TryGetValue(page, out var shadow))
-                    continue;
-
                 var from = Math.Max(address, page);
                 var to = Math.Min(end, page + PageBytes);
+                if (!_shadows.TryGetValue(page, out var shadow))
+                {
+                    if (to - from < PageBytes || _shadows.Count >= MaxShadows || !_tracked.Contains(page))
+                        continue;
+
+                    _shadows.Add(page, shadow = ArrayPool<byte>.Shared.Rent(PageBytes));
+                }
+
                 bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.AsSpan((int)(from - page)));
             }
         }

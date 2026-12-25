@@ -64,9 +64,11 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     // A page reported as stored keeps the shader's bytes through a later upload: only the dword the CPU changed
-    // reaches the buffer.
-    [Fact]
-    public void AnUploadOfAReportedPageSendsOnlyTheCpuChange()
+    // reaches the buffer, whether the page was uploaded or read back before.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUploadOfAReportedPageSendsOnlyTheCpuChange(bool readBack)
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
@@ -75,13 +77,15 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
         // The CPU wrote the page, then the report arrives: the page stays with the CPU and is tracked.
         harness.Write(address + 0x100, [1, 1, 1, 1]);
-        harness.Cache.InvalidateMemory(address + 0x100, 4);
+        if (!readBack) harness.Cache.InvalidateMemory(address + 0x100, 4);
         harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
         Assert.True(harness.Cache.TrackedPages >= 1);
 
-        // The first upload of the tracked page is whole and makes the shadow.
+        // The first upload of the tracked page is whole and makes the shadow. A page the CPU had not written is the shader's:
+        // the CPU reads it back, with the others of the report.
+        if (readBack) Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 4));
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
-        Assert.Equal(1, harness.Cache.ShadowPages);
+        Assert.Equal(readBack ? 4 : 1, harness.Cache.ShadowPages);
 
         // A shader stores into the buffer; the CPU changes another dword of the same page. The diff promises to send only
         // the 8-byte unit [0x100, 0x108) that holds the CPU's change (other changed units under 64 bytes away would join
