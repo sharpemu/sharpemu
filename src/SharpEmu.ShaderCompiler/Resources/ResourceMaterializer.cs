@@ -1696,7 +1696,7 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static BindlessHeapDescriptor HeapOf(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words)
+    internal static BindlessHeapDescriptor HeapOf(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words)
     {
         var view = plan.HeapRecordSources[index];
         return BindlessHeapDescriptor.FromWords(view.Sampler, words, view.Immediate, view.R128) with

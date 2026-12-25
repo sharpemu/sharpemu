@@ -99,7 +99,7 @@ public sealed unsafe class BindlessHeapDeviceTests
         return module.Build();
     }
 
-    private static bool CreateHeap(PresenterUnderTest presenter)
+    internal static bool CreateHeap(PresenterUnderTest presenter)
     {
         presenter.LoadRenderingCommands();
         presenter.SetField("_bindlessHeapSupported", true);

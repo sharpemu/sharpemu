@@ -119,6 +119,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         using var presenter = new PresenterUnderTest(_vulkan);
         presenter.LoadRenderingCommands();
         presenter.SetField("_supportsMeshShader", true);
+        presenter.SetField("_supportsPreciseOcclusion", true);
         var command = (IntPtr)(void*)_vulkan.Vk.GetDeviceProcAddr(_vulkan.Device, "vkCmdDrawMeshTasksEXT");
         Assert.NotEqual(IntPtr.Zero, command);
         presenter.SetField("_cmdDrawMeshTasks", command);
@@ -140,6 +141,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
+        banks.Context.DepthCountControl = 0x100;
         var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed, indexGroups);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
@@ -220,6 +222,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             if (culled) Assert.NotEqual(Red, BitConverter.ToUInt32(pixels, index * 4));
             else Assert.Equal(Red, BitConverter.ToUInt32(pixels, index * 4));
         });
+        // The draw, and the eight that a worker repeats.
+        var draws = indirect && (taskLaunched && indexed || gpuArguments) ? 9u : 1u;
+        Assert.Equal(culled ? 0 : draws * Size * Size, CountedSamples(presenter));
         harness.Shutdown();
     }
 
@@ -250,9 +255,9 @@ public sealed unsafe partial class RenderHostDeviceTests
         });
 
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false, GraphicsPrograms? programs = null) : IShaderPipelineProvider
     {
-        private GraphicsPrograms? _programs;
+        private GraphicsPrograms? _programs = programs;
 
         public bool MeshShadersSupported => true;
 
@@ -351,7 +356,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
 
         public GraphicsPrograms GetGraphicsPrograms(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping,
-            bool pixelActive, bool depthBound) => throw new InvalidOperationException("The test requires mesh programs.");
+            bool pixelActive, bool depthBound) => _programs is { MeshInput: null } vertex ? vertex : throw new InvalidOperationException("The test requires mesh programs.");
 
         public PipelineHandle CreateGraphicsPipeline(ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth,
             VertexInputInfo vertexInput, PixelInputInfo? pixelInput, ContextRegisters context, in RenderingState rendering,

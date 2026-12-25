@@ -1471,18 +1471,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             geometry.SharedVertexCapacity, geometry.SharedPrimitiveCapacity), out groups);
     }
 
+    internal static bool TryCountMeshGroups(MeshDrawConfiguration mesh, uint meshVertexCount, uint instanceCount, uint sharedGroupCount,
+        out uint groupCount, out uint instanceGroupCount)
+    {
+        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
+        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, instanceCount);
+        instanceGroupCount = (uint)(((ulong)instanceCount + instancesPerGroup - 1) / instancesPerGroup);
+        groupCount = sharedGroupCount != 0 ? sharedGroupCount
+            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
+        return groupCount <= mesh.Execution.MaxGroupCountX && instanceGroupCount <= mesh.Execution.MaxGroupCountY &&
+            (ulong)groupCount * instanceGroupCount <= mesh.Execution.MaxGroupTotalCount;
+    }
+
     private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount, uint sharedGroupCount)
     {
         ref readonly var draw = ref record.Draw;
         ref readonly var emission = ref record.Emission;
-        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
-        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, draw.InstanceCount);
-        var instanceGroupCount = (uint)(((ulong)draw.InstanceCount + instancesPerGroup - 1) / instancesPerGroup);
-        var groupCount = sharedGroupCount != 0 ? sharedGroupCount
-            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
-        var totalGroupCount = (ulong)groupCount * instanceGroupCount;
-        if (groupCount > mesh.Execution.MaxGroupCountX || instanceGroupCount > mesh.Execution.MaxGroupCountY ||
-            totalGroupCount > mesh.Execution.MaxGroupTotalCount)
+        if (!TryCountMeshGroups(mesh, meshVertexCount, draw.InstanceCount, sharedGroupCount, out var groupCount, out var instanceGroupCount))
         {
             // Left out, as the GPU preparation leaves out an indirect draw over the limits.
             var left = Interlocked.Increment(ref _meshDrawsOverLimits);
@@ -1490,7 +1495,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 Console.Error.WriteLine($"[GPU][WARN] A mesh draw over the device group limits was left out ({left} so far): " +
                     $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount} instance_groups={instanceGroupCount}/{mesh.Execution.MaxGroupCountY} " +
-                    $"total={totalGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
+                    $"total={(ulong)groupCount * instanceGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
                     $"hash=0x{(record.State.Programs.VertexInput.Stage.Program?.Hash ?? 0ul):X16}.");
             }
 

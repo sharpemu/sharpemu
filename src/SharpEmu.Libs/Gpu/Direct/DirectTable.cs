@@ -125,9 +125,11 @@ internal sealed unsafe class DirectTable
     internal readonly int DescriptorWords;
     internal readonly int TableWords;
     internal readonly int RangeCount;
+    internal readonly int HeapCount;
     internal readonly int UserDataWords;
 
     internal int RangeOffset => DescriptorWords + TableWords;
+    internal int HeapOffset => DescriptorWords - HeapCount * 4;
     internal int WordCount => DescriptorWords + TableWords + RangeCount * 2;
     internal int GroupCount => _groups.Length;
     internal int CopyCount => _copies.Length;
@@ -166,6 +168,7 @@ internal sealed unsafe class DirectTable
         DescriptorWords = SourceOffsets[^1];
         TableWords = builder.TableWords.Length;
         RangeCount = builder.RangeWords.Length / 2;
+        HeapCount = plan.HeapRecordSources.Count;
         var targets = new List<int>?[RegisterCount];
         void AddTarget(int register, int target) => (targets[register] ??= []).Add(target);
         for (var source = 0; source < builder.SourceWords.Length; source++)

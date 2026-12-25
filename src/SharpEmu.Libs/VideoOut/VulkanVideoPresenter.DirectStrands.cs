@@ -294,8 +294,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var tick = _scheduler.CurrentTick;
             var lead = batch.Draws[piece.Lead].Variant;
             if (lead.Recipe is not DirectRecipe leading || leading.Targets != piece.Targets || (piece.DepthWritten & ~leading.DepthWritten) != 0) return MissStrand(StrandMiss.Recipe);
-            var opening = !(_renderingActive && OpenDirectTargets() == piece.Targets && (piece.DepthWritten & ~_scopeDepthWrites) == 0);
+            // Secondary command buffers inherit the exact attachment count.
+            if (_renderingActive && _renderingState.ColorAttachmentCount != leading.Rendering.ColorAttachmentCount) EndRendering();
+            var opening = FindDirectTargets(leading, lead);
             if (opening && !TryAcquireDirectTargets(leading, lead)) return MissStrand(StrandMiss.Targets);
+            foreach (ref readonly var used in recipes)
+                if (!CoversTargets(leading, Unsafe.As<DirectRecipe>(used.Recipe))) return MissSplice(StrandMiss.Targets, lead, opening);
             var apart = opening && (uint)(piece.Lead - piece.First) >= (uint)piece.Draws;
             var validated = false;
             var passes = 0;
@@ -367,12 +371,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 else
                 {
                     var depthWrites = piece.SampledDepth != 0 ? piece.DepthWritten : _scopeDepthWrites | piece.DepthWritten;
-                    BeginRendering(in leading.Rendering);
+                    BeginRendering(in leading.CurrentRendering);
                     _scopeDepthWrites = depthWrites;
                 }
 
                 _directTargetsScope = _renderingScopesBegun;
-                _directTargets = piece.Targets;
+                _directTargets = leading.CurrentTargets;
                 RefreshDirectEpochs();
                 foreach (ref readonly var used in recipes) NoteDirectImages(Unsafe.As<DirectRecipe>(used.Recipe));
             }
@@ -516,7 +520,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _host = host;
                 _vk = host._vk;
                 _reader = host._scheduler.HandleReaders.Register();
-                host._directPush = (uint*)NativeMemory.AlignedAlloc(DirectStage.MaximumDataWords * sizeof(uint), 64);
+                host._directPush = (uint*)NativeMemory.AlignedAlloc(PushData.ByteSize, 64);
                 host._directArguments = (uint*)NativeMemory.AlignedAlloc(DirectArgumentRecords * IndirectArgumentGuard.SlotWords * sizeof(uint), 64);
                 var info = new CommandPoolCreateInfo
                 {
@@ -634,8 +638,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             private bool Covers(DirectRecipe scope, DirectRecipe recipe) =>
-                (recipe.DepthWritten & ~scope.DepthWritten) == 0 && (scope.Targets == recipe.Targets ||
-                    (_host._presenter._supportsUnusedAttachments && CoversTargets(_coverage, scope.Targets, in scope.Rendering, recipe) && !recipe.Samples(scope.ColorImages)));
+                (recipe.DepthWritten & ~scope.DepthWritten) == 0 && HoldsClears(scope, recipe) && (scope.Targets == recipe.Targets ||
+                    (_host._presenter._supportsUnusedAttachments && CoversTargets(_coverage, scope.Targets, in scope.Rendering, recipe.Targets, in recipe.Rendering) && !recipe.Samples(scope.ColorImages)));
+
+            // The targets are acquired for the lead, and only a draw that uses stencil loads its pending clear.
+            private static bool HoldsClears(DirectRecipe scope, DirectRecipe recipe) => !LoadsHtileStencil(in recipe.Depth) || LoadsHtileStencil(in scope.Depth);
 
             private bool CoversAll(DirectRecipe scope, int first, int end)
             {
@@ -709,14 +716,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (vertexBlock != null) WriteStage(recipe.Vertex, words, vertexBlock, index, pixel: false);
                 if (pixelBlock != null) WriteStage(recipe.Pixel!, words, pixelBlock, index, pixel: true);
                 Bind(recipe, vertexSet, pixelSet);
-                if (recipe.HasData)
+                if ((recipe.HasPush || recipe.HasData) && _host.TryBeginDirectData(recipe, in draw))
                 {
-                    _host.WriteDirectData(recipe, words, vertexTable, pixelTable, vertexData.Words, pixelData.Words);
-                    BindData(recipe, vertexSet, pixelSet, in vertexData, in pixelData);
+                    _host.FillDirectData(recipe.Vertex, words, vertexTable, vertexData.Words);
+                    if (recipe.Pixel is { } pixel) _host.FillDirectData(pixel, words, pixelTable, pixelData.Words);
+                    if (recipe.HasData) BindData(recipe, vertexSet, pixelSet, in vertexData, in pixelData);
+                    if (recipe.HasPush) _host.PushDirectData(_command, recipe);
                 }
 
                 if (recipe.VertexStreams != 0) BindStreams(recipe.VertexStreams);
-                if (recipe.HasPush) _host.PushDirectData(_command, recipe, words, vertexTable, pixelTable);
                 Emit(recipe, in draw, indices, firstIndex, records, guarded);
                 NoteDirectTextures(draw.Variant.State, words);
                 piece.Stores |= recipe.Stores;
@@ -894,9 +902,7 @@ internal static unsafe partial class VulkanVideoPresenter
             private bool TryOpenGuards(CommandBuffer command)
             {
                 // The words are bound as a storage buffer.
-                var alignment = (uint)_host._deviceInfo.MinStorageBufferOffsetAlignment;
-                _slabUsed = (_slabUsed + alignment - 1) & ~(alignment - 1);
-                if (!TryReserve((uint)IndirectGuardPipeline.BatchWordBytes, out var words, out var target)) return false;
+                if (!TryReserve((uint)IndirectGuardPipeline.BatchWordBytes, out var words, out var target, (uint)_host._deviceInfo.MinStorageBufferOffsetAlignment)) return false;
                 words[0] = 0;
                 var buffer = _record.Store.Slabs[_slab].Buffer;
                 _guardSlot = _host._presenter.GetOrCreateIndirectGuardPipeline().RecordBatch(command, buffer, target - buffer.DeviceAddress);
@@ -1134,7 +1140,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var entry = recipe.Entry;
-                var pipeline = entry.Pipeline;
+                var pipeline = recipe.Pipeline;
                 if (pipeline.Handle != _pipeline)
                 {
                     _vk.CmdBindPipeline(_command, PipelineBindPoint.Graphics, pipeline);

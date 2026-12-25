@@ -15,10 +15,9 @@ using ResourceSnapshot = SharpEmu.ShaderCompiler.Resources.ResourceSnapshot;
 
 namespace SharpEmu.Libs.Gpu.Direct;
 
-internal sealed class DirectStage(DirectTable table, ShaderStageResources source, int userDataWords, int wordOffset)
+internal sealed unsafe class DirectStage(DirectTable table, ShaderStageResources source, int userDataWords, int wordOffset)
 {
-    internal const int MaximumDataWords = 256;
-
+    private readonly ShaderResourcePlan _plan = source.Program!.Plan!;
     internal readonly DirectTable Table = table;
     internal readonly ulong ShaderBase = source.ShaderBase;
     internal readonly IShaderFrontend? Frontend = source.Program!.Frontend;
@@ -26,6 +25,7 @@ internal sealed class DirectStage(DirectTable table, ShaderStageResources source
     internal readonly ulong Hash = source.Program.Plan.Hash;
     internal readonly int UserDataWords = userDataWords;
     internal readonly int WordOffset = wordOffset;
+    internal readonly int RangeCount = source.Program.UsesDeviceAddresses ? table.RangeCount : 0;
     internal int UserDataOffset => WordOffset + Table.WordCount;
     internal int EndOffset => WordOffset + Table.WordCount + UserDataWords;
     private readonly int[] _sampledTextures = SampledTexturesOf(table, source.Program, wordOffset);
@@ -43,7 +43,7 @@ internal sealed class DirectStage(DirectTable table, ShaderStageResources source
         return textures.ToArray();
     }
 
-    internal unsafe void NoteSampledTextures(uint* words, MipStatistics statistics)
+    internal void NoteSampledTextures(uint* words, MipStatistics statistics)
     {
         foreach (var offset in _sampledTextures)
         {
@@ -52,6 +52,16 @@ internal sealed class DirectStage(DirectTable table, ShaderStageResources source
                 statistics.NoteSampled(texture[6]);
         }
     }
+
+    internal DeviceAddressRange RangeOf(int index, uint* words)
+    {
+        var range = _plan.DeviceAddressRanges[index];
+        words += Table.RangeOffset + index * 2;
+        return DeviceAddressRangePlanner.EvaluateRange(range, range.Plannable, words[0], words[1]);
+    }
+
+    internal BindlessHeapDescriptor HeapOf(int index, uint* words) =>
+        ResourceMaterializer.HeapOf(_plan, index, new ReadOnlySpan<uint>(words + Table.HeapOffset + index * 4, 4));
 }
 
 internal sealed class DirectState(DirectKey key, bool indirect)
@@ -292,8 +302,16 @@ internal static unsafe class DirectDraws
         table = lowered.Table;
         if (table is null) return lowered.Refusal;
         var resources = stage.Resources;
-        return resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount || resources.Samplers.Length != table.SamplerCount ||
+        return resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount || !HoldsSamplers(resources.Samplers, table.SamplerCount) ||
             resources.FlattenedResourceTable.Length != table.TableWords ? "shape" : null;
+    }
+
+    // Integer and comparison images can share a sampler through another slot of the same descriptor.
+    private static bool HoldsSamplers(uint[][] samplers, int count)
+    {
+        for (var index = count; index < samplers.Length; index++)
+            if (Array.IndexOf(samplers, samplers[index], 0, count) < 0) return false;
+        return samplers.Length >= count;
     }
 
     internal static int UserDataWordsOf(in ShaderStageResources stage, DirectTable table)
@@ -311,7 +329,10 @@ internal static unsafe class DirectDraws
         ref readonly var state = ref record.State;
         var programs = state.Programs;
         if (programs is not { Available: true }) return "programs";
-        if (programs.MeshInput is not null || programs.Tessellation is not null || programs.VertexInput.Tessellation is not null) return "geometry";
+        if (programs.Tessellation is not null || programs.VertexInput.Tessellation is not null) return "geometry";
+        // The user data of a fused mesh program starts with an address that no direct key holds.
+        if (programs.MeshInput is { } mesh && ((mesh.Geometry.TaskLaunched && !indirect) || record.Emission.Indexed ||
+            programs.VertexInput.Stage.Program?.Plan?.Graph.Program.IsFusedProgram == true)) return "geometry";
         if (programs.SolidClear is not null || record.Index.HostData is not null) return "adapted";
         var fetches = programs.VertexInput.FetchEmbedded;
         if (fetches ? !DirectVertexInput.Supports(programs.VertexInput) : programs.VertexInput.Buffers.Length != 0 || programs.VertexInput.Attributes.Length != 0) return "vertex_input";
@@ -328,26 +349,24 @@ internal static unsafe class DirectDraws
     private static string? RefusesStage(in ShaderStageResources stage)
     {
         if (stage.Program is not { Bindings: { } layout } program) return "program";
-        if (program.UsesDeviceAddresses) return "device_addresses";
         if (program.IsLinked || program.CallRecordCallees.Count != 0 || layout.CallArgumentCount != 0 || layout.CallTargetCount != 0) return "calls";
-        if (layout.UsesBindlessHeap || layout.HeapViewCount != 0) return "heap";
-        if (layout.UsesObjectId || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
+        if (program.WritesDeviceAddresses || (program.Frontend is not null && (program.UsesDeviceAddresses || layout.UsesBindlessHeap))) return "device_addresses";
+        if (layout.UsesBufferLengths || layout.UsesObjectId || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";
         if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)
         {
-            if (descriptor.Kind == DescriptorBindingKind.ShaderData)
-            {
-                if (layout.ShaderDataDwordCount > DirectStage.MaximumDataWords) return "data_size";
-                continue;
-            }
-
-            if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) == ShaderCompiler.Resources.ImageResourceClass.None && descriptor.Kind != DescriptorBindingKind.Samplers)
+            if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) == ShaderCompiler.Resources.ImageResourceClass.None &&
+                descriptor.Kind is not (DescriptorBindingKind.Samplers or DescriptorBindingKind.ShaderData) && (program.Frontend is not null || !IsExtendedBinding(descriptor.Kind)))
                 return "binding_" + descriptor.Kind;
         }
 
         return null;
     }
+
+    private static bool IsExtendedBinding(DescriptorBindingKind kind) =>
+        kind is DescriptorBindingKind.Buffers or DescriptorBindingKind.FlattenedResourceTable or DescriptorBindingKind.DeviceAddressPageTable or
+            DescriptorBindingKind.FaultBuffer or DescriptorBindingKind.DeviceAddressFallback;
 
     internal static void Complete(DirectCandidate candidate, ResolvedDraw? record, RenderExecutor executor)
     {
@@ -424,8 +443,13 @@ internal static unsafe class DirectDraws
         var resources = expected.Resources;
         words += stage.WordOffset;
         if (expected.ShaderBase != stage.ShaderBase || resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount ||
-            resources.Samplers.Length != table.SamplerCount || resources.FlattenedResourceTable.Length != table.TableWords ||
+            !HoldsSamplers(resources.Samplers, table.SamplerCount) || resources.FlattenedResourceTable.Length != table.TableWords ||
+            (stage.RangeCount != 0 && resources.DeviceAddressRanges.Length != stage.RangeCount) || resources.Heaps.Length != table.HeapCount ||
             resources.UserData.Length < stage.UserDataWords || UserDataWordsOf(expected, table) > stage.UserDataWords) return "shape";
+        for (var index = 0; index < stage.RangeCount; index++)
+            if (resources.DeviceAddressRanges[index] != stage.RangeOf(index, words)) return "range";
+        for (var index = 0; index < table.HeapCount; index++)
+            if (resources.Heaps[index] != stage.HeapOf(index, words)) return "heap";
         if (!resources.UserData.AsSpan(0, stage.UserDataWords).SequenceEqual(new ReadOnlySpan<uint>(words + table.WordCount, stage.UserDataWords))) return "user_data";
         if (!resources.FlattenedResourceTable.AsSpan().SequenceEqual(new ReadOnlySpan<uint>(words + table.DescriptorWords, table.TableWords))) return "flattened";
         var offsets = table.SourceOffsets;
@@ -499,6 +523,7 @@ internal static unsafe class DirectDraws
         {
             Vertex = programs.Vertex,
             Pixel = programs.Pixel,
+            MeshInput = programs.MeshInput,
             DisableBlending = programs.DisableBlending,
             DropUnwrittenColorTargets = programs.DropUnwrittenColorTargets,
         };
@@ -524,10 +549,16 @@ internal static unsafe class DirectDraws
                 ? ResourceSnapshot.MipStatisticsOf(words[at + 5], words[at + 6]) : ResourceSnapshot.NoMipStatistics;
         }
 
+        var ranges = stage.RangeCount == 0 ? [] : new DeviceAddressRange[stage.RangeCount];
+        for (var index = 0; index < ranges.Length; index++) ranges[index] = stage.RangeOf(index, words);
+        var heaps = table.HeapCount == 0 ? [] : new BindlessHeapDescriptor[table.HeapCount];
+        for (var index = 0; index < heaps.Length; index++) heaps[index] = stage.HeapOf(index, words);
         return template with
         {
             Resources = new ResourceSnapshot
             {
+                DeviceAddressRanges = ranges,
+                Heaps = heaps,
                 Buffers = buffers,
                 Images = template.Resources.Images,
                 Samplers = template.Resources.Samplers,

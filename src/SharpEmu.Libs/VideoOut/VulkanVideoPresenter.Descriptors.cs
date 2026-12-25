@@ -3140,7 +3140,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         push: false, writes[vertexWrites..writeIndex]);
                 }
 
-                if (_directCapture is not null && bindPoint == PipelineBindPoint.Graphics)
+                if (_directCapture is not null && bindPoint == PipelineBindPoint.Graphics && preparation.DepthStorageImages is null)
                 {
                     CaptureDirectRecipe(entry, stages, writes[..writeIndex], vertexWrites, pushData, hasPushData, replayPushStages);
                 }

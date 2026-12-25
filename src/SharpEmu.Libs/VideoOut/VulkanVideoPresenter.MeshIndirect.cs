@@ -41,24 +41,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 var (buffer, offset) = _worker
                     ? ObtainBufferForSlice(request.ArgumentsAddress, 16, isWritten: false, isTexelBuffer: false)
                     : _bufferCache.ObtainBuffer(request.ArgumentsAddress, 16, false);
-                if (buffer.HasDeviceAddress && TryBatch(request.ArgumentsAddress, 16, 1, open: true))
+                if (buffer.HasDeviceAddress && TryBatchMesh(in request, buffer.DeviceAddress + offset, out var command, out var parameters))
                 {
-                    var slot = _firstSlot + _batchCount;
-                    var input = buffer.DeviceAddress + offset;
-                    var words = BatchRecord(input);
-                    words[0] = SpirvIndirectGuard.KindMesh;
-                    words[1] = (uint)input;
-                    words[2] = (uint)slot * IndirectArgumentGuard.SlotWords;
-                    words[3] = request.Limits.MaxGroupCountX;
-                    words[4] = request.Limits.MaxGroupCountY;
-                    words[5] = request.Limits.MaxGroupTotalCount;
-                    words[6] = request.PointList ? 1u : 3u;
-                    words[7] = request.PrimitivesPerGroup;
-                    words[10] = request.PackInstances ? 1u : 0u;
-                    words[8] = (uint)(slot + IndirectGuardPipeline.BatchRecords) * IndirectArgumentGuard.SlotWords;
                     if (!_worker) _scheduler.QueueCompletionAction(new RetainedMeshInput(buffer, offset).Dispose);
-                    PublishBatch(1);
-                    return new BatchMeshDraw(this, _batchPipeline.ScratchSlot(slot), _batchPipeline.MeshParameters(slot));
+                    return new BatchMeshDraw(this, command, parameters);
                 }
             }
 
@@ -89,6 +75,29 @@ internal static unsafe partial class VulkanVideoPresenter
                 arguments.Dispose();
                 throw;
             }
+        }
+
+        private bool TryBatchMesh(in IndirectMeshDrawRequest request, ulong input, out BufferBinding command, out ulong parameters)
+        {
+            command = default;
+            parameters = 0;
+            if (!TryBatch(request.ArgumentsAddress, 16, 1, open: true)) return false;
+            var slot = _firstSlot + _batchCount;
+            var words = BatchRecord(input);
+            words[0] = SpirvIndirectGuard.KindMesh;
+            words[1] = (uint)input;
+            words[2] = (uint)slot * IndirectArgumentGuard.SlotWords;
+            words[3] = request.Limits.MaxGroupCountX;
+            words[4] = request.Limits.MaxGroupCountY;
+            words[5] = request.Limits.MaxGroupTotalCount;
+            words[6] = request.PointList ? 1u : 3u;
+            words[7] = request.PrimitivesPerGroup;
+            words[10] = request.PackInstances ? 1u : 0u;
+            words[8] = (uint)(slot + IndirectGuardPipeline.BatchRecords) * IndirectArgumentGuard.SlotWords;
+            command = _batchPipeline.ScratchSlot(slot);
+            parameters = _batchPipeline.MeshParameters(slot);
+            PublishBatch(1);
+            return true;
         }
 
         // The task stage converts the arguments (MeshTaskLaunch): it reads them by device address, or from the push words when

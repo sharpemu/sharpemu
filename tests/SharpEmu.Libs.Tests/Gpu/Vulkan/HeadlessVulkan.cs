@@ -55,6 +55,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsFillRectangle { get; private init; }
     public bool SupportsMeshShaders { get; private init; }
     public bool SupportsTaskShaders { get; private init; }
+    public bool SupportsSecondaryScopes { get; private init; }
     public bool CanRequireComputeSubgroup32 { get; private init; }
     public uint SubgroupSize
     {
@@ -439,6 +440,13 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
 
         var graphicsPipelineLibrary = (bool)graphicsPipelineLibraryFeatures.GraphicsPipelineLibrary;
+        const string maintenance7Extension = "VK_KHR_maintenance7";
+        var maintenance7Features = new PhysicalDeviceMaintenance7FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance7FeaturesKhr };
+        if (HasDeviceExtensions(vk, physical, [maintenance7Extension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maintenance7Features };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
 
         var vulkan13Features = new PhysicalDeviceVulkan13Features
         {
@@ -680,6 +688,12 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             extensionNames.Add(GpuResidency.PriorityExtension);
             extensionNames.Add(GpuResidency.PageableExtension);
         }
+        if (maintenance7Features.Maintenance7)
+        {
+            maintenance7Features.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &maintenance7Features;
+            extensionNames.Add(maintenance7Extension);
+        }
         var binary = new PhysicalDevicePipelineBinaryFeaturesKHR { SType = StructureType.PhysicalDevicePipelineBinaryFeaturesKhr };
         var maintenance = new PhysicalDeviceMaintenance5FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance5FeaturesKhr, PNext = &binary };
         if (pipelineBinaries)
@@ -734,6 +748,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsFillRectangle = fillRectangle,
             SupportsMeshShaders = meshShaders,
             SupportsTaskShaders = taskShaders,
+            SupportsSecondaryScopes = maintenance7Features.Maintenance7,
             CanRequireComputeSubgroup32 = computeSubgroup32,
             SupportsImageInt64Atomics = imageAtomicInt64,
             SupportsBufferInt64Atomics = bufferInt64Atomics,
