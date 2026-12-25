@@ -364,6 +364,17 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("outside a waterfall loop");
     }
 
+    [Fact]
+    public void ReadFirstLaneOfAnAccumulatedLaneValue_IsRefused()
+    {
+        Lane();
+        Add(Vop2(0, "VFmacF32", 2, Operand(2), Operand(3)));
+        Add(ReadFirstLane(0, 21, 2));
+        Add(MoveVectorFromScalar(0, 4, 21));
+
+        AssertRefused("outside a waterfall loop");
+    }
+
     private Gen5CooperativeHalvesPlan? Cooperate(bool launchesEveryLane = true)
     {
         Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));

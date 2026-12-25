@@ -711,7 +711,7 @@ public static class Gen5WaveLaneLocalAnalysis
     }
 
     private static bool Accumulates(string opcode) =>
-        opcode.Contains("Mac", StringComparison.Ordinal) ||
+        opcode.Contains("Mac", StringComparison.OrdinalIgnoreCase) ||
         opcode.StartsWith("VDot2c", StringComparison.Ordinal) ||
         opcode.StartsWith("VDot4c", StringComparison.Ordinal) ||
         opcode.StartsWith("VDot8c", StringComparison.Ordinal);
