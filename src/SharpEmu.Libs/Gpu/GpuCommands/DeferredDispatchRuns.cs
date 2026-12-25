@@ -35,9 +35,15 @@ public interface IDeferredDispatchRuns
     // after it.
     bool StopsTicketScan { get; }
 
-    // Whether a dispatch with these registers could be issued to a run (the compute ticket scan's test).
-    bool WouldDefer(ComputeStageRegisters compute, uint initiator);
+    DeferredChain Chain { get; }
+
+    // The chain after a dispatch with these registers and this kept program (the compute ticket scan's prediction).
+    DeferredChain Extend(DeferredChain chain, object? program, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator);
+
+    DeferredChain ExtendIndirect(DeferredChain chain, object? program);
 }
+
+public readonly record struct DeferredChain(object? Program, int Length, bool OpensRun);
 
 public enum DeferredIssue
 {

@@ -227,7 +227,14 @@ public sealed class ComputeTickets : IDisposable
     internal Action<ulong, ComputeStageRegisters, uint, uint, uint, uint>? RequestObserver { get; set; }
 
     // A dispatch the scan predicted: copied registers, then a worker rebinds it if a kept program matches.
-    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator) =>
+        Request(owner, address, compute, groupsX, groupsY, groupsZ, initiator, FindProgram(compute, initiator));
+
+    internal KeptComputeProgram? FindProgram(ComputeStageRegisters compute, uint initiator, bool gpuThreadCounts = false) =>
+        _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false, gpuThreadCounts);
+
+    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator,
+        KeptComputeProgram? kept)
     {
         if (RequestObserver is { } observer)
         {
@@ -237,13 +244,7 @@ public sealed class ComputeTickets : IDisposable
             }
             observer(address, compute, groupsX, groupsY, groupsZ, initiator);
         }
-        if (_lead.Count >= MaxLead)
-        {
-            return;
-        }
-
-        var kept = _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false);
-        if (kept is null)
+        if (_lead.Count >= MaxLead || kept is null)
         {
             return;
         }

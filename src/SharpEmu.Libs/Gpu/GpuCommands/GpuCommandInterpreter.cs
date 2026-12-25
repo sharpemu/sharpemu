@@ -512,8 +512,7 @@ public sealed partial class GpuCommandInterpreter
 
             // Any packet but a run packet closes an open run first, and breaks the chain of same-program dispatches that
             // opens one.
-            if (_runs is { } runs && (!IsRunPacket(header, payload) || (_indirectArguments.HasReads &&
-                opcode == PacketOpcode.EventWrite && (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10)))
+            if (_runs is { } runs && EndsRunChain(header, payload, _indirectArguments.HasReads))
             {
                 runs.BreakChain();
                 if (runs.Active && CloseRun(execution))
@@ -667,6 +666,10 @@ public sealed partial class GpuCommandInterpreter
             Diagnostics.PacketHandlerTally.Note(packet.Opcode, header, Stopwatch.GetTimestamp() - started - (Diagnostics.PacketHandlerTally.WaitedTicks - waited));
         return consumed;
     }
+
+    private static bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
+        !IsRunPacket(header, payload) || (argumentsHeld && PacketHeader.Opcode(header) == PacketOpcode.EventWrite &&
+            (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10);
 
     // The packets a deferred dispatch run may hold: shader register writes in the compute range only (a rollback restores
     // the compute registers), shader register tables (an entry outside the compute range closes the run first), the events
