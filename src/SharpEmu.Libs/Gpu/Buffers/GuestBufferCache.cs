@@ -292,6 +292,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return _tracker.InvalidateRegion(address, size, out _);
     }
 
+    // For bytes that the buffer holds, too, or takes in the same step of the queue.
+    private bool TryWriteBacking(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        if (!_backing.TryWriteBacking(address, bytes)) return false;
+        _storeDiff.NoteDownloaded(address, bytes);
+        return true;
+    }
+
     // A managed write has landed: pages an upload cleaned between MarkCpuWrite and the write turn
     // CPU-dirty again. GPU-dirty pages stay as they are, since a download now would replace the new bytes.
     void IGuestBufferStore.MarkCpuWriteLanded(ulong address, ulong size)
@@ -1066,7 +1074,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 continue;
             }
 
-            WriteDataBuffer(buffer, begin, data.Slice((int)(begin - guestAddress), (int)(rangeEnd - begin)));
+            var bytes = data.Slice((int)(begin - guestAddress), (int)(rangeEnd - begin));
+            WriteDataBuffer(buffer, begin, bytes);
+            _storeDiff.NoteDownloaded(begin, bytes);
             TouchBuffer(bufferIdentifier);
         }
     }
@@ -1290,6 +1300,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 if (_backing.TryResolveBackingAlias(guestAddress, size, out var target))
                 {
                     new Span<uint>((void*)target, (int)size / sizeof(uint)).Fill(value);
+                    _storeDiff.NoteDownloaded(guestAddress, new ReadOnlySpan<byte>((void*)target, (int)size));
                     return true;
                 }
             }
@@ -1306,7 +1317,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             while (written < size)
             {
                 var chunk = (int)Math.Min(size - written, (ulong)bytes.Length);
-                if (!_backing.TryWriteBacking(guestAddress + written, bytes[..chunk]))
+                if (!TryWriteBacking(guestAddress + written, bytes[..chunk]))
                 {
                     return false;
                 }
@@ -1497,12 +1508,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             for (ulong offset = 0; offset < size;)
             {
                 var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
-                if (!_backing.TryReadBacking(source + offset, bytes) || !_backing.TryWriteBacking(destination + offset, bytes))
+                if (!_backing.TryReadBacking(source + offset, bytes) || !TryWriteBacking(destination + offset, bytes))
                 {
                     return false;
                 }
 
-                _storeDiff.NoteDownloaded(destination + offset, bytes);
                 offset += (ulong)bytes.Length;
             }
 
@@ -3593,13 +3603,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 foreach (var span in owned[index])
                 {
                     var part = bytes.Slice((int)(span.Address - copies[index].Address), (int)span.Size);
-                    if (!_backing.TryWriteBacking(span.Address, part))
+                    if (!TryWriteBacking(span.Address, part))
                     {
                         throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{span.Address:X16} size=0x{span.Size:X16}");
                     }
-
-                    BumpGpuModifiedVersion(copies[index].Address, copies[index].Size);
-                    _storeDiff.NoteDownloaded(span.Address, part);
                 }
             });
             var landed = owned.SelectMany(static spans => spans).ToList();
@@ -4037,7 +4044,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 !_gpuModifiedRanges.Contains(address, size))
                 return;
 
-            if (!_backing.TryWriteBacking(address, MemoryMarshal.AsBytes(payload.AsSpan())))
+            if (!TryWriteBacking(address, MemoryMarshal.AsBytes(payload.AsSpan())))
             {
                 Interlocked.Increment(ref _reportedKnownUnbacked);
                 return;
@@ -4076,7 +4083,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true);
         WriteDataBuffer(destination, guestAddress, data);
-        if (!_backing.TryWriteBacking(guestAddress, data))
+        if (!TryWriteBacking(guestAddress, data))
         {
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{size:X16}");
         }
@@ -4396,12 +4403,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (ReferenceEquals(FindOwner(address, size), buffer) && _gpuModifiedRanges.Contains(address, size) &&
             buffer.LastGpuWriteTickIn(buffer.Offset(address), size) == writer)
         {
-            if (!_backing.TryWriteBacking(address, bytes))
+            if (!TryWriteBacking(address, bytes))
             {
                 throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{address:X16} size=0x{size:X16}");
             }
 
-            _storeDiff.NoteDownloaded(address, bytes);
             using (WriteGpuModified())
                 _gpuModifiedRanges.Remove(address, size);
             BumpGpuModifiedVersion(address, size);

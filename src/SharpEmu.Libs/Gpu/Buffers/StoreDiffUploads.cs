@@ -45,10 +45,13 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    private bool IsUntracked(ulong address, ulong size) =>
+        size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address >= Volatile.Read(ref _trackedMax) + PageBytes;
+
     // Whether a shader stored to a page of the range through a device address (Track; a page stays tracked).
     internal bool AnyTracked(ulong address, ulong size)
     {
-        if (size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address >= Volatile.Read(ref _trackedMax) + PageBytes)
+        if (IsUntracked(address, size))
             return false;
         lock (_lock)
         {
@@ -314,11 +317,12 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload. A whole page
-    // gets a shadow, so that its next upload spares what a shader has stored there since.
+    // Guest memory just received bytes that the buffer holds, too, downloaded or written by the queue: they are what the CPU sees
+    // now, not a CPU change to upload, and the CPU writing back what they replaced is one. A whole page gets a shadow, so that its
+    // next upload spares what a shader has stored there since.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
-        if (Volatile.Read(ref _trackedCount) == 0 || bytes.IsEmpty)
+        if (IsUntracked(address, (ulong)bytes.Length))
             return;
 
         var end = address + (ulong)bytes.Length;

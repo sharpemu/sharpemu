@@ -283,6 +283,45 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The queue writes a value into both copies of a reported page, and the CPU puts the old one back: a label or counter it resets.
+    [Theory]
+    [InlineData("store")]
+    [InlineData("store over GPU bytes")]
+    [InlineData("fill")]
+    [InlineData("fill of metadata")]
+    public void TheOldValueReachesTheBufferAgainAfterAWriteOfTheQueue(string how)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var label = address + 0x40;
+        byte[] old = [1, 1, 1, 1, 1, 1, 1, 1], written = [9, 9, 9, 9, 9, 9, 9, 9];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        harness.Cache.InvalidateMemory(label, 8);
+        harness.Write(label, old);
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.NoteDeviceAddressWrites(address, StoreDiffUploads.PageBytes);
+            _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+            switch (how)
+            {
+                case "store": harness.Cache.WriteHostMemory(label, written); break;
+                case "store over GPU bytes": Assert.True(harness.Cache.TryWriteOverGpuBytes(label, written)); break;
+                case "fill": harness.Cache.FillBuffer(label, 8, 0x09090909, isGds: false); break;
+                default: harness.Cache.FillDccMetadata(label, 8, 0x09090909); break;
+            }
+        });
+        Assert.Equal(1, harness.Cache.ShadowPages);
+        Assert.Equal(written, harness.Read(label, 8));
+        Assert.Equal(written, harness.ReadBack(buffer, offset + 0x40, 8));
+
+        harness.Cache.InvalidateMemory(label, 8);
+        harness.Write(label, old);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(old, harness.ReadBack(buffer, offset + 0x40, 8));
+        harness.Shutdown();
+    }
+
     // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never
     // GPU-dirty), so a small read of the shader's bytes passes the stream-copy gate, and guest memory does not hold them yet.
     // Through the resident buffer the diff upload keeps them; a guest copy must not bind older bytes than that. Reported
