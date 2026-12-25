@@ -253,6 +253,8 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	private nint _guestReturnStub;
 
+	private nint _guestContinuationStub;
+
 	private nint _workerAbortStub;
 
 	private uint _workerDoneEventTlsIndex = uint.MaxValue;
@@ -1178,6 +1180,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		if (_guestReturnStub == 0)
 		{
 			throw new OutOfMemoryException("Failed to allocate guest return stub");
+		}
+		_guestContinuationStub = CreateGuestContinuationStub();
+		if (_guestContinuationStub == 0)
+		{
+			throw new OutOfMemoryException("Failed to allocate guest continuation stub");
 		}
 		_workerAbortStub = CreateWorkerAbortStub();
 		if (_workerAbortStub == 0 && OperatingSystem.IsWindows())
@@ -6842,17 +6849,10 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			reason = "guest thread stack pointer is zero";
 			return GuestNativeCallExitReason.Exception;
 		}
-		const uint stubSize = 512u;
-		void* ptr = VirtualAlloc(null, stubSize, 12288u, 4u);
-		if (ptr == null)
-		{
-			reason = "failed to allocate executable memory for guest thread stub";
-			return GuestNativeCallExitReason.Exception;
-		}
-		void* hostRspStorage = NativeMemory.AllocZeroed((nuint)HostStackStateBytes);
+		var entryStub = (void*)_guestContinuationStub;
+		void* hostRspStorage = NativeMemory.AllocZeroed((nuint)(HostStackStateBytes + GuestContinuationFrameBytes));
 		if (hostRspStorage == null)
 		{
-			VirtualFree(ptr, 0u, 32768u);
 			reason = "failed to allocate writable host-RSP storage for guest continuation stub";
 			return GuestNativeCallExitReason.Exception;
 		}
@@ -6874,60 +6874,14 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			_activeGuestThreadYieldRequested = false;
 			_activeGuestThreadYieldReason = null;
 			BindTlsBase(context);
-			byte* ptr2 = (byte*)ptr;
 			ulong hostRspSlot = (ulong)hostRspStorage;
-			var emitter = new NativeCodeEmitter(ptr2);
-
-			emitter.Emit(0x53); // push rbx
-			emitter.Emit(0x55); // push rbp
-			emitter.Emit(0x57); // push rdi
-			emitter.Emit(0x56); // push rsi
-			emitter.Emit(0x41); emitter.Emit(0x54); // push r12
-			emitter.Emit(0x41); emitter.Emit(0x55); // push r13
-			emitter.Emit(0x41); emitter.Emit(0x56); // push r14
-			emitter.Emit(0x41); emitter.Emit(0x57); // push r15
-			EmitHostNonvolatileXmmSave(ptr2, ref emitter.Offset);
-			emitter.EmitMovR64Immediate(0x49, 0xBA, hostRspSlot); // mov r10, hostRspSlot
-			emitter.Emit(0x49); emitter.Emit(0x89); emitter.Emit(0x22); // mov [r10], rsp
-			// Restore the fiber's floating-point control environment before
-			// abandoning the host stack. This path is used when a blocked guest
-			// continuation migrates to another managed worker.
-			EmitFloatingPointControlSwitch(ptr2, ref emitter.Offset, context.Mxcsr, context.FpuControlWord);
-			EmitGuestStackBounds(ptr2, ref emitter.Offset, context[CpuRegister.Rsp]);
-			emitter.EmitMovR64Immediate(0x48, 0xB8, context[CpuRegister.Rsp]); // mov rax, guest rsp
-			emitter.Emit(0x48); emitter.Emit(0x89); emitter.Emit(0xC4); // mov rsp, rax
-			emitter.Emit(0x48); emitter.Emit(0x83); emitter.Emit(0xEC); emitter.Emit(0x08); // reserve transfer slot
-			emitter.EmitMovR64Immediate(0x48, 0xB8, entryPoint); // mov rax, entryPoint
-			emitter.Emit(0x48); emitter.Emit(0x89); emitter.Emit(0x04); emitter.Emit(0x24); // mov [rsp],rax
-			emitter.EmitMovR64Immediate(0x48, 0xBB, context[CpuRegister.Rbx]); // mov rbx, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xBD, context[CpuRegister.Rbp]); // mov rbp, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xBF, context[CpuRegister.Rdi]); // mov rdi, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xBE, context[CpuRegister.Rsi]); // mov rsi, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xBA, context[CpuRegister.Rdx]); // mov rdx, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xB9, context[CpuRegister.Rcx]); // mov rcx, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xB8, context[CpuRegister.R8]); // mov r8, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xB9, context[CpuRegister.R9]); // mov r9, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBA, context[CpuRegister.R10]); // mov r10, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBC, context[CpuRegister.R12]); // mov r12, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBD, context[CpuRegister.R13]); // mov r13, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBE, context[CpuRegister.R14]); // mov r14, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBF, context[CpuRegister.R15]); // mov r15, imm64
-			emitter.EmitMovR64Immediate(0x49, 0xBB, context[CpuRegister.R11]); // mov r11, imm64
-			emitter.EmitMovR64Immediate(0x48, 0xB8, context[CpuRegister.Rax]); // mov rax, imm64
-			emitter.Emit(0xC3); // ret through the synthetic transfer slot
+			WriteGuestContinuationFrame((byte*)hostRspStorage, context, entryPoint);
 			ActiveEntryReturnSentinelRip = (ulong)_guestReturnStub;
 			if (returnSlotAddress == 0 || !context.TryWriteUInt64(returnSlotAddress, (ulong)_guestReturnStub))
 			{
 				reason = $"failed to patch guest continuation return slot at 0x{returnSlotAddress:X16}";
 				return GuestNativeCallExitReason.Exception;
 			}
-			uint oldProtect = default(uint);
-			if (!VirtualProtect(ptr, stubSize, 32u, &oldProtect))
-			{
-				reason = "failed to seal guest continuation stub execute-read";
-				return GuestNativeCallExitReason.Exception;
-			}
-			FlushInstructionCache(GetCurrentProcess(), ptr, stubSize);
 			ActiveGuestThreadYieldRequested = false;
 			ActiveGuestThreadYieldReason = null;
 			try
@@ -6935,7 +6889,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				ulong nativeReturn;
 				if (name == "tbb_thead")
 				{
-					nativeReturn = RunGuestEntryStub(ptr, hostRspSlot, requireNativeWorker: true);
+					nativeReturn = RunGuestEntryStub(entryStub, hostRspSlot, requireNativeWorker: true);
 				}
 				else
 				{
@@ -6944,7 +6898,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 						reason = "failed to bind host-RSP storage for guest continuation stub";
 						return GuestNativeCallExitReason.Exception;
 					}
-					nativeReturn = CallNativeEntry(ptr);
+					nativeReturn = CallNativeEntry(entryStub);
 				}
 				if (ActiveGuestThreadYieldRequested)
 				{
@@ -6983,46 +6937,6 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				previousYieldRequested,
 				previousYieldReason);
 			NativeMemory.Free(hostRspStorage);
-			VirtualFree(ptr, 0u, 32768u);
-		}
-	}
-
-	// The continuation trampoline is rebuilt on every blocked-thread resume.
-	// Keep its tiny writer on the stack: capturing local emit functions create a
-	// managed display-class allocation on this extremely hot path.
-	private unsafe ref struct NativeCodeEmitter(byte* code)
-	{
-		private readonly byte* _code = code;
-		public int Offset;
-
-		public void Emit(byte value)
-		{
-			_code[Offset++] = value;
-		}
-
-		public void Emit(ushort value)
-		{
-			*(ushort*)(_code + Offset) = value;
-			Offset += sizeof(ushort);
-		}
-
-		public void Emit(uint value)
-		{
-			*(uint*)(_code + Offset) = value;
-			Offset += sizeof(uint);
-		}
-
-		private void Emit(ulong value)
-		{
-			*(ulong*)(_code + Offset) = value;
-			Offset += sizeof(ulong);
-		}
-
-		public void EmitMovR64Immediate(byte rex, byte opcode, ulong value)
-		{
-			Emit(rex);
-			Emit(opcode);
-			Emit(value);
 		}
 	}
 
@@ -8259,6 +8173,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		{
 			VirtualFree((void*)_guestReturnStub, 0u, 32768u);
 			_guestReturnStub = 0;
+		}
+		if (_guestContinuationStub != 0)
+		{
+			VirtualFree((void*)_guestContinuationStub, 0u, 32768u);
+			_guestContinuationStub = 0;
 		}
 		if (_workerAbortStub != 0)
 		{
