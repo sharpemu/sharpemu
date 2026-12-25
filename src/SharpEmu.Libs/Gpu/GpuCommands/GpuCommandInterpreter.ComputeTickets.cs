@@ -231,7 +231,7 @@ public sealed partial class GpuCommandInterpreter
                 }
 
                 argumentsHeld = true;
-                if (address > requestedThrough && !threadCounts)
+                if (address > requestedThrough && DispatchCountsOnGpu(initiator))
                 {
                     tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, initiator, kept);
                     found[count++] = address;

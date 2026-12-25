@@ -239,6 +239,25 @@ public sealed class ComputeTicketTests
     }
 
     [Fact]
+    public void AnIndirectTicketLeavesThreadCountsOnTheGpu()
+    {
+        const uint initiator = Initiator | 0x20;
+        var (cache, tickets) = CreateCache(workers: 0);
+        var runner = new StreamRunner();
+        runner.Host.ComputeTickets = tickets;
+        runner.Host.ResolvesIndirectDispatchOnGpu = runner.Host.ResolvesIndirectThreadDispatchOnGpu = true;
+        var banks = runner.Interpreter.TypedRegisters;
+        Banks().Shader.Compute.CopyTo(banks.Shader.Compute);
+        ComputeProgram Resolve() => cache.GetComputeProgram(banks, initiator, 0, 0, 0, indirect: true, gpuThreadCounts: true);
+        Assert.True(Resolve().Available);
+        runner.Host.OnDispatch = () => Assert.True(Resolve().Input.IndirectThreadCounts);
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x4000, 0, initiator);
+        runner.Run(dispatch, StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 1), dispatch);
+        Assert.Equal(1, tickets.ServedIndirect);
+        Assert.DoesNotContain(0x4000UL, runner.Host.GuestReads);
+    }
+
+    [Fact]
     public void ADispatchScansTheDispatchesThatFollowItUntilAnotherPacket()
     {
         var (_, tickets) = CreateCache(workers: 0);
