@@ -278,8 +278,9 @@ public sealed partial class GpuCommandInterpreter
         {
             var native = RunsNativeCommands;
             if (native) _commandStamps.Begin(TypedRegisters);
-            var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
-                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets) && !commandBytes.IsEmpty &&
+            _runsRegisterPackets = native && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets);
+            var direct = _runsRegisterPackets && !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
             RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
@@ -411,16 +412,17 @@ public sealed partial class GpuCommandInterpreter
             var packetAddress = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
             uint header;
             ReadOnlySpan<uint> words;
-            // Only the submitted root has immutable bytes. A chain can replace the cursor at the same depth.
+            // The submitted root has immutable bytes, a window its own copy. A chain can replace the cursor at the same depth.
             if (cursorIndex == 0 && cursor.DwordCount == submitted.Length && cursor.Address == _submittedCommandAddress &&
                 !cursor.FollowedChunkAdvance)
             {
                 words = submitted[(int)cursor.Offset..];
-                if (RunSubmittedPackets(execution, ref cursor, words)) continue;
+                if (RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words[0];
             }
             else if (!cursor.FollowedChunkAdvance && !(words = SubmittedWordsAt(packetAddress, cursor.Remaining)).IsEmpty)
             {
+                if (_runsRegisterPackets && RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words[0];
             }
             else
@@ -429,6 +431,7 @@ public sealed partial class GpuCommandInterpreter
                 var window = ObtainPacketWindow(cursorIndex, in cursor, packetAddress);
                 var index = window?.IndexOf(packetAddress) ?? 0;
                 words = window is null ? default : window.Words.AsSpan(index, (int)Math.Min(window.DwordCount - (uint)index, cursor.Remaining));
+                if (_runsRegisterPackets && RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words.IsEmpty ? ReadDword(packetAddress, RenderPhaseProfile.CommandReadKind.Header) : words[0];
             }
 
@@ -581,9 +584,11 @@ public sealed partial class GpuCommandInterpreter
         _ => false,
     };
 
-    // These handlers cannot change the cursor stack or suspend. Leave predicate checks, run closure
+    private bool _runsRegisterPackets;
+
+    // These handlers cannot change the cursor stack or suspend, and keep the packet windows. Leave predicate checks, run closure
     // and malformed packets to the general loop, including table reads that could rewind an open run.
-    private bool RunSubmittedPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
+    private bool RunRegisterPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
     {
         var start = cursor.Offset;
         while (!words.IsEmpty)
@@ -639,7 +644,8 @@ public sealed partial class GpuCommandInterpreter
 
             cursor.Offset += consumed;
             execution.MadeProgress = true;
-            if (_pendingCommands.IsRaised) break;
+            // A handler can take more words than its header says, past the end of the window.
+            if (_pendingCommands.IsRaised || consumed >= words.Length) break;
             words = words[(int)consumed..];
         }
 
