@@ -94,6 +94,11 @@ public sealed record LaunchConfiguration(EffectiveLaunchSettings Settings, IRead
         };
         values[SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.UpscalerVariable] =
             GuiSettings.NormalizeChoice(launcher.PssrUpscaler, "Auto", "Dlss", "Fsr", "Xess", "Basic").ToLowerInvariant();
+        values[SharpEmu.Libs.VideoOut.Upscaling.SuperResolutionSettings.QualityVariable] =
+            GuiSettings.NormalizeChoice(launcher.PssrQuality, "Off", "Quality", "Dlaa") switch
+            {
+                "Quality" => "quality", "Dlaa" => "dlaa", _ => null,
+            };
         foreach (var entry in CustomEnvironment)
         {
             if (CustomEnvironmentVariables.TryParseEntry(entry, out var name, out var value)) values[name] = value;

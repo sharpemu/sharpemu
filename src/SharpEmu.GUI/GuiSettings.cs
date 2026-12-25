@@ -86,6 +86,8 @@ public sealed class GuiSettings
 
     public string PssrUpscaler { get; set; } = "Auto";
 
+    public string PssrQuality { get; set; } = "Off";
+
     /// <summary>
     /// The console user's name, machine-wide as on the console itself. Games read it as the
     /// default text of on-screen keyboards (SHARPEMU_DEFAULT_PROFILE).
@@ -202,6 +204,7 @@ public sealed class GuiSettings
             "Ukrainian");
         settings.ConsoleModel = NormalizeChoice(settings.ConsoleModel, "PS5", "PS5Pro");
         settings.PssrUpscaler = NormalizeChoice(settings.PssrUpscaler, "Auto", "Dlss", "Fsr", "Xess", "Basic");
+        settings.PssrQuality = NormalizeChoice(settings.PssrQuality, "Off", "Quality", "Dlaa");
         settings.EmbeddedConsoleHeight = NormalizeConsoleSize(settings.EmbeddedConsoleHeight, 240, 120);
         settings.ConsoleWindowWidth = NormalizeConsoleSize(settings.ConsoleWindowWidth, 980, 520);
         settings.ConsoleWindowHeight = NormalizeConsoleSize(settings.ConsoleWindowHeight, 620, 320);
