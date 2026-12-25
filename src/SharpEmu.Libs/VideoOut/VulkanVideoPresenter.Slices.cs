@@ -703,6 +703,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Dispatched;
         public long DispatchedAt;
         public int Origin;
+        public long FirstSequence;
         public bool RestQueued;
         public Exception? Failure;
         private int _claimed;
@@ -712,11 +713,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
     private sealed class RenderWorkerPool : IDisposable
     {
-        private readonly ConcurrentQueue<RenderSlice> _queue = new();
-        private readonly ConcurrentQueue<RenderSlice> _urgent = new();
-        private readonly ConcurrentQueue<Gpu.Direct.DirectStrand> _strands = new();
+        // The queues change under the lock of the first. A concurrent queue keeps what it handed out once its head was peeked at.
+        private readonly Queue<RenderSlice> _queue = new();
+        private readonly Queue<RenderSlice> _urgent = new();
+        private readonly Queue<Gpu.Direct.DirectStrand> _strands = new();
+        // A permit for each entry; one without an entry ends a worker.
         private readonly SemaphoreSlim _available = new(0);
-        private volatile bool _stopping;
         private readonly Thread[] _threads;
         private readonly RecordingHost[] _hosts;
         private readonly Presenter _presenter;
@@ -739,14 +741,27 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void Dispatch(RenderSlice slice, bool urgent)
         {
-            (urgent ? _urgent : _queue).Enqueue(slice);
+            slice.FirstSequence = slice.Items[0].Sequence;
+            lock (_queue) (urgent ? _urgent : _queue).Enqueue(slice);
             _available.Release();
         }
 
         public void Dispatch(Gpu.Direct.DirectStrand strand)
         {
-            _strands.Enqueue(strand);
+            lock (_queue) _strands.Enqueue(strand);
             _available.Release();
+        }
+
+        // Urgent slices first, then what is nearer in the stream.
+        private bool TryTake(out RenderSlice? slice, out Gpu.Direct.DirectStrand? strand)
+        {
+            strand = null;
+            lock (_queue)
+            {
+                if (_urgent.TryDequeue(out slice)) return true;
+                var nearer = _strands.TryPeek(out var ahead) && (!_queue.TryPeek(out var next) || ahead.Batch.Sequence < next.FirstSequence);
+                return nearer ? _strands.TryDequeue(out strand) : _queue.TryDequeue(out slice);
+            }
         }
 
         private void Run(RecordingHost host)
@@ -772,23 +787,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 if (!host.WaitForWork(_available)) continue;
-                if (!_urgent.TryDequeue(out var slice) && _strands.TryDequeue(out var strand))
+                if (!TryTake(out var slice, out var strand)) break;
+                if (strand is not null)
                 {
                     host.RecordStrand(strand);
                     continue;
                 }
 
-                if (slice is null && !_queue.TryDequeue(out slice))
-                {
-                    if (_stopping)
-                    {
-                        break;
-                    }
-
-                    continue;
-                }
-
-                if (!slice.TryClaim())
+                if (!slice!.TryClaim())
                 {
                     continue;
                 }
@@ -820,7 +826,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void Dispose()
         {
-            _stopping = true;
             _available.Release(_threads.Length);
             foreach (var thread in _threads)
             {

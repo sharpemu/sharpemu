@@ -5,6 +5,7 @@ using System.Collections;
 using System.Reflection;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -65,6 +66,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void InSlice(Action action) => AsProducer(() => ThreadType.GetMethod("PostInSlice")!.Invoke(_thread, [action, null, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
         internal bool WaitsForRenderThread => ThreadType.GetField("_producerState", Members)!.GetValue(_thread) is 4;
+        internal void WaitThrough(long sequence) => ThreadType.GetField("_waitingForSequence", Members)!.SetValue(_thread, sequence);
         internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
         internal void Write(ulong address, params byte[] data) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, data, false]));
         internal int Run(int maxItems = int.MaxValue, Action? betweenItems = null) =>
@@ -80,6 +82,14 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             }, TimeSpan.FromSeconds(30)));
             producer.GetAwaiter().GetResult();
         }
+        // The place in the stream of what a worker would take next.
+        internal long Take()
+        {
+            var taken = new object?[2];
+            Assert.True((bool)WorkerType.GetMethod("TryTake", Members)!.Invoke(_presenter.GetField<object>("_workers"), taken)!);
+            return taken[1] is DirectStrand strand ? strand.Batch.Sequence : (long)taken[0]!.GetType().GetField("FirstSequence")!.GetValue(taken[0])!;
+        }
+        internal WeakReference CutOne() => new(Assert.Single(Cut()).Slice);
         internal List<(int Count, ManualResetEventSlim Done, object Slice)> Cut()
         {
             ThreadType.GetMethod("FillUnits", Members)!.Invoke(_thread, null);
@@ -104,6 +114,55 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 _available.Dispose();
             }
         }
+    }
+
+    // What the command thread queues while the render thread runs an item goes to the workers behind that item, the tail only when
+    // no slice stands in front of it or when the command thread waits.
+    [Theory]
+    [InlineData(false, 8, new[] { 8 })]
+    [InlineData(false, 52, new[] { 32 })]
+    [InlineData(true, 52, new[] { 32, 20 })]
+    [InlineData(true, 198, new[] { 32, 32, 32, 32, 23, 23, 24 })]
+    public void WorkQueuedWhileAnItemRunsIsHandedOutBehindIt(bool waits, int items, int[] slices)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            for (var i = 0; i < 2; i++) cutter.Call(() => { });
+            var ran = 0;
+            cutter.Run(betweenItems: () =>
+            {
+                if (++ran == 2) Assert.Equal(slices, cutter.Cut().Select(slice => slice.Count));
+                if (ran != 1) return;
+                for (var i = 0; i < items; i++) cutter.Add(i);
+                if (waits) cutter.WaitThrough(items + 2);
+            });
+            Assert.Equal(Enumerable.Range(0, items), cutter.Executed);
+        });
+    }
+
+    // The workers take first what the render thread gets to first, and their queue keeps nothing it has handed out.
+    [Fact]
+    public void WorkersTakeStrandsAndSlicesInTheOrderOfTheStream()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            cutter.Call(() => { });
+            for (var position = 0; position < 4; position++) cutter.Add(position);
+            cutter.Call(() => { });
+            var slice = cutter.CutOne();
+            foreach (var place in new[] { 1, 9 })
+                ((ICommandStreamHost)presenter.Instance).DispatchDirectStrand(new DirectStrand(new DirectBatch(small: true) { Sequence = place }, 0, 1));
+            Assert.Equal([1, 2, 9], [cutter.Take(), cutter.Take(), cutter.Take()]);
+            cutter.Run();
+            GC.Collect();
+            Assert.False(slice.IsAlive);
+        });
     }
 
     [Theory]
@@ -136,7 +195,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
     }
 
     [Fact]
-    public void OccupiedLanesKeepShortGroupAndPartialTailInTheirOriginalPositions()
+    public void AShortGroupQueuesWithinTheLookAheadAndThePartialTailKeepsItsPosition()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
@@ -149,7 +208,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.Add(10);
             cutter.Call(() => cutter.Executed.Add(11));
             for (var i = 12; i < 48; i++) cutter.Add(i);
-            Assert.Equal(new[] { 8 }, cutter.Cut().Select(slice => slice.Count));
+            Assert.Equal(new[] { 8, 2 }, cutter.Cut().Select(slice => slice.Count));
             Assert.Equal(48, cutter.Run());
             Assert.Equal(Enumerable.Range(0, 48), cutter.Executed);
 

@@ -1234,6 +1234,7 @@ internal static partial class VulkanVideoPresenter
                     CompleteItem(item);
                     NoteItemCost(item, Diagnostics.ItemCostTally.Inline, started);
                     betweenItems();
+                    CutAhead();
                     ran++;
                 }
 
@@ -1247,8 +1248,21 @@ internal static partial class VulkanVideoPresenter
         public bool CutDuringWait()
         {
             var before = _units.Count;
-            FillUnits();
+            CutAhead();
             return _units.Count != before;
+        }
+
+        // The command thread queues items while one runs here: the workers get them at once. The tail goes along when none of them has
+        // a slice in front of this thread, or when the command thread waits for this one, because then nothing joins the tail any more.
+        private void CutAhead()
+        {
+            FillUnits();
+            var waited = _waitingForSync || Volatile.Read(ref _waitingForSequence) != long.MaxValue;
+            if (_cutting is not { Deferred: >= MinimumSliceItems } tail || (!waited && _queuedSlices != 0)) return;
+            var unfinished = TakeUnfinishedGroup(tail);
+            if (tail.Deferred >= 2 * RestChunkItems) SplitTail();
+            else CloseSlice();
+            _cutting = unfinished;
         }
 
         // A fill cuts slices up to the look-ahead limit rather than a fixed number of items, so the render workers keep
@@ -1325,7 +1339,7 @@ internal static partial class VulkanVideoPresenter
 
                 _partnerSize = 0;
                 var label = item.Label ?? (item.Kind == Kind.Write ? "Write" : "Call");
-                if (_cutting is not null && FlushCutting(slicesAhead, workers, label) is not null)
+                if (_cutting is not null && FlushCutting(slicesAhead, limit, label) is not null)
                 {
                     slicesAhead++;
                     // Decide admission from the pure deferred prefix, exactly as for an ordinary
@@ -1386,7 +1400,7 @@ internal static partial class VulkanVideoPresenter
         private static bool JoinsSlice(Item item) =>
             item.InSlice || SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
 
-        private RenderSlice? FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
+        private RenderSlice? FlushCutting(int slicesAhead = 0, int limit = 0, string endLabel = "Tail")
         {
             var slice = _cutting!;
             if (slice.Deferred >= MinimumSliceItems)
@@ -1394,9 +1408,8 @@ internal static partial class VulkanVideoPresenter
                 return CloseSlice();
             }
 
-            // Each unjoined slice occupies at most one lane. Only start a short one when
-            // there is spare capacity and earlier work to overlap. FIFO keeps older slices first.
-            if (slicesAhead < workers && _unitHead < _units.Count && WorthRecordingShortGroup(slice))
+            // Only start a short one within the look-ahead and with earlier work to overlap. FIFO keeps older slices first.
+            if (slicesAhead < limit && _unitHead < _units.Count && WorthRecordingShortGroup(slice))
             {
                 return CloseSlice();
             }
@@ -1655,6 +1668,7 @@ internal static partial class VulkanVideoPresenter
                         FinishJoined(slice, segment, end);
                         ran += segment.Count;
                         betweenItems();
+                        CutAhead();
                     }
                     else
                     {
@@ -1843,6 +1857,8 @@ internal static partial class VulkanVideoPresenter
                 _serialItems.Increment();
                 _inlineTicks.Add(Stopwatch.GetTimestamp() - started);
             }
+
+            CutAhead();
         }
 
         private void CompleteItem(Item item)
