@@ -160,59 +160,11 @@ public static class Gen5MoveRelativeOffsets
     // exact: the instruction's only effect on the register is its listed destination.
     private static bool Writes(Gen5ShaderInstruction instruction, uint register, out bool exact)
     {
-        exact = false;
-        var wide = instruction.Opcode.StartsWith('S') &&
-            (instruction.Opcode.EndsWith("B64", StringComparison.Ordinal) ||
-             instruction.Opcode.EndsWith("U64", StringComparison.Ordinal) ||
-             instruction.Opcode.EndsWith("I64", StringComparison.Ordinal));
-        foreach (var destination in instruction.Destinations)
-        {
-            if (destination.Kind != Gen5OperandKind.ScalarRegister)
-            {
-                continue;
-            }
-
-            if (destination.Value == register)
-            {
-                exact = !wide && instruction.Destinations.Count == 1;
-                return true;
-            }
-
-            if (wide && destination.Value + 1 == register)
-            {
-                return true;
-            }
-        }
-
-        var scalarDestination = instruction.Control switch
-        {
-            Gen5Vop3Control control => control.ScalarDestination,
-            Gen5SdwaControl control => control.ScalarDestination,
-            _ => null,
-        };
-        if (scalarDestination is { } written && (written == register || written + 1 == register))
-        {
-            return true;
-        }
-
-        // Vector compares and carries write VCC or EXEC without listing them; on gfx10 a
-        // V_CMPX writes EXEC only.
-        if (instruction.Opcode.StartsWith("VCmpx", StringComparison.Ordinal))
-        {
-            return register is 126 or 127;
-        }
-
-        if (register is 106 or 107 &&
-            instruction.Opcode.StartsWith('V') &&
-            (instruction.Opcode.StartsWith("VCmp", StringComparison.Ordinal) ||
-             instruction.WritesCarry ||
-             instruction.Opcode.Contains("Div", StringComparison.Ordinal)))
-        {
-            return true;
-        }
-
-        // Relative scalar moves and loads write registers picked at run time.
-        return instruction.Opcode.StartsWith("SMovrel", StringComparison.Ordinal);
+        var wide = Gen5ExecFullAnalysis.IsWide(instruction.Opcode);
+        exact = !wide && instruction.Destinations is [var destination] && destination == Gen5Operand.Scalar(register);
+        // Relative scalar moves write registers picked at run time.
+        return instruction.Opcode.StartsWith("SMovrel", StringComparison.Ordinal) ||
+            (Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, wave32: false, out _) & Gen5ExecFullAnalysis.Bit(register)) != 0;
     }
 
     private static bool TryEvaluate(
@@ -311,17 +263,19 @@ public static class Gen5MoveRelativeOffsets
                 return false;
             }
 
-            if (flow.Targets.TryGetValue(instructions[at + 1].Pc, out var branch))
+            if (flow.Branches.TryGetValue(instructions[at + 1].Pc, out var incoming))
             {
                 var fallsThrough = !Gen5IrBranchResolver.IsUnconditionalBranch(instructions[at]) &&
                     !Gen5IrBranchResolver.IsTerminator(instructions[at]);
-                if (branch >= 0 && !fallsThrough)
+                // Branches are recorded in program order. A forward jump must leave the index intact on both paths.
+                if ((!fallsThrough && incoming.Count == 1) ||
+                    (fallsThrough && incoming[^1] <= at && KeepsVector(flow, incoming[0], at, register, depth)))
                 {
-                    at = branch;
+                    at = incoming[0];
                     continue;
                 }
 
-                if (!fallsThrough || !IsLoopKeeping(flow, at + 1, register, depth))
+                if (!fallsThrough || incoming[0] <= at || !IsLoopKeeping(flow, at + 1, incoming[^1], register, depth))
                 {
                     return false;
                 }
@@ -346,7 +300,7 @@ public static class Gen5MoveRelativeOffsets
     // While a loop is checked it is assumed to keep the register, so a relative write in its body whose M0 comes from
     // that register is bounded by the register's entry values. By induction over the iterations this holds: if the
     // register has an entry value at the head, the write misses it and the next iteration starts with the same value.
-    private static bool IsLoopKeeping(Flow flow, int head, uint register, int depth)
+    private static bool IsLoopKeeping(Flow flow, int head, int end, uint register, int depth)
     {
         if (!flow.Assumed.Add((head, register)))
         {
@@ -355,7 +309,7 @@ public static class Gen5MoveRelativeOffsets
 
         try
         {
-            return IsLoopKeepingCore(flow, head, register, depth);
+            return KeepsVector(flow, head, end, register, depth);
         }
         finally
         {
@@ -363,20 +317,9 @@ public static class Gen5MoveRelativeOffsets
         }
     }
 
-    private static bool IsLoopKeepingCore(Flow flow, int head, uint register, int depth)
+    // Only the first instruction may be reached from outside the range.
+    private static bool KeepsVector(Flow flow, int head, int end, uint register, int depth)
     {
-        var instructions = flow.Instructions;
-        var end = head;
-        foreach (var source in flow.Branches[instructions[head].Pc])
-        {
-            if (source < head)
-            {
-                return false;
-            }
-
-            end = Math.Max(end, source);
-        }
-
         for (var at = head; at <= end; at++)
         {
             if (MayWriteVector(flow, at, register, depth))
@@ -384,8 +327,8 @@ public static class Gen5MoveRelativeOffsets
                 return false;
             }
 
-            if (at > head && flow.Branches.TryGetValue(instructions[at].Pc, out var sources) &&
-                sources.Any(source => source < head || source > end))
+            if (at > head && flow.Branches.TryGetValue(flow.Instructions[at].Pc, out var sources) &&
+                (sources[0] < head || sources[^1] > end))
             {
                 return false;
             }
