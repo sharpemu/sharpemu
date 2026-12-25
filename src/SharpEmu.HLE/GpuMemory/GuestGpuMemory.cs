@@ -373,6 +373,7 @@ public sealed class GuestGpuMemory : IDisposable
 
     private void MarkManagedWritePart(ulong address, ulong size, bool landed, bool emulatorWrite)
     {
+        if (!landed) Buffers?.NoteReplaced(address, size);
         if (emulatorWrite)
         {
             if (landed) NoteEmulatorWrite(address, size);

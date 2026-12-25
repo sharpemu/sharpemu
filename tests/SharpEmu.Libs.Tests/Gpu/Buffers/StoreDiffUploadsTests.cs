@@ -109,9 +109,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    // A frame's heap moves: a shader stores into a piece of a reported page that still holds the last frame's text, and
-    // the CPU then writes the same text there again. The page is CPU-dirty, but guest memory equals the shadow, so a diff
-    // sends nothing and the buffer keeps the shader's bytes while the text stands (Ghost of Yotei's torn menu letters).
+    // Rewriting the same text over a shader store must reach the buffer even when guest bytes equal the shadow.
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -163,11 +161,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         }
 
         harness.Worker.Run(() => harness.Scheduler.Finish());
-        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
-        {
-            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
-            Thread.Sleep(2);
-        }
+        LandMerges(harness);
 
         Assert.Equal(0, harness.Cache.PendingShaderMerges);
 
@@ -187,13 +181,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
             Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
         }
 
-        harness.Worker.Run(() =>
-        {
-            harness.Cache.Shutdown();
-            harness.Cache.AsyncReadback?.Dispose();
-            harness.Cache.AsyncReadback = null;
-        });
-        harness.Shutdown();
+        StopReadbacks(harness);
     }
 
     // The shadow must describe the buffer. The guest CPU writes an indirect draw record's template, and the diff
@@ -352,21 +340,11 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
         Write();
         _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
-        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
-        {
-            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
-            Thread.Sleep(2);
-        }
+        LandMerges(harness);
 
         Assert.Equal(sent, harness.Read(address, size));
         Assert.Equal(sent, harness.ReadBack(buffer, offset, size));
-        harness.Worker.Run(() =>
-        {
-            harness.Cache.Shutdown();
-            harness.Cache.AsyncReadback?.Dispose();
-            harness.Cache.AsyncReadback = null;
-        });
-        harness.Shutdown();
+        StopReadbacks(harness);
     }
 
     // The queue writes a value into both copies of a reported page, and the CPU puts the old one back: a label or counter it resets.
@@ -466,6 +444,15 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         StopReadbacks(harness);
     }
 
+    private static void LandMerges(CacheHarness harness)
+    {
+        for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
+        {
+            harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
+            Thread.Sleep(2);
+        }
+    }
+
     private static void StopReadbacks(CacheHarness harness)
     {
         harness.Worker.Run(() =>
@@ -509,6 +496,19 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(sent.TryMergeShaderBytes(address, shadow!, begin, Filled(3), harness.Memory));
         Assert.Equal([.. Filled(2, size / 2), .. Filled(3, size / 2)], harness.Read(address, size));
 
+        // The queue writes four bytes, the CPU puts the old ones back, and a shader stored the four beside them: the buffer still holds the
+        // queue's, so the next upload has them to send.
+        var queued = Tracked();
+        Send(queued, new byte[size]);
+        begin = queued.BeginMerge(address, out shadow)!;
+        queued.NoteDownloaded(address + 4, Filled(4, 4));
+        Assert.True(queued.TryMergeShaderBytes(address, shadow!, begin, [.. Filled(3, 4), .. new byte[size - 4]], harness.Memory));
+        Assert.Equal([.. Filled(3, 4), .. new byte[size - 4]], harness.Read(address, size));
+        var total = (ulong)size;
+        List<Silk.NET.Vulkan.BufferCopy> copies = [new(0, 0, size)];
+        queued.Apply(address, copies, ref total);
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, 8)], copies);
+
         using var start = new Barrier(2);
         for (var round = 0; round < 500; round++)
         {
@@ -528,6 +528,68 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         }
 
         harness.Shutdown();
+    }
+
+    // A file is read again over a structure that shaders changed in place: its bytes equal the ones uploaded first, and the buffer must hold
+    // them all the same, whatever happens around the moment they land. What the read did not touch stays the shader's, byte by byte, also
+    // between it and another small write.
+    [Theory]
+    [InlineData(0, StoreDiffUploads.PageBytes, "")]
+    [InlineData(0, StoreDiffUploads.PageBytes, "a merge right behind")]
+    [InlineData(0x84, 0x30b, "")]
+    [InlineData(0x84, 0x30b, "a merge right behind")]
+    [InlineData(0x84, 0x30b, "an upload and a store right before")]
+    [InlineData(0x84, 0x30b, "a fill of the emulator")]
+    public void AFileReadAgainOverAShaderStoreReachesTheBufferWhole(int start, int length, string meanwhile)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        byte[] file = [.. Enumerable.Repeat((byte)1, StoreDiffUploads.PageBytes)];
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        void Read(int from, int count, Action? before = null, Action? behind = null)
+        {
+            var range = address + (ulong)from;
+            using var write = harness.Gpu.BeginManagedWrite(range, (ulong)count, emulatorWrite: true);
+            before?.Invoke();
+            harness.Write(range, file.AsSpan(from, count).ToArray());
+            behind?.Invoke();
+        }
+
+        void Report() => harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, StoreDiffUploads.PageBytes));
+        void UploadAndStore() => harness.Worker.Run(() =>
+        {
+            _ = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+            buffer.Fill(offset + 0x80, 0x380, 0x81818181);
+            buffer.Fill(offset + 0x800, 0x100, 0x82828282);
+            harness.Scheduler.Finish();
+        });
+
+        Read(0, file.Length);
+        Report();
+        UploadAndStore();
+        Assert.Equal(1, harness.Cache.ShadowPages);
+        if (meanwhile == "a merge right behind")
+        {
+            Read(0x600, 8);
+            Report();
+            Assert.Equal(1, harness.Cache.PendingShaderMerges);
+        }
+
+        if (meanwhile == "a fill of the emulator") Assert.True(harness.Gpu.TryWriteProtected(address + (ulong)start, 1, (ulong)length, fill: true));
+        else Read(start, length, meanwhile == "an upload and a store right before" ? UploadAndStore : null, () => LandMerges(harness));
+
+        Read(0x3b2, 3);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        var expected = file.ToArray();
+        expected.AsSpan(0x80, 0x380).Fill(0x81);
+        expected.AsSpan(0x800, 0x100).Fill(0x82);
+        foreach (var (from, count) in new[] { (start, length), (0x3b2, 3) }) file.AsSpan(from, count).CopyTo(expected.AsSpan(from));
+        Assert.Equal(expected, harness.ReadBack(buffer, offset, StoreDiffUploads.PageBytes));
+        // A merge brings the CPU the same stores.
+        Assert.Equal(length != file.Length && meanwhile == "a merge right behind" ? expected : file, harness.Read(address, StoreDiffUploads.PageBytes));
+        StopReadbacks(harness);
     }
 
     // A shader stored to a reported page; the CPU then changes another dword of it. The page is the CPU's (CPU-dirty, never

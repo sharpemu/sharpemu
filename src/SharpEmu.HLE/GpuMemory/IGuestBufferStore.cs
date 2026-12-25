@@ -32,6 +32,11 @@ public interface IGuestBufferStore
 
     bool MayHoldGpuData(ulong address, ulong size) => true;
 
+    // The emulator is about to replace the whole range, whatever the GPU stored there.
+    void NoteReplaced(ulong address, ulong size)
+    {
+    }
+
     // On the GPU queue, after a range of GPU memory was mapped: gives it buffer owners now, so a shader that reaches it
     // through a device address before any binding names it reads and writes the memory instead of faulting.
     void EnsureDeviceAddressCoverage(ulong address, ulong size)

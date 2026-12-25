@@ -315,16 +315,21 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     void IGuestBufferStore.MarkCpuWriteLanded(ulong address, ulong size)
     {
         IndirectArgumentWrites.Invalidate(address, size);
+        _storeDiff.NoteReplaced(address, size);
         var tracked = _tracker.MarkLandedCpuWrite(address, size);
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"buffer-write-landed tracked={tracked}");
     }
 
-    bool IGuestBufferStore.MayHoldGpuData(ulong address, ulong size) => _tracker.MayHaveGpuDirtyPages(address, size);
+    bool IGuestBufferStore.MayHoldGpuData(ulong address, ulong size) =>
+        _tracker.MayHaveGpuDirtyPages(address, size) || MayHoldShaderStores(address, size);
+
+    void IGuestBufferStore.NoteReplaced(ulong address, ulong size) => _storeDiff.NoteReplaced(address, size);
 
     bool IGuestBufferStore.NoteEmulatorWrite(ulong address, ulong size)
     {
         IndirectArgumentWrites.Invalidate(address, size);
+        _storeDiff.NoteReplaced(address, size);
         var tracked = _tracker.MarkCpuWriteKeepingProtection(address, size, out var needsGpuFlush);
         return needsGpuFlush ? _tracker.MarkLandedCpuWrite(address, size) : tracked;
     }
