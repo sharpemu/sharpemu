@@ -931,7 +931,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             var pubs = presenter.GetField<PendingGuestPublications>("_guestPublications");
             Assert.False(cache.PrefersStreamCopy(address, size, false));
             PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferRangeForSlice", PresenterUnderTest.InstanceMembers)!
-                .Invoke(host, [address, size, false, false, false]);
+                .Invoke(host, [address, size, false, false, false, false]);
             var uses = (List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!;
             Assert.Same(buffer, Assert.Single(uses).Buffer);
             Assert.Equal(-1L, (long)epoch.GetValue(requests)!);

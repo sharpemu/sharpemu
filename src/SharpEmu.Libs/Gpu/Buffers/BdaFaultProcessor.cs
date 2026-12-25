@@ -279,6 +279,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal bool NeedsRescan => _retryFaultScan || _writeScanRequested;
     internal bool WriteScanRequiredForRetirement => _writeScanRequested || _writeListOverflowed;
     internal bool HasUnpublishedWrites => _writeScanRequested || ScanPending;
+    // Whether the cache knows every store through a device address that was recorded up to the tick.
+    internal bool HasPublishedWrites(ulong tick) => !HasUnpublishedWrites || (LastProcessedScanTick > tick && !_writeListOverflowed);
     internal void NoteDeviceAddressWriter() => _writeScanRequested = true;
 
     public void ProcessFaultBuffer()

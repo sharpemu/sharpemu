@@ -194,10 +194,10 @@ internal sealed class CacheHarness : IDisposable
     public SubmissionScheduler Scheduler => Worker.Scheduler;
 
     // A backed view inside the guest window, registered with the manager under the given protection.
-    public ulong MapBacked(ulong size, GuestPageProtection protection)
+    public ulong MapBacked(ulong size, GuestPageProtection protection, ulong from = GuestBase)
     {
         var hole = HostViewTestSupport.AlignUp(size, _views.Granularity);
-        Assert.True(Memory.TryHoldRangeAtOrAbove(GuestBase, hole, _views.Granularity, out var address));
+        Assert.True(Memory.TryHoldRangeAtOrAbove(from, hole, _views.Granularity, out var address));
         Assert.True(Memory.TryMapBacked(address, size, _nextBackingOffset, protection, out _));
         _nextBackingOffset += hole;
         Gpu.Register(address, size, protection);

@@ -2170,8 +2170,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var obtained = _worker
-                ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written)
-                : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash) is var found
+                ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written,
+                    resource.ReportsPages)
+                : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash,
+                    reportsPages: resource.ReportsPages) is var found
                     ? (found.Buffer, found.Offset, found.Buffer.RangeEndOffset - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
@@ -2189,7 +2191,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (!_worker && resource.Written)
-                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size));
+                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size, resource.ReportsPages));
 
             if (_holdingStorage && obtained.Buffer is not null)
             {
@@ -2486,7 +2488,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     else
                     {
                         var (buffer, _) = _bufferCache.ObtainBuffer(range.Base, size, isWritten: true, traceShaderHash: program.Hash);
-                        _preparation?.WritableBuffers.Add((buffer, range.Base, size));
+                        _preparation?.WritableBuffers.Add((buffer, range.Base, size, false));
                         _imageCache.InvalidateMemoryCopiesFromGpu(range.Base, size);
                     }
                 }

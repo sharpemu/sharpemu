@@ -7,7 +7,8 @@ using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
-public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, GpuBuffer Buffer);
+public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, GpuBuffer Buffer,
+    bool ReportsPages = false);
 
 // Built from the sealed worker journal before publication. A write or invalidation ends a run.
 // Each owner covers a superset of its reads. A dirty page or a pending dump in a gap only forces a replay.
@@ -415,7 +416,7 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         _obtainedSliceUses.Increment();
-        _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false);
+        _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false, reportsPages: use.ReportsPages);
         if (use.InvalidateImages)
         {
             RequireImageCache().InvalidateMemoryFromGpu(use.Address, use.Size);

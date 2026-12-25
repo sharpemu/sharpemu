@@ -166,7 +166,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             public List<PreparedStageBindings> Stages { get; } = new();
-            public List<(GpuBuffer Buffer, ulong Address, ulong Size)> WritableBuffers { get; } = [];
+            public List<(GpuBuffer Buffer, ulong Address, ulong Size, bool ReportsPages)> WritableBuffers { get; } = [];
             public ulong BindTick { get; set; }
 
             // Host buffers that took an upload the ring could not hold; the committed draw owns them.
@@ -841,7 +841,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
                 throw Serial("tessellation device addresses");
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
-            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size));
+            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size, false));
             return checked(buffer.DeviceAddress + offset);
         }
 
@@ -1889,8 +1889,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_worker && _preparation is { } prepared && prepared.BindTick != _scheduler.CurrentTick)
             {
-                foreach (var (buffer, address, size) in prepared.WritableBuffers)
-                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size);
+                foreach (var (buffer, address, size, reportsPages) in prepared.WritableBuffers)
+                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size, reportsPages);
                 prepared.BindTick = _scheduler.CurrentTick;
             }
 

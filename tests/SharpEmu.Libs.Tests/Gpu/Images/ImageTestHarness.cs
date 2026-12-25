@@ -161,12 +161,15 @@ internal sealed unsafe class ImageTestHarness : IDisposable
 {
     private readonly List<GpuBuffer> _retired = new();
     private readonly List<CachedImage> _images = new();
+    private readonly bool _ownsWorker;
 
-    public ImageTestHarness(HeadlessVulkan vulkan)
+    // worker: that of a cache harness, whose scheduler has begun and which outlives this one.
+    public ImageTestHarness(HeadlessVulkan vulkan, CacheWorker? worker = null)
     {
         Vulkan = vulkan;
-        Worker = new CacheWorker(vulkan);
-        Worker.Run(() => Worker.Scheduler.Begin(new SubmissionContext { QueueName = "image.test", SubmissionId = 1 }));
+        Worker = worker ?? new CacheWorker(vulkan);
+        _ownsWorker = worker is null;
+        if (_ownsWorker) Worker.Run(() => Worker.Scheduler.Begin(new SubmissionContext { QueueName = "image.test", SubmissionId = 1 }));
         Stream = new GpuRingBuffer(Device, Scheduler, GpuBufferUsage.Stream, 4 * 1024 * 1024);
         Tiler = new GpuTiler(Device, Scheduler, Stream);
         Blit = new ColorToMultisampleDepthBlit(Device, Scheduler);
@@ -363,9 +366,9 @@ internal sealed unsafe class ImageTestHarness : IDisposable
             }
 
             _retired.Clear();
-            Scheduler.Shutdown();
+            if (_ownsWorker) Scheduler.Shutdown();
         });
-        Worker.Dispose();
+        if (_ownsWorker) Worker.Dispose();
     }
 }
 

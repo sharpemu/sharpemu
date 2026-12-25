@@ -1699,7 +1699,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // The trailing command buffer executes in the tick that submits the completed prologue.
             if (prologueTick != _scheduler.CurrentTick)
                 foreach (var use in requests.Buffers)
-                    if (use.Written) _bufferCache.NoteShaderWriteAfterSubmit(use.Buffer, use.Address, use.Size);
+                    if (use.Written) _bufferCache.NoteShaderWriteAfterSubmit(use.Buffer, use.Address, use.Size, use.ReportsPages);
 
             foreach (var store in requests.Stores)
             {
@@ -2172,7 +2172,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainBufferRangeForSlice(ulong address, ulong size, bool isWritten, bool isTexelBuffer,
-            bool invalidateImages = false)
+            bool invalidateImages = false, bool reportsPages = false)
         {
             if (address == 0 || size == 0)
             {
@@ -2199,7 +2199,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     _sliceUseHits.Increment();
                     NoteSliceWrite(cached, isWritten);
-                    Requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, cached));
+                    Requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, cached, reportsPages));
                     return (cached, cached.Offset(address), cached.RangeEndOffset - cached.Offset(address));
                 }
 
@@ -2256,7 +2256,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, _buffers, buffer);
             NoteSliceWrite(buffer, isWritten);
-            requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, buffer));
+            requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, buffer, reportsPages));
             return (buffer, buffer.Offset(address), buffer.RangeEndOffset - buffer.Offset(address));
         }
 

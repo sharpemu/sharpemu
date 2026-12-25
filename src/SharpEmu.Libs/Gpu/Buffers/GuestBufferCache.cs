@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
@@ -169,7 +170,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public GpuBuffer ImageAtomicLocks => _imageAtomicLocks.Value;
 
-    // One bit per guest page, for addresses modulo 16 GiB: the pages that programs report (BufferResource.ReportsPages).
+    // One bit per 4 KiB guest page, address modulo 16 GiB, set by programs that report the pages they store to
+    // (BufferResource.ReportsPages).
     public GpuBuffer StoredPages => _storedPages.Value;
 
     private const ulong StoredPagesBytes = 512 * 1024;
@@ -424,7 +426,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
-        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false)
+        ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false,
+        bool reportsPages = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -527,7 +530,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 Diagnostics.DccWriterTrace.RecordWrite(guestAddress, size);
             }
 
-            TrackWrittenRange(buffer, guestAddress, size);
+            TrackWrittenRange(buffer, guestAddress, size, AwaitReport(guestAddress, size, reportsPages));
         }
         else OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
 
@@ -541,11 +544,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Binding marked the earlier tick. The shader was recorded after a submission boundary,
     // so a readback waiting on the binding could publish before this write.
-    internal void NoteShaderWriteAfterSubmit(GpuBuffer buffer, ulong address, ulong size)
+    internal void NoteShaderWriteAfterSubmit(GpuBuffer buffer, ulong address, ulong size, bool reportsPages = false)
     {
         if (!ReferenceEquals(buffer, FindOwner(address, size))) return;
         _writtenAfterSubmit.Clear();
-        NoteGpuWriteUnlessCpuDirty(buffer, address, size, _writtenAfterSubmit);
+        NoteGpuWriteUnlessCpuDirty(buffer, address, size, _writtenAfterSubmit, AwaitReport(address, size, reportsPages));
         // The CPU wrote between these runs after the binding had uploaded the range.
         var next = address;
         foreach (var run in _writtenAfterSubmit)
@@ -559,7 +562,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private readonly List<GuestSpan> _writtenAfterSubmit = [];
 
-    private void NoteGpuWriteUnlessCpuDirty(GpuBuffer buffer, ulong address, ulong size, List<GuestSpan> accepted)
+    private void NoteGpuWriteUnlessCpuDirty(GpuBuffer buffer, ulong address, ulong size, List<GuestSpan> accepted, bool reported)
     {
         using var claim = _managedWrites.BeginGpuClaim(address, size);
         var first = accepted.Count;
@@ -568,7 +571,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             var run = accepted[range];
             buffer.NoteGpuWrite(buffer.Offset(run.Address), run.Size);
-            TrackWrittenRange(buffer, run.Address, run.Size);
+            TrackWrittenRange(buffer, run.Address, run.Size, reported);
         }
     }
 
@@ -580,6 +583,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void NoteDeviceAddressWrites(ulong address, ulong size)
     {
         if (size == 0) return;
+        ForgetReadBack(address, size);
         var end = address + size;
         var accepted = new List<GuestSpan>();
         var index = _registry.FindFirstOverlappingIndex(address);
@@ -597,7 +601,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // CPU below: they are the ones that upload exists for.
             if (_backing.IsBackedRange(start, finish - start))
                 _storeDiff.Track(start, finish - start);
-            NoteGpuWriteUnlessCpuDirty(buffer, start, finish - start, accepted);
+            NoteGpuWriteUnlessCpuDirty(buffer, start, finish - start, accepted, reported: false);
         }
 
         StartShaderByteMerges(address, end, accepted);
@@ -684,7 +688,94 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size)
+    // Bytes that are the same in guest memory and in their buffer: a readback landed, and since then only programs that report
+    // their stored pages were bound over them. A page that a report names leaves the set.
+    private readonly AvlSpanSet _readBack = new();
+    // The bindings whose report is still to be read: the newest one per range, in tick order.
+    private readonly List<(GuestSpan Range, ulong Tick)> _reports = [];
+
+    internal void ForgetReadBack(ulong address, ulong size) => _readBack.Remove(address, size);
+
+    // For a written binding: whether its bytes can stay in _readBack until the program's report names the pages it stored to.
+    private bool AwaitReport(ulong address, ulong size, bool reportsPages)
+    {
+        if (!reportsPages || !_readBack.Overlaps(address, size)) return false;
+        var range = new GuestSpan(address, size);
+        _reports.RemoveAll(report => report.Range == range);
+        _reports.Add((range, _scheduler.CurrentTick));
+        return true;
+    }
+
+    // Reads the reports of the programs that have run and returns the windows the CPU used lately to it. The others return when
+    // the CPU asks for them (BeginReadMemoryOnGpu).
+    private void LandReports()
+    {
+        var count = 0;
+        while (count < _reports.Count && _scheduler.IsTickKnownComplete(_reports[count].Tick) && _faults.HasPublishedWrites(_reports[count].Tick)) count++;
+        if (count == 0) return;
+        var landed = _reports.GetRange(0, count);
+        _reports.RemoveRange(0, count);
+        TakeStoredPages(landed);
+        foreach (var (range, _) in landed)
+        {
+            for (var first = range.Address & ~(ReadbackWindowBytes - 1); first < range.End;)
+            {
+                var end = first;
+                while (end < range.End && IsHotWindow(end)) end += ReadbackWindowBytes;
+                if (end != first) ReleaseUnstored(first, end - first);
+                first = end + ReadbackWindowBytes;
+            }
+        }
+    }
+
+    // Ends the GPU's ownership of the bytes in _readBack without a download, unless a report over the range is outstanding.
+    // Returns whether a release happened or waits for that report.
+    private bool ReleaseUnstored(ulong address, ulong size)
+    {
+        if (_reports.Exists(later => later.Range.Address < address + size && address < later.Range.End)) return true;
+        var released = _readBack.GetOverlappingRanges(address, size)
+            .SelectMany(span => _gpuModifiedRanges.GetOverlappingRanges(span.Address, span.Size)).ToList();
+        if (released.Count == 0) return false;
+        using (WriteGpuModified())
+        {
+            foreach (var span in released) _gpuModifiedRanges.Remove(span.Address, span.Size);
+        }
+
+        foreach (var span in released)
+        {
+            BumpGpuModifiedVersion(span.Address, span.Size);
+            ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size);
+        }
+
+        return true;
+    }
+
+    // The bytes of a page that a report names are only in the buffer now.
+    private void TakeStoredPages(List<(GuestSpan Range, ulong Tick)> landed)
+    {
+        const ulong wordBytes = 32 * TrackerLayout.PageBytes;
+        StoredPages.Invalidate(0, StoredPagesBytes);
+        var words = MemoryMarshal.Cast<byte, uint>(StoredPages.Mapped);
+        foreach (var (range, _) in landed)
+        {
+            for (var word = range.Address / wordBytes; word <= (range.End - 1) / wordBytes; word++)
+            {
+                for (var bits = words[(int)(word % (uint)words.Length)]; bits != 0; bits &= bits - 1)
+                {
+                    var page = (word * 32 + (uint)BitOperations.TrailingZeroCount(bits)) * TrackerLayout.PageBytes;
+                    ForgetReadBack(page, TrackerLayout.PageBytes);
+                    if (FindOwner(page, TrackerLayout.PageBytes) is { } owner) NoteHotWindowWrite(owner, page, TrackerLayout.PageBytes);
+                }
+            }
+        }
+
+        // An outstanding program may have set its bits already. A bit that stays set too long only keeps its page GPU-owned.
+        if (_reports.Count != 0) return;
+        words.Clear();
+        StoredPages.Flush(0, StoredPagesBytes);
+    }
+
+    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported)
     {
         WrittenRangeMarks++;
         if (!_gpuModifiedRanges.Contains(address, size))
@@ -697,6 +788,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             BumpGpuModifiedVersion(address, size);
         }
 
+        if (reported) return;
+        ForgetReadBack(address, size);
         NoteHotWindowWrite(buffer, address, size);
     }
 
@@ -2904,6 +2997,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    private bool IsHotWindow(ulong key) => _hotWindows.TryGetValue(key, out var hot) && _batchSerial - hot.LastHit <= HotWindowLifetime;
+
     public void OnBatchSubmitted()
     {
         _batchSerial++;
@@ -2938,6 +3033,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void PumpEagerReadbacks()
     {
         PumpFaultReadbacks();
+        LandReports();
         if (_shaderMerges.Count != 0 && AsyncReadback is { } merges) LandShaderByteMerges(merges);
         if ((_eagerCandidates.Count == 0 && _eagerDownloads.Count == 0) || AsyncReadback is not { } readback)
         {
@@ -3320,6 +3416,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return null;
         }
 
+        LandReports();
+        if (ReleaseUnstored(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes)) NoteHotReadback(guestAddress, size);
         var buffer = _registry.GetBuffer(FindBuffer(guestAddress, size));
         var copies = CollectReadbackWindow(buffer, guestAddress, size, out var windowBegin, out var windowEnd);
 
@@ -3499,6 +3597,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 {
                     ClearGpuDirtyPagesOfRemovedRange(copies[index].Address, copies[index].Size);
                 }
+            }
+
+            // The programs this readback waited for have run. Their reports are older than its bytes, so they land first.
+            _ = _scheduler.RefreshCompletedTick();
+            LandReports();
+            for (var index = 0; index < copies.Count; index++)
+            {
+                // Only a later scan tells of stores through device addresses (BdaFaultProcessor), so a page that had one stays out.
+                if (current[index] && !_storeDiff.AnyTracked(copies[index].Address, copies[index].Size))
+                    _readBack.Add(copies[index].Address, copies[index].Size);
             }
 
             var stale = copies.Count - published;
@@ -3974,6 +4082,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
+        _readBack.Add(guestAddress, size);
         return true;
     }
 
