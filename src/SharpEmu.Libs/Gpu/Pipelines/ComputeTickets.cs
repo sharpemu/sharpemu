@@ -129,6 +129,7 @@ public sealed class ComputeTickets : IDisposable
     private object? _scanOwner;
     private ulong _scanFrontier;
     private ulong _rescanAt;
+    private int _waitEpoch;
 
     public long Requested;
     public long Served;
@@ -183,6 +184,8 @@ public sealed class ComputeTickets : IDisposable
     }
 
     public void EndDispatch() => _hasCurrent = false;
+
+    internal void NoteStreamWait() => Volatile.Write(ref _waitEpoch, _waitEpoch + 1);
 
     // Whether the interpreter scans ahead at this dispatch, and the last dispatch the previous scan already covered (the scan
     // skips dispatches up to it). Inside the range of the previous scan it scans again only from the dispatch that scan marked,
@@ -321,6 +324,11 @@ public sealed class ComputeTickets : IDisposable
             return null;
         }
 
+        if (ticket.Reads.WaitEpoch != _waitEpoch)
+        {
+            ticket.Reads.StopTrackingPages();
+        }
+
         if (ticket.Refused || !ShaderPipelineCache.TicketMatches(ticket, kept, compute, initiator, groupsX, groupsY, groupsZ) || !_validate(ticket.Reads))
         {
             Interlocked.Increment(ref Refused);
@@ -396,6 +404,7 @@ public sealed class ComputeTickets : IDisposable
             return;
         }
 
+        ticket.Reads.TrackPages(Volatile.Read(ref _waitEpoch));
         _beginWorker(ticket.Reads);
         ticket.Reads.TrackCleanMisses = true;
         ShaderProgramCache.SpeculativeResolve = true;

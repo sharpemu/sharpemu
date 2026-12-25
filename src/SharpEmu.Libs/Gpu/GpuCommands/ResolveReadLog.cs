@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Direct;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -47,6 +48,70 @@ public sealed class ResolveReadLog
         return true;
     }
 
+    internal struct PageRead
+    {
+        public ulong Page;
+        public int Stamp;
+        public bool Clean;
+    }
+
+    private const int PageShift = 12;
+    private const int PageCapacity = 8;
+    private PageRead[]? _pages;
+    private int _pageCount;
+
+    internal bool TracksPages { get; private set; }
+
+    internal int WaitEpoch { get; private set; }
+
+    internal ReadOnlySpan<PageRead> Pages => _pages.AsSpan(0, _pageCount);
+
+    internal void TrackPages(int waitEpoch)
+    {
+        _pages ??= new PageRead[PageCapacity];
+        _pageCount = 0;
+        WaitEpoch = waitEpoch;
+        TracksPages = true;
+    }
+
+    internal void StopTrackingPages() => TracksPages = false;
+
+    internal void BeginRead(ulong address, int size, bool clean = false)
+    {
+        if (!TracksPages) return;
+        var last = address + (ulong)size - 1;
+        if (size <= 0 || last < address)
+        {
+            TracksPages = false;
+            return;
+        }
+
+        for (var page = address >> PageShift; page <= last >> PageShift; page++)
+        {
+            var index = FindPage(page);
+            if (index < 0)
+            {
+                if (_pageCount == PageCapacity)
+                {
+                    TracksPages = false;
+                    return;
+                }
+
+                index = _pageCount++;
+                _pages![index] = new PageRead { Page = page, Stamp = GuestChangeStamps.OfPage(page) };
+            }
+
+            _pages![index].Clean |= clean;
+        }
+    }
+
+    private int FindPage(ulong page)
+    {
+        var index = _pageCount - 1;
+        while (index >= 0 && _pages![index].Page != page) index--;
+        return index;
+    }
+
     // The GPU-modified version of the buffer cache when the reads began.
     public long Version;
     public long Publications;
@@ -56,6 +121,11 @@ public sealed class ResolveReadLog
 
     public void Add(ulong address, ReadOnlySpan<byte> bytes, bool clean)
     {
+        if (TracksPages && (bytes.IsEmpty || FindPage(address >> PageShift) < 0 || FindPage((address + (ulong)bytes.Length - 1) >> PageShift) < 0))
+        {
+            TracksPages = false;
+        }
+
         if (_byteCount + bytes.Length > _bytes.Length)
         {
             Array.Resize(ref _bytes, Math.Max(_bytes.Length * 2, _byteCount + bytes.Length));
@@ -141,6 +211,7 @@ public sealed class ResolveReadLog
         source._bytes.AsSpan(0, source._byteCount).CopyTo(_bytes);
         Count = source.Count;
         _byteCount = source._byteCount;
+        TracksPages = false;
         Version = source.Version;
         Publications = source.Publications;
     }
@@ -168,6 +239,7 @@ public sealed class ResolveReadLog
     public void Clear()
     {
         TrackCleanMisses = false;
+        TracksPages = false;
         CleanMisses?.Clear();
         Count = 0;
         _byteCount = 0;

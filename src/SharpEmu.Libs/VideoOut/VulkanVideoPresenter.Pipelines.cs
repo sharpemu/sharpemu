@@ -378,6 +378,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             using var profile = ResourceMaterializationProfile.Measure(ResourceMaterializationProfile.Phase.CleanGuestRead);
             word = 0;
+            if (OnResolveWorker) _resolveWorker!.Reads.BeginRead(address, sizeof(uint), clean: true);
             if (ResourceMaterializer.SpeculativeReadRefused || !CompletePendingPublicationsForResourceRead(address, sizeof(uint))) return false;
             if (!_guestMemory.CanRead(address, sizeof(uint)))
             {
@@ -473,6 +474,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (ResourceMaterializer.SpeculativeReadRefused) return false;
             var size = (ulong)destination.Length;
             var worker = _resolveWorker!;
+            worker.Reads.BeginRead(address, destination.Length, clean);
             if (!scalar && !clean && DirectPageReads && TryGetCleanReadPage(address, size, out var directPage, out _) && worker.TryFindDirectPage(directPage, out var directAlias) &&
                 ReferenceEquals(_guestBacking.BackingAliasSnapshot, worker.DirectSnapshot) && _guestBacking.TryEnterBackingAliasAccess(out var lease))
             {

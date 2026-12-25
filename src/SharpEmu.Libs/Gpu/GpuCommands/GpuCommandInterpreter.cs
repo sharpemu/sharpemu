@@ -273,6 +273,7 @@ public sealed partial class GpuCommandInterpreter
         _submittedCommandAddress = address;
         _execution = execution;
         _runs = _host.DispatchRuns;
+        _host.ComputeTickets?.NoteStreamWait();
         try
         {
             var native = RunsNativeCommands;
@@ -526,6 +527,10 @@ public sealed partial class GpuCommandInterpreter
             var consumed = Diagnostics.PacketHandlerTally.Enabled
                 ? DispatchProfiled(handler, in packet, header, words, payload)
                 : DispatchPacket(handler, in packet, header, words, payload);
+            if (WaitsForMemory(header))
+            {
+                _host.ComputeTickets?.NoteStreamWait();
+            }
 
             // The handler closed a run whose member was poisoned; the packets run again from the rollback point.
             if (_rewind is { } rewind)
@@ -666,6 +671,13 @@ public sealed partial class GpuCommandInterpreter
             Diagnostics.PacketHandlerTally.Note(packet.Opcode, header, Stopwatch.GetTimestamp() - started - (Diagnostics.PacketHandlerTally.WaitedTicks - waited));
         return consumed;
     }
+
+    private static bool WaitsForMemory(uint header) => PacketHeader.Opcode(header) switch
+    {
+        PacketOpcode.WaitRegisterMemory or PacketOpcode.WaitRegisterMemory64 or PacketOpcode.MemorySemaphore or PacketOpcode.Rewind => true,
+        PacketOpcode.Nop => PacketHeader.CustomCode(header) is PacketCustomCode.WaitMemory32 or PacketCustomCode.WaitMemory64 or PacketCustomCode.WaitFlipDone,
+        _ => false,
+    };
 
     private static bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
         !IsRunPacket(header, payload) || (argumentsHeld && PacketHeader.Opcode(header) == PacketOpcode.EventWrite &&
