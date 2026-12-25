@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 // Sums the same query results on the GPU in stream order, so GPU readers of a dump need no CPU round trip.
 internal sealed unsafe partial class VulkanOcclusionQueries
 {
-    private const uint DumpSlots = 4096;
+    private const uint DumpSlots = 8192;
     internal const ulong ReadySlotOffset = DumpSlots * sizeof(ulong);
 
     private GpuDeviceInfo? _gpuDevice;

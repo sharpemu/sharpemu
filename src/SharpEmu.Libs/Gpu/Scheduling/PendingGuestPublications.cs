@@ -26,13 +26,14 @@ internal sealed class PendingGuestPublications
         internal long Ordinal;
         internal uint DumpMask;
         internal uint DumpStride;
+        internal LinkedListNode<Entry>? Node;
     }
 
     private readonly object _gate = new();
     private const int PageShift = 12;
     private const int RegionShift = 21;
     private const int PageFilterBits = 16;
-    private readonly List<Entry> _entries = new();
+    private readonly LinkedList<Entry> _entries = new();
     // Per-queue entry count and highest registered tick; each deferred label needs both.
     private readonly Dictionary<int, int> _queueEntries = new();
     private readonly Dictionary<int, ulong> _queueTicks = new();
@@ -44,6 +45,7 @@ internal sealed class PendingGuestPublications
 
     private void Track(Entry entry)
     {
+        entry.Node = _entries.AddLast(entry);
         entry.Ordinal = _nextOrdinal + 1;
         _queueEntries[entry.Queue] = _queueEntries.GetValueOrDefault(entry.Queue) + 1;
         _queueNewest[entry.Queue] = entry.Ordinal;
@@ -63,20 +65,14 @@ internal sealed class PendingGuestPublications
     private readonly int[] _pageFilter = new int[1 << PageFilterBits];
     private readonly int[] _regionFilter = new int[1 << PageFilterBits];
     private int _rangedEntries;
-    // Pending dumps are few; resource reads scan this copy without the lock.
-    private volatile Entry[] _dumps = [];
+    // The pending ranged entries of each page, oldest first.
+    private readonly Dictionary<ulong, List<Entry>> _entriesByPage = new();
+    private readonly Stack<List<Entry>> _sparePages = new();
+    private readonly List<Entry> _found = new();
+    private int _pendingDumps;
+    // Counts the dumps added and removed.
+    private long _dumpVersion;
     private volatile Exception? _failure;
-
-    // A dump lookup remembers, per thread, the empty gap between pending dumps that its range fell in, and a later lookup
-    // inside that gap of the same dump array answers without a scan. SHARPEMU_PUBLICATION_GAPS=0 scans every lookup.
-    internal bool ReusePublicationGaps { get; set; } =
-        Environment.GetEnvironmentVariable("SHARPEMU_PUBLICATION_GAPS") != "0";
-
-    // Only immutable range membership is cached, never Tick/Publishing/GpuSlot.
-    // Index replaces the array on every ranged dump addition and removal. One
-    // thread cannot borrow or mutate another thread's proof, even for this owner.
-    private readonly record struct DumpGap(PendingGuestPublications Owner, Entry[] Snapshot, ulong Start, ulong End);
-    [ThreadStatic] private static DumpGap _lastDumpGap;
 
     private static int FilterSlot(ulong page) => (int)((page * 0x9E37_79B9_7F4A_7C15UL) >> (64 - PageFilterBits));
 
@@ -121,93 +117,88 @@ internal sealed class PendingGuestPublications
             var slot = FilterSlot(page);
             if (delta > 0) Volatile.Write(ref _pageAdded[slot], entry.Ordinal);
             Interlocked.Add(ref _pageFilter[slot], delta);
+            if (delta > 0)
+            {
+                if (!_entriesByPage.TryGetValue(page, out var entries))
+                    _entriesByPage[page] = entries = _sparePages.TryPop(out var spare) ? spare : new List<Entry>();
+                entries.Add(entry);
+            }
+            else if (_entriesByPage.TryGetValue(page, out var entries) && entries.Remove(entry) && entries.Count == 0)
+            {
+                _entriesByPage.Remove(page);
+                _sparePages.Push(entries);
+            }
         }
         var lastRegion = (entry.Address + entry.Size - 1) >> RegionShift;
         for (var region = entry.Address >> RegionShift; region <= lastRegion; region++)
             Interlocked.Add(ref _regionFilter[FilterSlot(region)], delta);
         Interlocked.Add(ref _rangedEntries, delta);
         if (entry.DeferredLabel) return;
-        _dumps = delta > 0 ? [.. _dumps, entry] : Array.FindAll(_dumps, dump => !ReferenceEquals(dump, entry));
+        Interlocked.Add(ref _pendingDumps, delta);
+        Interlocked.Increment(ref _dumpVersion);
     }
 
-    // Read without the lock; Index replaces the array under the lock.
-    internal Entry[] PendingDumps => _dumps;
+    internal bool HasPendingDumps => Volatile.Read(ref _pendingDumps) != 0;
 
-    // For an ordinary buffer read both callbacks are no-ops if no dump overlaps. Test the
-    // same immutable membership used by OverlapTick, including GPU slots which need an overlay.
-    internal bool TryGetClearReadSnapshot(ulong address, ulong size, out Entry[] snapshot)
+    // Under the lock: the ranged entries that overlap the range, oldest first. The list is reused by the next call.
+    private List<Entry> FindOverlaps(ulong address, ulong size)
     {
-        snapshot = _dumps;
-        return _failure is null && (snapshot.Length == 0 || !DumpOverlap(snapshot, address, size, false, out _));
-    }
-
-    internal bool MayNeedNewOverlay(Entry[] checkedSnapshot)
-    {
-        var current = _dumps;
-        return current.Length != 0 && !ReferenceEquals(current, checkedSnapshot);
-    }
-
-    internal bool ReadSnapshotIsCurrent(Entry[] snapshot) => _failure is null && ReferenceEquals(_dumps, snapshot);
-
-    private bool DumpOverlap(Entry[] dumps, ulong address, ulong size, bool skipGpuSlots, out ulong tick)
-    {
-        var found = false;
-        tick = 0;
-        if (dumps.Length == 0) return false;
-        var reuse = ReusePublicationGaps;
-        if (!reuse)
+        _found.Clear();
+        var first = address >> PageShift;
+        var last = (address + size - 1) >> PageShift;
+        var pages = 0;
+        void Collect(ulong page, List<Entry> entries)
         {
-            foreach (var dump in dumps)
-            {
-                if (address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
-                if (skipGpuSlots && dump.GpuSlot >= 0) continue;
-                found = true;
-                if (!dump.Publishing) tick = Math.Max(tick, dump.Tick);
-            }
-            return found;
-        }
-        var end = address + size; // The callers already rejected overflow/empty ranges.
-        var gap = _lastDumpGap;
-        if (ReferenceEquals(gap.Owner, this) && ReferenceEquals(gap.Snapshot, dumps) &&
-            address >= gap.Start && end <= gap.End)
-        {
-            return false;
+            var before = _found.Count;
+            foreach (var entry in entries)
+                if (address < entry.Address + entry.Size && entry.Address < address + size &&
+                    page == Math.Max(entry.Address >> PageShift, first)) _found.Add(entry);
+            if (_found.Count != before) pages++;
         }
 
-        ulong left = 0, right = ulong.MaxValue;
-        var rawOverlap = false;
-        foreach (var dump in dumps)
+        if (last - first < (ulong)_entriesByPage.Count)
         {
-            if (address >= dump.Address + dump.Size)
-            {
-                left = Math.Max(left, dump.Address + dump.Size);
-                continue;
-            }
-            if (dump.Address >= end)
-            {
-                right = Math.Min(right, dump.Address);
-                continue;
-            }
-            rawOverlap = true;
-            if (skipGpuSlots && dump.GpuSlot >= 0) continue;
-            found = true;
-            if (!dump.Publishing) tick = Math.Max(tick, dump.Tick);
+            for (var page = first; page <= last; page++)
+                if (_entriesByPage.TryGetValue(page, out var entries)) Collect(page, entries);
         }
-        if (!rawOverlap) _lastDumpGap = new(this, dumps, left, right);
-        return found;
+        else
+        {
+            foreach (var (page, entries) in _entriesByPage)
+                if (page >= first && page <= last) Collect(page, entries);
+        }
+
+        if (pages > 1) _found.Sort(static (left, right) => left.Ordinal.CompareTo(right.Ordinal));
+        return _found;
     }
+
+    internal Entry[] DumpsOver(ulong address, ulong size)
+    {
+        if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
+        lock (_gate) return [.. FindOverlaps(address, size).Where(static entry => !entry.DeferredLabel)];
+    }
+
+    // For an ordinary buffer read both callbacks are no-ops if no dump overlaps, GPU slots included, which need an overlay.
+    internal bool IsClearOfDumps(ulong address, ulong size, out long version)
+    {
+        version = Interlocked.Read(ref _dumpVersion);
+        return _failure is null && !HasOverlap(address, size, includeLabels: false);
+    }
+
+    internal bool DumpsUnchangedSince(long version) => _failure is null && Interlocked.Read(ref _dumpVersion) == version;
+
+    internal bool MayNeedNewOverlay(ulong address, ulong size, long checkedVersion) =>
+        Interlocked.Read(ref _dumpVersion) != checkedVersion && HasOverlap(address, size, includeLabels: false);
 
     // GPU resource reads pass includeLabels false; a deferred label only orders later writes.
     internal bool HasOverlap(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
     {
         if (size == 0 || address > ulong.MaxValue - size) return false;
-        if (!includeLabels && _failure is null) return DumpOverlap(_dumps, address, size, skipGpuSlots, out _);
         if (!MayOverlap(address, size)) return false;
         lock (_gate)
         {
             ThrowIfFailed();
-            foreach (var entry in _entries)
-                if (entry.Size != 0 && (includeLabels || !entry.DeferredLabel) && address < entry.Address + entry.Size && entry.Address < address + size) return true;
+            foreach (var entry in FindOverlaps(address, size))
+                if (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0))) return true;
             return false;
         }
     }
@@ -230,9 +221,8 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             if (size == 0 || address > ulong.MaxValue - size) return true;
-            foreach (var entry in _entries)
+            foreach (var entry in FindOverlaps(address, size))
             {
-                if (entry.Size == 0 || address >= entry.Address + entry.Size || entry.Address >= address + size) continue;
                 if (!entry.DeferredLabel)
                 {
                     // A command-processor reader may take a held write's known bytes; the CPU never does.
@@ -276,7 +266,6 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             var entry = new Entry(queue, address, size);
-            _entries.Add(entry);
             Track(entry);
             return entry;
         }
@@ -289,7 +278,6 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             var entry = new Entry(queue, 0, 0);
-            _entries.Add(entry);
             Track(entry);
             return entry;
         }
@@ -311,7 +299,6 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload };
-            _entries.Add(entry);
             Track(entry);
             return entry;
         }
@@ -349,7 +336,6 @@ internal sealed class PendingGuestPublications
                 DeferredLabel = size != 0,
                 Value = size == sizeof(uint) ? (uint)value : value,
             };
-            _entries.Add(entry);
             Track(entry);
             return entry;
         }
@@ -360,8 +346,8 @@ internal sealed class PendingGuestPublications
         lock (_gate)
         {
             ThrowIfFailed();
-            for (var index = _entries.Count - 1; index >= 0; index--)
-                if (_entries[index].Queue == queue && _entries[index].Registered) return _entries[index];
+            for (var node = _entries.Last; node is not null; node = node.Previous)
+                if (node.Value.Queue == queue && node.Value.Registered) return node.Value;
             return null;
         }
     }
@@ -380,20 +366,14 @@ internal sealed class PendingGuestPublications
     internal ulong OverlapTick(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
     {
         if (size == 0 || address > ulong.MaxValue - size) return 0;
-        if (!includeLabels && _failure is null)
-        {
-            DumpOverlap(_dumps, address, size, skipGpuSlots, out var dumpTick);
-            return dumpTick;
-        }
         if (!MayOverlap(address, size)) return 0;
         lock (_gate)
         {
             ThrowIfFailed();
             ulong tick = 0;
-            foreach (var entry in _entries)
+            foreach (var entry in FindOverlaps(address, size))
             {
-                if (entry.Size != 0 && !entry.Publishing && (includeLabels || !entry.DeferredLabel) &&
-                    address < entry.Address + entry.Size && entry.Address < address + size)
+                if (!entry.Publishing && (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0))))
                     tick = Math.Max(tick, entry.Tick);
             }
             return tick;
@@ -413,8 +393,9 @@ internal sealed class PendingGuestPublications
             write();
             lock (_gate)
             {
-                if (_entries.Remove(entry))
+                if (entry.Node is { List: not null } node)
                 {
+                    _entries.Remove(node);
                     Index(entry, -1);
                     if (--_queueEntries[entry.Queue] == 0)
                     {
@@ -445,7 +426,9 @@ internal sealed class PendingGuestPublications
             Array.Clear(_pageFilter);
             Array.Clear(_regionFilter);
             Volatile.Write(ref _rangedEntries, 0);
-            _dumps = [];
+            _entriesByPage.Clear();
+            Volatile.Write(ref _pendingDumps, 0);
+            Interlocked.Increment(ref _dumpVersion);
         }
     }
 

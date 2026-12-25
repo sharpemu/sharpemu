@@ -16,6 +16,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private PendingGuestPublications.Entry? _capturePublication;
         private int _partialLabelReadBlocked;
         private SignalBatch? _signalBatch;
+        private const int PendingPublicationLimit = 4096;
 
         // Consecutive labels and signals of one queue with the same tick publish as one scheduler entry.
         // Each keeps its own publish step, in order, so checks, failures, and wakes stay per entry.
@@ -228,7 +229,7 @@ internal static unsafe partial class VulkanVideoPresenter
             };
             if (size != 0 && write.Destination == 0)
                 throw SubmissionScheduler.Fatal("Cannot defer a label at address zero.");
-            if (_guestPublications.Count >= 1024)
+            if (_guestPublications.Count >= PendingPublicationLimit)
             {
                 if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
                 else _scheduler.Finish();

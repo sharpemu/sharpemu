@@ -44,7 +44,7 @@ internal static unsafe partial class VulkanVideoPresenter
             immediateLabel = null;
             if (!OnCommandThread) return false;
             if (_pendingFlipDecision is { } previous) WaitForFlipDecision(previous);
-            if (!_guestPublications.HasQueue(queueId) || _guestPublications.Count >= 1024) return false;
+            if (!_guestPublications.HasQueue(queueId) || _guestPublications.Count >= PendingPublicationLimit) return false;
             var labelled = write.Kind != EndOfPipeWriteKind.Flip;
             // A held cross-queue store uses the interpreter's ordinary ordered-write path.
             if (labelled && (write.Destination == 0 || InCrossQueueOrderWindow(queueId))) return false;

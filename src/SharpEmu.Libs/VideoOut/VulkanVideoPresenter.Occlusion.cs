@@ -36,7 +36,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return _occlusionQueries = queries;
         }
 
-        internal bool HasPendingDumps => _guestPublications.PendingDumps.Length != 0;
+        internal bool HasPendingDumps => _guestPublications.HasPendingDumps;
 
         internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
             _guestPublications.HasOverlap(address, size, includeLabels);
@@ -100,7 +100,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_supportsPreciseOcclusion) return false;
             if (instanceMask == 0) return true;
-            if (_guestPublications.Count >= 1024)
+            if (_guestPublications.Count >= PendingPublicationLimit)
             {
                 if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
                 else _scheduler.Finish();
@@ -211,12 +211,12 @@ internal static unsafe partial class VulkanVideoPresenter
         // A GPU read after a dump gets the GPU-computed value in stream order; guest memory gets it later.
         private void OverlayPendingDumps(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
         {
-            var dumps = _guestPublications.PendingDumps;
+            var dumps = _guestPublications.DumpsOver(address, size);
             if (dumps.Length == 0 || _occlusionQueries is not { HasGpuResults: true } queries) return;
             Span<BufferCopy> regions = stackalloc BufferCopy[24];
             foreach (var dump in dumps)
             {
-                if (dump.GpuSlot < 0 || address >= dump.Address + dump.Size || dump.Address >= address + size) continue;
+                if (dump.GpuSlot < 0) continue;
                 queries.EnsureDumpWritten((ulong)dump.GpuSlot);
                 var count = 0;
                 for (var block = 0; block < 24; block++)

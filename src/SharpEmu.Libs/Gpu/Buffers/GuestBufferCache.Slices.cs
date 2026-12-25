@@ -351,7 +351,7 @@ public sealed unsafe partial class GuestBufferCache
         PendingGuestPublications publications)
     {
         if (serial != RegistrationSerial) return false;
-        if (!publications.TryGetClearReadSnapshot(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumps)) return false;
+        if (!publications.IsClearOfDumps(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumpVersion)) return false;
         var epoch = CpuDirtyEpoch;
         for (var i = run.FirstOwner; i < run.EndOwner; i++)
         {
@@ -364,7 +364,7 @@ public sealed unsafe partial class GuestBufferCache
         }
         // Nothing was touched or recorded while proving the run. If a writer arrived during the checks,
         // start the original path at the first use, including its first touch and its publication callback.
-        if (!publications.ReadSnapshotIsCurrent(dumps)) return false;
+        if (!publications.DumpsUnchangedSince(dumpVersion)) return false;
         if (epoch != CpuDirtyEpoch) return false;
         return true;
     }
@@ -376,7 +376,7 @@ public sealed unsafe partial class GuestBufferCache
         {
             // A preceding full obtain can merge owners, submit or upload. Recheck at the position of each use.
             if (use.Written || (use.Texel && !graphics) || use.InvalidateImages || serial != RegistrationSerial ||
-                !use.Buffer.CacheIdentifier.IsValid || !publications.TryGetClearReadSnapshot(use.Address, use.Size, out var readDumps) ||
+                !use.Buffer.CacheIdentifier.IsValid || !publications.IsClearOfDumps(use.Address, use.Size, out var dumpVersion) ||
                 ((use.Texel || cleanEpoch != CpuDirtyEpoch) && _tracker.MayHaveCpuDirtyPages(use.Address, use.Size)))
             {
                 ApplySliceUse(in use);
@@ -398,7 +398,7 @@ public sealed unsafe partial class GuestBufferCache
                 previousOwner = ResourceSlotIdentifier.Invalid;
             }
             // A dump may have arrived since the completion check, as in TryHoldSliceUse.
-            if (publications.MayNeedNewOverlay(readDumps))
+            if (publications.MayNeedNewOverlay(use.Address, use.Size, dumpVersion))
             {
                 OverlayGuestPublications?.Invoke(use.Buffer, use.Buffer.Offset(use.Address), use.Address, use.Size);
                 previousOwner = ResourceSlotIdentifier.Invalid;
