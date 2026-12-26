@@ -183,6 +183,11 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         }
     }
 
+    [Fact]
+    public void RoundToIntegerBreaksOnlyExactTiesUpward() =>
+        Check([Unary(12)], [new(0x3EFFFFFF, 0, 0, 0), new(0x3F000000, 0, 0, 1),
+            new(0xBFC00000, 0, 0, uint.MaxValue), new(0x4B000001, 0, 0, 8388609)]);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

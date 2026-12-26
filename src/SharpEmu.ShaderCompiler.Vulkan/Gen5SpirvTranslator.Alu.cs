@@ -242,7 +242,11 @@ public static partial class Gen5SpirvTranslator
                     var source = GetFloatSource(instruction, 0);
                     if (instruction.Opcode == "VCvtRpiI32F32")
                     {
-                        source = Ext(8, _floatType, _module.AddInstruction(SpirvOp.FAdd, _floatType, source, Float(0.5f)));
+                        var floor = Ext(8, _floatType, source);
+                        var fraction = _module.AddInstruction(SpirvOp.FSub, _floatType, source, floor);
+                        var up = _module.AddInstruction(SpirvOp.FOrdGreaterThanEqual, _boolType, fraction, Float(0.5f));
+                        source = _module.AddInstruction(SpirvOp.FAdd, _floatType, floor,
+                            _module.AddInstruction(SpirvOp.Select, _floatType, up, Float(1), Float(0)));
                     }
                     else if (instruction.Opcode == "VCvtFlrI32F32")
                     {
