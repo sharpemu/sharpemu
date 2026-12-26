@@ -147,6 +147,26 @@ public sealed class PendingGuestPublicationTests
         Assert.False(pending.TryOverlayLabels(0, 0x1000, new byte[4], out _, out _));
     }
 
+    // A buffer takes the held-back writes the render thread has come to, in the order of the stream, until they land.
+    [Fact]
+    public void AnOverlayHoldsTheRecordedWritesInTheOrderOfTheStream()
+    {
+        var pending = new PendingGuestPublications();
+        var label = pending.AddOrdering(0);
+        var first = pending.AddWrite(1, 0x1000, 2, [1, 2], label);
+        var second = pending.AddWrite(2, 0x1001, 1, [3], label);
+        Assert.Empty(pending.HeldWrites);
+        Assert.True(pending.TryLandAfter(second, () => pending.Publish(second, static () => { })));
+        Assert.Same(second, Assert.Single(pending.HeldWrites));
+        Assert.True(pending.TryLandAfter(first, () => pending.Publish(first, static () => { })));
+        var bytes = new byte[2];
+        pending.OverlayHeldWrites(0x1000, bytes);
+        Assert.Equal([1, 3], bytes);
+        pending.Publish(label, static () => { });
+        Assert.Empty(pending.HeldWrites);
+        Assert.Equal(0, pending.Count);
+    }
+
     // A held write lands right behind the newest of what its queue follows and what is still to land in its range. A label of the queue itself
     // counts once the queue has read it.
     [Fact]

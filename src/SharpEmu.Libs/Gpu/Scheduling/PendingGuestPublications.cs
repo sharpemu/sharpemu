@@ -87,8 +87,8 @@ internal sealed class PendingGuestPublications
     private readonly Stack<List<Entry>> _sparePages = new();
     private readonly List<Entry> _found = new();
     private int _pendingDumps;
-    // Held-back writes are few; they are read without the lock.
-    private volatile Entry[] _heldWrites = [];
+    // The held-back writes the render thread has come to, in the order of the stream.
+    private readonly List<Entry> _held = [];
     // Counts the dumps added and removed.
     private long _dumpVersion;
     private volatile Exception? _failure;
@@ -155,7 +155,6 @@ internal sealed class PendingGuestPublications
         if (entry.DeferredLabel) return;
         Interlocked.Add(ref _pendingDumps, delta);
         Interlocked.Increment(ref _dumpVersion);
-        if (entry.HeldWrite) _heldWrites = delta > 0 ? [.. _heldWrites, entry] : Array.FindAll(_heldWrites, held => !ReferenceEquals(held, entry));
     }
 
     internal long DumpVersion => Interlocked.Read(ref _dumpVersion);
@@ -359,8 +358,7 @@ internal sealed class PendingGuestPublications
         }
     }
 
-    // The held-back writes in the order of the stream, those too that the render thread has not come to.
-    internal Entry[] HeldWrites => _heldWrites;
+    internal Entry[] HeldWrites { get { lock (_gate) return [.. _held]; } }
 
     // How many of them the render thread has come to since the start.
     internal long HeldWritesQueued { get; private set; }
@@ -406,8 +404,12 @@ internal sealed class PendingGuestPublications
     // The same for the render thread, with the writes it has come to.
     internal void OverlayHeldWrites(ulong address, Span<byte> bytes)
     {
-        foreach (var entry in _heldWrites)
-            if (entry is { Registered: true, Payload: not null }) entry.CopyTo(address, bytes);
+        if (bytes.IsEmpty || !MayOverlap(address, (ulong)bytes.Length)) return;
+        lock (_gate)
+        {
+            foreach (var entry in FindOverlaps(address, (ulong)bytes.Length))
+                if (entry is { HeldWrite: true, Registered: true, Payload: not null }) entry.CopyTo(address, bytes);
+        }
     }
 
     // The newest entry over the range, when it is a held-back write that covers all of it.
@@ -435,7 +437,14 @@ internal sealed class PendingGuestPublications
         {
             entry.Tick = tick;
             entry.Registered = true;
-            if (entry.HeldWrite) HeldWritesQueued++;
+            if (entry.HeldWrite)
+            {
+                HeldWritesQueued++;
+                var place = _held.Count;
+                while (place != 0 && _held[place - 1].Ordinal > entry.Ordinal) place--;
+                _held.Insert(place, entry);
+            }
+
             if (_queueEntries.ContainsKey(entry.Queue))
                 _queueTicks[entry.Queue] = Math.Max(_queueTicks.GetValueOrDefault(entry.Queue), tick);
         }
@@ -527,6 +536,9 @@ internal sealed class PendingGuestPublications
                 _queueNewest.Remove(entry.Queue);
             }
         }
+
+        // Mostly the oldest one.
+        if (entry is { HeldWrite: true, Registered: true }) _held.Remove(entry);
         entry.Completed = true;
         Volatile.Write(ref _landed, _landed + 1);
     }
@@ -565,7 +577,7 @@ internal sealed class PendingGuestPublications
             Array.Clear(_regionFilter);
             Volatile.Write(ref _rangedEntries, 0);
             _entriesByPage.Clear();
-            _heldWrites = [];
+            _held.Clear();
             Volatile.Write(ref _pendingDumps, 0);
             Interlocked.Increment(ref _dumpVersion);
         }
