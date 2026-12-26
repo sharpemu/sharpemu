@@ -1508,6 +1508,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 new DrawAutoArguments(0, 0, drawCount, instanceCount, 0, 0, DrawOffsetSource.Packet)));
         }
 
+        // Only the geometry fallback rewrites the code of its stages.
+        Assert.Equal(geometryFallback ? 2 : 0, presenter.GetField<System.Collections.Concurrent.ConcurrentDictionary<ulong, byte[]>>("_rectangleStageCode").Count);
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));

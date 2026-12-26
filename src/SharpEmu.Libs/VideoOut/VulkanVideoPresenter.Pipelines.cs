@@ -89,6 +89,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly ConcurrentDictionary<ulong, ShaderModule> _shaderModules = new();
         private readonly ConcurrentDictionary<ulong, int> _shaderModuleSpirvBytes = new();
         private readonly ConcurrentDictionary<ulong, byte[]> _rectangleStageCode = new();
+        private readonly ConcurrentDictionary<ulong, bool> _barycentricModules = new();
         private readonly ConcurrentDictionary<ulong, string> _shaderModuleCacheIdentities = new();
         private long _pipelineCreationMilliseconds;
         internal KhrPushDescriptor _pushDescriptorApi = null!;
@@ -1025,7 +1026,9 @@ internal static unsafe partial class VulkanVideoPresenter
             var module = CreateShaderModule(payload);
             SetDebugName(ObjectType.ShaderModule, module.Handle, $"SharpEmu {stage} 0x{hash:X16}");
             _shaderModuleSpirvBytes[module.Handle] = payload.Length;
-            if (stage is ShaderStage.Vertex or ShaderStage.Pixel)
+            if (stage == ShaderStage.Pixel)
+                _barycentricModules[module.Handle] = RequiresCapability(payload, SpirvCapability.FragmentBarycentricKhr);
+            if (stage is ShaderStage.Vertex or ShaderStage.Pixel && !_supportsFillRectangle)
                 _rectangleStageCode[module.Handle] = payload;
             var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
             _shaderModuleCacheIdentities[module.Handle] = identity;
@@ -1541,8 +1544,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // Vulkan can reorder raw inputs for strips and fans in last-vertex mode. For PS5 pixel programs
             // compiled for this mode the translator has already checked explicit flat reads.
-            if (_rectangleStageCode.TryGetValue(description.PixelProgram.Module, out var code) &&
-                RequiresCapability(code, SpirvCapability.FragmentBarycentricKhr) &&
+            if (_barycentricModules.GetValueOrDefault(description.PixelProgram.Module) &&
                 (topology is PrimitiveTopology.TriangleStrip or PrimitiveTopology.TriangleFan ||
                  description.VertexStage.Stage == ShaderStageKind.Mesh ||
                  (description.PixelStage?.PixelProvokingVertexLast != true && pixel.InterpolatorSettings.Any(value => (value & 0x400u) != 0))))
