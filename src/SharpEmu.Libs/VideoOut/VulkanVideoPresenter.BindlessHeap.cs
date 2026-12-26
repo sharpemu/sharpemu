@@ -3,6 +3,7 @@
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -1116,6 +1117,11 @@ internal static unsafe partial class VulkanVideoPresenter
             // An R128 T# is its four words; the rest of the T# is zero.
             var full = new uint[8];
             words[..Math.Min(words.Length, 8)].CopyTo(full);
+            if (!ImageDescription.IsValidRange(new GuestSpan(new TextureDescriptorWords(full).BaseAddress, 1)))
+            {
+                return;
+            }
+
             var numericClass = ResourceMaterializer.HeapImageNumericClass(full, region.Heap.R128);
             if (numericClass == ImageNumericClass.Unsupported || (numericClass != ImageNumericClass.Float && !BindlessHeap.HoldsIntegers(slot)))
             {
