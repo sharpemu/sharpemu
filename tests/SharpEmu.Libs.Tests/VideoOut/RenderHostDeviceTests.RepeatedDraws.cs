@@ -424,6 +424,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var access = AccessFlags.None;
         draws.Submit(() =>
         {
+            draws.Record(draw, general);
             access = image.Backing.State.Access;
         });
         Assert.NotNull(image.HeapChanged);

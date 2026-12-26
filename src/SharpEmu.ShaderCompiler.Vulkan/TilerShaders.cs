@@ -161,6 +161,16 @@ public static class TilerShaders
 
         public uint Divide(uint left, uint right) => Builder.AddInstruction(SpirvOp.UDiv, UintType, left, right);
 
+        public uint Plane(uint component, uint binding, out uint variable, SpirvImageFormat format = SpirvImageFormat.Unknown)
+        {
+            var sampled = format == SpirvImageFormat.Unknown ? 1u : 2u;
+            var type = Builder.TypeImage(component, SpirvImageDim.Dim2D, false, false, false, sampled, format);
+            variable = Builder.AddGlobalVariable(Builder.TypePointer(SpirvStorageClass.UniformConstant, type), SpirvStorageClass.UniformConstant);
+            Builder.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            Builder.AddDecoration(variable, SpirvDecoration.Binding, binding);
+            return Builder.AddInstruction(SpirvOp.Load, type, variable);
+        }
+
         public uint Invocation()
         {
             var inputPointer = Builder.TypePointer(SpirvStorageClass.Input, UnsignedVector3Type);
@@ -465,9 +475,9 @@ public static class TilerShaders
     }
 
     // Create one module for each block shape, element size and transfer direction.
-    public static byte[] CreateBlockCopy(TilerBlockShape shape, uint elementBytes, bool toTiled)
+    public static byte[] CreateBlockCopy(TilerBlockShape shape, uint elementBytes, bool toTiled, bool image = false)
     {
-        if (elementBytes is not (1 or 2 or 4 or 8 or 16))
+        if (image ? elementBytes != 4 : elementBytes is not (1 or 2 or 4 or 8 or 16))
         {
             throw new ArgumentOutOfRangeException(nameof(elementBytes));
         }
@@ -506,7 +516,26 @@ public static class TilerShaders
         var linear = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(pz, shaderModule.LoadArgument(7)), shaderModule.Multiply(py, shaderModule.LoadArgument(6))), shaderModule.Multiply(px, shaderModule.GetUnsignedConstant(elementBytes)));
         var sourceBase = shaderModule.LoadArgument(0);
         var destinationBase = shaderModule.LoadArgument(1);
-        if (toTiled)
+        uint plane = 0;
+        if (image)
+        {
+            var view = shaderModule.Plane(shaderModule.UintType, 5, out plane, SpirvImageFormat.R32ui);
+            var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(shaderModule.UintType, 2), px, py);
+            var word = shaderModule.ShiftRight(shaderModule.Add(toTiled ? destinationBase : sourceBase, tiled), 2);
+            if (toTiled)
+            {
+                builder.AddDecoration(plane, SpirvDecoration.NonWritable);
+                var texel = builder.AddInstruction(SpirvOp.ImageRead, builder.TypeVector(shaderModule.UintType, 4), view, coord);
+                var value = builder.AddInstruction(SpirvOp.CompositeExtract, shaderModule.UintType, texel, 0);
+                builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, word), value);
+            }
+            else
+            {
+                var value = shaderModule.LoadWord(shaderModule.InputBufferVariable, word);
+                builder.AddStatement(SpirvOp.ImageWrite, view, coord, value);
+            }
+        }
+        else if (toTiled)
         {
             CopyElement(shaderModule, shaderModule.Add(sourceBase, linear), shaderModule.Add(destinationBase, tiled), elementBytes);
         }
@@ -521,7 +550,7 @@ public static class TilerShaders
 
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();
-        return shaderModule.Finish(main, 8, 8);
+        return shaderModule.Finish(main, 8, 8, image ? [plane] : []);
     }
 
     private static (ShaderModuleContext ShaderModuleContext, uint Main, uint X, uint Y) BeginConversion()
@@ -632,24 +661,15 @@ public static class TilerShaders
         var outsideY = builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, top, height);
         shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.LogicalOr, shaderModule.BooleanType, outsideX, outsideY));
 
-        uint Plane(uint component, uint binding, out uint variable)
-        {
-            var type = builder.TypeImage(component, SpirvImageDim.Dim2D, false, false, false, 1, SpirvImageFormat.Unknown);
-            variable = builder.AddGlobalVariable(builder.TypePointer(SpirvStorageClass.UniformConstant, type), SpirvStorageClass.UniformConstant);
-            builder.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
-            builder.AddDecoration(variable, SpirvDecoration.Binding, binding);
-            return builder.AddInstruction(SpirvOp.Load, type, variable);
-        }
-
         uint Fetch(uint plane, uint component, uint coord)
         {
             var texel = builder.AddInstruction(SpirvOp.ImageFetch, builder.TypeVector(component, 4), plane, coord, 2, U(0));
             return builder.AddInstruction(SpirvOp.CompositeExtract, component, texel, 0);
         }
 
-        var depthImage = Plane(floatType, 3, out var depthVariable);
+        var depthImage = shaderModule.Plane(floatType, 3, out var depthVariable);
         uint stencilVariable = 0;
-        var stencilImage = stencil ? Plane(uintType, 4, out stencilVariable) : 0;
+        var stencilImage = stencil ? shaderModule.Plane(uintType, 4, out stencilVariable) : 0;
         var clearDepth = shaderModule.LoadArgument(6);
         var clearStencil = shaderModule.LoadArgument(7);
         var clearQuantized = shaderModule.LoadArgument(8);

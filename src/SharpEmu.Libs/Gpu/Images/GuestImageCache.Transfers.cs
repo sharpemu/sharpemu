@@ -480,7 +480,10 @@ public sealed unsafe partial class GuestImageCache
             if (plan.Tiled)
             {
                 TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
-                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), immediateUpload: true);
+                var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
+                if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
+                    source.Handle, sourceOffset, readSize, plan.LinearSize, tiles)) return;
+                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: true);
             }
 
             if (plan.SwapBgra16)

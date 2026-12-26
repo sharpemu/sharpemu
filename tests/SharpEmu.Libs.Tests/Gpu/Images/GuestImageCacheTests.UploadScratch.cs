@@ -10,8 +10,10 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 
 public sealed partial class GuestImageCacheTests
 {
-    [Fact]
-    public void ConsecutiveTiledUploadsShareScratchAndPreserveBothImages()
+    [Theory]
+    [InlineData(GuestPixelFormat.Bits16UNorm, true)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, false)]
+    public void ConsecutiveTiledUploadsPreserveBothImagesAndOnlyUseScratchForNarrowTexels(GuestPixelFormat format, bool scratch)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -21,7 +23,7 @@ public sealed partial class GuestImageCacheTests
             var bytes = new byte[65536];
             Array.Fill(bytes, value);
             harness.Write(address, bytes);
-            var request = ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm,
+            var request = ImageRequestBuilders.Texture(RegisterWords.Texture(address, format,
                 128, 128, tile: GuestTileMode.Standard64KB), StreamedShape).Request;
             return harness.Image(harness.Acquire(ref request));
         }
@@ -31,7 +33,7 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.ReadImageBytes(first).AsSpan().IndexOfAnyExcept((byte)0x3c) < 0);
         Assert.True(harness.ReadImageBytes(second).AsSpan().IndexOfAnyExcept((byte)0xa5) < 0);
         var tiler = harness.Images.TilerForTest;
-        Assert.True(harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
+        Assert.Equal(scratch, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
         Assert.Equal(0UL, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
         Assert.True(harness.ReadImageBytes(Upload(0x71)).AsSpan().IndexOfAnyExcept((byte)0x71) < 0);
     }
