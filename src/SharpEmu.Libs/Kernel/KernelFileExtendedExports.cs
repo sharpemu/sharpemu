@@ -96,6 +96,11 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
         }
 
+        if (!stream.CanRead)
+        {
+            return MemoryBadDescriptor;
+        }
+
         if (requested == 0)
         {
             ctx[CpuRegister.Rax] = 0;
@@ -141,6 +146,11 @@ public static partial class KernelMemoryCompatExports
         if (stream is null)
         {
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_FOUND;
+        }
+
+        if (!stream.CanRead)
+        {
+            return MemoryBadDescriptor;
         }
 
         var entries = new (ulong Base, int Length)[count];
