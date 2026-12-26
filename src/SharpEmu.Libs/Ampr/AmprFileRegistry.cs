@@ -43,7 +43,6 @@ internal static class AmprFileRegistry
     private static readonly ConcurrentDictionary<uint, string> _aprResolvedPathsById = new();
     private static readonly Dictionary<string, uint> _aprIdsByHostPath = new(HostFsPath.Comparer);
     private const uint AprIdMask = 0x00FFFFFFu;
-    private static readonly ConcurrentDictionary<uint, byte> _loggedAprCollisionIds = new();
     // Resolved handles use a separate range from the 31-bit compatibility hashes.
     // Never reuse a handle while queued reads can still refer to it.
     private static uint _nextResolvedId = 0x80000000;
@@ -113,13 +112,6 @@ internal static class AmprFileRegistry
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.AprIdProbes);
             _aprResolvedPathsById[fileId] = hostPath;
             _aprIdsByHostPath.Add(hostKey, fileId);
-            // Demon's Souls resolves ~223k files, so ~1.5k of them share 24 bits: log a sample.
-            if (fileId != hashId && _loggedAprCollisionIds.Count < 16 && _loggedAprCollisionIds.TryAdd(hashId, 0))
-            {
-                Console.Error.WriteLine(
-                    $"[LOADER][WARN] ampr.apr_id_collision id=0x{hashId:X6} path='{guestPath}' moved_to=0x{fileId:X6}");
-            }
-
             return fileId;
         }
     }
@@ -149,7 +141,6 @@ internal static class AmprFileRegistry
         lock (_indexGate)
         {
             _hostPathsById.Clear();
-            _loggedAprCollisionIds.Clear();
             lock (_resolvedFileGate)
             {
                 _aprResolvedPathsById.Clear();
