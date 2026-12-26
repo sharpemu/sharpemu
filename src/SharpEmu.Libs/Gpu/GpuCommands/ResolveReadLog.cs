@@ -219,8 +219,8 @@ public sealed class ResolveReadLog
     }
 
     // A worker template can have a large high-water mark while this draw uses only a few reads.
-    private int CopyCapacity(int used, int previous, int templateCapacity) =>
-        _compact ? (int)Math.Clamp(2L * previous, used, templateCapacity) : templateCapacity;
+    private static int CopyCapacity(int used, int previous, int templateCapacity) =>
+        (int)Math.Clamp(2L * previous, used, templateCapacity);
 
     // A retired work item can spend the rest of the session on its owner's spare queue.
     // Smaller logs retain their storage, and a live template or worker always keeps all of its reads.
