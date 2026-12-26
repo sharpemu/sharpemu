@@ -66,8 +66,10 @@ public sealed class MeshIndexGroupsTests(HeadlessVulkanFixture fixture) : IClass
         Assert.True(groupCount <= 22);
     }
 
-    [Fact]
-    public void Cache_DropsTheGroupsOfAnIndexBufferTheGuestWrote()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Cache_DropsTheGroupsOfAnIndexBufferTheGuestWrote(bool recordedStore)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var harness = new CacheHarness(fixture.Vulkan);
@@ -84,7 +86,10 @@ public sealed class MeshIndexGroupsTests(HeadlessVulkanFixture fixture) : IClass
         Assert.True(cache.TryGet(request, out var groups));
         Assert.Equal(5u, groups.GroupCount);
 
-        harness.Cache.InvalidateMemory(address + 64, 4);
+        if (recordedStore)
+            harness.Worker.Run(() => Assert.True(harness.Cache.TryLandRecordedStore(address + 64, [0, 0, 1, 0])));
+        else
+            harness.Cache.InvalidateMemory(address + 64, 4);
         Assert.False(cache.TryGet(request, out _));
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 600, false, requiresDeviceAddress: true));
         Assert.False(cache.TryGet(request, out _));
