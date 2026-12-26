@@ -16,7 +16,8 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
     public const ImageLayout DestinationLayout = ImageLayout.General;
     private const uint SetsPerPool = 64;
 
-    private readonly record struct PipelineKey(uint Samples, Format Format);
+    // Widens: the source holds the codes of a 16-bit depth, not the depth itself.
+    private readonly record struct PipelineKey(uint Samples, Format Format, bool Widens);
 
     private readonly record struct CachedPipeline(PipelineKey Key, RenderPass RenderPass, Pipeline Pipeline);
 
@@ -167,7 +168,7 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         Result created;
         try
         {
-            if (key.Samples == 1)
+            if (key.Widens)
             {
                 var bits = key.Format == Format.D24UnormS8Uint ? 24 : 16;
                 fragment = CreateShader(BlitShaders.CreateColorToMultisampleDepthFragment(bits), "depth widening");
@@ -278,7 +279,7 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         if (destinationInfo.Samples == 1) access |= AccessFlags.DepthStencilAttachmentReadBit;
         destination.Transition(access, null, command);
 
-        var cached = GetPipeline(new PipelineKey(destinationInfo.Samples, destinationInfo.PixelFormat));
+        var cached = GetPipeline(new PipelineKey(destinationInfo.Samples, destinationInfo.PixelFormat, destinationInfo.Samples == 1 && sourceFormat == Format.R16Uint));
         var extent = new Extent2D(destinationInfo.Extent.Width, destinationInfo.Extent.Height);
         var framebufferInfo = new FramebufferCreateInfo
         {

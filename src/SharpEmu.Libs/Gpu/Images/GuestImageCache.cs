@@ -29,6 +29,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SpinReadWriteLock _lock = new();
     private readonly PageGuard _pages;
     private readonly ColorToMultisampleDepthBlit _blit;
+    private readonly DepthPlaneCopies _depthPlanes;
     private readonly GpuTiler _tiler;
     private PackedColorConverter? _packedColors;
     internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
@@ -66,6 +67,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
         _blit = new ColorToMultisampleDepthBlit(device, scheduler);
+        _depthPlanes = new DepthPlaneCopies(device, scheduler, _blit);
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
@@ -179,6 +181,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _packedColors?.Dispose();
         _mixedSamples?.Dispose();
         _tiler.Dispose();
+        _depthPlanes.Dispose();
         _blit.Dispose();
     }
 

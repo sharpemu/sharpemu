@@ -236,7 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             try
                             {
-                                if (CommandsRecorded) depth.CopyFrom(storage);
+                                if (CommandsRecorded) owner._imageCache.CopyImage(storage, depth);
                             }
                             finally
                             {

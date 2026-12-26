@@ -209,7 +209,7 @@ public sealed partial class GuestImageCache
                 ? ViewFormatRules.CopiesBetweenDepthAndColor(source.Backing.Format, destination.Backing.Format)
                 : ViewFormatRules.CopiesBetweenDepthAndColor(destination.Backing.Format, source.Backing.Format))))
         {
-            destination.CopyFrom(source);
+            CopyImage(source, destination);
         }
         else if (!CopyDepth16(destination, source))
         {
@@ -608,8 +608,17 @@ public sealed partial class GuestImageCache
         description.Data = default;
         description.Metadata = default;
         var storage = new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure);
-        storage.CopyFrom(depth);
+        CopyImage(depth, storage);
         return storage;
+    }
+
+    // Copies the levels both images have; the stencil plane is never copied and stays as it is.
+    internal void CopyImage(CachedImage source, CachedImage destination)
+    {
+        if (!_depthPlanes.TryCopy(source, destination))
+        {
+            destination.CopyFrom(source);
+        }
     }
 
     private ResourceSlotIdentifier ResolveDepthOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, bool exactFormat)
