@@ -44,13 +44,13 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         {
             var scheduler = harness.Scheduler;
             var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
-            buffer.Fill(offset, 8, 0x11223344);
+            buffer.Fill(offset, 8192, 0x11223344);
             var writer = scheduler.Flush();
             scheduler.Wait(writer);
 
             var gate = vulkan.CreateTimelineSemaphore();
             VulkanAsyncReadback.Ticket? ticket = null;
-            uint snapshot = 0;
+            var snapshot = new uint[1024];
             try
             {
                 // Hold the transfer queue before the readback so the test can inspect the actual
@@ -65,7 +65,11 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
                     SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold,
                 };
                 Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
-                Assert.True(readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], writer, out ticket));
+                var pieces = Enumerable.Range(1, snapshot.Length).Select(i => new ReadbackPiece(buffer, offset + (ulong)i * 4, 4)).ToArray();
+                pieces[0] = new ReadbackPiece(buffer, offset, 4);
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                Assert.True(readback.TryBegin(pieces, writer, out ticket));
+                Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 32 * pieces.Length);
                 Assert.False(readback.IsComplete(ticket!));
 
                 buffer.Fill(offset + 4, 4, 0x55667788);
@@ -95,13 +99,13 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
                 if (ticket is not null)
                 {
                     readback.Wait(ticket);
-                    readback.Complete(ticket, (_, bytes) => snapshot = BitConverter.ToUInt32(bytes));
+                    readback.Complete(ticket, (index, bytes) => snapshot[index] = BitConverter.ToUInt32(bytes));
                 }
                 scheduler.Finish();
                 vulkan.DestroySemaphore(gate);
             }
 
-            Assert.Equal(0x11223344u, snapshot);
+            Assert.All(snapshot, word => Assert.Equal(0x11223344u, word));
         });
         harness.Shutdown();
     }

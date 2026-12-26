@@ -528,9 +528,12 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private void ForgetSourceReads(Ticket ticket)
     {
         Predicate<SourceRead> fromTicket = read => read.Value == ticket.Value;
+        object? previous = null;
         foreach (var piece in ticket.Pieces)
         {
             var backing = piece.Source.BackingIdentity;
+            if (ReferenceEquals(backing, previous)) continue;
+            previous = backing;
             if (_sourceReads.TryGetValue(backing, out var reads))
             {
                 reads.RemoveAll(fromTicket);
@@ -660,7 +663,10 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             }
 
             var begin = piece.Source.BackingOffset(piece.SourceOffset);
-            reads.Add(new SourceRead(begin, begin + piece.Size, signalValue));
+            if (reads.Count != 0 && reads[^1].Value == signalValue && reads[^1].End == begin)
+                reads[^1] = reads[^1] with { End = begin + piece.Size };
+            else
+                reads.Add(new SourceRead(begin, begin + piece.Size, signalValue));
         }
 
         _hasSourceReads = _sourceReads.Count != 0;
