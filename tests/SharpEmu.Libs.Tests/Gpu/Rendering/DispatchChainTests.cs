@@ -277,6 +277,26 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
     }
 
+    internal static void StoreAnywhereBehindAGuardPass(DispatchChain chain)
+    {
+        chain.NoteGuardPass();
+        var stage = new ShaderStageResources(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true }, new());
+        chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0);
+        chain.Commit(deferred: false, promotions: 0);
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public void AStoreAnywhereReachesTheCountsOfADispatchBehindAGuestWait(long waits, bool held)
+    {
+        var chain = new DispatchChain();
+        StoreAnywhereBehindAGuardPass(chain);
+        chain.NoteGuestSyncs(waits);
+
+        Assert.Equal((held, false), (chain.HoldsGuardedArguments(BufferA, 12, dispatch: true), chain.HoldsGuardedArguments(BufferA, 12)));
+    }
+
     // The program names a buffer it writes and a range it reads. What it stores through other addresses can be what the next dispatch reads.
     [Theory]
     [InlineData(false)]

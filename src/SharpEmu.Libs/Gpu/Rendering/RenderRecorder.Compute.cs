@@ -244,13 +244,14 @@ internal sealed partial class RenderRecorder
                 arguments?.Rebind();
             }
 
+            var chain = Chain;
+            chain.NoteGuestSyncs(record.GuestSyncs);
             // The groups and thread limits come from the GPU-written counts; the pass binds its own pipeline, so it is
             // recorded before this dispatch's bindings and outside its checked window.
             using var threadDispatch = record.GpuThreadCounts
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
-            var chain = Chain;
             var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
                 ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
                 : default;

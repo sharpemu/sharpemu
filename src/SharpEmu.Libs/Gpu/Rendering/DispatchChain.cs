@@ -42,7 +42,8 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _recordWritten = new();
     private readonly List<GuestSpan> _recordAtomic = new();
     private readonly List<GuestSpan> _writtenSinceGuard = new();
-    private bool _unknownSinceGuard = true;
+    // The guest's waits in front of the first store of unknown extent behind the pass, -1 when no count holds any more.
+    private long? _unknownSinceGuard = -1;
     private bool _open;
     private bool _conservative;
     private bool _readImages;
@@ -61,6 +62,18 @@ internal sealed class DispatchChain
     // The preceding recording of this worker may have been discarded.
     public void BeginRecording() => _guestSynced = true;
 
+    // The waits and completion releases the guest passed in front of the next dispatch.
+    public void NoteGuestSyncs(long count)
+    {
+        _guestSynced |= count != _guestSyncs;
+        _guestSyncs = count;
+    }
+
+    public void NoteGuestFlush()
+    {
+        if (_unknownSinceGuard is not null) _unknownSinceGuard = -1;
+    }
+
     public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions, bool argumentsGuarded = false)
     {
         _recordArgumentsGuarded = argumentsGuarded;
@@ -69,8 +82,7 @@ internal sealed class DispatchChain
             Reset();
         }
 
-        _guestSynced |= record.GuestSyncs != _guestSyncs;
-        _guestSyncs = record.GuestSyncs;
+        NoteGuestSyncs(record.GuestSyncs);
         // A dropped barrier is only followed by a guest wait or release here: none is dropped behind one in its segment.
         var orderAcrossGuestSync = _guestSynced && _dropped;
         if (orderAcrossGuestSync)
@@ -157,9 +169,10 @@ internal sealed class DispatchChain
         return keep;
     }
 
-    public bool HoldsGuardedArguments(ulong address, ulong size)
+    // The command processor takes a dispatch's counts without waiting for shaders, so a store of unknown extent reaches them only behind a guest wait or flush.
+    public bool HoldsGuardedArguments(ulong address, ulong size, bool dispatch = false)
     {
-        if (_unknownSinceGuard)
+        if (_unknownSinceGuard is { } syncs && (!dispatch || syncs != _guestSyncs))
         {
             return false;
         }
@@ -178,19 +191,20 @@ internal sealed class DispatchChain
     public void NoteGuardPass()
     {
         _writtenSinceGuard.Clear();
-        _unknownSinceGuard = false;
+        _unknownSinceGuard = null;
     }
 
     private void NoteWritesSinceGuard()
     {
-        if (_unknownSinceGuard)
+        if (_unknownSinceGuard is -1)
         {
             return;
         }
 
         AddMerged(_writtenSinceGuard, _recordWritten);
         AddMerged(_writtenSinceGuard, _recordAtomic);
-        _unknownSinceGuard = _recordUnknownAccesses || _writtenSinceGuard.Count > MaxSpans;
+        if (_writtenSinceGuard.Count > MaxSpans) _unknownSinceGuard = -1;
+        else if (_recordUnknownAccesses) _unknownSinceGuard ??= _guestSyncs;
     }
 
     public void Commit(bool deferred, long promotions)

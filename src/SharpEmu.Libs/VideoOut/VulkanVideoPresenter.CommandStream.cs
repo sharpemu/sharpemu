@@ -1279,23 +1279,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _commandThread!.EnqueueDeferred(AgcExports.GlobalBarrierWork.Instance, isDraw: false);
                 return;
             }
-            // Inside a rendering scope whose draws only wrote attachments, the barrier matters only
-            // to what runs after the scope: everything before the scope is ordered by the barrier
-            // BeginRendering records, and a draw that stores to memory ends a deferred scope first.
-            if (RecordingHost.DeferGlobalBarriers && Recording._renderingActive && !Recording._renderingWritesMemory)
-            {
-                Recording._globalBarrierAfterRendering = true;
-                return;
-            }
 
-            Recording.EndRendering(ScopeBreak.GuestFlush);
-            if (RecordingHost.BatchBarriers)
-            {
-                RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
-                return;
-            }
-
-            RecordGlobalBarrier(BeginBatchedGuestCommands());
+            Recording.RecordGuestCacheFlush();
         }
 
         internal void RecordGlobalBarrier(CommandBuffer commandBuffer)

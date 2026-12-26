@@ -108,7 +108,11 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         {
             var state = new RenderingState { Width = 1, Height = 1, Layers = 1, Samples = 1 };
             presenter.RenderHost.BeginRendering(in state);
+            var chain = presenter.RenderHost.DispatchChain!;
+            Gpu.Rendering.DispatchChainTests.StoreAnywhereBehindAGuardPass(chain);
+            Assert.True(chain.HoldsGuardedArguments(0, 12, dispatch: true));
             ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+            Assert.False(chain.HoldsGuardedArguments(0, 12, dispatch: true));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_renderingActive"));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_globalBarrierAfterRendering"));
 

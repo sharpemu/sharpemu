@@ -240,11 +240,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _batchWords.Mapped.Slice((int)_batchOffset, (int)IndirectGuardPipeline.BatchWordBytes));
 
         // The first item records the pass. Later items can append until a command may have written their input.
-        private bool TryBatch(ulong address, ulong bytes, int count, bool open, BufferBinding? limits = null)
+        private bool TryBatch(ulong address, ulong bytes, int count, bool open, BufferBinding? limits = null, bool dispatch = false)
         {
             var recording = CurrentRecording();
             if (_batchGeneration == recording.Generation && _batchAccesses == recording.NativeAccesses && !_renderingWritesMemory &&
-                _batchCount + count <= IndirectGuardPipeline.BatchRecords && _chain.HoldsGuardedArguments(address, bytes) &&
+                _batchCount + count <= IndirectGuardPipeline.BatchRecords && _chain.HoldsGuardedArguments(address, bytes, dispatch) &&
                 (limits is null || limits.Value.Handle == _batchWords.Handle.Handle))
             {
                 if (GpuSyncProfile.Enabled) BarrierTally.DispatchGuardsShared.Increment();
@@ -288,7 +288,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             guarded = default;
             if (!source.HasDeviceAddress || (offset & 3) != 0 || axes.Length != 3 ||
-                (uint)axes[0] > 2 || (uint)axes[1] > 2 || (uint)axes[2] > 2 || !TryBatch(address, 12, 1, open: true, limits)) return false;
+                (uint)axes[0] > 2 || (uint)axes[1] > 2 || (uint)axes[2] > 2 || !TryBatch(address, 12, 1, open: true, limits, dispatch: true)) return false;
             var input = source.DeviceAddress + offset;
             var slot = _firstSlot + _batchCount;
             var words = BatchRecord(input);
