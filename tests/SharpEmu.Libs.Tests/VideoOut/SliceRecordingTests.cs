@@ -37,6 +37,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     {
         Assert.Equal(-1, VulkanVideoPresenter.InlineShare(3, 1, 1, 1, 1));
         Assert.Equal(12, VulkanVideoPresenter.InlineShare(32, 8, 1, 1, 1));
+        // Neither the recording in front of the share nor the one behind it may be too short.
+        Assert.Equal(-1, VulkanVideoPresenter.InlineShare(32, 7, 1, 1, 1));
+        Assert.Equal(-1, VulkanVideoPresenter.InlineShare(12, 8, 10, 10, 1));
     }
 
     [Fact]

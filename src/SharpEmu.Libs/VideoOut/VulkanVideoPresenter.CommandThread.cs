@@ -1651,7 +1651,7 @@ internal static partial class VulkanVideoPresenter
             {
                 if (slice.WatchHead && slice.Origin == 0) NoteHeadWait(false);
                 var stolenInline = slice.Items.Count;
-                if (SplitStolenSlices && _presenter.SlicesEnabled && stolenInline >= RestInlineItems + MinimumSliceItems)
+                if (SplitStolenSlices && _presenter.SlicesEnabled && !slice.Again && stolenInline >= RestInlineItems + MinimumSliceItems)
                 {
                     stolenInline = CutNearFlush(slice.Items, RestInlineItems);
                     QueueRestChunks(slice, stolenInline);
@@ -1715,6 +1715,10 @@ internal static partial class VulkanVideoPresenter
                         betweenItems();
                         CutAhead();
                     }
+                    else if (segment.Count >= RestInlineItems + MinimumSliceItems && _presenter.SlicesEnabled && !slice.Again)
+                    {
+                        ran += RecordAgain(slice, segment.First, end, betweenItems);
+                    }
                     else
                     {
                         for (var position = segment.First; position < end; position++)
@@ -1728,7 +1732,7 @@ internal static partial class VulkanVideoPresenter
                     {
                         // The worker published its final segment and will never touch the suffix.
                         var suffix = end + 1;
-                        var queueSuffix = segment.StopsRecording && _presenter.SlicesEnabled &&
+                        var queueSuffix = segment.StopsRecording && _presenter.SlicesEnabled && !slice.Again &&
                             slice.Items.Count - suffix >= MinimumSliceItems;
                         if (queueSuffix && slice.RestQueued)
                         {
@@ -1777,7 +1781,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             var inline = slice.Items.Count;
-            if (_presenter.SlicesEnabled && remaining >= RestInlineItems + MinimumSliceItems)
+            if (_presenter.SlicesEnabled && !slice.Again && remaining >= RestInlineItems + MinimumSliceItems)
             {
                 inline = CutNearFlush(slice.Items, slice.Resume + RestInlineItems);
                 QueueRestChunks(slice, inline);
@@ -1790,6 +1794,23 @@ internal static partial class VulkanVideoPresenter
             }
 
             return ran;
+        }
+
+        // The workers record the items of a refused segment once more, from the state it was refused for, while the first ones run here.
+        private int RecordAgain(RenderSlice slice, int first, int end, Action betweenItems)
+        {
+            var inline = first + RestInlineItems;
+            var parts = new RenderSlice[(end - inline + RestChunkItems - 1) / RestChunkItems];
+            for (var index = 0; index < parts.Length; index++)
+            {
+                var start = inline + (end - inline) * index / parts.Length;
+                parts[index] = new RenderSlice { Origin = 2, Again = true };
+                parts[index].Items.AddRange(CollectionsMarshal.AsSpan(slice.Items)[start..(inline + (end - inline) * (index + 1) / parts.Length)]);
+                _presenter.DispatchSlice(parts[index], urgent: true);
+            }
+
+            for (var position = first; position < inline; position++) RunInline(slice.Items[position], betweenItems);
+            return RestInlineItems + parts.Sum(part => JoinSlice(part, betweenItems));
         }
 
         private static readonly bool SplitStolenSlices = Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_STOLEN_SLICES") != "0";

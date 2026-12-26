@@ -121,17 +121,17 @@ public sealed unsafe class BindlessHeapDeviceTests
     }
 
     // A worker records dispatches that sample the one record of a heap, red (1) or green (2), and the join brings the heap
-    // up to date for them. The render thread runs them when the heap's elements have moved since, or when a store between
-    // the dispatches rewrites the record. Each dispatch binds a storage image of its own. The heap does not hold them, so none
+    // up to date for them. It is refused, and the render thread runs the first ones, when the heap's elements have moved since, or when a store
+    // between the dispatches rewrites the record. Each dispatch binds a storage image of its own. The heap does not hold them, so none
     // of them needs a barrier, unless a record names one of them before the join. The dispatches mark calls too, and the
     // join takes the marks once. A write of the GPU to their call record sends them to the render thread as well.
     [Theory]
-    [InlineData("record", 0, 2u, 2u)]
-    [InlineData("run", 16, 1u, 1u)]
-    [InlineData("store", 16, 1u, 2u)]
-    [InlineData("image", 16, 0u, 0u)]
-    [InlineData("call", 16, 1u, 1u)]
-    public void AWorkerRecordsDispatchesThatReadTheHeap(string changes, int refused, uint first, uint last)
+    [InlineData("record", false, 2u, 2u)]
+    [InlineData("run", true, 1u, 1u)]
+    [InlineData("store", true, 1u, 2u)]
+    [InlineData("image", true, 0u, 0u)]
+    [InlineData("call", true, 1u, 1u)]
+    public void AWorkerRecordsDispatchesThatReadTheHeap(string changes, bool refused, uint first, uint last)
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
         if (!GatePrerequisites.Ready(device)) return;
@@ -239,7 +239,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                 if (changes == "run") presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Request(heap.Demand, 100);
                 presenter.InvokeMethod("NoteHeapMemoryChanged");
                 cutter.Run();
-                Assert.Equal((refused, first, last), (inline, Result(0), Result(15)));
+                Assert.Equal((refused, first, last), (inline != 0, Result(0), Result(15)));
                 harness.Scheduler.Finish();
                 Assert.Equal(2L, presenter.GetField<long>("_callMarkSnapshots"));
             }

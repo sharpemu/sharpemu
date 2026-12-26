@@ -182,27 +182,37 @@ public sealed unsafe partial class RenderHostDeviceTests
             }
             byte[] last = [];
             var second = 1;
-            DirectBatch Repeat()
+            DirectBatch Repeat(int draws = 8)
             {
                 harness.Cache.RefreshSnapshot();
                 var repeated = new DirectBatch(small: true);
                 new ReadOnlySpan<uint>(batch.Words, batch.Used).CopyTo(new Span<uint>(repeated.Words, batch.Used));
-                for (var index = 0; index < 8; index++)
+                for (var index = 0; index < draws; index++)
                 {
                     Assert.True(repeated.TryPublish());
                 }
 
                 return repeated;
             }
-            // How many items a worker leaves to the render thread.
-            int RunInSlice(DirectBatch repeated)
+            // How many items the workers leave to the render thread.
+            int RunInSlice(DirectBatch[] batches, bool mappedSince = false)
             {
                 inline = 0;
                 presenter.InvokeMethod("FlushBatchedGuestCommands");
                 cutter.Call(static () => { });
-                cutter.Add(repeated);
+                foreach (var each in batches) cutter.Add(each);
                 cutter.AsProducer(host.FlushSlice);
-                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                var (_, done, slice) = Assert.Single(cutter.Cut());
+                Assert.All(batches, static each => Assert.Null(each.Strands[0]));
+                Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                if (mappedSince)
+                {
+                    slice.GetType().GetField("MappingVersion")!.SetValue(slice, -1L);
+                    var segment = ((System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!).Cast<object>().Single();
+                    var requests = segment.GetType().GetField("Requests")!.GetValue(segment)!;
+                    requests.GetType().GetField("ReadsUnmappedMemory")!.SetValue(requests, true);
+                }
+
                 cutter.Run();
                 return inline;
             }
@@ -216,7 +226,11 @@ public sealed unsafe partial class RenderHostDeviceTests
                     {
                         if (i == 1 && batch.Draws[1].Variant.Recipe is not null)
                         {
-                            Assert.Equal(1, presenter.InvokeMethod("RecordDirect", batch, i, 2, recorder));
+                            // Each stage reads one word by its address. The other pages are left to those who read them.
+                            var sweeps = Interlocked.Read(ref GuestBufferCache.BdaSweeps);
+                            if (sliced) Assert.Equal(0, RunInSlice([Repeat()]));
+                            else Assert.Equal(1, presenter.InvokeMethod("RecordDirect", batch, i, 2, recorder));
+                            Assert.Equal(sweeps, Interlocked.Read(ref GuestBufferCache.BdaSweeps));
                             continue;
                         }
                         Record(i);
@@ -265,6 +279,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Shift(0.5f);
                 Compare(sliced: true);
+                // What a recording found unmapped has been mapped since. The render thread runs eight items while the workers record the others again.
+                presenter.Run(() => Assert.Equal(8, RunInSlice([.. Enumerable.Range(0, 24).Select(_ => Repeat(1))], mappedSince: true)));
                 if (arguments != 0)
                 {
                     // A worker cannot record the second draw. It keeps the first one, and the render thread goes on behind it.
@@ -275,7 +291,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     {
                         var refused = Repeat();
                         refused.Draws[1].Arguments = unknown;
-                        Assert.Equal((1, 1), (RunInSlice(refused), refused.First));
+                        Assert.Equal((1, 1), (RunInSlice([refused]), refused.First));
                         presenter.InvokeMethod("FlushBatchedGuestCommands");
                     });
                     harness.Finish();

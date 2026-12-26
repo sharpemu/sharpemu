@@ -661,12 +661,12 @@ internal static unsafe partial class VulkanVideoPresenter
     private static long _inlineTicksPerItem;
 
     // Split the tail so that joining the prefix and executing the inline part overlap
-    // the remaining recording. A zero split just makes the prefix available earlier.
+    // the remaining recording. Both recordings have to be worth a join of their own.
     internal static int InlineShare(int tail, int recorded, long worker, long inline, long join)
     {
-        if (tail < 4) return -1;
-        var balanced = (tail * worker - recorded * join) / (worker + inline);
-        return (int)Math.Clamp(balanced, 0, Math.Min(tail, 16));
+        if (recorded < CommandThread.MinimumSliceItems) return -1;
+        var share = (int)Math.Clamp((tail * worker - recorded * join) / (worker + inline), 0, 16);
+        return share != 0 && tail - share >= CommandThread.MinimumSliceItems ? share : -1;
     }
 
     private static int InlineShare(int tail, SliceSegment segment)
@@ -711,6 +711,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int Origin;
         public long FirstSequence;
         public bool RestQueued;
+        // Holds items of a refused segment. Later segments of that slice follow it, so it queues nothing behind itself.
+        public bool Again;
         public Exception? Failure;
         private int _claimed;
 
