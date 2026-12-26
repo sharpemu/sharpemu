@@ -152,7 +152,8 @@ internal sealed class CacheHarness : IDisposable
         SchedulerHooks? hooks = null,
         bool startScheduler = true,
         IHostViewMemory? viewHost = null,
-        PhysicalVirtualMemory? memory = null)
+        PhysicalVirtualMemory? memory = null,
+        ICpuMemory? guest = null)
     {
         _vulkan = vulkan;
         _views = viewHost ?? HostViewMemory.Create();
@@ -167,7 +168,7 @@ internal sealed class CacheHarness : IDisposable
         }
 
         var space = backing?.Invoke(Memory) ?? Memory;
-        Cache = new GuestBufferCache(vulkan.DeviceInfo, Worker.Scheduler, Worker.Relay, Gpu.Pages, Memory, space);
+        Cache = new GuestBufferCache(vulkan.DeviceInfo, Worker.Scheduler, Worker.Relay, Gpu.Pages, guest ?? Memory, space);
         Images = new GuestImageCache(vulkan.DeviceInfo, Worker.Scheduler, Gpu.Pages, Cache, space, readbackLinearImages);
         Cache.ImageCache = Images;
         Cache.AllocatesMappedBuffers = false;

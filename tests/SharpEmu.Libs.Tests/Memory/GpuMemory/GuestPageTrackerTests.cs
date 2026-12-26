@@ -370,6 +370,7 @@ public sealed class GuestPageTrackerTests : IDisposable
         List<(ulong Page, int Span)> Walk()
         {
             var pages = new List<(ulong Page, int Span)>();
+            var epoch = _tracker.CpuDirtyEpoch;
             _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (runAddress, runSize) =>
             {
                 var span = Array.FindIndex(spans, candidate => runAddress >= candidate.Address && runAddress < candidate.End);
@@ -380,6 +381,7 @@ public sealed class GuestPageTrackerTests : IDisposable
                     pages.Add((page, span));
                 }
             });
+            plan.SweptEpoch = epoch;
             return pages;
         }
 
@@ -427,6 +429,7 @@ public sealed class GuestPageTrackerTests : IDisposable
         _tracker.MarkCpuDirtyPages(address + Region * 5 + Page * 4, 8);
         Assert.Empty(Walk());
         coverage.Set(address + Region * 5 + Page * 4, Page, covered: true);
+        _tracker.NoteCovered(address + Region * 5 + Page * 4, Page);
         covered.Add((address + Region * 5 + Page * 4, Page));
         Assert.Equal([(address + Region * 5 + Page * 4, 5)], Walk());
         Assert.Equal(Expected(), Walk());
@@ -438,6 +441,41 @@ public sealed class GuestPageTrackerTests : IDisposable
         Assert.False(coverage.Complete);
         _tracker.UntrackMemory(address, size);
         Release(address, size);
+    }
+
+    // Before each write a sweep has found the block clean. One that sees the write's epoch and an older version would keep it so.
+    [Fact]
+    public async Task AWriteNotedDuringASweepIsFoundByItOrTheNext()
+    {
+        const ulong address = 0x10_0000_0000;
+        var tracker = new GuestPageTracker(new PageGuard(new RecordingAddressSpace()));
+        var coverage = new PageCoverage();
+        coverage.Set(address, Page, covered: true);
+        var plan = GuestPageTracker.PlanSweep([new(address, Region)])!;
+        tracker.MarkCpuDirtyPages(address, Region);
+        long sweeps = 0, taken = 0, done = 0;
+        var sweeper = Task.Factory.StartNew(() =>
+        {
+            for (; Volatile.Read(ref done) == 0; Volatile.Write(ref sweeps, sweeps + 1))
+            {
+                var epoch = tracker.CpuDirtyEpoch;
+                tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (_, _) => Volatile.Write(ref taken, taken + 1));
+                plan.SweptEpoch = epoch;
+            }
+        }, TaskCreationOptions.LongRunning);
+        var found = SpinWait.SpinUntil(() => Volatile.Read(ref taken) == 1, 5000);
+        for (var write = 1; found && write <= 20_000; write++)
+        {
+            tracker.NoteCovered(address, Page);
+            var before = Volatile.Read(ref sweeps);
+            found = SpinWait.SpinUntil(() => Volatile.Read(ref sweeps) > before + 1, 5000);
+            tracker.MarkCpuDirtyPages(address, 8);
+            found = found && SpinWait.SpinUntil(() => Volatile.Read(ref taken) > write, 5000);
+        }
+
+        Volatile.Write(ref done, 1);
+        await sweeper;
+        Assert.True(found);
     }
 
     [Fact]

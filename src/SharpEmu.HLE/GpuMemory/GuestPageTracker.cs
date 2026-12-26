@@ -30,7 +30,7 @@ public sealed partial class GuestPageTracker
     private readonly object _regionGate = new();
     private readonly CpuDirtySummary _cpuDirtySummary = new();
 
-    private static readonly ThreadCounter SweepBlocks = new();
+    internal static readonly ThreadCounter SweepBlocks = new();
     private static readonly ThreadCounter SweepBlocksClean = new();
     private static readonly ThreadCounter SweepBlocksTaken = new();
     private static readonly ThreadCounter SweepPagesTaken = new();
@@ -909,6 +909,8 @@ public sealed partial class GuestPageTracker
         internal GuestSpan[] Spans { get; init; } = [];
         internal ulong[] Blocks { get; init; } = [];
         internal int FirstWord { get; init; }
+        // CpuDirtyEpoch from before the last sweep, which took every covered dirty page: only blocks noted since can hold one.
+        public long SweptEpoch { get; set; } = -1;
     }
 
     public static SweepPlan? PlanSweep(IReadOnlyList<GuestSpan> spans)
@@ -948,6 +950,38 @@ public sealed partial class GuestPageTracker
         return new SweepPlan { Spans = copy, Blocks = blocks, FirstWord = firstWord };
     }
 
+    // A plan that goes on from the last sweep of another one: what that did not look at counts as dirtied since.
+    public SweepPlan? PlanSweep(IReadOnlyList<GuestSpan> spans, SweepPlan? swept)
+    {
+        var plan = PlanSweep(spans);
+        if (plan is null || swept is null) return plan;
+        plan.SweptEpoch = swept.SweptEpoch;
+        var next = 0;
+        foreach (var span in plan.Spans)
+        {
+            var start = span.Address;
+            for (; next < swept.Spans.Length && swept.Spans[next].Address < span.End; next++)
+            {
+                var known = swept.Spans[next];
+                if (start < known.Address) NoteCovered(start, known.Address - start);
+                start = Math.Max(start, known.End);
+                if (known.End > span.End) break;
+            }
+
+            if (start < span.End) NoteCovered(start, span.End - start);
+        }
+
+        return plan;
+    }
+
+    // A buffer now holds these pages. A sweep passed over the dirty ones while none did.
+    public void NoteCovered(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, (region, _, _) =>
+    {
+        using var held = region.Lock.Hold();
+        _cpuDirtySummary.NoteDirtied(region.BaseAddress / BlockBytes);
+        return false;
+    });
+
     public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null) =>
         TakeSweepBlocks(plan, coverage, visit, blockVisited, null, 0, TrackerLayout.BlockCount);
 
@@ -967,7 +1001,7 @@ public sealed partial class GuestPageTracker
             {
                 var block = (ulong)word * 64 + (ulong)System.Numerics.BitOperations.TrailingZeroCount(pending);
                 pending &= pending - 1;
-                if (coverage.BlockAt(block) is not { } covered)
+                if (!_cpuDirtySummary.DirtiedSince(block, plan.SweptEpoch) || coverage.BlockAt(block) is not { } covered)
                 {
                     continue;
                 }

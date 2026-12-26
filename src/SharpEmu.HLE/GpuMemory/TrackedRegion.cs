@@ -511,13 +511,13 @@ public sealed class TrackedRegion
         var changed = _cpuDirty ^ _publishedCpuDirty;
         if (changed.Any)
         {
+            _publishedCpuDirty = _cpuDirty;
+            Interlocked.Increment(ref _cpuDirtyVersion);
+            // Behind the version: a sweep that reads the new epoch must not take the block for clean by the old one.
             if (_summary is not null && (_cpuDirty & changed).Any)
             {
                 StampDirtied(_cpuDirty & changed, _summary.NoteDirtied(BaseAddress / BlockBytes));
             }
-
-            _publishedCpuDirty = _cpuDirty;
-            Interlocked.Increment(ref _cpuDirtyVersion);
         }
 
         var writable = _cpuDirty & ~_protectedWhileDirty;

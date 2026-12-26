@@ -99,6 +99,58 @@ public sealed class GuestBufferWindowSweepTests : IClassFixture<HeadlessVulkanFi
         harness.Shutdown();
     }
 
+    // The guest maps and unmaps memory many times a frame. A sweep behind that looks only at what was mapped and at what was stored to, and the buffers are
+    // not marked as used each time.
+    [Fact]
+    public void ASweepGoesOnFromTheLastOneWhenTheMappingChanges()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong block = TrackerLayout.BlockBytes;
+        const ulong half = block / 2;
+        var address = harness.MapBacked(7 * block, ReadWrite);
+        address = (address + block - 1) & ~(block - 1);
+        var buffers = Enumerable.Range(0, 12).Select(index => harness.Worker.Run(() => harness.Cache.ObtainBuffer(address + (ulong)index * half, 0x1000, isWritten: false, allowStream: false))).ToArray();
+        byte seed = 0;
+        void Store(int index)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address + (ulong)index * half, 8));
+            harness.Write(address + (ulong)index * half, Pattern(0x20, ++seed));
+        }
+
+        // The blocks a sweep of the spans looks at.
+        long Sweep(params GuestSpan[] spans) => harness.Worker.Run(() =>
+        {
+            GuestPageTracker.SweepBlocks.Take();
+            harness.Cache.PrepareBda(spans);
+            return GuestPageTracker.SweepBlocks.Take();
+        });
+        void Holds(int index, byte expected) => Assert.Equal(Pattern(0x20, expected), harness.ReadBack(buffers[index].Buffer, buffers[index].Offset, 0x20));
+
+        Sweep(new GuestSpan(address, 3 * block), new GuestSpan(address + 4 * block, half));
+        var touches = Interlocked.Read(ref GuestBufferCache.BdaTouches);
+        Store(2);
+        // The first lies in a gap between the spans, the second behind the end of the last one, in a block of it.
+        Store(6);
+        Store(9);
+        Assert.Equal(2, Sweep(new GuestSpan(address, 3 * block), new GuestSpan(address + 4 * block, half - 0x1000)));
+        Holds(2, 1);
+        // Block 1 is unmapped, the gap filled, the last span longer.
+        Store(0);
+        Assert.Equal(3, Sweep(new GuestSpan(address, block), new GuestSpan(address + 2 * block, 3 * block)));
+        Holds(6, 2);
+        Holds(9, 3);
+        Holds(0, 4);
+        Assert.Equal(0, Sweep(new GuestSpan(address, block), new GuestSpan(address + 2 * block, 3 * block)));
+        // Stored to while no span had it.
+        Store(3);
+        Sweep(new GuestSpan(address, block), new GuestSpan(address + 2 * block, 2 * block));
+        Assert.Equal(1, Sweep(new GuestSpan(address, 3 * block)));
+        Holds(3, 5);
+        Assert.Equal(touches, Interlocked.Read(ref GuestBufferCache.BdaTouches));
+        harness.Shutdown();
+    }
+
     // The window's own state: a second windowed preparation with nothing new written sweeps nothing, and a write inside the
     // window is taken by the next one.
     [Fact]

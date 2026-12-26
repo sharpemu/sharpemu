@@ -1833,7 +1833,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public GuestPageTracker.SweepPlan? Plan;
         public bool PlanBuilt;
 
-        public void Reset(ulong mapping, ulong fullMapping)
+        // swept: the plan of an earlier sweep, which the next one goes on from.
+        public void Reset(ulong mapping, ulong fullMapping, GuestPageTracker.SweepPlan? swept)
         {
             InUse = true;
             Mapping = mapping;
@@ -1845,7 +1846,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Epoch = -1;
             Registrations = -1;
             SweptAt = -1;
-            Plan = null;
+            Plan = swept;
             PlanBuilt = false;
         }
     }
@@ -1860,7 +1861,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (!_bdaFull.InUse || _bdaFull.Mapping != mapping)
         {
             DeferTouches(_bdaFull);
-            _bdaFull.Reset(mapping, mapping);
+            _bdaFull.Reset(mapping, mapping, _bdaFull.Plan);
         }
 
         return _bdaFull;
@@ -1879,7 +1880,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var fresh = _bdaWindowStates[_bdaWindowNext];
         _bdaWindowNext = (_bdaWindowNext + 1) % BdaWindowStateCount;
         DeferTouches(fresh);
-        fresh.Reset(mapping, fullMapping);
+        fresh.Reset(mapping, fullMapping, _bdaFull.Plan);
         return fresh;
     }
 
@@ -2040,7 +2041,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 {
                     _finiteSpans.Clear();
                     _finiteSpans.AddRange(finite);
-                    _finiteSweep.Reset(state.Mapping, state.FullMapping);
+                    _finiteSweep.Reset(state.Mapping, state.FullMapping, _bdaFull.Plan);
                 }
                 state = _finiteSweep;
                 spans = finite;
@@ -2051,8 +2052,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 if (!state.PlanBuilt)
                 {
-                    state.Plan = GuestPageTracker.PlanSweep(spans);
+                    state.Plan = _tracker.PlanSweep(spans, state.Plan);
                     state.PlanBuilt = true;
+                    // The plan noted what is new to it, and this sweep takes that.
+                    epoch = _tracker.CpuDirtyEpoch;
                 }
 
                 // The buffers' copies are collected as the sweep visits them and staged when it ends.
@@ -2098,6 +2101,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
                 state.Swept = true;
                 state.Epoch = epoch;
+                state.Plan?.SweptEpoch = epoch;
                 state.Registrations = registrations;
                 state.SweptAt = time;
                 Interlocked.Increment(ref BdaSweeps);
@@ -2304,7 +2308,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool _sweepActive;
 
     // A sweep that stages fewer bytes copies them on the render thread alone.
-    internal const ulong ParallelSweepCopyBytes = 256 * 1024;
+    internal const ulong ParallelSweepCopyBytes = 2 * 1024 * 1024;
 
     // Guest bytes per piece a copying thread takes.
     private const ulong SweepPieceBytes = 64 * 1024;
@@ -2469,7 +2473,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    // Stage the sweep in buffer order on the caller. Independent uploads still use the copy workers.
     private bool StageSweep(GpuRingBuffer staging, Span<BufferCopy> copies, ulong baseOffset)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferStagingUpload);
@@ -2497,7 +2500,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 uploadBase += upload.TotalSize;
             }
 
-            return _sweepCopy.Run(_sweepPieces, count, parallel: false);
+            return _sweepCopy.Run(_sweepPieces, count, parallel: uploadBase - baseOffset >= ParallelSweepCopyBytes);
         }
     }
 
@@ -3872,6 +3875,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (insert)
         {
             _bufferPages.Set(buffer.RangeBegin, buffer.RangeSize, covered: true);
+            _tracker.NoteCovered(buffer.RangeBegin, buffer.RangeSize);
             _registry.RegisterBuffer(bufferIdentifier, _retirementPolicy.CurrentTick);
             buffer.CacheIdentifier = bufferIdentifier;
             _registrationGeneration++;

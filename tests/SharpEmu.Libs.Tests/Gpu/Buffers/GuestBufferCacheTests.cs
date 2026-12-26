@@ -540,7 +540,6 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    // An upload of ParallelSweepCopyBytes or more copies with the parallel copy's helpers, into the ring or a temporary source.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1507,6 +1506,21 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    [Fact]
+    public void LargeSweepsShareGuestReadsWithCopyWorkers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || Environment.ProcessorCount == 1) return;
+        var memory = new ParallelGuestCopyTests.PatternMemory { DelayMilliseconds = 1 };
+        using var harness = new CacheHarness(_vulkan, guest: memory);
+        const ulong size = GuestBufferCache.ParallelSweepCopyBytes;
+        var address = harness.MapBacked(size, ReadWrite);
+        harness.Worker.Run(() => harness.Cache.FindBuffer(address, size));
+        memory.ReadsByThread.Clear();
+        harness.Worker.Run(() => harness.Cache.PrepareBda([new GuestSpan(address, size)]));
+        Assert.True(memory.ReadsByThread.Count > 1);
+        harness.Shutdown();
+    }
+
     // A device-address sweep stages its buffers together: on the render thread alone for a small sweep,
     // with helper threads once it stages ParallelSweepCopyBytes, and each buffer on its own when the
     // sweep is more than the staging ring takes at once. Each way leaves the bytes in the buffers and the
@@ -1526,7 +1540,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     private static (bool CpuDirty, bool GpuDirty, HostPageProtection Protection)[] SweepAndDescribePages(HeadlessVulkan vulkan,
         bool large, bool overStagingLimit, bool sweep)
     {
-        const int bufferCount = 24;
+        const int bufferCount = 48;
         const ulong bufferBytes = 0x20000;
         const ulong pageBytes = 0x1000;
         using var harness = new CacheHarness(vulkan);

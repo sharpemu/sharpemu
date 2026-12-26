@@ -12,7 +12,7 @@ public sealed unsafe class ParallelGuestCopyTests
 {
     // Guest memory whose bytes follow from their addresses. Reads can be slowed down and fail at one
     // address, and each thread's reads are counted.
-    private sealed class PatternMemory : ICpuMemory
+    internal sealed class PatternMemory : ICpuMemory
     {
         public int DelayMilliseconds { get; init; }
 
