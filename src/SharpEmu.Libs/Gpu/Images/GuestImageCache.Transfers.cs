@@ -429,6 +429,28 @@ public sealed unsafe partial class GuestImageCache
         return true;
     }
 
+    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset,
+        bool expandBlocks = false, byte[]? backingBytes = null)
+    {
+        var readSize = GuestReadSize(image.Description, plan);
+        var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
+        if (plan.Tiled)
+        {
+            var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
+            if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
+                source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, expandBlocks)) return;
+            linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: !expandBlocks, expandBlocks);
+        }
+
+        if (plan.SwapBgra16)
+        {
+            linear = _tiler.SwapBgra16(linear);
+        }
+
+        DumpVolumeUpload(image, source, sourceOffset, linear, plan, backingBytes);
+        UploadRegions(image, plan.Regions, linear);
+    }
+
     private void UploadFromBuffer(CachedImage image, in ImageRequest request, GpuBuffer source, ulong sourceOffset, byte[]? backingBytes = null, uint firstLayer = 0,
         IReadOnlyList<SharpEmu.HLE.GpuMemory.GuestSpan>? notResident = null)
     {
@@ -475,24 +497,8 @@ public sealed unsafe partial class GuestImageCache
                 plan.Tiles.RemoveAll(tile => notResident.Contains(new SharpEmu.HLE.GpuMemory.GuestSpan(tile.TiledOffset, tile.TiledSize)));
             }
 
-            var readSize = GuestReadSize(info, plan);
-            var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
-            if (plan.Tiled)
-            {
-                TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
-                var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
-                if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
-                    source.Handle, sourceOffset, readSize, plan.LinearSize, tiles)) return;
-                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: true);
-            }
-
-            if (plan.SwapBgra16)
-            {
-                linear = _tiler.SwapBgra16(linear);
-            }
-
-            DumpVolumeUpload(image, source, sourceOffset, linear, plan, backingBytes);
-            UploadRegions(image, plan.Regions, linear);
+            if (plan.Tiled) TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
+            UploadColor(image, plan, source, sourceOffset, backingBytes: backingBytes);
             return;
         }
 

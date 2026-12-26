@@ -394,14 +394,7 @@ public sealed unsafe partial class GuestImageCache
 
             var info = image.Description;
             var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(info.Data.Address, info.Data.Size);
-            var linear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, plan.LinearSize,
-                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), expandBlocks: true);
-            if (plan.SwapBgra16)
-            {
-                linear = _tiler.SwapBgra16(linear);
-            }
-
-            UploadRegions(image, plan.Regions, linear);
+            UploadColor(image, plan, source, sourceOffset, expandBlocks: true);
             WatchImage(imageIdentifier);
             TakeGpuOwnership(image);
         }

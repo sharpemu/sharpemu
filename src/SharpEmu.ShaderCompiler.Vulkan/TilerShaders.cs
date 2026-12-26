@@ -525,6 +525,12 @@ public static class TilerShaders
             BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5))),
             shaderModule.LoadArgument(13));
         var tiled = shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)), offset);
+        if (!toTiled)
+        {
+            // DCC key 0x10 selects the first element of each 256-byte block relative to the surface.
+            var expand = builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, shaderModule.LoadArgument(ExpandBlocksArgument), shaderModule.GetUnsignedConstant(0));
+            tiled = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, expand, shaderModule.And(tiled, shaderModule.GetUnsignedConstant(~0xffu)), tiled);
+        }
         var linear = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(pz, shaderModule.LoadArgument(7)), shaderModule.Multiply(py, shaderModule.LoadArgument(6))), shaderModule.Multiply(px, shaderModule.GetUnsignedConstant(elementBytes)));
         var sourceBase = shaderModule.LoadArgument(0);
         var destinationBase = shaderModule.LoadArgument(1);
@@ -553,11 +559,7 @@ public static class TilerShaders
         }
         else
         {
-            // DCC key 0x10: every element of a 256-byte block reads as the block's first element. The block
-            // start is 256-aligned relative to the surface, and elements never straddle it.
-            var expand = builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, shaderModule.LoadArgument(ExpandBlocksArgument), shaderModule.GetUnsignedConstant(0));
-            var expandedTiled = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, expand, shaderModule.And(tiled, shaderModule.GetUnsignedConstant(~0xffu)), tiled);
-            CopyElement(shaderModule, shaderModule.Add(sourceBase, expandedTiled), shaderModule.Add(destinationBase, linear), elementBytes);
+            CopyElement(shaderModule, shaderModule.Add(sourceBase, tiled), shaderModule.Add(destinationBase, linear), elementBytes);
         }
 
         builder.AddStatement(SpirvOp.Return);

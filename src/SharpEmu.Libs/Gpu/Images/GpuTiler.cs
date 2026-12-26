@@ -884,11 +884,11 @@ public sealed unsafe class GpuTiler : IDisposable
     }
 
     internal bool TryDetileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, VkBuffer tiled, ulong tiledOffset,
-        ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers)
+        ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, bool expandBlocks)
     {
         if (!CanTileImage(image, regions, transfers)) return false;
         var dispatches = new List<TransferDispatch>();
-        Prepare(false, tiledCapacity, linearCapacity, transfers, tiledOffset & (StorageAlignment - 1), 0, dispatches);
+        Prepare(false, tiledCapacity, linearCapacity, transfers, tiledOffset & (StorageAlignment - 1), 0, dispatches, expandBlocks);
         Record(false, tiled, tiledOffset, tiledCapacity, default, 0, 0, dispatches, false, image);
         return true;
     }

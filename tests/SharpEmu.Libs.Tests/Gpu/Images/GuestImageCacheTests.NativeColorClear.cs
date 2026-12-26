@@ -213,16 +213,23 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
-    // A uniform 0x10 slice on a surface the expansion cannot prove right (here: linear) keeps its keys and its image.
-    [Fact]
-    public void NativeColorClear_DccBlockFirstElementKeyIsRefusedOnALinearSurface()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeColorClear_ExpandsDccBlocksDirectlyOnlyOnTiledSurfaces(bool tiled)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataAddress = address + 0x10000;
-        var target = AsColorTarget(LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
-            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        var target = AsColorTarget(tiled
+            ? ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm,
+                128, 128, tile: GuestTileMode.Standard64KB), StreamedShape).Request
+            : LinearRequest(address, 8, Format.R16G16B16A16Sfloat, GuestPixelFormat.Bits16_16_16_16Float,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        var data = new byte[65536];
+        for (var i = 0; i < data.Length; i += 256) data.AsSpan(i, 4).Fill(0x37);
+        if (tiled) harness.Write(address, data);
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
         target.Description.Metadata.NativeColorClear = true;
@@ -230,9 +237,10 @@ public sealed partial class GuestImageCacheTests
         var identifier = harness.Find(ref target);
 
         harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));
-        Assert.Equal(0x10101010u, harness.ReadUInt32(metadataAddress));
-        Assert.Equal(new byte[8], harness.ReadImageBytes(harness.Image(identifier)));
+        Assert.Equal(tiled ? uint.MaxValue : 0x10101010u, harness.ReadUInt32(metadataAddress));
+        Assert.Equal(tiled ? Enumerable.Repeat((byte)0x37, data.Length).ToArray() : new byte[8], harness.ReadImageBytes(harness.Image(identifier)));
         Assert.True(harness.Images.NativeColorClearSettled(identifier, target));
+        Assert.Equal(0UL, harness.Worker.Run(() => harness.Images.TilerForTest.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
