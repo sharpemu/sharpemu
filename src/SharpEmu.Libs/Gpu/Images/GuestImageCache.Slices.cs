@@ -297,7 +297,7 @@ public sealed partial class GuestImageCache
 
     // The serial overlap loop restricted to the outcomes that leave the cache unchanged; false names
     // the mutation the render thread has to perform instead.
-    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates, bool exactFormat,
+    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, in ImageQueryResults candidates, bool exactFormat,
         out ResourceSlotIdentifier result, out int mip, out int layer, out SliceLookupFailure failure)
     {
         result = ResourceSlotIdentifier.Invalid;
@@ -463,9 +463,9 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    private List<ResourceSlotIdentifier> CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
+    private ImageQueryResults CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
     {
-        var result = new List<ResourceSlotIdentifier>();
+        var result = new ImageQueryResults();
         if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
         {
             return result;

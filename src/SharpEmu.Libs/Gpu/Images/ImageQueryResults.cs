@@ -30,6 +30,9 @@ internal struct ImageQueryResults
         }
     }
 
+    public bool Contains(ResourceSlotIdentifier imageIdentifier) =>
+        _overflow?.Contains(imageIdentifier) ?? _inline[..Count].Contains(imageIdentifier);
+
     public void Add(ResourceSlotIdentifier imageIdentifier)
     {
         if (_overflow is null && Count < InlineCapacity)
