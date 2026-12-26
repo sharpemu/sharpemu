@@ -924,9 +924,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
             }
 
-            // Only the GPU queue submits. What it is binding now is bound when it gets to this.
-            if (tick <= _scheduler.Timeline.LastSubmittedTick) _scheduler.Timeline.Wait(tick);
-            else if (!_relay.TryRunOnGpuQueue(() => { if (tick < _scheduler.CurrentTick) _scheduler.EnsureSubmitted(tick); else _scheduler.Flush(); })) return false;
+            // Only the GPU queue ends a submission. What it is binding now is bound when it gets to this.
+            if (tick <= _scheduler.HandedOffTick) _scheduler.Timeline.Wait(tick);
+            else if (!_relay.TryRunOnGpuQueue(() => _scheduler.HandOff(tick))) return false;
         }
 
         return false;
@@ -3754,7 +3754,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var busy = false;
         if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
-            guestRead: !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload,
             streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead))
         {
             foreach (var copy in copies)
@@ -4534,7 +4533,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private bool TryBeginDownloadAsync(List<DownloadPiece> copies, out VulkanAsyncReadback.Ticket ticket, out ulong[] writeTicks,
-        out bool busy, bool guestRead = false, bool streamRead = false)
+        out bool busy, bool streamRead = false)
     {
         ticket = null!;
         writeTicks = [];
@@ -4568,16 +4567,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        if (waitTick >= _scheduler.CurrentTick)
-        {
-            _scheduler.Flush();
-        }
-        else
-        {
-            if (guestRead) _scheduler.EnsureReadbackSubmitted(waitTick);
-            else _scheduler.EnsureSubmitted(waitTick);
-        }
-
+        _scheduler.HandOff(waitTick);
         var pieces = new ReadbackPiece[copies.Count];
         for (var index = 0; index < pieces.Length; index++)
         {

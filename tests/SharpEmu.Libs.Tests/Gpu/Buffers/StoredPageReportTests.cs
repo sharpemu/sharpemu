@@ -47,7 +47,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
             Harness = below?.Harness ?? new CacheHarness(vulkan);
             if (_ownsHarness)
             {
-                Harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, Harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+                Harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, Harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, Harness.Scheduler.QueueGate);
                 Harness.Cache.EagerReadbacksEnabled = true;
             }
 

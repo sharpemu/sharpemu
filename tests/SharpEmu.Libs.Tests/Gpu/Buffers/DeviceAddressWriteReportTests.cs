@@ -66,7 +66,7 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan!);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan!.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan!.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
         bool Read() => harness.Cache.TrySynchronizeCpuRead(address + 0x100, 4, SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
         harness.Worker.Run(() =>

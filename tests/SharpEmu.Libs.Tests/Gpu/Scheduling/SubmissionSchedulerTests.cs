@@ -105,6 +105,27 @@ public sealed class SubmissionSchedulerTests
         Assert.Equal(4UL, _device.Submits[1].Tick);
     }
 
+    // The queue can be taken for a while. The thread that records goes on, and a thread that needs the work waits for it.
+    [Fact]
+    public void AHandOffLeavesTheWaitForTheQueueToOthers()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        scheduler.FlushDeferred([]);
+        var reader = new Thread(() => scheduler.Timeline.Wait(2)) { IsBackground = true };
+        lock (_device.QueueGate)
+        {
+            scheduler.HandOff(ulong.MaxValue);
+            Assert.Equal(2UL, scheduler.HandedOffTick);
+            reader.Start();
+            Assert.False(reader.Join(100));
+            Assert.Empty(_device.Submits);
+        }
+
+        Assert.True(reader.Join(5000));
+        Assert.Equal(2UL, Assert.Single(_device.Submits).Tick);
+    }
+
     [Fact]
     public void FailedHandoffNeverWaitsOnTheRejectedTick()
     {
@@ -136,7 +157,8 @@ public sealed class SubmissionSchedulerTests
         scheduler.EndRecording(worker);
         var first = scheduler.FlushDeferred([worker]);
         var second = scheduler.FlushDeferred([]);
-        scheduler.EnsureReadbackSubmitted(first);
+        scheduler.HandOff(first);
+        scheduler.EnsureSubmitted(second);
         Assert.Equal((2, first), _device.ReadbackBoundary);
         Assert.Equal(second, Assert.Single(_device.Submits).Tick);
     }

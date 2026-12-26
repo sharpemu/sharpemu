@@ -27,10 +27,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _debugUtils.DestroyDebugUtilsMessenger(_instance, _debugMessenger, null);
             }
             _vulkanReady = false;
-            lock (_queueGate)
-            {
-                _vk.DeviceWaitIdle(_device);
-            }
+            WaitForDevice();
 
             // Linked compiles still waiting for admission give up, so neither the prewarm's stop nor the drain below waits for
             // them.

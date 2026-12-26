@@ -196,7 +196,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var host = (IShaderPipelineHost)presenter.Instance;
                 var render = presenter.RenderHost;
                 var vulkan = _vulkan!;
-                using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+                using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, harness.Scheduler.QueueGate);
                 harness.Cache.AsyncReadback = readback;
                 try
                 {

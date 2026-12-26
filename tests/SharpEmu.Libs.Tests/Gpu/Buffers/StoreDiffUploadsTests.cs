@@ -118,7 +118,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
         var text = address + 0x300;
         byte[] glyphs = [.. Enumerable.Range(0, 64).Select(index => (byte)(index * 3 + 1))];
@@ -181,6 +181,44 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
             Assert.Equal(glyphs, harness.ReadBack(buffer, offset + 0x300, (ulong)glyphs.Length));
         }
 
+        StopReadbacks(harness);
+    }
+
+    // Only some pages are read back at once. The others follow while nothing else is submitted.
+    [Fact]
+    public void EveryStoreOfManyPagesReachesGuestMemory()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
+        const int pages = 7;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        ulong[] stores = [.. Enumerable.Range(0, pages).Select(index => address + 2 * (ulong)index * Page + 0x310)];
+        ulong size = 2 * pages * Page;
+        void WriteOnCpu(byte value)
+        {
+            foreach (var store in stores)
+            {
+                harness.Cache.InvalidateMemory(store + 0x400, 4);
+                harness.Write(store + 0x400, [value, value, value, value]);
+            }
+        }
+
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, isWritten: false));
+        WriteOnCpu(1);
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, size));
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, isWritten: false));
+        WriteOnCpu(2);
+        harness.Worker.Run(() =>
+        {
+            foreach (var store in stores) buffer.Fill(offset + (store - address), 4, 0xEEEEEEEE);
+            harness.Scheduler.Finish();
+            foreach (var store in stores) harness.Cache.NoteDeviceAddressWrites(store, 4);
+        });
+        LandMerges(harness);
+
+        Assert.Equal(0, harness.Cache.PendingShaderMerges);
+        Assert.All(stores, store => Assert.Equal(0xEEEEEEEE, harness.ReadUInt32(store)));
         StopReadbacks(harness);
     }
 
@@ -282,7 +320,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
         const int size = StoreDiffUploads.PageBytes;
         byte[] sent = [.. Enumerable.Repeat((byte)1, size)];
@@ -393,7 +431,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
         const int size = StoreDiffUploads.PageBytes;
         void Write(byte value, int from = 0, int length = size)
@@ -544,7 +582,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
         byte[] file = [.. Enumerable.Repeat((byte)1, StoreDiffUploads.PageBytes)];
         var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));

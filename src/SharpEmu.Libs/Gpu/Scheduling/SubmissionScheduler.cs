@@ -562,17 +562,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         worker.HandOff(readbackEnd, readbackTick);
     }
 
-    internal void EnsureReadbackSubmitted(ulong tick)
-    {
-        if (_deferredTicks.Count > 1 && tick >= _deferredTicks[0] && tick < _deferredTicks[^1])
-        {
-            SendDeferredBatch(tick);
-            WaitForHandedOffSubmissions(tick);
-            return;
-        }
-        EnsureSubmitted(tick);
-    }
-
     public void EnsureSubmitted(ulong tick)
     {
         ThrowIfDeferredSubmitFailed();
@@ -588,6 +577,16 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             SubmitDeferred();
         }
     }
+
+    // The submit thread sends the work up to the tick, for a reader that waits for it. This thread waits only for a batch that is still on its way.
+    internal void HandOff(ulong tick)
+    {
+        if (tick >= CurrentTick) FlushDeferred(default);
+        if (_deferredTicks.Count != 0 && tick >= _deferredTicks[0]) SendDeferredBatch(tick);
+    }
+
+    // The newest tick that is submitted or on its way there. Any thread can wait for it.
+    internal ulong HandedOffTick => Math.Max(_timeline.LastSubmittedTick, Volatile.Read(ref _submitWorker)?.HandedThrough ?? 0);
 
     public void FlushAndWait()
     {
