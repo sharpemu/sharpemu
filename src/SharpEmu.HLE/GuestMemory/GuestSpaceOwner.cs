@@ -417,25 +417,47 @@ public sealed class GuestSpaceOwner : IDisposable
 
         using (EnterMappingLock())
         {
-            if (!TryTakeFreeRange(address, size))
+            for (ulong done = 0; done < size;)
             {
-                failure = HostViewFailure.AddressUnavailable;
-                return false;
-            }
-
-            if (_views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure))
-            {
-                if (!TryAddMappedRange(address, size, RangeKind.Backed))
+                var bytes = SharedBackingViews.BytesOfOneView(offset + done, size - done);
+                if (!MapSharedView(address + done, bytes, offset + done, protection, out failure))
                 {
-                    OnFatal($"Cannot map shared backing. A mapped range overlaps 0x{address:X16}.");
+                    if (done != 0 && !UnmapShared(address, done))
+                    {
+                        OnFatal($"Could not remove the first views of a mapping at 0x{address:X16}.");
+                    }
+
+                    return false;
                 }
 
-                return true;
+                done += bytes;
             }
 
-            AddFreeRange(address, size);
+            return true;
+        }
+    }
+
+    // Called under _mappingLock.
+    private bool MapSharedView(ulong address, ulong size, ulong offset, HostPageProtection protection, out HostViewFailure failure)
+    {
+        if (!TryTakeFreeRange(address, size))
+        {
+            failure = HostViewFailure.AddressUnavailable;
             return false;
         }
+
+        if (_views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure))
+        {
+            if (!TryAddMappedRange(address, size, RangeKind.Backed))
+            {
+                OnFatal($"Cannot map shared backing. A mapped range overlaps 0x{address:X16}.");
+            }
+
+            return true;
+        }
+
+        AddFreeRange(address, size);
+        return false;
     }
 
     public bool UnmapShared(ulong address, ulong size)

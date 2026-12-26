@@ -54,6 +54,12 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     public ulong Size => _backing?.Size ?? 0;
 
+    // The host unmaps whole views only. When a part of one goes, all of the rest is mapped again.
+    internal const ulong LargestView = 2UL << 20;
+
+    // How many of the bytes from the offset on one view holds.
+    public static ulong BytesOfOneView(ulong offset, ulong size) => Math.Min(size, LargestView - offset % LargestView);
+
     public bool Clear(ulong offset, ulong size)
     {
         lock (_lock)
@@ -791,26 +797,28 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         return false;
     }
 
-    private bool TryFindRecord(ulong address, ulong size, out ViewRecord record)
+    private bool TryFindRecord(ulong address, ulong size, out ViewRecord record) => TryFindRecord(_views.Snapshot, address, size, out record);
+
+    // Neighbours that hold neighbouring parts of the backing answer as one view.
+    private static bool TryFindRecord(ViewRecordTree.Node? views, ulong address, ulong size, out ViewRecord record)
     {
-        record = default;
-        if (size == 0 || ulong.MaxValue - address < size)
+        record = ViewRecordTree.FindAtOrBelow(views, address);
+        if (size == 0 || ulong.MaxValue - address < size || record.Size == 0)
         {
             return false;
         }
 
-        var candidate = _views.FindAtOrBelow(address);
-        if (candidate.Size == 0)
+        while (address + size > record.Address + record.Size)
         {
-            return false;
+            var next = ViewRecordTree.FindAtOrBelow(views, record.Address + record.Size);
+            if (next.Address != record.Address + record.Size || next.Offset != record.Offset + record.Size)
+            {
+                return false;
+            }
+
+            record = record with { Size = record.Size + next.Size };
         }
 
-        if (address + size > candidate.Address + candidate.Size)
-        {
-            return false;
-        }
-
-        record = candidate;
         return true;
     }
 
@@ -904,17 +912,13 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     private bool TryFindAlias(ViewRecordTree.Node? snapshot, ulong address, ulong size, out ulong target)
     {
         target = 0;
-        var record = ViewRecordTree.FindAtOrBelow(snapshot, address);
-        if (record.Size != 0 && !_disposed && _backing != null)
+        if (TryFindRecord(snapshot, address, size, out var record) && !_disposed && _backing != null)
         {
-            if (address + size <= record.Address + record.Size)
+            var offset = record.Offset + address - record.Address;
+            if (IsWithinBacking(offset, size))
             {
-                var offset = record.Offset + address - record.Address;
-                if (IsWithinBacking(offset, size))
-                {
-                    target = AliasBase + offset;
-                    return true;
-                }
+                target = AliasBase + offset;
+                return true;
             }
         }
 

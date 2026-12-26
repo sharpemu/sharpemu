@@ -241,6 +241,30 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         Assert.True(owner.UnmapShared(second, Page));
     }
 
+    // Only the view that the part lies in is mapped again.
+    [Fact]
+    public void AnUnmappedPartLeavesTheOtherViewsAlone()
+    {
+        if (!Supported) return;
+        const ulong view = SharedBackingViews.LargestView;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, 4 * view);
+        var address = ProbeGuestAddress(host, 4 * view);
+        Assert.True(owner.TryReserveAddressRange(address, 4 * view));
+        Assert.True(owner.MapShared(address, 4 * view, 0, HostPageProtection.ReadWrite, out _));
+
+        var unit = Math.Max(host.Granularity, Page);
+        Assert.True(owner.UnmapShared(address + view + unit, unit));
+        Assert.Equal([false, true, false, false], Enumerable.Range(0, 4).Select(index => owner.IsRestoredView(address + (ulong)index * view)));
+        Assert.True(owner.TryResolveAlias(address + 2 * view, 2 * view, out var alias));
+        Assert.Equal(owner.AliasBase + 2 * view, alias);
+        Assert.False(owner.TryResolveAlias(address, 2 * view, out _));
+
+        host.Log.Clear();
+        Assert.True(owner.UnmapShared(address + 2 * view, view));
+        Assert.DoesNotContain(FailingHostViews.Op.MapView, host.Log);
+    }
+
     [Fact]
     public void OwnershipRejections_NeverReachTheHost()
     {

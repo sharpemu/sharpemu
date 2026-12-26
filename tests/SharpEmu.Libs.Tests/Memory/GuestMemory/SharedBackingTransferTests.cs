@@ -349,7 +349,9 @@ public sealed unsafe class SharedBackingTransferTests
             Assert.True(mapping.Store.TryResolveAlias(mapping.Address + Segment, 16, out var alias));
             Assert.Equal(Marker, *(ulong*)(alias + 8));
             Assert.Same(snapshot, mapping.Store.AliasSnapshot);
-            Assert.False(mapping.Store.TryResolveAlias(mapping.Address + Segment - 8, 16, out _));
+            // The views before and behind this edge hold neighbouring parts of the backing.
+            Assert.True(mapping.Store.TryResolveAlias(mapping.Address + Segment - 8, 24, out alias));
+            Assert.Equal(Marker, *(ulong*)(alias + 16));
         }
         finally
         {
@@ -359,6 +361,10 @@ public sealed unsafe class SharedBackingTransferTests
         Assert.True(mapping.Store.Unmap(mapping.Address + Segment, Segment, out _));
         Assert.NotSame(snapshot, mapping.Store.AliasSnapshot);
         Assert.False(mapping.Store.TryResolveAlias(mapping.Address + Segment, 16, out _));
+
+        // Two views of one part are neighbours in the guest only.
+        using var twice = new TransferMappings(aliasSecondView: true);
+        Assert.False(twice.Store.TryResolveAlias(twice.Address + Segment - 8, 16, out _));
     }
 
     private sealed class TransferMappings : IDisposable
