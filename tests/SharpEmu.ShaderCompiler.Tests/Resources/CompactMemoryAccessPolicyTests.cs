@@ -201,11 +201,20 @@ public sealed class CompactMemoryAccessPolicyTests
     [Fact]
     public void DeviceRangeSharesTheBufferLimit()
     {
-        var program = Program(Vop2(0, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
+        static List<SpirvOp> Load(uint count, bool compact) => Opcodes(Compile(Program(
+            Vop2(0, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
             ReadFirstLane(8, 12, 2), MoveScalar(12, 13, (uint)(InputAddress >> 32)),
-            ScalarLoad(16, 12, 16, count: 8), EndProgram(24));
-        Assert.Equal(3, Opcodes(Compile(program, compact: true)).Count(op => op == SpirvOp.FunctionParameter));
-        Assert.Equal(2, Opcodes(Compile(program, compact: false)).Count(op => op == SpirvOp.AtomicOr));
+            ScalarLoad(16, 12, 16, count), EndProgram(24)), compact));
+
+        // Doubling the range needs no extra widening or merging of page fault conditions.
+        static IEnumerable<SpirvOp> Checks(List<SpirvOp> ops) =>
+            ops.SkipWhile(op => op != SpirvOp.FunctionParameter).TakeWhile(op => op != SpirvOp.FunctionEnd)
+                .Where(op => op is SpirvOp.UConvert or SpirvOp.LogicalOr);
+
+        var range = Load(8, compact: true);
+        Assert.Equal(3, range.Count(op => op == SpirvOp.FunctionParameter));
+        Assert.Equal(Checks(range), Checks(Load(16, compact: true)));
+        Assert.Equal(2, Load(8, compact: false).Count(op => op == SpirvOp.AtomicOr));
     }
 
     [Fact]

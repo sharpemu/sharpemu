@@ -430,7 +430,7 @@ public static partial class Gen5SpirvTranslator
                         _callMarks = DeclareWordBlock("callMarks", number);
                         break;
                     case DescriptorBindingKind.DeviceAddressFallback:
-                        _deviceAddressFallback = DeclareWordBlock("deviceAddressFallback", number);
+                        _deviceAddressFallback = DeclareWordBlock("deviceAddressFallback", number, readOnly: true);
                         break;
                     case DescriptorBindingKind.LocalDataShareSpill:
                         // Coherent: the lanes of a workgroup exchange values through it as through shared memory.
@@ -1672,11 +1672,15 @@ public static partial class Gen5SpirvTranslator
             var address = And64(
                 IAdd64(baseAddress, Widen(alignedOffset)),
                 ULong(DeviceAddressMask & ~3ul));
+
+            // A raw load needs a whole dword. From 4 GiB on, every aligned 32-bit offset fits.
+            var limit = SelectU(ULessThan64(ULong(uint.MaxValue), size64), UInt(uint.MaxValue),
+                elementEnd == 0 ? BitwiseAnd(Narrow(size64), UInt(~3u)) : Narrow(size64));
             var inRange = new uint[count];
             for (var index = 0; index < count; index++)
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
-                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, elementEnd == 0 ? sizeof(uint) : 1u);
+                var fits = _module.AddInstruction(SpirvOp.ULessThan, _boolType, dwordOffset, limit);
                 // If the first formatted word misses the view, only words wrapping past 2^32 can be in range.
                 if (index == 0 && elementEnd != 0)
                     address = _module.AddInstruction(SpirvOp.Select, _ulongType, fits, address, ISub64(address, ULong(1ul << 32)));
@@ -1684,7 +1688,9 @@ public static partial class Gen5SpirvTranslator
                     : LogicalAnd(_module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd), fits);
             }
 
-            return _compactMemoryAccess ? LoadDeviceDwordRange(address, inRange) : LoadBranchedDeviceDwordRange(address, inRange);
+            return _compactMemoryAccess
+                ? LoadDeviceDwordRange(address, inRange, alignedOffset, limit, elementEnd)
+                : LoadBranchedDeviceDwordRange(address, inRange);
         }
 
         private readonly List<uint> _deviceRangeWordScratch = [];
@@ -1769,7 +1775,7 @@ public static partial class Gen5SpirvTranslator
         // Consecutive aligned dwords through the page table, in a compact program. A range of at most 16 dwords lies in one
         // page or straddles two, so it resolves its first and last dword only; a dword that is not allowed reads zero and
         // reports no fault.
-        private uint[] LoadDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed)
+        private uint[] LoadDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed, uint alignedOffset, uint limit, uint elementEnd)
         {
             var count = allowed.Count;
             if (count is < 1 or > 16)
@@ -1796,20 +1802,17 @@ public static partial class Gen5SpirvTranslator
                 return called;
             }
 
-            // The page offset of the first dword decides which dwords lie in its page: dword i does when
-            // pageOffset + 4i < PageSize, tested as pageOffset < PageSize - 4i (both terms are below the page size).
-            var pageOffset = Narrow(And64(address64, ULong(DeviceAddressPageSize - 1)));
-            var firstPage = new uint[count];
-            var firstAllowed = allowed[0];
-            var lastAllowed = _module.ConstantBool(false);
-            firstPage[0] = _module.ConstantBool(true);
-            for (var index = 1; index < count; index++)
-            {
-                firstPage[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType,
-                    pageOffset, UInt((uint)DeviceAddressPageSize - (uint)index * sizeof(uint)));
-                firstAllowed = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, firstAllowed, LogicalAnd(allowed[index], firstPage[index]));
-                lastAllowed = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, lastAllowed, LogicalAnd(allowed[index], LogicalNot(firstPage[index])));
-            }
+            // Valid dwords form a prefix on each page, with one possible restart at the 32-bit offset wrap.
+            uint Less(uint a, uint b) => _module.AddInstruction(SpirvOp.ULessThan, _boolType, a, b);
+            var pageOffset = BitwiseAnd(Narrow(address64), UInt((uint)DeviceAddressPageSize - 1));
+            var left = ISubU(UInt((uint)DeviceAddressPageSize), pageOffset);
+            var extent = UInt((uint)count * sizeof(uint));
+            if (elementEnd != 0) extent = Ext(38, _uintType, extent, elementEnd);
+            var wrap = ISubU(UInt(0), alignedOffset);
+            var wrappedWordFits = LogicalAnd(Less(wrap, extent), IsNotZero(limit));
+            var firstAllowed = LogicalOr(allowed[0], LogicalAnd(wrappedWordFits, Less(wrap, left)));
+            var lastAllowed = LogicalAnd(Less(left, extent), LogicalOr(Less(IAdd(alignedOffset, left), limit),
+                LogicalAnd(wrappedWordFits, LogicalNot(Less(wrap, left)))));
 
             var tail = (uint)(count - 1) * sizeof(uint);
             var firstBase = ReadableDeviceBase(address64, firstAllowed);
@@ -1818,7 +1821,7 @@ public static partial class Gen5SpirvTranslator
             for (var index = 0; index < count; index++)
             {
                 var pointer = index == 0 ? firstBase : IAdd64(
-                    _module.AddInstruction(SpirvOp.Select, _ulongType, firstPage[index], firstBase, lastBase),
+                    _module.AddInstruction(SpirvOp.Select, _ulongType, Less(UInt((uint)index * sizeof(uint)), left), firstBase, lastBase),
                     ULong((ulong)index * sizeof(uint)));
                 values[index] = LoadAllowedDeviceDword(pointer, allowed[index]);
             }
