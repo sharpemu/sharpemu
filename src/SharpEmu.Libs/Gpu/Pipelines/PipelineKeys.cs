@@ -204,7 +204,7 @@ public readonly record struct PipelineVertexBinding(uint Stride, bool Instance);
 
 public readonly record struct PipelineVertexAttribute(uint Offset, byte Binding);
 
-// The vertex bindings and attributes a graphics pipeline fetches through.
+// The vertex bindings and attributes a graphics pipeline fetches through; entries past the counts are never set.
 public sealed class PipelineVertexInputState : IEquatable<PipelineVertexInputState>
 {
     public PipelineVertexBinding[] Bindings { get; } = new PipelineVertexBinding[VertexInputInfo.MaxBuffers];
@@ -223,7 +223,8 @@ public sealed class PipelineVertexInputState : IEquatable<PipelineVertexInputSta
 
     public bool Equals(PipelineVertexInputState? other) =>
         other is not null && BindingCount == other.BindingCount && AttributeCount == other.AttributeCount &&
-        Bindings.AsSpan().SequenceEqual(other.Bindings) && Attributes.AsSpan().SequenceEqual(other.Attributes);
+        Bindings.AsSpan(0, BindingCount).SequenceEqual(other.Bindings.AsSpan(0, BindingCount)) &&
+        Attributes.AsSpan(0, AttributeCount).SequenceEqual(other.Attributes.AsSpan(0, AttributeCount));
 
     public override bool Equals(object? obj) => Equals(obj as PipelineVertexInputState);
 
