@@ -4,8 +4,11 @@
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -50,6 +53,42 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         Assert.False(harness.Cache.HasGpuDirtyPages(address + Page, Page));
         Assert.True(harness.Cache.TrySynchronizeCpuRead(address + 0x100, 4));
         Assert.Equal(new byte[] { 0x78, 0x56, 0x34, 0x12 }, harness.Read(address + 0x100, 4));
+        harness.Shutdown();
+    }
+
+    // The cache learns where such a store went from the scan behind it. A read of the stream between the two, of a page the GPU owns already, still gets
+    // the stored bytes. submitted: the store has been submitted, but nobody waited for it. ownThread: the stream runs ahead of the GPU queue.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public unsafe void AReadOfTheStreamRightBehindTheStoreGetsItsBytes(bool submitted, bool ownThread)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan!);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan!.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        bool Read() => harness.Cache.TrySynchronizeCpuRead(address + 0x100, 4, SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: true);
+            buffer.Fill(offset, 2 * Page, 0x11111111);
+            harness.Scheduler.Finish();
+            // Not GpuBuffer.Fill, which tells the cache of its write.
+            var (vk, command) = (_vulkan!.DeviceInfo.Vk, new CommandBuffer(harness.Scheduler.Current.Handle));
+            var barrier = new MemoryBarrier
+            {
+                SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.MemoryWriteBit, DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+            };
+            vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+            vk.CmdFillBuffer(command, buffer.Handle, offset + 0x100, 4, 0x12345678);
+            vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+            harness.Cache.NoteDeviceAddressWriter();
+            if (submitted) harness.Scheduler.Flush();
+            if (!ownThread) Assert.True(Read());
+        });
+        if (ownThread) Assert.True(Read());
+        Assert.Equal(0x12345678u, BitConverter.ToUInt32(harness.ReadBacking(address + 0x100, 4)));
         harness.Shutdown();
     }
 

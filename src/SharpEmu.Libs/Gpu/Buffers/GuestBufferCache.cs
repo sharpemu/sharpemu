@@ -3752,7 +3752,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var busy = false;
         if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
-            guestRead: !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload))
+            guestRead: !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload,
+            streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead))
         {
             foreach (var copy in copies)
             {
@@ -4517,7 +4518,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private bool TryBeginDownloadAsync(List<DownloadPiece> copies, out VulkanAsyncReadback.Ticket ticket, out ulong[] writeTicks,
-        out bool busy, bool guestRead = false)
+        out bool busy, bool guestRead = false, bool streamRead = false)
     {
         ticket = null!;
         writeTicks = [];
@@ -4527,7 +4528,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        var waitTick = 0UL;
+        // The stream reads in order. A thread of the guest has seen a label behind the stores it reads.
+        var waitTick = streamRead ? _faults.UnpublishedWriterTick : 0;
         var total = 0UL;
         var ticks = new ulong[copies.Count];
         for (var index = 0; index < copies.Count; index++)
@@ -4589,7 +4591,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        var waitTick = 0UL;
+        var waitTick = _faults.UnpublishedWriterTick;
         var total = 0UL;
         var writers = new ulong[copies.Count];
         for (var index = 0; index < copies.Count; index++)

@@ -290,6 +290,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
 
     private ulong _writerTick;
 
+    // The submission of the last such program, zero when a scan has told of all their stores.
+    internal ulong UnpublishedWriterTick => HasUnpublishedWrites ? _writerTick : 0;
+
     // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
     internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
 
