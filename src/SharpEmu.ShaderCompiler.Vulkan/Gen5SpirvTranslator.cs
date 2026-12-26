@@ -7453,18 +7453,29 @@ public static partial class Gen5SpirvTranslator
                     lod = Ext(40, _floatType, lod, minLod);
                     minLod = 0;
                 }
-                if (hasOffset && constantOffset == 0)
+                var level = explicitLod && !hasGradients ? lod : 0;
+                var roundPoint = false;
+                if (_request.Resources.Info.Samplers[(int)resource.CompareSampler].ConstantState is (var control, var limits, var filter) &&
+                    (control & ((1u << 27) | (1u << 15))) == 0 && (filter & 0x00F00000) == 0 &&
+                    (spatialComponentCount != 3 || (filter >> 24 & 3) <= 1))
                 {
-                    // Dynamic offsets cannot be image operands on pre-maintenance8 devices.
-                    var offsetLod = explicitLod && !hasGradients
-                        ? lod
-                        : Float(0);
-                    coordinates = ApplyDynamicSampleOffset(
-                        resource,
-                        coordinates,
-                        offset,
-                        offsetLod);
+                    var mipFilter = filter >> 26 & 3;
+                    var min = (limits & 0xFFF) / 256f;
+                    var max = Math.Max(min, (limits >> 12 & 0xFFF) / 256f);
+                    if (mipFilter == 0 || max == 0 || hasZeroLod && min == 0)
+                    {
+                        level = Float(0);
+                        roundPoint = true;
+                    }
+                    else if (mipFilter == 1 && level != 0)
+                    {
+                        level = Ext(43, _floatType, level, Float(min), Float(max));
+                        level = Ext(9, _floatType, _module.AddInstruction(SpirvOp.FSub, _floatType, level, Float(0.5f)));
+                        roundPoint = true;
+                    }
                 }
+                if (offset != 0 || roundPoint)
+                    coordinates = ApplyDynamicSampleOffset(resource, coordinates, offset, level, roundPoint);
 
                 var imageOperands =
                     hasGradients ? 4u : explicitLod ? 2u : hasBias ? 1u : 0u;
@@ -8957,126 +8968,35 @@ public static partial class Gen5SpirvTranslator
                 components);
         }
 
-        private uint ApplyDynamicSampleOffset(
-            SpirvImageResource resource,
-            uint coordinates,
-            uint texelOffset,
-            uint lod)
+        private uint ApplyDynamicSampleOffset(SpirvImageResource resource, uint coordinates,
+            uint texelOffset, uint lod, bool roundPoint)
         {
-            var spatialComponentCount = ImageSpatialComponentCount(resource);
-            var coordinateComponentCount =
-                ImageCoordinateComponentCount(resource);
-            var spatialIntegerType =
-                spatialComponentCount == 1
-                    ? _intType
-                    : _module.TypeVector(_intType, spatialComponentCount);
-            var spatialFloatType =
-                spatialComponentCount == 1
-                    ? _floatType
-                    : _module.TypeVector(_floatType, spatialComponentCount);
-            var queryComponentCount = resource.Arrayed
-                ? coordinateComponentCount
-                : spatialComponentCount;
-            var queryIntegerType =
-                queryComponentCount == 1
-                    ? _intType
-                    : _module.TypeVector(_intType, queryComponentCount);
+            var spatial = ImageSpatialComponentCount(resource);
+            var count = ImageCoordinateComponentCount(resource);
+            var type = FloatTypeForComponents(spatial);
             var image = resource.ImageValue;
-            var signedLod = _module.AddInstruction(
-                SpirvOp.ConvertFToS,
-                _intType,
-                lod);
-            var lodIsNegative = _module.AddInstruction(
-                SpirvOp.SLessThan,
-                _boolType,
-                signedLod,
-                _module.Constant(_intType, 0));
-            var clampedLod = _module.AddInstruction(
-                SpirvOp.Select,
-                _intType,
-                lodIsNegative,
-                _module.Constant(_intType, 0),
-                signedLod);
-            var size = _module.AddInstruction(
-                SpirvOp.ImageQuerySizeLod,
-                queryIntegerType,
-                image,
-                clampedLod);
+            var level = _module.Constant(_intType, 0);
+            if (lod != 0 && lod != Float(0))
+            {
+                var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _intType, image);
+                var last = _module.AddInstruction(SpirvOp.ISub, _intType, levels, _module.Constant(_intType, 1));
+                level = Ext(45, _intType, _module.AddInstruction(SpirvOp.ConvertFToS, _intType, lod), level, last);
+            }
+            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(count), image, level);
+            size = SpatialCoordinates(resource, _module.AddInstruction(SpirvOp.ConvertSToF, FloatTypeForComponents(count), size));
+            var offset = texelOffset == 0 ? 0u : _module.AddInstruction(SpirvOp.ConvertSToF, type, texelOffset);
+            if (roundPoint)
+            {
+                // Round to eight fractional texel bits before nearest filtering truncates the coordinates.
+                var halfStep = Float(1f / 512);
+                var bias = spatial == 1 ? halfStep : spatial == 2 ? _module.ConstantComposite(type, halfStep, halfStep)
+                    : _module.ConstantComposite(type, halfStep, halfStep, halfStep);
+                offset = offset == 0 ? bias : _module.AddInstruction(SpirvOp.FAdd, type, offset, bias);
+            }
+            offset = _module.AddInstruction(SpirvOp.FDiv, type, offset, size);
             if (resource.Arrayed)
-            {
-                if (spatialComponentCount == 1)
-                {
-                    size = _module.AddInstruction(
-                        SpirvOp.CompositeExtract,
-                        _intType,
-                        size,
-                        0u);
-                }
-                else
-                {
-                    var spatialSizeComponents =
-                        new uint[checked((int)spatialComponentCount)];
-                    for (uint component = 0;
-                         component < spatialComponentCount;
-                         component++)
-                    {
-                        spatialSizeComponents[component] = component;
-                    }
-
-                    size = _module.AddInstruction(
-                        SpirvOp.VectorShuffle,
-                        spatialIntegerType,
-                        [size, size, .. spatialSizeComponents]);
-                }
-            }
-
-            var sizeFloat = _module.AddInstruction(
-                SpirvOp.ConvertSToF,
-                spatialFloatType,
-                size);
-            var offsetFloat = _module.AddInstruction(
-                SpirvOp.ConvertSToF,
-                spatialFloatType,
-                texelOffset);
-            var normalizedOffset = _module.AddInstruction(
-                SpirvOp.FDiv,
-                spatialFloatType,
-                offsetFloat,
-                sizeFloat);
-            if (!resource.Arrayed)
-            {
-                return _module.AddInstruction(
-                    SpirvOp.FAdd,
-                    spatialFloatType,
-                    coordinates,
-                    normalizedOffset);
-            }
-
-            var arrayOffsetComponents =
-                new uint[checked((int)coordinateComponentCount)];
-            for (uint component = 0;
-                 component < spatialComponentCount;
-                 component++)
-            {
-                arrayOffsetComponents[component] =
-                    spatialComponentCount == 1
-                        ? normalizedOffset
-                        : _module.AddInstruction(
-                            SpirvOp.CompositeExtract,
-                            _floatType,
-                            normalizedOffset,
-                            component);
-            }
-            arrayOffsetComponents[coordinateComponentCount - 1] = Float(0);
-            var arrayOffset = _module.AddInstruction(
-                SpirvOp.CompositeConstruct,
-                _module.TypeVector(_floatType, coordinateComponentCount),
-                arrayOffsetComponents);
-            return _module.AddInstruction(
-                SpirvOp.FAdd,
-                _module.TypeVector(_floatType, coordinateComponentCount),
-                coordinates,
-                arrayOffset);
+                offset = _module.AddInstruction(SpirvOp.CompositeConstruct, FloatTypeForComponents(count), offset, Float(0));
+            return _module.AddInstruction(SpirvOp.FAdd, FloatTypeForComponents(count), coordinates, offset);
         }
 
         private bool TryEmitExport(

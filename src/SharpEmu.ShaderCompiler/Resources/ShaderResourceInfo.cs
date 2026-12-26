@@ -119,6 +119,7 @@ public sealed class SamplerResource
 {
     public uint Source { get; set; }
     public uint FirstUsePc { get; set; }
+    public (uint Control, uint Lod, uint Filter)? ConstantState { get; init; }
     public bool ForcePointFiltering { get; set; }
     public bool DepthCompare { get; set; }
 

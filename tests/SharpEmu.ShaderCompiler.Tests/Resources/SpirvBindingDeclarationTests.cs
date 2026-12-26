@@ -438,8 +438,8 @@ public sealed class SpirvBindingDeclarationTests
         Assert.Contains((uint)SpirvCapability.SampledImageArrayNonUniformIndexing, module.Capabilities);
         Assert.DoesNotContain((ushort)SpirvOp.Image, module.Opcodes);
         var (queried, nonUniform) = QueriedImages(shader.Spirv);
-        Assert.NotEmpty(queried);
-        Assert.All(queried, image => Assert.Contains(image, nonUniform));
+        // The third query is of the plain image, whose point sample is rounded.
+        Assert.Equal((3, 2), (queried.Count, queried.Count(nonUniform.Contains)));
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 

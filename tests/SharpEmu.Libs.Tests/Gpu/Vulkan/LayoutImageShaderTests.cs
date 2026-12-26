@@ -48,12 +48,12 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         return instructions;
     }
 
-    private static IEnumerable<Gen5ShaderInstruction> SamplerWords(ref uint pc, uint register)
+    private static IEnumerable<Gen5ShaderInstruction> SamplerWords(ref uint pc, uint register, SamplerDescriptorWords words = default)
     {
         var instructions = new List<Gen5ShaderInstruction>();
         for (uint dword = 0; dword < 4; dword++)
         {
-            instructions.Add(MoveScalar(pc, register + dword, 0));
+            instructions.Add(MoveScalar(pc, register + dword, words[(int)dword]));
             pc += 8;
         }
 
@@ -67,7 +67,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         uint pc = 0;
         instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Float));
         instructions.AddRange(ImageWords(ref pc, SecondImageRegister, SecondImageAddress, secondFormat));
-        instructions.AddRange(SamplerWords(ref pc, SamplerRegister));
+        instructions.AddRange(SamplerWords(ref pc, SamplerRegister, new SamplerDescriptorWords([0, 0, 5u << 20, 0])));
         instructions.Add(MoveVector(pc, 0, 0x3F00_0000)); pc += 8;
         instructions.Add(MoveVector(pc, 1, 0x3F00_0000)); pc += 8;
         instructions.Add(Image(pc, "ImageSampleLz", FirstImageRegister, SamplerRegister, dmask: 1)); pc += 8;
@@ -486,7 +486,8 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
         instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Float));
-        instructions.AddRange(SamplerWords(ref pc, SamplerRegister));
+        var words = new SamplerDescriptorWords([filterMode << 29, 0u, (1u << 20) | (1u << 22), 0u]);
+        instructions.AddRange(SamplerWords(ref pc, SamplerRegister, words));
         instructions.Add(MoveVector(pc, 0, 0x3F00_0000)); pc += 8;
         instructions.Add(MoveVector(pc, 1, 0x3F00_0000)); pc += 8;
         instructions.Add(Image(pc, "ImageSampleLz", FirstImageRegister, SamplerRegister, dmask: 1)); pc += 8;
@@ -497,8 +498,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var image = run.Harness.CreateImage(description);
         run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>([0.25f, 0.75f]), ImageTestHarness.WholeImageCopies(description, 0));
         using var store = new SamplerStore(vk.DeviceInfo);
-        // Bilinear magnification and minification, wrapping, no mips.
-        var sampler = store.GetSampler(new SamplerDescriptorWords([filterMode << 29, 0u, (1u << 20) | (1u << 22), 0u]), false, false);
+        var sampler = store.GetSampler(words, false, false);
         run.Dispatch(run.BindImages(new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] = [SampledView(image)] }, [sampler]),
             command => image.Transition(AccessFlags.ShaderReadBit, null, command));
 
@@ -507,14 +507,27 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         output.WriteLine($"Filter mode {filterMode} sampled {expected} on {vk.DeviceName}, validation={vk.ValidationEnabled}.");
     }
 
-    private static Gen5ShaderProgram SampleOneTexelProgram(GuestPixelFormat format)
+    [Fact]
+    public void PointSamplesRoundToEightFractionalTexelBits()
+    {
+        var vk = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vk)) return;
+        const GuestPixelFormat format = GuestPixelFormat.Bits32Float;
+        using var run = new Run(vk, SampleOneTexelProgram(format, 0.5f - 1f / 2048, 0.5f - 3f / 2048), UserData(), 1);
+        var description = Describe(0, Format.R32Sfloat, format, 2, 2, 1);
+        var image = run.Harness.CreateImage(description);
+        run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>([0, 1, 2, 3]), ImageTestHarness.WholeImageCopies(description, 0));
+        Assert.Equal(1f, SampleTexel(run, image, ImageViewDescription.Default with { Format = image.Backing.Format })[0]);
+    }
+
+    private static Gen5ShaderProgram SampleOneTexelProgram(GuestPixelFormat format, float u = 0, float v = 0)
     {
         var instructions = new List<Gen5ShaderInstruction>();
         uint pc = 0;
         instructions.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, (uint)format));
         instructions.AddRange(SamplerWords(ref pc, SamplerRegister));
-        instructions.Add(MoveVector(pc, 0, 0)); pc += 8;
-        instructions.Add(MoveVector(pc, 1, 0)); pc += 8;
+        instructions.Add(MoveVector(pc, 0, BitConverter.SingleToUInt32Bits(u))); pc += 8;
+        instructions.Add(MoveVector(pc, 1, BitConverter.SingleToUInt32Bits(v))); pc += 8;
         instructions.Add(Image(pc, "ImageSampleLz", FirstImageRegister, SamplerRegister, dmask: 15)); pc += 8;
         for (uint channel = 0; channel < 4; channel++, pc += 8)
             instructions.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, (int)channel * 4, 1, vectorData: 4 + channel));

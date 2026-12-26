@@ -1024,7 +1024,7 @@ public sealed partial class ResourceTracker
     private static bool IsWideImageAtomic(MemoryAccessInfo memory) =>
         System.Numerics.BitOperations.PopCount(memory.Dmask) == (memory.Opcode == "ImageAtomicCmpswap" ? 4 : 2);
 
-    private uint AddSampler(uint source, uint pc)
+    private uint AddSampler(uint source, uint pc, ScalarValue handle)
     {
         for (var index = 0; index < _info.Samplers.Count; index++)
         {
@@ -1035,7 +1035,14 @@ public sealed partial class ResourceTracker
             }
         }
 
-        _info.Samplers.Add(new SamplerResource { Source = source, FirstUsePc = pc });
+        _info.Samplers.Add(new SamplerResource
+        {
+            Source = source,
+            FirstUsePc = pc,
+            ConstantState = handle.Operands is
+                [{ IsConstant: true } control, { IsConstant: true } lod, { IsConstant: true } filter, ..]
+                ? (control.ConstantU32, lod.ConstantU32, filter.ConstantU32) : null,
+        });
         return (uint)(_info.Samplers.Count - 1);
     }
 
@@ -1356,7 +1363,7 @@ public sealed partial class ResourceTracker
             var samplerSource = HeapRecordFor(access.SamplerHandle, sampler: true)?.Source ??
                 CallRecordFor(access.SamplerHandle, sampler: true)?.Source ??
                 GetHandleSource(access.SamplerHandle, ScalarValueKind.SamplerHandle, 4, memory.Pc, sampler: true, sampleAdjust);
-            sampler = AddSampler(samplerSource, memory.Pc);
+            sampler = AddSampler(samplerSource, memory.Pc, access.SamplerHandle);
             if (sampler == DescriptorConstants.NoIndex)
             {
                 throw Failure(memory.Pc, "sampler resource limit exceeded");
