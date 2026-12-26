@@ -22,6 +22,14 @@ public sealed class GcFootprintTests
     }
 
     [Theory]
+    [InlineData(0, 512, false)]
+    [InlineData(1024, 1537, true)]
+    [InlineData(4096, 5120, false)]
+    [InlineData(4096, 5121, true)]
+    public void AsksForACollectionAfterAQuarterOfGrowth(int aliveMiB, int occupiedMiB, bool expected) =>
+        Assert.Equal(expected, GcFootprint.HasGrown((long)aliveMiB << 20, (long)occupiedMiB << 20));
+
+    [Theory]
     [InlineData(false, null)]
     [InlineData(true, "4000000")]
     public void SelectsOnlyMissingChildDefaults(bool compact, string? gen0)
