@@ -121,6 +121,8 @@ internal static partial class VulkanVideoPresenter
         internal const int MinimumSliceItems = 8;
         private const int RestInlineItems = 8;
         internal const int RestChunkItems = 32;
+        // The fewest draws of a long batch that are cut off for a slice.
+        private const int MinimumPartDraws = 16;
         internal const ulong SmallTransferBytes = 64;
 
         private readonly Presenter _presenter;
@@ -1318,13 +1320,21 @@ internal static partial class VulkanVideoPresenter
                 if (batch is { InSlice: false }) batch = null;
                 if (batch is not null && open) break;
                 if (batch is { HasRecipes: false }) batch = null;
-                _draining[_drainIndex++] = null!;
+                // Of a long batch each slice takes what makes it a full one.
+                var room = Math.Max(MinimumPartDraws, SliceItems - (_cutting?.Cost ?? 0));
+                if (batch?.Left >= room + MinimumPartDraws)
+                {
+                    item = PartOf(item, batch, batch.First, batch.First + room);
+                    batch.First += room;
+                    batch = (Gpu.Direct.DirectBatch)item.Work!;
+                }
+                else _draining[_drainIndex++] = null!;
                 if (slicing && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
-                    if (batch is not null) cutting.BatchDraws += batch.Published - 1;
-                    if (item.Kind != Kind.Deferred && ++cutting.Attached < SliceItems)
+                    if (batch is not null) cutting.BatchDraws += batch.Left - 1;
+                    if (item.Work is null && ++cutting.Attached < SliceItems)
                     {
                         continue;
                     }
@@ -1409,7 +1419,8 @@ internal static partial class VulkanVideoPresenter
             for (var i = last + 1; i < items.Count; i++)
             {
                 tail.Items.Add(items[i]);
-                if (items[i].Work is Gpu.Direct.DirectBatch batch) tail.BatchDraws += batch.Published - 1;
+                if (items[i].Work is null) tail.Attached++;
+                if (items[i].Work is Gpu.Direct.DirectBatch batch) tail.BatchDraws += batch.Left - 1;
             }
 
             items.RemoveRange(last + 1, tail.Items.Count);
@@ -1455,7 +1466,6 @@ internal static partial class VulkanVideoPresenter
                 _units.Add(new Unit { Item = item });
             }
 
-            _serialItems.Add(slice.Items.Count);
             if (RenderPhaseProfile.Enabled)
             {
                 Presenter.NoteInlineGroup(_lastCutLabel ?? "Start", endLabel, slice.Items);
@@ -1815,6 +1825,13 @@ internal static partial class VulkanVideoPresenter
             for (var position = first; position < inline; position++) RunInline(slice.Items[position], betweenItems);
             return RestInlineItems + parts.Sum(part => JoinSlice(part, betweenItems));
         }
+
+        // It completes nothing: the item of the batch does.
+        private static Item PartOf(Item item, Gpu.Direct.DirectBatch batch, int first, int end) => new()
+        {
+            Kind = Kind.Direct, Work = batch.Part(first, end), Sequence = batch.Sequence - 1, Graphics = item.Graphics,
+            OrderPoint = item.OrderPoint, GuestSyncs = item.GuestSyncs,
+        };
 
         private static readonly bool SplitStolenSlices = Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_STOLEN_SLICES") != "0";
 

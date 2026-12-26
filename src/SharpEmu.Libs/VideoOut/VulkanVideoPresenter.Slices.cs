@@ -1995,7 +1995,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void RecordSliceBatch(DirectBatch batch)
         {
-            for (var index = 0; index < batch.Published; index++)
+            _itemSequence = batch.Sequence;
+            for (var index = batch.First; index < batch.Published; index++)
             {
                 _mark = new RequestMark(Requests);
                 _batchDraw.Reset();

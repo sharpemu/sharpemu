@@ -234,6 +234,8 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
     internal bool InSlice => _unstrandable > 0;
     // The draws in front of it have run.
     internal int First;
+    internal int Left => Published - First;
+    internal bool IsPart;
     private int _state;
 
     internal DirectBatch(bool small = false)
@@ -275,6 +277,9 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
         Count++;
         return true;
     }
+
+    // Some draws as an item of their own. The batch itself runs last: it completes and goes back to its pool.
+    internal DirectBatch Part(int first, int end) => this with { First = first, Count = end, IsPart = true, _state = (end << 1) | 1 };
 
     internal DirectStrand Split(int begin, int end) => Strands[begin / DirectStrand.Draws] = new DirectStrand(this, begin, end);
 

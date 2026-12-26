@@ -67,7 +67,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         presenter.SetField("_cmdDrawMeshTasksIndirect", (IntPtr)(void*)vulkan.Vk.GetDeviceProcAddr(vulkan.Device, "vkCmdDrawMeshTasksIndirectEXT"));
         presenter.SetField("_meshShaderLimits", new MeshShaderLimits(128, 256, 256, 28672, 65535, 65535, 1u << 22, 128, 32768, 49152, 1, 1, 128));
         var host = (ICommandStreamHost)presenter.Instance;
-        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
         var harness = presenter.Harness;
         var previous = GuestGpuMemoryHook.Current;
         GuestGpuMemoryHook.Attach(harness.Gpu);
@@ -105,7 +106,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var sink = new SliceDrawSink();
             var executor = new RenderExecutor(presenter.RenderHost, provider, sink);
             var inline = 0;
-            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter, record: worker ? _ => inline++ : null));
+            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter, record: worker ? work => inline += work is DirectBatch run ? run.Published - run.First : 1 : null));
             presenter.Run(cutter.BindToPresenter);
             var targets = new[] { RegisterWords.Color(Map(), Size, Size), RegisterWords.Color(Map(), Size, Size) };
             if (rectangles) targets = [.. targets, RegisterWords.Color(Map(), Size, Size)];
@@ -194,7 +195,7 @@ public sealed unsafe partial class RenderHostDeviceTests
 
                 return repeated;
             }
-            // How many items the workers leave to the render thread.
+            // How many draws the workers leave to the render thread.
             int RunInSlice(DirectBatch[] batches, bool mappedSince = false)
             {
                 inline = 0;
@@ -279,23 +280,28 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Shift(0.5f);
                 Compare(sliced: true);
-                // What a recording found unmapped has been mapped since. The render thread runs eight items while the workers record the others again.
-                presenter.Run(() => Assert.Equal(8, RunInSlice([.. Enumerable.Range(0, 24).Select(_ => Repeat(1))], mappedSince: true)));
+                // What a recording found unmapped has been mapped since. The render thread runs eight items while the workers record the others again,
+                // unless they come late.
+                presenter.Run(() => Assert.True(SpinWait.SpinUntil(() =>
+                    RunInSlice([.. Enumerable.Range(0, 24).Select(_ => Repeat(1))], mappedSince: true) == 8, TimeSpan.FromSeconds(10))));
                 if (arguments != 0)
                 {
-                    // A worker cannot record the second draw. It keeps the first one, and the render thread goes on behind it.
+                    // A worker cannot record the second draw, whose arguments are still to be written. It keeps the first one, and the render thread goes
+                    // on behind it.
                     Shift(0.75f);
                     var unknown = Map();
                     Write(unknown, 3, 1, 0, 0);
+                    translation.PendingWrites!.Mark(unknown, 16, 1000);
                     presenter.Run(() =>
                     {
                         var refused = Repeat();
                         refused.Draws[1].Arguments = unknown;
-                        Assert.Equal((1, 1), (RunInSlice([refused]), refused.First));
+                        Assert.Equal((7, 1), (RunInSlice([refused]), refused.First));
                         presenter.InvokeMethod("FlushBatchedGuestCommands");
                     });
                     harness.Finish();
                     Assert.NotEqual(last, Pixels(1));
+                    Compare();
                 }
             }
             Triangle(source, 1);

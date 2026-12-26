@@ -50,7 +50,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 WorkerType.GetField("_threads", Members)!.SetValue(pool, new Thread[workers]);
                 _available = (SemaphoreSlim)WorkerType.GetField("_available", Members)!.GetValue(pool)!;
                 presenter.SetField("_workers", pool);
-                record = work => Executed.Add(work is Marker marker ? marker.Position : -1);
+                record = work => Executed.Add(work is Marker marker ? marker.Position : work is SharpEmu.Libs.Gpu.Direct.DirectBatch batch ? batch.Published - batch.First : -1);
             }
             else presenter.InvokeMethod("CreateRenderWorkers");
             _thread = Activator.CreateInstance(ThreadType, [presenter.Instance, null, presenter.Harness.Memory, record, null])!;
@@ -145,6 +145,55 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.Call(static () => { });
             Assert.Equal(recipes ? 1 : 0, cutter.Cut().Count);
             Assert.Equal((3, 2), (cutter.Run(), cutter.Executed.Count));
+        });
+    }
+
+    // The render thread splices the strands of a batch, so the recording in front of it does not wait until the command thread has closed it.
+    [Fact]
+    public void AnOpenBatchOfStrandsEndsTheSliceInFrontOfIt()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            cutter.Call(static () => { });
+            for (var position = 0; position < 8; position++) cutter.Add(position);
+            var batch = new DirectBatch(small: true);
+            batch.Draws[0].Variant = new(null!, default) { Recipe = this };
+            Assert.True(batch.TryPublish());
+            cutter.Add(batch);
+            Assert.Equal(8, Assert.Single(cutter.Cut()).Count);
+            Assert.Equal(10, cutter.Run());
+        });
+    }
+
+    // Each slice takes of a long batch what makes it a full one. A batch stays whole for its strands when most draws can be one, whatever the first are.
+    [Theory]
+    [InlineData(64, true, new int[0], true)]
+    [InlineData(64, false, new int[0])]
+    [InlineData(64, true, new[] { 64 })]
+    [InlineData(220, true, new[] { 96, 96, 28 })]
+    public void ALongBatchIsCutOverSeveralSlices(int draws, bool behind, int[] slices, bool strands = false)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            if (behind) cutter.Call(static () => { });
+            var batch = new SharpEmu.Libs.Gpu.Direct.DirectBatch();
+            for (var draw = 0; draw < draws; draw++)
+            {
+                batch.Draws[draw].Variant = new(null!, default) { Recipe = this, Unstrandable = strands == draw < 16 };
+                Assert.True(batch.TryPublish());
+            }
+
+            cutter.Add(batch);
+            cutter.Call(static () => { });
+            Assert.Equal(slices, cutter.Cut().Select(static cut => (int)cut.Slice.GetType().GetProperty("Cost")!.GetValue(cut.Slice)!));
+            cutter.Run();
+            Assert.Equal(slices.Length == 0 ? [draws] : slices, cutter.Executed);
         });
     }
 

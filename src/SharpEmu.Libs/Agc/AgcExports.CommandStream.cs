@@ -433,7 +433,7 @@ public static partial class AgcExports
             ResolvedDispatchWork dispatch => dispatch.Record.Sequence,
             DeferredDraw deferred => deferred.Record!.Sequence,
             DeferredDispatch dispatch => dispatch.Sequence,
-            Gpu.Direct.DirectBatch batch => batch.Sequence,
+            Gpu.Direct.DirectBatch { IsPart: false } batch => batch.Sequence,
             _ => 0,
         };
 
@@ -458,7 +458,7 @@ public static partial class AgcExports
                 case DeferredDispatch dispatch:
                     RecycleDeferredDispatch(dispatch);
                     break;
-                case Gpu.Direct.DirectBatch batch:
+                case Gpu.Direct.DirectBatch { IsPart: false } batch:
                     _directDraws?.Recycle(batch, batch.Published, _host.ReleaseDirectStrands(batch));
                     break;
             }

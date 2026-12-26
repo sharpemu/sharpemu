@@ -92,6 +92,7 @@ public static partial class AgcExports
                 }
             }
             while (!FinishesDirect(batch, index));
+            if (batch.IsPart) return;
             _executor!.PendingWrites.Release(batch.Sequence);
             _directDraws!.Recycle(batch, index, _host.ReleaseDirectStrands(batch));
         }
