@@ -38,6 +38,7 @@ public sealed class GcFootprintTests
         var selected = GcFootprint.MissingDefaults(compact, env.GetValueOrDefault).ToDictionary();
         Assert.Equal(gen0, selected.GetValueOrDefault("DOTNET_GCgen0size"));
         Assert.Equal(gen0, selected.GetValueOrDefault("DOTNET_GCgen0MaxBudget"));
+        Assert.Equal("200000", selected["DOTNET_GCLOHThreshold"]);
         Assert.Equal(compact ? "5" : null, selected.GetValueOrDefault("DOTNET_GCConserveMemory"));
         env["DOTNET_GCgen0size"] = "2000000";
         env["COMPlus_GCConserveMemory"] = "1";

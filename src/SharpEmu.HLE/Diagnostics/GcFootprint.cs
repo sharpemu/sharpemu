@@ -83,6 +83,8 @@ public static class GcFootprint
             yield return ("GCgen0MaxBudget", "4000000");
         }
         yield return ("GCGen1MaxBudget", "8000000");
+        // Large arrays use up the budget of the oldest generation, and the shader translator drops many of some hundred KB at once.
+        yield return ("GCLOHThreshold", "200000");
         if (compact) yield return ("GCConserveMemory", "5");
     }
 }
