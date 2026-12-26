@@ -141,7 +141,11 @@ public sealed partial class GuestImageCacheTests
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(65536, ReadWrite);
 
-        Assert.True(harness.Images.CanMakeImageOf(GrowthRequest(address, 1, GuestTileMode.Linear)));
+        var mapped = GrowthRequest(address, 1, GuestTileMode.Linear);
+        Assert.True(harness.Images.CanMakeImageOf(mapped));
+        mapped.Description.Resources = new SubresourceCount(1, 1u << 20);
+        using (ImageRequestBuilders.RejectInvalidDescriptors())
+            Assert.Throws<TextureDescriptorRejectedException>(() => CachedImage.Configure(_vulkan.DeviceInfo, mapped.Description));
         var partlyMapped = GrowthRequest(address, 2, GuestTileMode.Linear);
         Assert.False(harness.Images.CanMakeImageOf(partlyMapped));
         partlyMapped.Description.FirstLevel = 1;

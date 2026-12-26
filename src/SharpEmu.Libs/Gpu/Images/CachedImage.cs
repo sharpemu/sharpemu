@@ -180,37 +180,14 @@ public sealed unsafe partial class CachedImage : IDisposable
             return;
         }
 
-        Backing.Format = Description.PixelFormat;
-        Backing.ImageType = HostImageType(Description.Type);
-        Backing.Extent = Description.HostExtent;
+        var create = Configure(device, Description, multisampleStorage);
+        Backing.Format = create.Format;
+        Backing.ImageType = create.ImageType;
+        Backing.Extent = create.Extent;
         Backing.GuestPitch = Description.Pitch;
-        Backing.Layers = Description.IsVolume ? 1 : Description.Resources.Layers;
-        Backing.MipLevels = Math.Min(Description.Resources.Levels, MipChainLevels(Backing.ImageType, Backing.Extent));
+        Backing.Layers = create.ArrayLayers;
+        Backing.MipLevels = create.MipLevels;
         Backing.Samples = Description.Samples;
-        Backing.Flags = CreateFlags(Description);
-        Backing.Usage = UsageFlags(device, Description, multisampleStorage);
-
-        var create = new ImageCreateInfo
-        {
-            SType = StructureType.ImageCreateInfo,
-            Flags = Backing.Flags,
-            ImageType = Backing.ImageType,
-            Extent = Backing.Extent,
-            MipLevels = Backing.MipLevels,
-            ArrayLayers = Backing.Layers,
-            Format = Backing.Format,
-            Tiling = ImageTiling.Optimal,
-            InitialLayout = Backing.State.Layout,
-            Usage = Backing.Usage,
-            SharingMode = SharingMode.Exclusive,
-            Samples = ImageDescription.VulkanSampleCount(Backing.Samples),
-        };
-        if (!TrySelectSupportedImageConfiguration(device, ref create))
-        {
-            throw SubmissionScheduler.Fatal(
-                $"The image format does not support the required usage: format={(int)create.Format} type={(int)create.ImageType} usage=0x{(uint)create.Usage:x} flags=0x{(uint)create.Flags:x} samples={Backing.Samples}.");
-        }
-
         Backing.Flags = create.Flags;
         Backing.Usage = create.Usage;
 
@@ -321,11 +298,37 @@ public sealed unsafe partial class CachedImage : IDisposable
             $"layers={create.ArrayLayers} levels={create.MipLevels} usage=0x{(uint)create.Usage:X} flags=0x{(uint)create.Flags:X} " +
             $"samples={create.Samples} allocation_bytes={allocationSize} memory_type_bits=0x{memoryTypeBits:X}.");
 
+    // How the image of a description is made. The record of a heap can describe one that the device does not make.
+    internal static ImageCreateInfo Configure(GpuDeviceInfo device, in ImageDescription description, bool multisampleStorage = false)
+    {
+        var type = HostImageType(description.Type);
+        var create = new ImageCreateInfo
+        {
+            SType = StructureType.ImageCreateInfo,
+            Flags = CreateFlags(description),
+            ImageType = type,
+            Extent = description.HostExtent,
+            MipLevels = Math.Min(description.Resources.Levels, MipChainLevels(type, description.HostExtent)),
+            ArrayLayers = description.IsVolume ? 1 : description.Resources.Layers,
+            Format = description.PixelFormat,
+            Tiling = ImageTiling.Optimal,
+            InitialLayout = ImageAccessState.Initial.Layout,
+            Usage = UsageFlags(device, description, multisampleStorage),
+            SharingMode = SharingMode.Exclusive,
+            Samples = ImageDescription.VulkanSampleCount(description.Samples),
+        };
+        return TrySelectSupportedImageConfiguration(device, ref create) ? create : throw ImageRequestBuilders.InvalidDescriptor(
+            $"The device makes no such image: format={(int)create.Format} type={(int)create.ImageType} usage=0x{(uint)create.Usage:x} flags=0x{(uint)create.Flags:x} samples={create.Samples} " +
+            $"extent={create.Extent.Width}x{create.Extent.Height}x{create.Extent.Depth} levels={create.MipLevels} layers={create.ArrayLayers}.");
+    }
+
     internal static bool TrySelectSupportedImageConfiguration(IImageFormatSupport device, ref ImageCreateInfo configuration)
     {
         static bool SupportsImageConfiguration(IImageFormatSupport device, in ImageCreateInfo configuration) =>
             device.TryGetImageFormatProperties(configuration.Format, configuration.ImageType, configuration.Tiling, configuration.Usage, configuration.Flags, out var properties) &&
-            (properties.SampleCounts & configuration.Samples) != 0;
+            (properties.SampleCounts & configuration.Samples) != 0 && configuration.ArrayLayers <= properties.MaxArrayLayers &&
+            configuration.MipLevels <= properties.MaxMipLevels && configuration.Extent.Width <= properties.MaxExtent.Width &&
+            configuration.Extent.Height <= properties.MaxExtent.Height && configuration.Extent.Depth <= properties.MaxExtent.Depth;
 
         if (SupportsImageConfiguration(device, configuration))
         {

@@ -255,7 +255,7 @@ public static class ViewFormatRules
         ComponentSelector.One => ComponentSwizzle.One,
         >= ComponentSelector.Red and <= ComponentSelector.Alpha =>
             (ComponentSwizzle)((uint)ComponentSwizzle.R + order.Map(selector - (uint)ComponentSelector.Red)),
-        _ => throw SubmissionScheduler.Fatal($"The component selector is unknown: selector={selector}."),
+        _ => throw ImageRequestBuilders.InvalidDescriptor($"The component selector is unknown: selector={selector}."),
     };
 
     public static ComponentMapping ComponentMapping(uint swizzle) => ComponentMapping(swizzle, ColorComponentMap.Identity);

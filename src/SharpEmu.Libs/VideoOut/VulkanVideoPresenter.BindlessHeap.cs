@@ -1206,6 +1206,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 using (ImageRequestBuilders.RejectInvalidDescriptors())
                 {
                     resolution = ImageRequestBuilders.Texture(full, HeapImageShape(slot, numericClass, region.Heap.R128));
+                    _ = CachedImage.Configure(_deviceInfo, resolution.Request.Description);
                 }
             }
             catch (TextureDescriptorRejectedException)
@@ -1916,6 +1917,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private static bool IsDepthViewFormat(Format format) =>
             format is Format.D16Unorm or Format.D32Sfloat or Format.D24UnormS8Uint or Format.D32SfloatS8Uint or Format.D16UnormS8Uint;
 
+        private static int _rejectedRecordReported;
+
         // Finds the record's image the way a draw finds a texture, and leaves it in the general layout the heap reads.
         private ImageView AcquireHeapImage(HeapEntry entry)
         {
@@ -1926,10 +1929,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     resolution = ImageRequestBuilders.Texture(entry.Words,
                         HeapImageShape(entry.Slot, entry.NumericClass, entry.Region is { Heap.R128: true }));
+                    _ = CachedImage.Configure(_deviceInfo, resolution.Request.Description);
                 }
             }
-            catch (TextureDescriptorRejectedException)
+            catch (TextureDescriptorRejectedException rejection)
             {
+                if (!IsScanOnly(entry) && Interlocked.Exchange(ref _rejectedRecordReported, 1) == 0)
+                {
+                    var words = string.Join(",", entry.Words.Select(static word => word.ToString("X8")));
+                    Console.Error.WriteLine($"[GPU][WARN] A shader reads a heap record that describes no texture as null: words={words} reason={rejection.Message}");
+                }
+
                 entry.NumericClass = ImageNumericClass.Unsupported;
                 HeapRejected.Increment();
                 return default;

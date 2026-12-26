@@ -22,7 +22,7 @@ public sealed class CachedImageFormatSupportTests
         public bool TryGetImageFormatProperties(Format format, ImageType type, ImageTiling tiling, ImageUsageFlags usage, ImageCreateFlags flags, out ImageFormatProperties properties)
         {
             FormatQueryCount++;
-            properties = new ImageFormatProperties { SampleCounts = supportedSampleCounts };
+            properties = new ImageFormatProperties { SampleCounts = supportedSampleCounts, MaxExtent = new(4096, 4096, 256), MaxMipLevels = 13, MaxArrayLayers = 256 };
             return (flags & ImageCreateFlags.CreateBlockTexelViewCompatibleBit) != 0
                 ? supportsBlockViews && (supportsCompressedStorage || (usage & ImageUsageFlags.StorageBit) == 0)
                 : supportsSampling && (usage & ImageUsageFlags.StorageBit) == 0;
@@ -53,6 +53,18 @@ public sealed class CachedImageFormatSupportTests
         Assert.Equal(1, device.FormatQueryCount);
         Assert.Equal(OriginalFlags, configuration.Flags);
         Assert.Equal(SampledUsage | ImageUsageFlags.StorageBit, configuration.Usage);
+    }
+
+    [Theory]
+    [InlineData(4097u, 256u, 1u, 1u)]
+    [InlineData(512u, 4097u, 1u, 1u)]
+    [InlineData(512u, 256u, 257u, 1u)]
+    [InlineData(512u, 256u, 1u, 257u)]
+    public void AnImageBeyondTheLimitsOfItsFormatIsNotSupported(uint width, uint height, uint depth, uint layers)
+    {
+        var configuration = CreateCompressedImageConfiguration(Format.BC1RgbaUnormBlock) with { Extent = new(width, height, depth), ArrayLayers = layers };
+
+        Assert.False(CachedImage.TrySelectSupportedImageConfiguration(new TestImageFormatSupport(supportsBlockViews: true), ref configuration));
     }
 
     [Fact]

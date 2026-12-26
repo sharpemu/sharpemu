@@ -84,10 +84,20 @@ public sealed class TextureOutsideGuestMemoryTests
             Assert.Throws<TextureDescriptorRejectedException>(() => description.Validate());
     }
 
-    [Fact]
-    public void AFormatWithoutAHostFormatIsRejectedInsideTheRejectionScope()
+    // A record of a heap holds whatever the title last wrote there, so every field can be wild.
+    [Theory]
+    [InlineData(GuestPixelFormat.Fmask64S16F8, 256u, 1u)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, 256u, 1u, GuestImageType.Color2D, GuestTileMode.Linear, 2u)]
+    [InlineData(GuestPixelFormat.Bits32_32_32_32Float, 16384u, 1u)]
+    [InlineData(GuestPixelFormat.Bits32_32_32_32Float, 16384u, 1u, GuestImageType.Color2D, GuestTileMode.Standard64KB)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, 4096u, 8192u, GuestImageType.Color2DArray, GuestTileMode.Standard64KB)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, 4096u, 8192u, GuestImageType.Color3D, GuestTileMode.Standard64KB)]
+    [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, 256u, 4u, GuestImageType.Color3D, GuestTileMode.Display64KBXor)]
+    public void ARecordThatDescribesNoImageIsRejectedInsideTheRejectionScope(GuestPixelFormat format, uint extent, uint layers,
+        GuestImageType type = GuestImageType.Color2D, GuestTileMode tile = GuestTileMode.Linear, uint selector = 4)
     {
-        var words = RegisterWords.Texture(0x2_0000_0000, GuestPixelFormat.Fmask64S16F8, 256, 256);
+        var words = RegisterWords.Texture(0x2_0000_0000, format, extent, extent, type, tile, layers: layers);
+        words[3] = (words[3] & ~7u) | selector;
 
         using (ImageRequestBuilders.RejectInvalidDescriptors())
             Assert.Throws<TextureDescriptorRejectedException>(() => ImageRequestBuilders.Texture(words, Shape));
