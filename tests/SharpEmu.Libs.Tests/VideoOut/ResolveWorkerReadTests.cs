@@ -136,6 +136,40 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         presenter.Harness.Shutdown();
     }
 
+    // A write of the command stream landed: guest memory has the word, but the GPU keeps its page for the bytes around it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReadThatNobodyRepeatsTakesThePageOfItsWordFromTheGpu(bool ahead)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var shader = (IShaderPipelineHost)host;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: static _ => { });
+            cutter.BindToPresenter();
+            var cache = presenter.Harness.Cache;
+            cache.ObtainBuffer(address, 0x1000, isWritten: true);
+            Assert.True(cache.TryWriteOverGpuBytes(address, [7, 0, 0, 0]));
+            void Read()
+            {
+                Assert.True(shader.TryReadGuestWord(address, out _));
+                Assert.False(shader.TryReadCleanGuestWord(address, out _));
+                Assert.True(shader.TryReadBackGuestWord(address, out var word));
+                Assert.Equal(7u, word);
+            }
+
+            if (ahead) cutter.RunUntilDone(Task.Run(() => cutter.AsProducer(Read)));
+            else Read();
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
+
     // A compute ticket's take checks again only the reads its worker logged, so a read the worker cannot serve refuses the
     // ticket; a draw's worker still reports the failed read to the resource materializer.
     [Fact]

@@ -105,8 +105,12 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
         return true;
     }
 
+    // Told the address of every word in front of its read.
+    public Action<ulong>? WordRead { get; set; }
+
     public bool TryReadGuestWord(ulong address, out uint word)
     {
+        WordRead?.Invoke(address);
         Span<byte> bytes = stackalloc byte[sizeof(uint)];
         if (!memory.TryRead(address, bytes))
         {
@@ -119,6 +123,7 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
     }
 
     // Addresses whose clean reads are refused, as for bytes a GPU image or buffer may still own.
+    public bool ResolvesAhead { get; set; }
     public Func<ulong, bool>? RefuseCleanRead { get; set; }
 
     public bool TryReadCleanGuestWord(ulong address, out uint word)
@@ -131,6 +136,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
         return TryReadGuestWord(address, out word);
     }
+
+    public bool TryReadBackGuestWord(ulong address, out uint word) => TryReadGuestWord(address, out word);
 
     // Off by default: with resident reads the resource cache starts serving hits.
     public bool ResidentReads { get; set; }

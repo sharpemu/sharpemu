@@ -119,6 +119,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.TryCopyImage(in ImageRequest source, in ImageRequest destination) =>
             _imageCache.TryCopyImage(source, destination);
         bool IShaderPipelineHost.TableBlocks => true;
+        bool IShaderPipelineHost.ResolvesAhead => OnResolveWorker;
 
         uint[] IShaderPipelineHost.NormalizeImageDescriptor(IShaderFrontend frontend, ReadOnlySpan<uint> words,
             ShaderStage stage, ulong shaderHash, string source)
@@ -433,6 +434,19 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+
+        public bool TryReadBackGuestWord(ulong address, out uint word)
+        {
+            if (TryReadCleanGuestWord(address, out word)) return true;
+            if (!_guestMemory.CanRead(address, sizeof(uint))) return false;
+            if (OnCommandThread) _commandThread!.Run(BringPageBack);
+            else BringPageBack();
+            return TryReadCleanGuestWord(address, out word);
+
+            // Also when the GPU owns no byte of the dword, but others of its page.
+            void BringPageBack() => _ = _bufferCache.TrySynchronizeCpuRead(address, sizeof(uint),
+                SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead);
+        }
 
         public bool CpuWriteNeedsGpuData(ulong address, ulong size) =>
             address != 0 && size != 0 && new SharpEmu.HLE.GpuMemory.GuestSpan(address, size).IsValid &&

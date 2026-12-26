@@ -18,6 +18,8 @@ public sealed class HeapRecordReplanTests : IDisposable
 {
     private const ulong Code = PipelineTestGuest.MemoryBase + 0x1000;
     private const ulong Header = PipelineTestGuest.MemoryBase + 0x8000;
+    private const ulong Function = PipelineTestGuest.MemoryBase + 0x9000;
+    private const ulong CallTable = PipelineTestGuest.MemoryBase + 0xA000;
     private const ulong Srt = PipelineTestGuest.MemoryBase + 0x1_0000;
     private const ulong Materials = PipelineTestGuest.MemoryBase + 0x2_0000;
     private const ulong Heap = PipelineTestGuest.MemoryBase + 0x8_0000;
@@ -75,10 +77,16 @@ public sealed class HeapRecordReplanTests : IDisposable
         PixelOutputs = [new Gen5PixelOutputBinding(0, 0, Gen5PixelOutputKind.Float)],
     };
 
-    private bool TryCompile(out ShaderStageResources stage, out string rejection)
+    private bool TryCompile(out ShaderStageResources stage, out string rejection, bool linked = false)
     {
-        _guest.RegisterProgram(Code, Header, CapturedShaders.MaterialTablePixelShader);
-        var source = _guest.Source(Code, ShaderStage.Pixel, UserData());
+        // Linked, the shader first calls a function that returns at once, through a table whose V# follows its user data.
+        _guest.WriteWords(Function, 0xBF800000, 0xBE80200E);
+        _guest.WriteWords(CallTable, Low(Function), High(Function), 0, 0);
+        _guest.RegisterProgram(Code, Header, linked
+            ? [0xF4280406, 125u << 25, 0xBF8C0000, 0xBE8E0310, 0xBE8F0311, 0xBE900312, 0xBE910313, 0xBE8E210E, .. CapturedShaders.MaterialTablePixelShader]
+            : CapturedShaders.MaterialTablePixelShader);
+        var source = _guest.Source(Code, ShaderStage.Pixel, linked
+            ? [.. UserData(), 0, 0, .. PipelineTestGuest.BufferDescriptor(CallTable, 16, 1, 0)] : UserData());
         var cursor = 0u;
         return _guest.Programs.TryGetProgram(source, PixelOptions(), strictShaders: false, ref cursor, out _, out stage, out rejection);
     }
@@ -104,6 +112,31 @@ public sealed class HeapRecordReplanTests : IDisposable
         {
             File.Delete(path);
         }
+    }
+
+    // A worker defers unreadable descriptors. Linked shaders can lose the page while reading the call table.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ATableTheGpuOwnsIsReadBackBeforeTheDrawFails(bool linked, bool ahead = false)
+    {
+        WriteScene(materialCount: 8);
+        var owned = !linked;
+        _guest.Host.WordRead = address => owned |= address == Function;
+        _guest.Host.RefuseCleanRead = address => owned && address is >= Srt + 32 and < Srt + 64;
+        _guest.Host.ResolvesAhead = ahead;
+        if (ahead)
+        {
+            Assert.Throws<SharpEmu.Libs.Gpu.GpuCommands.SerialResolveRequiredException>(() => TryCompile(out _, out _, linked));
+            Assert.Empty(_guest.Compiler.Requests);
+            _guest.Host.ResolvesAhead = false;
+            _guest.Host.RefuseCleanRead = null;
+        }
+
+        Assert.True(TryCompile(out _, out var rejection, linked), rejection);
+        Assert.True(Assert.Single(_guest.Compiler.Requests).Resources.Info.Images.Count > 1);
     }
 
     [Fact]

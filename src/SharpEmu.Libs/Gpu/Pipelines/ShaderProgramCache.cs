@@ -1000,6 +1000,15 @@ internal sealed partial class ShaderProgramCache
                         captureIndirectImageFailure);
                 }
 
+                // Whoever resolves ahead of the stream leaves a refused read to the serial resolve. Behind that one nobody reads
+                // again, so it waits for the GPU's bytes before the guest ends over them.
+                if (!materialized && materializationFailure == ResourceMaterializationFailure.Other && !_speculative && !_host.ResolvesAhead)
+                {
+                    outcome = MaterializationTally.Outcome.Full;
+                    materialized = ResourceMaterializer.Materialize(materializedPlan, inputs.WithCleanReader(_host.TryReadBackGuestWord), ref snapshot,
+                        ref specialization, out materializationFailure, captureIndirectImageFailure);
+                }
+
                 if (materialized && HeapRecordTableImages > 0 && snapshot.Images.Length >= HeapRecordTableImages &&
                     _host.SupportsBindlessHeap &&
                     !entry.Plan.PreferredHeapRecords && !entry.HeapRecordReplanDeclined &&
@@ -1034,6 +1043,9 @@ internal sealed partial class ShaderProgramCache
                     if (materializationFailure is ResourceMaterializationFailure.IncompatibleImageCandidates or ResourceMaterializationFailure.ImageCapacityExceeded
                         or ResourceMaterializationFailure.OversizedImageTable)
                         throw new ShaderProgramRejectedException(message);
+                    // A worker may have been refused a table word still owned by earlier GPU work.
+                    if (_host.ResolvesAhead)
+                        throw new GpuCommands.SerialResolveRequiredException("resource table unavailable on worker");
                     throw SubmissionScheduler.Fatal(message);
                 }
             }
@@ -1199,7 +1211,10 @@ internal sealed partial class ShaderProgramCache
                     var linkedMaterialized = Materializations is { } linkedMaterializations && captureIndirectImageFailure is null
                         ? linkedMaterializations.Materialize(materializedPlan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
                         : ResourceMaterializer.Materialize(materializedPlan, linkedInputs, ref snapshot, ref specialization);
-                    if (!linkedMaterialized)
+                    if (!linkedMaterialized && _host.ResolvesAhead)
+                        throw new GpuCommands.SerialResolveRequiredException("linked resource table unavailable on worker");
+                    if (!linkedMaterialized && !ResourceMaterializer.Materialize(materializedPlan,
+                        linkedInputs.WithCleanReader(_host.TryReadBackGuestWord), ref snapshot, ref specialization))
                         throw new InvalidOperationException("The linked shader resources could not be materialized.");
                     if (runtimeFallback is null && linked.PendingPipeline is { } pending && SkipPendingPass &&
                         PendingPermutationServes(linked.Permutations, pending.Handle, pushDataCursor, specialization) &&

@@ -64,6 +64,22 @@ public sealed class ResourceRuntimeInputs
         PrepareWordReads = ReferenceEquals(reader, ReadMemory) ? PrepareWordReads : null,
     };
 
+    public ResourceRuntimeInputs WithCleanReader(GuestWordReader reader) => new()
+    {
+        UserData = UserData,
+        ShaderBase = ShaderBase,
+        ReadMemory = ReadMemory,
+        ReadCleanMemory = reader,
+        ComputeState = ComputeState,
+        IsRangeMapped = IsRangeMapped,
+        TraceImageCandidate = TraceImageCandidate,
+        TablePhase = TablePhase,
+        ReadResidentMemory = ReadResidentMemory,
+        ReadsClean = ReadsClean,
+        ProveReads = ProveReads,
+        PrepareWordReads = PrepareWordReads,
+    };
+
     // The inputs of a linked plan whose call entries read their arguments from user data
     // (ScalarValueGraph.CallArgumentRegisterBase): this draw's user data, then two registers per argument.
     public ResourceRuntimeInputs WithCallArguments(uint userDataBase, IReadOnlyList<ulong> arguments)

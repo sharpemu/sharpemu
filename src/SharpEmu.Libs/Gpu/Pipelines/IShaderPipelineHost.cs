@@ -188,8 +188,14 @@ internal interface IShaderPipelineHost
     {
     }
 
+    bool ResolvesAhead => false;
+
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);
+
+    // As TryReadCleanGuestWord, for a caller that nobody resolves again: a refused dword is read once more behind all earlier
+    // GPU work, when its page has come back.
+    bool TryReadBackGuestWord(ulong address, out uint word) => TryReadCleanGuestWord(address, out word);
 
     // For an error report: why a clean read of the dword can fail (mapping and GPU ownership).
     string DescribeCleanRead(ulong address) => "";
