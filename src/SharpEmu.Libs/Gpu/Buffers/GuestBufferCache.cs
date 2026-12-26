@@ -1516,41 +1516,30 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             try
             {
-                if (_backing.TryResolveBackingAlias(guestAddress, size, out var target))
+                // A fill can straddle adjacent mappings that have separate backing views.
+                var length = size;
+                while (true)
                 {
-                    new Span<uint>((void*)target, (int)size / sizeof(uint)).Fill(value);
-                    _storeDiff.NoteDownloaded(guestAddress, new ReadOnlySpan<byte>((void*)target, (int)size));
-                    return true;
+                    if (!_backing.TryResolveBackingAlias(guestAddress, length, out var target))
+                    {
+                        if (length <= CachingPageSize || !_backing.TryResolveBackingAlias(guestAddress, CachingPageSize, out target)) break;
+                        length = CachingPageSize;
+                    }
+                    new Span<uint>((void*)target, (int)length / sizeof(uint)).Fill(value);
+                    _storeDiff.NoteDownloaded(guestAddress, new ReadOnlySpan<byte>((void*)target, (int)length));
+                    HostWrites.Note(guestAddress, length);
+                    if (length == size) return true;
+                    guestAddress += length;
+                    size -= length;
+                    length = Math.Min(length, size);
                 }
             }
             finally { _backing.ExitBackingAliasAccess(lease); }
         }
 
-        var count = (int)Math.Min(size / sizeof(uint), 4096);
-        var values = System.Buffers.ArrayPool<uint>.Shared.Rent(count);
-        var written = 0UL;
-        try
-        {
-            values.AsSpan(0, count).Fill(value);
-            var bytes = MemoryMarshal.AsBytes(values.AsSpan(0, count));
-            while (written < size)
-            {
-                var chunk = (int)Math.Min(size - written, (ulong)bytes.Length);
-                if (!TryWriteBacking(guestAddress + written, bytes[..chunk]))
-                {
-                    return false;
-                }
-
-                written += (ulong)chunk;
-            }
-
-            return true;
-        }
-        finally
-        {
-            HostWrites.Note(guestAddress, written);
-            System.Buffers.ArrayPool<uint>.Shared.Return(values);
-        }
+        var written = TryMirrorBounced(guestAddress, source: null, size, value);
+        HostWrites.Note(guestAddress, size);
+        return written;
     }
 
     public const ulong MaxHostCopyWords = 4 * 1024 * 1024;
@@ -1719,15 +1708,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    private bool TryMirrorBounced(ulong destination, ulong source, ulong size)
+    private bool TryMirrorBounced(ulong destination, ulong? source, ulong size, uint fill = 0)
     {
-        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(MirrorChunkBytes);
+        var capacity = source.HasValue ? MirrorChunkBytes : (int)Math.Min(size, CachingPageSize);
+        var chunk = System.Buffers.ArrayPool<byte>.Shared.Rent(capacity);
         try
         {
+            if (!source.HasValue) MemoryMarshal.Cast<byte, uint>(chunk.AsSpan(0, capacity)).Fill(fill);
             for (ulong offset = 0; offset < size;)
             {
-                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, MirrorChunkBytes));
-                if (!_backing.TryReadBacking(source + offset, bytes) || !TryWriteBacking(destination + offset, bytes))
+                var bytes = chunk.AsSpan(0, (int)Math.Min(size - offset, (ulong)capacity));
+                if ((source is { } from && !_backing.TryReadBacking(from + offset, bytes)) || !TryWriteBacking(destination + offset, bytes))
                 {
                     return false;
                 }

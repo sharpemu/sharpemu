@@ -646,7 +646,16 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         public bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end) =>
             inner.TryGetMappingBounds(address, out begin, out end);
 
-        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data) => !FailWrites && inner.TryWriteBacking(address, data);
+        public int Copies { get; private set; }
+        public bool TryEnterBackingAliasAccess() => !FailWrites && inner.TryEnterBackingAliasAccess();
+        public void ExitBackingAliasAccess() => inner.ExitBackingAliasAccess();
+        public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias) => inner.TryResolveBackingAlias(address, size, out alias);
+
+        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data)
+        {
+            Copies++;
+            return !FailWrites && inner.TryWriteBacking(address, data);
+        }
 
         public bool TryReadBacking(ulong address, Span<byte> data) => inner.TryReadBacking(address, data);
     }
@@ -1732,6 +1741,20 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(readOnly));
         Assert.Equal(HostPageProtection.ReadExecute, harness.Protection(executable));
         Assert.Equal(HostPageProtection.NoAccess, harness.Protection(noAccess));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(4, 5)]
+    public void MetadataFillCopiesOnlyFromTheFirstChunkThatStraddlesViews(int offset, int copies)
+    {
+        if (_vulkan is null) return;
+        FailingBacking backing = null!;
+        using var harness = new CacheHarness(_vulkan, memory => backing = new FailingBacking(memory));
+        var address = harness.MapBackedNeighbours(0x10000, 2, gap: 0x10000) + (uint)offset;
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(address, 0x20000 - (uint)offset, 0x55555555));
+        Assert.Equal(-1, harness.Read(address, 0x20000 - offset).AsSpan().IndexOfAnyExcept((byte)0x55));
+        Assert.Equal(copies, backing.Copies);
     }
 
     [Fact]

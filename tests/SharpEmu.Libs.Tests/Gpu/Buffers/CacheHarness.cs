@@ -209,15 +209,15 @@ internal sealed class CacheHarness : IDisposable
         return address;
     }
 
-    // Backed mappings that touch each other, each its own guest mapping.
-    public ulong MapBackedNeighbours(ulong size, int count)
+    // Backed mappings that touch each other, each its own guest mapping. gap: between their parts of the backing.
+    public ulong MapBackedNeighbours(ulong size, int count, ulong gap = 0)
     {
         size = HostViewTestSupport.AlignUp(size, _views.Granularity);
         Assert.True(Memory.TryHoldRangeAtOrAbove(GuestBase, size * (ulong)count, _views.Granularity, out var first));
         for (var index = 0UL; index < (ulong)count; index++)
         {
             Assert.True(Memory.TryMapBacked(first + index * size, size, _nextBackingOffset, GuestPageProtection.Read | GuestPageProtection.Write, out _));
-            _nextBackingOffset += size;
+            _nextBackingOffset += size + gap;
             Gpu.Register(first + index * size, size, GuestPageProtection.Read | GuestPageProtection.Write);
         }
 
