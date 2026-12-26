@@ -462,7 +462,7 @@ public static partial class AgcExports
             {
                 var count = draw.Variant.State.WordCount;
                 var sink = _owner.Sink!;
-                var order = _owner._host.DirectOrder;
+                var order = _owner._host.DirectOrder + _owner.GuestSyncs;
                 if (_enqueued)
                 {
                     if (sink.NextSequence == batch.Sequence + 1 && order == batch.Order)

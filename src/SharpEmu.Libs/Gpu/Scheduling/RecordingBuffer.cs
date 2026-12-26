@@ -147,7 +147,7 @@ public sealed class RecordingBuffer
         }
     }
 
-    // Draws that store to guest buffers end the count pass at the rendering host.
+    // A scope does not end the pass that reads the counts of indirect commands.
     internal nint RenderingHandle
     {
         get

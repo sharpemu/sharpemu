@@ -775,6 +775,8 @@ public static partial class AgcExports
 
         public void NoteGuestSync() => _executor?.NoteGuestSync();
 
+        internal long GuestSyncs => _executor?.GuestSyncs ?? 0;
+
         // The interpreter cleared its banks; the translation state drops what it derived from them.
         public void QueueReset(int queueId)
         {

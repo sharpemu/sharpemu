@@ -1046,7 +1046,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x600);
         }
 
-        if (record.WriteStages != PipelineStageFlags.None)
+        // The next flush or wait of the guest orders what a draw stores, unless the guest orders the pixels of its draws without one.
+        if (record.WriteStages != PipelineStageFlags.None && (record.Context.ShaderInterface.DepthShaderControl.OrdersPixels ||
+            vertexInput.Stage.Program?.Frontend is not null || (state.PixelActive && pixelInput.Stage.Program?.Frontend is not null)))
         {
             if (MeshDrawTrace.Active) MeshDrawTrace.Write("write-barrier", $"sourceStages={record.WriteStages}");
             _inPlace.Valid = false;

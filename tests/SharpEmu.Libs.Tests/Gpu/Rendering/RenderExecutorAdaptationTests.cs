@@ -305,7 +305,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
-        Assert.Contains(_host.Calls, call => call.StartsWith("write_barrier ", StringComparison.Ordinal));
+        Assert.Contains("prepare_store", _host.Calls);
     }
 
     [Theory]

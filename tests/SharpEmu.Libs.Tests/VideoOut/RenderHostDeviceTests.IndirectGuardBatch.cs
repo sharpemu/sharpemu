@@ -15,8 +15,8 @@ using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 namespace SharpEmu.Libs.Tests.VideoOut;
 
 // The draw guard batch: the guarded draws of one rendering scope share the pass recorded before it, so only the
-// first ends the scope; every record keeps its clamp. A scope whose draw may write memory, and a scope that ended (a
-// transfer, dispatch or barrier between), take no more jobs: the next guarded draw runs its own pass after that write.
+// first ends the scope; every record keeps its clamp. A scope that ended (a transfer, dispatch or barrier between) takes no
+// more jobs, nor does one whose draw stores once the guest waited: the next guarded draw runs its own pass after that write.
 public sealed unsafe partial class RenderHostDeviceTests
 {
     private const uint BatchBoundIndexRange = 100;
@@ -52,13 +52,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal([7u, 2u, 1u, 4u, 0u], run.Slots[2]);
     }
 
-    [Fact]
-    public void AMemoryWritingDrawEndsTheBatchSoTheNextGuardedDrawRunsItsOwnPass()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoringDrawEndsTheBatchBehindTheNextGuestWait(bool waits)
     {
-        if (RunBatchScenario(writingDrawBeforeThird: true, endScopeBeforeFourth: false, rewriteFourth: null) is not { } run) return;
+        if (RunBatchScenario(writingDrawBeforeThird: true, endScopeBeforeFourth: false, rewriteFourth: null, waits: waits) is not { } run) return;
         var (slots, activeAfter) = run;
         Assert.True(activeAfter[1]);
-        Assert.False(activeAfter[2]);
+        Assert.Equal(!waits, activeAfter[2]);
         Assert.Equal([7u, 2u, 1u, 4u, 0u], slots[2]);
         Assert.Equal([9u, 1u, 2u, 3u, 0u], slots[3]);
     }
@@ -98,7 +100,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
     }
 
-    private (uint[][] Slots, bool[] ActiveAfter)? RunBatchScenario(bool writingDrawBeforeThird, bool endScopeBeforeFourth, uint[]? rewriteFourth, bool dispatchFirst = false)
+    private (uint[][] Slots, bool[] ActiveAfter)? RunBatchScenario(bool writingDrawBeforeThird, bool endScopeBeforeFourth, uint[]? rewriteFourth, bool dispatchFirst = false, bool waits = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return null;
         using var fatal = new FatalScope();
@@ -126,6 +128,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     {
                         host.PrepareMemoryWritingDraw();
                         host.BeginRendering(in state);
+                        if (waits) presenter.InvokeMethod("NoteGuestSyncs", 1L);
                     }
 
                     if (draw == 3 && endScopeBeforeFourth)

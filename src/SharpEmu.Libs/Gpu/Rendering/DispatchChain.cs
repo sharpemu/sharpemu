@@ -33,7 +33,6 @@ internal sealed class DispatchChain
     private bool _recordArgumentsGuarded;
     private bool _dropped;
     private bool _guestSynced = true;
-    private long _guestSyncs;
 
     private readonly List<GuestSpan> _read = new();
     private readonly List<GuestSpan> _written = new();
@@ -62,11 +61,13 @@ internal sealed class DispatchChain
     // The preceding recording of this worker may have been discarded.
     public void BeginRecording() => _guestSynced = true;
 
-    // The waits and completion releases the guest passed in front of the next dispatch.
+    public long GuestSyncs { get; private set; }
+
+    // The waits and completion releases the guest passed in front of the next draw or dispatch.
     public void NoteGuestSyncs(long count)
     {
-        _guestSynced |= count != _guestSyncs;
-        _guestSyncs = count;
+        _guestSynced |= count != GuestSyncs;
+        GuestSyncs = count;
     }
 
     public void NoteGuestFlush()
@@ -169,10 +170,10 @@ internal sealed class DispatchChain
         return keep;
     }
 
-    // The command processor takes a dispatch's counts without waiting for shaders, so a store of unknown extent reaches them only behind a guest wait or flush.
-    public bool HoldsGuardedArguments(ulong address, ulong size, bool dispatch = false)
+    // The command processor takes counts without waiting for shaders, so a store of unknown extent reaches them only behind a guest wait or flush.
+    public bool HoldsGuardedArguments(ulong address, ulong size)
     {
-        if (_unknownSinceGuard is { } syncs && (!dispatch || syncs != _guestSyncs))
+        if (_unknownSinceGuard is { } syncs && syncs != GuestSyncs)
         {
             return false;
         }
@@ -188,11 +189,15 @@ internal sealed class DispatchChain
         return true;
     }
 
+    // The barrier in front of the pass is the one a dispatch takes behind a guest wait.
     public void NoteGuardPass()
     {
         _writtenSinceGuard.Clear();
         _unknownSinceGuard = null;
+        _guestSynced = false;
     }
+
+    public void NoteUnknownStore() => _unknownSinceGuard ??= GuestSyncs;
 
     private void NoteWritesSinceGuard()
     {
@@ -204,7 +209,7 @@ internal sealed class DispatchChain
         AddMerged(_writtenSinceGuard, _recordWritten);
         AddMerged(_writtenSinceGuard, _recordAtomic);
         if (_writtenSinceGuard.Count > MaxSpans) _unknownSinceGuard = -1;
-        else if (_recordUnknownAccesses) _unknownSinceGuard ??= _guestSyncs;
+        else if (_recordUnknownAccesses) NoteUnknownStore();
     }
 
     public void Commit(bool deferred, long promotions)

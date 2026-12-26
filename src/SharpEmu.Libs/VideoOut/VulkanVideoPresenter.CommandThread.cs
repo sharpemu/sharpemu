@@ -83,6 +83,8 @@ internal static partial class VulkanVideoPresenter
             public long Sequence;
             // The item relies on what the guest stored before this time (NoteOrderPoint).
             public long OrderPoint;
+            // The waits and completion releases the guest passed in front of the draw or dispatch.
+            public long GuestSyncs;
             public bool Sync;
             public bool CarryableCall;
             public bool InSlice;
@@ -344,6 +346,7 @@ internal static partial class VulkanVideoPresenter
             item.Graphics = _presenter._translation?.PostingGraphics == true;
             item.Work = work;
             item.OrderPoint = Volatile.Read(ref _orderPoints);
+            item.GuestSyncs = _presenter._translation?.GuestSyncs ?? 0;
             return item;
         }
 
@@ -1986,6 +1989,7 @@ internal static partial class VulkanVideoPresenter
         private void Execute(Item item)
         {
             ObserveOrderPoint(item.OrderPoint);
+            if (item.Work is not null) _presenter._recording?.NoteGuestSyncs(item.GuestSyncs);
             if (item.IsDraw)
             {
                 _runDeferred(item.Work!);

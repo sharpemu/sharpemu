@@ -269,6 +269,9 @@ public struct DepthShaderControlRegisters
     // can kill, so a fragment that fails them never runs the shader or its memory writes.
     public bool DepthBeforeShader;
 
+    // PRIMITIVE_ORDERED_PIXEL_SHADER: pixels of later primitives, of later draws too, wait for the ones they cover.
+    public readonly bool OrdersPixels => RegisterField.Bit(RemainingBits, 16);
+
     public static DepthShaderControlRegisters Decode(uint value) => new()
     {
         RemainingBits = value & 0xFFFF_808Cu,

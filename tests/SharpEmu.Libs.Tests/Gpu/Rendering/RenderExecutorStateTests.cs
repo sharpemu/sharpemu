@@ -826,7 +826,9 @@ public sealed class RenderExecutorStateTests : IDisposable
     {
         var written = new BufferResourceInfo(false, true, false, false, false, 4);
         _pipelines.Graphics = Programs(vertexStage: Stage(Program(ShaderStageKind.Vertex, buffers: [written]), buffers: [BufferDescriptor(VertexBase, 4, 16)]));
-        _executor.DrawIndexed(1, Banks(), Indexed(3));
+        var banks = Banks();
+        banks.Context.ShaderInterface.DepthShaderControl = DepthShaderControlRegisters.Decode(1u << 16);
+        _executor.DrawIndexed(1, banks, Indexed(3));
 
         AssertOrder("preparation_begin", "draw_indexed", "end_rendering", "write_barrier", "preparation_end", "reset_bindings");
         Assert.Equal(0, _host.PreparationDepth);

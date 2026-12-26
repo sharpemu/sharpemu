@@ -212,9 +212,9 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             presenter.RenderHost.BeginRendering(in state);
             var chain = presenter.RenderHost.DispatchChain!;
             Gpu.Rendering.DispatchChainTests.StoreAnywhereBehindAGuardPass(chain);
-            Assert.True(chain.HoldsGuardedArguments(0, 12, dispatch: true));
+            Assert.True(chain.HoldsGuardedArguments(0, 12));
             ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
-            Assert.False(chain.HoldsGuardedArguments(0, 12, dispatch: true));
+            Assert.False(chain.HoldsGuardedArguments(0, 12));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_renderingActive"));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_globalBarrierAfterRendering"));
 
@@ -226,6 +226,13 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
             if (!DefersGlobalBarriers || !(bool)batches.GetValue(null)!) return;
             var current = presenter.Harness.Scheduler.Current;
+            // A wait of the guest ends the scope of a draw that stored, and what follows waits for it.
+            presenter.RenderHost.BeginRendering(in state);
+            var recorded = current.RecordedBarriers;
+            presenter.InvokeMethod("NoteGuestSyncs", 1L);
+            Assert.False(presenter.GetField<bool>("_renderingActive"));
+            _ = current.Handle;
+            Assert.Equal(recorded + 1, current.RecordedBarriers);
             ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
             presenter.SetField("_worker", true);
             presenter.SetField("_workerBuffer", current);

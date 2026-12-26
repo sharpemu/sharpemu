@@ -1762,17 +1762,23 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.NotEqual(_host.DynamicStates[1], _host.DynamicStates[2]);
     }
 
-    [Fact]
-    public void ShaderBufferWrites_EndRenderingAndBarrierAfterTheDraw()
+    // The next flush or wait of the guest orders what a draw stores, unless the guest orders the pixels of its draws without one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShaderBufferWrites_EndRenderingAndBarrierAfterADrawWithOrderedPixels(bool ordered)
     {
         var written = new BufferResourceInfo(false, true, false, false, false, 4);
         var descriptor = BufferDescriptor(VertexBase, 4, 16);
         _pipelines.Graphics = Programs(
             vertexStage: Stage(Program(ShaderStageKind.Vertex, buffers: [written]), buffers: [descriptor]),
             pixelStage: Stage(Program(ShaderStageKind.Pixel, buffers: [written]), buffers: [descriptor]));
-        _executor.DrawIndexed(1, Banks(), Indexed(3));
+        var banks = Banks();
+        banks.Context.ShaderInterface.DepthShaderControl = DepthShaderControlRegisters.Decode(ordered ? 1u << 16 : 0);
+        _executor.DrawIndexed(1, banks, Indexed(3));
 
-        AssertOrder("draw_indexed 3 1 0 0 0", "end_rendering", $"write_barrier {PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit}", "reset_bindings");
+        if (ordered) AssertOrder("draw_indexed 3 1 0 0 0", "end_rendering", $"write_barrier {PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit}", "reset_bindings");
+        else Assert.DoesNotContain(_host.Calls, call => call.StartsWith("write_barrier", StringComparison.Ordinal));
     }
 
     [Fact]

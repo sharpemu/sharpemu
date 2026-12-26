@@ -19,7 +19,7 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class Presenter
     {
-        private RecordingHost? _recording;
+        internal RecordingHost? _recording;
 
         private RecordingHost Recording => _recording ??= new RecordingHost(this);
 

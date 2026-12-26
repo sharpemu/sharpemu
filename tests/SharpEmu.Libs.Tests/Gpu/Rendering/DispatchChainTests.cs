@@ -271,30 +271,36 @@ public sealed class DispatchChainTests : IDisposable
         chain.NoteGuardPass();
         Assert.True(chain.HoldsGuardedArguments(BufferA + offset, 12));
         var stage = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), buffers: [BufferDescriptor(BufferA, 4, 16)]);
-        chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0);
+        // The barrier in front of the pass orders the first dispatch behind it as well.
+        Assert.False(chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0));
         chain.Commit(deferred: false, promotions: 0);
 
         Assert.Equal(held, chain.HoldsGuardedArguments(BufferA + offset, 12));
     }
 
-    internal static void StoreAnywhereBehindAGuardPass(DispatchChain chain)
+    // A range names only the stores through that address. Those through a descriptor the program finds at run time have none.
+    internal static void StoreAnywhereBehindAGuardPass(DispatchChain chain, params DeviceAddressRange[] ranges)
     {
         chain.NoteGuardPass();
-        var stage = new ShaderStageResources(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true }, new());
+        var stage = new ShaderStageResources(new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true },
+            new ResourceSnapshot { DeviceAddressRanges = ranges });
         chain.NeedsHazardBarrier(new ResolvedDispatch { HasStorageWrites = true }, in stage, promotions: 0);
         chain.Commit(deferred: false, promotions: 0);
     }
 
     [Theory]
-    [InlineData(0, true)]
-    [InlineData(1, false)]
-    public void AStoreAnywhereReachesTheCountsOfADispatchBehindAGuestWait(long waits, bool held)
+    [InlineData(0, false, true)]
+    [InlineData(1, false, false)]
+    [InlineData(0, true, true)]
+    [InlineData(1, true, false)]
+    public void AStoreAnywhereReachesCountsBehindAGuestWait(long waits, bool besideARange, bool held)
     {
         var chain = new DispatchChain();
-        StoreAnywhereBehindAGuardPass(chain);
+        StoreAnywhereBehindAGuardPass(chain, besideARange ? [new(0, BufferB, 4, Planned: true, Written: true)] : []);
         chain.NoteGuestSyncs(waits);
 
-        Assert.Equal((held, false), (chain.HoldsGuardedArguments(BufferA, 12, dispatch: true), chain.HoldsGuardedArguments(BufferA, 12)));
+        Assert.Equal(held, chain.HoldsGuardedArguments(BufferA, 12));
+        Assert.Equal(held && !besideARange, chain.HoldsGuardedArguments(BufferB, 12));
     }
 
     // The program names a buffer it writes and a range it reads. What it stores through other addresses can be what the next dispatch reads.

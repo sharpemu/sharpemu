@@ -1790,7 +1790,6 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderingActive = false;
             var completed = _renderingState;
             _renderingState = default;
-            if (_renderingWritesMemory) _batchGeneration = 0;
             var command = new CommandBuffer(CurrentRecording().RenderingHandle);
             EndWorkerQuery(command);
             if (!_worker)
@@ -1845,7 +1844,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _afterRenderingDestinationStages = 0;
             }
 
-            if (_globalBarrierAfterRendering)
+            if (_renderingWritesMemory) _chain.NoteUnknownStore();
+            if (_globalBarrierAfterRendering || _renderingWritesMemory)
             {
                 _globalBarrierAfterRendering = false;
                 if (BatchBarriers)

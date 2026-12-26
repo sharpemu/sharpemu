@@ -1301,6 +1301,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _commandThread?.OrderDispatches();
             _translation.NoteGuestSync();
+            if (_commandThread is null) _recording?.NoteGuestSyncs(_translation.GuestSyncs);
         }
 
         public void EmitGlobalBarrier()
