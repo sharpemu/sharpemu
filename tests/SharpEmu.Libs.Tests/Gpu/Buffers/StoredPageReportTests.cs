@@ -87,23 +87,30 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         // Records the program without submitting it. between: what happens after its binding, which a submission then separates from it.
         public void Dispatch(uint first, uint pair, uint value, Action? between = null)
         {
-            var (buffer, offset) = Harness.Worker.Run(() => Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: true, reportsPages: true));
-            Assert.Equal(0ul, offset);
-            if (between is not null)
+            GpuBuffer buffer = null!;
+            if (between is null) Harness.Worker.Run(() => { Bind(); Record(); });
+            else
             {
-                Harness.Worker.Run(() => Harness.Scheduler.Flush());
+                Harness.Worker.Run(() => { Bind(); Harness.Scheduler.Flush(); });
                 between();
+                Harness.Worker.Run(() => { Record(); Harness.Cache.NoteShaderWriteAfterSubmit(buffer, Address, Bytes, reportsPages: true); });
             }
 
-            Harness.Worker.Run(() =>
+            void Bind()
+            {
+                (buffer, var offset) = Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: true, reportsPages: true);
+                Assert.Equal(0ul, offset);
+            }
+
+            void Record()
             {
                 var registers = Registers(first, pair, value);
                 _runner.Dispatch(registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]>
                 {
                     [DescriptorBindingKind.Buffers] = [buffer], [DescriptorBindingKind.StoredPages] = [Harness.Cache.StoredPages],
                 }, 1, bufferRanges: [Bytes], bufferDescriptors: [registers[4..8]]);
-                if (between is not null) Harness.Cache.NoteShaderWriteAfterSubmit(buffer, Address, Bytes, reportsPages: true);
-            });
+            }
+
             for (var lane = 0u; lane < Lanes; lane++) Expect(first + (lane << 14), value);
             Expect(pair, value);
             Expect(pair + 4, value);
@@ -197,15 +204,15 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         var downloads = cache.PendingReadbacksApplied;
 
         heap.Pump(finish: true);
+        // A store of the CPU takes everything out of the window that no program stored to.
+        Assert.True(heap.Harness.Gpu.TryResolveFault(FaultKind.Write, heap.Address + 0x7000));
 
         Assert.False(heap.IsCards(0x1000));
         Assert.True(heap.IsCards(0x5000) && heap.IsCards(0x6000) && heap.IsCards(0x4_0000) && heap.IsCards(0x7_C000));
         Assert.True(heap.IsCards(0x10_0000));
         // 512 KiB without the pair's two pages and the 16 lanes that store inside of them.
         Assert.Equal(128 - 2 - 16, heap.CheckFreePages());
-        // The first read opens the window without the GPU, a store its own page before that.
-        Assert.Equal(HostPageProtection.NoAccess, heap.Harness.Protection(heap.Address + 0x3000));
-        Assert.True(heap.Harness.Gpu.TryResolveFault(FaultKind.Write, heap.Address + 0x7000));
+        // The store opened its own page only. The first read opens the window without the GPU.
         Assert.Equal((HostPageProtection.ReadWrite, HostPageProtection.NoAccess), (heap.Harness.Protection(heap.Address + 0x7000), heap.Harness.Protection(heap.Address + 0x3000)));
         Assert.True(heap.Harness.Gpu.TryResolveFault(FaultKind.Read, heap.Address + 0x3000));
         Assert.Equal((HostPageProtection.ReadOnly, HostPageProtection.ReadOnly, HostPageProtection.NoAccess),
@@ -230,7 +237,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         for (var value = 6u; value < 8; value++)
         {
             heap.Dispatch(0x80_0000, 0x80_0000, value);
-            Assert.True(cache.DownloadToCpu(heap.Address + 0x10_0000, 4));
+            Assert.True(cache.DownloadToCpu(heap.Address + 0x1000, 4));
             Assert.True(heap.IsCards(0x1_2000));
             Assert.Equal(value == 6, heap.IsCards(0x2_0000));
             Assert.False(heap.IsCards(0x1000));
@@ -246,6 +253,11 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         Assert.True(cache.DownloadToCpu(heap.Address + 0x5000, 4));
         Assert.False(heap.IsCards(0x3000) || heap.IsCards(0x5000));
         heap.CheckFreePages();
+        // They are the same in both copies again, so behind the next program they return without one.
+        heap.Dispatch(0x80_0000, 0x80_0000, 10);
+        downloads = cache.PendingReadbacksApplied;
+        Assert.True(cache.DownloadToCpu(heap.Address + 0x5000, 4));
+        Assert.Equal((downloads, false), (cache.PendingReadbacksApplied, heap.IsCards(0x5000)));
     }
 
     // The GPU queue waits for no report of a program that still runs, and a store through a device address is unknown until a scan tells of it.
@@ -361,6 +373,164 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         Assert.Equal(heap.Expected[at..(at + (int)Page)], memory.ReadBacking(address, (int)Page));
     }
 
+    [Fact]
+    public void AThreadOfTheCpuWaitsForAReportWithoutTheGpuQueue()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var cache = heap.Harness.Cache;
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        Assert.True(cache.DownloadToCpu(heap.Address, 4));
+        heap.Dispatch(0x4_0000, 0x5FFC, 2);
+        heap.Harness.Worker.Run(() => heap.Harness.Scheduler.Flush());
+        using var idle = new ManualResetEventSlim();
+        var busy = new Thread(() => heap.Harness.Worker.Run(() => idle.Wait()));
+        busy.Start();
+        var taken = false;
+        var guest = new Thread(() => taken = cache.DownloadToCpu(heap.Address + 0x1000, 4) && heap.Harness.Store.MarkCpuWrite(heap.Address + 0x2000, 4));
+        guest.Start();
+        var alone = guest.Join(TimeSpan.FromSeconds(10));
+        idle.Set();
+        busy.Join();
+        guest.Join();
+        Assert.True(alone && taken);
+        Assert.False(heap.IsCards(0x1000) || heap.IsCards(0x2000));
+        Assert.True(heap.IsCards(0x5000) && heap.IsCards(0x4_0000) && heap.IsCards(0x10_0000));
+        heap.CheckFreePages();
+        // A program that is not submitted yet needs the GPU queue for that alone: nothing is copied.
+        var downloads = cache.PendingReadbacksApplied;
+        heap.Dispatch(0x4_0000, 0x5FFC, 3);
+        Assert.True(cache.DownloadToCpu(heap.Address + 0x1000, 4));
+        Assert.Equal(downloads, cache.PendingReadbacksApplied);
+    }
+
+    // An upload in the middle of a binding can submit the work so far (StageCollectedUpload). The pages stay with the program that is being bound.
+    [Fact]
+    public void AnUploadThatSubmitsKeepsThePagesOfItsBinding()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var (memory, cache) = (heap.Harness, heap.Harness.Cache);
+        var (buffer, offset) = memory.Worker.Run(() => cache.ObtainBuffer(heap.Address, Bytes, isWritten: false));
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        Assert.True(cache.DownloadToCpu(heap.Address, 4));
+        heap.Dispatch(0x80_0000, 0x80_0000, 2);
+        heap.StoreOnCpu(0xC0_0000, 3);
+        var guest = new Thread(() => heap.StoreOnCpu(0x1000, 4));
+        cache.StoreDiffAppliedForTest = () =>
+        {
+            cache.StoreDiffAppliedForTest = null;
+            memory.Scheduler.Flush();
+            guest.Start();
+            guest.Join(500);
+        };
+        heap.Dispatch(0x80_0000, 0x80_0000, 5, guest.Join);
+        heap.Dispatch(0x80_0000, 0x80_0000, 6);
+        Assert.Equal(4u, BitConverter.ToUInt32(memory.ReadBack(buffer, offset + 0x1000, 4)));
+        heap.CheckFreePages();
+    }
+
+    // Such an upload holds the locks of its tracked regions, and a thread that gives pages of one of them back waits for it. The submission waits for no
+    // thread, so the marks of a program can stay behind. Nothing else is submitted then: whoever asks for the pages of the program has them copied.
+    [Fact]
+    public void AnUploadThatSubmitsWaitsForNoThreadThatGivesPagesBack()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        using var stored = new Heap(fixture.Vulkan, heap);
+        var (memory, cache) = (heap.Harness, heap.Harness.Cache);
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        heap.StoreOnCpu(0x20_0000, 2);
+        stored.Dispatch(0x4_0000, 0x5FFC, 3);
+        var (givesBack, submits, read) = (false, false, false);
+        var guest = new Thread(() => cache.TryTakeUnstored(heap.Address, 4));
+        var submission = new Thread(cache.CopyStoredPages);
+        cache.StoreDiffAppliedForTest = () =>
+        {
+            cache.StoreDiffAppliedForTest = null;
+            guest.Start();
+            givesBack = SpinWait.SpinUntil(() => !cache.HasGpuDirtyBytes(heap.Address, 4), 5000);
+            submission.Start();
+            submits = submission.Join(5000);
+            if (submits) memory.Scheduler.Flush();
+        };
+        memory.Worker.Run(() => cache.ObtainBuffer(heap.Address + 0x20_0000, Page, isWritten: true));
+        guest.Join();
+        submission.Join();
+        Assert.Equal((true, true, false), (givesBack, submits, heap.IsCards(0)));
+
+        var reader = new Thread(() => read = cache.DownloadToCpu(stored.Address + 0x5000, 4)) { IsBackground = true };
+        reader.Start();
+        Assert.True(reader.Join(10_000) && read);
+        Assert.Equal((false, false), (stored.IsCards(0x5000), stored.IsCards(0x3000)));
+        stored.CheckFreePages();
+        heap.CheckFreePages();
+    }
+
+    // Each lane's page, and the page beside it that no program stores to, holds a word of every thread of the CPU. A thread finds its last value there
+    // again, whatever lands around it, and never an older value of the program than before.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void ThreadsOfTheCpuShareThePagesOfRunningPrograms(int seed)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var (memory, cache) = (heap.Harness, heap.Harness.Cache);
+        var stored = new uint[Lanes];
+        var done = false;
+        string? failure = null;
+        void Fail(string text) => Interlocked.CompareExchange(ref failure, text, null);
+        uint Word(uint offset) => BitConverter.ToUInt32(memory.ReadBacking(heap.Address + offset, 4));
+        heap.Dispatch(0, 0x80_0000, 1);
+        Array.Fill(stored, 1u);
+        var threads = Enumerable.Range(1, 3).Select(id => new Thread(() =>
+        {
+            try
+            {
+                var random = new System.Random(seed * 100 + id);
+                var own = new uint[2 * Lanes];
+                for (var step = 1u; !Volatile.Read(ref done) && failure is null; step++)
+                {
+                    var lane = random.Next(Lanes);
+                    var page = (uint)lane << 14;
+                    var beside = random.Next(2);
+                    var word = page + (uint)(beside * (int)Page + id * 0x40);
+                    var before = Volatile.Read(ref stored[lane]);
+                    if (!cache.DownloadToCpu(heap.Address + page, 4)) Fail("a read was declined");
+                    if (Word(page) is var seen && seen < before) Fail($"lane {lane} holds {seen} behind {before}");
+                    ref var last = ref own[2 * lane + beside];
+                    if (last != 0 && (!cache.DownloadToCpu(heap.Address + word, 4) || Word(word) != last)) Fail($"thread {id} lost {last} in lane {lane}, beside={beside}");
+                    using (memory.Gpu.BeginManagedWrite(heap.Address + word, 4)) memory.Write(heap.Address + word, BitConverter.GetBytes(step));
+                    last = step;
+                }
+            }
+            catch (Exception exception)
+            {
+                Fail(exception.ToString());
+            }
+        })).ToList();
+        threads.ForEach(static thread => thread.Start());
+        var steps = new System.Random(seed);
+        // The runner holds 64 descriptor sets.
+        for (var value = 2u; value < 60 && failure is null; value++)
+        {
+            heap.Dispatch(0, 0x80_0000, value);
+            for (var lane = 0; lane < Lanes; lane++) Volatile.Write(ref stored[lane], value);
+            if (steps.Next(3) == 0) memory.Worker.Run(() => memory.Scheduler.Flush());
+            if (steps.Next(4) == 0) heap.Pump(finish: steps.Next(4) == 0);
+        }
+
+        Volatile.Write(ref done, true);
+        threads.ForEach(static thread => thread.Join());
+        Assert.Null(failure);
+    }
+
     // The CPU may see a label behind a program as soon as the program is recorded, so this holds between any two steps.
     [Theory]
     [InlineData(1)]
@@ -406,7 +576,9 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
                     heap.StoreOnCpu(offset, step);
                     break;
                 case 4 or 5:
-                    Assert.True(cache.DownloadToCpu(heap.Address + offset, 4));
+                    // The stream reads as well, on the GPU queue.
+                    bool Read() => cache.DownloadToCpu(heap.Address + offset, 4);
+                    Assert.True(random.Next(2) == 0 ? heap.Harness.Worker.Run(Read) : Read());
                     break;
                 case 6:
                     heap.Harness.Worker.Run(() =>

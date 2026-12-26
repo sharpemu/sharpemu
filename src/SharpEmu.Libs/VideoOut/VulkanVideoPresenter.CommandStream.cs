@@ -1020,7 +1020,7 @@ internal static unsafe partial class VulkanVideoPresenter
             AwaitPendingGpuWrite(address, size);
             // The words of a resource are read as in IsGpuOwnedForResidentRead.
             if ((source == RenderReadSource.Word ? _bufferCache.HasGpuDirtyBytes(address, size) : HasDirtyCommandBytes(address, size)) &&
-                !TryDownloadOnCommandThread(address, size))
+                !TryDownloadOnCommandThread(address, size, source))
             {
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
             }
@@ -1047,7 +1047,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // No queued item writes the range any more, so it downloads as for a guest read, without waiting for the items the
         // render thread still holds, unless one of them may turn out to write it. The rest of the command buffer comes in first,
         // unless a publication there is pending.
-        private bool TryDownloadOnCommandThread(ulong address, ulong size)
+        private bool TryDownloadOnCommandThread(ulong address, ulong size, RenderReadSource source)
         {
             if (_translation.PendingWrites is { HasUnplaced: true })
             {
@@ -1064,7 +1064,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 SynchronizeCommandSpan(_commandSpanAddress, _commandSpanBytes);
             }
 
-            return _bufferCache.TrySynchronizeCpuRead(address, size, SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+            return _bufferCache.TrySynchronizeCpuRead(address, size, source == RenderReadSource.Word
+                ? SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead
+                : SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
         }
 
         private void AwaitPendingGpuWrite(ulong address, ulong size)

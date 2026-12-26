@@ -136,6 +136,38 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         presenter.Harness.Shutdown();
     }
 
+    // The stream's own thread takes equal pages without the render thread. Its resource reads still get the window whole.
+    [Fact]
+    public void AResourceReadOnTheStreamsOwnThreadTakesTheWholeWindow()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var shader = (IShaderPipelineHost)host;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: static _ => { });
+            cutter.BindToPresenter();
+            var cache = presenter.Harness.Cache;
+            cache.ObtainBuffer(address, 0x2000, isWritten: true);
+            Assert.True(cache.TryWriteOverGpuBytes(address, new byte[0x1000]));
+            cache.ObtainBuffer(address, 0x2000, isWritten: true, reportsPages: true);
+            presenter.Harness.Scheduler.Finish();
+            cache.PumpEagerReadbacks();
+            Assert.Equal((true, false, true), (cache.HasGpuDirtyPages(address, 16), cache.HasNewerBytes(address, 16), cache.HasNewerBytes(address + 0x1000, 16)));
+            var stream = Task.Run(() => cutter.AsProducer(() =>
+            {
+                Assert.True(shader.TryReadGuestWord(address, out _));
+                Assert.True(shader.TryReadCleanGuestWord(address + 0x1000, out _));
+            }));
+            cutter.RunUntilDone(stream, presenter.Harness.Worker.Relay.RunPendingCommands);
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
+
     // A write of the command stream landed: guest memory has the word, but the GPU keeps its page for the bytes around it.
     [Theory]
     [InlineData(false)]

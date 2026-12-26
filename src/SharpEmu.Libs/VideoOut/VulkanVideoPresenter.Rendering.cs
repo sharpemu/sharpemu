@@ -279,6 +279,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private RenderPreparation? _preparation;
+        internal bool IsPreparing => _preparation is { CommandsRecorded: false };
         private RenderPreparation? _sparePreparation;
         private RenderPipelineEntry? _boundGraphicsPipeline;
         private ulong _profileComputePipeline;

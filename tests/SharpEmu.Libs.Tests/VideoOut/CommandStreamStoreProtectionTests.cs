@@ -89,7 +89,7 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         presenter.SetField("_translation", translation);
         translation.PendingWrites!.Mark(0, 1, 1, PendingWriteKind.Unplaced);
         Assert.True(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
-        Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL)!);
+        Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL, VulkanVideoPresenter.RenderReadSource.Memory)!);
         translation.PendingWrites.Release(1);
         Assert.False(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
         translation.PendingWrites.Mark(0, 1, 2, PendingWriteKind.Unreported);

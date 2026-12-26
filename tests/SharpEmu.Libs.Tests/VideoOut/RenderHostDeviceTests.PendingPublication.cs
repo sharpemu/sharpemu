@@ -250,6 +250,61 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.AssertNoValidationMessages();
     }
 
+    // A binding can force a submission in front of the dispatch it is for. The marks of that dispatch come with the next one, and until then
+    // no thread of the guest gets a page to store beside it.
+    [Fact]
+    public void AStoreWaitsForADispatchThatIsBoundInFrontOfASubmission()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        const uint bytes = 2 << 20;
+        var address = harness.MapBacked(bytes, ReadWrite);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            Task store = null!;
+            presenter.Run(() =>
+            {
+                var render = presenter.RenderHost;
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, address, out var module, bytes: bytes);
+                var input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 };
+                var pipeline = ((IShaderPipelineHost)presenter.Instance).CreateComputePipeline(
+                    new ComputePipelineDescription { Program = module, Stage = stage.Program!, Input = input });
+                using (render.BeginPreparation())
+                {
+                    var bindings = render.PrepareBindings(stage);
+                    render.BindResources(bindings);
+                    harness.Scheduler.Finish();
+                    store = Task.Run(() =>
+                    {
+                        harness.Store.MarkCpuWrite(address + 0x800, sizeof(uint));
+                        harness.Write(address + 0x800, BitConverter.GetBytes(9));
+                    });
+                    store.Wait(200);
+                    render.CommitBindings(PipelineBindPoint.Compute, in pipeline, [bindings]);
+                    render.BeginCheckedDispatch();
+                    render.BindPipeline(PipelineBindPoint.Compute, in pipeline);
+                    render.Dispatch(1, 1, 1);
+                    render.EndCheckedDispatch();
+                    render.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+                }
+            });
+            Assert.True(store.Wait(TimeSpan.FromSeconds(30)));
+            Assert.True(harness.Cache.DownloadToCpu(address, sizeof(uint)));
+            Assert.Equal((1, 9), (BitConverter.ToInt32(harness.ReadBacking(address, 4)), BitConverter.ToInt32(harness.ReadBacking(address + 0x800, 4))));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     // A held command-processor write or a pending occlusion dump over a range lands before a shader reads it, through a
     // buffer binding or a planned device address alike.
     [Theory]

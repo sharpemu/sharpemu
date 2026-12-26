@@ -35,6 +35,32 @@ public sealed class AvlSpanSetTests
     }
 
     [Fact]
+    public void AReadBesideAChangeSeesTheRangesOfBeforeOrAfter()
+    {
+        var set = new AvlSpanSet();
+        set.Add(0x1000, 0x10_0000);
+        var stop = false;
+        var missed = 0;
+        var reader = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+                if (!set.Contains(0x1000, 0x1000) || !set.Overlaps(0x9_0000, 0x1000)) missed++;
+        });
+        reader.Start();
+        for (var change = 0; change < 200_000; change++)
+        {
+            set.Remove(0x5_0000, 0x1000);
+            set.PublishChanges();
+            set.Add(0x5_0000, 0x1000);
+            set.PublishChanges();
+        }
+
+        Volatile.Write(ref stop, true);
+        reader.Join();
+        Assert.Equal(0, missed);
+    }
+
+    [Fact]
     public void EditsBetweenPublicationsReuseTheNodesTheyMade()
     {
         var set = new AvlSpanSet();
