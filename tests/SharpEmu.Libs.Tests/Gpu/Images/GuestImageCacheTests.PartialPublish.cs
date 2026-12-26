@@ -13,8 +13,10 @@ public sealed partial class GuestImageCacheTests
 {
     private const ulong RowsBlockBytes = 65536;
 
-    [Fact]
-    public unsafe void AFormattedWriteOverPartOfAnImageEndsWithTheSameTexelsPublishedByRows()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void AFormattedWriteOverPartOfAnImageEndsWithTheSameTexelsPublishedByRows(bool dccFill)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         var saved = GuestImageCache.PartialPublish;
@@ -44,6 +46,12 @@ public sealed partial class GuestImageCacheTests
             const ulong windowSize = 0x3000;
             harness.Worker.Run(() =>
             {
+                if (dccFill)
+                {
+                    harness.Cache.FillDccMetadata(window, windowSize, 0x12345678);
+                    return;
+                }
+
                 harness.Images.PublishImagesUnderFormattedWrite(window, windowSize, computeStage: true);
                 var (buffer, offset) = harness.Cache.ObtainBuffer(window, windowSize, isWritten: true, isTexelBuffer: true);
                 harness.Images.InvalidateMemoryFromGpuAfterPublish(window, windowSize);
@@ -67,7 +75,12 @@ public sealed partial class GuestImageCacheTests
                 }
             }
 
+            // The rows leave the image and return through one scratch.
+            var tiler = harness.Images.TilerForTest;
+            Assert.True(harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
+            Assert.Equal(0UL, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
             harness.Shutdown();
+            _vulkan.AssertNoValidationMessages();
         }
         finally
         {

@@ -183,6 +183,7 @@ public sealed unsafe class GpuTiler : IDisposable
 
             _scratchPool.Clear();
             _scratchPooledBytes = 0;
+            RetireTransferScratch();
             while (_scratchInUse.Count != 0)
             {
                 _scratchInUse.Dequeue().Buffer.Dispose();
@@ -233,10 +234,13 @@ public sealed unsafe class GpuTiler : IDisposable
     // slice cut so far to join, so a burst inside one slice kept them all, and running the scheduler's other actions
     // from the middle of an upload re-enters locks the upload holds.
     private ulong _scratchInFlightBytes;
-    private readonly Queue<(ulong Tick, int Shift, GpuBuffer Buffer)> _scratchInUse = new();
-    private ulong _uploadScratchTick;
-    private nint _uploadScratchCommand;
-    private TilerBufferSpan _uploadScratch;
+    // By the tick of their last use: the shared scratch of the transfers joins them long after it.
+    private readonly PriorityQueue<(int Shift, GpuBuffer Buffer), ulong> _scratchInUse = new();
+    // An immediate transfer records its last read of the scratch before the next one asks for a scratch, and its first write
+    // behind a barrier that waits for every earlier command of the queue (CachedImage.DownloadToBuffer, Record). The scheduler
+    // submits its command buffers in the order they are recorded, so one scratch, the largest asked for, serves all of these
+    // transfers, whichever command buffers they are in. Tick is that of its last use.
+    private (ulong Tick, int Shift, GpuBuffer? Buffer) _transferScratch;
 
     // Called between two uploads, when no scratch of the tick being recorded is still waiting to be read.
     public void RelieveScratchPressure()
@@ -259,7 +263,7 @@ public sealed unsafe class GpuTiler : IDisposable
                 return;
             }
 
-            currentHoldsScratch = _scratchInUse.Count != 0 && _scratchInUse.Last().Tick == _scheduler.CurrentTick;
+            currentHoldsScratch = _scratchInUse.UnorderedItems.Any(scratch => scratch.Priority == _scheduler.CurrentTick);
         }
 
         if (!_scheduler.Active || _scheduler.InsideTickCallback || SubmissionScheduler.ReadOnlyThread)
@@ -278,12 +282,10 @@ public sealed unsafe class GpuTiler : IDisposable
             ulong oldest;
             lock (_scratchGate)
             {
-                if (_scratchInFlightBytes <= ScratchInFlightBudget / 2 || _scratchInUse.Count == 0)
+                if (_scratchInFlightBytes <= ScratchInFlightBudget / 2 || !_scratchInUse.TryPeek(out _, out oldest))
                 {
                     return;
                 }
-
-                oldest = _scratchInUse.Peek().Tick;
             }
 
             if (oldest >= _scheduler.CurrentTick)
@@ -297,10 +299,10 @@ public sealed unsafe class GpuTiler : IDisposable
 
     private void ReclaimScratch(ulong completed)
     {
-        List<(ulong Tick, int Shift, GpuBuffer Buffer)>? done = null;
+        List<(int Shift, GpuBuffer Buffer)>? done = null;
         lock (_scratchGate)
         {
-            while (_scratchInUse.Count != 0 && _scratchInUse.Peek().Tick <= completed)
+            while (_scratchInUse.TryPeek(out _, out var tick) && tick <= completed)
             {
                 (done ??= []).Add(_scratchInUse.Dequeue());
             }
@@ -314,19 +316,24 @@ public sealed unsafe class GpuTiler : IDisposable
     }
 
     // The scratch stays alive through the current tick; the caller sees exactly `size` bytes.
-    private TilerBufferSpan AllocateScratch(ulong size, bool immediateUpload = false)
+    private TilerBufferSpan AllocateScratch(ulong size, bool immediate = false)
     {
         if (size == 0)
         {
             throw SubmissionScheduler.Fatal("The tiler scratch size is zero.");
         }
 
-        // Uploads record their last scratch read before the next detile. Its all-commands
-        // barrier orders the next fill after that read, even before the GPU completes the tick.
-        if (immediateUpload && size <= _uploadScratch.Size && _uploadScratchTick == _scheduler.CurrentTick &&
-            _uploadScratchCommand == _scheduler.Current.Handle)
+        var tick = _scheduler.CurrentTick;
+        if (immediate)
         {
-            return _uploadScratch with { Size = size };
+            lock (_scratchGate)
+            {
+                if (_transferScratch.Buffer is { } shared && size <= shared.Size)
+                {
+                    _transferScratch.Tick = tick;
+                    return new TilerBufferSpan(shared.Handle, 0, size);
+                }
+            }
         }
 
         var shift = Math.Max(ScratchMinimumShift, 64 - BitOperations.LeadingZeroCount(size - 1));
@@ -349,16 +356,28 @@ public sealed unsafe class GpuTiler : IDisposable
         lock (_scratchGate)
         {
             _scratchInFlightBytes += buffer.Size;
-            _scratchInUse.Enqueue((_scheduler.CurrentTick, shift, buffer));
+            if (immediate)
+            {
+                RetireTransferScratch();
+                _transferScratch = (tick, shift, buffer);
+            }
+            else
+            {
+                _scratchInUse.Enqueue((shift, buffer), tick);
+            }
         }
 
-        if (immediateUpload)
-        {
-            _uploadScratchTick = _scheduler.CurrentTick;
-            _uploadScratchCommand = _scheduler.Current.Handle;
-            _uploadScratch = new TilerBufferSpan(buffer.Handle, 0, buffer.Size);
-        }
         return new TilerBufferSpan(buffer.Handle, 0, size);
+    }
+
+    // The scratch goes back to the pool once its last use completes. The caller holds the gate.
+    private void RetireTransferScratch()
+    {
+        if (_transferScratch is (var tick, var shift, { } buffer))
+        {
+            _scratchInUse.Enqueue((shift, buffer), tick);
+            _transferScratch = default;
+        }
     }
 
     private void ReturnScratch(int shift, GpuBuffer buffer)
@@ -392,6 +411,8 @@ public sealed unsafe class GpuTiler : IDisposable
     {
         if (target == 0 || limit <= 0)
             return 0;
+        // The next transfer takes the size it needs, so that small ones do not keep a large scratch.
+        lock (_scratchGate) RetireTransferScratch();
         ReclaimScratch(_scheduler.RefreshCompletedTick());
         ulong freed = 0;
         lock (_scratchGate)
@@ -909,7 +930,7 @@ public sealed unsafe class GpuTiler : IDisposable
             return;
         }
 
-        var linear = AllocateScratch((linearCapacity + 3) & ~3UL);
+        var linear = AllocateScratch((linearCapacity + 3) & ~3UL, immediate: true);
         image.DownloadToBuffer(regions, linear.Buffer, 0, linear.Size);
         var source = linear;
         if (swap == ColorChannelSwap.SwapBgra16)
