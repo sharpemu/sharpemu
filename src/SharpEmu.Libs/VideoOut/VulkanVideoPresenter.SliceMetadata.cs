@@ -168,7 +168,7 @@ internal static partial class VulkanVideoPresenter
 
             foreach (var pending in uses)
             {
-                if (!KeysReady(pending.RequestedRange) || !KeysReady(pending.CachedRange)) return false;
+                if (!KeysReady(pending.RequestedRange) || (pending.CachedRange != pending.RequestedRange && !KeysReady(pending.CachedRange))) return false;
 
                 var use = pending.Use;
                 if (!use.Image.IsValid) continue;

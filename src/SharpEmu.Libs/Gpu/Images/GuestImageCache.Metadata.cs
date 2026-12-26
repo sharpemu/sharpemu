@@ -978,19 +978,16 @@ public sealed partial class GuestImageCache
     // filled on the host, which keeps them CPU-readable instead of GPU-written.
     public bool OverlapsDccMetadata(ulong address, ulong size)
     {
+        if (!MayOverlapMetadata(address, size)) return false;
         using var held = _lock.Read();
+        // Most fills start where their keys do.
+        if (_surfaceMetadata.TryGetValue(address, out var filled) && KeyBytes(filled) != 0) return true;
         var end = address + size;
         for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
         {
             var start = _surfaceMetadata.GetKeyAtIndex(index);
             if (start >= end) break;
-            var metadata = _surfaceMetadata.GetValueAtIndex(index);
-            var extent = metadata.Kind switch
-            {
-                SurfaceMetadataKind.Dcc => metadata.Size,
-                SurfaceMetadataKind.PendingDcc => metadata.FillSize,
-                _ => metadata.NativeColorClear ? metadata.Size : 0UL,
-            };
+            var extent = KeyBytes(_surfaceMetadata.GetValueAtIndex(index));
             if (extent != 0 && address < start + extent && start < address + size)
             {
                 return true;
@@ -998,6 +995,13 @@ public sealed partial class GuestImageCache
         }
 
         return false;
+
+        static ulong KeyBytes(SurfaceMetadata metadata) => metadata.Kind switch
+        {
+            SurfaceMetadataKind.Dcc => metadata.Size,
+            SurfaceMetadataKind.PendingDcc => metadata.FillSize,
+            _ => metadata.NativeColorClear ? metadata.Size : 0UL,
+        };
     }
 
     // DCC needs a validated fill. HTile depth and stencil fields clear independently on the layers the fill covers.
