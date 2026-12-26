@@ -404,6 +404,19 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The memory of a row of texels now holds a larger picture of the same width and height.
+    [Fact]
+    public void ALargerPictureOverRowsOfTexelsGetsAnImageOfItsOwn()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var rows = SingletonRequest(address, 1, twoDimensions: false);
+        var picture = SingletonRequest(address, 2, twoDimensions: true);
+        Assert.NotEqual(harness.Acquire(ref rows), harness.Acquire(ref picture));
+        harness.Shutdown();
+    }
+
     // Whatever image holds the memory of a cube map's faces, the cube view gets one that serves it, and the same one each time.
     [Theory]
     [InlineData("color target")]

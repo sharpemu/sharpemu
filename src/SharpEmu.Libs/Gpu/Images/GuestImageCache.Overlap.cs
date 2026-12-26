@@ -1001,14 +1001,14 @@ public sealed partial class GuestImageCache
                 return new OverlapResolution(GrowImage(requested, cachedImageIdentifier));
             }
 
-            if (requested.IsVolume != cachedInfo.IsVolume)
+            if (requested.Type != cachedInfo.Type)
             {
                 if (safeToDelete)
                 {
                     ReleaseImage(cachedImageIdentifier);
                 }
 
-                TraceOverlapNoCopy(requested, role, cached, "volume versus non-volume");
+                TraceOverlapNoCopy(requested, role, cached, "another number of dimensions");
                 return new OverlapResolution(mergedImageIdentifier);
             }
 
