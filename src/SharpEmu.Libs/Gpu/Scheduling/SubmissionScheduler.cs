@@ -462,8 +462,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             {
                 var reserved = tick;
                 _coalescedWake = 0;
+                // The worker can only wait for this tick once it is submitted, and the submission wakes it.
                 _priority.Enqueue(new TickWork(() => completed(reserved), reserved));
-                Monitor.Pulse(_operationLock);
             }
         }
 
@@ -868,7 +868,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 QueueFinalWakeLocked();
                 _priorityActions++;
                 _priority.Enqueue(new TickWork(operation, CurrentTick, Presentation: presentation, PriorityAction: true));
-                Monitor.Pulse(_operationLock);
                 return;
             }
 
