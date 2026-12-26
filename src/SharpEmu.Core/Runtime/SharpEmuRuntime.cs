@@ -340,7 +340,7 @@ public sealed class SharpEmuRuntime : ISharpEmuRuntime
         if (HostSessionControl.IsShutdownRequested)
         {
             Console.Error.WriteLine("[RUNTIME] Skipping post-exit diagnostics for host shutdown.");
-            return result;
+            return OrbisGen2Result.ORBIS_GEN2_OK;
         }
 
         LastExecutionTrace = _cpuDispatcher.LastImportResolutionTrace;

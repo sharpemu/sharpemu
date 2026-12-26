@@ -7296,6 +7296,11 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			if (ActiveForcedGuestExit)
 			{
 				result = OrbisGen2Result.ORBIS_GEN2_ERROR_CPU_TRAP;
+				if (HostSessionControl.IsShutdownRequested)
+				{
+					LastError = "Guest execution ended by the host shutdown.";
+					return false;
+				}
 				if (string.IsNullOrEmpty(LastError))
 				{
 					LastError = "Detected repeating import loop and forced guest unwind to host.";

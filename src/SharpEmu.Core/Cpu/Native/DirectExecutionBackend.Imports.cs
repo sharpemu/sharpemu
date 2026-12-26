@@ -809,7 +809,8 @@ public sealed partial class DirectExecutionBackend
 			}
 			else if (orbisGen2Result != OrbisGen2Result.ORBIS_GEN2_OK)
 			{
-                if (ShouldLogImportResult(importStubEntry.Nid, orbisGen2Result, out var mutexOccurrence))
+                if (!HostSessionControl.IsShutdownRequested &&
+                    ShouldLogImportResult(importStubEntry.Nid, orbisGen2Result, out var mutexOccurrence))
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] Import#{num} result: {orbisGen2Result} ({importStubEntry.Nid}) " +
@@ -1653,7 +1654,8 @@ public sealed partial class DirectExecutionBackend
 		if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK)
 		{
 			var returnResult = (OrbisGen2Result)returnValue;
-            if (ShouldLogImportResult(importStubEntry.Nid, returnResult, out var mutexOccurrence))
+            if (!HostSessionControl.IsShutdownRequested &&
+                ShouldLogImportResult(importStubEntry.Nid, returnResult, out var mutexOccurrence))
 			{
 				Console.Error.WriteLine(
 					$"[LOADER][WARN] Import#{dispatchIndex} result: {returnResult} ({importStubEntry.Nid}) " +
@@ -1750,7 +1752,7 @@ public sealed partial class DirectExecutionBackend
 			cpuContext[CpuRegister.Rax] = unchecked((ulong)returnValue);
 		}
 
-        if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK &&
+        if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK && !HostSessionControl.IsShutdownRequested &&
             ShouldLogImportResult(importStubEntry.Nid, (OrbisGen2Result)returnValue, out var mutexOccurrence))
         {
             Console.Error.WriteLine(
