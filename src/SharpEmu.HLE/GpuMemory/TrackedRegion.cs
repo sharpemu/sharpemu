@@ -317,8 +317,22 @@ public sealed class TrackedRegion
         }
         else
         {
-            UpdateGpuProtection();
+            UpdateGpuProtection(start, end);
         }
+    }
+
+    // The GPU wants the pages no more and has not changed them. It often takes them again before anybody looks at them, so they stay closed until
+    // OpenForReads or a store of the CPU.
+    public void GiveBack(ulong address, ulong size)
+    {
+        var (start, end) = GetPageRange(address, size);
+        _gpuDirty.UnsetRange(start, end);
+    }
+
+    public void OpenForReads(ulong address, ulong size)
+    {
+        var (start, end) = GetPageRange(address, size);
+        Open(new PageMask(~_gpuDirty & ~_readable, start, end));
     }
 
     // Hot read-only pages stay writable and dirty, so each obtain observes current CPU bytes.
@@ -475,7 +489,7 @@ public sealed class TrackedRegion
             }
             else
             {
-                UpdateGpuProtection();
+                UpdateGpuProtection(start, end);
             }
         }
 
@@ -530,18 +544,21 @@ public sealed class TrackedRegion
         if (release.Any)
         {
             _pages.RemoveWatchMask(BaseAddress, release, blockReads: false, releaseCause);
+            // The read watch of a page that was given back keeps stores out as well.
+            Open(release & ~_readable);
         }
     }
 
-    private void UpdateGpuProtection()
+    private void Open(in PageMask pages)
     {
-        var release = ~_gpuDirty & ~_readable;
-        if (release.Any)
-        {
-            _readable = _readable ^ release;
-            _pages.RemoveWatchMask(BaseAddress, release, blockReads: true);
-        }
+        if (pages.None) return;
+        _readable = _readable ^ pages;
+        _pages.RemoveWatchMask(BaseAddress, pages, blockReads: true);
+    }
 
+    private void UpdateGpuProtection(int start, int end)
+    {
+        Open(new PageMask(~_gpuDirty & ~_readable, start, end));
         if ((_readable & _gpuDirty).None)
         {
             return;

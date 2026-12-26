@@ -392,6 +392,25 @@ public sealed partial class GuestPageTracker
 
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
 
+    // As ClearGpuDirtyPages, but the host opens a page only for a store or in OpenForReads.
+    public void GiveBackGpuPages(ulong vaddr, ulong size)
+    {
+        RejectUploadCallbackReentry();
+        VisitRegions(vaddr, size, create: false, static (region, offset, bytes) =>
+        {
+            using var _ = region.Lock.Hold();
+            region.GiveBack(region.BaseAddress + offset, bytes);
+            return false;
+        });
+    }
+
+    public void OpenForReads(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, static (region, offset, bytes) =>
+    {
+        using var _ = region.Lock.Hold();
+        region.OpenForReads(region.BaseAddress + offset, bytes);
+        return false;
+    });
+
     // True when every page of the range has a region, so the range is under tracking.
     public bool HasRegion(ulong vaddr, ulong size)
     {

@@ -780,6 +780,34 @@ public sealed class GuestPageTrackerTests : IDisposable
     }
 
     [NativePageProtectionFact]
+    public void AGivenBackPageStaysClosedUntilItIsReadOrWritten()
+    {
+        var address = Allocate(4);
+        _tracker.ForEachUploadRange(address, Page * 4, true, NoRange, NoUpload);
+        ResetLog();
+        _tracker.GiveBackGpuPages(address, Page * 4);
+        Assert.False(_tracker.HasGpuDirtyPages(address, Page * 4));
+        _tracker.MarkGpuDirtyPages(address, Page * 4);
+        _tracker.GiveBackGpuPages(address, Page * 4);
+        Assert.Empty(_space.Protects);
+
+        _tracker.OpenForReads(address, Page);
+        Assert.Equal([(address, Page, Read)], _space.Protects);
+        ResetLog();
+        _tracker.MarkCpuDirtyPages(address + Page, Page);
+        Assert.Equal([(address + Page, Page, ReadWrite)], _space.Protects);
+        ResetLog();
+        // The other pages of the region stay as they are when one of them changes hands.
+        _tracker.MarkGpuDirtyPages(address + Page * 2, Page);
+        _tracker.ClearGpuDirtyPages(address + Page * 2, Page);
+        Assert.Equal([(address + Page * 2, Page, Read)], _space.Protects);
+        Assert.Equal(HostPageProtection.NoAccess, Protection(address + Page * 3));
+        _tracker.UntrackMemory(address, Page * 4);
+        Assert.True(IsWritable(address) && IsWritable(address + Page * 3));
+        Release(address, Page * 4);
+    }
+
+    [NativePageProtectionFact]
     public void ExplicitCpuDirtinessOnGpuDirtyMemoryIsFatal()
     {
         var address = Allocate(1);

@@ -357,6 +357,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var dirty = tracked && _tracker.HasGpuDirtyPages(address, size);
         var completed = tracked && (!dirty || ReadMemoryOrAwaitShutdown(address, size, isWrite: false,
             GuestMemoryProfile.ReadbackSource.StoreDownload));
+        // What ReleaseUnstored gave back opens for the window of the first read.
+        if (completed) _tracker.OpenForReads(address & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes);
         if (GuestGpuMemoryHook.Traces(address, size))
             GuestGpuMemoryHook.Trace(address, size, $"buffer-read tracked={tracked} gpu_dirty={dirty} completed={completed}");
         return completed;
@@ -753,7 +755,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         foreach (var span in released)
         {
             BumpGpuModifiedVersion(span.Address, span.Size);
-            ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size);
+            ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size, stayClosed: true);
         }
 
         return true;
@@ -1180,7 +1182,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // After a range left the GPU-modified set: the pages inside it are clean in one tracker walk,
     // and only a page the range shares at either end can still hold another GPU-modified range.
-    private void ClearGpuDirtyPagesOfRemovedRange(ulong guestAddress, ulong size)
+    private void ClearGpuDirtyPagesOfRemovedRange(ulong guestAddress, ulong size, bool stayClosed = false)
     {
         const ulong pageBytes = TrackerLayout.PageBytes;
         var end = guestAddress + size;
@@ -1192,7 +1194,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var innerEnd = endPartial ? lastPage : end;
         if (innerBegin < innerEnd)
         {
-            _tracker.ClearGpuDirtyPages(innerBegin, innerEnd - innerBegin);
+            if (stayClosed) _tracker.GiveBackGpuPages(innerBegin, innerEnd - innerBegin);
+            else _tracker.ClearGpuDirtyPages(innerBegin, innerEnd - innerBegin);
         }
 
         if (startPartial)

@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -199,6 +200,13 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         Assert.True(heap.IsCards(0x10_0000));
         // 512 KiB without the pair's two pages and the 16 lanes that store inside of them.
         Assert.Equal(128 - 2 - 16, heap.CheckFreePages());
+        // The first read opens the window without the GPU, a store its own page before that.
+        Assert.Equal(HostPageProtection.NoAccess, heap.Harness.Protection(heap.Address + 0x3000));
+        Assert.True(heap.Harness.Gpu.TryResolveFault(FaultKind.Write, heap.Address + 0x7000));
+        Assert.Equal((HostPageProtection.ReadWrite, HostPageProtection.NoAccess), (heap.Harness.Protection(heap.Address + 0x7000), heap.Harness.Protection(heap.Address + 0x3000)));
+        Assert.True(heap.Harness.Gpu.TryResolveFault(FaultKind.Read, heap.Address + 0x3000));
+        Assert.Equal((HostPageProtection.ReadOnly, HostPageProtection.ReadOnly, HostPageProtection.NoAccess),
+            (heap.Harness.Protection(heap.Address + 0x3000), heap.Harness.Protection(heap.Address + 0x7_F000), heap.Harness.Protection(heap.Address + 0x5000)));
         Assert.Equal(downloads, cache.PendingReadbacksApplied);
 
         // The bytes of an image the card wrote reach the buffer, not guest memory.
