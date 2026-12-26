@@ -250,7 +250,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public int BackingGeneration;
             // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
             public bool RewriteReserved;
-            // Where it is in its image's elements (_heapEntriesByImage), so it leaves them without a search or a shift.
+            // Its image's elements (_heapEntriesByImage) and where it is in them, so it leaves them without a search or a shift.
+            public List<HeapEntry>? ImageEntries;
             public int ImagePosition;
         }
 
@@ -1903,6 +1904,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private void ResolveHeapEntryLike(HeapEntry entry, HeapEntry source)
         {
             var keepsClass = entry.Resolved && entry.NumericClass == source.NumericClass;
+            var left = entry.ImageEntries;
             var previous = DetachHeapEntry(entry);
             var image = source.Image!;
             entry.Image = image;
@@ -1910,11 +1912,14 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.Request = source.Request;
             entry.Resolved = true;
             entry.NumericClass = source.NumericClass;
-            AddImageEntry(_heapEntriesByImage[image], entry);
+            AddImageEntry(source.ImageEntries!, entry);
             HeapResolved.Increment();
             ShareHeapImage(entry, source, keepsClass);
             entry.BackingGeneration = source.BackingGeneration;
-            SettleHeapImage(previous);
+            if (left is { Count: 0 } || previous?.DeferredBackingRelease is not null)
+            {
+                SettleHeapImage(previous);
+            }
         }
 
         // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
@@ -2228,6 +2233,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static void AddImageEntry(List<HeapEntry> entries, HeapEntry entry)
         {
+            entry.ImageEntries = entries;
             entry.ImagePosition = entries.Count;
             entries.Add(entry);
         }
@@ -2237,7 +2243,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private CachedImage? DetachHeapEntry(HeapEntry entry)
         {
             var image = entry.Image;
-            if (image is not null && _heapEntriesByImage.TryGetValue(image, out var entries))
+            if (entry.ImageEntries is { } entries)
             {
                 // The image's last element takes the place of this one.
                 var position = entry.ImagePosition;
@@ -2256,6 +2262,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             entry.Image = null;
+            entry.ImageEntries = null;
             entry.ImageIdentifier = default;
             entry.Request = null;
             entry.Resolved = false;
@@ -2491,7 +2498,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var code = 0u;
             for (var slot = 0; slot < BindlessHeap.ImageKinds.Length && code == 0; slot++)
             {
-                if (_heapEntries.TryGetValue((slot, index), out var entry) && entry.Resolved)
+                // Every element is marked (_heapMarked), and the classes that hold no integer view have the float code.
+                if (BindlessHeap.HoldsIntegers(slot) &&
+                    (_heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] & (1u << (int)(index & 31))) != 0 &&
+                    _heapEntries.TryGetValue((slot, index), out var entry) && entry.Resolved)
                 {
                     code = BindlessHeap.ClassCode(entry.NumericClass);
                 }
