@@ -851,7 +851,8 @@ public sealed partial class GuestImageCacheTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DccKeysOfOneHostFillOverTwoLayers_ClearEachLayerAtItsOwnLookup(bool drawFirstLayer)
+    [InlineData(false, true)]
+    public void DccKeysOfOneHostFillOverTwoLayers_ClearEachLayerAtItsOwnLookup(bool drawFirstLayer, bool clearsFirstLayerNatively = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -877,6 +878,13 @@ public sealed partial class GuestImageCacheTests
         {
             var first = Layer(0);
             harness.Worker.Run(() => harness.Images.AcquireColorTargetView(targetId, first));
+        }
+
+        if (clearsFirstLayerNatively)
+        {
+            var first = Layer(0);
+            first.Description.Metadata.NativeColorClear = true;
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(targetId, first));
         }
 
         var firstLayer = drawFirstLayer ? LateClearUntouched : LateClearCleared;

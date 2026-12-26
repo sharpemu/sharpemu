@@ -85,6 +85,8 @@ internal static class NativeColorClear
         return decoded.HasValue;
     }
 
+    internal static bool IsInteger(Format format) => LargestInteger(format) != 0;
+
     // What the 1 of a clear code stands for in an integer channel; 0 for the other formats.
     private static uint LargestInteger(Format format) => format switch
     {

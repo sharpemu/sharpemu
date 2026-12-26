@@ -13,9 +13,10 @@ internal enum ColorClearKind
     BlockFirstElement,
 }
 
+// LayerCount layers in a row whose keys, MetadataSize bytes for each, hold the same code.
 internal readonly record struct ColorClearOperation(
     uint ImageLayer, ulong MetadataAddress, ulong MetadataSize, byte MetadataCode, ClearColorValue Color,
-    ColorClearKind Kind = ColorClearKind.Fill);
+    ColorClearKind Kind = ColorClearKind.Fill, uint LayerCount = 1);
 
 internal struct UniformMetadataScan(byte expectedCode, ulong expectedBytes)
 {

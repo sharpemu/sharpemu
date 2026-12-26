@@ -848,9 +848,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             SynchronizeAliases(imageIdentifier);
         }
 
+        // As a colour target, a storage view of some layers writes those alone.
+        var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
         if (request.Role == ImageRole.StorageImage)
         {
-            MarkImageGpuWrite(image, by: "storage");
+            MarkImageGpuWrite(image, firstLayer: firstLayer, layerCount: layerCount, by: "storage");
         }
 
         var cpuWritten = false;
@@ -880,7 +882,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                         throw SubmissionScheduler.Fatal($"A storage image that is not available cannot be acquired: address=0x{image.Description.Data.Address:X16}.");
                     }
 
-                    TakeGpuOwnership(image);
+                    TakeGpuOwnership(image, firstLayer: firstLayer, layerCount: layerCount);
                 }
 
                 ScheduleReadbackAfterCpuWrite(imageIdentifier, image, cpuWritten);

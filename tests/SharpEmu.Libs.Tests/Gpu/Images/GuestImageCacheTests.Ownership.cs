@@ -752,6 +752,7 @@ public sealed partial class GuestImageCacheTests
 
     private sealed class ImageClearBacking(IGuestBackedSpace inner) : IGuestBackedSpace
     {
+        public ulong CountsFrom;
         public int ReadCount { get; private set; }
 
         public bool TryHoldRange(ulong address, ulong size) => inner.TryHoldRange(address, size);
@@ -767,7 +768,7 @@ public sealed partial class GuestImageCacheTests
 
         public bool TryReadBacking(ulong address, Span<byte> data)
         {
-            ReadCount++;
+            if (address >= CountsFrom) ReadCount++;
             return inner.TryReadBacking(address, data);
         }
     }
