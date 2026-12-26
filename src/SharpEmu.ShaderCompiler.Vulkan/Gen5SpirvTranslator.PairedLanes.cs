@@ -604,6 +604,8 @@ public static partial class Gen5SpirvTranslator
         private void UpdatePairedMeshPredicate(uint register, uint value)
         {
             var registers = _meshLaneRegisters[(int)(register & 1)];
+            // A scalar write can change either half's EXEC.
+            if (register >= 126) FlushDeferredGuards();
             var predicate = register >= 126 ? registers.Execution : registers.Comparison;
             var laneBit = ShiftLeftLogical(UInt(1), Load(_uintType, _subgroupInvocationIdInput));
             Store(predicate, IsNotZero(BitwiseAnd(value, laneBit)));

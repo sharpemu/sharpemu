@@ -18,13 +18,14 @@ public static partial class Gen5SpirvTranslator
             Environment.GetEnvironmentVariable("SHARPEMU_DEFERRED_EXEC_GUARDS"), "0", StringComparison.Ordinal);
 
         private bool _deferGuards;
-        private readonly List<(uint Register, uint Old)> _deferredGuards = [];
-        private readonly HashSet<uint> _deferredGuardRegisters = [];
+        private readonly List<(uint Pointer, uint Old, uint Exec)> _deferredGuards = [];
+        private readonly HashSet<(uint Register, uint Exec)> _deferredGuardRegisters = [];
 
         // A half wave keeps one guest lane per invocation, as a native wave does.
         private bool CanDeferGuards =>
-            DeferredExecGuards && !_pairedLanes && !_pairedMeshLanes && !_hasIndirectControlFlow &&
-            _stage != Gen5SpirvStage.Mesh && _waveLowering is NativeWave32Lowering or NativeWave64Lowering or HalfWave64Lowering;
+            DeferredExecGuards && !_pairedLanes && !_hasIndirectControlFlow &&
+            (_stage == Gen5SpirvStage.Mesh ? _pairedMeshLanes && _directMeshBlocks :
+                _waveLowering is NativeWave32Lowering or NativeWave64Lowering or HalfWave64Lowering);
 
         // A guarded write inside the current region: the new value goes to every lane.
         private bool TryDeferGuard(uint register, uint value)
@@ -34,12 +35,13 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            if (_deferredGuardRegisters.Add(register))
+            var pointer = VectorPointer(register);
+            if (_deferredGuardRegisters.Add((register, _exec)))
             {
-                _deferredGuards.Add((register, LoadV(register)));
+                _deferredGuards.Add((pointer, Load(_uintType, pointer), _exec));
             }
 
-            Store(VectorPointer(register), value);
+            Store(pointer, value);
             return true;
         }
 
@@ -51,10 +53,9 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            var active = Load(_boolType, _exec);
-            foreach (var (register, old) in _deferredGuards)
+            foreach (var (pointer, old, exec) in _deferredGuards)
             {
-                Store(VectorPointer(register), _module.AddInstruction(SpirvOp.Select, _uintType, active, LoadV(register), old));
+                Store(pointer, _module.AddInstruction(SpirvOp.Select, _uintType, Load(_boolType, exec), Load(_uintType, pointer), old));
             }
 
             _deferredGuards.Clear();

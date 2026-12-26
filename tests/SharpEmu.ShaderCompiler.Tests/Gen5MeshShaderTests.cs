@@ -921,6 +921,12 @@ public sealed class Gen5MeshShaderTests
         var move = ResourceTestProgram.Vop1(4, "VMovB32", 4, Gen5Operand.Vector(0));
         static int Selects(byte[] code) => ReadInstructions(code).Count(i => i.Op == SpirvOp.Select);
         Assert.Equal(Selects(Compile(2, narrow)), Selects(Compile(2, narrow, move)));
+
+        // A read from the other half needs the original value once per half, across both writes.
+        var add = ResourceTestProgram.Vop2(8, "VAddU32", 4, ResourceTestProgram.Operand(1), Gen5Operand.Vector(4));
+        var read = ResourceTestProgram.ReadLane(12, 5, 4, 33);
+        var baseline = Selects(Compile(4, narrow, ResourceTestProgram.Nop(4), ResourceTestProgram.Nop(8), read));
+        Assert.Equal(baseline + 2, Selects(Compile(4, narrow, move, add, read)));
     }
 
     [Fact]
