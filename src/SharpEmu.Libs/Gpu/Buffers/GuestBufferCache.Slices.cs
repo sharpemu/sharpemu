@@ -100,6 +100,34 @@ public sealed class BufferSnapshot
 
     public int Count => _addresses.Length;
 
+    // Copies this view's buffers from first up to the one at or above the address, and returns that one's index.
+    internal int CopyBelow(ulong address, int first, BufferSnapshot target, int position)
+    {
+        var end = Array.BinarySearch(_addresses, first, Count - first, address);
+        if (end < 0) end = ~end;
+        CopyRange(first, end, target, position);
+        return end;
+    }
+
+    internal void CopyRange(int first, int end, BufferSnapshot target, int position)
+    {
+        Array.Copy(_addresses, first, target._addresses, position, end - first);
+        Array.Copy(_ends, first, target._ends, position, end - first);
+        Array.Copy(_buffers, first, target._buffers, position, end - first);
+        Array.Copy(_identifiers, first, target._identifiers, position, end - first);
+    }
+
+    internal bool StartsAt(int index, ulong address) => index < Count && _addresses[index] == address;
+
+    // Only while the view is built, before other threads can see it.
+    internal void Set(int index, GpuBuffer buffer, ResourceSlotIdentifier identifier)
+    {
+        _addresses[index] = buffer.RangeBegin;
+        _ends[index] = buffer.RangeEnd;
+        _buffers[index] = buffer;
+        _identifiers[index] = identifier;
+    }
+
     internal bool Overlaps(ulong address, ulong size)
     {
         var index = Array.BinarySearch(_ends, address);
@@ -155,24 +183,41 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         var count = _registry.RegisteredCount;
-        var addresses = new ulong[count];
-        var ends = new ulong[count];
-        var buffers = new GpuBuffer[count];
-        var identifiers = new ResourceSlotIdentifier[count];
-        for (var index = 0; index < count; index++)
+        var snapshot = new BufferSnapshot(new ulong[count], new ulong[count], new GpuBuffer[count], new ResourceSlotIdentifier[count], serial);
+        if (_registry.TryGetChangesSince(current.Serial, _snapshotChanges))
         {
-            var identifier = _registry.GetRegisteredIdentifier(index);
-            var buffer = _registry.GetBuffer(identifier);
-            addresses[index] = buffer.RangeBegin;
-            ends[index] = buffer.RangeEnd;
-            buffers[index] = buffer;
-            identifiers[index] = identifier;
+            // A few owners came or went: the runs between them are the last view's.
+            _snapshotChanges.Sort();
+            int from = 0, to = 0;
+            for (var change = 0; change < _snapshotChanges.Count; change++)
+            {
+                var address = _snapshotChanges[change];
+                if (change != 0 && address == _snapshotChanges[change - 1]) continue;
+                var kept = from;
+                from = current.CopyBelow(address, kept, snapshot, to);
+                to += from - kept;
+                if (current.StartsAt(from, address)) from++;
+                var identifier = _registry.FindContainingBuffer(address, 1);
+                if (identifier.IsValid && _registry.GetBuffer(identifier) is { } buffer && buffer.RangeBegin == address)
+                    snapshot.Set(to++, buffer, identifier);
+            }
+
+            current.CopyRange(from, current.Count, snapshot, to);
+        }
+        else
+        {
+            for (var index = 0; index < count; index++)
+            {
+                var identifier = _registry.GetRegisteredIdentifier(index);
+                snapshot.Set(index, _registry.GetBuffer(identifier), identifier);
+            }
         }
 
-        var snapshot = new BufferSnapshot(addresses, ends, buffers, identifiers, serial);
         Volatile.Write(ref _snapshot, snapshot);
         return snapshot;
     }
+
+    private readonly List<ulong> _snapshotChanges = [];
 
     // Whether today's obtain would copy the range into the stream ring instead of binding the cache.
     public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer) =>

@@ -681,6 +681,48 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A view built from the last one and the owners that came or went since is the one built from all of them.
+    [Fact]
+    public void BufferSnapshotAfterChangesIsTheOneBuiltFromEveryOwner()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        const int pages = 128;
+        var page = GuestBufferCache.CachingPageSize;
+        var address = harness.MapBacked(pages * page, ImageCacheTestSupport.ReadWrite);
+        var current = typeof(GuestBufferCache).GetField("_snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var random = new System.Random(5);
+        presenter.Run(() =>
+        {
+            for (var step = 0; step < 60; step++)
+            {
+                // Up to 40 new owners, past what the registry remembers; a wider request merges the owners it covers.
+                for (var made = random.Next(step % 10 == 9 ? 40 : 4); made > 0; made--)
+                {
+                    var first = random.Next(pages);
+                    var size = (ulong)(random.Next(5) == 0 ? Math.Min(pages - first, 6) : 1) * page;
+                    _ = harness.Cache.FindBuffer(address + (ulong)first * page, size);
+                }
+
+                var changed = harness.Cache.RefreshSnapshot();
+                current.SetValue(harness.Cache, BufferSnapshot.Empty);
+                var whole = harness.Cache.RefreshSnapshot();
+                Assert.Equal(whole.Count, changed.Count);
+                for (var index = 0; index < pages; index++)
+                {
+                    var at = address + (ulong)index * page;
+                    Assert.Equal(whole.TryFind(at, page, out var buffer, out var identifier), changed.TryFind(at, page, out var found, out var foundIdentifier));
+                    Assert.Same(buffer, found);
+                    Assert.Equal(identifier, foundIdentifier);
+                }
+
+                current.SetValue(harness.Cache, changed);
+            }
+        });
+        harness.Shutdown();
+    }
+
     [Fact]
     public void JoinKeepsAUseBehindAMetadataWriteBesideAStoreThroughAnAddress()
     {
