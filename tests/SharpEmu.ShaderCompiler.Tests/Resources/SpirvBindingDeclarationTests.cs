@@ -304,7 +304,8 @@ public sealed class SpirvBindingDeclarationTests
         bool twoLevels = false,
         uint? firstImageType = null,
         uint? secondImageType = null,
-        bool distinctSecond = false)
+        bool distinctSecond = false,
+        uint firstLastSlice = 0)
     {
         var userData = new uint[64];
         uint[] tables = [0x1000, 224 << 16, 2, 0, 0x2000, 16 << 16, 4, 0, 1];
@@ -322,6 +323,7 @@ public sealed class SpirvBindingDeclarationTests
         }
 
         ResourceTrackerTests.WriteImage(memory, 0x2000, descriptor);
+        memory.At(0x2010) = firstLastSlice;
         var secondDescriptor = descriptor.ToArray();
         if (secondImageType is uint imageType)
         {
@@ -351,7 +353,8 @@ public sealed class SpirvBindingDeclarationTests
         bool stableTable = false,
         string indirectOpcode = "ImageSampleLz",
         bool distinctCandidates = false,
-        bool deviceIndexing = false)
+        bool deviceIndexing = false,
+        uint firstLastSlice = 0)
     {
         var program = IndirectImageAfterPlainImageProgram(
             loadMip, gpuDependentSelector, indirectDimension, indirectOpcode);
@@ -362,7 +365,8 @@ public sealed class SpirvBindingDeclarationTests
             loadMip,
             firstImageType,
             secondImageType,
-            distinctCandidates);
+            distinctCandidates,
+            firstLastSlice);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
@@ -508,6 +512,16 @@ public sealed class SpirvBindingDeclarationTests
         uint secondImageType)
     {
         AssertMixedImageCandidatesAreRejected(firstImageType, secondImageType);
+    }
+
+    [Fact]
+    public void IndirectImage_CubesOfSixFacesAndOfOneShareATable()
+    {
+        var (request, _) = IndirectImageAfterPlainImageRequest(
+            firstImageType: ImageTypeCube, secondImageType: ImageTypeCube, indirectDimension: 3, firstLastSlice: 5);
+        Assert.Equal([ImageDimension.Cube, ImageDimension.Dim2DArray], request.Resources.Info.Images.Skip(1).Select(image => image.Dimension));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
     private static void AssertMixedImageCandidatesAreRejected(uint firstImageType, uint secondImageType)

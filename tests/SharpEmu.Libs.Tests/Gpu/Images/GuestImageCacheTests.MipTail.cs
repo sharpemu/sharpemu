@@ -226,33 +226,38 @@ public sealed unsafe partial class GuestImageCacheTests
     }
 
     // A texture narrower than the one before it at its address, in rows of the same pitch, has an image of its own width, which a
-    // recording worker does not mix up with the wide one either. An image the GPU wrote keeps serving the narrower view.
+    // recording worker does not mix up with the wide one either. An image the GPU wrote keeps serving the narrower view, but not
+    // that of a cube, whose faces have equal sides: this one gets the texels in an image of its own.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void ANarrowerTextureInRowsOfTheSamePitchReadsItsOwnTexels(bool written)
+    [InlineData(true, true)]
+    public void ANarrowerTextureInRowsOfTheSamePitchReadsItsOwnTexels(bool written, bool cube = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
-        const int size = 0x10000;
-        var address = harness.MapBacked(2 * size, ReadWrite);
+        var layers = cube ? 6u : 1u;
+        var size = (int)layers * 0x10000;
+        var address = harness.MapBacked(2 * (ulong)size, ReadWrite);
         var bytes = Enumerable.Range(0, size).Select(value => (byte)(value * 37 + (value >> 8))).ToArray();
         harness.Write(address, [.. bytes, .. bytes]);
-        static ImageRequest Request(ulong at, uint width) => ImageRequestBuilders.Texture(RegisterWords.Texture(at,
-            GuestPixelFormat.Bits8_8_8_8UNorm, width, 64, tile: GuestTileMode.Standard64KB), StreamedShape).Request;
+        ImageRequest Request(ulong at, uint width) => ImageRequestBuilders.Texture(RegisterWords.Texture(at,
+            GuestPixelFormat.Bits8_8_8_8UNorm, width, 60, cube ? GuestImageType.Color2DArray : GuestImageType.Color2D, GuestTileMode.Standard64KB, layers: layers),
+            StreamedShape with { Arrayed = cube, CubeView = cube && width == 60 }).Request;
         var wide = Request(address, 64);
         var wideImage = harness.Acquire(ref wide);
         if (written) harness.MarkGpuWritten(wideImage);
+        if (cube) harness.Write(address, new byte[size]);
 
         var worker = Request(address, 60);
         var foundByWorker = harness.Images.TryFindImageForSlice(ref worker, false, out var workerImage);
         var narrow = Request(address, 60);
         var narrowImage = harness.Acquire(ref narrow);
         if (foundByWorker) Assert.Equal(narrowImage, workerImage);
-        Assert.Equal(written, narrowImage == wideImage);
-        if (!written)
+        Assert.Equal(written && !cube, narrowImage == wideImage);
+        if (narrowImage != wideImage)
         {
-            var reference = Request(address + size, 60);
+            var reference = Request(address + (ulong)size, 60);
             Assert.Equal(harness.ReadImageBytes(harness.Image(harness.Acquire(ref reference))), harness.ReadImageBytes(harness.Image(narrowImage)));
             Assert.Equal(60u, harness.Image(narrowImage).Backing.Extent.Width);
         }

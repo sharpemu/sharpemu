@@ -1794,9 +1794,12 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // The numeric class of the view an array of this slot holds for the record, or Unsupported when it holds none:
-        // every class holds float textures, and the ones with integer forms hold integer textures too.
+        // every class holds float textures, and the ones with integer forms hold integer textures too. Only a cube T# has a
+        // cube view; a shader reads any other record through the 2D-array class.
         private static ImageNumericClass HeapRecordClass(HeapEntry entry, ReadOnlySpan<uint> words)
         {
+            if (words.Length == 8 && BindlessHeap.ImageClasses[entry.Slot].Cube && GuestImageFormat.ImageTypeOf(words) != GuestImageFormat.ImageTypeCube)
+                return ImageNumericClass.Unsupported;
             var numericClass = words.Length == 8
                 ? ResourceMaterializer.HeapImageNumericClass(words, entry.Region is { Heap.R128: true })
                 : ImageNumericClass.Unsupported;
@@ -1821,7 +1824,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 },
                 OneDimensional: dimension is ImageDimension.Dim1D or ImageDimension.Dim1DArray,
                 R128: r128,
-                DepthCompare: heapClass.Compare);
+                DepthCompare: heapClass.Compare,
+                CubeView: heapClass.Cube);
         }
 
         private static bool IsDepthViewFormat(Format format) =>

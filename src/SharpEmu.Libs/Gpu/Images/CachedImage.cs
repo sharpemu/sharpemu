@@ -392,8 +392,7 @@ public sealed unsafe partial class CachedImage : IDisposable
                  description.Samples == 1 &&
                  description.Extent.Depth == 1 &&
                  description.Extent.Width == description.Extent.Height &&
-                 description.Resources.Layers >= 6 &&
-                 description.Resources.Layers % 6 == 0)
+                 description.Resources.Layers >= 6)
         {
             flags |= ImageCreateFlags.CreateCubeCompatibleBit;
         }
@@ -927,7 +926,7 @@ public sealed unsafe partial class CachedImage : IDisposable
                     ImageViewType.Type2D => view.LayerCount == 1,
                     ImageViewType.Type2DArray => true,
                     ImageViewType.TypeCube => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.BaseLayer % 6 == 0 && view.LayerCount == 6,
-                    ImageViewType.TypeCubeArray => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.BaseLayer % 6 == 0 && view.LayerCount % 6 == 0,
+                    ImageViewType.TypeCubeArray => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.LayerCount % 6 == 0,
                     _ => false,
                 };
             case ImageType.Type3D:

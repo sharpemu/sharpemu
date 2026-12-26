@@ -6818,9 +6818,9 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitHeapLoad(instruction, image, heapLoad, out error);
                 }
 
-                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                 {
-                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out error);
+                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out error);
                 }
 
                 if (!TryResolveLayoutImage(instruction, image, out resource, out imageObject, out dstSelect, out error))
@@ -6871,9 +6871,9 @@ public static partial class Gen5SpirvTranslator
 
                 EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
                 {
-                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError);
                         return;
                     }
 
@@ -6888,19 +6888,19 @@ public static partial class Gen5SpirvTranslator
             return emitted;
         }
 
-        // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
-        // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
-        // the 3D element and, when it is null, the record's 2D-array element.
-        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out uint volumeType)
+        // A heap record a 3D or cube read picks can hold a 2D texture, whose 3D or cube element stays null; the hardware then
+        // takes the third coordinate as the array layer. Reads that place their operands alike in both shapes (no 3D
+        // gradients) try the element of their own class and, when it is null, the record's 2D-array element.
+        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out int slot)
         {
             heapImage = default;
-            volumeType = 0;
+            slot = -1;
             var opcode = instruction.Opcode;
             var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCD", StringComparison.Ordinal) && !opcode.Contains("SampleCd", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCCd", StringComparison.Ordinal));
-            if (!sameOperands || !_request.Memory.TryGetIndex(instruction.Pc, 0, out var memoryIndex) ||
+            if (!_request.Memory.TryGetIndex(instruction.Pc, 0, out var memoryIndex) ||
                 !_request.HeapImageByMemoryIndex.TryGetValue(memoryIndex, out heapImage))
             {
                 return false;
@@ -6908,29 +6908,18 @@ public static partial class Gen5SpirvTranslator
 
             var entry = _request.Memory[memoryIndex];
             var info = _request.Resources.Info;
-            if (entry.Resource >= (uint)info.Images.Count ||
-                ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is not { } kind ||
-                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.TryGetValue(kind, out var volumeClass))
-            {
-                return false;
-            }
-
-            volumeType = volumeClass.ImageType;
-            return true;
+            slot = entry.Resource < (uint)info.Images.Count && ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is { } kind
+                ? BindlessHeap.ImageSlot(kind) : -1;
+            return slot == BindlessHeap.VolumeSlot ? sameOperands : slot >= 0 && BindlessHeap.ImageClasses[slot].Cube;
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            uint volumeType, out string error)
+            int slot, out string error)
         {
-            // A null descriptor reports a zero size. Each branch builds its sampled image in the block that samples it, so the
-            // query loads the 3D element on its own. The size of level 0 is queried instead of the level count: NVIDIA's
-            // compiler crashes in vkCreateComputePipelines on a level query of a 3D image read from the heap.
-            _module.AddCapability(SpirvCapability.ImageQuery);
-            var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
-            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(3), volumeImage, UInt(0));
-            _module.AddDecoration(size, SpirvDecoration.NonUniform);
-            var width = _module.AddInstruction(SpirvOp.CompositeExtract, _intType, size, 0);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, Bitcast(_uintType, width), UInt(0));
+            // The element's descriptor index is zero while the record has no view of the slot's class.
+            var index = HeapImageIndex(heapImage, slot);
+            MarkHeapRecord(slot, index);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, HeapDescriptorIndex(slot, index), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
@@ -7425,11 +7414,18 @@ public static partial class Gen5SpirvTranslator
                     addressCursor += 2 * ImageAddressRegister(gradientImage, stride) * ImageFullAddressSlots(image);
                 }
 
+                var cubeView = resource.Dimension == SpirvImageDim.Cube;
                 var coordinates = BuildFloatCoordinates(
                     image,
                     addressCursor,
                     coordinateComponentCount,
-                    resource.Cube);
+                    resource.Cube && !cubeView);
+                if (cubeView)
+                {
+                    spatialComponentCount = 3;
+                    TurnToCubeDirections(ref coordinates, ref gradientX, ref gradientY);
+                }
+
                 if (UseComputeQuad && !hasGradients && !hasZeroLod && !hasLod)
                 {
                     (gradientX, gradientY) = ComputeQuadGradients(SpatialCoordinates(resource, coordinates), spatialComponentCount, lodOrBias);
@@ -7463,7 +7459,7 @@ public static partial class Gen5SpirvTranslator
                 }
                 var level = explicitLod && !hasGradients ? lod : 0;
                 var roundPoint = false;
-                if (_request.Resources.Info.Samplers[(int)resource.CompareSampler].ConstantState is (var control, var limits, var filter) &&
+                if (!cubeView && _request.Resources.Info.Samplers[(int)resource.CompareSampler].ConstantState is (var control, var limits, var filter) &&
                     (control & ((1u << 27) | (1u << 15))) == 0 && (filter & 0x00F00000) == 0 &&
                     (spatialComponentCount != 3 || (filter >> 24 & 3) <= 1))
                 {
@@ -8724,6 +8720,44 @@ public static partial class Gen5SpirvTranslator
                 SpirvOp.CompositeConstruct,
                 _module.TypeVector(_floatType, componentCount),
                 components);
+        }
+
+        // The guest names a point of a face, whose coordinates run from 1 to 2, and a layer: the face plus eight times the
+        // cube. A cube view takes the direction of that point, whose slopes are twice the face's, and the cube.
+        private void TurnToCubeDirections(ref uint coordinates, ref uint gradientX, ref uint gradientY)
+        {
+            uint Component(uint vector, uint index) => _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, vector, index);
+            uint Vector(params uint[] components) => _module.AddInstruction(SpirvOp.CompositeConstruct,
+                _module.TypeVector(_floatType, (uint)components.Length), components);
+            uint Negate(uint value) => _module.AddInstruction(SpirvOp.FNegate, _floatType, value);
+            var layer = _module.AddInstruction(SpirvOp.ConvertFToU, _uintType, Component(coordinates, 2));
+            var negative = Equal(BitwiseAnd(layer, UInt(1)), 1);
+            var axis = BitwiseAnd(ShiftRightLogical(layer, UInt(1)), UInt(3));
+            var alongX = Equal(axis, 0);
+            var alongY = Equal(axis, 1);
+            uint[] Direction(uint point, float center, float distance)
+            {
+                uint Signed(uint value) => SelectF(negative, Negate(value), value);
+                uint Doubled(uint index) => FMul(FSub(Component(point, index), Float(center)), Float(2));
+                var u = Doubled(0);
+                var v = Doubled(1);
+                var major = Signed(Float(distance));
+                return
+                [
+                    SelectF(alongX, major, SelectF(alongY, u, Signed(u))),
+                    SelectF(alongY, major, Negate(v)),
+                    SelectF(alongX, Negate(Signed(u)), SelectF(alongY, Signed(v), major)),
+                ];
+            }
+
+            if (gradientX != 0)
+            {
+                gradientX = Vector(Direction(gradientX, 0, 0));
+                gradientY = Vector(Direction(gradientY, 0, 0));
+            }
+
+            coordinates = Vector([.. Direction(coordinates, 1.5f, 1),
+                _module.AddInstruction(SpirvOp.ConvertUToF, _floatType, ShiftRightLogical(layer, UInt(3)))]);
         }
 
         private static int ImageAddressRegister(

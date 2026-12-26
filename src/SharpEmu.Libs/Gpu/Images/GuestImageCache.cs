@@ -37,7 +37,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
     private readonly ImagePageOwnerTable _pageOwners = new();
-    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(Format Format, GuestImageType Type, uint Layers, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
     private readonly HashSet<ResourceSlotIdentifier> _scheduledReadbacks = new();
     private readonly ReadbackLandings _readbackLandings = new();
@@ -511,7 +511,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             else if (!resolved.SupportsViewType(request.View) &&
                      resolved.Description.Extent.Height == 1 && resolved.Description.Extent.Depth == 1 &&
                      ((resolved.Backing.ImageType == ImageType.Type1D &&
-                       request.View.Type is ImageViewType.Type2D or ImageViewType.Type2DArray) ||
+                       request.View.Type is ImageViewType.Type2D or ImageViewType.Type2DArray or ImageViewType.TypeCubeArray) ||
                       (resolved.Backing.ImageType == ImageType.Type2D &&
                        request.View.Type is ImageViewType.Type1D or ImageViewType.Type1DArray)))
             {
@@ -528,9 +528,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     : GrowImage(replacement, result);
             }
             // A volume view needs a 3D image, and only a volume request makes one: an image made from any other request
-            // would not be 3D either, so each lookup would make another image that never serves the view.
-            else if (request.View.Type == ImageViewType.Type3D && resolved.Backing.ImageType != ImageType.Type3D &&
-                     request.Description.IsVolume)
+            // would not be 3D either, so each lookup would make another image that never serves the view. In the same way a
+            // cube view needs an image of equal sides, and the one the GPU wrote can be wider than the request.
+            else if ((request.View.Type == ImageViewType.Type3D && resolved.Backing.ImageType != ImageType.Type3D &&
+                      request.Description.IsVolume) ||
+                     (request.View.Type == ImageViewType.TypeCubeArray && !resolved.SupportsViewType(request.View) &&
+                      request.Description.Extent.Width == request.Description.Extent.Height))
             {
                 result = ResourceSlotIdentifier.Invalid;
                 viewMip = -1;
@@ -1351,9 +1354,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
-        // The placeholder has the type and sample count of the binding: a 1D or 3D view needs an image of that
-        // type, and a multisampled binding a multisampled image. Storage bindings get placeholders of their own: the
-        // hardware drops a store through a null descriptor, so it must not reach what a null texture reads.
+        // The placeholder has the type, layers and sample count of the binding: a 1D or 3D view needs an image of that
+        // type, a cube view its six faces, and a multisampled binding a multisampled image. Storage bindings get
+        // placeholders of their own: the hardware drops a store through a null descriptor, so it must not reach what a
+        // null texture reads.
         var type = request.Description.Type;
         var samples = Math.Max(request.Description.Samples, 1u);
         var key = NullImageKey(request);
@@ -1367,7 +1371,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         description.GuestFormat = request.Description.GuestFormat;
         description.Type = type;
         description.Extent = new Extent3D(1, 1, 1);
-        description.Resources = SubresourceCount.Single;
+        description.Resources = new SubresourceCount(1, request.Description.Resources.Layers);
         description.Pitch = 1;
         description.BytesPerBlock = Math.Max(request.Description.BytesPerBlock, 1);
         description.Samples = samples;
@@ -1378,8 +1382,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return imageIdentifier;
     }
 
-    private static (Format, GuestImageType, uint, bool) NullImageKey(in ImageRequest request) =>
-        (request.Description.PixelFormat, request.Description.Type, Math.Max(request.Description.Samples, 1u), request.Role == ImageRole.StorageImage);
+    private static (Format, GuestImageType, uint, uint, bool) NullImageKey(in ImageRequest request) =>
+        (request.Description.PixelFormat, request.Description.Type, request.Description.Resources.Layers, Math.Max(request.Description.Samples, 1u),
+            request.Role == ImageRole.StorageImage);
 
     private ResourceSlotIdentifier InsertImage(in ImageDescription description,
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")

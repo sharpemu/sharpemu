@@ -87,6 +87,8 @@ public sealed class ImageResource
     public bool FloatAtomic { get; set; }
     // Read by an IMAGE_GATHER4 instruction (diagnostic: the hardware gathers 2D, cube and 2D-array images only).
     public bool Gather { get; set; }
+    // Read by more than plain samples (a load, a gather, a query or a texel offset): a cube then keeps its faces as layers.
+    public bool ReadsLayers { get; set; }
     public bool DepthCompare { get; set; }
     // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
     // emitter can turn the converted texel back into the raw component bits.

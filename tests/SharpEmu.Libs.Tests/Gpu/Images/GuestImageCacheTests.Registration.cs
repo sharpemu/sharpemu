@@ -89,6 +89,15 @@ public sealed partial class GuestImageCacheTests : IClassFixture<HeadlessVulkanF
         Assert.Equal(nullId, harness.Find(ref nullRepeat));
         Assert.NotEqual(exactId, nullId);
         Assert.Equal(1, harness.Images.NullImageCount);
+
+        // An unbound cube map needs an image with the six faces of its view.
+        var cubeRequest = ImageRequestBuilders.NullTexture(new ShaderImageShape(false, true, true, false, false, TextureNumericClass.Float, CubeView: true));
+        var flatRequest = ImageRequestBuilders.NullTexture(new ShaderImageShape(false, true, false, false, false, TextureNumericClass.Float));
+        Assert.NotEqual(harness.Find(ref flatRequest), harness.Find(ref cubeRequest));
+        Assert.NotEqual(0ul, harness.Image(harness.Find(ref cubeRequest)).GetOrCreateView(cubeRequest.View).Handle);
+        var comparedRequest = ImageRequestBuilders.NullTexture(new ShaderImageShape(false, true, true, false, false, TextureNumericClass.Float,
+            DepthCompare: true, CubeView: true));
+        Assert.NotEqual(0ul, harness.Image(harness.Find(ref comparedRequest)).GetOrCreateView(comparedRequest.View).Handle);
         harness.Shutdown();
     }
 

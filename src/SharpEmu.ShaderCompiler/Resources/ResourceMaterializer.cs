@@ -1643,16 +1643,16 @@ public static partial class ResourceMaterializer
         var dimension = DescriptorDimension(descriptor, image);
         return dimension == image.Dimension ||
             image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray &&
-            dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
+            dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube;
     }
 
     private static bool CompatibleCandidates(ImageSpecialization image, ImageSpecialization exemplar, bool separateSampledDimensions)
     {
         // Each sampled candidate has its own binding and coordinate width.
         var compatibleDimensions = image.Dimension == exemplar.Dimension ||
-            separateSampledDimensions && !image.Cube && !exemplar.Cube &&
-            image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray &&
-            exemplar.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
+            separateSampledDimensions &&
+            image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube &&
+            exemplar.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube;
         return image.NumericClass == exemplar.NumericClass && compatibleDimensions &&
             image.MipCount == exemplar.MipCount && image.ConversionFormat == exemplar.ConversionFormat &&
             image.ShaderSwizzle == exemplar.ShaderSwizzle && image.Cube == exemplar.Cube;
@@ -2230,7 +2230,9 @@ public static partial class ResourceMaterializer
             GuestImageFormat.ImageType1D => ImageDimension.Dim1D,
             GuestImageFormat.ImageType1DArray => isArray ? ImageDimension.Dim1DArray : ImageDimension.Dim1D,
             GuestImageFormat.ImageType3D => ImageDimension.Dim3D,
-            GuestImageFormat.ImageTypeCube => ImageDimension.Dim2DArray,
+            // A descriptor of fewer than six faces has no cube view.
+            GuestImageFormat.ImageTypeCube => (descriptor[4] & 0x1FFF) >= ((descriptor[4] >> 16) & 0x1FFF) + 5
+                ? CubeDimension(image) : ImageDimension.Dim2DArray,
             GuestImageFormat.ImageType2DArray => isArray ? ImageDimension.Dim2DArray : ImageDimension.Dim2D,
             GuestImageFormat.ImageType2DMsaaArray => isArray ? ImageDimension.Dim2DMsaaArray : ImageDimension.Dim2DMsaa,
             GuestImageFormat.ImageType2D => SampledArrayRead(image) ? ImageDimension.Dim2DArray : ImageDimension.Dim2D,
@@ -2238,6 +2240,10 @@ public static partial class ResourceMaterializer
             _ => ImageDimension.Unknown,
         };
     }
+
+    // Only a cube view filters across the edges of the faces, and it serves plain samples alone.
+    private static ImageDimension CubeDimension(ImageResource image) =>
+        image.ReadsLayers ? ImageDimension.Dim2DArray : ImageDimension.Cube;
 
     private static uint ImageConversionFormat(uint format) =>
         GuestImageFormat.Remap(format) != format ? format : GuestImageFormat.Invalid;
@@ -2401,7 +2407,8 @@ public static partial class ResourceMaterializer
             image = image with { MipCount = mipCount };
             if (index < info.Images.Count && plan.DescriptorSources[(int)baseImage.Source].CallRecord is { } callRecord)
             {
-                // A call record's image is resolved for each record by the host: the instruction names its class.
+                // A call record's image is resolved for each record by the host: the instruction names its class. The record
+                // may hold a flat texture, so a cube instruction reads its layers.
                 images[index] = image with
                 {
                     NumericClass = ImageNumericClass.Float,
@@ -2417,7 +2424,7 @@ public static partial class ResourceMaterializer
                 images[index] = image with
                 {
                     NumericClass = ImageNumericClass.Float,
-                    Dimension = baseImage.Dimension,
+                    Dimension = heap.Cube ? CubeDimension(baseImage) : baseImage.Dimension,
                     Cube = heap.Cube,
                 };
                 continue;
@@ -2544,7 +2551,7 @@ public static partial class ResourceMaterializer
                 NumericClass = numericClass,
                 EmulatedCompareFunction = baseImage.NativeCompareView >= 0 ||
                     (!storage && baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format) &&
-                     (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray)))
+                     (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube)))
                     ? RuntimeDepthCompare.SamplerFunction : -1,
                 RawFormat = baseImage.RawLoad ? format : 0,
             };
@@ -3054,7 +3061,7 @@ public static partial class ResourceMaterializer
             image.IndirectSearchIterations = specialized.IndirectSearchIterations;
             image.Cube = specialized.Cube;
             image.EmulatedCompareFunction = specialized.EmulatedCompareFunction;
-            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray))
+            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube))
             {
                 image.ColorCompareView = -1;
                 image.NativeCompareView = -1;

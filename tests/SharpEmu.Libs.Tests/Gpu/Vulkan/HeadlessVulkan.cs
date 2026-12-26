@@ -507,6 +507,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SparseResidencyBuffer = sparseTable,
             TessellationShader = baseFeatures.TessellationShader,
             GeometryShader = baseFeatures.GeometryShader,
+            ImageCubeArray = baseFeatures.ImageCubeArray,
             OcclusionQueryPrecise = baseFeatures.OcclusionQueryPrecise,
             SampleRateShading = baseFeatures.SampleRateShading,
             SamplerAnisotropy = baseFeatures.SamplerAnisotropy,

@@ -209,7 +209,6 @@ public static partial class Gen5SpirvTranslator
             ImageComponentKind Kind,
             bool IsStorage,
             bool Arrayed,
-            bool Cube,
             bool Multisampled,
             SpirvImageDim Dimension,
             IReadOnlyList<uint> Resources);
@@ -700,7 +699,6 @@ public static partial class Gen5SpirvTranslator
         private void DeclareImageClass(DescriptorBinding binding, uint bindingNumber)
         {
             var (resourceClass, numericClass, dimension, atomic) = ImageDescriptorBinding.Describe(binding.Kind);
-            var cube = ImageDescriptorBinding.IsCube(binding.Kind);
             if (resourceClass == ImageResourceClass.None)
             {
                 throw new InvalidOperationException($"binding kind {binding.Kind} is not an image class");
@@ -750,13 +748,19 @@ public static partial class Gen5SpirvTranslator
             {
                 ImageDimension.Dim1D or ImageDimension.Dim1DArray => SpirvImageDim.Dim1D,
                 ImageDimension.Dim3D => SpirvImageDim.Dim3D,
+                ImageDimension.Cube => SpirvImageDim.Cube,
                 _ => SpirvImageDim.Dim2D,
             };
+            if (spirvDimension == SpirvImageDim.Cube)
+            {
+                _module.AddCapability(SpirvCapability.SampledCubeArray);
+            }
+
             if (spirvDimension == SpirvImageDim.Dim1D)
             {
                 _module.AddCapability(isStorage ? SpirvCapability.Image1D : SpirvCapability.Sampled1D);
             }
-            var arrayed = dimension is ImageDimension.Dim1DArray or ImageDimension.Dim2DArray or ImageDimension.Dim2DMsaaArray;
+            var arrayed = dimension is ImageDimension.Dim1DArray or ImageDimension.Dim2DArray or ImageDimension.Dim2DMsaaArray or ImageDimension.Cube;
             var multisampled = dimension is ImageDimension.Dim2DMsaa or ImageDimension.Dim2DMsaaArray;
             var format = wide ? SpirvImageFormat.R64ui : atomic ? SpirvImageFormat.R32ui : SpirvImageFormat.Unknown;
             if (isStorage && !atomic)
@@ -775,7 +779,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(variable, SpirvDecoration.Binding, bindingNumber);
             _interfaces.Add(variable);
-            _imageClasses[binding.Kind] = new LayoutImageClass(variable, imageType, elementPointer, componentType, kind, isStorage, arrayed, cube, multisampled, spirvDimension, binding.Resources);
+            _imageClasses[binding.Kind] = new LayoutImageClass(variable, imageType, elementPointer, componentType, kind, isStorage, arrayed, multisampled, spirvDimension, binding.Resources);
         }
 
         // ---- initial state ----
@@ -2850,13 +2854,13 @@ public static partial class Gen5SpirvTranslator
                 request.HeapImageByMemoryIndex.TryGetValue(memoryIndex, out heapImage);
             if (heapVolumeLayers)
             {
-                if (!fromHeap || heapImageSlot != BindlessHeap.VolumeSlot)
+                if (!fromHeap)
                 {
-                    error = "only a 3D heap image read has a layered alternative";
+                    error = "only a heap image read has a layered alternative";
                     return false;
                 }
 
-                heapImageSlot = BindlessHeap.VolumeLayerSlot;
+                heapImageSlot = BindlessHeap.LayerSlot(imageInfo.DepthCompare);
                 imageClass = VolumeLayerClass();
             }
             else if (fromHeap && heapImageSlot == BindlessHeap.OneDimensionalSlot && instruction.Opcode == "ImageGetResinfo")
@@ -2978,7 +2982,7 @@ public static partial class Gen5SpirvTranslator
                 imageClass.Kind,
                 imageClass.IsStorage,
                 imageClass.Arrayed,
-                imageClass.Cube,
+                imageInfo.Cube,
                 imageClass.Multisampled,
                 imageClass.Dimension,
                 imageInfo.ConversionFormat,
@@ -2994,13 +2998,13 @@ public static partial class Gen5SpirvTranslator
 
         // ---- bindless heap ----
 
-        // The float 2D-array class of set 1, which a 3D heap read takes for a record that holds a 2D texture.
+        // The float 2D-array class of set 1, which a 3D or cube heap read takes for a record that holds a 2D texture.
         private LayoutImageClass VolumeLayerClass()
         {
             var imageType = _module.TypeImage(_floatType, SpirvImageDim.Dim2D, depth: false, arrayed: true, multisampled: false,
                 sampled: 1u, SpirvImageFormat.Unknown);
             return new LayoutImageClass(0, imageType, _module.TypePointer(SpirvStorageClass.UniformConstant, imageType), _floatType,
-                ImageComponentKind.Float, IsStorage: false, Arrayed: true, Cube: false, Multisampled: false, SpirvImageDim.Dim2D, []);
+                ImageComponentKind.Float, IsStorage: false, Arrayed: true, Multisampled: false, SpirvImageDim.Dim2D, []);
         }
 
         // The integer form of a float class of set 1: the same binding, declared with unsigned or signed texels.
@@ -3427,7 +3431,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint SpatialCoordinates(SpirvImageResource resource, uint coordinates)
         {
-            var spatial = ImageSpatialComponentCountOf(resource.Dimension);
+            var spatial = resource.Dimension == SpirvImageDim.Cube ? 3 : ImageSpatialComponentCountOf(resource.Dimension);
             if (!resource.Arrayed)
             {
                 return coordinates;

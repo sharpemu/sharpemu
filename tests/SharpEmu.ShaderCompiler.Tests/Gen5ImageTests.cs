@@ -96,6 +96,20 @@ public sealed class Gen5ImageTests
             expectedComponents: 3);
     }
 
+    [Theory]
+    [InlineData("ImageSampleLz", 5u, SpirvImageDim.Cube)]
+    [InlineData("ImageSampleCLz", 5u, SpirvImageDim.Cube)]
+    [InlineData("ImageSampleLz", 4u, SpirvImageDim.Dim2D)]
+    [InlineData("ImageGather4Lz", 5u, SpirvImageDim.Dim2D)]
+    public void OnlyPlainSamplesOfSixFacesTakeACubeView(string opcode, uint lastSlice, SpirvImageDim expected)
+    {
+        var spirv = CompileImageOperation(opcode, dimension: 3, descriptorType: 11, arrayed: true, lastSlice: lastSlice);
+        var images = ReadSpirvInstructions(spirv).Where(item => item.Opcode == SpirvOp.TypeImage).ToArray();
+        Assert.NotEmpty(images);
+        Assert.All(images, image => Assert.Equal(((uint)expected, 1u), (image.Operands[2], image.Operands[4])));
+        Gen5MipStatisticsTests.ValidateWhenAvailable(spirv);
+    }
+
     [Fact]
     public void CubeSampleWithGradients_RebasesOnlyTheFaceCoordinates()
     {
@@ -351,10 +365,11 @@ public sealed class Gen5ImageTests
         uint? descriptorType = null,
         bool arrayed = false,
         bool runtimeImageSwizzles = false,
-        int instructions = 1)
+        int instructions = 1,
+        uint lastSlice = 0)
     {
         var request = ImageOperationRequest(opcode, dimension, dmask, dstSelect, unifiedFormat, samplerWord0, samplerWord2, descriptorType, arrayed,
-            runtimeImageSwizzles, instructions);
+            runtimeImageSwizzles, instructions, lastSlice);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         return shader.Spirv;
     }
@@ -370,7 +385,8 @@ public sealed class Gen5ImageTests
         uint? descriptorType = null,
         bool arrayed = false,
         bool runtimeImageSwizzles = false,
-        int instructions = 1)
+        int instructions = 1,
+        uint lastSlice = 0)
     {
         var coordinateCount = dimension == 2 || arrayed ? 3 : 2;
         var addressCount = coordinateCount +
@@ -415,6 +431,7 @@ public sealed class Gen5ImageTests
         userData[8] = 0x20;
         userData[9] = unifiedFormat << 20;
         userData[11] = ((descriptorType ?? (dimension == 2 ? 10u : 9u)) << 28) | dstSelect;
+        userData[12] = lastSlice;
         userData[16] = samplerWord0;
         userData[18] = samplerWord2;
         var snapshot = new ResourceSnapshot();

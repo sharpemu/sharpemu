@@ -85,11 +85,9 @@ public static class ImageDescriptorBinding
         if (image.DepthCompare && image.ResourceClass == ImageResourceClass.Sampled && !image.Atomic &&
             image.NumericClass == ImageNumericClass.Float)
         {
-            if (image.Cube)
+            if (image.Dimension == ImageDimension.Cube)
             {
-                return image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray
-                    ? (DescriptorBindingKind)SampledCompareCubeBinding
-                    : null;
+                return (DescriptorBindingKind)SampledCompareCubeBinding;
             }
 
             if (image.Dimension == ImageDimension.Dim2D)
@@ -103,9 +101,10 @@ public static class ImageDescriptorBinding
             }
         }
 
-        if (image.Cube)
+        // A sampled cube without a cube view binds as the 2D array it reads.
+        if (image.Dimension == ImageDimension.Cube || (image.Cube && image.ResourceClass == ImageResourceClass.Storage))
         {
-            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray))
+            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube))
             {
                 return null;
             }
@@ -278,9 +277,6 @@ public static class ImageDescriptorBinding
 
     public static uint ArrayIndex(DescriptorBindingKind kind) => (uint)kind - BindingLayout.FirstImageBinding;
 
-    public static bool IsCube(DescriptorBindingKind kind) =>
-        (uint)kind is >= SampledCubeFloatBinding and <= AtomicCubeUintBinding or SampledCompareCubeBinding;
-
     private static readonly ImageDimension[] SampledDimensions =
     [
         ImageDimension.Dim1D, ImageDimension.Dim1DArray, ImageDimension.Dim2D, ImageDimension.Dim2DArray,
@@ -301,8 +297,9 @@ public static class ImageDescriptorBinding
             case SampledCompare2DBinding:
                 return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false);
             case SampledCompare2DArrayBinding:
-            case SampledCompareCubeBinding:
                 return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2DArray, false);
+            case SampledCompareCubeBinding:
+                return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Cube, false);
         }
 
         if (index is >= SampledCubeFloatBinding and <= SampledCubeSintBinding)
@@ -313,7 +310,7 @@ public static class ImageDescriptorBinding
                 SampledCubeUintBinding => ImageNumericClass.Uint,
                 _ => ImageNumericClass.Sint,
             };
-            return (ImageResourceClass.Sampled, numericClass, ImageDimension.Dim2DArray, false);
+            return (ImageResourceClass.Sampled, numericClass, ImageDimension.Cube, false);
         }
 
         if (index is >= StorageCubeFloatBinding and <= StorageCubeUintBinding)

@@ -54,12 +54,16 @@ public static class BindlessHeap
 
     public static readonly DescriptorBindingKind[] ImageKinds = ImageClasses.Select(static heapClass => heapClass.Kind).ToArray();
 
-    // A 3D read of a record that holds a 2D texture reads it through the float 2D-array class: the hardware takes the
-    // third coordinate as the layer.
+    // A 3D or cube read of a record that holds a 2D texture reads it through the float 2D-array class (LayerSlot): the
+    // hardware takes the third coordinate as the layer.
     public static readonly int VolumeSlot = Array.FindIndex(ImageClasses, static heapClass => heapClass.Dimension == ImageDimension.Dim3D);
 
     public static readonly int VolumeLayerSlot = Array.FindIndex(ImageClasses, static heapClass =>
         heapClass is { Dimension: ImageDimension.Dim2DArray, Cube: false, Compare: false });
+
+    public static int LayerSlot(bool compare) => compare
+        ? Array.FindIndex(ImageClasses, static heapClass => heapClass is { Dimension: ImageDimension.Dim2DArray, Compare: true })
+        : VolumeLayerSlot;
 
     // A size query encoded 1D reads its record through the 2D-array class (VolumeLayerSlot) instead.
     public static readonly int OneDimensionalSlot = Array.FindIndex(ImageClasses, static heapClass => heapClass.Dimension == ImageDimension.Dim1D);
@@ -128,10 +132,10 @@ public static class BindlessHeap
             Class(ImageDimension.Dim2DArray),
             Class(ImageDimension.Dim3D),
             Class(ImageDimension.Dim1D),
-            Class(ImageDimension.Dim2DArray, cube: true),
+            Class(ImageDimension.Cube, cube: true),
             Class(ImageDimension.Dim2D, compare: true),
             Class(ImageDimension.Dim2DArray, compare: true),
-            Class(ImageDimension.Dim2DArray, cube: true, compare: true),
+            Class(ImageDimension.Cube, cube: true, compare: true),
         ];
     }
 }

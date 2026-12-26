@@ -1089,6 +1089,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 OcclusionQueryPrecise = supportedFeatures.OcclusionQueryPrecise,
                 InheritedQueries = recordsStrands,
                 IndependentBlend = supportedFeatures.IndependentBlend,
+                ImageCubeArray = supportedFeatures.ImageCubeArray,
                 DualSrcBlend = supportedFeatures.DualSrcBlend,
                 VertexPipelineStoresAndAtomics = supportedFeatures.VertexPipelineStoresAndAtomics,
                 FragmentStoresAndAtomics = supportedFeatures.FragmentStoresAndAtomics,
@@ -1539,6 +1540,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _vk.GetPhysicalDeviceProperties(_physicalDevice, out var deviceProperties);
             var deviceName = SilkMarshal.PtrToString((nint)deviceProperties.DeviceName) ?? "unknown";
+            RequireRenderingFeature(supportedFeatures.ImageCubeArray, "imageCubeArray", deviceName);
             RequireRenderingFeature(vulkan13Features.DynamicRendering, "Vulkan 1.3 dynamicRendering", deviceName);
             RequireRenderingFeature(vulkan13Features.Synchronization2, "Vulkan 1.3 synchronization2", deviceName);
             var supportsColorWriteEnable = colorWriteEnableFeatures.ColorWriteEnable;

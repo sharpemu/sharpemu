@@ -28,7 +28,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     private const uint Format32x2Uint = 62;
     private const uint ImageType2D = 9;
     private const uint ResultRegister = 8;
-    private const uint ResultBytes = 64;
+    private const uint ResultBytes = 128;
     private const uint FirstImageRegister = 16;
     private const uint SecondImageRegister = 24;
     private const uint SamplerRegister = 32;
@@ -1469,20 +1469,54 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         };
         var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 64, 64, GuestImageType.Cube,
             lastLevel: 6, maxMip: 6, layers: 6);
-        var code = new List<Gen5ShaderInstruction>();
-        uint pc = 0;
-        for (uint i = 0; i < 8; i++, pc += 8)
-            code.Add(MoveScalar(pc, FirstImageRegister + i, words[i]));
-        code.AddRange(SamplerWords(ref pc, SamplerRegister));
-        for (var i = 0; i < cases.Length; i++)
+        var samples = new List<(string, float[])>();
+        foreach (var (opcode, footprint, level, _) in cases)
         {
-            var (opcode, footprint, level, _) = cases[i];
             var args = new List<float>();
             if (opcode is "ImageSampleD" or "ImageSampleDCl")
                 args.AddRange([footprint / 64, 0, 0, footprint / 64]);
             args.AddRange([1.5f, 1.5f, 0]); // center of the first cube face
             if (opcode is "ImageSampleDCl" or "ImageSampleL") args.Add(level);
-            for (var j = 0; j < args.Count; j++, pc += 8)
+            samples.Add((opcode, [.. args]));
+        }
+        Assert.Equal(cases.Select(sample => (float)sample.Expected), SampleCube(vulkan, words, samples, Filter.Nearest, texel => texel.MipLevel));
+    }
+
+    // With one texel per face, a point on an edge is the mean of the two faces that meet there, whatever the address mode.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CubeSamplesFilterAcrossTheEdgesOfAFace(bool compare)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        // The faces beyond the edges s = 1, s = 2, t = 1 and t = 2 of each face.
+        int[][] beyond = [[4, 5, 2, 3], [5, 4, 2, 3], [1, 0, 5, 4], [1, 0, 4, 5], [1, 0, 2, 3], [0, 1, 2, 3]];
+        (float S, float T)[] edges = [(1, 1.5f), (2, 1.5f), (1.5f, 1), (1.5f, 2), (1.5f, 1.5f)];
+        var points = Enumerable.Range(0, 6).SelectMany(face => edges.Select((edge, i) => (Face: face, Edge: edge, Other: i < 4 ? beyond[face][i] : face))).ToArray();
+        // The second cube of an array behind layer two and before a layer too many. The address counts eight layers to a cube.
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bits32Float, 1, 1, GuestImageType.Cube, layers: 15, baseArray: 2);
+        var samples = points.Select(point => compare
+            ? ("ImageSampleCLz", new float[] { 10.5f / 16, point.Edge.S, point.Edge.T, 8 + point.Face })
+            : ("ImageSampleLz", new float[] { point.Edge.S, point.Edge.T, 8 + point.Face }));
+        float Expected(int face) => compare ? face > 2 ? 1 : 0 : (8 + face) / 16f;
+        Assert.Equal(points.Select(point => (Expected(point.Face) + Expected(point.Other)) / 2),
+            SampleCube(vulkan, words, [.. samples], Filter.Linear, texel => texel.BaseArrayLayer / 16f));
+    }
+
+    // The first channel of every sample of one cube descriptor, whose texels hold a number per level and layer.
+    private static IEnumerable<float> SampleCube(HeadlessVulkan vulkan, uint[] words, List<(string Opcode, float[] Address)> samples, Filter filter,
+        Func<ImageSubresourceLayers, float> texel)
+    {
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        for (uint i = 0; i < 8; i++, pc += 8)
+            code.Add(MoveScalar(pc, FirstImageRegister + i, words[i]));
+        code.AddRange(SamplerWords(ref pc, SamplerRegister));
+        for (var i = 0; i < samples.Count; i++)
+        {
+            var (opcode, args) = samples[i];
+            for (var j = 0; j < args.Length; j++, pc += 8)
                 code.Add(MoveVector(pc, (uint)j, BitConverter.SingleToUInt32Bits(args[j])));
             code.Add(Image(pc, opcode, FirstImageRegister, SamplerRegister, dimension: 3, dmask: 1)); pc += 8;
             code.Add(BufferAccess(pc, "BufferStoreDword", ResultRegister, i * 4, vectorData: 4)); pc += 8;
@@ -1494,17 +1528,17 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var copies = ImageTestHarness.WholeImageCopies(image.Description, 0);
         var texels = new float[ImageTestHarness.WholeImageBytes(image.Description) / 4];
         foreach (var copy in copies)
-            Array.Fill(texels, (float)copy.ImageSubresource.MipLevel, (int)copy.BufferOffset / 4,
+            Array.Fill(texels, texel(copy.ImageSubresource), (int)copy.BufferOffset / 4,
                 (int)(copy.ImageExtent.Width * copy.ImageExtent.Height));
         run.Harness.UploadImage(image, MemoryMarshal.AsBytes<float>(texels), copies);
         var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] =
             [new() { ImageView = image.GetOrCreateView(request.View), ImageLayout = ImageLayout.General }] };
-        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest, maxLod: 6)]),
+        CompareOp? compare = run.Resources.Info.Samplers[0].DepthCompare ? CompareOp.Less : null;
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(filter, SamplerAddressMode.Repeat, maxLod: 6, compare)]),
             cmd => image.Transition(AccessFlags.ShaderReadBit, null, cmd));
-        Assert.Equal(7u, image.Description.Resources.Levels);
-        for (var i = 0; i < cases.Length; i++)
-            Assert.Equal((float)cases[i].Expected, BitConverter.UInt32BitsToSingle(run.ResultWord(i)));
+        Assert.Equal((words[3] >> 16 & 15) + 1, image.Description.Resources.Levels);
         run.Harness.AssertNoValidationMessages();
+        return samples.Select((_, i) => BitConverter.UInt32BitsToSingle(run.ResultWord(i))).ToArray();
     }
 
     // Lane n samples n steps to the right, so the second lane is one step away from the first and the third is two: a quad

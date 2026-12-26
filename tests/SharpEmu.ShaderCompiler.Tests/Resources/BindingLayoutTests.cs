@@ -266,14 +266,14 @@ public sealed class BindingLayoutTests
         }
 
         foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
-            CheckBinding(ImageResourceClass.Sampled, numericClass, ImageDimension.Dim2D, false, cube: true);
+            CheckBinding(ImageResourceClass.Sampled, numericClass, ImageDimension.Cube, false);
         foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint })
             CheckBinding(ImageResourceClass.Storage, numericClass, ImageDimension.Dim2D, false, cube: true);
         CheckBinding(ImageResourceClass.Storage, ImageNumericClass.Uint, ImageDimension.Dim2D, true, cube: true);
         // Depth-reference sampling never shares an array with ordinary images.
         CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false, depthCompare: true);
         CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2DArray, false, depthCompare: true);
-        CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false, cube: true, depthCompare: true);
+        CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Cube, false, depthCompare: true);
         // An atomic on 64-bit texels declares its images with another format, so it has arrays of its own.
         foreach (var dimension in storageDimensions)
         {

@@ -218,6 +218,7 @@ public enum SpirvCapability : uint
     MinLod = 42,
     Sampled1D = 43,
     Image1D = 44,
+    SampledCubeArray = 45,
     Float16 = 9,
     Float64 = 10,
     Int64 = 11,
