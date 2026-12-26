@@ -228,7 +228,10 @@ public sealed class TrackedRegion
         return arm.CountPages();
     }
 
-    public void MarkCpuWrite(ulong address, ulong size)
+    public void MarkCpuWrite(ulong address, ulong size) => BeginCpuWrite(address, size).Finish();
+
+    // The host takes microseconds to open the page of a store. Finish does it, without the lock of the region.
+    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size)
     {
         var (start, end) = GetPageRange(address, size);
         if (_owner is { PrearmTracking: true }) NoteRelease(start, end);
@@ -258,7 +261,10 @@ public sealed class TrackedRegion
             }
         }
 
-        ChangeState(WriteOrigin.Cpu, enable: true, address, size);
+        if (_gpuDirty.AnyInRange(start, end)) PageGuard.OnFatal("Cannot mark GPU-dirty pages as CPU-dirty.");
+        _protectedWhileDirty.UnsetRange(start, end);
+        _cpuDirty.SetRange(start, end);
+        return UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, end - start == 1 ? start : -1);
     }
 
     public void MarkCpuWriteKeepingProtection(ulong address, ulong size)
@@ -504,7 +510,8 @@ public sealed class TrackedRegion
     // Every change to the CPU-dirty mask ends here, so it also publishes the block summary.
     private void UpdateCpuProtection() => UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease);
 
-    private void UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause)
+    // openedLater: the only page to open, or -1 to open all of them here.
+    private PageGuard.Opening UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause, int openedLater = -1)
     {
         _protectedWhileDirty = _protectedWhileDirty & _cpuDirty;
         _summary?.Set(BaseAddress / BlockBytes, _cpuDirty.Any);
@@ -535,6 +542,14 @@ public sealed class TrackedRegion
         }
         var protect = _writable & ~writable;
         var release = writable & ~_writable;
+        PageGuard.Opening opening = default;
+        if (openedLater >= 0 && release.Any)
+        {
+            opening = _pages.BeginOpening(BaseAddress, openedLater, !_readable.Get(openedLater), releaseCause);
+            _readable.Set(openedLater);
+            release = default;
+        }
+
         _writable = writable;
         if (protect.Any)
         {
@@ -547,6 +562,8 @@ public sealed class TrackedRegion
             // The read watch of a page that was given back keeps stores out as well.
             Open(release & ~_readable);
         }
+
+        return opening;
     }
 
     private void Open(in PageMask pages)

@@ -492,25 +492,25 @@ public sealed partial class GuestPageTracker
             if (Volatile.Read(ref _regions[index]) is { } region)
             {
                 tracked = true;
-                if (region.IsCpuWritableThroughout(offset, bytes))
+                if (!region.IsCpuWritableThroughout(offset, bytes))
                 {
-                    remaining -= bytes;
-                    offset = 0;
-                    index++;
-                    continue;
+                    PageGuard.Opening opening = default;
+                    using (region.Lock.Hold())
+                    {
+                        if (region.IsModified(WriteOrigin.Gpu, offset, bytes))
+                        {
+                            needsGpuFlush = true;
+                        }
+                        else
+                        {
+                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes);
+                        }
+                    }
+
+                    opening.Finish();
                 }
 
-                using (region.Lock.Hold())
-                {
-                    if (region.IsModified(WriteOrigin.Gpu, offset, bytes))
-                    {
-                        needsGpuFlush = true;
-                    }
-                    else
-                    {
-                        region.MarkCpuWrite(region.BaseAddress + offset, bytes);
-                    }
-                }
+                _pages.AwaitOpening(region.BaseAddress + offset, bytes);
             }
 
             remaining -= bytes;
