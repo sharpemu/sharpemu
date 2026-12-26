@@ -40,6 +40,9 @@ internal static class PresenterProbeHost
         var cache = (GuestBufferCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache));
         Set(cache, "_tracker", pages);
         Set(cache, "_gpuModifiedRanges", ranges);
+        Set(cache, "_faults", RuntimeHelpers.GetUninitializedObject(typeof(BdaFaultProcessor)));
+        Set(cache, "_readBack", new AvlSpanSet());
+        Set(cache, "_awaitedReports", Array.Empty<GuestSpan>());
         Set(cache, "<IndirectArgumentWrites>k__BackingField", new IndirectArgumentWrites());
         Set(cache, "<HostWrites>k__BackingField", new HostWriteStamps());
         Set(cache, "<GpuRangeChanges>k__BackingField", new HostWriteStamps());

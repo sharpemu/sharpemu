@@ -74,6 +74,19 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         return false;
     }
 
+    // The pages of the range that a shader stored to through a device address.
+    internal void VisitTracked(ulong address, ulong size, Action<ulong> visit)
+    {
+        if (IsUntracked(address, size))
+            return;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+                if (_tracked.Contains(page))
+                    visit(page);
+        }
+    }
+
     // Marks every tracker page of the range as one a shader stored to.
     public void Track(ulong address, ulong size)
     {

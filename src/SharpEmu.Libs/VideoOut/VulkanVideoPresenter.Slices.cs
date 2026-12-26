@@ -1803,7 +1803,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var spinner = new SpinWait();
             while (!ready && AgcExports.CommandStreamTranslation.BlockedRead(work) is { Size: > 0 } read)
             {
-                while (_bufferCache.HasGpuDirtyBytes(read.Address, read.Size))
+                while (_presenter.IsGpuOwnedForWorkerRead(read.Address, read.Size))
                 {
                     if (_landingDeadline == 0) _landingDeadline = System.Diagnostics.Stopwatch.GetTimestamp() + System.Diagnostics.Stopwatch.Frequency / 250;
                     if (Volatile.Read(ref slice.Awaited) || System.Diagnostics.Stopwatch.GetTimestamp() > _landingDeadline) return false;

@@ -25,12 +25,14 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
 
     public ResolveWorkerReadTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
-    // A render worker records draws whose resolve met arguments an earlier GPU write still owned once these have landed. The
-    // render thread runs them when they do not land in time.
+    // A render worker records draws whose resolve met arguments an earlier GPU write still owned once these have landed, or once
+    // the report of the write shows that guest memory still has them. The render thread runs them when that takes too long.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void ADrawRecordsOnceTheGpuWrittenBytesItReadsHaveLanded(bool landed)
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    public void ADrawRecordsOnceTheGpuWrittenBytesItReadsHaveLanded(bool landed, bool reported = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -50,8 +52,15 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
                 translation.RunDeferred(work);
             });
             cutter.BindToPresenter();
-            var (buffer, offset) = presenter.Harness.Cache.ObtainBuffer(address, 16, isWritten: true);
+            var cache = presenter.Harness.Cache;
+            var (buffer, offset) = cache.ObtainBuffer(address, 16, isWritten: true);
             buffer.Fill(offset, 16, 0);
+            if (reported)
+            {
+                Assert.True(cache.TryWriteOverGpuBytes(address, new byte[16]));
+                cache.ObtainBuffer(address, 0x8000, isWritten: true, reportsPages: true);
+            }
+
             for (var sequence = 1; sequence <= 8; sequence++)
             {
                 var draw = new AgcExports.DeferredDraw
@@ -66,10 +75,62 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
                 cutter.Add(draw);
             }
 
-            if (landed) Assert.True(presenter.Harness.Cache.DownloadToCpu(address, 16));
+            if (landed && !reported) Assert.True(cache.DownloadToCpu(address, 16));
+            if (landed && reported)
+            {
+                presenter.Harness.Scheduler.Finish();
+                cache.PumpEagerReadbacks();
+                Assert.True(cache.HasGpuDirtyPages(address, 16));
+            }
+
+            // Packets wait for a queued store through a device address. Tables do not: a page that had such a store is never taken for equal.
+            if (reported) translation.PendingWrites!.Mark(0, 1, 100, PendingWriteKind.Unplaced);
+            cutter.AsProducer(() => Assert.Equal((landed && !reported, landed),
+                (!host.HasGpuWrittenCommandData(address, 16), ((IShaderPipelineHost)host).TryPeekResidentGuestBytes(address, new byte[16]))));
             cutter.AsProducer(host.FlushSlice);
             Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
             Assert.Equal((9, landed ? 0 : 8), (cutter.Run(), inline));
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    // The clean read of a resource is refused while the GPU has the page. The plain read in front of it brings the window back, also when
+    // guest memory has its bytes already.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AResourceReadBringsTheWindowBackForTheCleanReadBehindIt(bool ahead)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var shader = (IShaderPipelineHost)host;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: static _ => { });
+            cutter.BindToPresenter();
+            var cache = presenter.Harness.Cache;
+            cache.ObtainBuffer(address, 0x2000, isWritten: true);
+            Assert.True(cache.TryWriteOverGpuBytes(address, new byte[0x1000]));
+            cache.ObtainBuffer(address, 0x2000, isWritten: true, reportsPages: true);
+            presenter.Harness.Scheduler.Finish();
+            cache.PumpEagerReadbacks();
+            Assert.Equal((true, false, true), (cache.HasGpuDirtyPages(address, 16), cache.HasNewerBytes(address, 0x1000), cache.HasNewerBytes(address + 0x1000, 16)));
+            host.BeginWorkerResolve(1, new ResolveReadLog());
+            Assert.Equal((true, false), (shader.TryReadCleanGuestWord(address, out _), shader.TryReadCleanGuestWord(address + 0x1000, out _)));
+            host.EndWorkerResolve();
+            void Read()
+            {
+                Assert.True(shader.TryReadResidentGuestBytes(address, new byte[16], clean: false) || shader.TryReadGuestWord(address, out _));
+                Assert.True(shader.TryReadCleanGuestWord(address, out _));
+                Assert.True(shader.TryReadCleanGuestWord(address + 0x1000, out _));
+            }
+
+            if (ahead) cutter.AsProducer(Read);
+            else Read();
             presenter.SetField("_commandThread", null!);
         });
         presenter.Harness.Shutdown();

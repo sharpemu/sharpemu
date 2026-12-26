@@ -66,6 +66,14 @@ public sealed class AvlSpanSet
 
     public bool PublishedOverlaps(ulong address, ulong size) => Overlaps(Volatile.Read(ref _published), address, size);
 
+    public bool PublishedContains(ulong address, ulong size)
+    {
+        ValidateRange(address, size);
+        var node = Volatile.Read(ref _published);
+        while (node is not null && (address < node.Start || address >= node.End)) node = address < node.Start ? node.Left : node.Right;
+        return node is not null && node.End >= address + size;
+    }
+
     private SpanSnapshot? _snapshot = SpanSnapshot.Empty;
     private SpanSnapshot _built = SpanSnapshot.Empty;
     private ulong _changedStart = ulong.MaxValue;

@@ -147,15 +147,15 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
 
         public bool IsCards(uint offset) => Harness.Cache.HasGpuDirtyPages(Address + offset, 4);
 
-        // Whatever is not the card's, a guest thread may read without asking.
+        // Whatever is not the card's, a guest thread may read without asking, and the stream everything that holds no newer bytes there.
         public int CheckFreePages()
         {
             var memory = Harness.ReadBacking(Address, (int)Bytes);
             var free = 0;
             for (var offset = 0; offset < (int)Bytes; offset += (int)Page)
             {
-                if (IsCards((uint)offset)) continue;
-                free++;
+                if (Harness.Cache.HasNewerBytes(Address + (uint)offset, Page)) continue;
+                if (!IsCards((uint)offset)) free++;
                 Assert.True(memory.AsSpan(offset, (int)Page).SequenceEqual(Expected.AsSpan(offset, (int)Page)), $"page 0x{offset:X} holds old bytes");
             }
 
@@ -185,6 +185,9 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         using var heap = new Heap(fixture.Vulkan);
         var cache = heap.Harness.Cache;
         heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        // The stream may read what the binding uploaded and the program left alone, though the pages are the card's.
+        Assert.Equal((true, false, true), (heap.IsCards(0x1000), cache.HasNewerBytes(heap.Address + 0x1000, Page), cache.HasNewerBytes(heap.Address + 0x80_0000, Page)));
         // One window of 512 KiB: nobody has read the rest.
         Assert.True(cache.DownloadToCpu(heap.Address, 4));
         // The pair lies across the border of two pages.

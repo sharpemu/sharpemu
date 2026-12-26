@@ -395,7 +395,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                if (_bufferCache.HasGpuDirtyBytes(address, size))
+                if (_bufferCache.HasNewerBytes(address, size))
                 {
                     return false;
                 }
@@ -541,12 +541,12 @@ internal static unsafe partial class VulkanVideoPresenter
             // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued
             // range, so ownership is tested again after the pending and queued states: a write that retires between the
             // two ownership tests is refused as GPU-owned, and one a resolve worker marks before the pending test as pending.
-            if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
+            if (HasPendingMemoryPublication(address, size) || IsGpuOwnedForWorkerRead(address, size) ||
                 (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
                 (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
                  pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
                 (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))) ||
-                _bufferCache.HasGpuDirtyBytes(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
+                IsGpuOwnedForWorkerRead(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
             {
                 return false;
             }
@@ -606,7 +606,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw new SerialResolveRequiredException("gpu owned read");
             }
 
-            if (IsPendingForWorker(address, size))
+            // A write that has run between the two tests is owned by now.
+            if (IsPendingForWorker(address, size) || IsGpuOwnedForWorkerRead(address, size))
             {
                 throw new SerialResolveRequiredException(PendingReadReason(address, size, worker.Sequence));
             }
@@ -663,10 +664,15 @@ internal static unsafe partial class VulkanVideoPresenter
             return "pending write read shadow";
         }
 
-        private bool IsGpuOwnedForWorkerRead(ulong address, ulong size) => _bufferCache.HasGpuDirtyBytes(address, size);
+        // For readers ahead of the render thread.
+        internal bool IsGpuOwnedForWorkerRead(ulong address, ulong size) => _bufferCache.HasNewerBytes(address, size);
 
-        private bool IsGpuOwnedForWorkerCleanRead(ulong address, ulong size) =>
-            (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) || _bufferCache.HasGpuDirtyBytes(address, size);
+        // As IsGpuOwnedForCleanRead by whole pages, which a worker cannot bring back.
+        private bool IsGpuOwnedForWorkerCleanRead(ulong address, ulong size)
+        {
+            var page = address & ~(CleanReadPageBytes - 1);
+            return IsGpuOwnedForWorkerRead(page, ((address + size + CleanReadPageBytes - 1) & ~(CleanReadPageBytes - 1)) - page);
+        }
 
         private bool IsPendingForWorker(ulong address, ulong size)
         {
@@ -1012,7 +1018,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (TryReadKnownWrite(address, destination) || thread.TryReadQueuedStore(address, destination)) return true;
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
-            if (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size) &&
+            // The words of a resource are read as in IsGpuOwnedForResidentRead.
+            if ((source == RenderReadSource.Word ? _bufferCache.HasGpuDirtyBytes(address, size) : HasDirtyCommandBytes(address, size)) &&
                 !TryDownloadOnCommandThread(address, size))
             {
                 return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
@@ -1080,8 +1087,9 @@ internal static unsafe partial class VulkanVideoPresenter
             (OnCommandThread && (_commandThread!.HasShadow(address, size) || _commandThread.HasPendingRangeAfter(address, size, 0))) ||
             HasDirtyCommandBytes(address, size);
 
-        private bool HasDirtyCommandBytes(ulong address, ulong size) =>
-            _bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyBytes(address, size);
+        // A queued store through a device address has no place yet: it may be meant for the packets.
+        private bool HasDirtyCommandBytes(ulong address, ulong size) => _bufferCache.MayHaveGpuDirtyPages(address, size) &&
+            (_translation.PendingWrites is { HasUnplaced: true } ? _bufferCache.HasGpuDirtyBytes(address, size) : _bufferCache.HasNewerBytes(address, size));
 
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);

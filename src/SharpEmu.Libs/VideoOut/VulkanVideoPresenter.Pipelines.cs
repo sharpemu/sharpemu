@@ -454,6 +454,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.HasGpuDirtyBytes(address, size) ||
             _imageCache.HasGpuModifiedImageBytes(address, size);
 
+        // A clean read behind this one is refused for as long as the GPU has the page, so equal bytes are not enough here.
         private bool IsGpuOwnedForResidentRead(ulong address, ulong size, bool clean) =>
             _bufferCache.HasGpuDirtyBytes(address, size) ||
             (clean && (_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.HasGpuModifiedImageBytes(address, size)));
@@ -530,7 +531,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseResourceRead("gpu owned");
             }
 
-            if (IsPendingForWorker(address, size))
+            if (IsPendingForWorker(address, size) || IsGpuOwnedForWorkerRead(address, size))
             {
                 return RefuseResourceRead("pending");
             }
@@ -776,7 +777,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            if (IsPendingOnCommandThread(address, size) || IsGpuOwnedForResidentRead(address, size, clean) || !thread.ReadOverlay(address, destination))
+            // No clean read follows a read that does not wait.
+            if (IsPendingOnCommandThread(address, size) ||
+                (wait ? IsGpuOwnedForResidentRead(address, size, clean) : IsGpuOwnedForWorkerRead(address, size)) || !thread.ReadOverlay(address, destination))
             {
                 return false;
             }
@@ -824,9 +827,7 @@ internal static unsafe partial class VulkanVideoPresenter
             CompletePendingPublicationsForResourceRead(address, size);
             if (clean || !IsCleanReadPage(address, size))
             {
-                if (!_guestMemory.CanRead(address, size) ||
-                    _bufferCache.HasGpuDirtyBytes(address, size) ||
-                    (clean && (_bufferCache.HasGpuDirtyPages(address, size) || _imageCache.HasGpuModifiedImageBytes(address, size))))
+                if (!_guestMemory.CanRead(address, size) || IsGpuOwnedForResidentRead(address, size, clean))
                 {
                     return false;
                 }

@@ -721,13 +721,42 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    // Bytes that are the same in guest memory and in their buffer: a readback landed, and since then only programs that report
-    // their stored pages were bound over them. A page that a report names leaves the set.
+    // Bytes that are the same in guest memory and in their buffer unless the CPU wrote them since: an upload was recorded or a readback landed, and since
+    // then only programs that report their stored pages were bound over them. A page that a report names leaves the set.
     private readonly AvlSpanSet _readBack = new();
+    private Action<ulong>? _forgetStoredPage;
     // The bindings whose report is still to be read: the newest one per range, in tick order.
     private readonly List<(GuestSpan Range, ulong Tick)> _reports = [];
 
-    private void ForgetReadBack(ulong address, ulong size) => _readBack.Remove(address, size);
+    // The ranges of _reports for other threads. A report is published in front of the marks of its program and leaves behind the pages it names.
+    private GuestSpan[] _awaitedReports = [];
+
+    private void PublishReports() => Volatile.Write(ref _awaitedReports, _reports.Select(static report => report.Range).ToArray());
+
+    // Only a later scan tells of stores through device addresses (BdaFaultProcessor), so a page that had one stays out.
+    private void NoteReadBack(ulong address, ulong size)
+    {
+        if (_readBack.PublishedContains(address, size)) return;
+        _readBack.Add(address, size);
+        _storeDiff.VisitTracked(address, size, _forgetStoredPage ??= page => _readBack.Remove(page, StoreDiffUploads.PageBytes));
+        _readBack.PublishChanges();
+    }
+
+    private void ForgetReadBack(ulong address, ulong size)
+    {
+        _readBack.Remove(address, size);
+        _readBack.PublishChanges();
+    }
+
+    // For threads that read guest memory whatever its protection says: whether it may lack bytes the GPU owns. Asks the queued writes first.
+    internal bool HasNewerBytes(ulong address, ulong size)
+    {
+        if (!HasGpuDirtyBytes(address, size)) return false;
+        if (_faults.HasUnpublishedWrites) return true;
+        foreach (var range in Volatile.Read(ref _awaitedReports))
+            if (range.Address < address + size && address < range.End) return true;
+        return !_readBack.PublishedContains(address, size);
+    }
 
     // For a written binding: whether its bytes can stay in _readBack until the program's report names the pages it stored to.
     private bool AwaitReport(ulong address, ulong size, bool reportsPages)
@@ -736,6 +765,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var range = new GuestSpan(address, size);
         _reports.RemoveAll(report => report.Range == range);
         _reports.Add((range, _scheduler.CurrentTick));
+        PublishReports();
         return true;
     }
 
@@ -749,6 +779,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var landed = _reports.GetRange(0, count);
         _reports.RemoveRange(0, count);
         TakeStoredPages(landed);
+        _readBack.PublishChanges();
+        PublishReports();
         foreach (var (range, _) in landed)
         {
             for (var first = range.Address & ~(ReadbackWindowBytes - 1); first < range.End;)
@@ -796,7 +828,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 for (var bits = words[(int)(word % (uint)words.Length)]; bits != 0; bits &= bits - 1)
                 {
                     var page = (word * 32 + (uint)BitOperations.TrailingZeroCount(bits)) * TrackerLayout.PageBytes;
-                    ForgetReadBack(page, TrackerLayout.PageBytes);
+                    _readBack.Remove(page, TrackerLayout.PageBytes);
                     if (FindOwner(page, TrackerLayout.PageBytes) is { } owner) NoteHotWindowWrite(owner, page, TrackerLayout.PageBytes);
                 }
             }
@@ -3681,8 +3713,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 BumpGpuModifiedVersion(span.Address, span.Size);
                 ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size);
-                // Only a later scan tells of stores through device addresses (BdaFaultProcessor), so a page that had one stays out.
-                if (!_storeDiff.AnyTracked(span.Address, span.Size)) _readBack.Add(span.Address, span.Size);
+                NoteReadBack(span.Address, span.Size);
             }
 
             var stale = copies.Count - published;
@@ -4158,7 +4189,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
-        _readBack.Add(guestAddress, size);
+        NoteReadBack(guestAddress, size);
         return true;
     }
 
@@ -5117,6 +5148,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         foreach (var copy in regions)
         {
             buffer.NoteGpuWrite(copy.DstOffset, copy.Size, PipelineStageFlags.TransferBit);
+            NoteReadBack(buffer.CpuAddress + copy.DstOffset, copy.Size);
         }
 
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-upload", guestAddress, size, $"bytes={totalSize} copies={regions.Length}");
