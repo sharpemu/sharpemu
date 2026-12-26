@@ -217,8 +217,8 @@ public static partial class DispatchBufferFootprint
         {
             if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
             {
-                // GFX10 CMPX writes EXEC, not VCC. A comparison cannot activate an inactive lane.
-                if (state.Active != 0) state.S[126] = state.S[127] = Word.Unknown;
+                // Masked banks can recover old VCC bits even when EXEC is empty.
+                if (state.Active != 0 || instruction.IsDppCompare) state.S[126] = state.S[127] = Word.Unknown;
             }
             else
             {

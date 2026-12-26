@@ -306,6 +306,19 @@ public sealed class DeviceRecordCountTests
     }
 
     [Fact]
+    public void AMaskedCompareCanRestoreAStoreFromEmptyExec()
+    {
+        var program = Program(Sop1(0, "SMovB64", 106, Gen5Operand.Source(193)), Sop1(4, "SMovB64", 126, Operand(0)),
+            Vopc(8, "VCmpxLtU32", Gen5Operand.Vector(2), 3) with
+            {
+                Words = [0, 0], Control = new Gen5DppControl(0x111, false, false, 0, 0, 1, 15),
+            },
+            BufferStore(16, 0), EndProgram(24));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch, new HashSet<uint> { 16 }, out var spans));
+        Assert.Equal(4ul, spans[16].Size);
+    }
+
+    [Fact]
     public void PartialExecWritesPreserveInactiveLanesInTheBound()
     {
         var program = Program(Vop1(0, "VMovB32", 1, Operand(100)),
