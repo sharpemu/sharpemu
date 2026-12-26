@@ -307,24 +307,9 @@ public static class ViewFormatRules
         _ => false,
     };
 
-    public static bool IsSupportedSampledDepthView(Format imageFormat, Format viewFormat, uint swizzle)
-    {
-        if (!IsSupportedSampledDepthFormat(imageFormat, viewFormat) || (swizzle & ~0xfffu) != 0)
-        {
-            return false;
-        }
-
-        // A depth view has one channel: the swizzle may repeat it and fill the other channels with 0 or 1.
-        for (uint channel = 0; channel < 4; channel++)
-        {
-            if (DestinationSelect(swizzle, channel) is not (0 or 1 or 4))
-            {
-                return false;
-            }
-        }
-
-        return true;
-    }
+    // A depth view has the red channel and reads 0, 0 and 1 for the others, as a texture of one channel does.
+    public static bool IsSupportedSampledDepthView(Format imageFormat, Format viewFormat, uint swizzle) =>
+        IsSupportedSampledDepthFormat(imageFormat, viewFormat) && IsValidSwizzle(swizzle);
 
     public static uint SelectSampledDepthView(Format imageFormat, Format viewFormat, uint swizzle) =>
         IsSupportedSampledDepthView(imageFormat, viewFormat, swizzle)

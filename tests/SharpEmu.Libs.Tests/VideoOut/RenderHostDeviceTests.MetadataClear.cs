@@ -81,6 +81,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         private readonly HeadlessVulkan _vulkan;
         private readonly ulong _vertices;
         private readonly RenderExecutor _passes;
+        private readonly Dictionary<(uint Layer, bool ThroughHtile), RenderExecutor> _readers = [];
 
         public DepthScene(HeadlessVulkan vulkan, bool stencil = false, uint layers = 1)
         {
@@ -111,13 +112,41 @@ public sealed unsafe partial class RenderHostDeviceTests
             Presenter.Run(() => _passes.DrawAuto(1, banks, Draw()));
         }
 
-        public void FillHtile(uint layers, uint word) => Presenter.Run(() => Harness.Cache.FillBuffer(Depth.HtileBase, layers * 0x8000, word, isGds: false));
+        public void FillHtile(uint layers, uint word, uint first = 0) =>
+            Presenter.Run(() => Harness.Cache.FillBuffer(Depth.HtileBase + first * 0x8000, layers * 0x8000, word, isGds: false));
 
         public CachedImage Image(DepthTargetWords depth) => Presenter.Run(() =>
         {
             var request = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
             return Harness.Images.GetImage(Harness.Images.FindImage(ref request));
         });
+
+        // One minus the depth that a texture read of the layer finds, through the HTile or in the memory alone. The channels that depth lacks read as 0, 0 and 1.
+        public byte Read(uint layer, uint layers, bool throughHtile = true)
+        {
+            if (!_readers.TryGetValue((layer, throughHtile), out var reader))
+            {
+                var words = RegisterWords.Texture(Surface, GuestPixelFormat.Bits32Float, Size, Size, GuestImageType.Color2DArray,
+                    GuestTileMode.Depth, layers: layers, baseArray: layer);
+                words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 5, 6, 7);
+                if (throughHtile)
+                {
+                    words[6] = (1u << 21) | ((uint)(Depth.HtileBase >> 8) << 24);
+                    words[7] = (uint)(Depth.HtileBase >> 16);
+                }
+
+                var program = 2 * layer + (throughHtile ? 0u : 1);
+                _readers[(layer, throughHtile)] = reader = Executor(CreateInvertingFragment(), 3 + 2 * program, new ShaderStageResources(
+                    FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x60 + program, new ShaderResourceInfo { Images = [FloatSampledImage] }),
+                    new ResourceSnapshot { Images = [words] }));
+            }
+
+            Presenter.Run(() => reader.DrawAuto(1, Banks(Target), Draw()));
+            Presenter.Run(() => Presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            var pixel = Harness.ReadImageBytes(TargetImage(Presenter, Target))[..4];
+            Assert.Equal([255, 255, 0], pixel[1..]);
+            return pixel[0];
+        }
 
         // Every texel of the two layers.
         public void AssertLayers(DepthTargetWords depth, Action<float> first, Action<float> second)
@@ -137,7 +166,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
     }
 
-    // The pass after the fill draws over layer zero. A read through HTile sees the clear only on untouched, filled layers.
+    // The pass after the fill draws over layer zero. A read through HTile sees the clear only on untouched, filled layers, and not where the words
+    // of a layer have been replaced since.
     [Theory]
     [InlineData(3u, 3u, true, false, (byte)64, (byte)64)]
     [InlineData(3u, 3u, true, false, (byte)64, (byte)64, true)]
@@ -146,42 +176,25 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(3u, 2u, true, false, (byte)255, (byte)64)]
     [InlineData(1u, 1u, true, false, (byte)64, (byte)64)]
     [InlineData(3u, 3u, true, true, (byte)255, (byte)255)]
+    [InlineData(3u, 3u, true, true, (byte)64, (byte)255, false, "filled")]
+    [InlineData(3u, 3u, true, true, (byte)64, (byte)255, false, "copied")]
+    [InlineData(3u, 3u, true, true, (byte)255, (byte)255, false, "by the CPU")]
     public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, uint filled, bool throughHtile, bool expanded, byte last, byte middle,
-        bool readOnly = false)
+        bool readOnly = false, string? words = null)
     {
         if (!Ready()) return;
         using var scene = new DepthScene(_vulkan);
         void Pass(uint layer) => scene.Pass(scene.Depth with { DepthView = layer | (layer << 13) });
-        RenderExecutor Reader(uint layer)
-        {
-            var words = RegisterWords.Texture(scene.Surface, GuestPixelFormat.Bits32Float, Size, Size, GuestImageType.Color2DArray,
-                GuestTileMode.Depth, layers: layers, baseArray: layer);
-            words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 0, 0, 1);
-            if (throughHtile)
-            {
-                words[6] = (1u << 21) | ((uint)(scene.Depth.HtileBase >> 8) << 24);
-                words[7] = (uint)(scene.Depth.HtileBase >> 16);
-            }
-
-            return scene.Executor(CreateInvertingFragment(), 3 + 2 * layer, new ShaderStageResources(
-                FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x60 + layer, new ShaderResourceInfo { Images = [FloatSampledImage] }),
-                new ResourceSnapshot { Images = [words] }));
-        }
-
-        var readers = Enumerable.Range(0, (int)layers).Select(layer => Reader((uint)layer)).ToArray();
-        // One minus the layer's depth.
-        byte Read(uint layer)
-        {
-            scene.Presenter.Run(() => readers[layer].DrawAuto(1, Banks(scene.Target), Draw()));
-            scene.Presenter.Run(() => scene.Presenter.InvokeMethod("FlushBatchedGuestCommands"));
-            return scene.Harness.ReadImageBytes(TargetImage(scene.Presenter, scene.Target))[0];
-        }
+        byte Read(uint layer) => scene.Read(layer, layers, throughHtile);
 
         for (uint layer = 0; layer < layers; layer++) Pass(layer);
         // The host remembers a draw's resources at the second one and keeps their views from the third on.
         for (uint draw = 0; draw < 3 * layers; draw++) Assert.Equal(255, Read(draw % layers));
         scene.FillHtile(filled, 0xFFFFFFF0);
-        if (expanded) scene.FillHtile(layers, uint.MaxValue);
+        // The new words of the middle layer, or of all.
+        if (words == "copied") scene.Presenter.Run(() => scene.Harness.Images.NoteMetadataCopy(scene.Depth.HtileBase + 0x8000, 0x8000));
+        else if (words == "by the CPU") scene.Harness.ImageStore.MarkCpuWrite(scene.Depth.HtileBase, layers * 0x8000);
+        else if (expanded) scene.FillHtile(words is null ? layers : 1, uint.MaxValue, words is null ? 0u : 1);
         if (readOnly) scene.Pass(scene.Depth with { DepthControl = scene.Depth.DepthControl & ~4u });
         else if (layers > 1) Pass(0);
         // A direct draw asks the image.
@@ -190,7 +203,28 @@ public sealed unsafe partial class RenderHostDeviceTests
         if (layers > 1) Assert.Equal(readOnly ? 64 : 255, Read(0));
         Assert.Equal(last, Read(layers - 1));
         Assert.Equal(middle, Read(layers / 2));
-        Assert.Equal(!expanded && (layers == 1 || filled > 1), pending);
+        Assert.Equal((!expanded || words is "filled" or "copied") && (layers == 1 || filled > 1), pending);
+    }
+
+    // A read clears the layers of its own view. The clear of another layer stays pending for a read of that one: without the HTile it still finds what the
+    // pass drew, and so does a read behind words that replace the clear. The draws that keep a view need not ask for a layer that no view has had.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SampledDepth_ClearsNoLayerItsViewLacks(bool expanded)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        for (uint layer = 0; layer < 3; layer++) scene.Pass(scene.Depth with { DepthView = layer | (layer << 13) });
+        scene.FillHtile(2, 0xFFFFFFF0);
+        Assert.Equal((255, 64), (scene.Read(2, 3), scene.Read(1, 3)));
+        var image = scene.Harness.Images.GetImage(Assert.Single(scene.Harness.ImagesInRange(scene.Surface, 0x8000)));
+        Assert.Equal((1u, false), (image.HtileClear.Layers, image.MayClearDepthBeforeSample));
+        Assert.Equal(255, scene.Read(0, 3, throughHtile: false));
+        Assert.Equal((1u, true), (image.HtileClear.Layers, image.MayClearDepthBeforeSample));
+        if (expanded) scene.FillHtile(1, uint.MaxValue);
+        Assert.Equal(expanded ? 255 : 64, scene.Read(0, 3));
+        Assert.Equal((64, 255), (scene.Read(1, 3), scene.Read(2, 3)));
     }
 
     // A pass renders the layers all its targets have. The clear it loads, from the registers or from the HTile, leaves the other layers
