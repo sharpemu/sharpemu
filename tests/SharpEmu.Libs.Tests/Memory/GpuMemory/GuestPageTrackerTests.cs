@@ -1285,6 +1285,33 @@ public sealed class GuestPageTrackerTests : IDisposable
         Release(address, Region);
     }
 
+    // A page the CPU has never stored to between two uploads stays closed, and so does one a shader stored to since.
+    [NativePageProtectionFact]
+    public void AStoreBehindDirtyPagesOpensAsManyAgainInItsStamp()
+    {
+        var address = AllocateAligned(Region, Region);
+        void Upload() => _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        Upload();
+        foreach (var page in Enumerable.Range(0, 64).Where(static page => page != 20))
+        {
+            _tracker.InvalidateRegion(address + (ulong)page * Page, 8, out _);
+            Assert.False(IsWritable(address + (ulong)(page + 1) * Page));
+        }
+
+        Upload();
+        _tracker.MarkGpuDirtyPages(address + 36 * Page, Page);
+        _tracker.ClearGpuDirtyPages(address + 36 * Page, Page);
+        foreach (var (page, end) in new[] { (0UL, 1UL), (1UL, 3UL), (3UL, 7UL), (7UL, 15UL), (15UL, 16UL), (16UL, 20UL), (32UL, 33UL), (33UL, 35UL), (35UL, 36UL), (48UL, 49UL) })
+        {
+            _tracker.InvalidateRegion(address + page * Page, 8, out _);
+            Assert.True(IsWritable(address + (end - 1) * Page));
+            Assert.False(IsWritable(address + end * Page));
+        }
+
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
     [NativePageProtectionFact]
     public void SplitProtectionReturnsUnvisitedBlocksAfterUploadFailure()
     {

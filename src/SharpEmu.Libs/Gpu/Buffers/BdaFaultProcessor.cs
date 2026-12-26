@@ -460,6 +460,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 var firstWriter = _scannedWriterTicks.Dequeue();
                 if (_writeListOverflowed) _firstWriterTick = Math.Min(_firstWriterTick, firstWriter);
                 PublishOldestWriter();
+                _cache.NoteStoresReported();
             }
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultRanges.Clear();

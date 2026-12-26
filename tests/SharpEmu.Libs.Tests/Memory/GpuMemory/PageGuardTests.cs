@@ -561,7 +561,7 @@ public sealed class PageGuardTests : IDisposable
         guard.AddWatch(Block, 0x21000, blockReads: false);
         guard.RemoveWatchMask(Block, ends, blockReads: false);
         _space.Protects.Clear();
-        var between = opening ? guard.BeginOpening(Block, 16, false, ProtectionCause.CpuWriteRelease) : default;
+        var between = opening ? guard.BeginOpening(Block, 16, 17, false, ProtectionCause.CpuWriteRelease) : default;
         var update = Task.Run(() => guard.AddWatchMask(Block, ends, blockReads: false));
         var passed = await CompletesWithin(update, 5000);
         between.Finish();

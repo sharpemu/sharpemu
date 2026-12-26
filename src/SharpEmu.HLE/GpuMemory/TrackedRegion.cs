@@ -231,11 +231,15 @@ public sealed class TrackedRegion
     public void MarkCpuWrite(ulong address, ulong size) => BeginCpuWrite(address, size).Finish();
 
     // The host takes microseconds to open the page of a store. Finish does it, without the lock of the region.
-    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size)
+    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size, bool goesOn = false)
     {
-        var (start, end) = GetPageRange(address, size);
+        var (start, storeEnd) = GetPageRange(address, size);
+        var opensOne = storeEnd - start == 1 && !_writable.Get(start);
+        var end = opensOne && goesOn ? EndOfRun(start) : storeEnd;
+        var ahead = end != storeEnd && _owner!.BeginOpeningAhead();
+        if (!ahead) end = storeEnd;
         if (_owner is { PrearmTracking: true }) NoteRelease(start, end);
-        for (var page = start; page < end; page++)
+        for (var page = start; page < storeEnd; page++)
         {
             if (_cpuDirty.Get(page))
             {
@@ -264,7 +268,20 @@ public sealed class TrackedRegion
         if (_gpuDirty.AnyInRange(start, end)) PageGuard.OnFatal("Cannot mark GPU-dirty pages as CPU-dirty.");
         _protectedWhileDirty.UnsetRange(start, end);
         _cpuDirty.SetRange(start, end);
-        return UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, end - start == 1 ? start : -1);
+        var opening = UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, opensOne ? (start, end) : default);
+        if (ahead) _owner!.EndOpeningAhead();
+        return opening;
+    }
+
+    // Whoever fills one page behind the other goes on with it: a store behind dirty pages opens as many again, inside its stamp. Only
+    // pages the CPU has filled before and the GPU has not had since.
+    private int EndOfRun(int page)
+    {
+        var filled = 0;
+        while (filled < PagesPerStamp && page > filled && _cpuDirty.Get(page - filled - 1)) filled++;
+        var end = page + 1;
+        while (end % PagesPerStamp != 0 && end - page <= filled && _repeatedCpuWrites.Get(end) && !_cpuDirty.Get(end)) end++;
+        return end;
     }
 
     public void MarkCpuWriteKeepingProtection(ulong address, ulong size)
@@ -510,8 +527,8 @@ public sealed class TrackedRegion
     // Every change to the CPU-dirty mask ends here, so it also publishes the block summary.
     private void UpdateCpuProtection() => UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease);
 
-    // openedLater: the only page to open, or -1 to open all of them here.
-    private PageGuard.Opening UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause, int openedLater = -1)
+    // openedLater: the only pages to open, or none to open all of them here.
+    private PageGuard.Opening UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause, (int Start, int End) openedLater = default)
     {
         _protectedWhileDirty = _protectedWhileDirty & _cpuDirty;
         _summary?.Set(BaseAddress / BlockBytes, _cpuDirty.Any);
@@ -543,10 +560,10 @@ public sealed class TrackedRegion
         var protect = _writable & ~writable;
         var release = writable & ~_writable;
         PageGuard.Opening opening = default;
-        if (openedLater >= 0 && release.Any)
+        if (openedLater.End != 0 && release.Any)
         {
-            opening = _pages.BeginOpening(BaseAddress, openedLater, !_readable.Get(openedLater), releaseCause);
-            _readable.Set(openedLater);
+            opening = _pages.BeginOpening(BaseAddress, openedLater.Start, openedLater.End, !_readable.Get(openedLater.Start), releaseCause);
+            _readable.Set(openedLater.Start);
             release = default;
         }
 

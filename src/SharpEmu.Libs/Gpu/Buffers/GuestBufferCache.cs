@@ -1551,7 +1551,23 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public const ulong MaxHostCopyWords = 4 * 1024 * 1024;
 
-    internal void NoteDeviceAddressWriter() => _faults.NoteDeviceAddressWriter();
+    private bool _expectsWriter, _sweepsOpened;
+
+    // In front of the sweep of a program that stores through addresses. The sweep takes the pages the guest has not stored to yet, too.
+    internal void ExpectDeviceAddressWriter()
+    {
+        _expectsWriter = true;
+        _sweepsOpened |= _tracker.StopOpeningAhead();
+    }
+
+    internal void NoteDeviceAddressWriter()
+    {
+        _expectsWriter = false;
+        _tracker.HasUnreportedStores = true;
+        _faults.NoteDeviceAddressWriter();
+    }
+
+    internal void NoteStoresReported() => _tracker.HasUnreportedStores = _expectsWriter || _faults.HasUnpublishedWrites;
 
     internal bool HasUnreportedStores => _faults.HasUnpublishedWrites;
 
@@ -2223,7 +2239,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var epoch = _tracker.CpuDirtyEpoch;
             var registrations = _registrationGeneration;
             bool NeedsSweep(BdaSweepState previous) => !previous.Swept || registrations != previous.Registrations ||
-                (epoch != previous.Epoch && (!ObservationGated || _guestStores > previous.SweptAt));
+                (epoch != previous.Epoch && (!ObservationGated || _sweepsOpened || _guestStores > previous.SweptAt));
 
             var sweep = NeedsSweep(state);
             if (sweep && finite is not null)
@@ -2305,6 +2321,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 Interlocked.Increment(ref BdaSweepsSkipped);
             }
+
+            _sweepsOpened &= !ReferenceEquals(state, _bdaFull);
         }
 
         OverlayHeldWrites?.Invoke();

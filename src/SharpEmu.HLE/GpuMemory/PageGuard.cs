@@ -134,24 +134,25 @@ public sealed class PageGuard : IDisposable
         public void Dispose() => Interlocked.And(ref _block.Lock, ~Bits);
     }
 
-    // The page of a store that faulted, on its way to the host. Its lock was taken under the region's, so later changes of the page come behind this one.
-    internal readonly struct Opening(PageGuard guard, PageBlock block, BlockLock held, ulong blockBase, int page, bool closedForReads, ProtectionCause cause)
+    // The pages of a store that faulted, on their way to the host. Their lock was taken under the region's, so later changes of them come behind this one.
+    internal readonly struct Opening(PageGuard guard, PageBlock block, BlockLock held, ulong blockBase, int start, int end, bool closedForReads, ProtectionCause cause)
     {
         public void Finish()
         {
             if (guard is null) return;
             using (held)
             {
-                guard.ChangePages(block, blockBase, page, page + 1, false, false, false, default, cause);
-                if (closedForReads) guard.ChangePages(block, blockBase, page, page + 1, false, true, false, default, ProtectionCause.GpuReadRelease);
+                guard.ChangePages(block, blockBase, start, end, false, false, false, default, cause);
+                if (closedForReads) guard.ChangePages(block, blockBase, start, start + 1, false, true, false, default, ProtectionCause.GpuReadRelease);
             }
         }
     }
 
-    internal Opening BeginOpening(ulong blockBase, int page, bool closedForReads, ProtectionCause cause)
+    // closedForReads: the first of the pages.
+    internal Opening BeginOpening(ulong blockBase, int start, int end, bool closedForReads, ProtectionCause cause)
     {
         var block = FindBlock(blockBase)!;
-        return new Opening(this, block, new BlockLock(block, LockBits(page, page + 1)), blockBase, page, closedForReads, cause);
+        return new Opening(this, block, new BlockLock(block, LockBits(start, end)), blockBase, start, end, closedForReads, cause);
     }
 
     // A region calls a page writable before the host has opened it.

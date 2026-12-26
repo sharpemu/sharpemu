@@ -83,6 +83,47 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    // The guest fills two pages while the report of a shader's first store to the page behind them is on its way, or in front of the shader, in an
+    // observation that has had its sweep.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoreOfTheGuestOpensNoPageAheadOfAReport(bool inFront)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        (GpuBuffer Buffer, ulong Offset) Obtain() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false);
+        void Store(ulong index)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address + index * page, 4));
+            harness.Write(address + index * page, [1, 1, 1, 1]);
+        }
+
+        void Shade((GpuBuffer Buffer, ulong Offset) owner) => harness.Worker.Run(() =>
+        {
+            harness.Cache.ExpectDeviceAddressWriter();
+            harness.Cache.PrepareBda([new GuestSpan(address, 0x10000)]);
+            harness.StoreUnnoticed(owner.Buffer, owner.Offset + 4 * page, 0x81818181);
+            harness.Scheduler.Finish();
+        });
+
+        harness.Cache.ObservationGated = true;
+        _ = harness.Worker.Run(Obtain);
+        Store(4);
+        var (buffer, offset) = harness.Worker.Run(Obtain);
+        harness.Worker.Run(() => harness.Cache.PrepareBda([new GuestSpan(address, 0x10000)]));
+        if (!inFront) Shade((buffer, offset));
+        Store(2);
+        Store(3);
+        if (inFront) Shade((buffer, offset));
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address + 4 * page, page));
+        _ = harness.Worker.Run(Obtain);
+        Assert.Equal([0x81, 0x81, 0x81, 0x81], harness.ReadBack(buffer, offset + 4 * page, 4));
+        harness.Shutdown();
+    }
+
     // The guest CPU wrote a tracker page after its last upload: nothing says which bytes the shader changed, so that
     // page stays with the CPU; the other tracker pages of the reported or bound page turn GPU-owned.
     [Theory]

@@ -169,6 +169,34 @@ public sealed partial class GuestPageTracker
     }
 
     internal volatile bool PrearmTracking;
+    // A program that stores through addresses is with the GPU, or its own sweep comes next, and nobody has told where it stored. Then a store of the
+    // guest opens its own pages only.
+    internal volatile bool HasUnreportedStores;
+    private volatile bool _openedAhead;
+    private int _openingAhead;
+
+    internal bool BeginOpeningAhead()
+    {
+        Interlocked.Increment(ref _openingAhead);
+        if (!HasUnreportedStores) return _openedAhead = true;
+        EndOpeningAhead();
+        return false;
+    }
+
+    // Behind the marks of the pages.
+    internal void EndOpeningAhead() => Interlocked.Decrement(ref _openingAhead);
+
+    // Whether a store has opened pages ahead since the last call. They are marked now, and no store does it again until HasUnreportedStores ends.
+    internal bool StopOpeningAhead()
+    {
+        HasUnreportedStores = true;
+        Interlocked.MemoryBarrier();
+        for (var spin = new SpinWait(); Volatile.Read(ref _openingAhead) != 0;) spin.SpinOnce();
+        var opened = _openedAhead;
+        _openedAhead = false;
+        return opened;
+    }
+
     private readonly long[] _prearmBlocks = new long[(TrackerLayout.BlockCount + 63) / 64];
     private int _prearmFirstWord = int.MaxValue;
     private int _prearmEndWord;
@@ -503,7 +531,7 @@ public sealed partial class GuestPageTracker
                         }
                         else
                         {
-                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes);
+                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes, goesOn: true);
                         }
                     }
 

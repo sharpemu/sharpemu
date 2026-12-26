@@ -1178,6 +1178,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                if (segment.Requests.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter();
                 RecordSlicePrologue(segment.Requests);
                 if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();

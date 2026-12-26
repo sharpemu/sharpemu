@@ -1763,6 +1763,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            if (preparation.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter();
             if (RenderPhaseProfile.Enabled)
             {
                 foreach (var stage in preparation.Stages)
