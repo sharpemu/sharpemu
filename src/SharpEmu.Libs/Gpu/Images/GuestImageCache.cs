@@ -19,6 +19,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private const ulong TicksBeforeRemoval = 32;
     private const ulong ParkedFramesBeforeRemoval = 8;
     private const int ParkedImageLimit = 64;
+    // Near the memory budget. A frame of a world load takes seconds, and the images parked in it held a gigabyte.
+    private const long ParkedMillisecondsNearBudget = 1000;
     private readonly List<ResourceSlotIdentifier> _parked = new();
     private const ulong MiB = 1024 * 1024;
 
@@ -669,6 +671,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         image.LastAccessTick = _scheduler.CurrentTick;
         TouchImage(image);
+        BringBackMovedOutTarget(result, image);
         if (sameBacking && generation == _lookupGeneration)
         {
             RememberLookup(original, exactFormat, request.View, result);

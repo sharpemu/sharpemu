@@ -186,7 +186,7 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier)
+    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier, bool discardBacking = false)
     {
         var image = _slots[imageIdentifier];
         TraceVolumeState("release", image, ImageRequest.Refresh(image.Description, ImageRole.Texture));
@@ -196,7 +196,7 @@ public sealed partial class GuestImageCache
             image.ClearGpuModified();
         }
 
-        DeleteImage(imageIdentifier);
+        DeleteImage(imageIdentifier, discardBacking);
     }
 
     private void ParkOrReleaseImage(ResourceSlotIdentifier imageIdentifier)
@@ -214,6 +214,7 @@ public sealed partial class GuestImageCache
         image.Parked = true;
         BumpStateEpoch();
         image.ParkedTick = _collectionTick;
+        image.ParkedAtMilliseconds = Environment.TickCount64;
         _parked.Add(imageIdentifier);
     }
 
@@ -249,7 +250,14 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    private void ExpireParkedImages(ulong tick)
+    internal void ExpireParkedImagesForTest(ulong tick, long now, bool nearBudget)
+    {
+        using var held = _lock.Hold();
+        _nearBudget = nearBudget;
+        ExpireParkedImages(tick, now);
+    }
+
+    private void ExpireParkedImages(ulong tick, long now)
     {
         for (var index = _parked.Count - 1; index >= 0; index--)
         {
@@ -261,7 +269,9 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (tick - Math.Min(tick, image.ParkedTick) <= ParkedFramesBeforeRemoval && _parked.Count <= ParkedImageLimit)
+            var expired = tick - Math.Min(tick, image.ParkedTick) > ParkedFramesBeforeRemoval ||
+                (_nearBudget && now - image.ParkedAtMilliseconds >= ParkedMillisecondsNearBudget);
+            if (!expired && _parked.Count <= ParkedImageLimit)
             {
                 continue;
             }
@@ -269,7 +279,7 @@ public sealed partial class GuestImageCache
             _parked.RemoveAt(index);
             Interlocked.Increment(ref _parkExpiries);
             image.Parked = false;
-            ReleaseImage(imageIdentifier);
+            ReleaseImage(imageIdentifier, discardBacking: _nearBudget);
         }
     }
 

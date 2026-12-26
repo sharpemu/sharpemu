@@ -154,6 +154,35 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A frame of a world load takes seconds: near the budget a parked image goes after a second, not after eight frames.
+    [Fact]
+    public void AParkedImageIsReleasedAfterASecondNearTheBudget()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint width = 128;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var filled = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(width, width, 1), 1, 4, 1);
+        var id = harness.Acquire(ref filled);
+        AgeBeyondTheRemovalWindow(harness, id);
+        var inside = LinearRequest(address + 0x8000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(64, 64, 1), 1, 4, 1);
+        harness.Acquire(ref inside);
+        var image = harness.Image(id);
+        Assert.True(image.Parked);
+        var (tick, parkedAt) = (image.ParkedTick, image.ParkedAtMilliseconds);
+
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 5000, nearBudget: false));
+        Assert.True(image.Parked);
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 500, nearBudget: true));
+        Assert.True(image.Parked);
+        harness.Worker.Run(() => harness.Images.ExpireParkedImagesForTest(tick, parkedAt + 1000, nearBudget: true));
+        Assert.False(image.Registered);
+
+        harness.Shutdown();
+    }
+
     // Near the budget a target the title stopped using makes room for what the frame reads: only the GPU has its contents,
     // so it moves to system memory, and its next use brings it back.
     [Fact]
@@ -188,7 +217,9 @@ public sealed partial class GuestImageCacheTests
         Assert.True(image.Backing.InSystemMemory);
 
         Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        // The lookup itself brings it back: the pass that uses it must not run on system memory.
         Assert.Equal(idle, harness.Find(ref idleRequest));
+        Assert.False(image.Backing.InSystemMemory);
         harness.Worker.Run(() => harness.Images.ManageDeviceMemoryForTest(102));
         harness.Finish();
         Assert.False(image.Backing.InSystemMemory);

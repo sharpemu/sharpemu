@@ -154,6 +154,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     internal bool MovedOutIdle;
     public bool Parked;
     public ulong ParkedTick;
+    public long ParkedAtMilliseconds;
 
     // The image of the other dimensional type (1D or 2D) over the same single-row memory. Both are kept while they hold the
     // same contents; a GPU write to either leaves the other stale, and the cache replaces the stale one on its next lookup.

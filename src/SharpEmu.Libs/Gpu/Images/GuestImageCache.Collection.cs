@@ -32,7 +32,7 @@ public sealed partial class GuestImageCache
         if (endsFrame && SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled && tick % 300 == 0)
             ReportImageMemory("collection", true, tick);
         if (endsFrame) TrimExpiredPools(Environment.TickCount64);
-        ExpireParkedImages(tick);
+        ExpireParkedImages(tick, Environment.TickCount64);
         if (endsFrame)
         {
             ManageDeviceMemory(tick);

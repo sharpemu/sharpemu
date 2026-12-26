@@ -152,58 +152,84 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            // Descriptor set 1 can name views of the old backing in elements no draw rebinds. The heap writes them again with
-            // views of the new backing before its next use and frees the old backing once none names it
-            // (CachedImage.DeferredBackingRelease), after the GPU work that read it. The descriptors that rewrite takes are
-            // reserved first: while the heap has no room for them the image stays where it is.
-            var heap = image.HeapChanged is not null ? HeapBackingMoves : null;
-            if (heap is not null && !heap.TryReserveRewrite(image))
+            switch (MoveToDeviceMemory(imageIdentifier, image))
             {
-                waiting = true;
-                continue;
+                case MigrationOutcome.Waiting:
+                    waiting = true;
+                    continue;
+                case MigrationOutcome.Blocked:
+                    return MigrationOutcome.Blocked;
             }
 
-            var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, _backingPool, deviceLocalOnly: true);
-            if (!replacement.Backing.Exists)
-            {
-                replacement.Dispose();
-                heap?.CancelRewrite(image);
-                return MigrationOutcome.Blocked;
-            }
-
-            replacement.CopyFrom(image);
-            image.ExchangeBacking(replacement);
-            if (image.Binding.IsBound || image.Binding.IsTarget)
-            {
-                image.Binding.NeedsRebind = true;
-                BumpStateEpoch();
-            }
-
-            InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-            if (image.HeapChanged is not null)
-            {
-                image.DeferredBackingRelease += () => RetireAfterCurrentTick(replacement);
-            }
-            else
-            {
-                RetireAfterCurrentTick(replacement);
-            }
-
-            image.MovedOutIdle = false;
-            _systemMemoryImages.Remove(imageIdentifier);
             moved += size;
             if (free != long.MaxValue)
             {
                 free -= (long)size;
             }
-
-            _migratedImages++;
-            _migratedBytes += size;
         }
 
         return _systemMemoryImages.Count == 0 ? MigrationOutcome.Done
             : waiting && moved == 0 ? MigrationOutcome.Waiting
             : MigrationOutcome.Progress;
+    }
+
+    // A pass that writes or samples an image in system memory runs at the speed of the bus: the first frames of a world load,
+    // whose full-screen passes use targets that were idle on the loading screen, ran past the operating system's GPU time limit.
+    // So the lookup of a moved-out target brings it back before the use; at the end of the frame would be too late.
+    private void BringBackMovedOutTarget(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        if (image is { MovedOutIdle: true, Backing.InSystemMemory: true, Parked: false, Binding.IsBound: false, Binding.IsTarget: false } &&
+            _scheduler.Active && !_scheduler.Current.IsInvalid && CanMoveBacking(image))
+        {
+            _ = MoveToDeviceMemory(imageIdentifier, image);
+        }
+    }
+
+    // Done, Waiting while the heap cannot take the new views, or Blocked without device-local memory for it.
+    private MigrationOutcome MoveToDeviceMemory(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        var size = image.Backing.AllocationSize;
+        // Descriptor set 1 can name views of the old backing in elements no draw rebinds. The heap writes them again with
+        // views of the new backing before its next use and frees the old backing once none names it
+        // (CachedImage.DeferredBackingRelease), after the GPU work that read it. The descriptors that rewrite takes are
+        // reserved first: while the heap has no room for them the image stays where it is.
+        var heap = image.HeapChanged is not null ? HeapBackingMoves : null;
+        if (heap is not null && !heap.TryReserveRewrite(image))
+        {
+            return MigrationOutcome.Waiting;
+        }
+
+        var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, _backingPool, deviceLocalOnly: true);
+        if (!replacement.Backing.Exists)
+        {
+            replacement.Dispose();
+            heap?.CancelRewrite(image);
+            return MigrationOutcome.Blocked;
+        }
+
+        replacement.CopyFrom(image);
+        image.ExchangeBacking(replacement);
+        if (image.Binding.IsBound || image.Binding.IsTarget)
+        {
+            image.Binding.NeedsRebind = true;
+            BumpStateEpoch();
+        }
+
+        InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+        if (image.HeapChanged is not null)
+        {
+            image.DeferredBackingRelease += () => RetireAfterCurrentTick(replacement);
+        }
+        else
+        {
+            RetireAfterCurrentTick(replacement);
+        }
+
+        image.MovedOutIdle = false;
+        _systemMemoryImages.Remove(imageIdentifier);
+        _migratedImages++;
+        _migratedBytes += size;
+        return MigrationOutcome.Done;
     }
 
     // Near the budget Windows moves memory to system memory by itself, often textures the frame reads, and brings it back late.

@@ -84,6 +84,7 @@ public sealed partial class GuestImageCache
         TargetAlias,
         GoneAtJoin,
         UnregisteredAtJoin,
+        MovedOut,
     }
 
     private static readonly string[] SliceLookupFailureNames =
@@ -91,7 +92,7 @@ public sealed partial class GuestImageCache
         "display", "target_dcc_sync", "no_candidate", "format", "resources", "view_type", "unregistered", "texture_metadata", "texture_dcc_sync", "dcc_clear",
         "null_image", "depth_recreate", "grow", "park", "unresolved", "changed_at_join", "metadata_changed_at_join",
         "depth_unregistered", "depth_owner", "depth_rebind", "depth_metadata_address", "depth_metadata_size", "depth_metadata_kind", "depth_metadata_compression", "depth_metadata_unregistered", "depth_stencil", "depth_stencil_association",
-        "target_alias", "gone_at_join", "unregistered_at_join",
+        "target_alias", "gone_at_join", "unregistered_at_join", "moved_out",
     ];
     private static readonly string[] SliceLookupRoleNames = ["texture", "storage", "color", "depth", "display"];
     private static readonly long[] SliceLookupFailures = new long[SliceLookupFailureNames.Length];
@@ -246,6 +247,13 @@ public sealed partial class GuestImageCache
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
+        }
+
+        // The serial lookup brings it back to device-local memory first (BringBackMovedOutTarget).
+        if (image.MovedOutIdle)
+        {
+            result = ResourceSlotIdentifier.Invalid;
+            return SliceLookupFailed(SliceLookupFailure.MovedOut, request.Role);
         }
 
         // Which target of a kept pair a use of the memory names depends on the writes before it in stream order, and a
