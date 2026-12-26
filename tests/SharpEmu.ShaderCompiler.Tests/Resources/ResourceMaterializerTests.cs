@@ -555,8 +555,7 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(ImageNumericClass.Float, image.NumericClass);
     }
 
-    // A 16_SINT storage image the program only writes (as a shipped compute shader does) is compiled as
-    // unsigned bits: the stored low bits are the same.
+    // The unsigned view receives the bits after signed conversion.
     [Fact]
     public void WriteOnlySignedStorageImage_IsCompiledAsUnsignedBits()
     {
@@ -573,6 +572,7 @@ public sealed class ResourceMaterializerTests
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs([]), ref snapshot, ref specialization));
         var image = Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Images);
         Assert.Equal(ImageNumericClass.Uint, image.NumericClass);
+        Assert.Equal(format16Sint, image.ConversionFormat);
     }
 
     // Three images share one sampler; the packed and signed ones need point filtering,

@@ -31,6 +31,13 @@ public static class GuestImageFormat
 
     public static bool IsPacked16Unorm(uint format) => format is Format5x6x5Unorm or Format5x3x1Unorm or Format1x5x3Unorm or Format4x4Unorm;
 
+    public static uint SignedStoreWidth(uint format) => format switch
+    {
+        6 or 19 or 61 => 8,
+        12 or 28 or 70 => 16,
+        _ => 0,
+    };
+
     public static bool IsAtomic64Format(uint format) => format is Format32x2Uint or Format32x2Sint or Format32x2Float;
 
     // Formats of one 32-bit texel (32, 16_16, 11_11_10 and the other packed four-byte layouts, 8_8_8_8 and its sRGB

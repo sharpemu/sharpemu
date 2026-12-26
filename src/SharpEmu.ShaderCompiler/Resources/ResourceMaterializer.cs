@@ -2486,7 +2486,8 @@ public static partial class ResourceMaterializer
             {
                 MipStatistics = recordPixelMipStatistics && !storage && (descriptor[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0,
             };
-            var conversionFormat = byteAtomic || (storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format))
+            var conversionFormat = byteAtomic || (storage && !baseImage.Atomic &&
+                (GuestImageFormat.IsPacked16Unorm(format) || GuestImageFormat.SignedStoreWidth(format) != 0))
                 ? format
                 : ImageConversionFormat(format);
             // A storage image with no conversion format takes its select from shader data (RuntimeImageSwizzle), so the
@@ -2496,10 +2497,7 @@ public static partial class ResourceMaterializer
             var shaderSwizzle = runtimeSwizzle ? DescriptorConstants.IdentityImageSwizzle
                 : storage || conversionFormat != GuestImageFormat.Invalid ? descriptor[3] & 0xFFF : image.ShaderSwizzle;
             var numericClass = GuestImageFormat.SampledNumericClass(format);
-            // A signed-integer storage image the program only writes stores the low bits of each register, which are the
-            // same bits as unsigned: it is compiled and viewed as the unsigned format of its width (ImageRequestBuilders).
-            // A compute shader can write a 16_SINT image. A 64-bit atomic views its texel as one unsigned integer whatever
-            // the number type (below).
+            // Write-only signed images use an unsigned view. Narrow stores convert to the signed range first.
             var rawSintStorage = storage && numericClass == ImageNumericClass.Sint && baseImage.Written && !baseImage.Read && !baseImage.Atomic;
             if (storage)
             {

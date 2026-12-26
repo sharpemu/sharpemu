@@ -569,6 +569,21 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         writer.Dispatch(writer.BindImages(views), command => image.Transition(AccessFlags.ShaderWriteBit, null, command));
     }
 
+    [Fact]
+    public void NarrowSignedImageStoresClampBeforeWritingTheUnsignedView()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        const GuestPixelFormat format = GuestPixelFormat.Bits8_8_8_8SInt;
+        var program = StoreOneTexelProgram((uint)format, [300, unchecked((uint)-200), unchecked((uint)-75), 31]);
+        using var writer = new Run(vulkan, program, UserData(), 1);
+        var description = Describe(0, Format.R8G8B8A8Sint, format, 1, 1, 1);
+        var image = writer.Harness.CreateImage(description);
+        StoreTexel(writer, image, ImageViewDescription.Default with { Format = Format.R8G8B8A8Uint, Usage = ImageUsageFlags.StorageBit });
+        Assert.Equal(new byte[] { 127, 128, 181, 31 }, writer.Harness.ReadImage(image, ImageTestHarness.WholeImageCopies(description, 0), 4));
+        writer.Harness.AssertNoValidationMessages();
+    }
+
     [Theory]
     [InlineData(0x7FC00000u)]
     [InlineData(0x7F800000u)]

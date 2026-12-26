@@ -7148,6 +7148,7 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
+                var signedWidth = GuestImageFormat.SignedStoreWidth(resource.ConversionFormat);
                 var components = new uint[4];
                 for (var component = 0; component < components.Length; component++)
                 {
@@ -7164,6 +7165,8 @@ public static partial class Gen5SpirvTranslator
                         components[component] = resource.ComponentKind switch
                         {
                             ImageComponentKind.Sint => Bitcast(_intType, raw),
+                            ImageComponentKind.Uint when signedWidth != 0 =>
+                                EncodeGfx10BufferComponent(raw, signedWidth, numberFormat: 5, miniFloat: false),
                             ImageComponentKind.Uint => raw,
                             _ => Bitcast(_floatType, raw),
                         };
@@ -8948,7 +8951,7 @@ public static partial class Gen5SpirvTranslator
 
             var shifted = ShiftRightLogical(packed, UInt((component & 1) * 16));
             var low = BitwiseAnd(shifted, UInt(0xFFFF));
-            if (resource.ComponentKind != ImageComponentKind.Sint)
+            if (resource.ComponentKind != ImageComponentKind.Sint && GuestImageFormat.SignedStoreWidth(resource.ConversionFormat) == 0)
             {
                 return low;
             }
