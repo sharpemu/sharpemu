@@ -38,14 +38,14 @@ internal static unsafe partial class VulkanVideoPresenter
     }
 
     private static long _stageMemoHits;
-    private static long _stageMemoMisses;
+    private static readonly ThreadCounter _stageMemoMisses = new();
     private static long _stageMemoCaptures;
     private static long _stageMemoStale;
     private static long _stageMemoInvalidations;
     private static long _stageMemoAcquireReuses;
     private static long _stageMemoContentHits;
     private static long _stageMemoEvictions;
-    private static long _stageMemoDeferred;
+    private static readonly ThreadCounter _stageMemoDeferred = new();
     private static readonly ThreadCounter _nullImageHits = new();
     private static readonly ThreadCounter _nullImageVerified = new();
     private static readonly ThreadCounter _nullImageMismatches = new();
@@ -70,9 +70,9 @@ internal static unsafe partial class VulkanVideoPresenter
         };
 
     internal static string TakeStagePreparationReport() =>
-        FormattableString.Invariant($"[PERF][STAGE_MEMO] proven={Interlocked.Exchange(ref RecordingHost._stageMemoProven, 0)} hits={Interlocked.Exchange(ref _stageMemoHits, 0)} misses={Interlocked.Exchange(ref _stageMemoMisses, 0)} captures={Interlocked.Exchange(ref _stageMemoCaptures, 0)} ") +
+        FormattableString.Invariant($"[PERF][STAGE_MEMO] proven={Interlocked.Exchange(ref RecordingHost._stageMemoProven, 0)} hits={Interlocked.Exchange(ref _stageMemoHits, 0)} misses={_stageMemoMisses.Take()} captures={Interlocked.Exchange(ref _stageMemoCaptures, 0)} ") +
         FormattableString.Invariant($"stale={Interlocked.Exchange(ref _stageMemoStale, 0)} invalidations={Interlocked.Exchange(ref _stageMemoInvalidations, 0)} acquire_reuses={Interlocked.Exchange(ref _stageMemoAcquireReuses, 0)} ") +
-        FormattableString.Invariant($"content_hits={Interlocked.Exchange(ref _stageMemoContentHits, 0)} evictions={Interlocked.Exchange(ref _stageMemoEvictions, 0)} deferred={Interlocked.Exchange(ref _stageMemoDeferred, 0)} ") +
+        FormattableString.Invariant($"content_hits={Interlocked.Exchange(ref _stageMemoContentHits, 0)} evictions={Interlocked.Exchange(ref _stageMemoEvictions, 0)} deferred={_stageMemoDeferred.Take()} ") +
         FormattableString.Invariant($"null_images=hits:{_nullImageHits.Take()},verified:{_nullImageVerified.Take()},mismatches:{_nullImageMismatches.Take()} ") +
         TakeRepeatedImageBindingReport();
 
@@ -706,7 +706,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     seen.Add(key);
-                    Interlocked.Increment(ref _stageMemoDeferred);
+                    _stageMemoDeferred.Increment();
                     return;
                 }
 
@@ -1258,7 +1258,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return ReuseStagePreparation(preparation, stage, program, memo, heapViews);
             }
 
-            Interlocked.Increment(ref _stageMemoMisses);
+            _stageMemoMisses.Increment();
             var prepared = RentStage(stage, program);
             // Register ownership before preparation can fail halfway through.
             preparation.Stages.Add(prepared);
@@ -2069,7 +2069,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (KeepsTextureSet(stage))
             {
                 stage.TexturesKept = true;
-                Interlocked.Increment(ref _texturesKept);
+                _texturesKept.Increment();
             }
             else
             {
@@ -2230,8 +2230,9 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private uint[] _tableBlockWords = new uint[64];
-        private static long _tableBlocks;
-        private static long _descriptorsShadowed;
+        // Render workers count these too: one shared word per count bounced between the cores.
+        private static readonly ThreadCounter _tableBlocks = new();
+        private static readonly ThreadCounter _descriptorsShadowed = new();
         private static readonly ThreadCounter _foundSetsHit = new();
         private static readonly ThreadCounter _sliceUseHits = new();
         private static readonly ThreadCounter _sliceUseMisses = new();
@@ -2239,7 +2240,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal static string TakeTableReport() =>
             "replay_host_miss=" + TakeReplayHostMisses() + " dispatch_host_miss=" + TakeDispatchHostMisses() + " " +
-            FormattableString.Invariant($"table_blocks={Interlocked.Exchange(ref _tableBlocks, 0)} descriptors_shadowed={Interlocked.Exchange(ref _descriptorsShadowed, 0)} ") +
+            FormattableString.Invariant($"table_blocks={_tableBlocks.Take()} descriptors_shadowed={_descriptorsShadowed.Take()} ") +
             FormattableString.Invariant($"vsharp_cache=hit:{_sliceUseHits.Take()},miss:{_sliceUseMisses.Take()},stale:{_sliceUseStale.Take()} found_sets_hit={_foundSetsHit.Take()} ");
 
         private ulong NullBufferAddress => _nullBufferAddress != 0 ? _nullBufferAddress : _nullBufferAddress = _bufferCache.GetBuffer(GuestBufferCache.NullBufferId).DeviceAddress;
@@ -2290,7 +2291,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             flattened.CopyTo(words[(int)layout.TableFlattenedDword..]);
-            Interlocked.Increment(ref _tableBlocks);
+            _tableBlocks.Increment();
             var block = UploadTableBlock(System.Runtime.InteropServices.MemoryMarshal.AsBytes(words), program);
             shaderData[layout.TableBlockDword] = (uint)block;
             shaderData[layout.TableBlockDword + 1] = (uint)(block >> 32);
@@ -2786,7 +2787,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var layout = entry.Layout;
             if (DescriptorsAlreadyBound(command, bindPoint, layout, writes, setIndex))
             {
-                Interlocked.Increment(ref _descriptorsShadowed);
+                _descriptorsShadowed.Increment();
                 return;
             }
 

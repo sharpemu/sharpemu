@@ -812,9 +812,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly StagePreparationMemo?[] _keptTextureSets = new StagePreparationMemo?[2];
         private readonly StagePreparationMemo?[] _committedTextureSets = new StagePreparationMemo?[2];
         private DrawScopeToken _keptTextureScope;
-        private static long _texturesKept;
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _texturesKept = new();
 
-        internal static long TakeTexturesKept() => Interlocked.Exchange(ref _texturesKept, 0);
+        internal static long TakeTexturesKept() => _texturesKept.Take();
 
         private static int TextureSetSlot(ShaderProgramInfo program) => program.Stage switch
         {
