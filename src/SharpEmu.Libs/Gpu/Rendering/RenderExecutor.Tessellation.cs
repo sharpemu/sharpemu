@@ -69,7 +69,7 @@ public sealed partial class RenderExecutor
         state.Begin(-1);
         if (!TryResolveDrawTargets(banks, draw, ref state, record)) { record.ResetBindings = true; Record(record); return; }
         record.TargetsResolved = true;
-        ResolveShaderPrograms(banks, ref state);
+        ResolveShaderPrograms(banks, record);
         if (!state.Programs.Available) { record.ResetBindings = true; Record(record); return; }
         var emission = new DrawEmission(false, 0, 0, 0);
         FillDraw(record, banks, draw, ref state, PrimitiveTopology.PatchList, emission, default, false, false, false);

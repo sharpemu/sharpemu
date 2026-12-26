@@ -68,6 +68,26 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
 
     public void Dispose() => _fatal.Dispose();
 
+    [Fact]
+    public void SpeculativeRetriesReuseOnlyUnsubmittedDraws()
+    {
+        var banks = Banks();
+        _executor.DrawAuto(1, banks, Auto(3));
+        _pipelines.RetryGraphics = true;
+        void Retry()
+        {
+            try { _executor.DrawAuto(2, banks, Auto(6)); }
+            catch (SerialResolveRequiredException) { return; }
+            Assert.Fail("Expected a serial retry.");
+        }
+
+        Retry();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 32; i++) Retry();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 32 * 4096);
+        Assert.Equal(3u, Assert.Single(_sink.Draws).Draw.Count);
+    }
+
     private static BufferResourceInfo Written => new(false, true, false, false, false, 4);
 
     [Fact]

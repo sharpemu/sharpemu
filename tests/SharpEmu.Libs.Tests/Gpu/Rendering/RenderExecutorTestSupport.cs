@@ -642,6 +642,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 // Hands back the configured programs and records every pipeline request.
 internal sealed class FakePipelineProvider : IShaderPipelineProvider
 {
+    public bool RetryGraphics { get; set; }
     public GraphicsPrograms Graphics { get; set; } = RenderExecutorFixtures.Programs();
 
     public bool MeshShadersSupported { get; set; }
@@ -681,6 +682,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         bool pixelActive,
         bool depthBound)
     {
+        if (RetryGraphics) throw new SerialResolveRequiredException("pending input");
         Calls.Add($"get_graphics_programs pixelActive={pixelActive}");
         ExportMappings.Add(targetExportMapping.ToArray());
         return Graphics;

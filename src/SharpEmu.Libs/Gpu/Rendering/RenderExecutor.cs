@@ -449,7 +449,7 @@ public sealed partial class RenderExecutor
             indexType);
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, record, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (!ApplyProgramAdaptations(banks, in draw, ref state, new TargetlessDrawArguments(submitId, true, arguments, default), record))
         {
             TraceDisposition("adapted");
@@ -751,7 +751,7 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, record, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
             (state.Programs.SolidClear is not null || MayBeRetained(in state) || (state.Programs.Available && MayBeMetadataClearQuad(banks, ref state))))
         {
@@ -1213,7 +1213,21 @@ public sealed partial class RenderExecutor
         resolution.ValidatedUserConfigStamp = userConfigStamp;
     }
 
-    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed = false, bool indirect = false)
+    private void ResolveShaderPrograms(RegisterBanks banks, ResolvedDraw record, bool indexed = false, bool indirect = false)
+    {
+        try
+        {
+            ResolveShaderPrograms(banks, ref record.State, indexed, indirect);
+        }
+        catch (SerialResolveRequiredException)
+        {
+            // The record has not reached the sink. The in-order retry rents its own.
+            _pool.Return(record);
+            throw;
+        }
+    }
+
+    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed, bool indirect)
     {
         if (state.Programs is not null)
         {
