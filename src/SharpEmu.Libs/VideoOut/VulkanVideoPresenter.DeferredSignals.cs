@@ -242,7 +242,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (OnCommandThread) _commandThread!.Run(() => _scheduler.Finish());
                 else _scheduler.Finish();
             }
-            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value, write.WaitForGpu);
+            // A label with an interrupt lands together with it, once the work in front of both has run: a guest thread that polls the label must not go on before.
+            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value, write.WaitForGpu || (size != 0 && HasSignal(write.Kind)));
             if (entry is null) return false;
             var captured = write;
             try
