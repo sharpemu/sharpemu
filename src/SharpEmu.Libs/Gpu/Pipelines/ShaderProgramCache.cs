@@ -2292,12 +2292,11 @@ internal sealed partial class ShaderProgramCache
         var usesBufferLengths = source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false;
         var tessellationHull = options.TessellationHull;
         var usesTessellationData = options.Tessellation is not null || tessellationHull is not null;
-        var tableBlocks = UsesComputeTableBlock(plan, _host.TableBlocks);
         _pendingTranslations[source.Hash] = new(entry, plan, specialization, pushDataCursor, Task.Run(() =>
         {
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = AllocateLayout(program, plan, resources, userDataBase, userDataCount, pushDataCursor, info.DispatchThreadDimensions,
-                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: tableBlocks,
+                usesBufferLengths: usesBufferLengths, usesTessellationData: usesTessellationData, tableBlocks: _host.TableBlocks,
                 usesLocalDataShareSpill: SpillsLocalDataShare(info, tessellationHull, _host.MaxComputeSharedMemoryBytes, wave64Native, subgroup32));
             var request = BuildComputeRequest(plan, resources, layout, info, systemRegisters, sharedInt64Atomics, execGuardElision,
                 signedZeroInfNanPreserve, wave64Native, subgroup32, imageInt64Atomics, bufferInt64Atomics: bufferInt64Atomics,
@@ -2334,7 +2333,7 @@ internal sealed partial class ShaderProgramCache
     }
 
     private static bool UsesTableBlocks(IShaderPipelineHost host, ShaderStage stage) =>
-        host.TableBlocks && stage is not (ShaderStage.Compute or ShaderStage.Mesh);
+        host.TableBlocks && stage != ShaderStage.Mesh;
 
     private ProgramPermutation CompilePermutation(
         ShaderSource source,
@@ -2364,7 +2363,7 @@ internal sealed partial class ShaderProgramCache
                 layout = AllocateLayout(program, plan, resources, source.UserDataBase, (uint)source.UserData.Length, pushDataCursor,
                     source.Stage == ShaderStage.Compute && options.ComputeInfo!.DispatchThreadDimensions,
                     usesMeshDrawParameters: source.Stage == ShaderStage.Mesh, pushDataAtTop: PushDataAtTop(source.Stage),
-                    tableBlocks: source.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, _host.TableBlocks) : UsesTableBlocks(_host, source.Stage),
+                    tableBlocks: UsesTableBlocks(_host, source.Stage),
                     usesBufferLengths: source.Registered.Frontend?.RequiresExplicitBufferLengths ?? false,
                     usesTessellationData: options.Tessellation is not null || options.TessellationHull is not null,
                     usesObjectId: source.Stage == ShaderStage.Pixel && options.PixelOutputs.Any(static output => output.ObjectId != Gen5PixelObjectId.None),
@@ -2934,7 +2933,9 @@ internal sealed partial class ShaderProgramCache
             callTargetCount: BindingLayout.CountCallTargets(program),
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
-            usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
+            usesTessellationData: usesTessellationData, usesObjectId: usesObjectId,
+            tableBlock: plan.Stage == ShaderStage.Compute ? UsesComputeTableBlock(plan, tableBlocks) : tableBlocks,
+            tableAddress: tableBlocks && plan.Stage == ShaderStage.Compute && plan.NormalizeBufferDescriptor is null && resources.Info.UsesDeviceAddresses,
             usesLocalDataShareSpill: usesLocalDataShareSpill, usesQuadCoverage: usesQuadCoverage,
             usesMeshLocalDataPool: usesMeshLocalDataPool,
             uniformShaderData: uniformTables,
@@ -2968,6 +2969,7 @@ internal sealed partial class ShaderProgramCache
             MaxComputeSharedMemoryBytes = maxComputeSharedMemoryBytes,
             EnableExecGuardElision = info.WaveSize != 64 || execGuardElision,
             IeeeMode = info.IeeeMode,
+            DeviceAddressPageCount = (uint)Buffers.GuestBufferCache.CachingPageCount,
             TraceDeviceAddressFaults = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled && plan.Info.UsesDeviceAddresses,
             ScratchDwords = info.ScratchDwords,
             SupportsSharedInt64Atomics = sharedInt64Atomics,
@@ -3061,7 +3063,7 @@ internal sealed partial class ShaderProgramCache
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             layout = AllocateLayout(program, plan, resources, record.UserDataBase, record.UserDataCount, record.PushDataCursor,
                 record.Info.DispatchThreadDimensions, usesBufferLengths: frontend?.RequiresExplicitBufferLengths ?? false,
-                tableBlocks: UsesComputeTableBlock(plan, tableBlocks), usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes,
+                tableBlocks: tableBlocks, usesLocalDataShareSpill: SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes,
                     hostWave64Supported, hostComputeSubgroup32));
             var request = BuildComputeRequest(plan, resources, layout, record.Info, record.SystemRegisters,
                 sharedInt64Atomics, execGuardElision, signedZeroInfNanPreserve, hostWave64Supported, hostComputeSubgroup32,

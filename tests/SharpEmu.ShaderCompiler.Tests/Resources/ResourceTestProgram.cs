@@ -189,7 +189,7 @@ internal static class ResourceTestProgram
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
         bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
         bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default, bool usesLocalDataShareSpill = false,
-        bool uniformTables = false)
+        bool uniformTables = false, bool tableAddress = false)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
@@ -206,18 +206,18 @@ internal static class ResourceTestProgram
             usesMeshDrawParameters: stage == ShaderStage.Mesh,
             callArgumentCount: BindingLayout.CountCallArguments(program),
             callTargetCount: BindingLayout.CountCallTargets(program),
-            tableBlock: tableBlock, usesBufferLengths: usesBufferLengths, usesLocalDataShareSpill: usesLocalDataShareSpill,
+            tableBlock: tableBlock, tableAddress: tableAddress, usesBufferLengths: usesBufferLengths, usesLocalDataShareSpill: usesLocalDataShareSpill,
             uniformShaderData: uniformTables, uniformFlattenedTable: uniformTables && ShaderCompileRequest.NamesFlattenedWords(plan, resources));
         return (plan, resources, layout);
     }
 
     public static ShaderCompileRequest Request(Gen5ShaderProgram program, ShaderStage stage = ShaderStage.Compute, uint userDataBase = 0, uint userDataCount = 64, uint pushDataStartDword = 0,
         bool bindlessNullDescriptors = false, bool bindlessHeap = false, bool callRecords = false, bool callMarks = false,
-        bool scalarDataOnDevice = false, bool tableBlock = false, uint waveSize = 32, bool uniformTables = false)
+        bool scalarDataOnDevice = false, bool tableBlock = false, uint waveSize = 32, bool uniformTables = false, bool tableAddress = false)
     {
         var (plan, resources, layout) = Prepare(program, stage, userDataBase, userDataCount, pushDataStartDword,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
-            scalarDataOnDevice: scalarDataOnDevice, tableBlock: tableBlock, uniformTables: uniformTables);
+            scalarDataOnDevice: scalarDataOnDevice, tableBlock: tableBlock, uniformTables: uniformTables, tableAddress: tableAddress);
         return new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = waveSize,

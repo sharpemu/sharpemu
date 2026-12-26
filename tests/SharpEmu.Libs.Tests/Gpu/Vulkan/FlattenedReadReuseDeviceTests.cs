@@ -21,7 +21,8 @@ public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture)
     [InlineData(4u, true, false)]
     [InlineData(1u, false, true)]
     [InlineData(4u, false, true)]
-    public void EquivalentReads_StoreBothResultsWithoutAPageTable(uint components, bool tableBlock, bool uniformTables)
+    [InlineData(4u, false, false, true)]
+    public void EquivalentReads_StoreBothResultsWithoutAPageTable(uint components, bool tableBlock, bool uniformTables, bool tableAddress = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan))
@@ -31,7 +32,9 @@ public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture)
 
         // This fixture exercises the host-flattened table without a guest page table, independent of the process policy.
         var request = Request(FlattenedReadReuseTests.RepeatedReadProgram(components), userDataCount: 9, scalarDataOnDevice: false,
-            tableBlock: tableBlock, uniformTables: uniformTables, pushDataStartDword: uniformTables ? PushData.DwordCount : 0);
+            tableBlock: tableBlock, uniformTables: uniformTables, pushDataStartDword: uniformTables ? PushData.DwordCount : 0,
+            tableAddress: tableAddress);
+        Assert.Equal(!tableBlock && !tableAddress, request.Bindings.Find(DescriptorBindingKind.FlattenedResourceTable) is not null);
         Assert.Equal(tableBlock, request.Bindings.UsesTableBlock);
         Assert.Equal(uniformTables ? 2 : 0, request.Bindings.Descriptors.Count(static binding => binding.Uniform));
         Assert.False(request.Resources.Info.UsesDeviceAddresses);
@@ -54,7 +57,7 @@ public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture)
             Assert.Equal(flattenedTable[index % components], BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan((int)index * 4)));
         }
 
-        if (uniformTables)
+        if (uniformTables || tableAddress)
         {
             flattenedTable[0]++;
             harness.Run(() => runner.Dispatch(registers, bindings, 1, flattenedTable: flattenedTable[..(int)components]));

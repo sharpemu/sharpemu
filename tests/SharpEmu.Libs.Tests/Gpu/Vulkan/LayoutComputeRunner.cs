@@ -337,6 +337,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             shaderData[layout.TableBlockDword] = (uint)blockAddress;
             shaderData[layout.TableBlockDword + 1] = (uint)(blockAddress >> 32);
         }
+        else if (layout.UsesTableAddress)
+        {
+            var address = CreateBuffer(MemoryMarshal.AsBytes<uint>(flattenedTable!)).DeviceAddress;
+            shaderData[layout.TableAddressDword] = (uint)address;
+            shaderData[layout.TableAddressDword + 1] = (uint)(address >> 32);
+            shaderData[layout.TableAddressDword + 2] = (uint)flattenedTable!.Length;
+        }
 
         var setLayout = _setLayout;
         var allocateInfo = new DescriptorSetAllocateInfo { SType = StructureType.DescriptorSetAllocateInfo, DescriptorPool = _pool, DescriptorSetCount = 1, PSetLayouts = &setLayout };

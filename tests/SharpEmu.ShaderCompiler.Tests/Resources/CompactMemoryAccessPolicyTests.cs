@@ -238,6 +238,17 @@ public sealed class CompactMemoryAccessPolicyTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DeviceLoadsStopAtTheBoundPageCount(bool compact)
+    {
+        const ulong end = 2 * OutputAddress;
+        var words = Run(Compile(CopyProgram(4, end - 4), compact, pageCount: (uint)(end >> DeviceAddressPaging.PageBits)));
+        Assert.Equal(Word(end - 4), words[OutputAddress]);
+        Assert.Equal(0u, words[OutputAddress + 4]);
+    }
+
     // The compact lowering reports an invocation's first and last missing pages when it ends; the null page, reached through
     // a zero read from a missing page, never replaces them. The default lowering reports every missing page.
     [Fact]
@@ -289,7 +300,8 @@ public sealed class CompactMemoryAccessPolicyTests
         return written;
     }
 
-    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute, bool nativeHalf = false)
+    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute, bool nativeHalf = false,
+        uint? pageCount = null)
     {
         var plan = Extract(program, userDataCount: 0, stage: stage);
         Assert.True(plan.Info.UsesDeviceAddresses);
@@ -298,7 +310,7 @@ public sealed class CompactMemoryAccessPolicyTests
         var layout = BindingLayout.Allocate(resources.Info, [], false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
             BindingLayout.ReadsShaderBase(program));
         Assert.Equal(compact, layout.Find(DescriptorBindingKind.DeviceAddressFallback) is not null);
-        var request = new ShaderCompileRequest(plan, resources, layout) { NativeFloat16Conversions = nativeHalf };
+        var request = new ShaderCompileRequest(plan, resources, layout) { NativeFloat16Conversions = nativeHalf, DeviceAddressPageCount = pageCount };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
         return shader.Spirv;

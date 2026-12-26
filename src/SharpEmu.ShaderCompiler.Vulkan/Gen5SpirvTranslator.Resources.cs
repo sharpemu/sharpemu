@@ -475,7 +475,7 @@ public static partial class Gen5SpirvTranslator
                 _interfaces.Add(_runtimeBufferStrides);
             }
 
-            if (info.UsesDeviceAddresses || _stage == Gen5SpirvStage.Mesh || layout.UsesTessellationData || layout.UsesTableBlock)
+            if (info.UsesDeviceAddresses || _stage == Gen5SpirvStage.Mesh || layout.UsesTessellationData || layout.UsesTableBlock || layout.UsesTableAddress)
             {
                 _module.AddCapability(SpirvCapability.PhysicalStorageBufferAddresses);
                 _module.SetPhysicalStorageBuffer64MemoryModel();
@@ -488,7 +488,7 @@ public static partial class Gen5SpirvTranslator
                 _interfaces.Add(_tessellationVertexIndexScratch);
             }
 
-            if (layout.UsesTableBlock)
+            if (layout.UsesTableBlock || layout.UsesTableAddress)
             {
                 _privateUlongPointer = _module.TypePointer(SpirvStorageClass.Private, _ulongType);
                 _tableBlock = _module.AddGlobalVariable(_privateUlongPointer, SpirvStorageClass.Private, ULong(0));
@@ -496,7 +496,7 @@ public static partial class Gen5SpirvTranslator
                 _interfaces.Add(_tableBlock);
                 _tableFlattenedLength = DeclareFunctionUint(UInt(0));
                 _module.AddName(_tableFlattenedLength, "tableFlattenedLength");
-                if (info.Buffers.Count != 0)
+                if (layout.UsesTableBlock && info.Buffers.Count != 0)
                 {
                     var count = (uint)info.Buffers.Count;
                     var baseArray = _module.TypeArray(_ulongType, count);
@@ -826,15 +826,16 @@ public static partial class Gen5SpirvTranslator
                 Store(RuntimeBufferStridePointer((int)buffer), stride);
             }
 
-            if (layout.UsesTableBlock)
+            if (_tableBlock != 0)
             {
                 Store(_tableBlock, Pair64(LoadShaderDataDword(UInt(layout.TableBlockDword)), LoadShaderDataDword(UInt(layout.TableBlockDword + 1))));
                 if (layout.UsesFlattenedTable)
                 {
-                    Store(_tableFlattenedLength, LoadTableWord(UInt(BindingLayout.TableFlattenedLengthDword)));
+                    Store(_tableFlattenedLength, layout.UsesTableAddress ? LoadShaderDataDword(UInt(layout.TableAddressDword + 2))
+                        : LoadTableWord(UInt(BindingLayout.TableFlattenedLengthDword)));
                 }
 
-                for (uint buffer = 0; buffer < layout.BufferCount; buffer++)
+                for (uint buffer = 0; layout.UsesTableBlock && buffer < layout.BufferCount; buffer++)
                 {
                     var record = BindingLayout.TableBlockHeaderDwords + buffer * BindingLayout.TableBufferDwords;
                     Store(TableBufferBasePointer((int)buffer), Pair64(LoadTableWord(UInt(record)), LoadTableWord(UInt(record + 1))));
@@ -1047,13 +1048,17 @@ public static partial class Gen5SpirvTranslator
         private uint _pageTableLength;
         private uint _pageTableLengthFunction;
 
+        private uint DevicePageCount() => _request.DeviceAddressPageCount is uint count
+            ? ULong(count)
+            : Widen(_module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0));
+
         private void InitializeDeviceAddressFallback()
         {
             if (_compactMemoryAccess && _pageTable != 0)
             {
                 _deviceFallbackPointer = Pair64(Load(_uintType, BlockWordPointer(_deviceAddressFallback, UInt(0))),
                     Load(_uintType, BlockWordPointer(_deviceAddressFallback, UInt(1))));
-                _pageTableLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0);
+                _pageTableLength = DevicePageCount();
                 _pageTableLengthFunction = _module.CurrentFunction;
             }
         }
@@ -1070,7 +1075,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint LoadFlattenedWord(uint slot)
         {
-            if (!_request.Bindings.UsesTableBlock)
+            if (_tableBlock == 0)
             {
                 return LoadBlockWord(_flattenedTable, slot);
             }
@@ -1098,13 +1103,13 @@ public static partial class Gen5SpirvTranslator
                 return LoadFlattenedWord(UInt(slot));
             }
 
-            return _request.Bindings.UsesTableBlock
+            return _tableBlock != 0
                 ? LoadTableWord(UInt(_request.Bindings.TableFlattenedDword + slot))
                 : Load(_uintType, BlockWordPointer(_flattenedTable, UInt(slot)));
         }
 
         private uint LoadReservedFlattenedWord(uint index) =>
-            _request.Bindings.UsesTableBlock
+            _tableBlock != 0
                 ? LoadTableWord(IAdd(UInt(_request.Bindings.TableFlattenedDword), index))
                 : Load(_uintType, BlockWordPointer(_flattenedTable, index));
 
@@ -1193,8 +1198,7 @@ public static partial class Gen5SpirvTranslator
 
             var masked = And64(address64, ULong(DeviceAddressMask));
             var pageIndex64 = _module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(DeviceAddressPageBits));
-            var tableLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0);
-            var inTable = ULessThan64(pageIndex64, Widen(tableLength));
+            var inTable = ULessThan64(pageIndex64, DevicePageCount());
             var pageIndex = Narrow(pageIndex64);
             Store(_deviceEntryScratch, ULong(0));
             EmitConditional(inTable, () =>
@@ -1238,15 +1242,16 @@ public static partial class Gen5SpirvTranslator
             var pageIndex64 = _module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(DeviceAddressPageBits));
             var tableLength = _pageTableLengthFunction != 0 && _module.CurrentFunction == _pageTableLengthFunction
                 ? _pageTableLength
-                : _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0);
-            var inTable = ULessThan64(pageIndex64, Widen(tableLength));
-            var pageIndex = Narrow(pageIndex64);
-            var entry = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0),
-                _module.AddInstruction(SpirvOp.Select, _uintType, inTable, pageIndex, UInt(0))));
-            var mapped = LogicalAnd(
-                LogicalAnd(inTable, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0))),
-                _module.AddInstruction(SpirvOp.INotEqual, _boolType, entry, ULong(0)));
-            var missing = LogicalAnd(inTable, LogicalNot(mapped));
+                : DevicePageCount();
+            var inTable = ULessThan64(pageIndex64, tableLength);
+            var pageIndex = _module.AddInstruction(SpirvOp.Select, _uintType, inTable, Narrow(pageIndex64), UInt(0));
+            var entry = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0), pageIndex));
+            var validPage = _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0));
+            var absent = _module.AddInstruction(SpirvOp.IEqual, _boolType, entry, ULong(0));
+            var mapped = LogicalAnd(validPage, LogicalNot(absent));
+            var missing = _request.TraceDeviceAddressFaults
+                ? LogicalAnd(inTable, LogicalNot(mapped))
+                : LogicalAnd(validPage, absent);
             if (reportFault != 0)
             {
                 missing = LogicalAnd(missing, reportFault);
@@ -1257,12 +1262,11 @@ public static partial class Gen5SpirvTranslator
                 // The invocation keeps its first and last missing pages and reports them when it ends (FlushDeviceAddressFault):
                 // an atomic at every load site made large shaders compile several times slower. The null page is never
                 // recorded: a pointer read as zero from a missing page would otherwise replace the page that is missing.
-                var recorded = LogicalAnd(missing, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)));
                 var first = Load(_uintType, _deviceAddressFirstFaultPage);
                 Store(_deviceAddressFirstFaultPage, _module.AddInstruction(SpirvOp.Select, _uintType,
-                    LogicalAnd(recorded, _module.AddInstruction(SpirvOp.IEqual, _boolType, first, UInt(uint.MaxValue))), pageIndex, first));
+                    LogicalAnd(missing, _module.AddInstruction(SpirvOp.IEqual, _boolType, first, UInt(uint.MaxValue))), pageIndex, first));
                 Store(_deviceAddressFaultPage,
-                    _module.AddInstruction(SpirvOp.Select, _uintType, recorded, pageIndex, Load(_uintType, _deviceAddressFaultPage)));
+                    _module.AddInstruction(SpirvOp.Select, _uintType, missing, pageIndex, Load(_uintType, _deviceAddressFaultPage)));
                 return (IAdd64(entry, And64(masked, ULong(DeviceAddressPageSize - 1))), mapped);
             }
 
@@ -2814,7 +2818,7 @@ public static partial class Gen5SpirvTranslator
             return IAdd(offset, UInt(elements[first].Element));
         }
 
-        private bool HasFlattenedTable => _flattenedTable != 0 || _request.Bindings is { UsesTableBlock: true, UsesFlattenedTable: true };
+        private bool HasFlattenedTable => _flattenedTable != 0 || (_tableBlock != 0 && _request.Bindings.UsesFlattenedTable);
 
         // Resolves the image an instruction reads through its class array, joined with
         // its sampler for sampling operations.

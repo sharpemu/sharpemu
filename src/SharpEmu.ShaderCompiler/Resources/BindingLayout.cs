@@ -386,6 +386,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters.
     public bool UsesMeshLocalDataPool { get; init; }
     public bool UsesTableBlock { get; init; }
+    public bool UsesTableAddress { get; init; }
     public bool UsesFlattenedTable { get; init; }
     public uint BufferCount { get; init; }
 
@@ -424,9 +425,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         block[TableFlattenedLengthDword] = length;
     }
 
-    public uint TableBlockDword => MemoryOffsetDword;
+    public uint TableBlockDword => UsesTableAddress ? TableAddressDword : MemoryOffsetDword;
 
-    public uint TableFlattenedDword => TableBlockHeaderDwords + BufferCount * TableBufferDwords;
+    public uint TableFlattenedDword => UsesTableAddress ? 0 : TableBlockHeaderDwords + BufferCount * TableBufferDwords;
 
     public uint BufferLengthsDword => MemoryOffsetDword + (UsesTableBlock ? 2u : (MemoryOffsetCount + 3) / 4);
 
@@ -463,7 +464,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // The samples each pixel of a quad keeps, a byte per pixel.
     public uint QuadCoverageDword => ObjectIdDword + (UsesObjectId ? 1u : 0u);
 
-    public uint ShaderDataDwordCount => QuadCoverageDword + (UsesQuadCoverage ? 1u : 0u);
+    public uint TableAddressDword => QuadCoverageDword + (UsesQuadCoverage ? 1u : 0u);
+    public uint ShaderDataDwordCount => TableAddressDword + (UsesTableAddress ? 3u : 0u);
 
     // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
     // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
@@ -743,10 +745,12 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesQuadCoverage = false,
         bool uniformShaderData = false,
         bool uniformFlattenedTable = false,
+        bool tableAddress = false,
         bool usesMeshLocalDataPool = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
+        tableAddress = tableAddress && flattened && !usesTableBlock && !uniformFlattenedTable;
         var shaderBaseDword = usesShaderBase ? (uint)userDataRegisters.Count : NoShaderBase;
         var memoryOffsetDword = (uint)userDataRegisters.Count + (usesShaderBase ? ShaderBaseDwordCount : 0);
         var memoryOffsetCount = usesTableBlock ? 0u : (uint)info.Buffers.Count;
@@ -763,7 +767,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (usesMeshLocalDataPool ? 1u : 0u) + (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u);
+            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u) + (tableAddress ? 3u : 0u);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -829,7 +833,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FaultBuffer, []));
         }
 
-        if (flattened && !usesTableBlock)
+        if (flattened && !usesTableBlock && !tableAddress)
         {
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FlattenedResourceTable, [], uniformFlattenedTable));
         }
@@ -886,6 +890,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             UsesDispatchThreadLimits = usesDispatchThreadLimits,
             UsesTessellationData = usesTessellationData,
             UsesTableBlock = usesTableBlock,
+            UsesTableAddress = tableAddress,
             UsesFlattenedTable = flattened,
             BufferCount = (uint)info.Buffers.Count,
             MipStatisticsCount = mipStatisticsCount,
@@ -919,6 +924,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         UsesDispatchThreadLimits == other.UsesDispatchThreadLimits &&
         UsesTessellationData == other.UsesTessellationData &&
         UsesTableBlock == other.UsesTableBlock &&
+        UsesTableAddress == other.UsesTableAddress &&
         UsesFlattenedTable == other.UsesFlattenedTable &&
         BufferCount == other.BufferCount &&
         MipStatisticsCount == other.MipStatisticsCount &&
@@ -977,7 +983,7 @@ public static class BindingLayoutValidator
         var expected = BindingLayout.Allocate(info, userDataRegisters, usesGlobalDataShare,
             usesFlattenedTable, usesShaderBase, layout.AllocationCursor,
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
-            layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
+            layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, tableAddress: layout.UsesTableAddress, usesBufferLengths: layout.UsesBufferLengths,
             usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId, usesQuadCoverage: layout.UsesQuadCoverage,
             usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
             usesMeshLocalDataPool: layout.UsesMeshLocalDataPool,

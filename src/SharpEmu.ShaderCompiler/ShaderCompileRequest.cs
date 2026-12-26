@@ -141,6 +141,9 @@ public sealed class ShaderCompileRequest
     public const int WrittenRangeDwordCount = 3;
     public bool TraceDeviceAddressFaults { get; init; }
 
+    // When the host binds a fixed page table, the shader need not query its length at each access.
+    public uint? DeviceAddressPageCount { get; init; }
+
     public ShaderCompileRequest(ShaderResourcePlan plan, SpecializedResourceInfo resources, BindingLayout bindings)
     {
         Program = plan.Graph.Program.Held();

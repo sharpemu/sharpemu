@@ -2343,7 +2343,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 _presenter.WriteMipStatisticsFields(shaderData, layout, info, snapshot.Images, snapshot.MipStatistics);
             }
 
-            if (layout.Find(DescriptorBindingKind.FlattenedResourceTable) is not null)
+            if (layout.UsesTableAddress)
+            {
+                var table = snapshot.FlattenedResourceTable;
+                if (table.Length == 0) throw SubmissionScheduler.Fatal($"Empty flattened table for program 0x{program.Hash:X16}.");
+                var address = UploadTableBlock(System.Runtime.InteropServices.MemoryMarshal.AsBytes<uint>(table), program);
+                shaderData[layout.TableAddressDword] = (uint)address;
+                shaderData[layout.TableAddressDword + 1] = (uint)(address >> 32);
+                shaderData[layout.TableAddressDword + 2] = (uint)table.Length;
+            }
+            else if (layout.Find(DescriptorBindingKind.FlattenedResourceTable) is not null)
             {
                 prepared.Descriptors.FlattenedTable = UploadDwords(snapshot.FlattenedResourceTable, "flattened resource table", program, byIdentity: true);
             }
