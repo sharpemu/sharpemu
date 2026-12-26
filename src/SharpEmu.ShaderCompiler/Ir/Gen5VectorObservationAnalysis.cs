@@ -168,6 +168,36 @@ public static class Gen5VectorObservationAnalysis
         return (live, observed);
     }
 
+    // Follow a rounding input back through at most one arithmetic operation under the same EXEC.
+    public static HashSet<uint> ReciprocalsFeedingRounding(Gen5ShaderProgram program)
+    {
+        var result = new HashSet<uint>();
+        VectorRegisterSet direct = default, scaled = default;
+        for (var index = program.Instructions.Count - 1; index >= 0; index--)
+        {
+            var instruction = program.Instructions[index];
+            var rounds = instruction.Opcode is "VCeilF32" or "VFloorF32" or "VRndneF32" or "VTruncF32" or
+                "VCvtI32F32" or "VCvtU32F32" or "VCvtRpiI32F32" or "VCvtFlrI32F32";
+            if (!rounds && direct.IsEmpty && scaled.IsEmpty) continue;
+            if (Gen5IrBranchResolver.Instance.IsBranch(instruction) || !TryDescribe(instruction, out var effect) ||
+                effect.Exec != ExecEffect.None)
+            {
+                direct = scaled = default;
+                continue;
+            }
+
+            var feeds = instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister } dst, ..] && direct.Contains(dst.Value);
+            if (instruction.Opcode == "VRcpF32" && (feeds || scaled.Contains(instruction.Destinations[0].Value)))
+                result.Add(instruction.Pc);
+            direct = direct.Except(effect.Writes);
+            scaled = scaled.Except(effect.Writes);
+            if (rounds) direct = direct.Union(effect.Reads);
+            else if (feeds && instruction.Opcode is "VMulF32" or "VAddF32" or "VSubF32" or "VSubrevF32")
+                scaled = scaled.Union(effect.Reads);
+        }
+        return result;
+    }
+
     public static bool PreservesUnreadVector(Gen5ShaderInstruction instruction, uint register) =>
         !Gen5IrBranchResolver.Instance.IsBranch(instruction) && TryDescribe(instruction, out var effect) &&
         effect.Exec == ExecEffect.None && !effect.Reads.Contains(register) && !effect.CrossReads.Contains(register) &&

@@ -188,6 +188,11 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         Check([Unary(12)], [new(0x3EFFFFFF, 0, 0, 0), new(0x3F000000, 0, 0, 1),
             new(0xBFC00000, 0, 0, uint.MaxValue), new(0x4B000001, 0, 0, 8388609)]);
 
+    [Fact]
+    public void ReciprocalProductKeepsTheCeilingAtTheTileBoundary() =>
+        // ceil(rcp(984) * 1968)
+        Check([Unary(42), 0x10000500, 0x7E004500], [new(0x44760000, 0x44F60000, 0, 0x40000000)]);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

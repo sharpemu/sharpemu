@@ -9,6 +9,8 @@ public static partial class Gen5SpirvTranslator
 {
     private sealed partial class CompilationContext
     {
+        private HashSet<uint>? _roundedReciprocals;
+
         private bool TryEmitVectorAlu(
             Gen5ShaderInstruction instruction,
             out string error)
@@ -607,22 +609,23 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 case "VRcpF32":
-                    result = EmitFloatResult(
-                        instruction,
-                        _module.AddInstruction(
-                            SpirvOp.FDiv,
-                            _floatType,
-                            Float(1),
-                            EmitFlushF32DenormToSignedZero(
-                                GetFloatSource(instruction, 0))));
-                    break;
-                // Inline: NVIDIA miscompiled a shader holding a real call (Demon's Souls half-wave culling compute).
-                // The fma Newton step keeps the reciprocal within the ~1 ulp the AMD integer division needs, which
-                // OpFDiv alone does not guarantee; inf/NaN/zero keep the division result.
                 case "VRcpIflagF32":
                 {
                     var x = GetFloatSource(instruction, 0);
+                    var refine = instruction.Opcode == "VRcpIflagF32";
+                    if (!refine)
+                    {
+                        x = EmitFlushF32DenormToSignedZero(x);
+                        _roundedReciprocals ??= Ir.Gen5VectorObservationAnalysis.ReciprocalsFeedingRounding(AnalysisProgram);
+                        refine = _roundedReciprocals.Contains(instruction.Pc);
+                    }
                     var r = _module.AddInstruction(SpirvOp.FDiv, _floatType, Float(1), x);
+                    // A one-ulp reciprocal error can move a product across an integer boundary.
+                    if (!refine)
+                    {
+                        result = EmitFloatResult(instruction, r);
+                        break;
+                    }
                     var negX = _module.AddInstruction(SpirvOp.FNegate, _floatType, x);
                     var e = Ext(50, _floatType, negX, r, Float(1));
                     var r1 = Ext(50, _floatType, r, e, r);
