@@ -679,6 +679,51 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     }
 
     [Fact]
+    public void AFlipFollowsTheWriteHeldBehindAnotherQueuesLabel()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var memory = stream.Presenter.Harness;
+        var label = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var host = stream.Host;
+        ulong atInterrupt = 0;
+        stream.Interrupt = () => atInterrupt = BitConverter.ToUInt64(memory.Read(label, 8));
+        Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, true, out var request));
+        stream.Presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(stream.Presenter, record: _ => host.EmitGlobalBarrier());
+            cutter.BindToPresenter();
+            try
+            {
+                cutter.AsProducer(() =>
+                {
+                    Assert.True(host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                });
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, label + 4, [9, 0, 0, 0])));
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.AsProducer(() =>
+                {
+                    host.PrepareRecordedGpuFlip(0, stream.Handle, 0, request, 0, 5);
+                    Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.FlipWithInterruptWriteBack32, 1,
+                        label + 8, 11, 3, FlipIndex: 0, FlipRequestId: request)));
+                });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                Assert.Equal(0UL, BitConverter.ToUInt64(memory.Read(label, 8)));
+                cutter.Run();
+                memory.Scheduler.Finish();
+                memory.Scheduler.WaitForAllPriorityOperations();
+            }
+            finally { stream.Presenter.SetField("_commandThread", null!); }
+        });
+        Assert.Equal(request, surface.Dequeue());
+        Assert.Equal((9UL << 32) | 7, atInterrupt);
+        VideoOutExports.MarkFlipPresented(request);
+    }
+
+    [Fact]
     public void ParserPassesARecordedFlipWhileALabelIsOpen()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;

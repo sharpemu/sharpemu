@@ -2110,7 +2110,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var address = store.Address;
             var size = (ulong)store.Length;
-            var backed = _buffers.TryFind(address, size, out var buffer, out _);
+            // A held store participates in hazard checks but only its publication may write the bytes.
+            var backed = _buffers.TryFind(address, size, out var buffer, out _) && store.Action is null;
             if (backed)
             {
                 RecordSliceStoreUpdate(buffer, address, store.Data.AsSpan(0, store.Length));

@@ -17,8 +17,11 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed unsafe partial class RenderHostDeviceTests
 {
-    [Fact]
-    public void OcclusionDumpsInsideASliceCountOnlyTheDrawsBeforeThem()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void OcclusionDumpsInsideASliceCountOnlyTheDrawsBeforeThem(bool held, bool overwriteVertices)
     {
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
         using var fatal = new FatalScope();
@@ -54,6 +57,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                     else translation.RunDeferred(item);
                 });
                 cutter.BindToPresenter();
+                if (held) cutter.AsProducer(() =>
+                {
+                    Assert.True(host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, samples + 64, 7, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, samples + 64, 4, out var forwarded, out var value));
+                    Assert.Equal((true, 7UL), (forwarded, value));
+                });
                 var draw = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
                 for (var index = 0; index < 4; index++)
                 {
@@ -61,6 +70,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                     cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(draw, sink.Draw)!);
                     var address = samples + (ulong)index * 8;
                     cutter.AsProducer(() => Assert.True(host.DumpOcclusionCounter(0, address, 1, 16)));
+                    if (held && index == 1)
+                    {
+                        for (var i = 0; i < 6; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                        cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, overwriteVertices ? vertices : vertices + 1024,
+                            overwriteVertices ? new byte[24] : [9, 0, 0, 0])));
+                    }
                 }
 
                 for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
@@ -71,7 +86,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     var workers = presenter.GetField<object?>("_workers") is not null;
                     if (workers) Assert.True(Assert.Single(slices).Done.Wait(TimeSpan.FromSeconds(10)));
                     cutter.Run();
-                    Assert.Equal(workers ? 0 : 8, inline);
+                    if (!overwriteVertices) Assert.Equal(workers ? 0 : held ? 14 : 8, inline);
                     harness.Scheduler.Finish();
                     harness.Scheduler.WaitForAllPriorityOperations();
                     harness.Scheduler.RunCompletedOperations();
@@ -80,7 +95,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             });
             var counts = harness.Read(samples, 32);
             for (var index = 0; index < 4; index++)
-                Assert.Equal((1UL << 63) | ((ulong)(index + 1) * Size * Size), BitConverter.ToUInt64(counts, index * 8));
+                Assert.Equal((1UL << 63) | ((ulong)Math.Min(index + 1, overwriteVertices ? 2 : 4) * Size * Size), BitConverter.ToUInt64(counts, index * 8));
+            if (held && !overwriteVertices) Assert.Equal(9, harness.Read(vertices + 1024, 1)[0]);
         }
         finally { GuestGpuMemoryHook.Attach(null); }
         harness.Shutdown();

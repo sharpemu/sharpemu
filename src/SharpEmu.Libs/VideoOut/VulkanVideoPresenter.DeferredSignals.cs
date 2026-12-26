@@ -246,7 +246,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (OnCommandThread)
                 {
                     entry.Sequence = _commandThread!.NextSequence;
-                    _commandThread.Post(() => RecordDeferredWrite(entry, payload));
+                    _commandThread.PostHeldWrite(entry, () => RecordDeferredWrite(entry, payload));
                 }
                 else RecordDeferredWrite(entry, payload);
             }

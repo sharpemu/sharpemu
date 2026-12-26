@@ -365,8 +365,10 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         });
     }
 
-    [Fact]
-    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores(bool held)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var fatal = new FatalScope();
@@ -387,6 +389,15 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.BindToPresenter();
             var enabled = presenter.GetField<object?>("_workers") is not null;
             var type = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!;
+            if (held)
+            {
+                cutter.AsProducer(() =>
+                {
+                    Assert.True(host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, label + 16, 7, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, label + 16, 4, out _, out _));
+                });
+                cutter.Run();
+            }
             cutter.Write(label, 1);
             cutter.Call(() =>
             {
@@ -396,9 +407,20 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 3 })!);
             cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             // This store lands with the group: the writes in front of it are released then, those behind it are still pending.
-            cutter.Write(label + 8, 3);
+            if (held)
+            {
+                cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, label + 8, [3])));
+                presenter.Harness.Scheduler.Finish();
+                Assert.Equal(7, presenter.Harness.Read(label + 16, 1)[0]);
+                Assert.Equal(0, presenter.Harness.Read(label + 8, 1)[0]);
+            }
+            else cutter.Write(label + 8, 3);
             var released = 0L;
-            cutter.InSlice(() => released = translation.PendingWrites!.Released);
+            cutter.InSlice(() =>
+            {
+                Assert.Equal(3, presenter.Harness.Read(label + 8, 1)[0]);
+                released = translation.PendingWrites!.Released;
+            });
             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 7 })!);
             cutter.Call(() =>
             {

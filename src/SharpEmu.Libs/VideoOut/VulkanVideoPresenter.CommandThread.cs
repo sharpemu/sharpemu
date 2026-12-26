@@ -365,6 +365,17 @@ internal static partial class VulkanVideoPresenter
             Enqueue(new Item { Kind = Kind.Call, Action = action, Label = caller });
         }
 
+        public void PostHeldWrite(PendingGuestPublications.Entry entry, Action action, [CallerMemberName] string caller = "")
+        {
+            Presenter.NotePost(caller);
+            Enqueue(new Item
+            {
+                Kind = Kind.Write, Address = entry.Address, Length = (int)entry.Size, Action = action, Label = caller,
+                Graphics = _presenter._translation?.PostingGraphics == true,
+                OrderPoint = Volatile.Read(ref _orderPoints),
+            });
+        }
+
         // Only the producer touches this slot. A submission that blocks before posting
         // any work must not interrupt rendering for the preceding queue.
         private Item? _pendingContext;
@@ -2031,6 +2042,7 @@ internal static partial class VulkanVideoPresenter
                     case Kind.Direct:
                         _runDeferred(item.Work!);
                         break;
+                    case Kind.Write when item.Action is not null:
                     case Kind.Call:
                         _presenter.NoteObservation();
                         item.Action!();
