@@ -79,7 +79,7 @@ public static partial class AgcExports
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
 
-            var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
+            var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) { Commands = commandBytes } : null;
             var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
             var snapshots = CaptureOrDeferSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes.AsSpan(0, commandLength), commandBytes, block);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
@@ -95,7 +95,7 @@ public static partial class AgcExports
                 commandAddress,
                 dwordCount,
                 ++gpuState.SubmissionSequence,
-                new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = true, TableBlock = block }))
+                new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = block is null, TableBlock = block }))
             {
                 block?.Dispose();
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
@@ -447,7 +447,7 @@ public static partial class AgcExports
         for (var offset = 0; offset < words.Length;)
         {
             var header = words[offset];
-            if (header == PacketHeader.FillerHeader) { offset++; continue; }
+            if (PacketHeader.PacketType(header) == 2) { offset++; continue; }
             var length = (int)PacketHeader.Length(header);
             if (PacketHeader.PacketType(header) != 3 || length > words.Length - offset) break;
             var opcode = PacketHeader.Opcode(header);
@@ -465,6 +465,7 @@ public static partial class AgcExports
                             block.Commit(offset, size);
                             remainingBytes -= size;
                         }
+                        else block.OtherPackets.Add(offset);
                         offset += length;
                         continue;
                     }
@@ -502,6 +503,9 @@ public static partial class AgcExports
                     }
                 }
             }
+
+            if (block is not null && (opcode is ItSetShRegIndirect or ItSetUconfigRegIndirect or ItIndirectBuffer or ItDrawIndex2 or ItDrawIndexAuto ||
+                opcode == ItNop && PacketHeader.CustomCode(header) is RShRegsIndirect or RUcRegsIndirect)) block.OtherPackets.Add(offset);
             offset += length;
         }
         if (tables is null && matches != 0)

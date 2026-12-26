@@ -634,6 +634,7 @@ public sealed class CommandStreamQueue
                 // An output failure must not prevent queue failure or replace the original exception.
             }
 
+            submission!.ReleaseCommandBytes();
             Fail();
             throw;
         }
@@ -849,6 +850,7 @@ public sealed class CommandStreamQueue
                     _submissionCount -= queue.Count;
                     foreach (var dropped in queue)
                     {
+                        dropped.ReleaseCommandBytes();
                         if (dropped.Kind == CommandSubmissionKind.FrameBoundary)
                         {
                             _pendingBoundaries--;
@@ -1058,6 +1060,7 @@ public sealed class CommandStreamQueue
     {
         foreach (var queue in _queues)
         {
+            foreach (var dropped in queue) dropped.ReleaseCommandBytes();
             queue.Clear();
         }
 

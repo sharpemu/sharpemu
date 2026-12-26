@@ -81,6 +81,41 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(9u, queue.GetInterpreter(0).InstanceCount);
     }
 
+    // The prepass can still read the capture of a submission that the queue drops. The queue has given its own share back by then.
+    [Theory]
+    [InlineData("discarded")]
+    [InlineData("cancelled")]
+    [InlineData("failed")]
+    public void ADroppedSubmissionGivesItsCaptureBack(string way)
+    {
+        var (host, queue) = NewQueue();
+        var words = WaitEqual(Label, 1);
+        var bytes = new byte[words.Length * sizeof(uint)];
+        Buffer.BlockCopy(words, 0, bytes, 0, bytes.Length);
+        host.WriteWords(Graphics, words);
+        host.WriteDword(Label, 0);
+        var capture = new SubmittedTableBlock(Graphics, bytes.Length);
+        capture.Reserve(8).Fill(1);
+        capture.Commit(0, 8);
+        capture.AddUser();
+        queue.EnqueueGraphics(Graphics, (uint)words.Length, 1, new SubmittedCommandBuffer(bytes, null) { TableBlock = capture });
+        if (way == "failed")
+        {
+            host.PendingCommands.Enqueue(static () => throw new CommandStreamFatalException("The command stream host failed."));
+            Assert.Throws<CommandStreamFatalException>(() => queue.ProcessOne());
+        }
+        else if (way == "cancelled")
+        {
+            queue.StopAccepting();
+            Assert.Equal(IdleOutcome.Cancelled, queue.DrainForShutdown(cancelBlockedOnNoProgress: true));
+        }
+        else queue.DiscardAll();
+
+        Assert.Equal(8, capture.Find(Graphics).Length);
+        capture.Dispose();
+        Assert.True(capture.Find(Graphics).IsEmpty);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

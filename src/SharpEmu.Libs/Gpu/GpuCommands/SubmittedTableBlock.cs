@@ -6,14 +6,24 @@ using System.Buffers.Binary;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
-// One immutable capture per submitted buffer. The directory
+// One immutable capture per submitted buffer, with its commands. The directory
 // has a byte offset per command dword, then each table has a length and its original bytes.
 // Only the submitting thread appends. Never put the storage in the previous-submission memo.
+// The command stream reads it, and the geometry prepass at its own pace. The last of them returns the storage.
 internal sealed class SubmittedTableBlock(ulong address, int commandBytes) : IDisposable
 {
     private readonly int _commandBytes = commandBytes;
     private byte[]? _storage;
     private int _end = commandBytes;
+    private int _users = 1;
+
+    // From the pool, or none.
+    internal byte[]? Commands { get; init; }
+
+    // The words of the packets that lead the prepass out of this capture.
+    internal List<int> OtherPackets { get; } = [];
+
+    internal void AddUser() => Interlocked.Increment(ref _users);
 
     internal Span<byte> Reserve(int length)
     {
@@ -54,7 +64,9 @@ internal sealed class SubmittedTableBlock(ulong address, int commandBytes) : IDi
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref _storage, null) is { } storage)
-            ArrayPool<byte>.Shared.Return(storage);
+        if (Interlocked.Decrement(ref _users) != 0) return;
+        if (_storage is not null) ArrayPool<byte>.Shared.Return(_storage);
+        if (Commands is not null) ArrayPool<byte>.Shared.Return(Commands);
+        _storage = null;
     }
 }
