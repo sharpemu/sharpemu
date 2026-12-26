@@ -22,7 +22,7 @@ public static partial class DispatchBufferFootprint
     {
         spans = [];
         if (program.IsFusedProgram || program.FunctionBufferAccesses.Count != 0 ||
-            dispatch.GroupsX == 0 || dispatch.GroupsX > 256 || dispatch.GroupsY != 1 || dispatch.GroupsZ != 1 ||
+            dispatch.GroupsX == 0 || dispatch.GroupsX > 2048 || dispatch.GroupsY != 1 || dispatch.GroupsZ != 1 ||
             dispatch.ThreadsX == 0 || dispatch.ThreadsX > 1024 || dispatch.ThreadsY != 1 || dispatch.ThreadsZ != 1 ||
             dispatch.WaveSize is not (32 or 64) || dispatch.ThreadIdCount != 1 ||
             dispatch.Registers.ThreadGroupSizeRegister.HasValue || userDataBase + (ulong)userData.Count > 106 ||
@@ -59,7 +59,7 @@ public static partial class DispatchBufferFootprint
                 while (true)
                 {
                     // Groups have independent state. Bound each group and the entire background job separately.
-                    if (++steps > 1_048_576 || ++groupSteps > 256_000) return false;
+                    if (++steps > 4_194_304 || ++groupSteps > 256_000) return false;
                     if (visited.Count > 4096) return false;
                     if (!instructions.TryGetValue(state.Pc, out var instruction)) return false;
                     var next = instruction.Pc + (uint)instruction.Words.Count * 4;
@@ -323,8 +323,9 @@ public static partial class DispatchBufferFootprint
         {
             if (left < Math.ScaleB(1, -126) || left > Math.ScaleB(1, 126)) return false;
             exact = 1d / left;
-            // Vulkan OpFDiv permits 2.5 ULP. Eight adjacent representations also cover a binade boundary.
-            radius = 8;
+            // The guest's reciprocal is off by one representation at most, and integer divisions rely on it: with a host that is
+            // less exact the quotient itself is wrong.
+            radius = 1;
         }
         else
         {
@@ -332,7 +333,7 @@ public static partial class DispatchBufferFootprint
             var right = BitConverter.UInt32BitsToSingle(b.Min);
             if (!float.IsNormal(right) || right <= 0) return false;
             exact = (double)left * right;
-            radius = 1; // Both directed and nearest rounding of the exact 48-bit product.
+            radius = 0; // The exact 48-bit product, rounded to nearest.
         }
         var center = BitConverter.SingleToUInt32Bits((float)exact);
         if (center < 0x00800000 + radius || center >= 0x7F800000 - radius) return false;

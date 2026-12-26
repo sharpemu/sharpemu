@@ -317,6 +317,25 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(404ul, spans[16].Size);
     }
 
+    // The threads of a group store at group / 8 * 8, divided as compilers expand it.
+    [Fact]
+    public void AnIntegerDivisionBoundsTheBufferOfManyGroups()
+    {
+        var program = Program(Vop1(0, "VCvtF32U32", 1, Gen5Operand.Scalar(4)),
+            Vop1(4, "VRcpIflagF32", 1, Gen5Operand.Vector(1)),
+            Vop2(8, "VMulF32", 1, Gen5Operand.Vector(1), Operand(0x4F7FFFFE)),
+            Vop1(12, "VCvtU32F32", 1, Gen5Operand.Vector(1)), ReadFirstLane(16, 8, 1),
+            Sop2(20, "SMulI32", 9, Gen5Operand.Scalar(5), Gen5Operand.Scalar(8)),
+            Sop2(24, "SMulHiU32", 9, Gen5Operand.Scalar(8), Gen5Operand.Scalar(9)),
+            Sop2(28, "SAddU32", 8, Gen5Operand.Scalar(8), Gen5Operand.Scalar(9)),
+            Sop2(32, "SMulHiU32", 8, Gen5Operand.Scalar(8), Gen5Operand.Scalar(6)),
+            Vop3(36, "VLshlAddU32", 1, Gen5Operand.Scalar(8), Operand(3), Gen5Operand.Vector(0)),
+            BufferAccess(44, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 1), EndProgram(52));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 100, 0x16204, 8, unchecked((uint)-8)], 0,
+            Dispatch with { GroupsX = 1024, Registers = new(6, null, null, null) }, new HashSet<uint> { 44 }, out var spans));
+        Assert.Equal(4096ul, spans[44].Size);
+    }
+
     [Fact]
     public void ReciprocalRoundingAlternativesSurviveIntegerConversion()
     {
