@@ -52,6 +52,23 @@ public sealed unsafe class DirectTableTests
         Assert.Equal(sampled, Source(snapshot.Buffers.Length).AsSpan().ContainsAnyExcept(0u));
     }
 
+    // Nothing is mapped at the first page: a null table reads as zero there. Behind it, a zero base can name a mapped word.
+    [Theory]
+    [InlineData(ShaderStage.Compute, 0x3FF0, true)]
+    [InlineData(ShaderStage.Pixel, 0x4000, false)]
+    public void ATableAtZeroIsEmptyOnlyInTheFirstPage(ShaderStage stage, int offset, bool known)
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 4, 4, offset), BufferLoad(8, 4), EndProgram(16)), stage: stage);
+        var table = DirectTable.Create(plan, out _)!;
+        var memory = new PinnedMemory(null, 0);
+        fixed (uint* data = new uint[2], words = Enumerable.Repeat(1u, table.WordCount).ToArray())
+        fixed (ulong* registers = new ulong[ushort.MaxValue + 1])
+        {
+            Assert.Equal(known, table.TryEvaluate(ref memory, data, 2, 0, words, registers));
+            if (known) Assert.Equal(0u, words[0]);
+        }
+    }
+
     private readonly struct PinnedMemory(byte* start, uint size) : IDirectTableMemory
     {
         public byte* Resolve(ulong address, uint bytes) => address >= MemoryBase && address - MemoryBase + bytes <= size ? start + (address - MemoryBase) : null;

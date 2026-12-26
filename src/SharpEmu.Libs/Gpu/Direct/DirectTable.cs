@@ -95,6 +95,8 @@ internal sealed unsafe class DirectTable
     private const int MaximumGap = 512;
     internal const int MaximumGroupBytes = 4096;
     private const ulong GuardMargin = 256;
+    // The guest cannot map its first page: there a null table reads as zero.
+    private const ulong UnmappedBytes = 0x4000;
 
     private readonly Group[] _groups;
     private readonly Copy[] _copies;
@@ -403,14 +405,6 @@ internal sealed unsafe class DirectTable
         var high = registers[group->High];
         var pointer = ((high << 32) | (uint)registers[group->Low]) & PointerMask;
         if (group->Origin != 0) registers[group->Origin] = 0;
-        if (pointer == 0)
-        {
-            // A zero base with a nonzero offset can still name a mapped word.
-            if (Compute && (!group->Buffer || (uint)registers[group->Records] != 0)) return false;
-            Clear(group, copies, loads, output, registers);
-            return true;
-        }
-
         ulong address;
         if (group->Buffer)
         {
@@ -438,6 +432,12 @@ internal sealed unsafe class DirectTable
         }
 
         if (address > AddressMask - (uint)group->Bytes) return false;
+        if (pointer == 0 && address + (uint)group->Bytes <= UnmappedBytes)
+        {
+            Clear(group, copies, loads, output, registers);
+            return true;
+        }
+
         var source = memory.Resolve(address, (uint)group->Bytes);
         if (source == null) return false;
         if (group->Origin != 0) registers[group->Origin] = address;
