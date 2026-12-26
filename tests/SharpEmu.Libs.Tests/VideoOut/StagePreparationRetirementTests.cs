@@ -69,6 +69,7 @@ public sealed class StagePreparationRetirementTests
         Capture();
         var memo = Get(set, "Last");
         var outstanding = ((Array)Get(memo, "Textures")).GetValue(0)!;
+        Assert.Same(Get(texture, "RequestSource"), Get(outstanding, "RequestSource"));
         Assert.True((bool)Call(worker, "IsFreshStagePreparation", memo)!);
         Call(memo, "Invalidate");
 

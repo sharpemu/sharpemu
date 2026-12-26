@@ -1039,7 +1039,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         presenter.RenderHost.EndRendering();
     }
 
-    private static object GetFieldValue(object target, string name) => target.GetType().GetField(name, InstanceMembers)!.GetValue(target)!;
+    private static object GetFieldValue(object target, string name) =>
+        (target.GetType().GetField(name, InstanceMembers)?.GetValue(target) ?? target.GetType().GetProperty(name, InstanceMembers)?.GetValue(target))!;
 
     private static ImageRequest RequestOf(object target) => target.GetType().GetField("Request", InstanceMembers) is { } field
         ? (ImageRequest)field.GetValue(target)!

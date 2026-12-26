@@ -2660,7 +2660,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    if (binding.IsStorage)
+                    if (binding.IsStorage && view.LevelCount != 1)
                     {
                         binding.ReplaceRequest(binding.Request with { View = view with { LevelCount = 1 } });
                     }
