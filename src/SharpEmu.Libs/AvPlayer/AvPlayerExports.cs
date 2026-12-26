@@ -585,7 +585,7 @@ public static class AvPlayerExports
             $"file_size=0x{Players[handle].FileSizeCallback:X16} " +
             $"video_buffers={Players[handle].GuestBuffers.Length}");
         ctx[CpuRegister.Rax] = handle;
-        return unchecked((int)handle);
+        return 0;
     }
 
     [SysAbiExport(
