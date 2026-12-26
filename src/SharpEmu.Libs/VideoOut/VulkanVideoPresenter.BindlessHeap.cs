@@ -202,8 +202,7 @@ internal static unsafe partial class VulkanVideoPresenter
             DescriptorBindingFlags.UpdateAfterBindBit | DescriptorBindingFlags.PartiallyBoundBit |
             DescriptorBindingFlags.UpdateUnusedWhilePendingBit;
 
-        // The entries of a large view are looked at again after this many submission ticks, once a frame at most: ScanWrittenRecords
-        // finds the rewritten records, and an image is touched once a frame.
+        // Every this many submission ticks idle views are released and the images of call records kept in use (RevalidateHeapEntries).
         private const ulong HeapRevalidationTicks = 16;
 
         // Set 1 exists on every device that supports it: programs linked with run-time call records read their records
@@ -539,6 +538,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public (long Dirtied, long Stores) Clean = (-1, 0);
             // Scans in a row that found records rewritten.
             public int Rewritten = RewrittenScans;
+            // The table could not be read as a whole since, so the elements can hold newer words than these.
+            public bool Partial;
         }
 
         // Scanning a smaller table costs less than keeping its pages clean.
@@ -571,16 +572,14 @@ internal static unsafe partial class VulkanVideoPresenter
             public readonly List<HeapEntry> Order = [];
             public HeapEntry[]? Snapshot;
             public uint[]? Records;
+            // When the entries last held the words of their records.
             public ulong ValidatedTick;
-            public long ValidatedEpoch = -1;
-            // The image cache's collection tick when a revalidation last touched the view's images.
-            public ulong TouchedCollection = ulong.MaxValue;
+            public long ValidatedEpoch;
+            // The image cache's collection tick when the view was last read.
+            public ulong ReadCollection;
+            // The entries made at an epoch from the words their records held right then, which can be ahead of the commands.
+            public readonly List<(HeapEntry Entry, long Epoch)> Added = [];
         }
-
-        // Whether RevalidateHeapEntry touches an entry's image in the image cache's recency (TouchImage). The cache keeps
-        // recency per collection tick (one a frame) and residency per frame, so a view revalidated several times in one
-        // collection tick touches its images at the first pass only.
-        private bool _heapRevalidationTouches = true;
 
         private readonly Dictionary<BindlessHeapViewTable.Region, HeapRegionEntries> _heapRegionEntries = new(ReferenceEqualityComparer.Instance);
         private ulong _heapRevalidatedTick;
@@ -912,11 +911,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A small view the guest rewrote while such commands still read its run gets another run for this command
                 // (Fork); the old run keeps its textures for them.
                 if (region is { ReadByPending: true } && !moved && region.View.Records <= EagerHeapRecords &&
-                    _heapRegionEntries.TryGetValue(region, out entries) && entries.ValidatedTick != tick)
+                    _heapRegionEntries.TryGetValue(region, out entries) && entries.ValidatedTick != tick && entries.ValidatedEpoch != _heapMemoryEpoch)
                 {
                     if (!HeapRegionChanged(entries))
                     {
-                        entries.ValidatedTick = tick;
+                        (entries.ValidatedTick, entries.ValidatedEpoch) = (tick, _heapMemoryEpoch);
                     }
                     else if (table.Fork(region, tick, completed, _heapRegionReleased!, out _, frame) is { } fork)
                     {
@@ -927,15 +926,17 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
-                // The records the run reaches, for the stream writes that change them (after a fork: the new run's).
-                if (region is not null && (moved || heap.Records > region.StreamWriteRecords))
+                // The records the run reaches, for the stream writes that change them (after a fork: the new run's). A shader can have asked for
+                // more than the V# names.
+                var reached = region is null || heap.PointeeOffset is not null ? heap : heap with { Records = Math.Max(heap.Records, region.View.Records) };
+                if (region is not null && (moved || reached.Records > region.StreamWriteRecords))
                 {
                     if (moved)
                     {
                         InvalidateHeapSpans();
                         region.StreamWriteRecords = 0;
                     }
-                    region.StreamWriteRecords = Math.Max(region.StreamWriteRecords, NoteHeapSpan(heap));
+                    region.StreamWriteRecords = Math.Max(region.StreamWriteRecords, NoteHeapSpan(reached));
                 }
 
                 var view = region?.View.ForAccess(heap) ?? HeapView.None;
@@ -962,26 +963,32 @@ internal static unsafe partial class VulkanVideoPresenter
                     // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
                     // now: the records that are the same textures at the new address keep their elements.
                     // A sampler view has no frame scan: its held records are compared at each new epoch instead.
-                    var small = region.View.Records <= EagerHeapRecords;
-                    if ((entries is not null || _heapRegionEntries.TryGetValue(region, out entries)) &&
-                        (moved || (tick - entries.ValidatedTick >= (small ? 1 : HeapRevalidationTicks) &&
-                             (small || entries.TouchedCollection != _imageCache.CollectionTick)) ||
-                         (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch)))
+                    // The scan reads first. What the guest writes until the elements are compared differs from its words at the next scan.
+                    var unknown = !heap.Sampler && ScanWrittenRecords(region, frame);
+                    if (entries is not null || _heapRegionEntries.TryGetValue(region, out entries))
                     {
-                        RevalidateHeapRegion(region, entries);
-                    }
-                }
+                        if (moved || unknown || (heap.Sampler && entries.ValidatedEpoch != _heapMemoryEpoch))
+                        {
+                            RevalidateHeapRegion(region, entries);
+                        }
+                        else
+                        {
+                            CompareAddedHeapEntries(entries);
+                        }
 
-                if (region is not null && !heap.Sampler)
-                {
-                    ScanWrittenRecords(region, frame);
+                        if (!heap.Sampler && entries.ReadCollection != _imageCache.CollectionTick)
+                        {
+                            KeepHeapImages(entries, _imageCache.CollectionTick);
+                        }
+                    }
                 }
             }
         }
 
         // Compares the view's records with the words this scan last saw (once a frame) and resolves each record whose T#
-        // changed through the image class of its own type. A new or moved view's existing records are its baseline.
-        private void ScanWrittenRecords(BindlessHeapViewTable.Region region, long frame)
+        // changed through the image class of its own type. A new or moved view's existing records are its baseline. True when the elements
+        // can hold other words than the scan had, so that they have to be compared themselves.
+        private bool ScanWrittenRecords(BindlessHeapViewTable.Region region, long frame)
         {
             var scans = _heapRecordScans ??= new Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>(ReferenceEqualityComparer.Instance);
             if (!scans.TryGetValue(region, out var scan))
@@ -996,7 +1003,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var attempt = (frame, _heapMemoryEpoch, heap, view);
             if (scan.LastAttempt == attempt)
             {
-                return;
+                return false;
             }
 
             var rescan = scan.LastAttempt is { } previous && previous.Frame == frame && previous.Heap == heap && previous.View == view;
@@ -1005,7 +1012,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var records = (int)view.Records;
             if (records == 0 || size == 0)
             {
-                return;
+                return false;
             }
 
             var bytes = records * size;
@@ -1018,7 +1025,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (scan.Heap == heap && scan.View == view && scan.Clean.Stores == _heapTableStores &&
                     _bufferCache.HistoryTracker.IsUnchangedSince(start, reach, scan.Clean.Dirtied))
                 {
-                    return;
+                    return false;
                 }
 
                 // Bound as a buffer, the table has clean pages until the next store into them. A new table, or one that changes
@@ -1078,7 +1085,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (!HeapMemory.TryRead(view.DescriptorAddress(heap, 0), next))
                 {
-                    return;
+                    // Some of its records cannot be read: each is read on its own, of a large view once a frame.
+                    scan.Partial = true;
+                    return !rescan || records <= EagerHeapRecords;
                 }
             }
             else
@@ -1099,10 +1108,13 @@ internal static unsafe partial class VulkanVideoPresenter
             // of thousands of textures does not create an image for each. A single record's index is known, so it still
             // counts as written. A view that grew or shrank compares the records it shares, and the records it gained
             // count as written (a texture heap grows as the guest streams textures in).
+            var unknown = scan.Partial;
+            scan.Partial = false;
             if (scan.Words.Length == 0 || scan.Heap.Base != heap.Base || scan.View.Stride != view.Stride ||
                 scan.View.FieldOffset != view.FieldOffset || scan.Heap.DescriptorBytes != heap.DescriptorBytes)
             {
                 scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
+                unknown = true;
             }
             else if (scan.Words.Length != bytes)
             {
@@ -1130,7 +1142,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (changed == records)
             {
                 scan.Rewritten = 0;
-                return;
+                return unknown;
             }
 
             scan.Rewritten++;
@@ -1159,6 +1171,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 now.CopyTo(before);
                 ResolveWrittenRecord(region, (uint)record, words);
             }
+
+            return unknown;
         }
 
         private void ResolveWrittenRecord(BindlessHeapViewTable.Region region, uint record, ReadOnlySpan<uint> words)
@@ -1331,7 +1345,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapEntries[(slot, index)] = entry;
             if (!_heapRegionEntries.TryGetValue(region, out var entries))
             {
-                entries = new HeapRegionEntries { ValidatedTick = _scheduler.CurrentTick };
+                entries = new HeapRegionEntries
+                {
+                    ValidatedTick = _scheduler.CurrentTick, ValidatedEpoch = _heapMemoryEpoch, ReadCollection = _imageCache.CollectionTick,
+                };
                 _heapRegionEntries.Add(region, entries);
             }
 
@@ -1345,6 +1362,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entries.Order.Insert(position, entry);
             entries.Snapshot = null;
             entries.Records = null;
+            if (words is null) entries.Added.Add((entry, _heapMemoryEpoch));
             entry.Words = words ?? ReadHeapRecord(entry);
             ResolveHeapEntry(entry);
         }
@@ -1646,7 +1664,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // True when the entry's words changed and it was resolved again.
         private bool RevalidateHeapEntry(HeapEntry entry, scoped ReadOnlySpan<uint> words)
         {
-            if (_heapRevalidationTouches && entry.Image is { } image)
+            if (entry.Image is { } image)
             {
                 _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
             }
@@ -1694,35 +1712,60 @@ internal static unsafe partial class VulkanVideoPresenter
         // The entries of one view, in record order, compared with words read in runs (HeapRecordRunEnd).
         private void RevalidateHeapRegion(BindlessHeapViewTable.Region region, HeapRegionEntries entries)
         {
-            entries.ValidatedTick = _scheduler.CurrentTick;
-            entries.ValidatedEpoch = _heapMemoryEpoch;
-            var collection = _imageCache.CollectionTick;
-            var touches = entries.TouchedCollection != collection;
-            entries.TouchedCollection = collection;
+            (entries.ValidatedTick, entries.ValidatedEpoch) = (_scheduler.CurrentTick, _heapMemoryEpoch);
+            entries.Added.Clear();
             // The arrays are replaced, never changed, when the entries change: a nested preparation leaves these intact.
             var order = entries.Snapshot ??= [.. entries.Order];
             var records = entries.Records ??= Array.ConvertAll(order, entry => entry.Index - region.View.First);
             Span<uint> scratch = stackalloc uint[8];
-            _heapRevalidationTouches = touches;
-            try
+            // The records of a pointer view hold where each descriptor is, so each is read on its own.
+            if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
             {
-                // The records of a pointer view hold where each descriptor is, so each is read on its own.
-                if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
-                {
-                    var visitor = new HeapRunVisitor(this, order, region);
-                    VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
-                    return;
-                }
+                var visitor = new HeapRunVisitor(this, order, region);
+                VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+                return;
+            }
 
-                foreach (var entry in order)
+            foreach (var entry in order)
+            {
+                RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+            }
+        }
+
+        // Once a frame: the images of a view that is read stay in use, and a T# without an image is looked at again. The records are the
+        // scan's (ScanWrittenRecords).
+        private void KeepHeapImages(HeapRegionEntries entries, ulong collection)
+        {
+            // A view the frame before did not read touches them all.
+            var turns = entries.ReadCollection + 1 == collection ? GuestImageCache.HeapTouchTurns : 1;
+            entries.ReadCollection = collection;
+            foreach (var entry in entries.Snapshot ??= [.. entries.Order])
+            {
+                if (entry.Image is not { } image)
                 {
-                    RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                    if (!entry.Resolved) RevalidateHeapEntry(entry, entry.Words);
+                }
+                else if ((entry.Index + collection) % turns == 0)
+                {
+                    _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
                 }
             }
-            finally
+        }
+
+        // The scan compares a record with what it read last, and the words of a new entry can differ from both.
+        private void CompareAddedHeapEntries(HeapRegionEntries entries)
+        {
+            // They stand in the order of their epochs.
+            if (entries.Added.Count == 0 || entries.Added[0].Epoch == _heapMemoryEpoch) return;
+            Span<uint> scratch = stackalloc uint[8];
+            for (var index = 0; index < entries.Added.Count && entries.Added[index].Epoch != _heapMemoryEpoch; index++)
             {
-                _heapRevalidationTouches = true;
+                var entry = entries.Added[index].Entry;
+                if (_heapEntries.TryGetValue((entry.Slot, entry.Index), out var held) && ReferenceEquals(held, entry))
+                    RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
             }
+
+            entries.Added.RemoveAll(added => added.Epoch != _heapMemoryEpoch);
         }
 
         // The words of the entry's record, or none when its heap has no such record or it cannot be read.
