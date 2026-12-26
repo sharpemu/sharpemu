@@ -93,9 +93,8 @@ public sealed partial class ResourceMaterializationCache
                     candidates.Add(new Candidate(index, buffer));
             }
 
-            var values = PlanValues(plan);
             var buffered = candidates.Select(candidate => candidate.UserData).ToHashSet();
-            foreach (var raw in RawCandidates(plan, values))
+            foreach (var raw in RawCandidates(plan))
                 if (!buffered.Contains(raw.UserData))
                     candidates.Add(raw);
 
@@ -306,40 +305,6 @@ public sealed partial class ResourceMaterializationCache
                 : null;
         }
 
-        // Every scalar load of the plan whose handle takes its low dword verbatim from user data.
-        // A word qualifies only when all its loads use constant offsets and one high dword.
-        // Every value the plan evaluates, operands included.
-        private static HashSet<ScalarValue> PlanValues(ShaderResourcePlan plan)
-        {
-            var roots = new List<ScalarValue>();
-            foreach (var source in plan.DescriptorSources)
-                roots.AddRange(source.Dwords);
-            roots.AddRange(plan.TableReads.Select(read => read.Value));
-            roots.AddRange(plan.DynamicReads);
-            foreach (var access in plan.Accesses)
-            {
-                if (access is null)
-                    continue;
-                foreach (var value in new[] { access.Handle, access.SamplerHandle, access.Read, access.Offset, access.Active })
-                    if (value is not null)
-                        roots.Add(value);
-            }
-
-            roots.AddRange(plan.Graph.Values);
-            var visited = new HashSet<ScalarValue>();
-            var pending = new Stack<ScalarValue>(roots);
-            while (pending.Count != 0)
-            {
-                var value = pending.Pop();
-                if (!visited.Add(value))
-                    continue;
-                foreach (var operand in value.Operands)
-                    pending.Push(operand);
-            }
-
-            return visited;
-        }
-
         // Buffers whose base dword is read from guest memory, directly or through a slot of the
         // flattened table: descriptor tables the title rewrites per frame or per draw point them at
         // freshly allocated constants. The slot (or -1) is where the table holds the same word.
@@ -362,15 +327,14 @@ public sealed partial class ResourceMaterializationCache
             return bases;
         }
 
-        private IEnumerable<Candidate> RawCandidates(ShaderResourcePlan plan, HashSet<ScalarValue> values)
+        // The user data words that every scalar load through them uses with constant offsets and one high dword.
+        private IEnumerable<Candidate> RawCandidates(ShaderResourcePlan plan)
         {
             var found = new Dictionary<int, Candidate>();
             var disqualified = new HashSet<int>();
-            foreach (var value in values)
+            foreach (var value in plan.UserDataLoads)
             {
-                if (value.Kind is not (ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord) ||
-                    value.Operands.Length < 2 || value.Operands[0].Operands.Length < 2 ||
-                    UserDataIndex(value.Operands[0].Operands[0]) is not { } index)
+                if (UserDataIndex(value.Operands[0].Operands[0]) is not { } index)
                     continue;
 
                 var high = value.Operands[0].Operands[1];

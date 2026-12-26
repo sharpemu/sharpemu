@@ -182,6 +182,13 @@ public sealed partial class ShaderResourcePlan
     // The handles each memory access reads, after flattened reads were replaced.
     public MemoryAccessBinding?[] Accesses { get; private set; } = [];
 
+    // A finished plan evaluates only address windows and the function buffers of a linked program from their accesses.
+    internal void ReleaseAccesses()
+    {
+        Graph.Accesses = null!;
+        if (!DeviceAddressReadsWindowed && Graph.Program.FunctionBufferAccesses.Count == 0) Accesses = null!;
+    }
+
     // The image accesses whose image or sampler is a bindless heap record, and the heap V#s they read.
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
     public IReadOnlyList<HeapRecordSource> HeapRecordSources { get; private set; } = [];
@@ -253,7 +260,9 @@ public sealed partial class ShaderResourcePlan
             NormalizeImageDescriptor = normalizeImageDescriptor,
             ImageNormalizationVersion = imageNormalizationVersion,
         };
-        plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
+        var recordCounts = DeviceRecordCountPlan.Create(graph, stage);
+        plan.HasRecordCounts = recordCounts is not null;
+        plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? recordCounts : null;
         var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
@@ -410,11 +419,19 @@ public sealed partial class ShaderResourcePlan
         plan.StableImageBindings = stableImageLimits.Fits(plan);
         plan.ImageLimits = stableImageLimits;
         plan.FixedDenseStorageTables = stableImageLimits.FitsDenseStorageTables(plan);
+        plan.UserDataLoads = [.. graph.Values.Where(static value =>
+            value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
+            value.Operands is [{ Operands: [{ Kind: ScalarValueKind.UserData }, _, ..] }, _, ..])];
+        graph.ReleasePlanningTables();
         return plan;
     }
 
+    // Every scalar load of the program through a pointer whose low dword is user data, whether the plan reads it or not.
+    internal IReadOnlyList<ScalarValue> UserDataLoads { get; private set; } = [];
+
     public const int WrittenRangeDwordCount = 3;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
+    public bool HasRecordCounts { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.
     public IReadOnlyList<DeviceAddressRangePlan> DeviceAddressRanges { get; private set; } = [];

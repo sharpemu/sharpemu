@@ -1886,6 +1886,7 @@ internal sealed partial class ShaderProgramCache
             preferHeapRecords: preferHeapRecords);
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
+        plan.ReleaseAccesses();
         return plan;
     }
 
@@ -3018,7 +3019,7 @@ internal sealed partial class ShaderProgramCache
             // and the session's request for the variant, take the SPIR-V from disk instead of translating it again (seconds
             // each for the largest programs).
             var options = new StageCompileOptions { ComputeInfo = record.Info, ComputeSystemRegisters = record.SystemRegisters };
-            if (!record.DeviceRecordCounts && DeviceRecordCountPlan.Create(plan.Graph, ShaderStage.Compute) is not null)
+            if (!record.DeviceRecordCounts && plan.HasRecordCounts)
             {
                 options = options.WithoutDeviceRecordCounts();
             }

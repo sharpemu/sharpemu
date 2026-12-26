@@ -23,11 +23,14 @@ public sealed class DynamicUserDataPlanTests
         var dynamic = ShaderResourcePlan.Extract(program, ShaderStage.Vertex, ResourceTestProgram.Hash, 8, 4, waveSize: 32, dynamicUserData: 2);
 
         Assert.Equal(4, known.TableReads.Count);
-        Assert.Contains(known.Graph.Values, value => value.Kind == ScalarValueKind.UserData && value.UserDataRegister == 10);
+        Assert.Null(known.Graph.Values);
+        Assert.Contains(ScalarValueGraph.Build(program, 8, 4, waveSize: 32).Values,
+            value => value.Kind == ScalarValueKind.UserData && value.UserDataRegister == 10);
 
         Assert.Equal(2, dynamic.Graph.DynamicUserData);
         Assert.Empty(dynamic.TableReads);
         Assert.False(Assert.Single(dynamic.DeviceAddressRanges).Plannable);
-        Assert.DoesNotContain(dynamic.Graph.Values, value => value.Kind == ScalarValueKind.UserData && value.UserDataRegister == 10);
+        Assert.DoesNotContain(ScalarValueGraph.Build(program, 8, 4, waveSize: 32, dynamicUserData: 2).Values,
+            value => value.Kind == ScalarValueKind.UserData && value.UserDataRegister == 10);
     }
 }

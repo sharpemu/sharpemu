@@ -25,15 +25,15 @@ public sealed class ScalarGraphProcessingOrderTests
         instructions.Add(BufferLoad(joinAddress, 8));
         instructions.Add(EndProgram(joinAddress + 8));
 
-        var plan = Extract(Program(instructions.ToArray()), userDataCount: 16);
-        var graph = plan.Graph;
+        var program = Program(instructions.ToArray());
+        var graph = ScalarValueGraph.Build(program, 0, 16);
         var joinBlock = graph.ControlFlow.BlockByStartPc[joinAddress];
         Assert.Equal(pathCount, graph.ControlFlow.Predecessors[joinBlock].Count);
         var merged = Assert.Single(graph.Values, value => value.Kind == ScalarValueKind.Phi &&
             value.PhiPredecessors.Length == pathCount && value.Operands.All(operand => operand.IsConstant));
         Assert.Equal(Enumerable.Range(1000, pathCount).Select(value => (ulong)value),
             merged.Operands.Select(value => value.ConstantU64));
-        Assert.Single(plan.Info.Buffers);
+        Assert.Single(Extract(program, userDataCount: 16).Info.Buffers);
     }
 
     [Fact]

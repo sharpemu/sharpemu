@@ -24,6 +24,8 @@ public sealed class DeviceAddressWindowTests
         Assert.True(range.Planned);
         Assert.Equal(0x1000ul, range.Base);
         Assert.True(range.Base + plan.DeviceAddressWindowBytes >= 0x1000ul + Window - 1 + 8 + 4);
+        plan.ReleaseAccesses();
+        Assert.NotNull(plan.Accesses[0]!.Offset);
     }
 
     // image_load v[4:5] names only v4. The global read's offset v5 is texel data, not the zero moved into it before.

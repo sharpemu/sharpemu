@@ -379,7 +379,7 @@ public sealed class ShaderProgramCacheTests : IDisposable
         var entry = Assert.Single(_guest.Programs.Entries);
         Assert.Equal(2, entry.Permutations.Count);
         Assert.Equal(2, _guest.Compiler.Compilations);
-        Assert.Same(entry.Plan, entry.Plan);
+        Assert.Null(entry.Plan.Accesses);
     }
 
     // A compute program without compact device access keeps the bound format in its module: each format compiles once.

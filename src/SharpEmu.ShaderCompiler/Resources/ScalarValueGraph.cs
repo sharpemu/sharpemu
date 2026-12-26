@@ -17,10 +17,10 @@ public sealed record MemoryAccessBinding(ScalarValue? Handle, ScalarValue? Sampl
 // from, symbolic in user data and in the shader base.
 public sealed partial class ScalarValueGraph
 {
-    private readonly Dictionary<int, int> _interned = [];
-    private readonly List<InternedValue> _internedValues = [];
+    private Dictionary<int, int> _interned = [];
+    private List<InternedValue> _internedValues = [];
     private readonly record struct InternedValue(ScalarValue Value, ulong Payload, ulong Identity, int Next);
-    private readonly List<ScalarValue> _values = [];
+    private List<ScalarValue> _values = [];
 
     private ScalarValueGraph(Gen5ShaderProgram program, IrControlFlowGraph controlFlow, MemoryAccessTable memory, uint userDataBase, uint userDataCount,
         uint waveSize, ulong excludedUserDataRegisters, int dynamicUserData)
@@ -55,7 +55,7 @@ public sealed partial class ScalarValueGraph
         register >= CallArgumentRegisterBase && register - CallArgumentRegisterBase < CallArgumentRegisters;
 
     public Gen5ShaderProgram Program { get; }
-    public IrControlFlowGraph ControlFlow { get; }
+    public IrControlFlowGraph ControlFlow { get; private set; }
     public MemoryAccessTable Memory { get; }
     public uint UserDataBase { get; }
     public uint UserDataCount { get; }
@@ -65,17 +65,25 @@ public sealed partial class ScalarValueGraph
     public uint WaveSize { get; }
 
     // Index-aligned with Memory.Entries; null when the access has no descriptor value.
-    public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+    public MemoryAccessBinding?[] Accesses { get; internal set; } = [];
 
     public IReadOnlyList<ScalarValue> Values => _values;
 
-    internal Dictionary<uint, ScalarValue> BranchConditions { get; } = [];
+    internal Dictionary<uint, ScalarValue> BranchConditions { get; private set; } = [];
 
     // The argument pair each call entry with a run-time argument keeps (ShaderCallEntryControl.RuntimeArgument), by the
     // entry's pc.
-    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments { get; } = [];
-    internal Dictionary<uint, ScalarValue> ConditionalMaskResults { get; } = [];
-    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources { get; } = [];
+    internal Dictionary<uint, (ScalarValue Low, ScalarValue High)> CallRecordArguments { get; private set; } = [];
+    internal Dictionary<uint, ScalarValue> ConditionalMaskResults { get; private set; } = [];
+    internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources { get; private set; } = [];
+
+    // Only planning reads these. A finished plan holds the values it refers to itself, and a late reader fails.
+    internal void ReleasePlanningTables()
+    {
+        _invariantPhis.Clear();
+        (_interned, _internedValues, _values, _undefinedOrigins, _bitScanInstructions) = (null!, null!, null!, null!, null!);
+        (ControlFlow, BranchConditions, CallRecordArguments, ConditionalMaskResults, UnsignedMedianSources) = (null!, null!, null!, null!, null!);
+    }
 
     public bool Equivalent(ScalarValue left, ScalarValue right) => ScalarValueEquivalence.Equivalent(Memory, left, right);
 
@@ -124,7 +132,7 @@ public sealed partial class ScalarValueGraph
     /// </remarks>
     internal (uint Pc, string Opcode) BuilderInstruction { get; set; }
 
-    private readonly Dictionary<ScalarValue, (uint Pc, string Opcode)> _undefinedOrigins = [];
+    private Dictionary<ScalarValue, (uint Pc, string Opcode)> _undefinedOrigins = [];
 
     /// <summary>
     /// The instruction an undefined value came from, when origins are tracked.
