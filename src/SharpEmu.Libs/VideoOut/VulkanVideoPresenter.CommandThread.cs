@@ -1919,7 +1919,8 @@ internal static partial class VulkanVideoPresenter
         private void QueueChunks(List<Item> items, int first, int position, int origin)
         {
             var length = items.Count - first;
-            var chunks = (length + RestChunkItems - 1) / RestChunkItems;
+            var width = origin == 2 ? 2 * RestChunkItems : RestChunkItems;
+            var chunks = (length + width - 1) / width;
             var start = first;
             for (var chunk = 0; chunk < chunks; chunk++)
             {

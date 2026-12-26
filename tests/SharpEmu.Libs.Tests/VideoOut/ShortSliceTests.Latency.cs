@@ -14,14 +14,16 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed partial class ShortSliceTests
 {
-    [Fact]
-    public void SuffixesReleasedByOneWriteReachWorkersInStreamOrder()
+    [Theory]
+    [InlineData(4, 17)]
+    [InlineData(2, 41)]
+    public void SuffixesReleasedByOneWriteReachWorkersInStreamOrder(int workers, int length)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
         presenter.Run(() =>
         {
-            using var cutter = new Cutter(presenter);
+            using var cutter = new Cutter(presenter, workers);
             cutter.BindToPresenter();
             var thread = presenter.GetField<object>("_commandThread");
             var note = thread.GetType().GetMethod("NoteRestAfter")!;
@@ -29,7 +31,7 @@ public sealed partial class ShortSliceTests
             cutter.Call(static () => { });
             for (var group = 0; group < 3; group++)
             {
-                for (var i = 0; i < 17; i++) cutter.Add(group * 17 + i);
+                for (var i = 0; i < length; i++) cutter.Add(group * length + i);
                 cutter.BetweenSegments(static () => { });
             }
 
@@ -62,9 +64,9 @@ public sealed partial class ShortSliceTests
                 var item = items[0]!;
                 return ((Marker)item.GetType().GetField("Work")!.GetValue(item)!).Position;
             });
-            Assert.Equal(new[] { 1, 18, 35 }, starts);
-            Assert.Equal(54, cutter.Run());
-            Assert.Equal(Enumerable.Range(0, 51), cutter.Executed);
+            Assert.Equal(new[] { 1, length + 1, 2 * length + 1 }, starts);
+            Assert.Equal(3 * (length + 1), cutter.Run());
+            Assert.Equal(Enumerable.Range(0, 3 * length), cutter.Executed);
         });
     }
 
