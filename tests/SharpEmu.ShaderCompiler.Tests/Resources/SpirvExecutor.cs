@@ -14,6 +14,7 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 internal sealed class SpirvExecutor
 {
     private const int StepLimit = 2_000_000;
+    private const ulong Fallback = 1ul << 60;
     private const string PageTable = "deviceAddressPageTable";
 
     private enum Kind : byte { Scalar, Vector, Aggregate, RuntimeArray, Pointer, Other }
@@ -362,6 +363,8 @@ internal sealed class SpirvExecutor
     {
         if (pointer.Physical)
         {
+            if (pointer.Address is >= Fallback and < Fallback + 2 * Gen5SpirvTranslator.DeviceAddressPageSize)
+                return pointer.Address - Fallback < Gen5SpirvTranslator.DeviceAddressPageSize ? 0ul : uint.MaxValue;
             return (ulong)_read(pointer.Address);
         }
 
@@ -372,6 +375,8 @@ internal sealed class SpirvExecutor
             return Enumerable.Range(0, count).Select(index => LoadValue(Chain(pointer, [(ulong)index]))).ToArray();
         }
 
+        if (pointer.Name == "deviceAddressFallback")
+            return pointer.Path == ".0.1" ? Fallback >> 32 : 0ul;
         if (pointer.Name == PageTable)
         {
             var page = ulong.Parse(pointer.Path[(pointer.Path.LastIndexOf('.') + 1)..]);

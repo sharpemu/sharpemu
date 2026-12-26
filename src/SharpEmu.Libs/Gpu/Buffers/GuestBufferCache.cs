@@ -177,9 +177,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public GpuBuffer BdaPageTableBuffer => _bdaPageTable;
 
-    // The address of a readable buffer, for programs with compact device-address access (shader calls, compute programs that
-    // CompactMemoryAccessPolicy selects): their branchless loads read there for an access they do not make and drop the value
-    // (DescriptorBindingKind.DeviceAddressFallback). Made at their first use, on the render thread: making it records fills.
+    // Compact loads use zeros for out-of-range words and all ones for missing BVH nodes.
     public bool HasDeviceAddressFallback => Volatile.Read(ref _bdaFallbackAddress) is not null;
 
     public GpuBuffer DeviceAddressFallbackBuffer
@@ -189,7 +187,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (_bdaFallbackAddress is null)
             {
                 _bdaFallback = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
-                    GpuBuffer.AllFlags | BufferUsageFlags.ShaderDeviceAddressBit, 256);
+                    GpuBuffer.AddressedFlags, 2 * CachingPageSize);
+                _bdaFallback.Fill(0, CachingPageSize, 0);
+                _bdaFallback.Fill(CachingPageSize, CachingPageSize, uint.MaxValue);
                 var fallbackAddress = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, 16);
                 var address = _bdaFallback.DeviceAddress;
                 fallbackAddress.Fill(0, sizeof(uint), (uint)address);

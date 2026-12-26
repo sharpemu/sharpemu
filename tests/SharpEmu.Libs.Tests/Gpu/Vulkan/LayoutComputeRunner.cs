@@ -378,8 +378,9 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             }
             else if (descriptor.Kind == DescriptorBindingKind.DeviceAddressFallback && !boundBuffers.ContainsKey(descriptor.Kind))
             {
-                // As the buffer cache does: the address of a readable buffer.
-                ulong[] fallback = [CreateBuffer(256).DeviceAddress, 0];
+                var pages = new byte[2 * DeviceAddressPaging.PageSize];
+                pages.AsSpan((int)DeviceAddressPaging.PageSize).Fill(0xFF);
+                ulong[] fallback = [CreateBuffer(pages).DeviceAddress, 0];
                 buffers = [CreateBuffer(MemoryMarshal.AsBytes<ulong>(fallback))];
             }
             else if (!boundBuffers.TryGetValue(descriptor.Kind, out buffers!))

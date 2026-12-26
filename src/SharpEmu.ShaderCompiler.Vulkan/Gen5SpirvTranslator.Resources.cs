@@ -1006,9 +1006,7 @@ public static partial class Gen5SpirvTranslator
                 _flattenedTableLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _flattenedTable, 0);
         }
 
-        // A compact program's fallback address (ResolveCompactDeviceAddress): a readable address the host binds
-        // (DescriptorBindingKind.DeviceAddressFallback), read once. The page table's length is read beside it, once per
-        // function (main and each outlined body); a lookup in any other function reads it itself.
+        // Read the two fallback pages' base and the bound table length once per function.
         private uint _deviceAddressFallback;
         private uint _deviceFallbackPointer;
         private uint _pageTableLength;
@@ -1198,9 +1196,7 @@ public static partial class Gen5SpirvTranslator
             return (pointer, mapped);
         }
 
-        // ResolveDeviceAddress without a branch, for a compact program. An address past the table reads entry 0 and drops it;
-        // page 0, the null page, never maps, so a load that is not made reads the host's fallback address instead
-        // (LoadMappedDeviceDword). reportFault, when given, limits the fault to an access that is made.
+        // Page zero never maps. Only loads substitute a fallback for a missing page.
         private (uint Pointer, uint Valid) ResolveCompactDeviceAddress(uint address64, uint reportFault = 0)
         {
             var masked = And64(address64, ULong(DeviceAddressMask));
@@ -1402,31 +1398,24 @@ public static partial class Gen5SpirvTranslator
         private uint MissingDeviceWord(uint allowed) =>
             _walksBvh ? _module.AddInstruction(SpirvOp.Select, _uintType, allowed, UInt(uint.MaxValue), UInt(0)) : UInt(0);
 
-        // A load that is not made reads the fallback address and drops the value, so it needs no branch. A refused dword
-        // reads zero; an allowed one of a missing page reads MissingDeviceWord.
-        private uint LoadMappedDeviceDword(uint pointer, uint allowed, uint mapped, bool volatileAccess = false)
+        // Select the fallback once per page. A refused word always reads zero, even on a BVH walk.
+        private uint ReadableDeviceBase(uint address, uint report, uint offset = 0)
         {
-            var valid = LogicalAnd(allowed, mapped);
-            var safe = _module.AddInstruction(SpirvOp.Select, _ulongType, valid, pointer, _deviceFallbackPointer);
-            var word = LoadPhysicalDword(safe, volatileAccess);
-            return _module.AddInstruction(SpirvOp.Select, _uintType, valid, word, MissingDeviceWord(allowed));
+            var (pointer, mapped) = ResolveCompactDeviceAddress(address, report);
+            if (offset != 0) pointer = ISub64(pointer, ULong(offset));
+            var fallback = _walksBvh ? IAdd64(_deviceFallbackPointer, ULong(DeviceAddressPageSize)) : _deviceFallbackPointer;
+            return _module.AddInstruction(SpirvOp.Select, _ulongType, mapped, pointer, fallback);
         }
 
-        // Loads one aligned dword through a device address; an unmapped page reads MissingDeviceWord.
+        private uint LoadAllowedDeviceDword(uint pointer, uint allowed, bool volatileAccess = false) =>
+            LoadPhysicalDword(_module.AddInstruction(SpirvOp.Select, _ulongType, allowed, pointer, _deviceFallbackPointer), volatileAccess);
+
         private uint LoadDeviceDword(uint address64, bool volatileAccess = false)
         {
-            if (UsesSharedDeviceLoads && !volatileAccess)
-            {
-                var always = _module.ConstantBool(true);
-                return CallDeviceDword(address64, always, always);
-            }
+            if (_compactMemoryAccess)
+                return LoadDeviceDword(address64, _module.ConstantBool(true), volatileAccess);
 
             var (pointer, valid) = ResolveDeviceAddress(address64);
-            if (_compactMemoryAccess)
-            {
-                return LoadMappedDeviceDword(pointer, _module.ConstantBool(true), valid, volatileAccess);
-            }
-
             Store(_deviceWordScratch, MissingDeviceWord(_module.ConstantBool(true)));
             EmitConditional(valid, () =>
                 Store(_deviceWordScratch, LoadPhysicalDword(pointer, volatileAccess)));
@@ -1441,8 +1430,7 @@ public static partial class Gen5SpirvTranslator
                 return CallDeviceDword(address64, allowed, allowed);
             }
 
-            var (pointer, valid) = ResolveCompactDeviceAddress(address64, allowed);
-            return LoadMappedDeviceDword(pointer, allowed, valid, volatileAccess);
+            return LoadAllowedDeviceDword(ReadableDeviceBase(address64, allowed), allowed, volatileAccess);
         }
 
         // Physical storage buffer loads require Aligned (2); Volatile (1) forces a fresh read of a polled word.
@@ -1629,9 +1617,12 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Consecutive dwords of one buffer element or scalar load, each with its own bounds check; a refused dword reads zero.
-        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, IReadOnlyList<uint>? allowed = null,
-            uint bytesInRange = sizeof(uint))
+        private uint[] LoadDeviceBufferWords(uint baseAddress, uint size64, uint byteOffset, int count, uint elementEnd = 0)
         {
+            // Pass the byte limit once. The shared function adds each word's offset in the guest's 32-bit address space.
+            if (count > 1 && UsesSharedDeviceRanges)
+                return CallDeviceDwordRange(baseAddress, size64, byteOffset, count, elementEnd);
+
             var alignedOffset = BitwiseAnd(byteOffset, UInt(~3u));
             var address = And64(
                 IAdd64(baseAddress, Widen(alignedOffset)),
@@ -1640,11 +1631,12 @@ public static partial class Gen5SpirvTranslator
             for (var index = 0; index < count; index++)
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
-                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, bytesInRange);
+                var fits = IsDeviceBufferByteRangeInRange(size64, dwordOffset, elementEnd == 0 ? sizeof(uint) : 1u);
                 // If the first formatted word misses the view, only words wrapping past 2^32 can be in range.
-                if (index == 0 && allowed is not null)
+                if (index == 0 && elementEnd != 0)
                     address = _module.AddInstruction(SpirvOp.Select, _ulongType, fits, address, ISub64(address, ULong(1ul << 32)));
-                inRange[index] = allowed is null ? fits : LogicalAnd(allowed[index], fits);
+                inRange[index] = elementEnd == 0 ? fits
+                    : LogicalAnd(_module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd), fits);
             }
 
             return _compactMemoryAccess ? LoadDeviceDwordRange(address, inRange) : LoadBranchedDeviceDwordRange(address, inRange);
@@ -1745,12 +1737,6 @@ public static partial class Gen5SpirvTranslator
                 return [LoadDeviceDword(address64, allowed[0])];
             }
 
-            // The whole range through one shared function per range length, which holds the form below.
-            if (UsesSharedDeviceRanges)
-            {
-                return CallDeviceDwordRange(address64, allowed);
-            }
-
             // Through the shared function, one call per dword in order: the last call that reports a missing page leaves it,
             // as the second page's report after the first page's does below.
             if (UsesSharedDeviceLoads && !_emittingDeviceRange)
@@ -1780,21 +1766,16 @@ public static partial class Gen5SpirvTranslator
                 lastAllowed = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, lastAllowed, LogicalAnd(allowed[index], LogicalNot(firstPage[index])));
             }
 
-            var (firstPointer, firstMapped) = ResolveCompactDeviceAddress(address64, firstAllowed);
-            var (lastPointer, lastMapped) = ResolveCompactDeviceAddress(IAdd64(address64, ULong((ulong)(count - 1) * sizeof(uint))), lastAllowed);
-            // Dword i is its page's base + 4i; the last page's base is its pointer moved back to dword 0.
+            var tail = (uint)(count - 1) * sizeof(uint);
+            var firstBase = ReadableDeviceBase(address64, firstAllowed);
+            var lastBase = ReadableDeviceBase(IAdd64(address64, ULong(tail)), lastAllowed, tail);
             var values = new uint[count];
-            var lastBase = ISub64(lastPointer, ULong((ulong)(count - 1) * sizeof(uint)));
             for (var index = 0; index < count; index++)
             {
-                var pointer = index == 0
-                    ? firstPointer
-                    : IAdd64(_module.AddInstruction(SpirvOp.Select, _ulongType, firstPage[index], firstPointer, lastBase),
-                        ULong((ulong)index * sizeof(uint)));
-                var mapped = index == 0
-                    ? firstMapped
-                    : _module.AddInstruction(SpirvOp.Select, _boolType, firstPage[index], firstMapped, lastMapped);
-                values[index] = LoadMappedDeviceDword(pointer, allowed[index], mapped);
+                var pointer = index == 0 ? firstBase : IAdd64(
+                    _module.AddInstruction(SpirvOp.Select, _ulongType, firstPage[index], firstBase, lastBase),
+                    ULong((ulong)index * sizeof(uint)));
+                values[index] = LoadAllowedDeviceDword(pointer, allowed[index]);
             }
 
             return values;
@@ -2020,27 +2001,16 @@ public static partial class Gen5SpirvTranslator
                     records,
                     _module.AddInstruction(SpirvOp.IMul, _uintType, stride, records));
                 var baseAddress = Pair64(LoadS(baseRegister), BitwiseAnd(descriptorWord1, UInt(0xFFFF)));
-                var address = And64(IAdd64(baseAddress, Widen(byteOffset)), ULong(DeviceAddressMask & ~3ul));
-                var allowed = new uint[count];
-                for (var component = 0; component < count; component++)
-                {
-                    var componentOffset = component == 0 ? byteOffset : IAdd(byteOffset, UInt((uint)component * sizeof(uint)));
-                    allowed[component] = _module.AddInstruction(
-                        SpirvOp.ULessThan,
-                        _boolType,
-                        ShiftRightLogical(componentOffset, UInt(2)),
-                        ShiftRightLogical(size, UInt(2)));
-                }
-
-                values = LoadDeviceDwordRange(address, allowed);
+                // This path aligns the sum of the base and offset.
+                baseAddress = IAdd64(baseAddress, Widen(BitwiseAnd(byteOffset, UInt(3))));
+                values = LoadDeviceBufferWords(baseAddress, Widen(size), byteOffset, count);
             }
             else
             {
                 var address = IAdd64(
                     Pair64(LoadS(baseRegister), LoadS(baseRegister + 1)),
                     IAdd64(Widen(dynamicOffset), SignedOffset64(control.ImmediateOffsetBytes)));
-                var allowed = Enumerable.Repeat(_module.ConstantBool(true), count).ToArray();
-                values = LoadDeviceDwordRange(And64(address, ULong(DeviceAddressMask & ~3ul)), allowed);
+                values = LoadDeviceBufferWords(address, ULong((ulong)count * sizeof(uint)), UInt(0), count);
             }
 
             for (var component = 0; component < count; component++)
@@ -2633,12 +2603,10 @@ public static partial class Gen5SpirvTranslator
                 return CallDeviceDword(address64, inRange, _module.ConstantBool(true));
             }
 
-            var (pointer, valid) = ResolveDeviceAddress(address64);
             if (_compactMemoryAccess)
-            {
-                return LoadMappedDeviceDword(pointer, inRange, valid);
-            }
+                return LoadAllowedDeviceDword(ReadableDeviceBase(address64, _module.ConstantBool(true)), inRange);
 
+            var (pointer, valid) = ResolveDeviceAddress(address64);
             Store(_deviceWordScratch, MissingDeviceWord(inRange));
             EmitConditional(LogicalAnd(inRange, valid), () =>
                 Store(_deviceWordScratch, LoadPhysicalDword(pointer, volatileAccess: false)));

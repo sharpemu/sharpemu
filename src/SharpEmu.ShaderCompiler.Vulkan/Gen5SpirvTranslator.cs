@@ -5460,23 +5460,22 @@ public static partial class Gen5SpirvTranslator
         private uint[] ReadTypedElement(uint baseAddress, uint size, uint byteAddress, uint descriptorWord3)
         {
             var elementEnd = IAdd(BitwiseAnd(byteAddress, UInt(3)), FormatElementBytes(descriptorWord3));
-            var needed = new uint[5];
-            for (var index = 0; index < needed.Length; index++)
-            {
-                needed[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd);
-            }
-
-            return LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed, bytesInRange: 1);
+            return LoadDeviceBufferWords(baseAddress, size, byteAddress, 5, elementEnd);
         }
 
-        private uint[] DecodeTypedElement(uint[] words, uint byteAddress, uint size, uint descriptorWord3, uint componentCount, int destinations) =>
-            DecodeRuntimeElement(descriptorWord3, componentCount, destinations, splitFormat: false, (offset, bytes) =>
+        private uint[] DecodeTypedElement(uint[] words, uint byteAddress, uint size, uint descriptorWord3, uint componentCount, int destinations)
+        {
+            // Every component fits in one element dword, even when the element itself is unaligned.
+            for (var i = 0; i < 4; i++) words[i] = SpliceUnalignedWord(byteAddress, words[i], words[i + 1]);
+            return DecodeRuntimeElement(descriptorWord3, componentCount, destinations, splitFormat: false, (offset, bytes) =>
             {
-                var start = IAdd(BitwiseAnd(byteAddress, UInt(3)), offset);
-                var index = ShiftRightLogical(start, UInt(2));
-                var packed = SpliceUnalignedWord(start, SelectWord(words, index), SelectWord(words, IAdd(index, UInt(1))));
+                var upper = IsNotZero(BitwiseAnd(offset, UInt(8)));
+                var odd = IsNotZero(BitwiseAnd(offset, UInt(4)));
+                var word = SelectU(upper, SelectU(odd, words[3], words[2]), SelectU(odd, words[1], words[0]));
+                var packed = ShiftRightLogical(word, ShiftLeftLogical(BitwiseAnd(offset, UInt(3)), UInt(3)));
                 return (packed, IsDeviceBufferElementInRange(size, IAdd(byteAddress, offset), ISubU(bytes, UInt(1))));
             });
+        }
 
         private uint _typedElementDecoder;
         private uint _typedElementLoad;
@@ -5510,18 +5509,6 @@ public static partial class Gen5SpirvTranslator
             var values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, componentCount, 4);
             _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
             _module.EndFunction();
-        }
-
-        // The word at a run-time index of a short array.
-        private uint SelectWord(uint[] words, uint index)
-        {
-            var value = words[0];
-            for (var candidate = 1; candidate < words.Length; candidate++)
-            {
-                value = SelectU(Equal(index, (uint)candidate), words[candidate], value);
-            }
-
-            return value;
         }
 
         private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatLoads = [];

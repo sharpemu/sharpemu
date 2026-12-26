@@ -125,7 +125,11 @@ public sealed class CompactMemoryAccessPolicyTests
 
         var pair = Program([.. code.Take(6), EndProgram(0x28)]);
         // Entry and format decoder, plus one shared rounding function without native halves.
-        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(Compile(pair, false, ShaderStage.Vertex, nativeHalf: true)));
+        var native = Compile(pair, false, ShaderStage.Vertex, nativeHalf: true);
+        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(native));
+        // The four components share the aligned words. Two five-way lookups per component alone need 32 comparisons.
+        var decoder = Opcodes(native).SkipWhile(op => op != SpirvOp.FunctionEnd);
+        Assert.True(decoder.Count(op => op == SpirvOp.IEqual) < 32);
         Assert.Equal([0u, 0u, 0u], RuntimeBufferFormatTests.FunctionControls(Compile(pair, false, ShaderStage.Vertex)));
     }
 
@@ -194,6 +198,15 @@ public sealed class CompactMemoryAccessPolicyTests
     }
 
     [Fact]
+    public void DeviceRangeSharesTheBufferLimit()
+    {
+        var program = Program(Vop2(0, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
+            ReadFirstLane(8, 12, 2), MoveScalar(12, 13, (uint)(InputAddress >> 32)),
+            ScalarLoad(16, 12, 16, count: 8), EndProgram(24));
+        Assert.Equal(3, Opcodes(Compile(program, compact: true)).Count(op => op == SpirvOp.FunctionParameter));
+    }
+
+    [Fact]
     public void SmallComputeProgramKeepsDefaultLowering()
     {
         var program = CopyProgram(CompactMemoryAccessPolicy.DefaultThreshold - 1);
@@ -208,6 +221,7 @@ public sealed class CompactMemoryAccessPolicyTests
     [Theory]
     [InlineData(InputAddress)]
     [InlineData(0x3FF0ul)]
+    [InlineData((1ul << 46) + InputAddress)] // Narrowing the page index first would alias InputAddress.
     public void CompactAndDefaultLoweringsWriteTheSameMemory(ulong input)
     {
         var program = CopyProgram(CompactMemoryAccessPolicy.DefaultThreshold, input);
@@ -218,7 +232,7 @@ public sealed class CompactMemoryAccessPolicyTests
         foreach (var (address, value) in compact)
         {
             var source = input + (address - OutputAddress);
-            Assert.Equal(source < 0x4000 ? 0u : Word(source), value);
+            Assert.Equal(source is < 0x4000 or >= (1ul << 46) ? 0u : Word(source), value);
         }
     }
 
@@ -238,13 +252,14 @@ public sealed class CompactMemoryAccessPolicyTests
             GlobalMemory(0x50, "GlobalLoadDword", 14, 0, 2, 0),
             GlobalMemory(0x58, "GlobalLoadDword", 16, 0, 3, 0),
             GlobalMemory(0x60, "GlobalLoadDword", 18, 0, 4, 0),
-            EndProgram(0x68));
+            GlobalMemory(0x68, "GlobalStoreDword", 16, 0, 0, 1),
+            EndProgram(0x70));
         var pages = new HashSet<ulong> { first >> Gen5SpirvTranslator.DeviceAddressPageBits, middle >> Gen5SpirvTranslator.DeviceAddressPageBits,
             last >> Gen5SpirvTranslator.DeviceAddressPageBits };
         ulong Faults(bool compact, string path)
         {
             var executor = new SpirvExecutor(Compile(program, compact)) { UnmappedPages = pages };
-            executor.Run(Word, (_, _) => throw new InvalidOperationException("the program stores nothing"));
+            executor.Run(Word, (_, _) => throw new InvalidOperationException("a store reached an unmapped page"));
             return executor.ReadVariable("faultBuffer", path);
         }
 

@@ -44,21 +44,22 @@ public static partial class Gen5SpirvTranslator
 
         // Each range length's function holds the range's inline form (LoadDeviceDwordRange: the first and last dwords' page
         // lookups and fault reports, then each dword's load), which reads and reports as the calls per dword do.
-        private readonly Dictionary<int, (uint Function, uint ArrayType)> _deviceRangeFunctions = [];
+        private readonly Dictionary<(int Count, bool Formatted), (uint Function, uint ArrayType)> _deviceRangeFunctions = [];
         private bool _emittingDeviceRange;
 
         private bool UsesSharedDeviceRanges => SharedDeviceRanges && UsesSharedDeviceLoads && !_emittingDeviceRange;
 
-        private uint[] CallDeviceDwordRange(uint address64, IReadOnlyList<uint> allowed)
+        private uint[] CallDeviceDwordRange(uint address, uint size, uint offset, int count, uint elementEnd)
         {
-            var count = allowed.Count;
-            if (!_deviceRangeFunctions.TryGetValue(count, out var range))
+            var key = (count, elementEnd != 0);
+            if (!_deviceRangeFunctions.TryGetValue(key, out var range))
             {
                 range = (_module.AllocateId(), _module.TypeArrayDistinct(_uintType, (uint)count));
-                _deviceRangeFunctions[count] = range;
+                _deviceRangeFunctions[key] = range;
             }
 
-            var result = _module.AddInstruction(SpirvOp.FunctionCall, range.ArrayType, [range.Function, address64, .. allowed]);
+            var result = _module.AddInstruction(SpirvOp.FunctionCall, range.ArrayType, elementEnd == 0
+                ? [range.Function, address, size, offset] : [range.Function, address, size, offset, elementEnd]);
             var values = new uint[count];
             for (var dword = 0; dword < count; dword++)
             {
@@ -72,24 +73,22 @@ public static partial class Gen5SpirvTranslator
         private void EmitDeviceRangeFunctions()
         {
             const uint dontInline = 2;
-            foreach (var (count, range) in _deviceRangeFunctions.OrderBy(entry => entry.Key))
+            foreach (var ((count, formatted), range) in _deviceRangeFunctions.OrderBy(entry => entry.Key))
             {
-                var functionType = _module.TypeFunction(range.ArrayType, [_ulongType, .. Enumerable.Repeat(_boolType, count)]);
+                var functionType = _module.TypeFunction(range.ArrayType, formatted
+                    ? [_ulongType, _ulongType, _uintType, _uintType] : [_ulongType, _ulongType, _uintType]);
                 _module.BeginFunction(range.ArrayType, functionType, dontInline, range.Function);
                 _module.AddName(range.Function, $"loadDeviceDwords{count}");
                 var address = _module.AddFunctionParameter(_ulongType);
-                var allowed = new uint[count];
-                for (var dword = 0; dword < count; dword++)
-                {
-                    allowed[dword] = _module.AddFunctionParameter(_boolType);
-                }
-
+                var size = _module.AddFunctionParameter(_ulongType);
+                var offset = _module.AddFunctionParameter(_uintType);
+                var end = formatted ? _module.AddFunctionParameter(_uintType) : 0;
                 _module.AddLabel();
                 InitializeDeviceAddressFallback();
                 _emittingDeviceRange = true;
                 try
                 {
-                    var values = LoadDeviceDwordRange(address, allowed);
+                    var values = LoadDeviceBufferWords(address, size, offset, count, end);
                     _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, range.ArrayType, values));
                 }
                 finally
@@ -149,8 +148,7 @@ public static partial class Gen5SpirvTranslator
             var report = _module.AddFunctionParameter(_boolType);
             _module.AddLabel();
             InitializeDeviceAddressFallback();
-            var (pointer, valid) = ResolveCompactDeviceAddress(address, report);
-            _module.AddStatement(SpirvOp.ReturnValue, LoadMappedDeviceDword(pointer, allowed, valid));
+            _module.AddStatement(SpirvOp.ReturnValue, LoadAllowedDeviceDword(ReadableDeviceBase(address, report), allowed));
             _module.EndFunction();
         }
     }
