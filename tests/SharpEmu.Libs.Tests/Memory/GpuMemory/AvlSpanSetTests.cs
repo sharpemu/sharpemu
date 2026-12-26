@@ -12,8 +12,15 @@ public sealed class AvlSpanSetTests
     public void ReadersSeeThePublishedTreeUntilTheWholeEditIsPublished()
     {
         var set = new AvlSpanSet();
+        set.Add(40, 4);
+        set.Add(80, 4);
         set.Add(100, 24);
         set.PublishChanges();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        set.Add(124, 4);
+        set.Remove(124, 4);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 256);
+        Assert.False(set.PublishedOverlaps(124, 4));
         set.Remove(102, 16);
         for (ulong address = 200; address < 600; address += 10) set.Add(address, 4);
         Assert.True(set.PublishedOverlaps(104, 1));

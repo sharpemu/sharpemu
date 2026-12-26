@@ -102,10 +102,11 @@ public sealed class AvlSpanSet
         if (previous is not null && previous.End >= start)
         {
             if (previous.End >= end) return;
+            // Insert replaces the interval at its old start. Only its successors need removing.
             start = previous.Start;
-            _root = Delete(_root, start);
+            address = previous.End;
         }
-        for (var next = FindAtOrAbove(start); next is not null && next.Start <= end; next = FindAtOrAbove(start))
+        for (var next = FindAtOrAbove(address); next is not null && next.Start <= end; next = FindAtOrAbove(address))
         {
             end = Math.Max(end, next.End);
             _root = Delete(_root, next.Start);
@@ -126,8 +127,7 @@ public sealed class AvlSpanSet
             var spanStart = current.Start;
             var spanEnd = current.End;
             NoteChange(spanStart, spanEnd);
-            _root = Delete(_root, spanStart);
-            if (spanStart < address) _root = Insert(_root, spanStart, address);
+            _root = spanStart < address ? Insert(_root, spanStart, address) : Delete(_root, spanStart);
             if (spanEnd > end)
             {
                 _root = Insert(_root, end, spanEnd);
