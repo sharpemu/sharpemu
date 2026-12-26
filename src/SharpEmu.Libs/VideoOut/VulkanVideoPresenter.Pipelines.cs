@@ -1060,7 +1060,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             Console.Error.WriteLine(
-                $"[GPU][WARN] Slow pipeline creation: kind={kind} {stages} spirv_bytes={spirv} " +
+                $"[GPU][INFO] Slow pipeline creation: kind={kind} {stages} spirv_bytes={spirv} " +
                 $"ms={elapsedMilliseconds} total_s={Interlocked.Read(ref _pipelineCreationMilliseconds) / 1000.0:F1}");
         }
 
