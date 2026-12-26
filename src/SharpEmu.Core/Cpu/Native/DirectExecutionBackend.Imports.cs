@@ -1874,7 +1874,11 @@ public sealed partial class DirectExecutionBackend
 		var expectedSaveDataNoConversion =
 			string.Equals(nid, "2mfSRGdshtk", StringComparison.Ordinal) &&
 			(resultValue == unchecked((int)0x809F0008) || resultValue == unchecked((int)0x809F001E));
-		if (!expectedFileProbeMiss &&
+		var routineResult =
+			_moduleManager.TryGetExport(nid, out var export) &&
+			RoutineImportResults.Contains(export.Name, resultValue);
+		if (!routineResult &&
+			!expectedFileProbeMiss &&
 			!expectedTimedWaitTimeout &&
 			!expectedEqueueTimeout &&
 			!expectedWaitTimeout &&
