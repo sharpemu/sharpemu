@@ -45,6 +45,18 @@ public sealed class GuestGpuMemory : IDisposable
 
     public long SpanVersion => Interlocked.Read(ref _spanVersion);
 
+    private const int MappedGroupBits = 30;
+    private readonly bool[] _mappedGroups = new bool[TrackerLayout.SpaceBytes >> MappedGroupBits];
+
+    // Whether a span or a lazy range has been registered in the address's GiB, mapped or not by now.
+    public bool HeldMapping(ulong address) => Volatile.Read(ref _mappedGroups[address >> MappedGroupBits]);
+
+    private void NoteMappedGroups(ulong address, ulong size)
+    {
+        for (var group = address >> MappedGroupBits; group <= (address + size - 1) >> MappedGroupBits; group++)
+            Volatile.Write(ref _mappedGroups[group], true);
+    }
+
     public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
@@ -522,6 +534,7 @@ public sealed class GuestGpuMemory : IDisposable
         try
         {
             _lazySpans.Add(address, size);
+            NoteMappedGroups(address, size);
             Volatile.Write(ref _lazySnapshot, _lazySpans.Snapshot());
         }
         finally
@@ -602,6 +615,7 @@ public sealed class GuestGpuMemory : IDisposable
             try
             {
                 _spans.Add(address, size);
+                NoteMappedGroups(address, size);
                 Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
                 Interlocked.Increment(ref _spanVersion);
             }

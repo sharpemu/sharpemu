@@ -4331,6 +4331,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             _bufferPages.Set(buffer.RangeBegin, buffer.RangeSize, covered: true);
             _tracker.NoteCovered(buffer.RangeBegin, buffer.RangeSize);
+            _faults.NoteBuffer(buffer.RangeBegin, buffer.RangeSize);
             _registry.RegisterBuffer(bufferIdentifier, _retirementPolicy.CurrentTick);
             buffer.CacheIdentifier = bufferIdentifier;
             _registrationGeneration++;

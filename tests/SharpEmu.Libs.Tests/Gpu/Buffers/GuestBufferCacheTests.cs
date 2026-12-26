@@ -2685,6 +2685,47 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A scan looks at the GiB that mappings and buffers lie in; the bit of an address no mapping covers waits for the scan of
+    // the whole address space, which comes now and then.
+    [Fact]
+    public void AScanOfTheDeviceAddressBitmapsLooksAtMappedMemoryAndNowAndThenAtTheRest()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        const ulong strayWord = (500UL << 30 >> GuestBufferCache.CachingPageBits) / 32 * 4;
+        var writes = GuestBufferCache.CachingPageCount / 8;
+        var page = address >> GuestBufferCache.CachingPageBits;
+        var word = writes + page / 32 * 4;
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(address, 0x8000, false);
+            cache.ProcessFaultBuffer(); // The first scan covers everything.
+            harness.Scheduler.Finish();
+            cache.FaultBuffer.Fill(writes + strayWord, 4, 1);
+            cache.FaultBuffer.Fill(word, 4, 1u << (int)(page % 32));
+            cache.NoteDeviceAddressWriter();
+            cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            Assert.True(cache.HasGpuDirtyPages(address, 4));
+        });
+        Assert.Equal(new byte[4], harness.ReadBack(cache.FaultBuffer, word, 4));
+        Assert.Equal(Bytes(1u), harness.ReadBack(cache.FaultBuffer, writes + strayWord, 4));
+        harness.Worker.Run(() =>
+        {
+            for (var scan = 0; scan < BdaFaultProcessor.WholeScanInterval; scan++)
+            {
+                cache.NoteDeviceAddressWriter();
+                cache.ProcessFaultBuffer();
+                harness.Scheduler.Finish();
+            }
+        });
+        Assert.Equal(new byte[4], harness.ReadBack(cache.FaultBuffer, writes + strayWord, 4));
+        harness.Shutdown();
+    }
+
     // A device-address store reaches the owner without a binding marking the page; the write scan reports it. A reported
     // page is downloaded before a collection drops its owner; an unreported one would lose the GPU's bytes.
     [Theory]

@@ -420,7 +420,8 @@ public static class SpirvFixedShaders
         return module.Build();
     }
 
-    // CreateFaultBufferProcess: the bitmap words one thread looks at, and the pages of a group of 64 threads.
+    // CreateFaultBufferProcess: the bitmap words one thread looks at, and the pages of a group of 64 threads (1 GiB, see
+    // BdaFaultProcessor.PlanScan).
     private const uint FaultBufferWordsPerInvocation = 32;
     public const uint FaultBufferPagesPerGroup = 64 * FaultBufferWordsPerInvocation * 32;
 

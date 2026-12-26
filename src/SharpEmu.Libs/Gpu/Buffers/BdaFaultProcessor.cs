@@ -104,6 +104,38 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _cache.ForgetWrittenBehindStores(tick);
     }
 
+    // A scan looks at the GiB of the address space that hold or held a GPU mapping or a buffer: every address a shader may use
+    // lies there. The bits of stray addresses elsewhere wait for the next whole scan.
+    internal const int WholeScanInterval = 64;
+    private const ulong ScanGroupBytes = 1UL << 30;
+    private readonly bool[] _bufferGroups;
+    private readonly List<(uint First, uint Count)> _scanRuns = [];
+    private int _scansUntilWhole;
+
+    internal void NoteBuffer(ulong address, ulong size)
+    {
+        for (var group = address / ScanGroupBytes; group <= (address + size - 1) / ScanGroupBytes; group++) _bufferGroups[group] = true;
+    }
+
+    // The runs of bitmap groups the next scan looks at.
+    internal List<(uint First, uint Count)> PlanScan()
+    {
+        var memory = _cache.GpuMemory;
+        var whole = memory is null || _scansUntilWhole == 0;
+        _scansUntilWhole = whole ? WholeScanInterval - 1 : _scansUntilWhole - 1;
+        _scanRuns.Clear();
+        for (var group = 0u; group < _bufferGroups.Length; group++)
+        {
+            if (!whole && !_bufferGroups[group] && !memory!.HeldMapping(group * ScanGroupBytes)) continue;
+            if (_scanRuns.Count != 0 && _scanRuns[^1] is var run && run.First + run.Count == group)
+                _scanRuns[^1] = (run.First, run.Count + 1);
+            else
+                _scanRuns.Add((group, 1));
+        }
+
+        return _scanRuns;
+    }
+
     public BdaFaultProcessor(GpuDeviceInfo device, SubmissionScheduler scheduler, GuestBufferCache cache, int pageBits, ulong pageCount)
     {
         _device = device;
@@ -112,6 +144,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _pageSize = 1UL << pageBits;
         _pageCount = pageCount;
         _faultBufferSize = pageCount / 8;
+        _bufferGroups = new bool[(pageCount << pageBits) / ScanGroupBytes];
         _faultBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
             2 * _faultBufferSize + KeptStoreAreaSize + TraceRecordBytes);
         _traceDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * 256);
@@ -169,6 +202,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             var pipelineInfo = new ComputePipelineCreateInfo
             {
                 SType = StructureType.ComputePipelineCreateInfo,
+                Flags = PipelineCreateFlags.CreateDispatchBaseBit,
                 Layout = _pipelineLayout,
                 Stage = new PipelineShaderStageCreateInfo
                 {
@@ -282,6 +316,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             var pipelineInfo = new ComputePipelineCreateInfo
             {
                 SType = StructureType.ComputePipelineCreateInfo,
+                Flags = PipelineCreateFlags.CreateDispatchBaseBit,
                 Layout = _pipelineLayout,
                 Stage = new PipelineShaderStageCreateInfo
                 {
@@ -420,74 +455,54 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         }
 
         _ = FaultBuffer;
-        var preBarrier = new BufferMemoryBarrier2
-        {
-            SType = StructureType.BufferMemoryBarrier2,
-            SrcAccessMask = AccessFlags2.ShaderWriteBit,
-            // The scan reads and clears the words; the next markers read and modify them.
-            DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
-            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            Buffer = _faultBuffer.Handle,
-            Offset = 0,
-            Size = scanWrites ? 2 * _faultBufferSize : _faultBufferSize,
-        };
+        // Only the count of the kept stores: there are none in almost every scan, and the list is read once there are.
+        var traceOffset = _currentArea * 256UL;
+        var keptOffset = traceOffset + TraceRecordBytes;
+        var before = stackalloc BufferMemoryBarrier2[3];
+        // The scan reads and clears the words; the next markers read and modify them.
+        before[0] = ScanBarrier(_faultBuffer, 0, scanWrites ? 2 * _faultBufferSize : _faultBufferSize,
+            AccessFlags2.ShaderWriteBit, AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit);
+        before[1] = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, AccessFlags2.ShaderWriteBit,
+            AccessFlags2.TransferReadBit | AccessFlags2.TransferWriteBit);
+        before[2] = ScanBarrier(_faultBuffer, KeptStoreOffset, KeptStoreHeaderBytes, AccessFlags2.ShaderWriteBit | AccessFlags2.TransferWriteBit,
+            AccessFlags2.TransferReadBit);
 
         _scheduler.EndRendering();
         var vk = _device.Vk;
         var command = new CommandBuffer(_scheduler.Current.Handle);
+        _scheduler.Current.NoteMappedMemoryWrite();
+        _faultBuffer.NoteGpuWrite(TraceOffset, TraceRecordBytes, PipelineStageFlags.TransferBit);
+        _traceDownloadBuffer.NoteGpuWrite(traceOffset, 256, PipelineStageFlags.TransferBit);
         VulkanSynchronization.PipelineBarrier(vk,
-            command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.ComputeShaderBit, DependencyFlags.ByRegionBit,
-            0, null, 1, &preBarrier, 0, null);
+            command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+            0, null, scanWrites ? 3u : 2u, before, 0, null);
+        var runs = PlanScan();
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
-        }
-        var set = _sets[_currentArea];
-        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-        {
-            vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &set, 0, null);
+            RecordScan(command, _pipeline, _sets[_currentArea], runs);
+            if (scanWrites) RecordScan(command, _writePipeline, _writeSets[_currentArea], runs);
+            var copies = stackalloc BufferCopy[2];
+            copies[0] = new BufferCopy(TraceOffset, traceOffset, TraceRecordBytes);
+            copies[1] = new BufferCopy(KeptStoreOffset, keptOffset, KeptStoreHeaderBytes);
+            vk.CmdCopyBuffer(command, _faultBuffer.Handle, _traceDownloadBuffer.Handle, scanWrites ? 2u : 1u, copies);
         }
         NativeBindingEpoch.Advance();
-        var groups = (uint)(_pageCount / SpirvFixedShaders.FaultBufferPagesPerGroup);
+        var clear = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, 0, AccessFlags2.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.TransferBit, PipelineStageFlags.TransferBit, 0, 0, null, 1, &clear, 0, null);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdDispatch(command, groups, 1, 1);
+            vk.CmdFillBuffer(command, _faultBuffer.Handle, TraceOffset, TraceRecordBytes, 0);
         }
-        if (scanWrites)
-        {
-            var writeSet = _writeSets[_currentArea];
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _writePipeline);
-                vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &writeSet, 0, null);
-                vk.CmdDispatch(command, groups, 1, 1);
-            }
-        }
-        // The next shaders see the cleared bitmaps and the host sees the completed lists after the tick.
-        var postBarriers = stackalloc BufferMemoryBarrier2[3];
-        postBarriers[0] = preBarrier;
-        postBarriers[1] = new BufferMemoryBarrier2
-        {
-            SType = StructureType.BufferMemoryBarrier2,
-            SrcAccessMask = AccessFlags2.ShaderWriteBit,
-            DstAccessMask = AccessFlags2.HostReadBit,
-            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            Buffer = _downloadBuffer.Handle,
-            Offset = offset,
-            Size = PageFaultAreaSize,
-        };
-        if (scanWrites)
-        {
-            postBarriers[2] = postBarriers[1];
-            postBarriers[2].Buffer = _writeDownloadBuffer.Handle;
-            postBarriers[2].Offset = writeOffset;
-            postBarriers[2].Size = PageWriteAreaSize;
-        }
+        // The next shaders see the cleared bitmaps and records and the host sees the completed lists after the tick.
+        var after = stackalloc BufferMemoryBarrier2[5];
+        after[0] = before[0];
+        after[1] = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, AccessFlags2.TransferWriteBit, AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit);
+        after[2] = ScanBarrier(_downloadBuffer, offset, PageFaultAreaSize, AccessFlags2.ShaderWriteBit, AccessFlags2.HostReadBit);
+        after[3] = ScanBarrier(_traceDownloadBuffer, traceOffset, 256, AccessFlags2.TransferWriteBit, AccessFlags2.HostReadBit);
+        if (scanWrites) after[4] = ScanBarrier(_writeDownloadBuffer, writeOffset, PageWriteAreaSize, AccessFlags2.ShaderWriteBit, AccessFlags2.HostReadBit);
         VulkanSynchronization.PipelineBarrier(vk,
-            command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, 0,
-            0, null, scanWrites ? 3u : 2u, postBarriers, 0, null);
+            command, PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, 0,
+            0, null, scanWrites ? 5u : 4u, after, 0, null);
 
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
@@ -501,13 +516,6 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             _scannedWriterTicks.Enqueue(_firstWriterTick);
             _firstWriterTick = ulong.MaxValue;
         }
-        _traceDownloadBuffer.CopyFrom(_scheduler.Current, _faultBuffer, TraceOffset, area * 256UL, TraceRecordBytes,
-            destinationAfter: AccessFlags.HostReadBit);
-        _faultBuffer.Fill(TraceOffset, TraceRecordBytes, 0);
-        // Only the count of the kept stores: there are none in almost every scan, and the list is read once there are.
-        var keptOffset = area * 256UL + TraceRecordBytes;
-        if (scanWrites)
-            _traceDownloadBuffer.CopyFrom(_scheduler.Current, _faultBuffer, KeptStoreOffset, keptOffset, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
         _scheduler.QueueCompletionAction(() =>
         {
             uint keptStores = 0;
@@ -611,6 +619,26 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _faultAreas[_currentArea++] = _scheduler.CurrentTick;
         _currentArea %= MaxPendingFaults;
     }
+
+    private void RecordScan(CommandBuffer command, Pipeline pipeline, DescriptorSet set, List<(uint First, uint Count)> runs)
+    {
+        var vk = _device.Vk;
+        vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
+        vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &set, 0, null);
+        foreach (var (first, count) in runs) vk.CmdDispatchBase(command, first, 0, 0, count, 1, 1);
+    }
+
+    private static BufferMemoryBarrier2 ScanBarrier(GpuBuffer buffer, ulong offset, ulong size, AccessFlags2 source, AccessFlags2 destination) => new()
+    {
+        SType = StructureType.BufferMemoryBarrier2,
+        SrcAccessMask = source,
+        DstAccessMask = destination,
+        SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+        DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+        Buffer = buffer.Handle,
+        Offset = offset,
+        Size = size,
+    };
 
     private void MapFaultedPages(IReadOnlyList<GuestSpan> windows, ulong scanTick)
     {
