@@ -24,6 +24,9 @@ public static class NetExports
     private const int NetErrorWouldBlock = unchecked((int)0x80410123);
     private const int NetErrorAddressInUse = unchecked((int)0x80410130);
     private const int NetErrorTooManyOpenFiles = unchecked((int)0x80410118);
+    private const int NetErrorNetworkUnreachable = unchecked((int)0x80410133);
+    private const int NetErrorTimedOut = unchecked((int)0x8041013C);
+    private const int NetErrorInProgress = unchecked((int)0x80410124);
     private const int NetErrorResolverNoDns = unchecked((int)0x804101E1);
     private const int NetErrorNotInitialized = unchecked((int)0x804101C8);
     private const int NetErrnoNoEntry = 2;
@@ -36,10 +39,14 @@ public static class NetExports
     private const int NetErrnoWouldBlock = 35;
     private const int NetErrnoAddressInUse = 48;
     private const int NetErrnoTooManyOpenFiles = 24;
+    private const int NetErrnoNetworkUnreachable = 51;
+    private const int NetErrnoTimedOut = 60;
+    private const int NetErrnoInProgress = 36;
     private const int NetErrnoNotInitialized = 200;
     private const int NetErrnoResolverNoDns = 225;
     private const int SocketLevel = 0xFFFF;
     private const int SocketOptionLinger = 0x0080;
+    private const int SocketOptionConnectTimeout = 0x1109;
     private const int MaxNameLength = 256;
     private const int EpollIdBase = 1024;
     private const int EpollCapacity = 32;
@@ -53,6 +60,7 @@ public static class NetExports
     private static readonly ConcurrentDictionary<int, ResolverContext> _resolvers = new();
     private static readonly ConcurrentDictionary<int, Socket> _sockets = new();
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Socket, string> SocketNames = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Socket, System.Runtime.CompilerServices.StrongBox<int>> ConnectTimeouts = new();
     internal static bool TryGetHostSocket(int id, out Socket? socket) => _sockets.TryGetValue(id, out socket);
     private static readonly object EpollGate = new();
     private static readonly Dictionary<int, NetEpollContext> _epolls = new();
@@ -475,7 +483,7 @@ public static class NetExports
         }
 
         // ORBIS_NET_SOL_SOCKET options with a plain int value, applied to the host socket.
-        if (level == SocketLevel && option is 0x0008 or 0x1001 or 0x1002 or 0x1005 or 0x1006 or 0x0800)
+        if (level == SocketLevel && option is 0x0008 or 0x1001 or 0x1002 or 0x1005 or 0x1006 or 0x0800 or SocketOptionConnectTimeout)
         {
             if (!TryReadSocketOptionInt(ctx, valueAddress, valueLength, out var intValue))
             {
@@ -504,6 +512,10 @@ public static class NetExports
                     case 0x1006: // SO_RCVTIMEO
                         if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
                         socket.ReceiveTimeout = MicrosecondsToHostTimeoutMilliseconds(intValue);
+                        break;
+                    case SocketOptionConnectTimeout:
+                        if (intValue < 0) return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+                        ConnectTimeouts.AddOrUpdate(socket, new(MicrosecondsToHostTimeoutMilliseconds(intValue)));
                         break;
                     case 0x0800:
                         // SO_NOSIGPIPE: the host never raises SIGPIPE for a socket write, so the
@@ -972,6 +984,60 @@ public static class NetExports
             return SetNetError(ctx, NetErrorAddressInUse, NetErrnoAddressInUse);
         }
         catch (SocketException)
+        {
+            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+        }
+    }
+
+    [SysAbiExport(
+        Nid = "OXXX4mUk3uk",
+        ExportName = "sceNetConnect",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNet")]
+    public static int NetConnect(CpuContext ctx)
+    {
+        var id = unchecked((int)ctx[CpuRegister.Rdi]);
+        if (!_sockets.TryGetValue(id, out var socket))
+        {
+            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+        }
+        if (!TryReadSocketAddress(ctx, ctx[CpuRegister.Rsi], unchecked((int)ctx[CpuRegister.Rdx]), out var endpoint))
+        {
+            return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+        }
+
+        var address = endpoint.Address;
+        if (!KernelSocketCompatExports.TryRouteOutbound(ref address))
+        {
+            TraceNet("socket.connect.denied", id, unchecked((ulong)endpoint.Port), 0, 0);
+            return SetNetError(ctx, NetErrorNetworkUnreachable, NetErrnoNetworkUnreachable);
+        }
+
+        try
+        {
+            var timeout = ConnectTimeouts.TryGetValue(socket, out var milliseconds) ? milliseconds.Value : 0;
+            if (!GuestSocketWait.Connect(ctx, socket, new IPEndPoint(address, endpoint.Port), timeout))
+            {
+                return SetNetError(ctx, NetErrorTimedOut, NetErrnoTimedOut);
+            }
+
+            TraceNet("socket.connect", id, unchecked((ulong)endpoint.Port), 0, 0);
+            return ctx.SetReturn(0);
+        }
+        catch (SocketException ex) when (ex.SocketErrorCode is SocketError.WouldBlock or SocketError.IOPending or SocketError.InProgress)
+        {
+            return SetNetError(ctx, NetErrorInProgress, NetErrnoInProgress);
+        }
+        catch (SocketException ex)
+        {
+            var errno = KernelSocketCompatExports.MapSocketErrorToPosixErrno(ex.SocketErrorCode);
+            return SetNetError(ctx, unchecked((int)0x80410100) | errno, errno);
+        }
+        catch (ObjectDisposedException)
+        {
+            return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+        }
+        catch (InvalidOperationException)
         {
             return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
         }
