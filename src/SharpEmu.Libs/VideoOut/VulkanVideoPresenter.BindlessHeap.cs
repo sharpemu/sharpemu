@@ -2355,7 +2355,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var first = entries[0];
                 if (!image.Registered || image.DepthOwner.IsValid || image.Binding.NeedsRebind || HoldsRetiredBacking(image, entries) ||
-                    !_imageCache.TryGetImage(first.ImageIdentifier, out var found) || !ReferenceEquals(found, image))
+                    !_imageCache.HoldsHeapImage(first.ImageIdentifier, image))
                 {
                     Rebind(entries, unmarkedOnly: false);
                     continue;

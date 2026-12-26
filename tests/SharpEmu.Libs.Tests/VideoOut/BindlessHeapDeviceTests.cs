@@ -1696,6 +1696,17 @@ public sealed unsafe class BindlessHeapDeviceTests
                 presenter.InvokeMethod("RefreshChangedHeapImages");
                 return cached;
             });
+            // Refreshing a still registered image needs no lookup under the cache lock.
+            using var done = new ManualResetEventSlim();
+            bool refreshed;
+            using (harness.Images.HoldLockForTest())
+            {
+                image.HeapChanged!(image);
+                harness.Worker.Post(() => { presenter.InvokeMethod("RefreshChangedHeapImages"); done.Set(); });
+                refreshed = done.Wait(5000);
+            }
+            presenter.Run(() => { });
+            Assert.True(refreshed);
             // An upload takes the buffer's bytes and clears the mark.
             Assert.True(image.IsBufferModified);
             var texels = MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(image).AsSpan());

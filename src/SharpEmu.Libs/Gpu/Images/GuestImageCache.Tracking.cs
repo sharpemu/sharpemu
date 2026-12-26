@@ -273,14 +273,14 @@ public sealed partial class GuestImageCache
         }
     }
 
+    // A replaced image can still occupy its slot until the last heap descriptor retires.
+    internal bool HoldsHeapImage(ResourceSlotIdentifier slot, CachedImage image) =>
+        (image.Registered && image.RegistrationSlot == slot && ReferenceEquals(image.RegistrationCache, this)) ||
+        (TryGetImage(slot, out var current) && ReferenceEquals(current, image));
+
     internal void TouchHeapImage(ResourceSlotIdentifier slot, CachedImage image)
     {
-        // A replaced image can still occupy its slot until the last heap descriptor retires.
-        if ((image.Registered && image.RegistrationSlot == slot && ReferenceEquals(image.RegistrationCache, this)) ||
-            (TryGetImage(slot, out var current) && ReferenceEquals(current, image)))
-        {
-            TouchImage(image);
-        }
+        if (HoldsHeapImage(slot, image)) TouchImage(image);
     }
 
     private void TouchImage(CachedImage image)
