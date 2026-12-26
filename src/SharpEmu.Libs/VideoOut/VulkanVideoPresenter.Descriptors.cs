@@ -512,10 +512,11 @@ internal static unsafe partial class VulkanVideoPresenter
             var proofGeneration = _imageCache.LookupGeneration;
             var proofCollection = _imageCache.CollectionTick;
             var proofTick = _scheduler.CurrentTick;
-            if (!_worker && memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
-                proofTick - memo.ProvenTick < ProvenMemoTicks)
+            // The render thread also has to touch the textures again. Those of a recording are touched when it is joined.
+            if (memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
+                (_worker || proofTick - memo.ProvenTick < ProvenMemoTicks))
             {
-                Interlocked.Increment(ref _stageMemoProven);
+                if (!_worker) Interlocked.Increment(ref _stageMemoProven);
                 return true;
             }
 
@@ -557,13 +558,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             memo.LookupGeneration = generation;
-            if (!_worker)
-            {
-                memo.ProvenGeneration = proofGeneration;
-                memo.ProvenCollection = proofCollection;
-                memo.ProvenTick = proofTick;
-            }
-
+            memo.ProvenGeneration = proofGeneration;
+            memo.ProvenCollection = proofCollection;
+            memo.ProvenTick = proofTick;
             return true;
         }
 
