@@ -671,6 +671,7 @@ public sealed unsafe partial class GuestImageCache
     private void WarnUnbackedRead(CachedImage image, in ImageRequest request, ulong readSize, List<SharpEmu.HLE.GpuMemory.GuestSpan>? unmappedLevels)
     {
         if (unmappedLevels == null && !_backing.IsBackedRange(image.Description.Data.Address, readSize) &&
+            !Kernel.KernelMemoryCompatExports.IsPrtBacking(_backing, image.Description.Data.Address, readSize) &&
             _unbackedReadsReported.TryAdd((image.Description.Data.Address, readSize, image.Description.GuestFormat,
                 image.Description.Extent.Width, image.Description.Extent.Height, image.Description.Extent.Depth), 0))
         {
