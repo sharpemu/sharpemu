@@ -165,6 +165,7 @@ public partial class Wave64HalfMaskDeviceTests
         var lanes = Run(sizeX: waveSize, sizeY: 1, waveSize: waveSize, probe: spirv =>
         {
             liveReads.Add(RunningLaneReads(spirv));
+            liveReads.Add(Barriers(spirv));
             return spirv;
         });
         for (uint thread = 0; thread < waveSize; thread++)
@@ -172,11 +173,56 @@ public partial class Wave64HalfMaskDeviceTests
             Assert.Equal(thread < 8 ? 0x1234u : 0xFFu, lanes[thread]);
         }
 
-        // A wave32 reads the slots alone, not the running lanes' registers.
-        if (waveSize == 32)
+        // The reloads read the slots alone, not the running lanes' registers. The halves of an emulated wave64 meet only for
+        // the compare, independent halves never.
+        Assert.Equal(new[] { 0, waveSize == 64 && !HostSubgroup32 ? 1 : 0 }, liveReads);
+    }
+
+    // In each pass every lane writes its word and reads the one of its mirror lane, which the other half wrote.
+    [Fact]
+    public void SharedWordsPassBetweenTheHalvesOfOneWave()
+    {
+        if (!Ready()) return;
+        const uint passes = 8;
+        Lane();
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(2), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VXorB32", 7, Operand(63 * 4), Gen5Operand.Vector(6)));
+        Add(MoveVector(0, 4, 0));
+        for (uint pass = 1; pass <= passes; pass++)
         {
-            Assert.Equal(new[] { 0 }, liveReads);
+            Add(Vop2(0, "VAddU32", 3, Operand(pass * 100), Gen5Operand.Vector(2)));
+            Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], []));
+            Add(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(7)], [8]));
+            Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(8), Gen5Operand.Vector(4)));
         }
+
+        var barriers = 0;
+        var lanes = Run(localDataShareDwords: 64, sizeX: 64, sizeY: 1, probe: spirv =>
+        {
+            barriers = Barriers(spirv);
+            return spirv;
+        });
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(passes * (63 - lane) + 100 * (passes * (passes + 1) / 2), lanes[lane]);
+        }
+
+        if (HostSubgroup32)
+        {
+            Assert.Equal((int)(2 * passes - 1), barriers);
+        }
+    }
+
+    private static int Barriers(byte[] spirv)
+    {
+        var words = MemoryMarshal.Cast<byte, uint>(spirv);
+        var barriers = 0;
+        for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
+        {
+            barriers += (SpirvOp)(ushort)words[offset] == SpirvOp.ControlBarrier ? 1 : 0;
+        }
+
+        return barriers;
     }
 
     // One path into the reload writes the register again after its spill, the other does not: the lane is the

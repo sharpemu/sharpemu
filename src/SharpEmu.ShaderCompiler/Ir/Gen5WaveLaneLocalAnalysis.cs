@@ -5,12 +5,18 @@ using System.Numerics;
 
 namespace SharpEmu.ShaderCompiler.Ir;
 
-public sealed record Gen5CooperativeHalvesPlan(IReadOnlySet<uint> WaveReads, IReadOnlySet<uint> WaveBranches);
+public sealed record Gen5CooperativeHalvesPlan(IReadOnlySet<uint> WaveReads, IReadOnlySet<uint> WaveBranches)
+{
+    public IReadOnlySet<uint> Meetings { get; init; } = new HashSet<uint>();
+    public IReadOnlyDictionary<uint, uint[]> MaskReads { get; init; } = new Dictionary<uint, uint[]>();
+}
 
 public static class Gen5WaveLaneLocalAnalysis
 {
     private const int VccLo = 106;
     private const int VccHi = 107;
+    // The trap handler's registers, which no shader names, stand for the scalars a shader spills to vector lanes.
+    private const int FirstSpill = 108;
     private const int M0 = 124;
     private const int Scc = 125;
     private const int ExecLo = 126;
@@ -71,10 +77,11 @@ public static class Gen5WaveLaneLocalAnalysis
         Other,
     }
 
+    // What a scalar register holds behind a lane-mask branch: below Zero, the word the register of that number held at
+    // the branch, so a value that was copied, spilled or put back is still known.
     private enum Sym : byte
     {
-        Original,
-        Zero,
+        Zero = ScalarCount,
         Ones,
         Unknown,
     }
@@ -119,6 +126,12 @@ public static class Gen5WaveLaneLocalAnalysis
         public int WrittenVectorStart { get; init; } = -1;
 
         public int WrittenVectorCount { get; init; }
+
+        // Whether a DS instruction reads or writes shared memory lane by lane.
+        public (bool Read, bool Write) Shared { get; init; }
+
+        public bool SharesMemory => Shared.Read || Shared.Write;
+
         public uint[] RayInstanceWrites { get; init; } = [];
 
         public bool Wide { get; init; }
@@ -252,32 +265,19 @@ public static class Gen5WaveLaneLocalAnalysis
         "SCselectB32", "SCselectB64",
     };
 
-    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, out string reason) =>
-        IsLaneLocal(program, sharedFlatPcs, 0, out reason);
-
-    // Only a single fully launched wave may claim its declared LDS. A second wave reuses the same lane numbers.
-    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, uint singleWaveLdsDwords, out string reason) =>
-        Prove(program, sharedFlatPcs, singleWaveLdsDwords, cooperative: false, launchesEveryLane: true, out _, out reason);
-
-    public static bool CanCooperate(
-        Gen5ShaderProgram program,
-        IReadOnlySet<uint> sharedFlatPcs,
-        uint singleWaveLdsDwords,
-        bool launchesEveryLane,
-        out Gen5CooperativeHalvesPlan plan,
-        out string reason) =>
-        Prove(program, sharedFlatPcs, singleWaveLdsDwords, cooperative: true, launchesEveryLane, out plan, out reason);
-
     private static readonly Gen5CooperativeHalvesPlan NoCooperation = new(new HashSet<uint>(), new HashSet<uint>());
 
-    private static bool Prove(
+    // Only a fully launched group can use shared memory. Only a single wave can add workgroup barriers.
+    public static bool Prove(
         Gen5ShaderProgram program,
         IReadOnlySet<uint> sharedFlatPcs,
         uint singleWaveLdsDwords,
         bool cooperative,
         bool launchesEveryLane,
         out Gen5CooperativeHalvesPlan plan,
-        out string reason)
+        out string reason,
+        uint completeWaves = 0,
+        IReadOnlyDictionary<uint, (uint Register, uint Lane)>? laneSpills = null)
     {
         plan = NoCooperation;
         var instructions = program.Instructions;
@@ -299,9 +299,22 @@ public static class Gen5WaveLaneLocalAnalysis
             return false;
         }
 
+        if (laneSpills is { Count: > 0 })
+        {
+            // Only a lane that runs keeps its spills in the register too.
+            if (completeWaves == 0 && instructions.Any(instruction => instruction.Opcode == "VReadlaneB32" && !laneSpills.ContainsKey(instruction.Pc) &&
+                    laneSpills.Values.Any(spill => instruction.Sources[0] == Gen5Operand.Vector(spill.Register))))
+            {
+                reason = "V_READLANE of a lane that may not run";
+                return false;
+            }
+
+            MoveLaneSpills(ops, blocks, laneSpills);
+        }
+
         var privateSpills = singleWaveLdsDwords >= 64 && sharedFlatPcs.Count == 0 &&
             HasPrivateSpills(instructions, ops, blocks, singleWaveLdsDwords);
-        var analysis = new Analysis(ops, blocks, privateSpills, cooperative, launchesEveryLane);
+        var analysis = new Analysis(ops, blocks, privateSpills, cooperative, launchesEveryLane, sharedFlatPcs.Count == 0 ? completeWaves : 0);
         if (!analysis.Run(out reason))
         {
             return false;
@@ -315,47 +328,167 @@ public static class Gen5WaveLaneLocalAnalysis
         return true;
     }
 
-    private static bool HasPrivateSpills(IReadOnlyList<Gen5ShaderInstruction> instructions, Op[] ops, Block[] blocks, uint ldsDwords)
+    private readonly record struct LaneSpill(int Index, int Block, bool Reload, (uint Register, uint Lane) Slot, Operand Scalar);
+
+    // Every invocation that runs a spill keeps a copy of the scalar, so the spill and its reload become moves of that
+    // scalar, and all checks follow it, a lane mask included. The two words of a mask must move as the pair they are.
+    private static void MoveLaneSpills(Op[] ops, Block[] blocks, IReadOnlyDictionary<uint, (uint Register, uint Lane)> laneSpills)
     {
-        // Require the zero base and every ADDTID in one basic block. No branch can bypass the definition
-        // or enter between spills. ScalarDefs includes pair writes, scalar loads and carry destinations.
-        Block? region = null;
-        foreach (var block in blocks)
+        var moves = new List<LaneSpill>();
+        for (var block = 0; block < blocks.Length; block++)
         {
-            for (var index = block.Start; index < block.End; index++)
+            for (var index = blocks[block].Start; index < blocks[block].End; index++)
             {
-                var op = ops[index];
-                var instruction = instructions[index];
-                if (instruction.Control is Gen5GlobalMemoryControl { UsesFlatAddress: true } ||
-                    instruction.Sources.Any(static source => source.Kind == Gen5OperandKind.EncodedConstant && source.Value is 235 or 236))
+                if (laneSpills.TryGetValue(ops[index].Pc, out var slot))
                 {
-                    return false;
-                }
-
-                if (Test(ScalarDefs(op, false), M0))
-                {
-                    if (region is not null || op.Destination.ScalarIndex != M0 || !MovesZero(instruction))
-                    {
-                        return false;
-                    }
-
-                    region = block;
-                }
-
-                // The address is slot + 4 * lane. A repeated slot is safe, distinct aligned slots cannot
-                // overlap, and the whole slot must fit before the emitter wraps the dword index.
-                if (op.Family == Family.Ds &&
-                    (block != region || op.Opcode is not ("DsWriteAddtidB32" or "DsReadAddtidB32") ||
-                     op.Source(0).ScalarIndex != M0 || instruction.Control is not Gen5DataShareControl { Gds: false } ds ||
-                     ds.SingleOffsetBytes % (64 * sizeof(uint)) != 0 || ds.SingleOffsetBytes / sizeof(uint) + 64 > ldsDwords))
-                {
-                    return false;
+                    var reload = ops[index].Opcode == "VReadlaneB32";
+                    moves.Add(new LaneSpill(index, block, reload, slot, reload ? ops[index].Destination : ops[index].Source(0)));
                 }
             }
         }
 
-        return region is not null;
+        var places = new Dictionary<(uint, uint), int>();
+        var partners = new Dictionary<int, int>();
+        for (var first = 0; first < moves.Count; first++)
+        {
+            if (!partners.ContainsKey(moves[first].Index) && Partner(ops, moves, first) is { } second)
+            {
+                var (low, high) = moves[first].Scalar.ScalarIndex % 2 == 0 ? (moves[first].Slot, second.Slot) : (second.Slot, moves[first].Slot);
+                if (!places.ContainsKey(low) && !places.ContainsKey(high))
+                {
+                    places[low] = FirstSpill + places.Count;
+                    places[high] = FirstSpill + places.Count;
+                }
+
+                if (places.TryGetValue(low, out var place) && place % 2 == 0 && places.GetValueOrDefault(high) == place + 1)
+                {
+                    partners[moves[first].Index] = second.Index;
+                    partners[second.Index] = moves[first].Index;
+                }
+            }
+        }
+
+        foreach (var move in moves)
+        {
+            places.TryAdd(move.Slot, FirstSpill + places.Count);
+        }
+
+        var taken = ops.Aggregate(UInt128.Zero, static (set, op) => set | ScalarUses(op) | ScalarDefs(op, false));
+        if (places.Values.Any(place => place >= M0 || Test(taken, place)))
+        {
+            return;
+        }
+
+        foreach (var move in moves)
+        {
+            // A pair moves at its second word; nothing between the two reads or writes it.
+            var paired = partners.TryGetValue(move.Index, out var partner);
+            var align = paired ? ~1 : ~0;
+            var spill = Operand.Scalar(places[move.Slot] & align);
+            var scalar = paired ? Operand.Scalar(move.Scalar.ScalarIndex & align) : move.Scalar;
+            ops[move.Index] = partner > move.Index
+                ? new Op { Pc = ops[move.Index].Pc, Opcode = "SNop", Family = Family.Sopp, Sources = [], Widths = [] }
+                : new Op
+                {
+                    Pc = ops[move.Index].Pc, Opcode = paired ? "SMovB64" : "SMovB32", Family = Family.Sop1, Wide = paired,
+                    Sources = [move.Reload ? spill : scalar], Widths = [paired ? 2 : 1], Destination = move.Reload ? scalar : spill,
+                };
+        }
     }
+
+    // The next move of the other word of the same scalar pair in the block, where nothing between reads or writes the pair
+    // or either slot.
+    private static LaneSpill? Partner(Op[] ops, List<LaneSpill> moves, int first)
+    {
+        var move = moves[first];
+        var word = move.Scalar.ScalarIndex;
+        if (!PairBase(word & ~1))
+        {
+            return null;
+        }
+
+        for (var second = first + 1; second < moves.Count && moves[second].Block == move.Block; second++)
+        {
+            var other = moves[second];
+            if (other.Reload != move.Reload || other.Scalar.ScalarIndex != (word ^ 1))
+            {
+                continue;
+            }
+
+            var pair = Bit(word) | Bit(word ^ 1);
+            for (var index = move.Index + 1; index < other.Index; index++)
+            {
+                if (((ScalarDefs(ops[index], false) | (move.Reload ? ScalarUses(ops[index]) : UInt128.Zero)) & pair) != 0)
+                {
+                    return null;
+                }
+            }
+
+            return other.Slot != move.Slot &&
+                !moves.Skip(first + 1).Take(second - first - 1).Any(between => between.Slot == move.Slot || between.Slot == other.Slot) ? other : null;
+        }
+
+        return null;
+    }
+
+    private static bool HasPrivateSpills(IReadOnlyList<Gen5ShaderInstruction> instructions, Op[] ops, Block[] blocks, uint ldsDwords)
+    {
+        if (!ops.Any(static op => op.Family == Family.Ds) || instructions.Any(static instruction =>
+                instruction.Control is Gen5GlobalMemoryControl { UsesFlatAddress: true } ||
+                instruction.Sources.Any(static source => source.Kind == Gen5OperandKind.EncodedConstant && source.Value is 235 or 236)))
+        {
+            return false;
+        }
+
+        // A spill may be reloaded in another block. Its base is zero where every path from the entry last moved zero
+        // into M0, so a block keeps the zero base until one of its predecessors loses it.
+        var zeroBase = new bool[blocks.Length];
+        Array.Fill(zeroBase, true, 1, blocks.Length - 1);
+        for (var changed = true; changed;)
+        {
+            changed = false;
+            for (var block = 0; block < blocks.Length; block++)
+            {
+                var zero = zeroBase[block];
+                for (var index = blocks[block].Start; index < blocks[block].End; index++)
+                {
+                    zero = HasZeroBase(instructions[index], ops[index], zero);
+                }
+
+                foreach (var successor in blocks[block].Successors)
+                {
+                    changed |= !zero && zeroBase[successor];
+                    zeroBase[successor] &= zero;
+                }
+            }
+        }
+
+        for (var block = 0; block < blocks.Length; block++)
+        {
+            var zero = zeroBase[block];
+            for (var index = blocks[block].Start; index < blocks[block].End; index++)
+            {
+                // The address is slot + 4 * lane. A repeated slot is safe, distinct aligned slots cannot
+                // overlap, and the whole slot must fit before the emitter wraps the dword index.
+                var op = ops[index];
+                if (op.Family == Family.Ds &&
+                    (!zero || op.Opcode is not ("DsWriteAddtidB32" or "DsReadAddtidB32") ||
+                     op.Source(0).ScalarIndex != M0 || instructions[index].Control is not Gen5DataShareControl { Gds: false } ds ||
+                     ds.SingleOffsetBytes % (64 * sizeof(uint)) != 0 || ds.SingleOffsetBytes / sizeof(uint) + 64 > ldsDwords))
+                {
+                    return false;
+                }
+
+                zero = HasZeroBase(instructions[index], op, zero);
+            }
+        }
+
+        return true;
+    }
+
+    // ScalarDefs includes pair writes, scalar loads and carry destinations.
+    private static bool HasZeroBase(Gen5ShaderInstruction instruction, Op op, bool before) =>
+        Test(ScalarDefs(op, false), M0) ? op.Destination.ScalarIndex == M0 && MovesZero(instruction) : before;
 
     private static bool MovesZero(Gen5ShaderInstruction instruction) => instruction switch
     {
@@ -406,6 +539,11 @@ public static class Gen5WaveLaneLocalAnalysis
                 if (PartialWriteOpcodes.Contains(opcode) && destination.Kind == Kind.Scalar)
                 {
                     mapped.Add(destination);
+                }
+                else if (opcode == "SGetpcB64")
+                {
+                    // Its source field is unused.
+                    mapped = [];
                 }
 
                 break;
@@ -599,6 +737,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 (opcode.Contains("16", StringComparison.Ordinal) && !opcode.StartsWith("VPk", StringComparison.Ordinal)),
             WrittenVectorStart = writtenStart,
             WrittenVectorCount = writtenCount,
+            Shared = SharedAccess(instruction),
             RayInstanceWrites = instruction.Control is Gen5RayIntersectControl { Bvh8: true } ray8
                 ? Enumerable.Range(4, 6).Select(ray8.GetAddressRegister).ToArray() : [],
             Wide = wide,
@@ -617,6 +756,13 @@ public static class Gen5WaveLaneLocalAnalysis
             },
         };
     }
+
+    private static (bool Read, bool Write) SharedAccess(Gen5ShaderInstruction instruction) =>
+        instruction.Control is not Gen5DataShareControl { Gds: false } || instruction.Opcode is "DsSwizzleB32" or "DsPermuteB32" or
+            "DsBpermuteB32" or "DsAppend" or "DsConsume" or "DsNop" ? (false, false)
+        : instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal) ? (true, false)
+        : instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? (false, true)
+        : (true, true);
 
     private static int SourceWidth(string opcode, Family family, int index, bool wide)
     {
@@ -732,13 +878,9 @@ public static class Gen5WaveLaneLocalAnalysis
                 return "V_READLANE";
             case "VWritelaneB32":
                 return "V_WRITELANE";
-            case "VMbcntLoU32B32":
-            case "VMbcntHiU32B32":
-                return "V_MBCNT";
             case "SQuadmaskB64":
             case "SBitreplicateB64B32":
                 return "lane-mask layout";
-            case "SGetpcB64":
             case "SSetpcB64":
             case "SSwappcB64":
             case "SCbranchJoin":
@@ -1085,7 +1227,7 @@ public static class Gen5WaveLaneLocalAnalysis
         return defs;
     }
 
-    private sealed class Analysis(Op[] ops, Block[] blocks, bool privateSpills, bool cooperative, bool launchesEveryLane)
+    private sealed class Analysis(Op[] ops, Block[] blocks, bool privateSpills, bool cooperative, bool launchesEveryLane, uint completeWaves)
     {
         private const int MaxRounds = 256;
 
@@ -1095,6 +1237,13 @@ public static class Gen5WaveLaneLocalAnalysis
         private readonly Op[] _ops = ops;
         private readonly Block[] _blocks = blocks;
         private readonly List<Loop> _loops = [];
+
+
+        private readonly Dictionary<uint, uint[]> _maskReads = [];
+        private readonly HashSet<uint> _meetings = [];
+
+        // By the block that branches there, the blocks that one half may run without the other.
+        private readonly Dictionary<int, bool[]> _regions = [];
 
         public bool Run(out string reason)
         {
@@ -1107,6 +1256,7 @@ public static class Gen5WaveLaneLocalAnalysis
             for (var round = 0; round < MaxRounds; round++)
             {
                 _grew = false;
+                _regions.Clear();
                 if (!RunRound(out reason))
                 {
                     return false;
@@ -1142,13 +1292,50 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
             }
 
-            return new Gen5CooperativeHalvesPlan(reads, branches);
+            return new Gen5CooperativeHalvesPlan(reads, branches) { MaskReads = _maskReads, Meetings = _meetings };
         }
 
-        private void Cooperate(ref bool shared)
+        private bool Cooperate(ref bool shared)
         {
+            if (!cooperative) return false;
             _grew |= !shared;
-            shared = true;
+            return shared = true;
+        }
+
+        private bool RunsApart(int block) => _regions.Values.Any(region => region[block]);
+
+        private bool ExchangeMasks(int index, in State state)
+        {
+            if (MasksReadAsValues(_ops[index], state) is not { } masks) return false;
+            _maskReads[_ops[index].Pc] = masks;
+            return true;
+        }
+
+        // The lane masks the operation reads as values, by their first registers, where the halves can hand each other their
+        // words of all of them.
+        private uint[]? MasksReadAsValues(Op op, in State state)
+        {
+            var read = UInt128.Zero;
+            for (var source = 0; source < op.Sources.Length; source++)
+            {
+                read |= source == op.Select ? UInt128.Zero : ScalarRange(op.Sources[source], op.Widths[source]) & state.Mask;
+            }
+
+            var masks = new List<uint>();
+            for (var register = 0; register < ScalarCount; register += 2)
+            {
+                if (Test(read, register) || Test(read, register + 1))
+                {
+                    if (!cooperative || completeWaves != 1 || !LaneMask(Operand.Scalar(register), state))
+                    {
+                        return null;
+                    }
+
+                    masks.Add((uint)register);
+                }
+            }
+
+            return [.. masks];
         }
 
         private bool RunRound(out string reason)
@@ -1231,7 +1418,91 @@ public static class Gen5WaveLaneLocalAnalysis
                 output[block] = state;
             }
 
-            return WaveBranches(output, reached, out reason);
+            if (!WaveBranches(output, reached, out reason)) return false;
+            if (_grew || privateSpills || completeWaves == 0) return true;
+
+            var alone = OrderSharedAccesses(reached);
+            if (alone < 0) return true;
+            var owner = Array.FindIndex(_blocks, block => alone < block.End);
+            foreach (var (branch, region) in _regions)
+            {
+                if (region[owner]) Cooperate(ref _waveBranches[branch]);
+            }
+
+            if (_grew) return true;
+            reason = $"LDS order (0x{_ops[alone].Pc:X})";
+            return false;
+        }
+
+        private (bool Read, bool Write) SharedAccessesOf(bool[] region)
+        {
+            var (read, write) = (false, false);
+            for (var block = 0; block < _blocks.Length; block++)
+            {
+                for (var index = _blocks[block].Start; region[block] && index < _blocks[block].End; index++)
+                {
+                    read |= _ops[index].Shared.Read;
+                    write |= _ops[index].Shared.Write;
+                }
+            }
+
+            return (read, write);
+        }
+
+        // Between two shared memory accesses of which one writes, the halves meet, so that neither passes the other. The result
+        // is the first access that cannot wait for the other half, or -1.
+        private int OrderSharedAccesses(bool[] reached)
+        {
+            // What the last shared access on some way to a block did.
+            var entering = new (bool Read, bool Write)[_blocks.Length];
+            var alone = -1;
+            for (var changed = true; changed;)
+            {
+                (changed, alone) = (false, -1);
+                _meetings.Clear();
+                for (var block = 0; block < _blocks.Length; block++)
+                {
+                    var last = entering[block];
+                    for (var index = _blocks[block].Start; reached[block] && index < _blocks[block].End; index++)
+                    {
+                        var op = _ops[index];
+                        var next = op.Shared;
+                        // Before a region that only one half may run, the halves settle everything it could touch.
+                        if (index == _blocks[block].End - 1 && _regions.TryGetValue(block, out var region) && !RunsApart(block))
+                        {
+                            next = SharedAccessesOf(region);
+                        }
+
+                        if (_waveReads[index] || _maskReads.ContainsKey(op.Pc) || (_waveBranches[block] && index == _blocks[block].End - 1))
+                        {
+                            last = default;
+                        }
+                        else if ((next.Write && (last.Read || last.Write)) || (next.Read && last.Write))
+                        {
+                            last = default;
+                            if (cooperative && !RunsApart(block))
+                            {
+                                _meetings.Add(op.Pc);
+                            }
+                            else if (alone < 0)
+                            {
+                                alone = index;
+                            }
+                        }
+
+                        last = op.Opcode == "SBarrier" ? default : op.SharesMemory ? op.Shared : last;
+                    }
+
+                    foreach (var successor in _blocks[block].Successors)
+                    {
+                        var merged = (entering[successor].Read || last.Read, entering[successor].Write || last.Write);
+                        changed |= merged != entering[successor];
+                        entering[successor] = merged;
+                    }
+                }
+            }
+
+            return alone;
         }
 
         private bool FindLoops()
@@ -1402,6 +1673,11 @@ public static class Gen5WaveLaneLocalAnalysis
 
             for (var index = 0; index < op.Sources.Length; index++)
             {
+                if (index == op.Select)
+                {
+                    continue;
+                }
+
                 var source = op.Sources[index];
                 switch (source.Kind)
                 {
@@ -1561,7 +1837,7 @@ public static class Gen5WaveLaneLocalAnalysis
             return writesExec && narrowing;
         }
 
-        private static void Transfer(Op op, ref State state)
+        private void Transfer(Op op, ref State state)
         {
             var before = state;
             var narrowed = UpdateMaskFacts(op, before, ref state);
@@ -1585,6 +1861,7 @@ public static class Gen5WaveLaneLocalAnalysis
                         mask = mask || IsMask(op, source, before);
                     }
 
+                    mask = mask && (IsMaskOperation(op.Opcode) || MasksReadAsValues(op, before) is null);
                     if (SccReaders.Contains(op.Opcode))
                     {
                         mask = mask || before.SccMask;
@@ -1659,11 +1936,14 @@ public static class Gen5WaveLaneLocalAnalysis
 
                     if (op.Destination.Kind == Kind.Vector)
                     {
-                        var uniform = op.Select < 0 &&
-                            op.Opcode is not ("VPermlane16B32" or "VPermlanex16B32") &&
+                        // A select by a mask that holds every active lane or none takes the same side in all of them.
+                        var uniform = (op.Select < 0 || Facts(op.Source(op.Select), before).Covers) &&
+                            op.Opcode is not ("VPermlane16B32" or "VPermlanex16B32" or "VMbcntLoU32B32" or "VMbcntHiU32B32") &&
                             UniformSources(op, before);
                         var register = op.Destination.Register;
                         state.SetUniform(register, uniform && (!op.PartialVector || before.Uniform(register)));
+                        // A swap writes its source as well.
+                        if (op.Opcode == "VSwapB32") state.SetUniform(op.Source(0).Register, uniform);
                         if (op.Wide)
                         {
                             state.SetUniform(register + 1, uniform && before.Uniform(register + 1));
@@ -1686,6 +1966,7 @@ public static class Gen5WaveLaneLocalAnalysis
 
         private static State OnEdge(Block block, int successor, State state)
         {
+            // After a branch the halves decided together, the lane it went by can be the other half's.
             if (block.Condition == Condition.None || block.TrueBlock == block.FalseBlock)
             {
                 return state;
@@ -1715,7 +1996,7 @@ public static class Gen5WaveLaneLocalAnalysis
         {
             cooperation = Cooperation.None;
             var op = _ops[index];
-            if (cooperative && op.Opcode == "SBarrier")
+            if ((cooperative || completeWaves > 0) && op.Opcode == "SBarrier")
             {
                 return null;
             }
@@ -1743,7 +2024,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 return refused;
             }
 
-            if (op.Family == Family.Ds && !privateSpills)
+            if (op.Family == Family.Ds && !privateSpills && (completeWaves == 0 || !op.SharesMemory))
             {
                 return "LDS";
             }
@@ -1752,7 +2033,7 @@ public static class Gen5WaveLaneLocalAnalysis
             var sop = op.Family is Family.Sop1 or Family.Sop2;
             if ((Test(written, ExecLo) || Test(written, ExecHi)) &&
                 !IsCompare(op) &&
-                !(sop && IsMaskOperation(op.Opcode) && op.Wide))
+                !(sop && (IsMaskOperation(op.Opcode) ? op.Wide : completeWaves == 1 && op.Opcode == "SBfmB64")))
             {
                 return "EXEC set from the wave's layout";
             }
@@ -1793,17 +2074,18 @@ public static class Gen5WaveLaneLocalAnalysis
                         mask = mask || IsMask(op, source, state);
                     }
 
-                    if (mask && !IsMaskOperation(op.Opcode))
+                    if (mask && !IsMaskOperation(op.Opcode) && !ExchangeMasks(index, state))
                     {
                         return "a lane mask used as a scalar value";
                     }
 
                     if (op.Destination.ScalarIndex is ExecLo or ExecHi || IsSaveExec(op.Opcode))
                     {
-                        var layout = !op.Wide;
-                        foreach (var source in op.Sources)
+                        // A value that is not a mask is the same in both halves, and each finds its lanes' bits in it.
+                        var layout = !op.Wide && !(completeWaves == 1 && op.Opcode == "SBfmB64");
+                        for (var source = 0; source < op.Sources.Length; source++)
                         {
-                            layout = layout || !LaneMask(source, state);
+                            layout = layout || !(LaneMask(op.Sources[source], state) || (completeWaves == 1 && !IsMask(op, source, state)));
                         }
 
                         if (layout)
@@ -1849,7 +2131,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 {
                     for (var source = 0; source < op.Sources.Length; source++)
                     {
-                        if (source != op.Select && IsMask(op, source, state))
+                        if (source != op.Select && IsMask(op, source, state) && !ExchangeMasks(index, state))
                         {
                             return "a lane mask broadcast to the lanes";
                         }
@@ -2009,21 +2291,27 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
 
                 var register = operand.ScalarIndex;
-                if (!PairBase(register) || syms[register] != syms[register + 1])
-                {
-                    return Sym.Unknown;
-                }
-
-                return syms[register] == Sym.Original && register != destination ? Sym.Unknown : syms[register];
+                return PairBase(register) && syms[register + 1] == High(syms[register]) ? syms[register] : Sym.Unknown;
             }
+
+            static Sym High(Sym low) => low < Sym.Zero ? low + 1 : low;
 
             var a = Pair(op.Source(0));
             var b = Pair(op.Source(1));
-            var e = syms[ExecLo] == syms[ExecHi] ? syms[ExecLo] : Sym.Unknown;
+            var e = Pair(Operand.Scalar(ExecLo));
             var value = Sym.Unknown;
             var exec = Sym.Unknown;
             switch (op.Opcode)
             {
+                case "SMovB32":
+                    value = op.Source(0) switch
+                    {
+                        { Kind: Kind.Zero } => Sym.Zero,
+                        { Kind: Kind.AllOnes } => Sym.Ones,
+                        { ScalarIndex: >= 0 and var source } => syms[source],
+                        _ => Sym.Unknown,
+                    };
+                    break;
                 case "SMovB64":
                     value = a;
                     break;
@@ -2120,13 +2408,17 @@ public static class Gen5WaveLaneLocalAnalysis
             if (IsSaveExec(op.Opcode))
             {
                 syms[ExecLo] = exec;
-                syms[ExecHi] = exec;
+                syms[ExecHi] = High(exec);
             }
 
-            if (PairBase(destination) && (ScalarDestination64(op.Opcode) || IsCompare(op)))
+            if (op.Opcode == "SMovB32" && destination >= 0)
             {
                 syms[destination] = value;
-                syms[destination + 1] = value;
+            }
+            else if (PairBase(destination) && (ScalarDestination64(op.Opcode) || IsCompare(op)))
+            {
+                syms[destination] = value;
+                syms[destination + 1] = High(value);
             }
 
             return syms[ExecLo] != Sym.Zero || syms[ExecHi] != Sym.Zero ? "EXEC gaining a half's lanes" : null;
@@ -2160,7 +2452,7 @@ public static class Gen5WaveLaneLocalAnalysis
             : b == Sym.Ones ? Not(a)
             : Sym.Unknown;
 
-        private bool Ways(int seed, int merge, Sym[] entry, Sym[] atMerge, out string? reason)
+        private bool Ways(int seed, int merge, Sym[] entry, Sym[] atMerge, bool[] region, out string? reason)
         {
             reason = null;
             Array.Fill(atMerge, Sym.Unknown);
@@ -2195,10 +2487,14 @@ public static class Gen5WaveLaneLocalAnalysis
             work.Enqueue(seed);
             while (work.TryDequeue(out var block))
             {
+                region[block] = true;
+                if (_waveBranches[block]) return false;
                 queued[block] = false;
                 var syms = (Sym[])input[block].Clone();
                 for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
                 {
+                    // A branch around an exchange must be taken by both halves together.
+                    if (_waveReads[index] || _maskReads.ContainsKey(_ops[index].Pc)) return false;
                     if (SymTransfer(_ops[index], syms) is { } refused)
                     {
                         reason = $"{refused} between a lane-mask branch and its merge (0x{_ops[index].Pc:X})";
@@ -2243,45 +2539,6 @@ public static class Gen5WaveLaneLocalAnalysis
             return true;
         }
 
-        private bool PassesWaveOperation(int first, int second, int merge)
-        {
-            var seen = new bool[_blocks.Length];
-            var work = new Stack<int>();
-            void Visit(int block)
-            {
-                if (block != merge && !seen[block])
-                {
-                    seen[block] = true;
-                    work.Push(block);
-                }
-            }
-
-            Visit(first);
-            Visit(second);
-            while (work.TryPop(out var block))
-            {
-                if (_waveBranches[block])
-                {
-                    return true;
-                }
-
-                for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
-                {
-                    if (_waveReads[index] || _ops[index].Opcode == "SBarrier")
-                    {
-                        return true;
-                    }
-                }
-
-                foreach (var successor in _blocks[block].Successors)
-                {
-                    Visit(successor);
-                }
-            }
-
-            return false;
-        }
-
         private bool WaveBranches(State[] output, bool[] reached, out string reason)
         {
             var count = _blocks.Length;
@@ -2292,7 +2549,10 @@ public static class Gen5WaveLaneLocalAnalysis
             {
                 for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
                 {
-                    use[block] |= ScalarUses(_ops[index]) & ~def[block];
+                    // Every private spill finds zero in M0 on each path to it (HasPrivateSpills), so also on the way
+                    // a half takes past a block that sets it again.
+                    var uses = ScalarUses(_ops[index]);
+                    use[block] |= (privateSpills && _ops[index].Family == Family.Ds ? uses & ~Bit(M0) : uses) & ~def[block];
                     def[block] |= ScalarDefs(_ops[index], true);
                 }
             }
@@ -2424,7 +2684,7 @@ public static class Gen5WaveLaneLocalAnalysis
                     }
                 }
 
-                var entry = new Sym[ScalarCount];
+                var entry = Enumerable.Range(0, ScalarCount).Select(static register => (Sym)register).ToArray();
                 entry[ExecLo] = Sym.Zero;
                 entry[ExecHi] = Sym.Zero;
                 if (vcc)
@@ -2442,17 +2702,13 @@ public static class Gen5WaveLaneLocalAnalysis
                     }
                 }
 
-                if (cooperative && PassesWaveOperation(halfWay, waveWay, merge))
+                var region = new bool[count];
+                // Where a half cannot decide the branch alone, both decide it together.
+                if (!Ways(halfWay, merge, entry, half, region, out var halfReason) ||
+                    !Ways(waveWay, merge, entry, wave, region, out halfReason))
                 {
-                    Cooperate(ref _waveBranches[block]);
-                    continue;
-                }
-
-                if (!Ways(halfWay, merge, entry, half, out var halfReason))
-                {
-                    if (cooperative)
+                    if (Cooperate(ref _waveBranches[block]))
                     {
-                        Cooperate(ref _waveBranches[block]);
                         continue;
                     }
 
@@ -2460,16 +2716,10 @@ public static class Gen5WaveLaneLocalAnalysis
                     return false;
                 }
 
-                if (!Ways(waveWay, merge, entry, wave, out var waveReason))
+                // Two halves with lanes decide alike.
+                if (completeWaves != 0 && !output[block].Active)
                 {
-                    if (cooperative)
-                    {
-                        Cooperate(ref _waveBranches[block]);
-                        continue;
-                    }
-
-                    reason = waveReason!;
-                    return false;
+                    _regions[block] = region;
                 }
 
                 if (merge == count)
@@ -2486,14 +2736,8 @@ public static class Gen5WaveLaneLocalAnalysis
                     }
                 }
 
-                if (escaping.Count != 0)
+                if (escaping.Count != 0 && !Cooperate(ref _waveBranches[block]))
                 {
-                    if (cooperative)
-                    {
-                        Cooperate(ref _waveBranches[block]);
-                        continue;
-                    }
-
                     reason = $"scalar state escapes a lane-mask branch (0x{_ops[current.End - 1].Pc:X}: {string.Join(' ', escaping)})";
                     return false;
                 }

@@ -56,7 +56,174 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
         Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
         Add(EndProgram(0));
-        return Gen5WaveLaneLocalAnalysis.IsLaneLocal(Program([.. _instructions]), sharedFlatPcs.ToHashSet(), out reason);
+        return Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), sharedFlatPcs.ToHashSet(), 0, false, true, out _, out reason);
+    }
+
+    // Every lane write and read of the program is a proven spill or its reload, as the translator reports them.
+    private bool AnalyzeSpills(out string reason)
+    {
+        Add(EndProgram(0));
+        var spills = _instructions.Where(static instruction => instruction.Opcode is "VWritelaneB32" or "VReadlaneB32")
+            .ToDictionary(static instruction => instruction.Pc, static instruction =>
+                ((instruction.Opcode == "VReadlaneB32" ? instruction.Sources[0] : instruction.Destinations[0]).Value, instruction.Sources[1].Value));
+        return Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, false, true, out _, out reason, laneSpills: spills);
+    }
+
+    [Fact]
+    public void ASwapGivesTheSecondRegisterTheValuesOfTheLanes()
+    {
+        Add(MoveVector(0, 3, 0));
+        Add(Vop1(0, "VSwapB32", 0, Gen5Operand.Vector(3)) with
+        {
+            Sources = [Gen5Operand.Vector(3), Gen5Operand.Vector(0)], Destinations = [Gen5Operand.Vector(0), Gen5Operand.Vector(3)],
+        });
+        Add(ReadFirstLane(0, 20, 3));
+        Add(MoveVectorFromScalar(0, 4, 20));
+
+        Assert.False(Analyze(out _));
+    }
+
+    // The instructions at which the halves of a one-wave workgroup exchange something, or null where they cannot run apart.
+    private uint[]? Exchanges(out string reason, uint waves = 1)
+    {
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
+        Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        return Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, waves == 1, true,
+            out var plan, out reason, waves) ? [.. plan.WaveReads.Concat(plan.WaveBranches).Concat(plan.MaskReads.Keys).Order()] : null;
+    }
+
+    // An OR over the wave: each half reduces its own lanes, and the results come from lanes 31 and 63.
+    [Theory]
+    [InlineData(1u, true)]
+    [InlineData(2u, false)]
+    public void AReductionOverTheWave_ExchangesOnlyItsLaneReads(uint waves, bool laneLocal)
+    {
+        Lane();
+        Add(Sop1(0, "SOrn2SaveexecB64", 52, Gen5Operand.Scalar(Exec)));
+        Add(Vop3(0, "VCndmaskB32", 32, Operand(0), Gen5Operand.Vector(2), Gen5Operand.Scalar(52)));
+        Add(Vop3(0, "VPermlanex16B32", 33, Gen5Operand.Vector(32), AllLanes, AllLanes));
+        Add(Vop2(0, "VOrB32", 32, Gen5Operand.Vector(32), Gen5Operand.Vector(33)));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(52)));
+        var low = Add(ReadLane(0, 20, 32, 31));
+        var high = Add(ReadLane(0, 21, 32, 63));
+        Add(Sop2(0, "SOrB32", 20, Gen5Operand.Scalar(20), Gen5Operand.Scalar(21)));
+        Add(MoveVectorFromScalar(0, 4, 20));
+
+        var exchanges = Exchanges(out var reason, waves);
+        Assert.Equal(laneLocal ? new[] { low, high } : null, exchanges);
+        Assert.True(laneLocal || reason.Contains("V_READLANE", StringComparison.Ordinal), reason);
+    }
+
+    // The words of a mask come from the two halves; a mask moved word by word has no such words.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AMaskUsedAsAValue_IsPutTogetherFromItsHalves(bool movedByWord)
+    {
+        Lane();
+        CompareTo("VCmpLtU32", 10, Gen5Operand.Vector(2), Operand(40));
+        if (movedByWord) Add(MoveScalarRegister(0, 10, 11));
+        var count = Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(10)));
+        Add(MoveVectorFromScalar(0, 4, 14));
+
+        Assert.Equal(movedByWord ? null : new[] { count }, Exchanges(out var reason));
+        Assert.True(!movedByWord || reason.Contains("a lane mask used as a scalar value", StringComparison.Ordinal), reason);
+    }
+
+    [Fact]
+    public void ABranchByAnyLane_IsDecidedByBothHalves()
+    {
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        Add(Vopc(0, "VCmpGtU32", Operand(40), 2));
+        var skip = Add(Branch(0, "SCbranchVccz", 0));
+        Add(MoveVector(0, 4, 1));
+        Point(skip, Add(Nop(0)));
+
+        Assert.Equal(new[] { skip }, Exchanges(out _));
+    }
+
+    // One half may have no lane left and would skip the exchange, so the halves decide the branch around it together.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnExchangeInAnExecSkip_TakesTheBranchWithIt(bool firstLane)
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 0));
+        Add(MoveVector(0, 4, 0));
+        Add(Vopc(0, "VCmpxGtU32", Operand(20), 2));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        var read = Add(firstLane ? ReadFirstLane(0, 21, 2) : ReadLane(0, 21, 2, 45));
+        Add(MoveVectorFromScalar(0, 4, 21));
+        Point(skip, Add(Sop1(0, "SMovB64", Exec, AllLanes)));
+
+        Assert.Equal(new[] { skip, read }, Exchanges(out _));
+    }
+
+    // A scalar written in the skipped code is read behind it: the half that skips would miss it.
+    [Fact]
+    public void AnExecSkipThatAScalarEscapes_IsDecidedByBothHalves()
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 3));
+        Add(Vopc(0, "VCmpxGtU32", Operand(20), 2));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        Add(MoveScalar(0, 20, 5));
+        Point(skip, Add(Sop1(0, "SMovB64", Exec, AllLanes)));
+        Add(MoveVectorFromScalar(0, 4, 20));
+
+        Assert.Equal(new[] { skip }, Exchanges(out _));
+    }
+
+    // A lane's own number needs nothing of the other half; its rank among the active lanes needs the whole mask.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CountingTheLanesBelow_ExchangesOnlyAMask(bool active)
+    {
+        Lane();
+        var low = Add(Vop3(0, "VMbcntLoU32B32", 3, active ? Gen5Operand.Scalar(Exec) : AllLanes, Operand(0)));
+        var high = Add(Vop3(0, "VMbcntHiU32B32", 3, active ? Gen5Operand.Scalar(Exec + 1) : AllLanes, Gen5Operand.Vector(3)));
+        Add(Vop1(0, "VMovB32", 4, Gen5Operand.Vector(3)));
+
+        Assert.Equal(active ? new[] { low, high } : [], Exchanges(out _));
+    }
+
+    [Fact]
+    public void TheProgramCounter_IsTheSameInBothHalves()
+    {
+        Lane();
+        Add(Sop1(0, "SGetpcB64", 20, Gen5Operand.Scalar(0)));
+        Add(MoveVectorFromScalar(0, 4, 20));
+
+        Assert.True(Analyze(out _));
+    }
+
+    [Fact]
+    public void ExecMadeOfANumber_NeedsNoExchange()
+    {
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        Add(Sop2(0, "SBfmB64", Exec, Operand(40), Operand(0)));
+        Add(MoveVector(0, 4, 1));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+
+        Assert.Equal(Array.Empty<uint>(), Exchanges(out _));
+    }
+
+    [Fact]
+    public void AnExecSkipWithoutAnExchange_StaysWithEachHalf()
+    {
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        Add(Vopc(0, "VCmpxGtU32", Operand(20), 2));
+        SkipUnlessActive(() => Add(MoveVector(0, 4, 1)));
+        var read = Add(ReadLane(0, 21, 2, 45));
+        Add(Vop2(0, "VAddU32", 4, Gen5Operand.Scalar(21), Gen5Operand.Vector(4)));
+
+        Assert.Equal(new[] { read }, Exchanges(out _));
     }
 
     private void AssertRefused(string expected)
@@ -123,6 +290,87 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("LDS");
     }
 
+    private static readonly Gen5ShaderInstruction SharedWrite = DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(2)], []);
+    private static readonly Gen5ShaderInstruction SharedRead = DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(2)], [4]);
+    private static readonly Gen5ShaderInstruction Barrier = new(0, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null);
+
+    // The refusal, or the instructions before which the halves of a complete workgroup of that many waves meet, and those at
+    // which they exchange something.
+    private (string Refused, uint[] Meetings, uint[] Exchanges) Share(uint completeWaves)
+    {
+        Add(EndProgram(0));
+        var shared = Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, completeWaves == 1, true,
+            out var plan, out var reason, completeWaves);
+        return shared ? ("", [.. plan.Meetings.Order()], [.. plan.WaveBranches.Order()]) : (reason[..reason.IndexOf(" (", StringComparison.Ordinal)], [], []);
+    }
+
+    [Theory]
+    [InlineData(0u, false, "LDS")]
+    [InlineData(1u, false, "")]
+    [InlineData(1u, true, "")]
+    [InlineData(2u, false, "LDS order")]
+    [InlineData(2u, true, "")]
+    public void AReadBehindASharedWrite_NeedsTheHalvesToMeet(uint completeWaves, bool barrier, string refused)
+    {
+        Lane();
+        Add(SharedWrite);
+        if (barrier)
+        {
+            Add(Barrier);
+        }
+
+        var read = Add(SharedRead);
+        Add(SharedRead);
+
+        var result = Share(completeWaves);
+        Assert.Equal(refused, result.Refused);
+        Assert.Equal(refused.Length != 0 || barrier ? [] : new[] { read }, result.Meetings);
+    }
+
+    // The halves cannot meet inside a region that one of them may skip: they meet before it, or enter it together.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASharedAccessInAnExecSkip_IsSettledBeforeIt(bool readsItsOwnWrite)
+    {
+        Lane();
+        Add(SharedRead);
+        Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        var skip = _pc;
+        var read = 0u;
+        SkipUnlessActive(() =>
+        {
+            Add(SharedWrite);
+            if (readsItsOwnWrite)
+            {
+                read = Add(SharedRead);
+            }
+        });
+        var behind = Add(SharedRead);
+
+        var result = Share(1);
+        Assert.Empty(result.Refused);
+        Assert.Equal(readsItsOwnWrite ? new[] { read } : new[] { skip, behind }, result.Meetings);
+        Assert.Equal(readsItsOwnWrite ? new[] { skip } : [], result.Exchanges);
+    }
+
+    [Fact]
+    public void ASharedWriteInALoop_MeetsTheReadsOfThePassBefore()
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 4));
+        var loop = Add(SharedWrite);
+        var read = Add(SharedRead);
+        Add(Sop2(0, "SAddU32", 20, Gen5Operand.Scalar(20), Gen5Operand.Source(193)));
+        Add(Sopc(0, "SCmpLgU32", Gen5Operand.Scalar(20), Operand(0)));
+        var back = Add(Branch(0, "SCbranchScc1", 0));
+        Point(back, loop);
+
+        var result = Share(1);
+        Assert.Empty(result.Refused);
+        Assert.Equal(new[] { loop, read }, result.Meetings);
+    }
+
     private static Gen5ShaderInstruction Spill(uint pc, uint offset = 0, bool gds = false) =>
         DataShare(pc, "DsWriteAddtidB32", gds, [M0, Gen5Operand.Vector(2)], [], offset & 255, offset >> 8);
 
@@ -130,7 +378,7 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         DataShare(pc, "DsReadAddtidB32", false, [M0], [4], offset & 255, offset >> 8);
 
     private static bool PrivateSlots(Gen5ShaderProgram program, uint dwords = 128, params uint[] shared) =>
-        Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, shared.ToHashSet(), dwords, out _);
+        Gen5WaveLaneLocalAnalysis.Prove(program, shared.ToHashSet(), dwords, false, true, out _, out _);
 
     [Theory]
     [InlineData(64u, false, true)]
@@ -167,8 +415,29 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         foreach (var first in new[] { Nop(0), MoveScalarRegister(0, 124, 2), MoveScalar(0, 124, 256) })
             Assert.False(PrivateSlots(Program(first, Spill(8), EndProgram(16))));
         Assert.False(PrivateSlots(Program(Branch(0, "SCbranchScc0", 3), MoveScalar(8, 124, 0), Spill(16), EndProgram(24))));
-        foreach (var write in new[] { Sop1(16, "SMovB64", 123, Operand(0)), ScalarLoad(16, 2, 122, 4), MoveScalar(16, 124, 0) })
+        foreach (var write in new[] { Sop1(16, "SMovB64", 123, Operand(0)), ScalarLoad(16, 2, 122, 4), MoveScalar(16, 124, 256) })
             Assert.False(PrivateSlots(Program(zero, Spill(8), write, Reload(24), EndProgram(32))));
+        Assert.True(PrivateSlots(Program(zero, Spill(8), MoveScalar(16, 124, 0), Reload(24), EndProgram(32))));
+    }
+
+    [Fact]
+    public void PrivateSlotsFollowTheirZeroBaseThroughEveryPath()
+    {
+        var zero = MoveScalar(0, 124, 0);
+        // A reload behind a branch, a spill in a loop and a base set on both arms.
+        Assert.True(PrivateSlots(Program(zero, Spill(8), Branch(16, "SCbranchScc0", 3), Nop(24), Reload(32), EndProgram(40))));
+        Assert.True(PrivateSlots(Program(zero, Spill(8), Reload(16), Branch(24, "SCbranchScc0", -5), EndProgram(32))));
+        Assert.True(PrivateSlots(Program(Branch(0, "SCbranchScc0", 5), MoveScalar(8, 124, 0), Branch(16, "SBranch", 3),
+            MoveScalar(24, 124, 0), Spill(32), EndProgram(40))));
+
+        // A half without lanes skips a block that sets the zero base again.
+        Assert.True(PrivateSlots(Program(zero, Spill(8), Branch(16, "SCbranchExecz", 3), MoveScalar(24, 124, 0), Reload(32), EndProgram(40))));
+
+        // Another base arrives over one arm or the back edge, unless that path restores zero.
+        Assert.False(PrivateSlots(Program(zero, Spill(8), Branch(16, "SCbranchScc0", 3), MoveScalar(24, 124, 256), Reload(32), EndProgram(40))));
+        Assert.False(PrivateSlots(Program(zero, Spill(8), MoveScalar(16, 124, 256), Branch(24, "SCbranchScc0", -5), EndProgram(32))));
+        Assert.True(PrivateSlots(Program(zero, Spill(8), MoveScalar(16, 124, 256), MoveScalar(24, 124, 0),
+            Branch(32, "SCbranchScc0", -7), EndProgram(40))));
     }
 
     [Fact]
@@ -364,6 +633,99 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("outside a waterfall loop");
     }
 
+    // v3 is s20 or 7, picked by a scalar compare or by one of the lanes.
+    [Theory]
+    [InlineData(20u, true)]
+    [InlineData(2u, false)]
+    public void ASelectBetweenSharedValues_IsSharedWithAWaveWideMask(uint compared, bool laneLocal)
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 9));
+        Add(MoveVectorFromScalar(0, 3, 20));
+        CompareTo("VCmpLtU32", 106, compared == 2 ? Gen5Operand.Vector(2) : Gen5Operand.Scalar(compared), Gen5Operand.Vector(3));
+        Add(Vop2(0, "VCndmaskB32", 3, Operand(7), Gen5Operand.Vector(3)));
+        Add(ReadFirstLane(0, 21, 3));
+        Add(MoveVectorFromScalar(0, 4, 21));
+
+        Assert.Equal(laneLocal, Analyze(out var reason));
+        Assert.True(laneLocal || reason.Contains("outside a waterfall loop", StringComparison.Ordinal), reason);
+    }
+
+    // EXEC goes to two lanes of v40 and comes back: only word for word.
+    [Theory]
+    [InlineData(10u, 11u, true)]
+    [InlineData(11u, 10u, false)]
+    public void AnExecMaskReloadedFromItsLanes_IsLaneLocal(uint lowLane, uint highLane, bool laneLocal)
+    {
+        Lane();
+        Add(WriteLane(0, 40, Exec + 1, 11));
+        Add(WriteLane(0, 40, Exec, 10));
+        Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        Add(ReadLane(0, 20, 40, lowLane));
+        Add(ReadLane(0, 21, 40, highLane));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
+
+        Assert.Equal(laneLocal, AnalyzeSpills(out var reason));
+        Assert.True(laneLocal || reason.Contains("EXEC set from the wave's layout", StringComparison.Ordinal), reason);
+    }
+
+    // The words of the saved mask come from two different masks.
+    [Fact]
+    public void AMaskChangedBetweenItsTwoSpills_IsRefused()
+    {
+        Lane();
+        Add(WriteLane(0, 40, Exec + 1, 11));
+        Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        Add(WriteLane(0, 40, Exec, 10));
+        Add(ReadLane(0, 20, 40, 10));
+        Add(ReadLane(0, 21, 40, 11));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
+
+        Assert.False(AnalyzeSpills(out var reason));
+        Assert.Contains("EXEC set from the wave's layout", reason, StringComparison.Ordinal);
+    }
+
+    // A region that a half without lanes skips saves s20 in a lane or a register, uses s20 and may put it back.
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public void AScalarReusedInAnExecSkip_MustBePutBack(bool inLane, bool putBack)
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 9));
+        SkipUnlessActive(() =>
+        {
+            Add(inLane ? WriteLane(0, 40, 20, 3) : MoveScalarRegister(0, 22, 20));
+            Add(MoveScalar(0, 20, 7));
+            Add(MoveVectorFromScalar(0, 4, 20));
+            if (putBack)
+            {
+                Add(inLane ? ReadLane(0, 20, 40, 3) : MoveScalarRegister(0, 20, 22));
+            }
+        });
+        Add(MoveVectorFromScalar(0, 3, 20));
+
+        Assert.Equal(putBack, AnalyzeSpills(out var reason));
+        Assert.True(putBack || reason.Contains("scalar state escapes a lane-mask branch", StringComparison.Ordinal), reason);
+    }
+
+    [Fact]
+    public void ASpillWrittenInAnExecSkip_CannotBeReadBehindIt()
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 9));
+        Add(WriteLane(0, 40, 20, 3));
+        Add(MoveScalar(0, 20, 7));
+        SkipUnlessActive(() => Add(WriteLane(0, 40, 20, 3)));
+        Add(ReadLane(0, 21, 40, 3));
+        Add(MoveVectorFromScalar(0, 4, 21));
+
+        Assert.False(AnalyzeSpills(out var reason));
+        Assert.Contains("scalar state escapes a lane-mask branch", reason, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void ReadFirstLaneOfAnAccumulatedLaneValue_IsRefused()
     {
@@ -391,7 +753,7 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
         Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
         Add(EndProgram(0));
-        return Gen5WaveLaneLocalAnalysis.CanCooperate(Program([.. _instructions]), new HashSet<uint>(), 0, launchesEveryLane,
+        return Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, true, launchesEveryLane,
             out var plan, out _) ? plan : null;
     }
 

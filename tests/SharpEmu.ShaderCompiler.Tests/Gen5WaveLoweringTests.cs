@@ -229,12 +229,12 @@ public sealed class Gen5WaveLoweringTests
         Assert.Equal(0, module.Count(SpirvOp.ControlBarrier));
     }
 
-    // A paired wave runs on one host subgroup whose invocations are not in lockstep. Its LDS write reaches the
-    // next read through a barrier: the whole group's when the group is one wave, otherwise the subgroup's.
+    // The invocations of a wave are not in lockstep, so its LDS write reaches the next read through a barrier: the whole
+    // group's where the halves of its one wave run apart and meet before the read, the subgroup's where lanes are paired.
     [Theory]
-    [InlineData(64u, 2u)]
-    [InlineData(128u, 3u)]
-    public void PairedWave64_OrdersSharedMemoryPhasesWithinOneWave(uint threads, uint execution)
+    [InlineData(64u, 2u, 1)]
+    [InlineData(128u, 3u, 2)]
+    public void Wave64_OrdersSharedMemoryPhasesWithinOneWave(uint threads, uint execution, int barriers)
     {
         var (plan, resources, layout) = Prepare(DataShareProgram(false));
         var request = new ShaderCompileRequest(plan, resources, layout) { HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = threads };
@@ -250,7 +250,7 @@ public sealed class Gen5WaveLoweringTests
             offset += checked((int)(instruction >> 16) * 4);
         }
 
-        Assert.Equal(2, scopes.Count);
+        Assert.Equal(barriers, scopes.Count);
         Assert.All(scopes, scope => Assert.Equal(new[] { execution, 2u, 0x108u }, scope));
     }
 

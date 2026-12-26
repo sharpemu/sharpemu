@@ -6274,6 +6274,14 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
             var selectedLane = BitwiseAnd(GetRawSource(instruction, 1), UInt(LaneSelectMask));
+            // Every invocation that ran the spill holds its slot, whatever its EXEC: a proven reload reads no other lane,
+            // so the halves of an emulated wave64 do not meet for it.
+            if (TryGetConstantLane(instruction, out _) && ReloadsItsSpill(instruction.Pc))
+            {
+                StoreS(destination, ReadLaneSpillSlot(instruction, selectedLane, UInt(0)));
+                return true;
+            }
+
             if (_pairedLanes)
             {
                 StoreS(destination, PairedReadLaneOrSpillSlot(instruction, selectedLane));
@@ -6327,16 +6335,15 @@ public static partial class Gen5SpirvTranslator
         // A V_READLANE reads a running lane's own register, as the emulated wave64 does, whether its lane is a constant or
         // comes from a register (a waterfall's S_FF1 lane). V_WRITELANE wrote a spill there too, and a register the program
         // writes again after its spill holds the new value, which the spill slot does not: a waterfall over such a register
-        // (a ray-tracing resolve pass) never matched its own lane and spun. A constant-lane reload whose lane its spill wrote
-        // last on every path to it (ReloadsItsSpill) reads the slot, which every invocation that ran the spill holds,
-        // whatever its EXEC. A lane past the thread count never ran and reads the slot.
+        // (a ray-tracing resolve pass) never matched its own lane and spun. A lane past the thread count never ran and reads
+        // the slot.
         private uint ReadRunningLaneOrSpillSlot(Gen5ShaderInstruction instruction, uint selectedLane, uint broadcast)
         {
             var spilled = ReadLaneSpillSlot(instruction, selectedLane, broadcast);
-            if (spilled == broadcast ||
-                TryGetConstantLane(instruction, out _) && ReloadsItsSpill(instruction.Pc))
+            // Half waves only take such a read where every lane runs.
+            if (spilled == broadcast || UsesHalfWaveSubgroups)
             {
-                return spilled;
+                return broadcast;
             }
 
             // Only running invocations execute here, so this ballot holds the running lanes. The entry's ballot of true,

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -10460,13 +10461,34 @@ public static partial class Gen5SpirvTranslator
             return slots;
         }
 
+        // The slot of every constant-lane V_WRITELANE spill and of every V_READLANE that reloads one, by instruction.
+        private Dictionary<uint, (uint Register, uint Lane)> FindLaneSpills()
+        {
+            var spills = new Dictionary<uint, (uint Register, uint Lane)>();
+            var slots = FindLaneSpillSlots();
+            _spillReloads = FindSpillReloads(slots);
+            foreach (var instruction in slots.Count == 0 ? [] : _request.Program.Instructions)
+            {
+                if (TryGetConstantLane(instruction, out var lane) &&
+                    (_spillReloads.Contains(instruction.Pc)
+                        ? instruction.Sources[0].Value
+                        : instruction.Opcode == "VWritelaneB32" && TryGetVectorDestination(instruction, out var register)
+                            ? register : (uint?)null) is { } spill && slots.Contains((spill, lane)))
+                {
+                    spills[instruction.Pc] = (spill, lane);
+                }
+            }
+
+            return spills;
+        }
+
         private HashSet<uint>? _spillReloads;
 
         // Whether the constant-lane V_READLANE at pc reads a lane that its V_WRITELANE spill wrote last on every path to it;
         // a body that serves several sites needs that at every site's copy.
         private bool ReloadsItsSpill(uint pc)
         {
-            _spillReloads ??= FindSpillReloads();
+            _spillReloads ??= FindSpillReloads(_laneSpillSlots.Keys);
             return _spillReloads.Contains(pc) &&
                 (_sharedCalls is not { } shared || !shared.TryGetSitePcs(pc, out var sitePcs) || sitePcs.All(_spillReloads.Contains));
         }
@@ -10475,19 +10497,19 @@ public static partial class Gen5SpirvTranslator
         // constant-lane V_WRITELANE to that lane. Any other write that may reach the register (an ALU or memory result, a
         // V_WRITELANE through a lane register, a relative move) and every call or computed jump leave the lane to the
         // register, as does a block the graph reaches only through such a jump.
-        private HashSet<uint> FindSpillReloads()
+        private HashSet<uint> FindSpillReloads(IReadOnlyCollection<(uint Register, uint Lane)> slots)
         {
             var reloads = new HashSet<uint>();
-            if (_laneSpillSlots.Count == 0)
+            if (slots.Count == 0)
             {
                 return reloads;
             }
 
             // A vector write can invalidate every spill in its register. Track the lanes as bits so the
             // instruction's destinations are checked once per spill register, even when it holds many spills.
-            var registers = _laneSpillSlots.Keys.Select(static slot => slot.Register).Distinct().ToArray();
+            var registers = slots.Select(static slot => slot.Register).Distinct().ToArray();
             var tracked = new ulong[registers.Length];
-            foreach (var (register, lane) in _laneSpillSlots.Keys)
+            foreach (var (register, lane) in slots)
             {
                 tracked[Array.IndexOf(registers, register)] |= 1UL << (int)lane;
             }
@@ -10604,7 +10626,8 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Conservative: an ALU result is one register, two for a 64-bit one and up to four for the multi-SAD ops; a memory
-        // result can be up to 16; a relative move may write any register.
+        // result is one register per channel or dword and one more for the residency status, or up to 16 where the count is
+        // not known; a relative move may write any register.
         private static bool MayWriteVectorRegister(Gen5ShaderInstruction instruction, uint register)
         {
             var opcode = instruction.Opcode;
@@ -10614,10 +10637,22 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
 
-            var width = instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
-                Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp
-                ? opcode.Contains("sad", StringComparison.Ordinal) ? 4u : opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u
-                : 16u;
+            if (opcode.Contains("Store", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var width = instruction switch
+            {
+                { Encoding: Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
+                    Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp } =>
+                    opcode.Contains("sad", StringComparison.Ordinal) ? 4u : opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u,
+                { Control: Gen5ImageControl image } =>
+                    (opcode.StartsWith("ImageGather", StringComparison.Ordinal) ? 4u : (uint)BitOperations.PopCount(image.Dmask)) + 1,
+                { Control: Gen5BufferMemoryControl buffer } => Math.Max(buffer.DwordCount, 2) + 1,
+                { Control: Gen5GlobalMemoryControl global } => Math.Max(global.DwordCount, 2) + 1,
+                _ => 16u,
+            };
             bool Covers(uint first) => register >= first && register - first < width;
             for (var index = 0; index < instruction.Destinations.Count; index++)
             {

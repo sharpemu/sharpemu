@@ -53,7 +53,7 @@ public sealed class DeferredExecGuardDeviceTests(HeadlessVulkanFixture fixture) 
         var program = Program([.. _instructions]);
         if (waveSize == 64)
         {
-            Assert.True(Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(), out var reason), reason);
+            Assert.True(Gen5WaveLaneLocalAnalysis.Prove(program, new HashSet<uint>(), 0, false, true, out _, out var reason), reason);
         }
 
         var (plan, resources, layout) = Prepare(program);

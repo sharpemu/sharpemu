@@ -37,17 +37,19 @@ public static partial class Gen5SpirvTranslator
                 .ToHashSet();
             var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
             var partial = EmulatedWave64Lowering.GroupCanBePartial(this, threads);
-            var singleWaveLds = request.EnableWave64PrivateSpills && threads == 64 && _physicalGroupAxisOfLogical is [0, 1, 2] &&
-                !partial && !request.Program.TessellationRegisters.LocalDataRing
-                ? Math.Min(request.LocalDataShareDwords, LdsDwordCount) : 0;
-            if (Ir.Gen5WaveLaneLocalAnalysis.IsLaneLocal(request.Program, sharedFlatPcs, singleWaveLds, out _))
+            var completeWaves = !partial && _physicalGroupAxisOfLogical is [0, 1, 2] && !request.Program.TessellationRegisters.LocalDataRing
+                ? (uint)(threads / 64) : 0;
+            var singleWaveLds = request.EnableWave64PrivateSpills && completeWaves == 1 ? Math.Min(request.LocalDataShareDwords, LdsDwordCount) : 0;
+            var laneSpills = FindLaneSpills();
+            if (Ir.Gen5WaveLaneLocalAnalysis.Prove(request.Program, sharedFlatPcs, singleWaveLds, cooperative: false, launchesEveryLane: true,
+                out _, out _, completeWaves, laneSpills))
             {
                 return true;
             }
 
-            if (request.SubgroupVotesAsBallots && threads == 64 &&
-                Ir.Gen5WaveLaneLocalAnalysis.CanCooperate(
-                    request.Program, sharedFlatPcs, singleWaveLds, !partial, out var plan, out _))
+            if (threads == 64 && (request.SubgroupVotesAsBallots || completeWaves == 1) &&
+                Ir.Gen5WaveLaneLocalAnalysis.Prove(request.Program, sharedFlatPcs, singleWaveLds, cooperative: true, !partial,
+                    out var plan, out _, completeWaves, laneSpills))
             {
                 cooperation = plan;
                 return true;
@@ -163,7 +165,28 @@ public static partial class Gen5SpirvTranslator
             }
 
             public void BeginBlock() { }
-            public void BeforeInstruction(Gen5ShaderInstruction instruction) => _emittingPc = instruction.Pc;
+
+            public void BeforeInstruction(Gen5ShaderInstruction instruction)
+            {
+                _emittingPc = instruction.Pc;
+                if (_cooperation is null) return;
+                if (_cooperation.Meetings.Contains(_emittingPc)) MeetOtherHalf();
+                if (!_cooperation.MaskReads.TryGetValue(_emittingPc, out var pairs)) return;
+
+                // Each half owns one word of the mask, even when both words hold its ballot.
+                var context = _context;
+                foreach (var pair in pairs)
+                {
+                    var bank = TakeExchangeBank();
+                    var low = context.LoadS(pair);
+                    var high = context.LoadS(pair + 1);
+                    PublishFromHalf(half => context.Store(ExchangePointer(bank, half),
+                        context._module.AddInstruction(SpirvOp.Select, context._uintType, context.IsNotZero(half), high, low)));
+                    context.StoreJoinedMaskWord(pair, LoadExchanged(bank, context.UInt(0)));
+                    context.StoreJoinedMaskWord(pair + 1, LoadExchanged(bank, context.UInt(1)));
+                }
+            }
+
             public void EndBlock() { }
 
             private bool ReadsWave => _cooperation is { } plan && plan.WaveReads.Contains(_emittingPc);
@@ -284,16 +307,8 @@ public static partial class Gen5SpirvTranslator
                     condition);
                 var low = context._module.AddInstruction(SpirvOp.CompositeExtract, context._uintType, ballot, 0);
                 var widened = context._module.AddInstruction(SpirvOp.UConvert, context._ulongType, low);
-                return context._module.AddInstruction(
-                    SpirvOp.Select,
-                    context._ulongType,
-                    context._module.AddInstruction(
-                        SpirvOp.INotEqual,
-                        context._boolType,
-                        context.BitwiseAnd(context.Load(context._uintType, context._subgroupIdInput), context.UInt(1)),
-                        context.UInt(0)),
-                    context.ShiftLeftLogical64(widened, context._module.Constant64(context._ulongType, 32)),
-                    widened);
+                // Both words, for the reason given at EmulatedWave64Lowering.BothHalvesOfOwnBallot.
+                return context.BitwiseOr64(widened, context.ShiftLeftLogical64(widened, context._module.Constant64(context._ulongType, 32)));
             }
 
             public uint SubgroupAny(uint condition) =>
