@@ -212,12 +212,15 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.ShaderRoundingModeRteFloat32Supported => _supportsShaderRoundingModeRteFloat32;
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
+        bool IShaderPipelineHost.KeepsFloat16Denormals => _keepsFloat16Denormals;
+        bool IShaderPipelineHost.ShaderDenormPreserveFloat32Supported => _supportsDenormPreserveFloat32;
         bool IShaderPipelineHost.SupportsFmaFloat16 => _supportsFmaFloat16;
         bool IShaderPipelineHost.ComputeSubgroupQuad => _computeSubgroupQuad;
         bool IShaderPipelineHost.MaximalReconvergence => _maximalReconvergence;
         bool IShaderPipelineHost.SubgroupVotesAsBallots => _subgroupVotesAsBallots;
 
         private bool _subgroupVotesAsBallots;
+        private bool _keepsFloat16Denormals;
 
         // NVIDIA's compiler rejects the elided-EXEC wave64 compute module with NVVM error 3.
         bool IShaderPipelineHost.ExecGuardElisionEnabled => _physicalDeviceVendorId != NvidiaVendorId;

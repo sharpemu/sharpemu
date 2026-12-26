@@ -22,7 +22,7 @@ public static class StageStaticKey
         key.Add((uint)info.FetchAttributeRegister);
         key.Add((uint)info.FetchBufferRegister);
         key.Add((uint)info.Attributes.Length);
-        key.Add(Bit(info.IeeeMode));
+        key.Add(info.FloatMode.Packed);
         key.Add(info.ScratchDwords);
         key.Add(info.PositionExportControl);
         key.Add(Bit(info.ClipSpace.Enabled));
@@ -61,7 +61,7 @@ public static class StageStaticKey
     public static void Build(PixelInputInfo info, List<uint> key)
     {
         key.Clear();
-        key.Add(Bit(info.IeeeMode));
+        key.Add(info.FloatMode.Packed);
         key.Add(info.ScratchDwords);
         key.Add(info.InputCount);
         key.Add(info.SystemInputBase);
@@ -113,7 +113,7 @@ public static class StageStaticKey
         key.Add(info.Geometry.OutputPrimitiveCapacity);
         key.Add(info.Geometry.ProvokingVertex);
         key.Add(info.Geometry.WaveSize);
-        key.Add(Bit(info.Geometry.IeeeMode));
+        key.Add(info.Geometry.FloatMode.Packed);
         key.Add(info.Geometry.ScratchDwords);
         key.Add(info.Geometry.LocalDataShareDwords);
         key.Add(info.Geometry.PositionExportControl);
@@ -158,7 +158,7 @@ public static class StageStaticKey
         key.Add(info.WaveSize);
         key.Add((uint)info.ThreadIdCount);
         key.Add(info.LocalDataShareDwords);
-        key.Add(Bit(info.IeeeMode));
+        key.Add(info.FloatMode.Packed);
         key.Add(info.ScratchDwords);
         key.Add(Bit(info.NeedsLocalDataShareBarriers));
         key.Add(Bit(info.DispatchThreadDimensions));

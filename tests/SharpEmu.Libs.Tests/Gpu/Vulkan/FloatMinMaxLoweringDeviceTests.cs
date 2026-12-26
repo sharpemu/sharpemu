@@ -94,15 +94,17 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
         var rows = new byte[Lanes * RowBytes];
         for (var i = 0; i < inputs.Length; i++)
             BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(i * RowBytes), inputs[i]);
-        foreach (var preserveNan in new[] { false, true })
+        foreach (var (preserveNan, preserveDenormals) in new[] { (false, false), (true, false), (true, vulkan.ShaderDenormPreserveFloat32) })
         {
-            var results = Run(vulkan, program, rows, preserveNan);
+            var results = Run(vulkan, program, rows, preserveNan, preserveDenormals);
+            // Where they are preserved, a denormal inside the interval stays.
+            if (preserveDenormals) (positive[2], negative[3]) = (inputs[2], inputs[3]);
             for (var i = 0; i < inputs.Length; i++)
             {
                 var lower = Word(results, i, 1);
                 var upper = Word(results, i, 2);
                 Assert.True(negative[i] == lower && positive[i] == upper,
-                    $"input {inputs[i]:X8}, NaN preserved {preserveNan}: expected {negative[i]:X8}/{positive[i]:X8}, got {lower:X8}/{upper:X8}");
+                    $"input {inputs[i]:X8}, NaN preserved {preserveNan}, denormals preserved {preserveDenormals}: expected {negative[i]:X8}/{positive[i]:X8}, got {lower:X8}/{upper:X8}");
             }
         }
     }
@@ -157,12 +159,13 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
         return rows;
     }
 
-    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan)
+    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan, bool preserveDenormals = false)
     {
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = Lanes, ThreadCountX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+            PreserveFloat32Denormals = preserveDenormals,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

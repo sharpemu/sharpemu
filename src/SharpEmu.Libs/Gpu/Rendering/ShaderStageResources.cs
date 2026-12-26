@@ -278,6 +278,15 @@ public readonly record struct ClipSpaceTransform(
     float HalfExtentX,
     float HalfExtentY);
 
+// Keep the old IEEE byte in prewarm records and static keys. Bit 1 distinguishes FP_DENORM32 = 3.
+internal readonly record struct ShaderFloatMode(bool Ieee, bool Preserve32)
+{
+    public ShaderFloatMode(bool ieee, byte floatMode) : this(ieee, (floatMode & 0x30) == 0x30) { }
+
+    public byte Packed => (byte)((Ieee ? 1 : 0) | (Preserve32 ? 2 : 0));
+    public static ShaderFloatMode Unpack(byte bits) => new((bits & 1) != 0, (bits & 2) != 0);
+}
+
 public sealed class VertexInputInfo
 {
     public Pipelines.TessellationPipelineStages? Tessellation { get; init; }
@@ -288,7 +297,8 @@ public sealed class VertexInputInfo
     public bool FetchEmbedded { get; init; }
     public int FetchAttributeRegister { get; init; }
     public int FetchBufferRegister { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public uint PositionExportControl { get; init; }
     public ClipSpaceTransform ClipSpace { get; init; }
@@ -309,7 +319,7 @@ public sealed class VertexInputInfo
     internal VertexInputInfo CopyWithStage(in ShaderStageResources stage, VertexInputBuffer[] buffers, VertexAttributeResource[] attributes) => new()
     {
         Tessellation = Tessellation, Buffers = buffers, Attributes = attributes, FetchEmbedded = FetchEmbedded,
-        FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, IeeeMode = IeeeMode,
+        FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, FloatMode = FloatMode,
         ScratchDwords = ScratchDwords, PositionExportControl = PositionExportControl, ClipSpace = ClipSpace,
         StartInstanceUserData = StartInstanceUserData, BaseVertexUserData = BaseVertexUserData, Stage = stage,
     };
@@ -341,7 +351,8 @@ public readonly record struct GuestGeometryConfiguration
     public uint OutputPrimitiveCapacity { get; init; }
     public uint ProvokingVertex { get; init; }
     public uint WaveSize { get; init; }
-    public bool IeeeMode { get; init; }
+    internal ShaderFloatMode FloatMode { get; init; }
+    public bool IeeeMode { get => FloatMode.Ieee; init => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public uint LocalDataShareDwords { get; init; }
     public uint? ExportRingItemSize { get; init; }
@@ -373,7 +384,8 @@ public sealed class PixelInputInfo
     // SPI_SHADER_COL_FORMAT of each EXP target.
     public byte[] TargetExportFormats { get; init; }
     public ColorComponentMap[] TargetExportMappings { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public bool PositionX { get; init; }
     public bool PositionY { get; init; }
@@ -437,7 +449,7 @@ public sealed class PixelInputInfo
         TargetOutputModes = source.TargetOutputModes;
         TargetExportFormats = source.TargetExportFormats;
         TargetExportMappings = source.TargetExportMappings;
-        IeeeMode = source.IeeeMode;
+        FloatMode = source.FloatMode;
         ScratchDwords = source.ScratchDwords;
         PositionX = source.PositionX;
         PositionY = source.PositionY;
@@ -482,7 +494,8 @@ public sealed class ComputeInputInfo
     public bool ThreadGroupSizeEnabled { get; init; }
     public uint WaveSize { get; init; } = 64;
     public uint LocalDataShareDwords { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public bool NeedsLocalDataShareBarriers { get; init; }
     public int WorkgroupRegister { get; init; }

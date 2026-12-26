@@ -1458,7 +1458,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.WaveSize);
         writer.Write(info.LocalDataShareDwords);
         writer.Write(info.ScratchDwords);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.NeedsLocalDataShareBarriers);
         writer.Write(info.WorkgroupRegister);
 
@@ -1512,7 +1512,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             WaveSize = reader.ReadUInt32(),
             LocalDataShareDwords = reader.ReadUInt32(),
             ScratchDwords = reader.ReadUInt32(),
-            IeeeMode = reader.ReadBoolean(),
+            FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
             NeedsLocalDataShareBarriers = reader.ReadBoolean(),
             WorkgroupRegister = reader.ReadInt32(),
         };
@@ -1694,7 +1694,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.TargetExportFormats);
         writer.Write(info.TargetExportMappings.Length);
         foreach (var mapping in info.TargetExportMappings) writer.Write(mapping.Packed);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionX);
         writer.Write(info.PositionY);
@@ -1772,7 +1772,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 TargetOutputModes = outputModes,
                 TargetExportFormats = exportFormats,
                 TargetExportMappings = mappings,
-                IeeeMode = reader.ReadBoolean(),
+                FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
                 ScratchDwords = reader.ReadUInt32(),
                 PositionX = reader.ReadBoolean(),
                 PositionY = reader.ReadBoolean(),
@@ -2053,7 +2053,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.FetchEmbedded);
         writer.Write(info.FetchAttributeRegister);
         writer.Write(info.FetchBufferRegister);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionExportControl);
         var clip = info.ClipSpace;
@@ -2096,7 +2096,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             FetchEmbedded = reader.ReadBoolean(),
             FetchAttributeRegister = reader.ReadInt32(),
             FetchBufferRegister = reader.ReadInt32(),
-            IeeeMode = reader.ReadBoolean(),
+            FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
             ScratchDwords = reader.ReadUInt32(),
             PositionExportControl = reader.ReadUInt32(),
             ClipSpace = new ClipSpaceTransform(
@@ -2117,7 +2117,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         WriteBytes(writer, info.TargetOutputModes);
         WriteBytes(writer, info.TargetExportFormats);
         WriteBytes(writer, info.TargetExportMappings.Select(static mapping => mapping.Packed).ToArray());
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionX);
         writer.Write(info.PositionY);
@@ -2143,7 +2143,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         TargetOutputModes = ReadBytes(reader, limit),
         TargetExportFormats = ReadBytes(reader, limit),
         TargetExportMappings = ReadBytes(reader, limit).Select(static packed => new ColorComponentMap(packed)).ToArray(),
-        IeeeMode = reader.ReadBoolean(),
+        FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
         ScratchDwords = reader.ReadUInt32(),
         PositionX = reader.ReadBoolean(),
         PositionY = reader.ReadBoolean(),

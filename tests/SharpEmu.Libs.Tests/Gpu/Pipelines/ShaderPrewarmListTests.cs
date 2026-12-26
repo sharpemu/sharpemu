@@ -47,7 +47,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         var userData = PipelineTestGuest.BufferDescriptor(BufferAddress, 4, 64, format);
         var cursor = 0u;
         var options = PipelineTestGuest.ComputeOptions(threadsX: 64);
-        options.ComputeInfo!.IeeeMode = ieeeMode;
+        options.ComputeInfo!.FloatMode = new(ieeeMode, Preserve32: true);
         guest.Programs.GetOrCompile(
             guest.Source(CodeAddress, ShaderStage.Compute, userData), options, ref cursor, out _);
         return (guest.Host, Assert.Single(guest.Compiler.Shaders).Spirv);
@@ -106,6 +106,7 @@ public sealed class ShaderPrewarmListTests : IDisposable
         using var reloaded = Open();
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
         Assert.Equal(ieeeMode, record.Info.IeeeMode);
+        Assert.True(record.Info.FloatMode.Preserve32);
         var compiler = new FakeShaderCompiler(request =>
         {
             Assert.Equal(ieeeMode, request.IeeeMode);

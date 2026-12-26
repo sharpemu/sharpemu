@@ -19,7 +19,7 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
 
     // Source the operands from guest user data so the driver cannot constant-fold the case.
     private void Check(uint[] body, IEnumerable<Row> cases, int nanWidth = 0, uint waveLanes = 1, bool nativeHalf = false, uint ulps = 0,
-        bool preserveNan = false)
+        bool preserveNan = false, bool preserveDenormals = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -39,6 +39,7 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
             LocalSizeX = waveLanes, ThreadCountX = waveLanes, WaveSize = 32, NativeFloat16Conversions = nativeHalf,
             SupportsFmaFloat16 = nativeHalf && vulkan.SupportsFmaFloat16,
             ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+            PreserveFloat32Denormals = preserveDenormals,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
@@ -202,6 +203,10 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         Check([Unary(0x2A)], [new(sign, 0, 0, sign | 0x7F80_0000),
             new(sign | 1, 0, 0, sign | 0x7F80_0000), new(sign | 0x007F_FFFF, 0, 0, sign | 0x7F80_0000),
             new(sign | 0x0080_0000, 0, 0, sign | 0x7E80_0000), new(sign | 0x7F80_0000, 0, 0, sign)]);
+        if (fixture.Vulkan is not { ShaderDenormPreserveFloat32: true }) return;
+        // The reciprocals of 2^126 and 2^127; the second is a denormal, also where it feeds a rounding.
+        Check([Unary(0x2A)], [new(sign | 0x7E80_0000, 0, 0, sign | 0x0080_0000), new(sign | 0x7F00_0000, 0, 0, sign)], preserveDenormals: true);
+        if (!negative) Check([Unary(0x2A), 0x7E004500], [new(0x7F00_0000, 0, 0, 0)], preserveDenormals: true);
     }
 
     [Theory]

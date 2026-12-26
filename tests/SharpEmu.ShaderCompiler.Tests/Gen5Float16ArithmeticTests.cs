@@ -161,6 +161,11 @@ public sealed class Gen5Float16ArithmeticTests
             new HashSet<ushort>([(ushort)SpirvCapability.Float16, (ushort)SpirvCapability.DenormPreserve,
                 (ushort)SpirvCapability.RoundingModeRte, (ushort)SpirvCapability.SignedZeroInfNanPreserve]),
             ReadCapabilities(shader.Spirv).ToHashSet());
+
+        request = new ShaderCompileRequest(plan, resources, layout) { NativeFloat16Conversions = true, KeepsFloat16Denormals = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out shader, out error), error);
+        Assert.DoesNotContain((ushort)SpirvCapability.DenormPreserve, ReadCapabilities(shader.Spirv));
+        Assert.Equal(3, ReadOpcodes(shader.Spirv).Count(opcode => opcode == (ushort)SpirvOp.ExecutionMode));
     }
 
     // With NativeFloat16Conversions v_add_f16 adds its halves as an f16 OpFAdd, without a conversion, where the f32 forms keep

@@ -476,13 +476,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
+        var vertexMode = new ShaderFloatMode(vertex.GeometryResource1.IeeeMode, vertex.GeometryResource1.FloatMode);
         bool borrowedVertex = false, borrowedPixel = false;
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null
             ? PrepareVertexInput(vertexSource, vertexHeader, shaderInterface, context, _vertexInput = pair.VertexInput, startInstanceUserData,
-                baseVertexUserData, vertex.GeometryResource1.IeeeMode, out borrowedVertex)
+                baseVertexUserData, vertexMode, out borrowedVertex)
             : new VertexInputInfo();
-        if (!borrowedVertex) vertexInfo.IeeeMode = vertex.GeometryResource1.IeeeMode;
+        if (!borrowedVertex) vertexInfo.FloatMode = vertexMode;
         ShaderSource? pixelSource = null;
         PixelInputInfo? pixelInfo = null;
         Gen5PixelOutputBinding[] pixelOutputs = [];
@@ -499,9 +500,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
             using var pixelProfile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PixelInputResolution);
+            var pixelMode = new ShaderFloatMode(pixel.Resource1.IeeeMode, pixel.Resource1.FloatMode);
             pixelInfo = PreparePixelInput(banks, pixelSource, pixelHeader, targetExportMapping, depthBound, pair.PixelInput,
-                out pixelOutputs, out attributeCount, out dropUnwritten, pixel.Resource1.IeeeMode, out borrowedPixel);
-            if (!borrowedPixel) pixelInfo.IeeeMode = pixel.Resource1.IeeeMode;
+                out pixelOutputs, out attributeCount, out dropUnwritten, pixelMode, out borrowedPixel);
+            if (!borrowedPixel) pixelInfo.FloatMode = pixelMode;
         }
         else if (context.QuadDrop != QuadDrop.None)
         {
@@ -564,7 +566,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 vertexInfo = new VertexInputInfo
                 {
                     PositionExportControl = vertexInfo.PositionExportControl,
-                    IeeeMode = vertexInfo.IeeeMode,
+                    FloatMode = vertexInfo.FloatMode,
                     Stage = vertexStage,
                     Tessellation = new(bridge.Control, vertexProgram, tessellationPrograms.HullConfiguration.InputControlPoints),
                 };
@@ -650,7 +652,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Execution = configuration.Execution,
             Geometry = configuration.Geometry with
             {
-                IeeeMode = vertex.GeometryResource1.IeeeMode,
+                FloatMode = new(vertex.GeometryResource1.IeeeMode, vertex.GeometryResource1.FloatMode),
                 ScratchDwords = Math.Max(registered.ScratchDwords, registered.ContinuationScratchDwords),
                 ClipSpace = ResolveClipSpace(context),
                 TaskLaunched = taskLaunch,
@@ -680,10 +682,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var startInstance = options.VertexInfo?.StartInstanceUserData ?? -1;
         var baseVertex = options.VertexInfo?.BaseVertexUserData ?? -1;
-        var ieeeMode = options.VertexInfo?.IeeeMode ?? options.PixelInfo?.IeeeMode ?? false;
+        var floatMode = options.VertexInfo?.FloatMode ?? options.PixelInfo?.FloatMode ?? default;
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
-            kept.IeeeMode == ieeeMode && kept.PackedParameterMask == options.PackedParameterMask &&
+            kept.FloatMode == floatMode && kept.PackedParameterMask == options.PackedParameterMask &&
             kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState &&
             kept.ProvokingVertexLast == options.PixelProvokingVertexLast && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
@@ -719,7 +721,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.PackedParameterMask = options.PackedParameterMask;
         kept.StartInstance = startInstance;
         kept.BaseVertex = baseVertex;
-        kept.IeeeMode = ieeeMode;
+        kept.FloatMode = floatMode;
         kept.PerPixelSamples = options.PixelPerPixelSampleInputs;
         kept.SampleZeroState = options.PixelSampleZeroState;
         kept.ProvokingVertexLast = options.PixelProvokingVertexLast;
@@ -730,7 +732,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // Borrow the pixel input template only when the program, interface and bound targets agree.
     private PixelInputInfo PreparePixelInput(RegisterBanks banks, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, KeptPixelInput kept, out Gen5PixelOutputBinding[] outputs,
-        out uint attributeCount, out bool dropUnwritten, bool ieeeMode, out bool borrowed)
+        out uint attributeCount, out bool dropUnwritten, ShaderFloatMode floatMode, out bool borrowed)
     {
         borrowed = false;
         // Headerless frontends reread each draw's shader; that wrapper is not pixel input state.
@@ -745,13 +747,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             outputs = kept.Outputs;
             attributeCount = kept.AttributeCount;
             dropUnwritten = kept.DropUnwritten;
-            borrowed = info.IeeeMode == ieeeMode;
+            borrowed = info.FloatMode == floatMode;
             return borrowed ? info : info.WithoutStage();
         }
 
         // A changed interface stamp can describe the same static inputs. Resolve the targets again and
         // check the interpolators and controls before borrowing the kept template.
-        var prior = kept.Info?.IeeeMode == ieeeMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
+        var prior = kept.Info?.FloatMode == floatMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
             (kept.Key with { InterfaceStamp = key.InterfaceStamp }) == key ? kept.Info : null;
         var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, stencilBound, out outputs, out attributeCount,
             out dropUnwritten, out kept.PackedParameterMask, kept.Outputs, prior);
@@ -816,7 +818,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private VertexInputInfo PrepareVertexInput(ShaderSource source, ShaderHeaderEntry header, ShaderInterfaceRegisters shaderInterface,
         ContextRegisters context, KeptVertexInput kept, int startInstanceUserData, int baseVertexUserData,
-        bool ieeeMode, out bool borrowed)
+        ShaderFloatMode floatMode, out bool borrowed)
     {
         borrowed = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VertexInputResolution);
@@ -827,7 +829,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             SameBits(kept.ClipSpace, clipSpace) && SameVertexTables(kept, tables, source.UserData))
         {
             if (info.StartInstanceUserData == startInstanceUserData &&
-                info.BaseVertexUserData == baseVertexUserData && info.IeeeMode == ieeeMode)
+                info.BaseVertexUserData == baseVertexUserData && info.FloatMode == floatMode)
             {
                 borrowed = true;
                 return info;
@@ -2367,7 +2369,7 @@ internal sealed class GraphicsPairStage
     public int RequiredOutputs;
     public int StartInstance;
     public int BaseVertex;
-    public bool IeeeMode;
+    public ShaderFloatMode FloatMode;
     public bool PerPixelSamples;
     public ulong SampleZeroState;
     public bool ProvokingVertexLast;
@@ -2411,7 +2413,7 @@ internal sealed class KeptVertexInput
             };
         if (CompileOptions is { VertexInfo: { } previous } options && options.RequiredVertexOutputCount == outputs &&
             previous.StartInstanceUserData == draw.StartInstanceUserData && previous.BaseVertexUserData == draw.BaseVertexUserData &&
-            previous.IeeeMode == draw.IeeeMode && options.PackedParameterMask == packedParameterMask)
+            previous.FloatMode == draw.FloatMode && options.PackedParameterMask == packedParameterMask)
             return options;
         return CompileOptions = new StageCompileOptions
         {
@@ -2435,7 +2437,7 @@ internal sealed class KeptPixelInput
         bool borrowed = false, DrawSampleShading sampleShading = default, bool provokingVertexLast = false)
     {
         var reuse = Info is not null && borrowed;
-        if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.IeeeMode == draw.IeeeMode &&
+        if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.FloatMode == draw.FloatMode &&
             ReferenceEquals(options.PixelOutputs, outputs) && options.PixelInputEnable == registers.PixelInputEnable &&
             options.PixelInputAddress == registers.PixelInputAddress && options.PixelPerPixelSampleInputs == sampleShading.Mixed &&
             options.PixelSampleZeroState == sampleShading.SampleZero && options.PixelProvokingVertexLast == provokingVertexLast)

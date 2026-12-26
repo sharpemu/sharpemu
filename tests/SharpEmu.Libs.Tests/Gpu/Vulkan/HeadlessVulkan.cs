@@ -94,6 +94,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // As on the presenter's device: shaderFloat16 is enabled and the 16-bit float controls of
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
+    public bool KeepsFloat16Denormals { get; private init; }
+    public bool ShaderDenormPreserveFloat32 { get; private init; }
 
     // As on the presenter's device: VK_KHR_shader_fma shaderFmaFloat16 with NativeFloat16Conversions
     // (ShaderCompileRequest.SupportsFmaFloat16).
@@ -418,7 +420,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         var float16Features = new PhysicalDeviceShaderFloat16Int8Features { SType = StructureType.PhysicalDeviceShaderFloat16Int8Features };
         var float16Query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &float16Features };
         vk.GetPhysicalDeviceFeatures2(physical, &float16Query);
-        var floatControls = new PhysicalDeviceFloatControlsProperties { SType = StructureType.PhysicalDeviceFloatControlsProperties };
+        var driver = new PhysicalDeviceDriverProperties { SType = StructureType.PhysicalDeviceDriverProperties };
+        var floatControls = new PhysicalDeviceFloatControlsProperties { SType = StructureType.PhysicalDeviceFloatControlsProperties, PNext = &driver };
         var floatControlsQuery = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &floatControls };
         vk.GetPhysicalDeviceProperties2(physical, &floatControlsQuery);
         var nativeFloat16 = float16Features.ShaderFloat16 && floatControls.ShaderRoundingModeRtefloat16 &&
@@ -813,9 +816,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            KeepsFloat16Denormals = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.KeepsFloat16DenormalsFor(driver.DriverID),
             SupportsFmaFloat16 = fmaFloat16,
             MaximalReconvergence = maximalReconvergence,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
+            ShaderDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
             DepthColorCopy = depthColorCopy,
         };

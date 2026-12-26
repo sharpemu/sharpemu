@@ -228,6 +228,8 @@ internal static unsafe partial class VulkanVideoPresenter
     // only grows the module, so they keep the vote.
     internal static bool SubgroupVotesAsBallotsFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
 
+    internal static bool KeepsFloat16DenormalsFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
+
     // Gradients made from a quad need shaderResourceMinLod where the guest gives a lower level bound.
     internal static bool ComputeSubgroupQuadFor(in PhysicalDeviceSubgroupProperties subgroup, in PhysicalDeviceFeatures features) =>
         features.ShaderResourceMinLod && (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&

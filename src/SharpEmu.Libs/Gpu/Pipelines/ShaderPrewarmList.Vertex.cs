@@ -242,7 +242,7 @@ internal sealed partial class ShaderPrewarmList
             writer.Write(geometry.OutputPrimitiveCapacity);
             writer.Write(geometry.ProvokingVertex);
             writer.Write(geometry.WaveSize);
-            writer.Write(geometry.IeeeMode);
+            writer.Write(geometry.FloatMode.Packed);
             writer.Write(geometry.ScratchDwords);
             writer.Write(geometry.LocalDataShareDwords);
             writer.Write(geometry.PositionExportControl);
@@ -259,7 +259,7 @@ internal sealed partial class ShaderPrewarmList
             writer.Write(info.FetchEmbedded);
             writer.Write(info.FetchAttributeRegister);
             writer.Write(info.FetchBufferRegister);
-            writer.Write(info.IeeeMode);
+            writer.Write(info.FloatMode.Packed);
             writer.Write(info.ScratchDwords);
             writer.Write(info.PositionExportControl);
             WriteClipSpace(writer, info.ClipSpace);
@@ -341,7 +341,7 @@ internal sealed partial class ShaderPrewarmList
                     OutputPrimitiveCapacity = reader.ReadUInt32(),
                     ProvokingVertex = reader.ReadUInt32(),
                     WaveSize = reader.ReadUInt32(),
-                    IeeeMode = reader.ReadBoolean(),
+                    FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
                     ScratchDwords = reader.ReadUInt32(),
                     LocalDataShareDwords = reader.ReadUInt32(),
                     PositionExportControl = reader.ReadUInt32(),
@@ -365,7 +365,7 @@ internal sealed partial class ShaderPrewarmList
                 var fetchEmbedded = reader.ReadBoolean();
                 var fetchAttributeRegister = reader.ReadInt32();
                 var fetchBufferRegister = reader.ReadInt32();
-                var ieeeMode = reader.ReadBoolean();
+                var floatMode = ShaderFloatMode.Unpack(reader.ReadByte());
                 var scratchDwords = reader.ReadUInt32();
                 var positionExportControl = reader.ReadUInt32();
                 var clipSpace = ReadClipSpace(reader);
@@ -385,7 +385,7 @@ internal sealed partial class ShaderPrewarmList
                     FetchEmbedded = fetchEmbedded,
                     FetchAttributeRegister = fetchAttributeRegister,
                     FetchBufferRegister = fetchBufferRegister,
-                    IeeeMode = ieeeMode,
+                    FloatMode = floatMode,
                     ScratchDwords = scratchDwords,
                     PositionExportControl = positionExportControl,
                     ClipSpace = clipSpace,

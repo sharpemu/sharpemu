@@ -637,10 +637,15 @@ public static partial class Gen5SpirvTranslator
                     _module.AddExtension("SPV_KHR_maximal_reconvergence");
                     _module.AddExecutionMode(main, SpirvExecutionMode.MaximallyReconvergesKhr);
                 }
+                if (_request.PreserveFloat32Denormals)
+                {
+                    _module.AddCapability(SpirvCapability.DenormPreserve);
+                    _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 32);
+                }
                 if (_halfType != 0)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 16);
-                    _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 16);
+                    if (!_request.KeepsFloat16Denormals) _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 16);
                     _module.AddExecutionMode(main, SpirvExecutionMode.SignedZeroInfNanPreserve, 16);
                 }
                 if (_stage == Gen5SpirvStage.Pixel)

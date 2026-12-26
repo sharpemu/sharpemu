@@ -621,22 +621,21 @@ public static partial class Gen5SpirvTranslator
                     }
                     var r = _module.AddInstruction(SpirvOp.FDiv, _floatType, Float(1), x);
                     // A one-ulp reciprocal error can move a product across an integer boundary.
-                    if (!refine)
+                    if (refine)
                     {
-                        result = EmitFloatResult(instruction, r);
-                        break;
+                        var negX = _module.AddInstruction(SpirvOp.FNegate, _floatType, x);
+                        var e = Ext(50, _floatType, negX, r, Float(1));
+                        var r1 = Ext(50, _floatType, r, e, r);
+                        var keep = LogicalOr(
+                            LogicalOr(
+                                _module.AddInstruction(SpirvOp.IsInf, _boolType, r),
+                                _module.AddInstruction(SpirvOp.IsNan, _boolType, r)),
+                            _module.AddInstruction(SpirvOp.FOrdEqual, _boolType, r, Float(0)));
+                        r = _module.AddInstruction(SpirvOp.Select, _floatType, keep, r, r1);
                     }
-                    var negX = _module.AddInstruction(SpirvOp.FNegate, _floatType, x);
-                    var e = Ext(50, _floatType, negX, r, Float(1));
-                    var r1 = Ext(50, _floatType, r, e, r);
-                    var keep = LogicalOr(
-                        LogicalOr(
-                            _module.AddInstruction(SpirvOp.IsInf, _boolType, r),
-                            _module.AddInstruction(SpirvOp.IsNan, _boolType, r)),
-                        _module.AddInstruction(SpirvOp.FOrdEqual, _boolType, r, Float(0)));
-                    result = EmitFloatResult(
-                        instruction,
-                        _module.AddInstruction(SpirvOp.Select, _floatType, keep, r, r1));
+                    // V_RCP_F32 flushes its result in every denormal mode.
+                    if (_request.PreserveFloat32Denormals && instruction.Opcode == "VRcpF32") r = EmitFlushF32DenormToSignedZero(r);
+                    result = EmitFloatResult(instruction, r);
                     break;
                 }
                 case "VLogF32":
@@ -2824,7 +2823,7 @@ public static partial class Gen5SpirvTranslator
             if (_halfType == 0)
             {
                 _module.AddCapability(SpirvCapability.Float16);
-                _module.AddCapability(SpirvCapability.DenormPreserve);
+                if (!_request.KeepsFloat16Denormals) _module.AddCapability(SpirvCapability.DenormPreserve);
                 _module.AddCapability(SpirvCapability.RoundingModeRte);
                 _module.AddCapability(SpirvCapability.SignedZeroInfNanPreserve);
                 _halfType = _module.TypeFloat(16);
@@ -5783,7 +5782,9 @@ public static partial class Gen5SpirvTranslator
                 {
                     var clamped = Ext(81, _floatType, a, b, c);
                     var sign = BitwiseAnd(Bitcast(_uintType, a), UInt(0x8000_0000));
-                    var bits = SelectU(HasZeroExponent(clamped), sign, Bitcast(_uintType, clamped));
+                    var zero = _request.PreserveFloat32Denormals
+                        ? Equal(BitwiseAnd(Bitcast(_uintType, clamped), UInt(0x7FFF_FFFF)), 0) : HasZeroExponent(clamped);
+                    var bits = SelectU(zero, sign, Bitcast(_uintType, clamped));
                     return Bitcast(_floatType, SelectU(IsNan(a), UInt(low), bits));
                 }
 

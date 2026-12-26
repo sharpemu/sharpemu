@@ -4,6 +4,8 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -36,6 +38,35 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     ];
 
     public static IEnumerable<object[]> Parts() => Enumerable.Range(0, 16).Select(part => new object[] { (uint)part });
+
+    [Fact]
+    public void PreserveSinglePrecisionDenormalsInMixedArithmetic()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        var vulkan = fixture.Vulkan!;
+        // Without a mode for 32 bits, only a driver that applies the 16-bit mode to them keeps their denormals.
+        if (!vulkan.ShaderDenormPreserveFloat32 && !(vulkan.NativeFloat16Conversions && vulkan.KeepsFloat16Denormals)) return;
+        var compute = new ComputeStageRegisters { FloatMode = 0xF0, ThreadsX = Lanes, ThreadsY = 1, ThreadsZ = 1 };
+        var info = ComputeStageInputResolver.Resolve(compute, new RegisteredShader(0, 0, 0, 0, 0, 0, 0), 1u << 15, false, 1, 1, 1);
+        var program = Kernel(2, Vop2(0, "VAddF32", 10, Gen5Operand.Vector(1), Gen5Operand.Vector(1)),
+            Vop1(0, "VCvtF16F32", 11, Gen5Operand.Vector(1)));
+        var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
+        var request = ShaderProgramCache.BuildComputeRequest(plan, resources, layout, info,
+            new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null), false, false, true,
+            nativeFloat16Conversions: vulkan.NativeFloat16Conversions, keepsFloat16Denormals: vulkan.KeepsFloat16Denormals,
+            denormPreserveFloat32: vulkan.ShaderDenormPreserveFloat32);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var buffer = runner.CreateBuffer(new byte[Lanes * 8]);
+        var registers = new uint[256];
+        registers[6] = Lanes * 8;
+        registers[8] = 305;
+        harness.Run(() => runner.Dispatch(registers,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, 1));
+        Assert.Equal(610u, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(buffer, 0, 4)));
+        harness.AssertNoValidationMessages();
+    }
 
     // 2^28 patterns per part, in 64 dispatches of 4,096 groups. A result word is the narrowed half (low) and V_CVT_F16_F32 (high).
     [Theory]
@@ -677,6 +708,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
                     NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
+                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));

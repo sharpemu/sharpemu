@@ -54,6 +54,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _supportsDepthBiasClamp;
         private bool _supportsShaderSignedZeroInfNanPreserveFloat32;
         private bool _supportsShaderRoundingModeRteFloat32;
+        private bool _supportsDenormPreserveFloat32;
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
@@ -797,9 +798,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties2);
             _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
+            _keepsFloat16Denormals = KeepsFloat16DenormalsFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
             _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
+            _supportsDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32 &&
+                floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
             // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
             _nativeFloat16Conversions = floatControls.ShaderRoundingModeRtefloat16 && floatControls.ShaderDenormPreserveFloat16 &&
