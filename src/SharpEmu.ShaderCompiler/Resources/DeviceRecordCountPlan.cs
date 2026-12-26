@@ -165,7 +165,7 @@ public sealed class DeviceRecordCountPlan
                     // The closure owns only immutable analysis inputs, never readers, mappings or GPU state.
                     var program = plan.Graph.Program;
                     var userDataBase = plan.Graph.UserDataBase;
-                    if (!QueueProof(() => PrepareProof(program, userDataBase, pending)))
+                    if (!QueueProof(() => PrepareProof(program.Held(), userDataBase, pending)))
                     {
                         _proofs[0] = null; // Queue pressure is temporary: retry on a later dispatch.
                         // The cached fallback must retry admission too, even when its count word stays unchanged.

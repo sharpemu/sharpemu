@@ -143,7 +143,7 @@ public sealed class ShaderCompileRequest
 
     public ShaderCompileRequest(ShaderResourcePlan plan, SpecializedResourceInfo resources, BindingLayout bindings)
     {
-        Program = plan.Graph.Program;
+        Program = plan.Graph.Program.Held();
         Stage = plan.Stage;
         Hash = plan.Hash;
         Memory = plan.Memory;

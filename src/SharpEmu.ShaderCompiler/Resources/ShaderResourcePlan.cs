@@ -251,6 +251,8 @@ public sealed partial class ShaderResourcePlan
         bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
         bool? runtimeBufferFormats = null)
     {
+        var finished = program;
+        program = program.Held();
         // Mesh system inputs are not uniform user data, even when a GS pointer occupies s0:s1.
         var graph = ScalarGraphDiskCache.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize,
             excludedUserDataRegisters: stage == ShaderStage.Mesh ? 0xFCUL : 0, dynamicUserData: dynamicUserData);
@@ -422,7 +424,7 @@ public sealed partial class ShaderResourcePlan
         plan.UserDataLoads = [.. graph.Values.Where(static value =>
             value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
             value.Operands is [{ Operands: [{ Kind: ScalarValueKind.UserData }, _, ..] }, _, ..])];
-        graph.ReleasePlanningTables();
+        graph.ReleasePlanningTables(finished);
         return plan;
     }
 

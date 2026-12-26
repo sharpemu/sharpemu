@@ -16,7 +16,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 
 internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMemoryWrapper
 {
-    private readonly List<(ulong Address, byte[] Bytes)> _reads = [];
+    // A run for each stretch of words that were read one after another.
+    private readonly List<(ulong Address, List<byte> Bytes)> _reads = [];
 
     public ICpuMemory Inner => inner;
 
@@ -27,7 +28,8 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             return false;
         }
 
-        _reads.Add((virtualAddress, destination.ToArray()));
+        if (_reads.Count == 0 || _reads[^1].Address + (ulong)_reads[^1].Bytes.Count != virtualAddress) _reads.Add((virtualAddress, []));
+        _reads[^1].Bytes.AddRange(destination);
         return true;
     }
 
@@ -45,9 +47,9 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             if (bytes.Count != 0 && address <= end)
             {
                 var overlap = (int)(end - address);
-                if (overlap < data.Length)
+                if (overlap < data.Count)
                 {
-                    bytes.AddRange(data.AsSpan(overlap).ToArray());
+                    bytes.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(data)[overlap..]);
                 }
 
                 continue;

@@ -382,6 +382,43 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Null(entry.Plan.Accesses);
     }
 
+    // Such a program keeps its instructions, so only the prewarm lists would read its code again.
+    [Fact]
+    public void TheCodeOfAProgramWithCallsIsNotKeptWithoutPrewarmLists()
+    {
+        const uint callAndReturn = 0xBE8E210E, endProgram = 0xBF810000;
+        _guest.RegisterProgram(CodeA, HeaderA, [callAndReturn, endProgram]);
+        _guest.RegisterProgram(CodeB, HeaderB, PipelineTestGuest.FormatStoreProgram);
+        var kept = Assert.IsAssignableFrom<System.Collections.IDictionary>(typeof(ShaderProgramCache)
+            .GetField("_codeCaptures", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(_guest.Programs));
+
+        Assert.Equal("SSwappcB64", _guest.Programs.Decode(_guest.Source(CodeA, ShaderStage.Compute, [])).Instructions[0].Opcode);
+        Assert.Empty(kept);
+        _guest.Programs.Decode(_guest.Source(CodeB, ShaderStage.Compute, []));
+        Assert.Single(kept);
+    }
+
+    // Instructions nothing reads between two passes go; the next permutation decodes the code the program was made from.
+    [Fact]
+    public void AnUnreadProgramIsDecodedAgainForItsNextPermutation()
+    {
+        _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatStoreProgram);
+        ShaderSource[] sources = [.. new[] { Format32x4Uint, Format32x4Float }.Select(format =>
+            _guest.Source(CodeA, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, format)))];
+        foreach (var source in sources)
+        {
+            var cursor = 0u;
+            _guest.Programs.GetOrCompile(source, PipelineTestGuest.ComputeOptions(), ref cursor, out _);
+            _guest.Programs.ReleaseUnusedInstructions();
+            _guest.Programs.ReleaseUnusedInstructions();
+            _guest.Write(CodeA, new byte[64]);
+        }
+
+        var (first, again) = (_guest.Compiler.Requests[0].Program.Instructions, _guest.Compiler.Requests[1].Program.Instructions);
+        Assert.NotSame(first[0], again[0]);
+        Assert.Equal(first.SelectMany(static instruction => instruction.Words), again.SelectMany(static instruction => instruction.Words));
+    }
+
     // A compute program without compact device access keeps the bound format in its module: each format compiles once.
     [Fact]
     public void FormattedLoadsCompileOncePerBoundFormat()

@@ -54,7 +54,7 @@ public sealed partial class ScalarValueGraph
     public bool IsCallArgumentRegister(uint register) =>
         register >= CallArgumentRegisterBase && register - CallArgumentRegisterBase < CallArgumentRegisters;
 
-    public Gen5ShaderProgram Program { get; }
+    public Gen5ShaderProgram Program { get; private set; }
     public IrControlFlowGraph ControlFlow { get; private set; }
     public MemoryAccessTable Memory { get; }
     public uint UserDataBase { get; }
@@ -78,8 +78,9 @@ public sealed partial class ScalarValueGraph
     internal Dictionary<uint, ScalarValue[]> UnsignedMedianSources { get; private set; } = [];
 
     // Only planning reads these. A finished plan holds the values it refers to itself, and a late reader fails.
-    internal void ReleasePlanningTables()
+    internal void ReleasePlanningTables(Gen5ShaderProgram program)
     {
+        Program = program;
         _invariantPhis.Clear();
         (_interned, _internedValues, _values, _undefinedOrigins, _bitScanInstructions) = (null!, null!, null!, null!, null!);
         (ControlFlow, BranchConditions, CallRecordArguments, ConditionalMaskResults, UnsignedMedianSources) = (null!, null!, null!, null!, null!);

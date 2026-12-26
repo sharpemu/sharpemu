@@ -454,6 +454,22 @@ internal sealed partial class ShaderProgramCache
         _prefetchResidentGuestBytes = PrefetchEnabled ? _readResidentGuestBytes : null;
         _proveReads = host.ProofReader;
         _functions = new ShaderFunctionCache(_readResidentGuestBytes);
+        // The timer must not keep the cache alive.
+        _releaseTimer = new Timer(static cache =>
+        {
+            if (((WeakReference<ShaderProgramCache>)cache!).TryGetTarget(out var live)) live.ReleaseUnusedInstructions();
+        }, new WeakReference<ShaderProgramCache>(this), 20_000, 20_000);
+    }
+
+    private readonly Timer _releaseTimer;
+
+    internal void ReleaseUnusedInstructions()
+    {
+        foreach (var instructions in _decoded.Values.Concat(_programs.Values.Select(static entry => entry.Program))
+                     .Select(static program => program.Instructions).OfType<RemadeInstructions>().Distinct())
+        {
+            instructions.ReleaseUnused();
+        }
     }
 
     private ImageDescriptorNormalizer? ImageNormalizer(IShaderFrontend? frontend)
@@ -516,8 +532,8 @@ internal sealed partial class ShaderProgramCache
     private Gen5ShaderProgram DecodeCore(ShaderSource source, (ulong Hash, uint CodeSize, ulong ContinuationAddressOffset) key)
     {
         using var decodeScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ProgramDecode);
-        var recording = _host.ShaderPrewarm is not null ? new RecordingCpuMemory(_context.Memory) : null;
-        var context = recording is null ? _context : new CpuContext(recording, _context.TargetGeneration);
+        var recording = new RecordingCpuMemory(_context.Memory);
+        var context = new CpuContext(recording, _context.TargetGeneration);
         Gen5ShaderProgram program;
         var decoded = source.Registered.Frontend is { } frontend
             ? frontend.TryDecode(context, source.Registered, source.Stage, out program, out var error)
@@ -528,34 +544,43 @@ internal sealed partial class ShaderProgramCache
             throw SubmissionScheduler.Fatal($"The shader program cannot be decoded: stage={source.Label} hash=0x{source.Hash:X16} shader=0x{source.Address:X16} error={error}.{userData}");
         }
 
-        if (recording is not null)
+        var external = source.Registered.Frontend;
+        // Only the prewarm lists read the code of a program that keeps its instructions.
+        if (_host.ShaderPrewarm is null && (external is not null || CallsShaders(program))) return program;
+        var code = _codeCaptures[key] = new ShaderCodeCapture
         {
-            var external = source.Registered.Frontend;
-            _codeCaptures[key] = new ShaderCodeCapture
-            {
-                Hash = source.Hash,
-                CodeSize = source.CodeSize,
-                Address = source.Address,
-                Generation = _context.TargetGeneration,
-                Fused = external is null && Gen5ShaderTranslator.TryGetFusedProgramParts(
-                    _context, source.Address, out var entryHeader, out var continuation, out var continuationHeader)
-                    ? new FusedCodeParts(entryHeader, continuation, continuationHeader)
-                    {
-                        Descriptor = Gen5ShaderTranslator.TryGetFusedProgramDescriptor(_context, source.Address, out var descriptor)
-                            ? descriptor
-                            : null,
-                    }
-                    : null,
-                Ranges = recording.TakeRanges(),
-                FrontendDomain = external?.CacheDomain ?? 0,
-                FrontendUserData = external is null ? [] : source.Registered.FrontendUserData.ToArray(),
-                FrontendContinuationOffset = external is null ? 0 : source.ContinuationAddressOffset,
-                FrontendEntryCodeSize = external is not null && source.Registered.IsFused ? source.Registered.CodeSizeBytes : 0,
-            };
-        }
-
-        return program;
+            Hash = source.Hash,
+            CodeSize = source.CodeSize,
+            Address = source.Address,
+            Generation = _context.TargetGeneration,
+            Fused = external is null && Gen5ShaderTranslator.TryGetFusedProgramParts(
+                _context, source.Address, out var entryHeader, out var continuation, out var continuationHeader)
+                ? new FusedCodeParts(entryHeader, continuation, continuationHeader)
+                {
+                    Descriptor = Gen5ShaderTranslator.TryGetFusedProgramDescriptor(_context, source.Address, out var descriptor)
+                        ? descriptor
+                        : null,
+                }
+                : null,
+            Ranges = recording.TakeRanges(),
+            FrontendDomain = external?.CacheDomain ?? 0,
+            FrontendUserData = external is null ? [] : source.Registered.FrontendUserData.ToArray(),
+            FrontendContinuationOffset = external is null ? 0 : source.ContinuationAddressOffset,
+            FrontendEntryCodeSize = external is not null && source.Registered.IsFused ? source.Registered.CodeSizeBytes : 0,
+        };
+        return external is null ? WithRemadeInstructions(program, code) : program;
     }
+
+    private static bool CallsShaders(Gen5ShaderProgram program) => program.Instructions.Any(static instruction => instruction.Opcode == "SSwappcB64");
+
+    // A program with shader calls reads its instructions at every dispatch and keeps them.
+    private static Gen5ShaderProgram WithRemadeInstructions(Gen5ShaderProgram program, ShaderCodeCapture code) =>
+        CallsShaders(program) ? program : program with
+        {
+            Instructions = new RemadeInstructions(program.Instructions, () =>
+                Gen5ShaderTranslator.TryDecodeProgram(code.CreateContext(), code.Address, out var again, out var error) ? again.Instructions
+                    : throw new InvalidOperationException($"The kept code of shader 0x{code.Hash:X16} cannot be decoded: {error}")),
+        };
 
     internal (ShaderProgram Handle, ShaderProgramInfo Program) CompilePrewarmStage(ShaderSource source, StageCompileOptions options,
         ResourceSpecialization specialization, uint pushDataCursor)
@@ -2072,7 +2097,10 @@ internal sealed partial class ShaderProgramCache
     {
         var fetch = EmbeddedVertexFetchDetector.Detect(program, (int)userDataBase + info.FetchAttributeRegister,
             (int)userDataBase + info.FetchBufferRegister, userDataBase, userDataCount, waveSize: 32);
-        return (fetch, BuildVertexInputs(fetch, info, hash, address), fetch.RemoveReplacedTableLoads(program));
+        var replaced = fetch.RemoveReplacedTableLoads(program);
+        if (program.Instructions is RemadeInstructions)
+            replaced = replaced with { Instructions = new RemadeInstructions(replaced.Instructions, () => fetch.RemoveReplacedTableLoads(program).Instructions) };
+        return (fetch, BuildVertexInputs(fetch, info, hash, address), replaced);
     }
 
     // One fixed-function input per fetched attribute; later loads of the same attribute alias the first.
@@ -2974,8 +3002,9 @@ internal sealed partial class ShaderProgramCache
                     throw new InvalidOperationException("The linked prewarm binding policy differs from the host.");
                 program = linked.Link(program);
             }
-            if (program.Instructions.Any(instruction => instruction.Opcode == "SSwappcB64"))
+            if (CallsShaders(program))
                 throw new InvalidOperationException("The prewarm program has unresolved shader calls.");
+            if (linked is null && frontend is null) program = WithRemadeInstructions(program, code);
             var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, record.Hash, record.UserDataBase, record.UserDataCount,
                 waveSize: record.Info.WaveSize, bindlessNullDescriptors: BindlessNullDescriptors, bindlessHeap: bindlessHeap,
                 // Match LinkProgram's extraction policy; linked plans currently do not use stable image tables.
