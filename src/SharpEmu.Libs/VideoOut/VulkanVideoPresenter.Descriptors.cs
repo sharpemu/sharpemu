@@ -1665,8 +1665,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 var size = 0UL;
                 if (descriptor.Address != 0 && requested != 0)
                 {
+                    // A remembered range was readable, and any unmap since would have changed the span version.
                     // A worker can lose the mapping between its start probe and the full range check.
-                    if ((!_worker && !remembered) || _guestMemory.CanRead(descriptor.Address, 1))
+                    if (!_worker || remembered || _guestMemory.CanRead(descriptor.Address, 1))
                         size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
                     if (size == 0)
                     {
