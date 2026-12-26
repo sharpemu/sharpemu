@@ -601,6 +601,12 @@ public sealed class AmprAmmTests
 
         Assert.Equal(Efault, amm.SubmitWithBadId(variant: 3));
         Assert.Equal(Efault, amm.SubmitWithBadId(variant: 2));
+
+        // A refused submission has no result.
+        amm.Context.TryWriteUInt64(amm.Scratch + 0x100, 7);
+        amm.Context[CpuRegister.Rdx] = 3;
+        Assert.Equal(Einval, AmprExports.AmmSubmitCommandBuffer2(amm.Context));
+        Assert.Equal(7UL, amm.Read(amm.Scratch + 0x100));
     }
 
     [AmmFact]
@@ -766,7 +772,7 @@ public sealed class AmprAmmTests
             amm.Record(c => c.UnmapToPrt(fresh, size));
             amm.Record(c => c.Counter(117, 89));
             Assert.Equal(0, AmprExports.SubmitCommandBuffer(amm.Context, amm.CommandBuffer, AmprExports.AmprEngine.Amm, 0, null, out var failed));
-            Assert.True(failed!.CompletedInline);
+            Assert.True(failed!.Wait(ReadBuffers.Timeout));
             Assert.Equal(Einval, failed.ExecutionResult);
             Assert.Equal(failingOffset, failed.ErrorOffset);
             Assert.Equal(88UL, AmprExports.ReadCounter(117, 1));
@@ -1006,71 +1012,107 @@ public sealed class AmprAmmTests
         amm.RequireArea();
 
         using var reads = new ReadBuffers(amm, true);
+        using var locked = new ManualResetEventSlim();
+        using var resume = new ManualResetEventSlim();
+        const ulong active = AreaStart + 0x300000, destination = active + 4 * Page;
+        amm.Give(0x200000, auto: true);
+        amm.Record(c => c.Map(destination, Page, 0, CpuReadWrite));
+        amm.Submit();
+        var file = reads.File("queued.bin", [1, 2, 3, 4]);
+        var head = reads.Build(0, (ctx, buffer) => new AmmHarness.Commands(ctx, buffer).Map(active, Page, 0, CpuGpuReadWrite));
+        amm.Record(c => c.Unmap(destination, Page));
+
+        // Returns once the thread waits: the first inside the queue for the mapping lock, the second for the queue.
+        static Task<AmprExports.AmprSubmission> SubmitAndWait(Func<AmprExports.AmprSubmission> submit)
+        {
+            var submitted = new TaskCompletionSource<AmprExports.AmprSubmission>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var thread = new Thread(() => submitted.SetResult(submit())) { IsBackground = true };
+            thread.Start();
+            Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, ReadBuffers.Timeout));
+            return submitted.Task;
+        }
+
+        var holder = Task.Run(() => KernelMemoryCompatExports.TryRunNewMappings(() =>
+        {
+            locked.Set();
+            return resume.Wait(ReadBuffers.Timeout);
+        }, static () => 0, out _));
+        List<Task<AmprExports.AmprSubmission>> mappings = [];
+        AmprExports.AmprSubmission read;
+        bool ranWhileQueueBusy;
+        try
+        {
+            Assert.True(locked.Wait(ReadBuffers.Timeout));
+            mappings.Add(SubmitAndWait(() =>
+            {
+                Assert.Equal(0, AmprExports.SubmitCommandBuffer(new CpuContext(amm.Context.Memory, Generation.Gen5), head,
+                    AmprExports.AmprEngine.Amm, 0, null, out var run));
+                Assert.True(run!.CompletedInline);
+                return run;
+            }));
+            // The unmap has reached the contended queue lock. Its pages are still available to the APR queue.
+            mappings.Add(SubmitAndWait(() => amm.SubmitRaw(new CpuContext(amm.Context.Memory, Generation.Gen5))));
+            read = reads.Submit(1, 1, reads.Read(file, destination, 4), reads.Write(reads.Status, 2));
+            ranWhileQueueBusy = read.Wait(TimeSpan.FromSeconds(2));
+        }
+        finally
+        {
+            resume.Set();
+            Assert.True(await holder.WaitAsync(ReadBuffers.Timeout));
+            foreach (var mapping in mappings)
+            {
+                var run = await mapping.WaitAsync(ReadBuffers.Timeout);
+                Assert.True(run.Wait(ReadBuffers.Timeout));
+                Assert.Equal(0, run.ExecutionResult);
+            }
+        }
+
+        Assert.True(read.Wait(ReadBuffers.Timeout));
+        Assert.Equal(0, read.ExecutionResult);
+        Assert.True(ranWhileQueueBusy, "APR waited for an unmap outside the AMM queue.");
+        Assert.Equal(2UL, amm.Read(reads.Status));
+    }
+
+    // The title goes on while the GPU queue makes the change or a long buffer runs. The result comes when the buffer ends.
+    [AmmTheory]
+    [InlineData(1)]
+    [InlineData(8)]
+    public async Task ASubmitDoesNotWaitForItsMappings(int commands)
+    {
+        const ulong start = AreaStart + 0x300000;
+        using var amm = new AmmHarness();
+        amm.RequireArea();
         using var device = new HeadlessVulkanFixture();
         if (!GatePrerequisites.Ready(device.Vulkan)) return;
         using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
-        using var atRelay = new ManualResetEventSlim();
         using var resume = new ManualResetEventSlim();
         var previous = GuestGpuMemoryHook.Current;
         GuestGpuMemoryHook.Attach(gpu.Gpu);
         try
         {
-            const ulong active = AreaStart + 0x300000, destination = active + 4 * Page;
             amm.Give(0x200000, auto: true);
-            amm.Record(c => c.Map(active, Page, 0, CpuGpuReadWrite));
-            amm.Record(c => c.Map(destination, Page, 0, CpuReadWrite));
-            amm.Submit();
-            var file = reads.File("queued.bin", [1, 2, 3, 4]);
-            var head = reads.Build(0, (ctx, buffer) => new AmmHarness.Commands(ctx, buffer).Unmap(active, Page));
-            amm.Record(c => c.Unmap(destination, Page));
+            for (var i = 0; i < commands; i++) amm.Record(c => c.Map(start + (ulong)i * Page, Page, 0, CpuGpuReadWrite));
+            var maps = amm.SubmitRaw(amm.Context);
+            Assert.True(maps.Wait(ReadBuffers.Timeout));
+            Assert.Equal(commands == 1, maps.CompletedInline);
 
-            gpu.Gpu.AttachGpuQueue(new MappingTestRelay(gpu) { Requested = () =>
-            {
-                atRelay.Set();
-                Assert.True(resume.Wait(ReadBuffers.Timeout));
-            } }, gpu.Scheduler);
-            var headContext = new CpuContext(amm.Context.Memory, Generation.Gen5);
-            var first = Task.Run(() =>
-            {
-                Assert.Equal(0, AmprExports.SubmitCommandBuffer(headContext, head, AmprExports.AmprEngine.Amm, 0, null, out var run));
-                Assert.True(run!.CompletedInline);
-                Assert.Equal(0, run.ExecutionResult);
-            });
-            Task<AmprExports.AmprSubmission>? unmap = null;
-            AmprExports.AmprSubmission? read = null;
-            bool ranWhileQueueBusy;
-            try
-            {
-                Assert.True(atRelay.Wait(ReadBuffers.Timeout));
-                var issuer = new TaskCompletionSource<Thread>(TaskCreationOptions.RunContinuationsAsynchronously);
-                unmap = Task.Factory.StartNew(() =>
-                {
-                    issuer.SetResult(Thread.CurrentThread);
-                    return amm.SubmitRaw(new CpuContext(amm.Context.Memory, Generation.Gen5));
-                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                var thread = await issuer.Task.WaitAsync(ReadBuffers.Timeout);
-                // The unmap has reached the contended queue lock. Its pages are still available to the APR queue.
-                Assert.True(SpinWait.SpinUntil(() => (thread.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, ReadBuffers.Timeout));
-                read = reads.Submit(1, 1, reads.Read(file, destination, 4), reads.Write(reads.Status, 2));
-                ranWhileQueueBusy = read.Wait(TimeSpan.FromSeconds(2));
-            }
-            finally
-            {
-                resume.Set();
-                await first.WaitAsync(ReadBuffers.Timeout);
-                if (unmap is not null)
-                {
-                    var run = await unmap.WaitAsync(ReadBuffers.Timeout);
-                    Assert.True(run.Wait(ReadBuffers.Timeout));
-                    Assert.Equal(0, run.ExecutionResult);
-                }
-            }
-            Assert.True(read!.Wait(ReadBuffers.Timeout));
-            Assert.Equal(0, read.ExecutionResult);
-            Assert.True(ranWhileQueueBusy, "APR waited for an unmap outside the AMM queue.");
-            Assert.Equal(2UL, amm.Read(reads.Status));
+            gpu.Gpu.AttachGpuQueue(new MappingTestRelay(gpu) { Requested = () => Assert.True(resume.Wait(ReadBuffers.Timeout)) }, gpu.Scheduler);
+            for (var i = 0; i < commands; i++) amm.Record(c => c.Unmap(start + (ulong)i * Page, Page));
+            var failingOffset = (uint)amm.Offset;
+            amm.Record(c => c.UnmapToPrt(start, Page));
+            var id = amm.SubmitWithId(2);
+            Assert.Equal(0, amm.PreviousSubmitResult);
+            Assert.True(amm.TryRead(start, out _));
+            resume.Set();
+            Assert.Equal(0, await Task.Run(() => amm.Wait(id)).WaitAsync(ReadBuffers.Timeout));
+            Assert.False(amm.TryRead(start, out _));
+            Assert.Equal(unchecked((uint)Einval) | (ulong)failingOffset << 32, amm.Read(amm.Scratch + 0x100));
         }
-        finally { GuestGpuMemoryHook.Attach(previous); }
+        finally
+        {
+            resume.Set();
+            GuestGpuMemoryHook.Attach(previous);
+        }
     }
 
     // AMM memory gets its buffer owners when it is mapped: shaders reach it through device addresses before any binding
@@ -1422,7 +1464,7 @@ public sealed class AmprAmmTests
         var read = reads.Submit(1, 0x7401, reads.Read(file, prt, 8), reads.Write(reads.Status, 2));
 
         amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
-        amm.Submit();
+        amm.Submit(wait: false);
 
         Assert.True(amm.TryRead(prt, out _), "the unmap ran before the read submitted ahead of it");
         amm.Write(reads.Label, 1);
@@ -1451,7 +1493,7 @@ public sealed class AmprAmmTests
         var firstRead = reads.Submit(1, 0x7402, reads.Read(first, prt, 8), reads.Write(reads.Status, 2));
         amm.Record(c => c.UnmapToPrt(prt, 0x10 * Page));
         amm.Record(c => c.AllocatePaForPrt(prt, 0x10 * Page, 0, CpuReadWrite));
-        amm.Submit();
+        amm.Submit(wait: false);
 
         var secondRead = reads.Submit(2, 0x7403, reads.Read(second, prt, 8), reads.Write(reads.Status + 8, 2));
 
@@ -1484,7 +1526,7 @@ public sealed class AmprAmmTests
 
         amm.Record(c => c.MapAsPrt(other, 0x10 * Page));
         amm.Record(c => c.AllocatePaForPrt(other, 0x10 * Page, 0, CpuReadWrite));
-        amm.Submit();
+        amm.Submit(wait: false);
 
         amm.Write(other, 5);
         Assert.Equal(5UL, amm.Read(other));
@@ -2653,8 +2695,9 @@ public sealed class AmprAmmTests
             return commands.Result;
         }
 
-        // Submits the recorded commands and returns the first failure the buffer reported, or the submit result.
-        public int Submit(int expect = 0)
+        // Submits the recorded commands and returns the first failure the buffer reported, or the submit result. Without the wait it is the
+        // one so far: success while something holds the buffer.
+        public int Submit(int expect = 0, bool wait = true)
         {
             Context[CpuRegister.Rdi] = CommandBuffer;
             Context[CpuRegister.Rsi] = Offset;
@@ -2662,6 +2705,8 @@ public sealed class AmprAmmTests
             Context[CpuRegister.Rcx] = Scratch + 0x100;
             Context[CpuRegister.R8] = Scratch + 0x108;
             Assert.Equal(0, AmprExports.AmmSubmitCommandBuffer2(Context));
+            Assert.True(Context.TryReadUInt32(Scratch + 0x108, out var id));
+            if (wait) Assert.Equal(0, Wait(id));
             Assert.True(Context.TryReadUInt32(Scratch + 0x100, out var result));
             Assert.Equal(expect, unchecked((int)result));
             ClearRecorded();

@@ -887,6 +887,9 @@ public sealed class GuestGpuMemory : IDisposable
     // Enter the GPU worker before the caller takes locks used by GPU memory reads.
     public void RunMappingChange(Action change) => RunMappingChange(change, null);
 
+    // Whether RunMappingChange holds this thread until the GPU queue gets to the change.
+    public bool ChangesWaitForGpuQueue => Volatile.Read(ref _attachment)?.Gpu is { IsGpuQueueThread: false };
+
     // takesSettledPages, asked on the GPU queue: whether the change takes no page that GPU work has to finish with first.
     public void RunMappingChange(Action change, Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages)
     {

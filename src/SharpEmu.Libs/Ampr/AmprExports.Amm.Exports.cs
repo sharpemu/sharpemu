@@ -361,8 +361,7 @@ public static partial class AmprExports
         return SetAmmResult(ctx, sizeInBytes == 0 || ctx.Memory.TryWrite(stats, data[..(int)sizeInBytes]) ? 0 : KernelEfault);
     }
 
-    // SubmitCommandBuffer2(buffer, bytes, priority, result*, id*) reports the submission's result and id. A buffer that
-    // is still running reports success; its failure is logged when it ends, as for SubmitCommandBuffer.
+    // SubmitCommandBuffer2(buffer, bytes, priority, result*, id*) reports the submission's result and id.
     [SysAbiExport(
         Nid = "OJf3vCckPAM",
         ExportName = "sceAmprAmmSubmitCommandBuffer2",
@@ -372,29 +371,13 @@ public static partial class AmprExports
     {
         var resultPointer = ctx[CpuRegister.Rcx];
         var idPointer = ctx[CpuRegister.R8];
-        var result = SubmitAmmBuffer(ctx, out var submission);
+        var result = SubmitAmmBuffer(ctx, out var submission, resultPointer);
         if (result != 0)
         {
             return SetAmmResult(ctx, result);
         }
 
         var id = RegisterAmmSubmission(submission!);
-        if (resultPointer != 0)
-        {
-            Span<byte> value = stackalloc byte[8];
-            value.Clear();
-            if (submission!.CompletedInline)
-            {
-                BinaryPrimitives.WriteInt32LittleEndian(value, submission.ExecutionResult);
-                BinaryPrimitives.WriteUInt32LittleEndian(value[4..], submission.ErrorOffset);
-            }
-
-            if (!ctx.Memory.TryWrite(resultPointer, value))
-            {
-                return SetAmmResult(ctx, KernelEfault);
-            }
-        }
-
         return SetAmmResult(ctx, idPointer != 0 && !ctx.TryWriteUInt32(idPointer, id) ? KernelEfault : 0);
     }
 

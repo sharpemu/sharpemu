@@ -245,7 +245,7 @@ public static partial class AmprExports
         SetAmmResult(ctx, SubmitAmmBuffer(ctx, out _));
 
     // The entry takes the buffer the commands were written to, the bytes written and the priority.
-    private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission)
+    private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission, ulong resultPointer = 0)
     {
         submission = null;
         var commandBuffer = ctx[CpuRegister.Rdi];
@@ -260,14 +260,19 @@ public static partial class AmprExports
             commandBuffer,
             AmprEngine.Amm,
             priority,
-            (_, executionResult, errorOffset) => ReportAmmFailure(commandBuffer, executionResult, errorOffset),
-            out submission);
+            (context, executionResult, errorOffset) =>
+            {
+                ReportAmmFailure(commandBuffer, executionResult, errorOffset);
+                if (resultPointer != 0) _ = context.TryWriteUInt64(resultPointer, unchecked((uint)executionResult) | (ulong)errorOffset << 32);
+            },
+            out submission,
+            resultPointer);
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return result;
         }
 
-        if (submission!.CompletedInline)
+        if (submission!.CompletedInline && resultPointer == 0)
         {
             ReportAmmFailure(commandBuffer, submission.ExecutionResult, submission.ErrorOffset);
         }
@@ -475,7 +480,10 @@ public static partial class AmprExports
         if (firstMapping < 0)
             result = Apply();
         else if (TryReserveAmmArea(ctx))
-            result = RunAmmMappingTransaction(Apply, OnlyAdds, TakesSettledPages);
+        {
+            if (RunAmmMappingTransaction(Apply, OnlyAdds, TakesSettledPages, stayOffGpuQueue: stopAtUnmetWait) is not { } ran) return false;
+            result = ran;
+        }
         else
         {
             // Leading counter writes precede the first mapping failure.
@@ -659,13 +667,15 @@ public static partial class AmprExports
         }
     }
 
-    private static int RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds,
-        Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages = null)
+    // Null when only the GPU queue can make the change and the caller does not wait for it.
+    private static int? RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds,
+        Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages = null, bool stayOffGpuQueue = false)
     {
         lock (_ammGate)
         {
             if (KernelMemoryCompatExports.TryRunNewMappings(onlyAdds, apply, out var direct)) return direct;
         }
+        if (stayOffGpuQueue && GuestGpuMemoryHook.Current is { ChangesWaitForGpuQueue: true }) return null;
         // The worker finishes preceding submissions before it enters either allocator lock.
         return KernelMemoryCompatExports.RunMappingTransaction(() =>
         {

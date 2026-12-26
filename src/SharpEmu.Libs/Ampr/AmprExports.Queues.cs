@@ -47,12 +47,18 @@ public static partial class AmprExports
             return status;
         }
 
+        // The result of a buffer of mappings is success until the buffer ends.
+        if (engine == AmprEngine.Amm && completionResult != 0 && !ctx.TryWriteUInt64(completionResult, 0))
+        {
+            return KernelEfault;
+        }
+
         var queue = _commandQueues.GetOrAdd(
             (engine, priority),
             static key => new CommandQueue(key.Engine, $"SharpEmu-AMPR {key.Engine} {key.Priority}"));
         captured!.Priority = priority;
-        submission = queue.Submit(ctx, captured, onQueuedCompletion, mayRunInline: engine != AmprEngine.Apr || !AsyncAprBuffers,
-            completionResult);
+        submission = queue.Submit(ctx, captured, onQueuedCompletion, mayRunInline: engine == AmprEngine.Apr ? !AsyncAprBuffers
+            : captured.AmmCommands.Length <= MaxMappingsOnSubmitter, completionResult);
         if (submission.CompletedInline && engine == AmprEngine.Apr)
         {
             ReportAprFailure(commandBuffer, submission.ExecutionResult, submission.ErrorOffset);
@@ -65,6 +71,9 @@ public static partial class AmprExports
 
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    // A map or unmap takes 20 to 100 microseconds, the hand-over to the queue's thread about as long as one of them.
+    private const int MaxMappingsOnSubmitter = 4;
 
     // A failed read stops its buffer before the address writes that report completion, so the title waits for the
     // request forever; say so once in a while.
