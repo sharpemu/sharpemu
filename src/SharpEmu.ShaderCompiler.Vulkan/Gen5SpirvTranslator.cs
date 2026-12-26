@@ -7059,6 +7059,30 @@ public static partial class Gen5SpirvTranslator
                 ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
                 : UInt(0);
 
+        // The comparison of a texel with the data under which a MIN or MAX without a returned value changes the texel, or
+        // null when the atomic has to run. Lanes that hit one texel wait for each other, so an atomic that changes nothing
+        // is worth a read. While only this operation works on the image its texels move one way, and a read that misses
+        // the newest value still proves the atomic idle.
+        private SpirvOp? TexelReplacedWhen(Gen5ShaderInstruction instruction, Gen5ImageControl image, SpirvImageResource resource, SpirvOp op)
+        {
+            if (image.Glc || !_request.Memory.TryGetIndex(instruction.Pc, 0, out var index) ||
+                _request.Memory[index].Resource != (uint)resource.ResourceIndex ||
+                _request.Memory.Entries.Any(access => access.Kind == MemoryResourceKind.Image &&
+                    access.Resource == (uint)resource.ResourceIndex && access.Opcode != instruction.Opcode))
+            {
+                return null;
+            }
+
+            return op switch
+            {
+                SpirvOp.AtomicUMax => SpirvOp.ULessThan,
+                SpirvOp.AtomicUMin => SpirvOp.UGreaterThan,
+                SpirvOp.AtomicSMax => SpirvOp.SLessThan,
+                SpirvOp.AtomicSMin => SpirvOp.SGreaterThan,
+                _ => null,
+            };
+        }
+
         // One image operation over a resolved image object; its results are register writes.
         private bool EmitImageOperation(
             Gen5ShaderInstruction instruction,
@@ -7334,6 +7358,40 @@ public static partial class Gen5SpirvTranslator
                     image,
                     0,
                     coordinateComponentCount);
+                uint LoadData(uint register) => signed
+                    ? Bitcast(_intType, LoadV(register))
+                    : LoadV(register);
+                if (TexelReplacedWhen(instruction, image, resource, atomicOp) is { } replaced)
+                {
+                    EmitExecConditional(() =>
+                    {
+                        var data = LoadData(image.VectorData);
+                        var texel = _module.AddInstruction(
+                            SpirvOp.CompositeExtract,
+                            resource.ComponentType,
+                            _module.AddInstruction(SpirvOp.ImageRead, resource.VectorType, imageObject, coordinates),
+                            0);
+                        EmitConditional(_module.AddInstruction(replaced, _boolType, texel, data), () =>
+                            EmitAtomic(
+                                atomicOp,
+                                resource.ComponentType,
+                                _module.AddInstruction(
+                                    SpirvOp.ImageTexelPointer,
+                                    _module.TypePointer(SpirvStorageClass.Image, resource.ComponentType),
+                                    resource.Variable,
+                                    coordinates,
+                                    UInt(0)),
+                                scope: 1,
+                                // Nothing else in the program works on the image, so no access can depend on an order
+                                // here; an acquire would drop the texels the reads keep in the cache.
+                                semantics: 0,
+                                value: () => data,
+                                comparator: () => data));
+                    });
+
+                    return true;
+                }
+
                 EmitExecConditional(() =>
                 {
                     var pointer = _module.AddInstruction(
@@ -7342,9 +7400,6 @@ public static partial class Gen5SpirvTranslator
                         resource.Variable,
                         coordinates,
                         UInt(0));
-                    uint LoadData(uint register) => signed
-                        ? Bitcast(_intType, LoadV(register))
-                        : LoadV(register);
                     var original = EmitAtomic(
                         atomicOp,
                         resource.ComponentType,
