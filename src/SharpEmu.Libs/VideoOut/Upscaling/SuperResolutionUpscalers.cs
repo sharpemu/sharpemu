@@ -190,6 +190,7 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     private readonly BlitUpscaler _basic = new(vk, physicalDevice);
     private readonly JitterCompensatedBlit _jitterCompensatedBlit = new(vk, physicalDevice, device, descriptors);
+    private readonly SparseMotionResolve _sparseMotion = new(vk, physicalDevice, device, descriptors);
     private long _dlssFrames;
     private long _basicFrames;
     private long _jitterCompensatedFrames;
@@ -199,6 +200,8 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     public FsrRuntime? Fsr => fsr;
     public XessRuntime? Xess => xess;
+
+    public SparseMotionResolve SparseMotion => _sparseMotion;
 
     public bool PrefersDlss => streamline is { IsActive: true } &&
         SuperResolutionSettings.Requested is SuperResolutionUpscaler.Auto or SuperResolutionUpscaler.Dlss;
@@ -310,6 +313,7 @@ internal sealed class SuperResolutionService(Vk vk, PhysicalDevice physicalDevic
 
     public void Dispose()
     {
+        _sparseMotion.Dispose();
         _jitterCompensatedBlit.Dispose();
         xess?.Dispose();
         fsr?.Dispose();

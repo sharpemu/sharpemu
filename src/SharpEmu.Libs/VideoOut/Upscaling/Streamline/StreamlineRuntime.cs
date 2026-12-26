@@ -302,6 +302,11 @@ internal sealed unsafe class StreamlineRuntime : IDisposable
             }
 
             _viewportOptions[viewport.Value] = options;
+            previous.PreExposure = options.PreExposure;
+        }
+
+        if (!SameOptions(previous, options))
+        {
             Console.Error.WriteLine(
                 $"[DLSS][INFO] Context {viewport.Value}: mode={options.Mode} render={frame.RenderWidth}x{frame.RenderHeight} " +
                 $"output={frame.OutputWidth}x{frame.OutputHeight} exposure={(useExposure ? "texture" : "auto")} hdr={hdr} " +

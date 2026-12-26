@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -29,6 +30,8 @@ public enum SuperResolutionFlags : uint
     PassThrough = 1u << 31,
 }
 
+public readonly record struct SparseClipMotion(Matrix4x4 ClipToPreviousClip, Vector2 DecodeScale, Vector2 DecodeBias);
+
 public static class SuperResolutionPacket
 {
     public const uint MarkerMagic = 0x6875_0000u;
@@ -41,6 +44,8 @@ public static class SuperResolutionPacket
     public const int ParameterBytes = 0x100;
     public const int DispatchParameterBytes = ParameterOffset + ParameterBytes;
     private const uint MotionVectorsJitteredBit = 1u << 16;
+    private const uint SparseClipMotionBit = 1u << 17;
+    public const int SparseClipMotionDwords = 20;
     private const int HeaderDwords = 6;
     private const int TextureBlockDwords = TextureCount * TextureDwords;
     public const int Dwords = HeaderDwords + TextureBlockDwords + ParameterBytes / sizeof(uint);
@@ -82,6 +87,18 @@ public static class SuperResolutionPacket
             return false;
         }
 
+        SparseClipMotion? sparseMotion = null;
+        if ((payload[2] & SparseClipMotionBit) != 0)
+        {
+            if (payload.Length < Dwords - 1 + SparseClipMotionDwords)
+            {
+                return false;
+            }
+
+            sparseMotion = MemoryMarshal.Read<SparseClipMotion>(
+                MemoryMarshal.AsBytes(payload.Slice(Dwords - 1, SparseClipMotionDwords)));
+        }
+
         var textures = payload.Slice(HeaderDwords - 1, TextureBlockDwords).ToArray();
         var parameters = MemoryMarshal.AsBytes(payload.Slice(HeaderDwords - 1 + TextureBlockDwords, ParameterBytes / sizeof(uint))).ToArray();
         dispatch = new SuperResolutionDispatch(
@@ -91,7 +108,10 @@ public static class SuperResolutionPacket
             TextureMask: (payload[2] >> 8) & 0xFFu,
             MotionVectorsJittered: (payload[2] & MotionVectorsJitteredBit) != 0,
             Textures: textures,
-            Parameters: parameters);
+            Parameters: parameters)
+        {
+            SparseMotion = sparseMotion,
+        };
         return true;
     }
 }
@@ -105,6 +125,8 @@ public sealed record SuperResolutionDispatch(
     uint[] Textures,
     byte[] Parameters)
 {
+    public SparseClipMotion? SparseMotion { get; init; }
+
     public bool Has(SuperResolutionInput input) => (TextureMask & (1u << (int)input)) != 0;
 
     public ReadOnlySpan<uint> Texture(SuperResolutionInput input) =>
@@ -148,13 +170,13 @@ public sealed record SuperResolutionDispatch(
 
     public float JitterY => Single(0x104);
 
-    public float MotionVectorScaleX => Single(0x108);
+    public float MotionVectorScaleX => SparseMotion is null ? Single(0x108) : 1f;
 
-    public float MotionVectorScaleY => Single(0x10C);
+    public float MotionVectorScaleY => SparseMotion is null ? Single(0x10C) : 1f;
 
-    public float MotionVectorOffsetX => Single(0x110);
+    public float MotionVectorOffsetX => SparseMotion is null ? Single(0x110) : 0f;
 
-    public float MotionVectorOffsetY => Single(0x114);
+    public float MotionVectorOffsetY => SparseMotion is null ? Single(0x114) : 0f;
 
     public bool Reset => Parameters[0x11C - SuperResolutionPacket.ParameterOffset] != 0;
 

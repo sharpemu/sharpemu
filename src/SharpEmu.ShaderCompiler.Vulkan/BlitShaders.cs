@@ -102,6 +102,113 @@ public static class BlitShaders
         return module.Build();
     }
 
+    public static byte[] CreateSparseMotionResolve()
+    {
+        const uint floatNClamp = 81;
+        const uint lodOperand = 2;
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        module.AddCapability(SpirvCapability.StorageImageWriteWithoutFormat);
+        var glsl = module.ImportExtInst("GLSL.std.450");
+        var voidType = module.TypeVoid();
+        var uintType = module.TypeInt(32, signed: false);
+        var floatType = module.TypeFloat(32);
+        var boolType = module.TypeBool();
+        var bvec2 = module.TypeVector(boolType, 2);
+        var uvec2 = module.TypeVector(uintType, 2);
+        var uvec3 = module.TypeVector(uintType, 3);
+        var uvec4 = module.TypeVector(uintType, 4);
+        var vec2 = module.TypeVector(floatType, 2);
+        var vec4 = module.TypeVector(floatType, 4);
+        var inputType = module.TypeImage(floatType, SpirvImageDim.Dim2D,
+            depth: false, arrayed: false, multisampled: false, sampled: 1, SpirvImageFormat.Unknown);
+        var outputType = module.TypeImage(floatType, SpirvImageDim.Dim2D,
+            depth: false, arrayed: false, multisampled: false, sampled: 2, SpirvImageFormat.Unknown);
+        uint ImageBinding(uint type, uint binding)
+        {
+            var variable = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.UniformConstant, type),
+                SpirvStorageClass.UniformConstant);
+            module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            module.AddDecoration(variable, SpirvDecoration.Binding, binding);
+            return variable;
+        }
+
+        var velocity = ImageBinding(inputType, 0);
+        var depth = ImageBinding(inputType, 1);
+        var output = ImageBinding(outputType, 2);
+        uint[] pushMembers = [vec4, vec4, vec4, vec4, vec4, uvec4];
+        var pushType = module.TypeStruct(pushMembers);
+        module.AddDecoration(pushType, SpirvDecoration.Block);
+        for (uint index = 0; index < pushMembers.Length; index++)
+        {
+            module.AddMemberDecoration(pushType, index, SpirvDecoration.Offset, index * 16);
+        }
+        var push = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.PushConstant, pushType), SpirvStorageClass.PushConstant);
+        var invocation = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Input, uvec3), SpirvStorageClass.Input);
+        module.AddDecoration(invocation, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.GlobalInvocationId);
+
+        uint LoadPush(uint type, uint index) => module.AddInstruction(SpirvOp.Load, type,
+            module.AddInstruction(SpirvOp.AccessChain, module.TypePointer(SpirvStorageClass.PushConstant, type),
+                push, module.Constant(uintType, index)));
+        uint Pair(float x, float y) => module.ConstantComposite(vec2, module.ConstantFloat(floatType, x), module.ConstantFloat(floatType, y));
+        uint Low(uint type, uint value) => module.AddInstruction(SpirvOp.VectorShuffle, type, value, value, 0, 1);
+        uint High(uint type, uint value) => module.AddInstruction(SpirvOp.VectorShuffle, type, value, value, 2, 3);
+        uint Component(uint value, uint index) => module.AddInstruction(SpirvOp.CompositeExtract, floatType, value, index);
+        uint Repeat(uint type, uint value, int count) => module.AddInstruction(SpirvOp.CompositeConstruct, type, Enumerable.Repeat(value, count).ToArray());
+
+        var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
+        module.AddLabel();
+        var xyz = module.AddInstruction(SpirvOp.Load, uvec3, invocation);
+        var pixel = module.AddInstruction(SpirvOp.VectorShuffle, uvec2, xyz, xyz, 0, 1);
+        var region = LoadPush(uvec4, 5);
+        var size = High(uvec2, region);
+        var outside = module.AddInstruction(SpirvOp.Any, boolType,
+            module.AddInstruction(SpirvOp.UGreaterThanEqual, bvec2, pixel, size));
+        var writeLabel = module.AllocateId();
+        var endLabel = module.AllocateId();
+        module.AddStatement(SpirvOp.SelectionMerge, endLabel, 0);
+        module.AddStatement(SpirvOp.BranchConditional, outside, endLabel, writeLabel);
+        module.AddLabel(writeLabel);
+
+        var texel = module.AddInstruction(SpirvOp.IAdd, uvec2, pixel, Low(uvec2, region));
+        var level = module.Constant(uintType, 0);
+        var encoded = module.AddInstruction(SpirvOp.ImageFetch, vec4,
+            module.AddInstruction(SpirvOp.Load, inputType, velocity), texel, lodOperand, level);
+        var sceneDepth = Component(module.AddInstruction(SpirvOp.ImageFetch, vec4,
+            module.AddInstruction(SpirvOp.Load, inputType, depth), texel, lodOperand, level), 0);
+
+        var extent = module.AddInstruction(SpirvOp.ConvertUToF, vec2, size);
+        var center = module.AddInstruction(SpirvOp.FAdd, vec2, module.AddInstruction(SpirvOp.ConvertUToF, vec2, pixel), Pair(0.5f, 0.5f));
+        var clip = module.AddInstruction(SpirvOp.FAdd, vec2,
+            module.AddInstruction(SpirvOp.FMul, vec2, module.AddInstruction(SpirvOp.FDiv, vec2, center, extent), Pair(2f, -2f)), Pair(-1f, 1f));
+        var previous = LoadPush(vec4, 3);
+        foreach (var (factor, row) in new[] { (Component(clip, 0), 0u), (Component(clip, 1), 1u), (sceneDepth, 2u) })
+        {
+            previous = module.AddInstruction(SpirvOp.FAdd, vec4, previous,
+                module.AddInstruction(SpirvOp.FMul, vec4, LoadPush(vec4, row), Repeat(vec4, factor, 4)));
+        }
+
+        var cameraMotion = module.AddInstruction(SpirvOp.FSub, vec2, clip,
+            module.AddInstruction(SpirvOp.FDiv, vec2, Low(vec2, previous), Repeat(vec2, Component(previous, 3), 2)));
+        var decode = LoadPush(vec4, 4);
+        var objectMotion = module.AddInstruction(SpirvOp.FAdd, vec2,
+            module.AddInstruction(SpirvOp.FMul, vec2, Low(vec2, encoded), Low(vec2, decode)), High(vec2, decode));
+        var written = module.AddInstruction(SpirvOp.FOrdGreaterThan, boolType, Component(encoded, 0), module.ConstantFloat(floatType, 0));
+        var motion = module.AddInstruction(SpirvOp.ExtInst, vec2, glsl, floatNClamp,
+            module.AddInstruction(SpirvOp.Select, vec2, Repeat(bvec2, written, 2), objectMotion, cameraMotion), Pair(-2f, -2f), Pair(2f, 2f));
+        var pixels = module.AddInstruction(SpirvOp.FMul, vec2, module.AddInstruction(SpirvOp.FMul, vec2, motion, Pair(-0.5f, 0.5f)), extent);
+        module.AddStatement(SpirvOp.ImageWrite, module.AddInstruction(SpirvOp.Load, outputType, output), texel,
+            module.AddInstruction(SpirvOp.VectorShuffle, vec4, pixels, Pair(0, 0), 0, 1, 2, 3));
+        module.AddStatement(SpirvOp.Branch, endLabel);
+
+        module.AddLabel(endLabel);
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 8, 8, 1);
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [invocation, velocity, depth, output, push]);
+        return module.Build();
+    }
+
     public static byte[] CreateFullscreenTriangleVertex()
     {
         var module = new SpirvModuleBuilder();

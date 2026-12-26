@@ -43,8 +43,15 @@ internal static unsafe partial class VulkanVideoPresenter
             _scheduler.Finish();
             CollectCompletedGuestSubmissions(waitForOldest: false);
             service.ReleaseResources();
+            DestroySuperResolutionImages();
+        }
+
+        private void DestroySuperResolutionImages()
+        {
             DestroySuperResolutionStaging(_superResolutionStaging);
+            DestroySuperResolutionStaging(_superResolutionMotion);
             _superResolutionStaging = null;
+            _superResolutionMotion = null;
         }
 
         internal sealed record SuperResolutionStaging(Image Image, DeviceMemory Memory, ImageView View, Format Format, uint Width, uint Height)
@@ -53,25 +60,34 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private SuperResolutionStaging? _superResolutionStaging;
+        private SuperResolutionStaging? _superResolutionMotion;
 
-        internal SuperResolutionStaging? AcquireSuperResolutionStaging(Format format, uint width, uint height)
+        internal SuperResolutionStaging? AcquireSuperResolutionStaging(Format format, uint width, uint height) =>
+            AcquireSuperResolutionImage(ref _superResolutionStaging, "staging", format, width, height,
+                FormatFeatureFlags.StorageImageBit | FormatFeatureFlags.BlitSrcBit | FormatFeatureFlags.BlitDstBit |
+                FormatFeatureFlags.SampledImageFilterLinearBit);
+
+        internal SuperResolutionStaging? AcquireSuperResolutionMotion(uint width, uint height) =>
+            AcquireSuperResolutionImage(ref _superResolutionMotion, "motion", SparseMotionResolve.MotionFormat, width, height,
+                FormatFeatureFlags.StorageImageBit | FormatFeatureFlags.SampledImageBit);
+
+        private SuperResolutionStaging? AcquireSuperResolutionImage(ref SuperResolutionStaging? slot, string name, Format format,
+            uint width, uint height, FormatFeatureFlags required)
         {
-            if (_superResolutionStaging is { } current && current.Format == format && current.Width == width && current.Height == height)
+            if (slot is { } current && current.Format == format && current.Width == width && current.Height == height)
             {
                 return current;
             }
 
             _vk.GetPhysicalDeviceFormatProperties(_physicalDevice, format, out var properties);
-            const FormatFeatureFlags required = FormatFeatureFlags.StorageImageBit | FormatFeatureFlags.BlitSrcBit |
-                FormatFeatureFlags.BlitDstBit | FormatFeatureFlags.SampledImageFilterLinearBit;
             if ((properties.OptimalTilingFeatures & required) != required)
             {
                 return null;
             }
 
-            if (_superResolutionStaging is { } retired)
+            if (slot is { } retired)
             {
-                _superResolutionStaging = null;
+                slot = null;
                 _scheduler.QueueCompletionAction(() => DestroySuperResolutionStaging(retired));
             }
 
@@ -89,7 +105,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SharingMode = SharingMode.Exclusive,
                 InitialLayout = ImageLayout.Undefined,
             };
-            Check(_vk.CreateImage(_device, &imageInfo, null, out var image), "vkCreateImage(super resolution staging)");
+            Check(_vk.CreateImage(_device, &imageInfo, null, out var image), $"vkCreateImage(super resolution {name})");
             _vk.GetImageMemoryRequirements(_device, image, out var requirements);
             var allocationInfo = new MemoryAllocateInfo
             {
@@ -101,8 +117,8 @@ internal static unsafe partial class VulkanVideoPresenter
             ImageView view = default;
             try
             {
-                Check(_deviceInfo.AllocateMemory(allocationInfo, out memory), "vkAllocateMemory(super resolution staging)");
-                Check(_vk.BindImageMemory(_device, image, memory, 0), "vkBindImageMemory(super resolution staging)");
+                Check(_deviceInfo.AllocateMemory(allocationInfo, out memory), $"vkAllocateMemory(super resolution {name})");
+                Check(_vk.BindImageMemory(_device, image, memory, 0), $"vkBindImageMemory(super resolution {name})");
                 var viewInfo = new ImageViewCreateInfo
                 {
                     SType = StructureType.ImageViewCreateInfo,
@@ -111,7 +127,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     Format = format,
                     SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1),
                 };
-                Check(_vk.CreateImageView(_device, &viewInfo, null, out view), "vkCreateImageView(super resolution staging)");
+                Check(_vk.CreateImageView(_device, &viewInfo, null, out view), $"vkCreateImageView(super resolution {name})");
             }
             catch
             {
@@ -125,8 +141,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw;
             }
 
-            SetDebugName(ObjectType.Image, image.Handle, $"super resolution staging {width}x{height} {format}");
-            return _superResolutionStaging = new SuperResolutionStaging(image, memory, view, format, width, height);
+            SetDebugName(ObjectType.Image, image.Handle, $"super resolution {name} {width}x{height} {format}");
+            return slot = new SuperResolutionStaging(image, memory, view, format, width, height);
         }
 
         private void DestroySuperResolutionStaging(SuperResolutionStaging? staging)
@@ -205,6 +221,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private sealed partial class RecordingHost
     {
         private int _superResolutionWarnings;
+        private bool _sparseMotionWarned;
 
         internal void RecordSuperResolution(SuperResolutionDispatch dispatch)
         {
@@ -344,13 +361,23 @@ internal static unsafe partial class VulkanVideoPresenter
             var renderHeight = dispatch.RenderHeight is > 0 and var height ? Math.Min(height, color.Height - renderY) : color.Height - renderY;
             var outputWidth = dispatch.OutputWidth is > 0 and var contextWidth ? Math.Min(contextWidth, output.Width) : output.Width;
             var outputHeight = dispatch.OutputHeight is > 0 and var contextHeight ? Math.Min(contextHeight, output.Height) : output.Height;
+            var depth = ImageOf(SuperResolutionInput.Depth);
+            var motionVectors = ImageOf(SuperResolutionInput.MotionVectors);
+            if (!passThrough && dispatch.SparseMotion is { } sparseMotion)
+            {
+                motionVectors = service.PrefersDlss || fsrRuntime is not null || xessRuntime is not null
+                    ? ResolveSparseMotion(service, sparseMotion, motionVectors, depth,
+                        new Offset2D((int)renderX, (int)renderY), new Extent2D(renderWidth, renderHeight))
+                    : default;
+            }
+
             var frame = new SuperResolutionFrame
             {
                 Dispatch = dispatch,
                 Output = output,
                 Color = color,
-                Depth = ImageOf(SuperResolutionInput.Depth),
-                MotionVectors = ImageOf(SuperResolutionInput.MotionVectors),
+                Depth = depth,
+                MotionVectors = motionVectors,
                 Exposure = ImageOf(SuperResolutionInput.Exposure),
                 Reactive = ImageOf(SuperResolutionInput.ReactiveMask),
                 RenderX = renderX,
@@ -425,6 +452,60 @@ internal static unsafe partial class VulkanVideoPresenter
                 Console.Error.WriteLine(FormattableString.Invariant(
                     $"[PSSR][INFO] Capture context={dispatch.ContextId} backend={(dlss ? "DLSS" : fsr ? "FSR" : xess ? "XeSS" : recorded ? "Basic" : "none")} render={renderWidth}x{renderHeight}+{renderX},{renderY} output={outputWidth}x{outputHeight} jitter={dispatch.JitterX},{dispatch.JitterY} path={finishedCapture.Path}"));
             }
+        }
+
+        private SuperResolutionImage ResolveSparseMotion(SuperResolutionService service, in SparseClipMotion motion,
+            in SuperResolutionImage velocity, in SuperResolutionImage depth, Offset2D offset, Extent2D size)
+        {
+            Debug.Assert(!_worker);
+            var width = (uint)offset.X + size.Width;
+            var height = (uint)offset.Y + size.Height;
+            if (!velocity.IsValid || !depth.IsValid || velocity.Width < width || velocity.Height < height ||
+                depth.Width < width || depth.Height < height || !service.SparseMotion.IsAvailable ||
+                _presenter.AcquireSuperResolutionMotion(width, height) is not { } resolved)
+            {
+                if (!_sparseMotionWarned)
+                {
+                    _sparseMotionWarned = true;
+                    Console.Error.WriteLine(
+                        $"[PSSR][WARN] Motion vectors cannot be resolved for {width}x{height} (velocity={(Format)velocity.Format} " +
+                        $"{velocity.Width}x{velocity.Height}, depth={(Format)depth.Format} {depth.Width}x{depth.Height}); the basic upscaler runs.");
+                }
+
+                return default;
+            }
+
+            var command = BeginBatchedGuestCommands();
+            ResolvedMotionBarrier(command, resolved, AccessFlags2.None, AccessFlags2.ShaderWriteBit,
+                resolved.Initialized ? PipelineStageFlags.AllCommandsBit : PipelineStageFlags.TopOfPipeBit, PipelineStageFlags.ComputeShaderBit);
+            resolved.Initialized = true;
+            service.SparseMotion.Resolve(command, motion, velocity, depth, resolved.View, offset, size);
+            ResolvedMotionBarrier(command, resolved, AccessFlags2.ShaderWriteBit, AccessFlags2.ShaderReadBit,
+                PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit);
+            ForgetNativeShadow();
+            return new SuperResolutionImage(resolved.Image.Handle, resolved.View.Handle, (uint)resolved.Format, resolved.Width, resolved.Height,
+                1, 1, (uint)(ImageUsageFlags.StorageBit | ImageUsageFlags.SampledBit | ImageUsageFlags.TransferSrcBit), 0, false, true)
+            {
+                XessCompatibleView = true,
+            };
+        }
+
+        private void ResolvedMotionBarrier(CommandBuffer command, Presenter.SuperResolutionStaging resolved,
+            AccessFlags2 sourceAccess, AccessFlags2 destinationAccess, PipelineStageFlags sourceStage, PipelineStageFlags destinationStage)
+        {
+            var barrier = new ImageMemoryBarrier2
+            {
+                SType = StructureType.ImageMemoryBarrier2,
+                SrcAccessMask = sourceAccess,
+                DstAccessMask = destinationAccess,
+                OldLayout = resolved.Initialized ? ImageLayout.General : ImageLayout.Undefined,
+                NewLayout = ImageLayout.General,
+                SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+                Image = resolved.Image,
+                SubresourceRange = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1),
+            };
+            VulkanSynchronization.PipelineBarrier(_vk, command, sourceStage, destinationStage, 0, 0, null, 0, null, 1, &barrier);
         }
 
         private static bool FollowsPlan(SuperResolutionFrame frame, out SuperResolutionPlan plan)
