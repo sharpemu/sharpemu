@@ -331,6 +331,40 @@ public partial class Wave64HalfMaskDeviceTests
         Assert.All(Run(sizeX: 32, sizeY: 1, waveSize: 32), value => Assert.Equal(33u, value));
     }
 
+    // The last instruction of the region turns on the lanes that did not enter it.
+    [Fact]
+    public void ARegionThatEndsWithTheWholeMaskReturnsEveryLane()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 7));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 2));
+        Add(Sop1(0, "SAndSaveexecB32", 20, Gen5Operand.Scalar(Vcc)));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        Add(MoveVector(0, 4, 8));
+        Add(Sop1(0, "SMovB32", Exec, Gen5Operand.Scalar(20)));
+        Point(skip, _pc);
+        var lanes = Run(sizeX: 32, sizeY: 1, waveSize: 32);
+        for (var lane = 0; lane < lanes.Length; lane++) Assert.Equal(lane == 0 ? 8u : 7u, lanes[lane]);
+    }
+
+    // A lane write fills the register besides the spill, and the first lane of the wave holds it.
+    [Fact]
+    public void ASpilledLaneIsAlsoReadThroughItsRegister()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 40, 5));
+        Add(MoveScalar(0, 20, 9));
+        Add(WriteLane(0, 40, 20, 0));
+        Add(ReadLane(0, 21, 40, 0));
+        Add(ReadFirstLane(0, 22, 40));
+        Add(Sop2(0, "SLshlB32", 22, Gen5Operand.Scalar(22), Operand(8)));
+        Add(Sop2(0, "SOrB32", 21, Gen5Operand.Scalar(21), Gen5Operand.Scalar(22)));
+        Add(MoveVectorFromScalar(0, 4, 21));
+        Assert.All(Run(), value => Assert.Equal(0x909u, value));
+    }
+
     // The lane reads that pick a running lane's register over its spill slot: selects of a lane broadcast.
     private static int RunningLaneReads(byte[] spirv)
     {

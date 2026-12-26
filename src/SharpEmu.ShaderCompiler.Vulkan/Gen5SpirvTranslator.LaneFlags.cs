@@ -17,6 +17,8 @@ public static partial class Gen5SpirvTranslator
             !EmulatedWave64Lowering.GroupCanBePartial(this, (ulong)_localSizeX * _localSizeY * _localSizeZ, waveLanes: 32);
 
         private IReadOnlyDictionary<uint, UInt128>? _laneFlagWrites;
+        private IReadOnlyDictionary<uint, IReadOnlyList<uint>>? _laneSkips;
+        private HashSet<uint>? _runByEveryLane;
         private UInt128 _entryLaneFlags;
         private readonly Dictionary<uint, uint> _laneFlags = [];
         private readonly Dictionary<uint, uint> _madeLaneFlags = [];
@@ -35,6 +37,16 @@ public static partial class Gen5SpirvTranslator
             }
 
             _laneFlagWrites = writes;
+            // A vote would miss lanes that skipped the region. Only full waves read the mask word directly.
+            if (ReadsMaskWords && _sharedCalls is null && ObservationPlan() is { } guards)
+            {
+                var slots = _laneSpillSlots.Keys.Take(Gen5LaneSkipAnalysis.SpillCount).Select(static (slot, index) => (slot, index))
+                    .ToDictionary(static entry => entry.slot, static entry => entry.index);
+                var spills = FindLaneSpills().Where(spill => slots.ContainsKey(spill.Value))
+                    .ToDictionary(static spill => spill.Key, spill => slots[spill.Value]);
+                _laneSkips = Gen5LaneSkipAnalysis.Analyze(_request.Program, guards, spills, AcquireWaits);
+            }
+
             _laneFlags[106] = _vcc;
             _laneFlags[126] = _exec;
             var flags = writes.Values.Aggregate(_entryLaneFlags, static (all, kept) => all | kept);

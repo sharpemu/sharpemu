@@ -2048,7 +2048,7 @@ public static partial class Gen5SpirvTranslator
                     }
                 }
 
-                _execKnownFull = IsExecKnownFull(instruction.Pc);
+                _execKnownFull = IsExecKnownFull(instruction.Pc) || _runByEveryLane?.Contains(instruction.Pc) == true;
                 _unobservedWrites = _stage != Gen5SpirvStage.Mesh || _pairedMeshLanes && _directMeshBlocks
                     ? ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default : default;
                 CombineSiteFacts(instruction.Pc);
@@ -2594,7 +2594,17 @@ public static partial class Gen5SpirvTranslator
                 }
                 else
                 {
-                    TryGetBranchCondition(terminator, out var taken);
+                    uint taken;
+                    if (_laneSkips?.TryGetValue(terminator.Pc, out var run) == true)
+                    {
+                        (_runByEveryLane ??= []).UnionWith(run);
+                        taken = LogicalNot(Load(_boolType, _exec));
+                    }
+                    else
+                    {
+                        TryGetBranchCondition(terminator, out taken);
+                    }
+
                     var bodyLabel = _module.AllocateId();
                     var mergeLabel = _module.AllocateId();
                     _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);

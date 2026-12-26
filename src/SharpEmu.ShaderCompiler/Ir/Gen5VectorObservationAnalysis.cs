@@ -60,6 +60,8 @@ public readonly record struct VectorRegisterSet(UInt128 Low, UInt128 High)
 
 public sealed class Gen5VectorObservationPlan(IReadOnlyDictionary<uint, VectorRegisterSet> unobserved)
 {
+    internal Gen5LaneMasks? Masks { get; init; }
+
     public VectorRegisterSet UnobservedWrites(uint pc) => unobserved.TryGetValue(pc, out var set) ? set : default;
 
     public int WriteCount => unobserved.Values.Sum(static set => set.Count);
@@ -146,7 +148,7 @@ public static class Gen5VectorObservationAnalysis
             }
         }
 
-        return new Gen5VectorObservationPlan(unobserved);
+        return new Gen5VectorObservationPlan(unobserved) { Masks = masks };
     }
 
     private static void WantedAtEnd(Gen5LaneMasks masks, int block, int[]?[] wantedIn, int[] wanted)
@@ -246,6 +248,22 @@ public static class Gen5VectorObservationAnalysis
         !Gen5IrBranchResolver.Instance.IsBranch(instruction) && !WritesExec(instruction) &&
         TryDescribe(instruction, null, out var effect, quads: true) && !effect.Reads.Contains(register) &&
         !effect.CrossReads.Contains(register) && !effect.Writes.Contains(register);
+
+    internal static VectorRegisterSet Reads(Gen5ShaderInstruction instruction) =>
+        TryDescribe(instruction, null, out var effect, quads: true)
+            ? effect.Reads.Union(effect.CrossReads) : new VectorRegisterSet(UInt128.MaxValue, UInt128.MaxValue);
+
+    // The vector registers that something other than these instructions reads.
+    internal static VectorRegisterSet ReadsOutside(IEnumerable<Gen5ShaderInstruction> instructions, IEnumerable<uint> pcs) =>
+        instructions.Where(instruction => !pcs.Contains(instruction.Pc))
+            .Aggregate(default(VectorRegisterSet), static (read, instruction) => read.Union(Reads(instruction)));
+
+    // An export, a GDS access or a lane write may use a value outside EXEC.
+    internal static VectorRegisterSet ReadsAcrossLanes(Gen5ShaderInstruction instruction, bool quads) =>
+        !TryDescribe(instruction, null, out var effect, quads) ? new VectorRegisterSet(UInt128.MaxValue, UInt128.MaxValue)
+        : instruction.Encoding is Gen5ShaderEncoding.Exp || instruction.Control is Gen5DataShareControl { Gds: true } ? effect.Reads
+        : instruction.Opcode == "VWritelaneB32" ? effect.Writes
+        : effect.CrossReads;
 
     private static bool WritesExec(Gen5ShaderInstruction instruction) =>
         (Gen5ExecFullAnalysis.WrittenScalars(instruction, Gen5ExecFullAnalysis.IsWide(instruction.Opcode), wave32: false, out _) &

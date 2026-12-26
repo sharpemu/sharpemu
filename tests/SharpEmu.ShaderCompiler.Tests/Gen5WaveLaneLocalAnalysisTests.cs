@@ -83,6 +83,32 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Assert.False(Analyze(out _));
     }
 
+    // The lane write changes the register itself, in the half that holds the lane and even where that half has no lane left.
+    [Theory]
+    [InlineData("none", false, true)]
+    [InlineData("none", true, true)]
+    [InlineData("vector", false, true)]
+    [InlineData("vector", true, false)]
+    [InlineData("first lane", false, false)]
+    public void ASpillReadThroughItsRegister_KeepsTheHalvesTogether(string read, bool skipped, bool apart)
+    {
+        Lane();
+        Add(MoveVector(0, 40, 5));
+        Add(MoveScalar(0, 20, 9));
+        Add(Vopc(0, "VCmpxGtU32", Operand(8), 2));
+        void Spill()
+        {
+            Add(WriteLane(0, 40, 20, 0));
+            Add(ReadLane(0, 21, 40, 0));
+        }
+
+        if (skipped) SkipUnlessActive(Spill);
+        else Spill();
+        if (read != "none") Add(read == "vector" ? Vop2(0, "VAddU32", 4, Operand(1), Gen5Operand.Vector(40)) : ReadFirstLane(0, 22, 40));
+
+        Assert.Equal(apart, AnalyzeSpills(out _));
+    }
+
     // The instructions at which the halves of a one-wave workgroup exchange something, or null where they cannot run apart.
     private uint[]? Exchanges(out string reason, uint waves = 1)
     {
@@ -651,38 +677,24 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Assert.True(laneLocal || reason.Contains("outside a waterfall loop", StringComparison.Ordinal), reason);
     }
 
-    // EXEC goes to two lanes of v40 and comes back: only word for word.
     [Theory]
-    [InlineData(10u, 11u, true)]
-    [InlineData(11u, 10u, false)]
-    public void AnExecMaskReloadedFromItsLanes_IsLaneLocal(uint lowLane, uint highLane, bool laneLocal)
+    [InlineData(10u, 11u, false, true)]
+    [InlineData(11u, 10u, false, false)]
+    [InlineData(10u, 11u, true, false)]
+    public void AnExecMaskReloadedFromItsLanes_IsLaneLocal(uint lowLane, uint highLane, bool changeBetweenWords, bool laneLocal)
     {
         Lane();
         Add(WriteLane(0, 40, Exec + 1, 11));
-        Add(WriteLane(0, 40, Exec, 10));
+        var low = WriteLane(0, 40, Exec, 10);
+        if (!changeBetweenWords) Add(low);
         Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
+        if (changeBetweenWords) Add(low);
         Add(ReadLane(0, 20, 40, lowLane));
         Add(ReadLane(0, 21, 40, highLane));
         Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
 
         Assert.Equal(laneLocal, AnalyzeSpills(out var reason));
         Assert.True(laneLocal || reason.Contains("EXEC set from the wave's layout", StringComparison.Ordinal), reason);
-    }
-
-    // The words of the saved mask come from two different masks.
-    [Fact]
-    public void AMaskChangedBetweenItsTwoSpills_IsRefused()
-    {
-        Lane();
-        Add(WriteLane(0, 40, Exec + 1, 11));
-        Add(Vopc(0, "VCmpxGtU32", Operand(40), 2));
-        Add(WriteLane(0, 40, Exec, 10));
-        Add(ReadLane(0, 20, 40, 10));
-        Add(ReadLane(0, 21, 40, 11));
-        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(20)));
-
-        Assert.False(AnalyzeSpills(out var reason));
-        Assert.Contains("EXEC set from the wave's layout", reason, StringComparison.Ordinal);
     }
 
     // A region that a half without lanes skips saves s20 in a lane or a register, uses s20 and may put it back.

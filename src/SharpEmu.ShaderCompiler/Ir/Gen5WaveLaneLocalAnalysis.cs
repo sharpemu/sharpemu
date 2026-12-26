@@ -134,6 +134,9 @@ public static class Gen5WaveLaneLocalAnalysis
 
         public uint[] RayInstanceWrites { get; init; } = [];
 
+        // The register whose lane a spill writes besides, where something else reads it.
+        public int SpilledRegister { get; init; } = -1;
+
         public bool Wide { get; init; }
 
         public string? Refused { get; init; }
@@ -241,7 +244,7 @@ public static class Gen5WaveLaneLocalAnalysis
     private static readonly string[] SccWriterPrefixes =
     [
         "SCmp", "SBitcmp", "SAdd", "SSub", "SMin", "SMax", "SAbs", "SAnd", "SOr", "SXor", "SNand", "SNor",
-        "SXnor", "SNot", "SWqm", "SLshl", "SLshr", "SAshr", "SBfe", "SBcnt",
+        "SXnor", "SNot", "SWqm", "SQuadmask", "SLshl", "SLshr", "SAshr", "SBfe", "SBcnt",
     ];
 
     private static readonly HashSet<string> SccKeepers = new(StringComparer.Ordinal)
@@ -309,7 +312,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 return false;
             }
 
-            MoveLaneSpills(ops, blocks, laneSpills);
+            MoveLaneSpills(ops, blocks, laneSpills, Gen5VectorObservationAnalysis.ReadsOutside(instructions, laneSpills.Keys));
         }
 
         var privateSpills = singleWaveLdsDwords >= 64 && sharedFlatPcs.Count == 0 &&
@@ -332,7 +335,7 @@ public static class Gen5WaveLaneLocalAnalysis
 
     // Every invocation that runs a spill keeps a copy of the scalar, so the spill and its reload become moves of that
     // scalar, and all checks follow it, a lane mask included. The two words of a mask must move as the pair they are.
-    private static void MoveLaneSpills(Op[] ops, Block[] blocks, IReadOnlyDictionary<uint, (uint Register, uint Lane)> laneSpills)
+    private static void MoveLaneSpills(Op[] ops, Block[] blocks, IReadOnlyDictionary<uint, (uint Register, uint Lane)> laneSpills, VectorRegisterSet read)
     {
         var moves = new List<LaneSpill>();
         for (var block = 0; block < blocks.Length; block++)
@@ -386,12 +389,14 @@ public static class Gen5WaveLaneLocalAnalysis
             var align = paired ? ~1 : ~0;
             var spill = Operand.Scalar(places[move.Slot] & align);
             var scalar = paired ? Operand.Scalar(move.Scalar.ScalarIndex & align) : move.Scalar;
+            var spilled = !move.Reload && read.Contains(move.Slot.Register) ? (int)move.Slot.Register : -1;
             ops[move.Index] = partner > move.Index
-                ? new Op { Pc = ops[move.Index].Pc, Opcode = "SNop", Family = Family.Sopp, Sources = [], Widths = [] }
+                ? new Op { Pc = ops[move.Index].Pc, Opcode = "SNop", Family = Family.Sopp, Sources = [], Widths = [], SpilledRegister = spilled }
                 : new Op
                 {
                     Pc = ops[move.Index].Pc, Opcode = paired ? "SMovB64" : "SMovB32", Family = Family.Sop1, Wide = paired,
                     Sources = [move.Reload ? spill : scalar], Widths = [paired ? 2 : 1], Destination = move.Reload ? scalar : spill,
+                    SpilledRegister = spilled,
                 };
         }
     }
@@ -498,7 +503,7 @@ public static class Gen5WaveLaneLocalAnalysis
         _ => false,
     };
 
-    private static Op Normalize(Gen5ShaderInstruction instruction, IReadOnlySet<uint> sharedFlatPcs)
+    private static Op Normalize(Gen5ShaderInstruction instruction, IReadOnlySet<uint> sharedFlatPcs, int laneMaskWidth = 2)
     {
         var opcode = instruction.Opcode;
         var family = instruction.Encoding switch
@@ -715,7 +720,7 @@ public static class Gen5WaveLaneLocalAnalysis
         }
 
         widths ??= mapped
-            .Select((_, index) => index == select ? 2 : SourceWidth(opcode, family, index, wide))
+            .Select((_, index) => index == select ? laneMaskWidth : SourceWidth(opcode, family, index, wide))
             .ToList();
         var sdwaPartial = instruction.Control is Gen5SdwaControl { DestinationSelect: not 6 } &&
             family is Family.Vop1 or Family.Vop2;
@@ -1104,7 +1109,7 @@ public static class Gen5WaveLaneLocalAnalysis
     private static bool IsMaskOperation(string opcode) =>
         MaskOperations.Contains(opcode) || IsSaveExec(opcode);
 
-    private static bool WritesScc(string opcode)
+    internal static bool WritesScc(string opcode)
     {
         if (opcode.EndsWith("F32", StringComparison.Ordinal) || opcode.EndsWith("F16", StringComparison.Ordinal))
         {
@@ -1169,6 +1174,49 @@ public static class Gen5WaveLaneLocalAnalysis
         }
 
         return uses;
+    }
+
+    private static readonly HashSet<uint> NoPcs = [];
+
+    // Reads of complete words in a wave32 program. SCC occupies the null register's bit.
+    internal static UInt128 ReadScalars(Gen5ShaderInstruction instruction)
+    {
+        var opcode = instruction.Opcode;
+        switch (opcode)
+        {
+            case "SCbranchVccz" or "SCbranchVccnz":
+                return Bit(VccLo);
+            case "SCbranchExecz" or "SCbranchExecnz":
+                return Bit(ExecLo);
+        }
+
+        if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))
+        {
+            // The register is chosen at run time.
+            return UInt128.MaxValue;
+        }
+
+        var op = Normalize(instruction, NoPcs, laneMaskWidth: 1);
+        var read = ScalarUses(op);
+        if (opcode.StartsWith("SCmov", StringComparison.Ordinal))
+        {
+            read |= Bit(Scc) | ScalarRange(op.Destination, 2);
+        }
+
+        if (instruction.IsDppCompare || opcode.StartsWith("VDivFmas", StringComparison.Ordinal) || op.Sources.Any(static source => source.Kind == Kind.VccZ))
+        {
+            read |= Bit(VccLo);
+        }
+
+        if (opcode == "VReadfirstlaneB32" || opcode.Contains("Saveexec", StringComparison.Ordinal) ||
+            opcode.Contains("Wrexec", StringComparison.Ordinal) || op.Sources.Any(static source => source.Kind == Kind.ExecZ))
+        {
+            read |= Bit(ExecLo);
+        }
+
+        return opcode.StartsWith("VMovrel", StringComparison.Ordinal) || opcode.StartsWith("SSendmsg", StringComparison.Ordinal) ||
+            opcode.Contains("Addtid", StringComparison.Ordinal) || opcode is "DsAppend" or "DsConsume" ||
+            instruction.Control is Gen5DataShareControl { Gds: true } ? read | Bit(M0) : read;
     }
 
     private static UInt128 ScalarDefs(Op op, bool sure)
@@ -1850,6 +1898,7 @@ public static class Gen5WaveLaneLocalAnalysis
             }
 
             state.Lanes &= ~ScalarDefs(op, false);
+            if (op.SpilledRegister >= 0) state.SetUniform(op.SpilledRegister, false);
             switch (op.Family)
             {
                 case Family.Sop1:
@@ -2729,7 +2778,10 @@ public static class Gen5WaveLaneLocalAnalysis
                     continue;
                 }
 
-                var escaping = new List<string>();
+                // A lane write needs no active lane, so the half that holds the lane must not miss it.
+                var escaping = Enumerable.Range(0, count).Where(other => region[other])
+                    .SelectMany(other => _ops[_blocks[other].Start.._blocks[other].End])
+                    .Where(static op => op.SpilledRegister >= 0).Select(static op => $"v{op.SpilledRegister}").ToList();
                 for (var register = 0; register < ScalarCount; register++)
                 {
                     if (Test(liveIn[merge], register) && (half[register] == Sym.Unknown || half[register] != wave[register]))

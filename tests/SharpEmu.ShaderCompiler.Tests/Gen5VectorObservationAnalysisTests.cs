@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.ShaderCompiler.Ir;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -319,5 +321,60 @@ public sealed class Gen5VectorObservationAnalysisTests
 
         Assert.True(Gen5VectorObservationAnalysis.Analyze(program, wave32: false)!.UnobservedWrites(write).Contains(3));
         Assert.False(Gen5VectorObservationAnalysis.Analyze(program, wave32: false, launchIsFull: false)!.UnobservedWrites(write).Contains(3));
+    }
+
+    [Fact]
+    public void ARegionCannotSkipALaneThatMayStillBeNeeded()
+    {
+        var move = MoveVector(0, 3, 1);
+        var compare = Vopc(0, "VCmpLtU32", Gen5Operand.Vector(0), 1);
+        bool CanSkip(Gen5ShaderInstruction body, Gen5ShaderInstruction after, Gen5ShaderInstruction? last = null)
+        {
+            var program = Program(compare, Sop1(8, "SAndSaveexecB32", 20, Gen5Operand.Scalar(106)),
+                Branch(16, "SCbranchExecz", 5), body with { Pc = 24 }, (last ?? move) with { Pc = 32 },
+                after with { Pc = 40 }, EndProgram(48));
+            var guards = Gen5VectorObservationAnalysis.Analyze(program, wave32: true)!;
+            return Gen5LaneSkipAnalysis.Analyze(program, guards, new Dictionary<uint, int>(), new HashSet<uint>()).ContainsKey(16);
+        }
+
+        Assert.True(CanSkip(compare, move));
+        Assert.False(CanSkip(compare, MoveVectorFromScalar(0, 7, 106)));
+        Assert.False(CanSkip(ReadLane(0, 30, 5, 3), move));
+        Assert.False(CanSkip(move with { Control = new Gen5Dpp8Control(0, false) }, move));
+        var restore = Sop1(0, "SMovB32", Exec, Gen5Operand.Scalar(20));
+        Assert.False(CanSkip(restore, move));
+        Assert.False(CanSkip(move, move, last: restore));
+        Assert.True(CanSkip(move, restore, last: restore));
+        Assert.True(CanSkip(move, move, last: Sop1(0, "SMovB32", Exec, Operand(0))));
+        Assert.False(CanSkip(Sopc(0, "SCmpEqU32", Gen5Operand.Scalar(30), Operand(0)), Branch(0, "SCbranchScc1", 1)));
+        Assert.False(CanSkip(Sop1(0, "SQuadmaskB32", 30, Operand(0)), Branch(0, "SCbranchScc1", 1)));
+    }
+
+    [Fact]
+    public void ARegionLeftToTheRunningLanes_HasNoGuard()
+    {
+        static int Selects(string first, bool reconverges)
+        {
+            var (plan, resources, layout) = Prepare(Program(Vopc(0, "VCmpLtU32", Gen5Operand.Vector(0), 1),
+                Sop1(8, "SAndSaveexecB32", 20, Gen5Operand.Scalar(106)), Branch(16, "SCbranchExecz", 5),
+                Nop(24) with { Opcode = first }, MoveVector(32, 3, 1), Sop1(40, "SMovB32", Exec, Gen5Operand.Scalar(20)),
+                BufferAccess(48, "BufferStoreDword", 4, vectorData: 3, offsetEnabled: true, vectorAddress: 2), EndProgram(56)));
+            var request = new ShaderCompileRequest(plan, resources, layout)
+            {
+                LocalSizeX = 32, ThreadCountX = 32, WaveSize = 32, MaximalReconvergence = reconverges,
+            };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            var words = MemoryMarshal.Cast<byte, uint>(shader.Spirv);
+            var selects = 0;
+            for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
+            {
+                selects += (words[offset] & 0xFFFF) == (uint)SpirvOp.Select ? 1 : 0;
+            }
+
+            return selects;
+        }
+
+        Assert.Equal(Selects("SBarrier", false), Selects("SNop", false));
+        Assert.Equal(Selects("SBarrier", true) - 1, Selects("SNop", true));
     }
 }
