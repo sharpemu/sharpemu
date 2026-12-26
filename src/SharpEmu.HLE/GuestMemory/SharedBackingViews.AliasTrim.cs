@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
 using System.Globalization;
 
 namespace SharpEmu.HLE.GuestMemory;
@@ -53,7 +52,7 @@ public sealed unsafe partial class SharedBackingViews
                 if (_disposed) return;
             }
 
-            var started = Stopwatch.GetTimestamp();
+            TrimAlias(scope);
         }
     }
 
