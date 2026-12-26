@@ -764,14 +764,13 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_voidType);
             _emittingOutlinedBody = true;
             try
             {
                 foreach (var (first, (last, function)) in _outlinedBodies.OrderBy(static body => body.Key))
                 {
-                    _module.BeginFunction(_voidType, functionType, dontInline, function);
+                    _module.BeginFunction(_voidType, functionType, DontInline, function);
                     _module.AddLabel();
                     // The block lengths main keeps are values of main.
                     InitializeStorageBlockLengths();

@@ -6,14 +6,14 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 public static partial class Gen5SpirvTranslator
 {
     // SHARPEMU_SHARED_DEVICE_LOADS (on by default; =0 turns it off): a compact program reads each device dword through
-    // one DontInline function (page lookup, fault report, fallback load) instead of emitting that sequence at every
+    // one function (page lookup, fault report, fallback load) instead of emitting that sequence at every
     // load. Inline, the sequences can make the driver's compiler take a minute or more for one large outlined call
     // body, which compiles in seconds this way, and they lengthen the program's GPU submissions. Tests may set it.
     public static bool SharedDeviceLoads { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_SHARED_DEVICE_LOADS"), "0", StringComparison.Ordinal);
 
     // SHARPEMU_SHARED_DEVICE_RANGES (on by default; =0 turns it off): with the shared function, a range of 2 to 16
-    // consecutive device dwords (scalar loads, scalar buffer loads, buffer elements) goes through one DontInline
+    // consecutive device dwords (scalar loads, scalar buffer loads, buffer elements) goes through one
     // function per range length instead of one call per dword. The driver's compile time grows faster than linearly
     // with the call sites in a module, so a record of many outlined bodies can take minutes and gigabytes to compile;
     // one call per range leaves about a third of the call sites. Tests may set it.
@@ -23,6 +23,9 @@ public static partial class Gen5SpirvTranslator
     private sealed partial class CompilationContext
     {
         private uint _deviceDwordFunction;
+
+        // Let the driver inline helpers without guest calls because NVIDIA otherwise reads the lane mask from thread memory at every branch.
+        private uint HelperFunctionControl => _linked ? DontInline : 0u;
 
         // Whether this program's compact device dword loads go through the shared function. A GLC load's dwords do not: the
         // function's loads are plain, and a volatile load must stay at the guest instruction.
@@ -72,12 +75,11 @@ public static partial class Gen5SpirvTranslator
         // After every function that may call them.
         private void EmitDeviceRangeFunctions()
         {
-            const uint dontInline = 2;
             foreach (var ((count, formatted), range) in _deviceRangeFunctions.OrderBy(entry => entry.Key))
             {
                 var functionType = _module.TypeFunction(range.ArrayType, formatted
                     ? [_ulongType, _ulongType, _uintType, _uintType] : [_ulongType, _ulongType, _uintType]);
-                _module.BeginFunction(range.ArrayType, functionType, dontInline, range.Function);
+                _module.BeginFunction(range.ArrayType, functionType, HelperFunctionControl, range.Function);
                 _module.AddName(range.Function, $"loadDeviceDwords{count}");
                 var address = _module.AddFunctionParameter(_ulongType);
                 var size = _module.AddFunctionParameter(_ulongType);
@@ -120,9 +122,8 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_voidType, _ulongType);
-            _module.BeginFunction(_voidType, functionType, dontInline, _deviceWriteMarkFunction);
+            _module.BeginFunction(_voidType, functionType, HelperFunctionControl, _deviceWriteMarkFunction);
             _module.AddName(_deviceWriteMarkFunction, "markDeviceWrite");
             var address = _module.AddFunctionParameter(_ulongType);
             _module.AddLabel();
@@ -139,9 +140,8 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_uintType, _ulongType, _boolType, _boolType);
-            _module.BeginFunction(_uintType, functionType, dontInline, _deviceDwordFunction);
+            _module.BeginFunction(_uintType, functionType, HelperFunctionControl, _deviceDwordFunction);
             _module.AddName(_deviceDwordFunction, "loadDeviceDword");
             var address = _module.AddFunctionParameter(_ulongType);
             var allowed = _module.AddFunctionParameter(_boolType);

@@ -47,9 +47,7 @@ public static partial class Gen5SpirvTranslator
             return result;
         }
 
-        // Every intersection of a program tests its node in one function that is not inlined, instead of repeating the
-        // triangle and both box tests at each instruction: a ray-tracing program holds up to dozens of these instructions,
-        // and inline they were most of its module and of the driver's compile time.
+        // A shared body keeps the triangle and box tests out of each call site.
         private uint _rayIntersectFunction;
         private uint _rayIntersectResultType;
         private const int MaxInlinedRayIntersections = 2;
@@ -104,13 +102,12 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_rayIntersectResultType,
             [
                 _uintType, _ulongType, _uintType, _uintType, _uintType, _uintType, _floatType,
                 .. Enumerable.Repeat(_floatType, 9),
             ]);
-            _module.BeginFunction(_rayIntersectResultType, functionType, dontInline, _rayIntersectFunction);
+            _module.BeginFunction(_rayIntersectResultType, functionType, DontInline, _rayIntersectFunction);
             _module.AddName(_rayIntersectFunction, "rayIntersect");
             var nodeLow = _module.AddFunctionParameter(_uintType);
             var nodePointer = _module.AddFunctionParameter(_ulongType);

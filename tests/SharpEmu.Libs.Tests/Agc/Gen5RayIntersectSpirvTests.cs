@@ -83,13 +83,18 @@ public sealed class Gen5RayIntersectSpirvTests
         ValidateWithInstalledSdk(spirv);
     }
 
-    private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false)
+    [Fact]
+    public void RepeatedIntersectionsKeepOneSharedBody() =>
+        Assert.Contains(2u, RuntimeBufferFormatTests.FunctionControls(Compile(true, false, repeated: true)));
+
+    private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false,
+        bool repeated = false)
     {
         const ulong address = 0x1_0000_0000;
         var memory = new FakeCpuMemory(address, 0x2000);
         var context = new CpuContext(memory, Generation.Gen5);
-        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, address,
-            [widePointer ? 0xF19C9F01u : 0xF1989F01u, halfDirections ? 0x40010C00u : 0x00010C00u]);
+        uint[] ray = [widePointer ? 0xF19C9F01u : 0xF1989F01u, halfDirections ? 0x40010C00u : 0x00010C00u];
+        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, address, repeated ? [.. ray, .. ray, .. ray] : ray);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(context, address, out var program, out var error), error);
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, userDataCount: 16);
         var request = new ShaderCompileRequest(plan, resources, layout)

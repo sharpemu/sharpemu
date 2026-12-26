@@ -186,6 +186,7 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+        Assert.All(RuntimeBufferFormatTests.FunctionControls(shader.Spirv), control => Assert.Equal(0u, control & 2));
         var compact = Opcodes(shader.Spirv);
         var standard = Opcodes(Compile(program, compact: false));
         // The invocation reports its first and last missing pages when it ends, not one per dword; a load no longer branches.

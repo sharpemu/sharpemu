@@ -215,6 +215,7 @@ public sealed class Gen5Float16ArithmeticTests
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var opcodes = ReadOpcodes(shader.Spirv);
+        Assert.DoesNotContain(2u, RuntimeBufferFormatTests.FunctionControls(shader.Spirv));
         var native = preserveNan && fmaFloat16;
         Assert.Equal(native, !opcodes.Contains((ushort)SpirvOp.FConvert));
         Assert.Equal(native ? 1 : 0, opcodes.Count(op => op == (ushort)SpirvOp.FmaKhr));

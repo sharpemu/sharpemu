@@ -9,6 +9,7 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 public static partial class Gen5SpirvTranslator
 {
     private const uint VectorRegisterCount = 512;
+    private const uint DontInline = 2;
     private const uint LdsDwordCount = 8192;
     // Graphics stages model LDS as a per-invocation Private array rather than
     // real workgroup-shared memory. A full 32 KB Private array per vertex/pixel
@@ -5446,7 +5447,7 @@ public static partial class Gen5SpirvTranslator
             else
             {
                 var words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
-                if (_typedElementCalls++ == 0) _typedElementDecoder = _module.AllocateId();
+                if (_typedElementDecoder == 0) _typedElementDecoder = _module.AllocateId();
                 decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementDecoder,
                     words[0], words[1], words[2], words[3], words[4], byteAddress, size, descriptorWord3, UInt(componentCount));
             }
@@ -5483,19 +5484,16 @@ public static partial class Gen5SpirvTranslator
 
         private uint _typedElementDecoder;
         private uint _typedElementLoad;
-        private int _typedElementCalls;
 
         private void EmitTypedElementDecoder(uint function)
         {
             if (function == 0) return;
 
-            const uint dontInline = 2;
             var load = function == _typedElementLoad;
             var functionType = load
                 ? _module.TypeFunction(_uvec4Type, _ulongType, _uintType, _ulongType, _uintType, _uintType)
                 : _module.TypeFunction(_uvec4Type, _uintType, _uintType, _uintType, _uintType, _uintType, _uintType, _ulongType, _uintType, _uintType);
-            var control = !load && _typedElementCalls <= 2 && _sharedCalls is null ? 0u : dontInline;
-            _module.BeginFunction(_uvec4Type, functionType, control, function);
+            _module.BeginFunction(_uvec4Type, functionType, HelperFunctionControl, function);
             _module.AddName(function, load ? "decodeTypedElementFromAddress" : "decodeTypedElement");
             var baseAddress = load ? _module.AddFunctionParameter(_ulongType) : 0;
             var words = load ? [] : new uint[5];
@@ -5878,12 +5876,11 @@ public static partial class Gen5SpirvTranslator
 
         private void EmitBoundFormatStoreFunctions()
         {
-            const uint dontInline = 2;
             foreach (var (key, (function, sites)) in _boundFormatStores)
             {
                 // One or two conversions cost the driver less at their place than as calls.
                 _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uvec4Type),
-                    sites > 2 ? dontInline : 0u, function);
+                    sites > 2 ? DontInline : 0u, function);
                 _module.AddName(function, $"storeFormat{key.Components}x{key.Binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
@@ -10860,8 +10857,7 @@ public static partial class Gen5SpirvTranslator
         private void EmitRelativeRegisterReader(uint reader, Dictionary<uint, uint> registers)
         {
             if (reader == 0) return;
-            const uint dontInline = 2;
-            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), dontInline, reader);
+            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), HelperFunctionControl, reader);
             _module.AddName(reader, reader == _readRelativeRegister ? "readRelativeRegister" : "readUpperRelativeRegister");
             var index = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();

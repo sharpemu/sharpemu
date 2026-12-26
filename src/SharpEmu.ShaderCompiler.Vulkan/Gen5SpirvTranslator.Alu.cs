@@ -2397,11 +2397,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint _packedF16FusedMultiplyAdd;
 
-        // One lane of a packed f16 fused multiply-add: the f16 result, in the low 16 bits, of three f16 sources in the
-        // low 16 bits of their words (the high bits are ignored). Every lane calls one DontInline function
-        // (EmitPackedF16FusedMultiplyAddFunction): its exact widening, round-to-odd sum and narrowing are some hundred
-        // instructions, written once instead of at each of thousands of lanes (a fifth of the module of a program made of
-        // them). The AMD driver still inlines the calls.
+        // Both halves share the widening, round-to-odd sum and narrowing. Each call uses the low 16 bits.
         private uint CallPackedF16FusedMultiplyAdd(uint left, uint right, uint addend, bool clamp)
         {
             if (_packedF16FusedMultiplyAdd == 0)
@@ -2422,9 +2418,8 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_uintType, _uintType, _uintType, _uintType, _uintType);
-            _module.BeginFunction(_uintType, functionType, dontInline, _packedF16FusedMultiplyAdd);
+            _module.BeginFunction(_uintType, functionType, HelperFunctionControl, _packedF16FusedMultiplyAdd);
             _module.AddName(_packedF16FusedMultiplyAdd, "packedF16FusedMultiplyAdd");
             var left = _module.AddFunctionParameter(_uintType);
             var right = _module.AddFunctionParameter(_uintType);

@@ -168,6 +168,7 @@ public static partial class Gen5SpirvTranslator
         // A program with shader calls reads device addresses and scratch without branches (ResolveCompactDeviceAddress): the
         // driver compiled the conditional forms several times slower in large linked modules. Every other program keeps them.
         private readonly bool _compactMemoryAccess;
+        private readonly bool _linked;
         private readonly Dictionary<DescriptorBindingKind, LayoutImageClass> _imageClasses = [];
         private readonly Dictionary<int, uint> _indirectKeyScratch = [];
         private readonly Dictionary<(int Slot, ImageNumericClass NumericClass), uint> _heapArrays = [];
@@ -222,7 +223,8 @@ public static partial class Gen5SpirvTranslator
             _module.BeforeBlockExit = FlushDeferredGuards;
             _request = request;
             // The layout decides: ShaderResourcePlan binds the fallback address for a program it lowers compactly.
-            _compactMemoryAccess = Gen5ShaderCallLinker.IsLinked(request.Program) ||
+            _linked = Gen5ShaderCallLinker.IsLinked(request.Program);
+            _compactMemoryAccess = _linked ||
                 (request.Bindings.Find(DescriptorBindingKind.DeviceAddressPageTable) is not null &&
                  request.Bindings.Find(DescriptorBindingKind.DeviceAddressFallback) is not null);
             _sharedCalls = sharedCalls;
@@ -3213,9 +3215,8 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_uintType, _uintType, _uintType, _uintType);
-            _module.BeginFunction(_uintType, functionType, dontInline, _callRecordSearch);
+            _module.BeginFunction(_uintType, functionType, DontInline, _callRecordSearch);
             _module.AddName(_callRecordSearch, "searchCallRecords");
             var low = _module.AddFunctionParameter(_uintType);
             var high = _module.AddFunctionParameter(_uintType);
