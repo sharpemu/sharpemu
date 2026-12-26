@@ -610,7 +610,7 @@ public static partial class KernelMemoryCompatExports
     }
 
     internal static int RunMappingTransaction(Func<int> transaction, Func<bool>? onlyAddsOutsideGpuMemory = null,
-        Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
+        Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages = null)
     {
         if (_insideMappingTransaction) return transaction();
         // GPU handoff must precede locks needed by image and buffer reads.
@@ -641,7 +641,7 @@ public static partial class KernelMemoryCompatExports
             {
                 _insideMappingTransaction = false;
             }
-        }, onlyUncachedUnmaps);
+        }, takesSettledPages);
         return result;
     }
 

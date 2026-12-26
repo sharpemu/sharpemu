@@ -11,6 +11,9 @@ public interface IGuestImageStore
     // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
     bool IsRangeUncached(ulong address, ulong size) => false;
 
+    // As IGuestBufferStore.AwaitsGuestWrites, for the readbacks of images.
+    bool AwaitsGuestWrites(ulong address, ulong size) => true;
+
     void Unregister(ulong address, ulong size);
 
     // The guest mapped the range (again), before its contents are marked written.

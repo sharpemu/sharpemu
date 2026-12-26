@@ -32,6 +32,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         public readonly CacheHarness Harness;
         public readonly ulong Address;
         private readonly bool _ownsHarness;
+        private readonly ulong _backing;
         public readonly byte[] Expected = new byte[Bytes];
         private readonly HeadlessVulkan _vulkan;
         private readonly ImageTestHarness _images;
@@ -42,6 +43,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         {
             _vulkan = vulkan;
             _ownsHarness = below is null;
+            _backing = below is null ? 0 : Bytes;
             Harness = below?.Harness ?? new CacheHarness(vulkan);
             if (_ownsHarness)
             {
@@ -129,6 +131,27 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         {
             Assert.True(Harness.Worker.Run(() => Harness.Cache.TryWriteOverGpuBytes(Address + offset, BitConverter.GetBytes(value))));
             Expect(offset, value);
+        }
+
+        // The guest maps other memory over a part that it has read, with bytes of its own. True when the change waited for nothing: reports
+        // and scans of the programs in front of it are still to come.
+        public bool MapAnew(uint offset, int seed)
+        {
+            var size = Harness.Granularity;
+            var address = Address + offset / size * size;
+            var waits = false;
+            Assert.True(Harness.Cache.DownloadToCpu(address, size));
+            Harness.Gpu.RunMappingChange(() =>
+            {
+                Harness.Gpu.Unregister(address, size);
+                Assert.True(Harness.Memory.TryUnmapBacked(address, size));
+                Assert.True(Harness.Memory.TryMapBacked(address, size, _backing + (address - Address), ReadWrite, out _));
+                Harness.Gpu.Register(address, size, ReadWrite);
+            }, (memory, _) => !(waits = memory.AwaitsGuestWrites(address, size)));
+            var bytes = Expected.AsSpan((int)(address - Address), (int)size);
+            new System.Random(seed).NextBytes(bytes);
+            Harness.Write(address, bytes.ToArray());
+            return !waits;
         }
 
         public void Expect(uint offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(Expected.AsSpan((int)offset), value);
@@ -546,7 +569,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         Heap[] heaps = [below, above];
         var random = new System.Random(seed);
         var cache = below.Harness.Cache;
-        var freed = 0;
+        var (freed, anew) = (0, 0);
         foreach (var heap in heaps) heap.Dispatch(0, 0, 0);
         for (uint step = 1, dispatches = 1; dispatches < 80; step++)
         {
@@ -554,11 +577,14 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
             // Half of the stores land in the first windows, which the CPU keeps reading.
             var offset = (uint)random.Next(random.Next(2) == 0 ? 0x10_0000 : (int)Bytes - 0x8_0000) & ~3u;
             var pair = (uint)random.Next(0x10_0000) & ~3u;
-            switch (random.Next(11))
+            switch (random.Next(12))
             {
                 case 0 or 1:
                     dispatches++;
                     heap.Dispatch(offset, pair, step);
+                    break;
+                case 9:
+                    if (heap.MapAnew(offset, (int)step)) anew++;
                     break;
                 case 2:
                     // A scan, the program, and a store through a device address behind them, which the next scan reports.
@@ -605,6 +631,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         }
 
         Assert.True(freed > 256, "nothing went back");
+        Assert.True(anew > 2, "every mapping waited");
         foreach (var heap in heaps)
         {
             for (var offset = 0u; offset < Bytes; offset += (uint)Page) Assert.True(cache.DownloadToCpu(heap.Address + offset, 4));

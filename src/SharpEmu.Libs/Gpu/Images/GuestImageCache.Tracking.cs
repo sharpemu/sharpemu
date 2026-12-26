@@ -1130,6 +1130,9 @@ public sealed partial class GuestImageCache
         return false;
     }
 
+    bool IGuestImageStore.AwaitsGuestWrites(ulong address, ulong size) =>
+        Array.Exists(_readbackLandings.Pending, landing => landing.Overlaps(address, size));
+
     bool IGuestImageStore.IsRangeUncached(ulong address, ulong size)
     {
         using var held = _lock.Hold();

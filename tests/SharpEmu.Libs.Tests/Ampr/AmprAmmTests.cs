@@ -696,7 +696,7 @@ public sealed class AmprAmmTests
     }
 
     [AmmFact]
-    public void DeviceAmmBuffersDrainOnceAndKeepGpuWorkInOrder()
+    public void DeviceAmmBuffersKeepGpuWorkInOrderWithoutADrain()
     {
         const int count = 23;
         const ulong size = 65536, start = AreaStart + 0x4000000, fresh = start + 0x400000;
@@ -722,7 +722,7 @@ public sealed class AmprAmmTests
             var direct = relay.TakeCounts();
             const uint sentinel = 0xABCD7654;
             amm.Write(start, sentinel);
-            // The first drain has to finish this copy before the first unmap removes its source.
+            // The GPU has not run this copy when its source is unmapped.
             gpu.Worker.Run(() => gpu.Cache.CopyBuffer(64, start, 4, dstGds: true, srcGds: false));
             for (ulong i = 0; i < count; i++)
             {
@@ -751,14 +751,14 @@ public sealed class AmprAmmTests
             amm.Submit();
             var unmaps = relay.TakeCounts();
             Assert.Equal((0, 0UL), direct);
-            Assert.Equal((1, 1UL), mixed);
-            Assert.Equal((1, 1UL), unmaps);
+            Assert.Equal((1, 0UL), mixed);
+            Assert.Equal((1, 0UL), unmaps);
 
             // A second map of the same initially fresh address replaces the first map.
             amm.Record(c => c.Map(fresh, size, 0, CpuGpuReadWrite));
             amm.Record(c => c.Map(fresh, size, 0, CpuGpuReadWrite));
             amm.Submit();
-            Assert.Equal((1, 1UL), relay.TakeCounts());
+            Assert.Equal((1, 0UL), relay.TakeCounts());
 
             amm.Record(c => c.Unmap(fresh, size));
             amm.Record(c => c.Counter(117, 88));
@@ -774,18 +774,27 @@ public sealed class AmprAmmTests
         finally { GuestGpuMemoryHook.Attach(previous); }
     }
 
+    // An unmap passes a completion that is held back where nothing has to land in guest memory that somebody can read afterwards: an auto
+    // page only waits for the bytes that are known to come. Of direct memory only an uncached range passes, and only a presentation.
     [AmmTheory]
-    [InlineData(false, false, true)]
-    [InlineData(true, false, true)]
-    [InlineData(false, true, true)]
-    [InlineData(false, false, false)]
-    public async Task OnlyAnUncachedUnmapCanPassAPresentationCompletion(bool buffer, bool image, bool presentation)
+    [InlineData(true, false, false, "presentation")]
+    [InlineData(true, true, false, "presentation")]
+    [InlineData(true, false, true, "presentation")]
+    [InlineData(true, false, false, "")]
+    [InlineData(false, false, false, "")]
+    [InlineData(false, true, false, "")]
+    [InlineData(false, false, true, "")]
+    [InlineData(false, true, false, "written")]
+    [InlineData(false, true, false, "label")]
+    [InlineData(false, false, true, "readback")]
+    [InlineData(false, true, false, "alias")]
+    public async Task AnUnmapWaitsOnlyForWhatHasToLandInItsPages(bool direct, bool buffer, bool image, string pending)
     {
         using var amm = new AmmHarness();
         amm.RequireArea();
 
         const ulong address = AreaStart + 0x800000;
-        amm.Give(0x200000, auto: true);
+        var offset = amm.Give(0x200000, auto: !direct);
         using var device = new HeadlessVulkanFixture();
         if (!GatePrerequisites.Ready(device.Vulkan)) return;
         using var gpu = new CacheHarness(device.Vulkan!, memory: (PhysicalVirtualMemory)amm.Context.Memory);
@@ -796,13 +805,13 @@ public sealed class AmprAmmTests
         GuestGpuMemoryHook.Attach(gpu.Gpu);
         try
         {
-            amm.Record(c => c.Map(address, Page, 0, CpuGpuReadWrite));
+            if (direct) amm.Record(c => c.MapDirect(address, offset, Page, 0, CpuGpuReadWrite));
+            else amm.Record(c => c.Map(address, Page, 0, CpuGpuReadWrite));
+            if (pending == "alias") amm.Record(c => c.MultiMap(address + Page, address, Page, CpuReadWrite));
             amm.Submit();
-            if (image)
-            {
-                var request = ImageCacheTestSupport.Color32(address);
-                gpu.Acquire(ref request);
-            }
+            var request = ImageCacheTestSupport.Color32(address);
+            var acquired = image ? gpu.Acquire(ref request) : default;
+            if (pending == "label") gpu.Cache.HasGuestPublication = (from, size) => from <= address && address < from + size;
             gpu.Worker.Run(() =>
             {
                 if (buffer) _ = gpu.Cache.FindBuffer(address, Page);
@@ -811,7 +820,14 @@ public sealed class AmprAmmTests
                 {
                     entered.Set();
                     release.Wait();
-                }, presentation);
+                }, presentation: pending == "presentation");
+                if (pending == "written") gpu.Cache.CopyBuffer(address, 64, 4, dstGds: false, srcGds: true);
+                if (pending == "readback")
+                {
+                    Assert.True(gpu.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, 0x11111111u));
+                    Assert.True(gpu.Images.TryDownloadForTest(acquired));
+                }
+
                 gpu.Scheduler.Flush();
             });
             Assert.True(entered.Wait(ReadBuffers.Timeout));
@@ -832,7 +848,7 @@ public sealed class AmprAmmTests
             }
             var (relays, drainedTicks) = relay.TakeCounts();
             Assert.Equal(1, relays);
-            Assert.Equal(presentation && !buffer && !image, passed);
+            Assert.Equal(direct ? pending == "presentation" && !buffer && !image : pending == "", passed);
             Assert.Equal(!passed, drainedTicks > 0);
             Assert.False(amm.TryRead(address, out _));
         }

@@ -119,6 +119,8 @@ internal sealed class ReadbackLanding
         }
     }
 
+    public bool Overlaps(ulong address, ulong size) => address < _address + (ulong)_size && _address < address + size;
+
     // Marks the pages of the readback that a reported guest store covers. A landing under way holds the
     // readback, so the store waits for it and then lands after its bytes, as after the GPU's own write.
     public void NoteGuestStore(ulong address, ulong size)

@@ -475,7 +475,7 @@ public static partial class AmprExports
         if (firstMapping < 0)
             result = Apply();
         else if (TryReserveAmmArea(ctx))
-            result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+            result = RunAmmMappingTransaction(Apply, OnlyAdds, TakesSettledPages);
         else
         {
             // Leading counter writes precede the first mapping failure.
@@ -508,16 +508,29 @@ public static partial class AmprExports
             return 0;
         }
 
-        bool OnlyUncachedUnmaps(GuestGpuMemory memory)
+        // The GPU works on copies that the caches keep until its work is done. So a change waits for it only where bytes have still to
+        // reach guest memory that somebody can read afterwards. Those of an auto page end with its last mapping.
+        bool TakesSettledPages(GuestGpuMemory memory, IGpuTickScheduler scheduler)
         {
             for (var i = start; i < end; i++)
             {
                 var entry = captured.Order[i];
                 if (entry.Kind != 4) continue;
                 var command = captured.AmmCommands[entry.Index];
-                if (command.Kind is not (AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt) ||
-                    !memory.IsRangeUncached(command.Address, command.Size))
+                if (command.Kind is not (AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt or AmmCommandKind.Map or AmmCommandKind.MapAsPrt or
+                    AmmCommandKind.AllocatePaForPrt))
                     return false;
+                if (scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(command.Address, command.Size)) continue;
+                if (memory.AwaitsGuestWrites(command.Address, command.Size)) return false;
+                if (command.Kind == AmmCommandKind.AllocatePaForPrt) continue;
+                lock (_ammGate)
+                {
+                    for (var index = FirstAmmRunEndingAfterLocked(command.Address);
+                         index < _ammMappings.Count && _ammMappings[index].Address < command.Address + command.Size; index++)
+                    {
+                        if (!_ammMappings[index].Auto || IsSharedLocked(_ammMappings[index])) return false;
+                    }
+                }
             }
             return true;
         }
@@ -646,7 +659,8 @@ public static partial class AmprExports
         }
     }
 
-    private static int RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds, Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
+    private static int RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds,
+        Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages = null)
     {
         lock (_ammGate)
         {
@@ -656,7 +670,7 @@ public static partial class AmprExports
         return KernelMemoryCompatExports.RunMappingTransaction(() =>
         {
             lock (_ammGate) return apply();
-        }, onlyUncachedUnmaps: onlyUncachedUnmaps);
+        }, takesSettledPages: takesSettledPages);
     }
 
     private static int ApplyAmmCommandLocked(CpuContext ctx, AmmCommand command)
@@ -1066,6 +1080,16 @@ public static partial class AmprExports
         {
             _ammPageHolders[offset] = _ammPageHolders.TryGetValue(offset, out var holders) ? holders + 1 : 2;
         }
+    }
+
+    private static bool IsSharedLocked(AmmMapping run)
+    {
+        for (var offset = run.Offset; _ammPageHolders.Count != 0 && offset < run.Offset + run.Length; offset += AmmPageSize)
+        {
+            if (_ammPageHolders.ContainsKey(offset)) return true;
+        }
+
+        return false;
     }
 
     private static void ReleaseAmmPageHoldersLocked(AmmMapping run)

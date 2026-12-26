@@ -104,6 +104,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
                 includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            _bufferCache.HasGuestPublication = HasPendingMemoryPublication;
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
             _bufferCache.OverlayHeldWrites = OverlayHeldWrites;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;

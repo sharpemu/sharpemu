@@ -11,6 +11,10 @@ public interface IGuestBufferStore
     // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
     bool IsRangeUncached(ulong address, ulong size) => false;
 
+    // Called on the GPU queue before the range is unmapped: whether GPU work has still to write into its guest memory, bytes that only
+    // the GPU copy has included.
+    bool AwaitsGuestWrites(ulong address, ulong size) => true;
+
     // Called on the GPU queue as the range is unmapped: what is mapped there next is other memory.
     void NoteUnmapped(ulong address, ulong size)
     {

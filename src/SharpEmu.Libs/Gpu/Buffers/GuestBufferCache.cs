@@ -154,6 +154,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
+    // Whether a label or query result has still to be published in the range.
+    internal Func<ulong, ulong, bool>? HasGuestPublication { get; set; }
+
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
 
@@ -1841,6 +1844,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     bool IGuestBufferStore.IsRangeUncached(ulong address, ulong size) =>
         !IsRegionRegistered(address, size);
+
+    // Readbacks and predicted words under way land only over bytes that the GPU copy still owns.
+    bool IGuestBufferStore.AwaitsGuestWrites(ulong address, ulong size) =>
+        HasGpuDirtyPages(address, size) || HasGuestPublication?.Invoke(address, size) == true;
 
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 

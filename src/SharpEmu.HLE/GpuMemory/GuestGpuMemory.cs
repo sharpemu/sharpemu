@@ -713,6 +713,9 @@ public sealed class GuestGpuMemory : IDisposable
     // would have to finish.
     private bool _changingMappings;
 
+    // While a mapping change runs that takes only pages the GPU need not finish with: its unmaps wait for nothing either.
+    private bool _takesSettledPages;
+
     // On the GPU queue once it records, as buffers need: the ranges waiting for coverage get their owners. Ranges an unmap
     // removed since are skipped by the coverage itself (it covers mapped spans only).
     private void CoverPendingRanges()
@@ -796,6 +799,10 @@ public sealed class GuestGpuMemory : IDisposable
         }
     }
 
+    // Whether GPU work has still to write into the guest memory of the range.
+    public bool AwaitsGuestWrites(ulong address, ulong size) =>
+        Buffers?.AwaitsGuestWrites(address, size) == true || Images?.AwaitsGuestWrites(address, size) == true;
+
     public bool IsRangeUncached(ulong address, ulong size) =>
         address != 0 && size != 0 && new GuestSpan(address, size).IsValid && Buffers?.IsRangeUncached(address, size) == true &&
         Images?.IsRangeUncached(address, size) == true;
@@ -830,7 +837,7 @@ public sealed class GuestGpuMemory : IDisposable
 
         void Unmap(IGpuTickScheduler? scheduler)
         {
-            if (scheduler is { Active: true } &&
+            if (scheduler is { Active: true } && !_takesSettledPages &&
                 !(scheduler.HasOnlyPresentationCompletions && IsRangeUncached(address, size)))
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterDrain);
@@ -880,7 +887,8 @@ public sealed class GuestGpuMemory : IDisposable
     // Enter the GPU worker before the caller takes locks used by GPU memory reads.
     public void RunMappingChange(Action change) => RunMappingChange(change, null);
 
-    public void RunMappingChange(Action change, Func<GuestGpuMemory, bool>? onlyUncachedUnmaps)
+    // takesSettledPages, asked on the GPU queue: whether the change takes no page that GPU work has to finish with first.
+    public void RunMappingChange(Action change, Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages)
     {
         using var requestScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingRequest);
         for (;;)
@@ -928,8 +936,8 @@ public sealed class GuestGpuMemory : IDisposable
         void ApplyChange(IGpuTickScheduler? scheduler)
         {
             // Finish callbacks before the mapping transaction takes its locks.
-            if (scheduler is { Active: true } &&
-                !(onlyUncachedUnmaps is not null && scheduler.HasOnlyPresentationCompletions && onlyUncachedUnmaps(this)))
+            _takesSettledPages = scheduler is { Active: true } && takesSettledPages?.Invoke(this, scheduler) == true;
+            if (scheduler is { Active: true } && !_takesSettledPages)
             {
                 using var drainScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.MappingDrain);
                 scheduler.FinishMemoryAccess();
@@ -940,7 +948,7 @@ public sealed class GuestGpuMemory : IDisposable
                 var unmaps = UnmapVersion;
                 _changingMappings = true;
                 try { change(); }
-                finally { _changingMappings = false; }
+                finally { _changingMappings = _takesSettledPages = false; }
 
                 // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
                 // views; a second version tells it that the change has finished since.
