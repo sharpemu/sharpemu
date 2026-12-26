@@ -208,7 +208,7 @@ public sealed class Gen5ExecSubsetAnalysis
         bool Subset(int source) => source < sources.Count && IsCopy(sources[source], input.Copies, holds);
         if (WritesExec(written))
         {
-            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
+            if (opcode.StartsWith("VCmpx", StringComparison.Ordinal) && !instruction.IsDppCompare)
             {
                 // The compare writes zero to the lanes that were inactive.
                 return new State(true, holds, copies);

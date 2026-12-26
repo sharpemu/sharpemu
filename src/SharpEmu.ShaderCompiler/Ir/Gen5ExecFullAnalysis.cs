@@ -189,7 +189,7 @@ public static class Gen5ExecFullAnalysis
         opcode.StartsWith('S') &&
         (opcode.EndsWith("B64", StringComparison.Ordinal) ||
          opcode.EndsWith("U64", StringComparison.Ordinal) ||
-         opcode.EndsWith("I64", StringComparison.Ordinal));
+         opcode.EndsWith("I64", StringComparison.Ordinal) || opcode == "SBitreplicateB64B32");
 
     // The SGPRs 0..127 an instruction writes, EXEC included, listed or implicit. Relative moves (S_MOVREL*) write
     // registers chosen at run time, which this does not cover.
@@ -206,7 +206,8 @@ public static class Gen5ExecFullAnalysis
             }
 
             written |= Bit(destination.Value);
-            if (wide)
+            // S_BCNT1_I32_B64 and similar instructions only write one word.
+            if (wide && !opcode.EndsWith("I32B64", StringComparison.Ordinal))
             {
                 written |= Bit(destination.Value + 1);
             }

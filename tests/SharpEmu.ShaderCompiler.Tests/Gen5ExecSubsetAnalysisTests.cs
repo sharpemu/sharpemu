@@ -37,6 +37,17 @@ public sealed class Gen5ExecSubsetAnalysisTests
         new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32).Covers(earlier, later);
 
     [Fact]
+    public void ACompareThatRetainsVccCanEnableLanesOutsideTheWrite()
+    {
+        Scalar("SMovB32", 106, Gen5Operand.Source(193));
+        Kill();
+        var write = VectorAdd();
+        Kill();
+        _program[^1] = _program[^1] with { Control = new Gen5DppControl(0x111, false, false, 0, 0, 1, 15) };
+        Assert.False(Covers(write, VectorAdd(), wave32: true));
+    }
+
+    [Fact]
     public void Wave32CompareAndCarryPreserveExecSavedInVccHi()
     {
         Kill();

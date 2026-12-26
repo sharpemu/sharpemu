@@ -916,6 +916,8 @@ public static class Gen5WaveLaneLocalAnalysis
             return "EXEC set from the wave's layout";
         }
 
+        if (instruction.IsDppCompare) return "a DPP comparison retaining VCC";
+
         if (opcode.Contains("Raw", StringComparison.Ordinal))
         {
             return "unknown instruction";

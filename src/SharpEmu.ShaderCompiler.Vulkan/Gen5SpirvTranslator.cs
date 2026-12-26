@@ -11152,7 +11152,8 @@ public static partial class Gen5SpirvTranslator
             {
                 _observationPlanBuilt = true;
                 _observationPlan = ExecSelectElimination && !_pixelExecExcludesHelpers
-                    ? Ir.Gen5VectorObservationAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32)
+                    ? Ir.Gen5VectorObservationAnalysis.Analyze(AnalysisProgram, _waveLaneCount == 32, MoveRelativeOffsets(),
+                        launchIsFull: !_canExpandLaunchMask, quads: _stage == Gen5SpirvStage.Pixel || UseComputeQuad)
                     : null;
             }
 

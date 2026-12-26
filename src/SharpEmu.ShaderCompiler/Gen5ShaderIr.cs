@@ -384,6 +384,8 @@ public sealed record Gen5ShaderInstruction(
 
     private bool ReadsCarry => Opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" or
         "VAddCoCiU32" or "VSubCoCiU32" or "VSubrevCoCiU32";
+    // A DPP compare can keep VCC bits in disabled banks, even outside EXEC.
+    internal bool IsDppCompare => Control is Gen5DppControl && Opcode.StartsWith("VCmp", StringComparison.Ordinal);
     internal bool ReadsLaneMask => Opcode == "VCndmaskB32" || ReadsCarry;
     internal bool WritesCarry => ReadsCarry || Opcode is "VAddCoU32" or "VSubCoU32" or "VSubrevCoU32";
 
