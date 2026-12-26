@@ -5,6 +5,7 @@ using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 
@@ -40,6 +41,17 @@ public sealed class BindlessHeapSpanTests
         public void Note(ulong address, uint records, uint stride = 32) => _note(new BindlessHeapDescriptor(false, address, records, stride));
 
         public void Write(ulong address, ulong size) => _write(address, size);
+
+        // What a view does when it gives its run up; no view is left alive here.
+        public void Release()
+        {
+            foreach (var name in new[] { "_heapImageViews", "_heapSamplerViews" })
+            {
+                PresenterUnderTest.PresenterType.GetField(name, PresenterUnderTest.InstanceMembers)!.SetValue(_presenter, new BindlessHeapViewTable(1024));
+            }
+
+            PresenterUnderTest.PresenterType.GetMethod("InvalidateHeapSpans", PresenterUnderTest.InstanceMembers)!.Invoke(_presenter, null);
+        }
 
         // The spans a write is tested against.
         public int Count
@@ -96,6 +108,27 @@ public sealed class BindlessHeapSpanTests
         var epoch = spans.Epoch;
         spans.Write(0x100000 + 4095 * 64 + 100, 4);
         Assert.Equal(epoch + 1, spans.Epoch);
+    }
+
+    // The union is rebuilt only by a write that lands on it, and that write is judged by what is still alive.
+    [Fact]
+    public void AReleasedHeapNoLongerCountsAndOtherWritesDoNotRebuildTheUnion()
+    {
+        var spans = new Spans();
+        spans.Note(0x10000, 4);
+        spans.Note(0x20000, 4);
+        spans.Release();
+
+        spans.Write(0x30000, 4);
+        Assert.Equal(2, spans.Count);
+        spans.Write(0x10000, 4);
+        Assert.Equal(0, spans.Epoch);
+        Assert.Equal(0, spans.Count);
+
+        spans.Release();
+        spans.Note(0x20000, 4);
+        spans.Write(0x10000, 4);
+        Assert.Equal(0, spans.Epoch);
     }
 
     // A range that would wrap past the top of the address space, or holds nothing, is never handed to the span set.

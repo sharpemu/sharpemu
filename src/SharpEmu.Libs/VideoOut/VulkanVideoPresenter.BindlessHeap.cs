@@ -409,15 +409,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (_commandThread is not null) _bufferCache.NoteOwnStore(address, size);
-            // A batch can retire several overlapping regions. Rebuild their union once, before its next query.
-            if (_heapSpansDirty)
-            {
-                _heapSpansDirty = false;
-                AddLiveHeapSpans(_heapImageViews);
-                AddLiveHeapSpans(_heapSamplerViews);
-            }
-
-            if (_heapSpans?.Overlaps(address, size) == true)
+            if (OverlapsHeapRecords(address, size))
             {
                 _heapTableStores++;
                 NoteHeapMemoryChanged();
@@ -433,6 +425,26 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _heapMemoryEpoch++;
             }
+        }
+
+        private bool OverlapsHeapRecords(ulong address, ulong size)
+        {
+            if (_heapSpans?.Overlaps(address, size) != true)
+            {
+                return false;
+            }
+
+            // The union may still hold runs that were released or moved. Rebuild it only when a write lands on it.
+            if (_heapSpansDirty)
+            {
+                _heapSpansDirty = false;
+                _heapSpans.Clear();
+                AddLiveHeapSpans(_heapImageViews);
+                AddLiveHeapSpans(_heapSamplerViews);
+                return _heapSpans.Overlaps(address, size);
+            }
+
+            return true;
         }
 
         // The guest's tables with what the stream has written: guest memory takes held-back writes later.
@@ -482,11 +494,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void InvalidateHeapSpans()
-        {
-            _heapSpans?.Clear();
-            _heapSpansDirty = true;
-        }
+        private void InvalidateHeapSpans() => _heapSpansDirty = true;
 
         private void AddLiveHeapSpans(BindlessHeapViewTable views)
         {
@@ -518,8 +526,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 0;
             }
 
-            // While the union awaits a rebuild, only the live region needs the count.
-            if (_heapSpansDirty) return heap.Records;
             var spans = _heapSpans ??= new SharpEmu.HLE.GpuMemory.SpanSet();
             if (!spans.Contains(start, bytes))
             {
