@@ -34,6 +34,7 @@ internal static class PresenterProbeHost
         Set(cache, "_tracker", pages);
         Set(cache, "_gpuModifiedRanges", ranges);
         Set(cache, "<IndirectArgumentWrites>k__BackingField", new IndirectArgumentWrites());
+        Set(cache, "<HostWrites>k__BackingField", new HostWriteStamps());
         Set(host, "_bufferCache", cache);
         return host;
     }

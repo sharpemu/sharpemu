@@ -104,7 +104,7 @@ public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture
 
     private static (ShaderCompileRequest Request, byte[] Spirv) Compile(Gen5ShaderProgram program, (uint Format, uint Select)? baked)
     {
-        var plan = Extract(program);
+        var plan = Extract(program, runtimeBufferFormats: true);
         var specialization = ResourceSpecialization.Default(plan.Info);
         if (baked is { } word)
         {

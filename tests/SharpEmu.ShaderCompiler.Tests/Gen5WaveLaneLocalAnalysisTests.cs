@@ -364,6 +364,89 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("outside a waterfall loop");
     }
 
+    private Gen5CooperativeHalvesPlan? Cooperate(bool launchesEveryLane = true)
+    {
+        Add(Vop2(0, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(2)));
+        Add(BufferAccess(0, "BufferStoreDword", 4, vectorData: 4, offsetEnabled: true, vectorAddress: 5));
+        Add(EndProgram(0));
+        return Gen5WaveLaneLocalAnalysis.CanCooperate(Program([.. _instructions]), new HashSet<uint>(), 0, launchesEveryLane,
+            out var plan, out _) ? plan : null;
+    }
+
+    [Fact]
+    public void HalvesExchangeOnlyTheLaneReadsThatNeedTheWave()
+    {
+        Lane();
+        var other = Add(ReadLane(0, 20, 2, 45));
+        Add(MoveVectorFromScalar(0, 4, 20));
+        Add(MoveScalar(0, 22, 9));
+        Add(MoveVectorFromScalar(0, 3, 22));
+        Add(ReadFirstLane(0, 23, 3));
+        var first = Add(ReadFirstLane(0, 21, 2));
+        Add(MoveVectorFromScalar(0, 4, 21));
+
+        var plan = Cooperate();
+        Assert.NotNull(plan);
+        Assert.Equal([other, first], plan.WaveReads.Order());
+        Assert.Empty(plan.WaveBranches);
+    }
+
+    [Fact]
+    public void AHalfThatMayStartEmptyTakesTheFirstLaneFromTheWave()
+    {
+        Lane();
+        Add(MoveScalar(0, 20, 9));
+        Add(MoveVectorFromScalar(0, 3, 20));
+        var read = Add(ReadFirstLane(0, 21, 3));
+        Add(MoveVectorFromScalar(0, 4, 21));
+
+        var plan = Cooperate(launchesEveryLane: false);
+        Assert.NotNull(plan);
+        Assert.Equal([read], plan.WaveReads);
+    }
+
+    [Theory]
+    [InlineData("count")]
+    [InlineData("broadcast")]
+    [InlineData("share")]
+    public void HalvesThatNeedTheWholeMaskOrSharedMemoryAreRefused(string shape)
+    {
+        Lane();
+        switch (shape)
+        {
+            case "count":
+                Add(Sop1(0, "SBcnt1I32B64", 14, Gen5Operand.Scalar(Exec)));
+                Add(MoveVectorFromScalar(0, 4, 14));
+                break;
+            case "broadcast":
+                CompareTo("VCmpLtU32", 10, Gen5Operand.Vector(2), Operand(40));
+                Add(MoveVectorFromScalar(0, 4, 10));
+                break;
+            default:
+                Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(2), Gen5Operand.Vector(2)], []));
+                break;
+        }
+
+        Assert.Null(Cooperate());
+    }
+
+    [Fact]
+    public void ASkipAroundAnExchangeIsDecidedForTheWave()
+    {
+        Lane();
+        CompareTo("VCmpLtU32", 10, Gen5Operand.Vector(2), Operand(40));
+        Add(Sop1(0, "SAndSaveexecB64", 24, Gen5Operand.Scalar(10)));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        var read = Add(ReadLane(0, 20, 2, 45));
+        Add(MoveVectorFromScalar(0, 4, 20));
+        Point(skip, Add(Sop1(0, "SMovB64", Exec, AllLanes)));
+
+        var plan = Cooperate();
+        Assert.NotNull(plan);
+        Assert.Equal([read], plan.WaveReads);
+        Assert.Equal([skip], plan.WaveBranches);
+    }
+
     [Fact]
     public void AWaterfallLoop_IsLaneLocal()
     {

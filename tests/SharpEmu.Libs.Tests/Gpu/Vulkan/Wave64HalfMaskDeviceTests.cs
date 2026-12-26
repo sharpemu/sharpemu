@@ -19,6 +19,8 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
 {
     protected virtual bool HostSubgroup32 => false;
 
+    protected virtual bool HalvesCooperate => false;
+
     protected const uint Vcc = 106;
     protected const uint Exec = 126;
     protected static readonly Gen5Operand AllLanes = Gen5Operand.Source(193);
@@ -123,7 +125,7 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
             WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
-            EnableWave64PrivateSpills = privateSpills,
+            EnableWave64PrivateSpills = privateSpills, SubgroupVotesAsBallots = HalvesCooperate,
             MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
@@ -702,6 +704,7 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = 64, WaveSize = 64, EnableExecGuardElision = false, HostComputeSubgroup32 = HostSubgroup32,
+            SubgroupVotesAsBallots = HalvesCooperate,
             ComputeSystemRegisters = new Gen5ComputeSystemRegisters(12, null, null, null),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

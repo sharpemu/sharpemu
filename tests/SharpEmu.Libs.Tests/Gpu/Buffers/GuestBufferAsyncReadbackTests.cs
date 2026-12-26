@@ -422,6 +422,28 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
+    [Fact]
+    public void AWindowTheGuestWritesIsReadAheadToo()
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        GpuWrite(harness, address, 0x01010101);
+        Assert.True(harness.Store.MarkCpuWrite(address + 0x40, 8));
+
+        GpuWrite(harness, address, 0x02020202);
+        SubmitBatch(harness);
+        Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+        Assert.True(harness.Store.MarkCpuWrite(address + 0x40, 8));
+
+        Assert.Equal(1, harness.Cache.EagerReadbacksUsed);
+        Assert.Equal(0x02020202u, BitConverter.ToUInt32(harness.Read(address + 0x80, 4)));
+        Detach(harness);
+        harness.Shutdown();
+    }
+
     // Sixteen read-aheads run at a time; one more waits for a landing.
     [Fact]
     public void AReadAheadDeferredForASlotStartsLater()

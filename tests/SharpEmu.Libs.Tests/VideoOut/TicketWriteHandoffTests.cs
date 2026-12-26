@@ -107,6 +107,52 @@ public sealed class TicketWriteHandoffTests
         Assert.True(staleAcceptances == 0, $"Accepted stale ticket reads in {staleAcceptances}/{rounds} ordered copies.");
     }
 
+    [Fact]
+    public void TrackedPagesHoldUntilTheStreamWritesThem()
+    {
+        const ulong address = 0x1200_0000;
+        using var guard = new PageGuard(new RecordingAddressSpace());
+        var pages = new GuestPageTracker(guard);
+        var pending = new PendingGpuWrites();
+        var host = PresenterProbeHost.Create(pages, new AvlSpanSet(), pending);
+        var memory = new FakeCpuMemory(address, 1024);
+        byte[] word = [1, 0, 0, 0];
+        Assert.True(memory.TryWrite(address, word));
+        Set(host, "_guestMemory", memory);
+        ResolveReadLog Read(bool tracked)
+        {
+            var reads = new ResolveReadLog();
+            if (tracked)
+            {
+                reads.TrackPages(0);
+                reads.BeginRead(address, word.Length);
+            }
+
+            reads.Add(address, word);
+            return reads;
+        }
+
+        var tracked = Read(tracked: true);
+        var compared = Read(tracked: false);
+        Assert.True(memory.TryWrite(address, [2, 0, 0, 0]));
+        Assert.True(host.ValidateTicketReads(tracked));
+        Assert.False(host.ValidateTicketReads(compared));
+        PresenterProbeHost.Cache(host).HostWrites.Note(address + 0x1_0000, 4);
+        Assert.True(host.ValidateTicketReads(tracked));
+        PresenterProbeHost.Cache(host).HostWrites.Note(address, 4);
+        Assert.False(host.ValidateTicketReads(tracked));
+        tracked.HostWrites = PresenterProbeHost.Cache(host).HostWrites.Ordinal;
+        Assert.True(host.ValidateTicketReads(tracked));
+
+        pending.Mark(address + 512, 4, 1);
+        Assert.False(host.ValidateTicketReads(tracked));
+        Assert.True(memory.TryWrite(address, word));
+        Assert.True(host.ValidateTicketReads(tracked));
+        var again = Read(tracked: true);
+        pending.Mark(address, 4, 2, PendingWriteKind.Target);
+        Assert.False(host.ValidateTicketReads(again));
+    }
+
     // A clean read of a word that an earlier draw's color target covers. The draw's resolve worker marks the target while
     // the validation waits in its image ownership test, before the pending test: the validation must find the mark, as the
     // serial clean read does.

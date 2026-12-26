@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using Xunit;
@@ -120,6 +121,50 @@ public sealed class ResolveReadLogTests
         Assert.Equal(0x2000UL, address);
         log.Bytes(2, out address);
         Assert.Equal(0x1010UL, address);
+    }
+
+    [Fact]
+    public void PageTrackingKeepsEveryAnnouncedPageAndItsStampBeforeTheRead()
+    {
+        const ulong address = 0x7_4000_0FF8;
+        var log = new ResolveReadLog();
+        log.TrackPages(waitEpoch: 5);
+        var first = GuestChangeStamps.OfPage(address >> 12);
+        log.BeginRead(address, 16);
+        GuestChangeStamps.Note(address, 4);
+        log.BeginRead(address, 4, clean: true);
+        log.Add(address, new byte[16]);
+
+        Assert.True(log.TracksPages);
+        Assert.Equal(5, log.WaitEpoch);
+        Assert.Equal(new[] { address >> 12, (address >> 12) + 1 }, log.Pages.ToArray().Select(static page => page.Page));
+        Assert.Equal(new[] { true, false }, log.Pages.ToArray().Select(static page => page.Clean));
+        Assert.Equal(first, log.Pages[0].Stamp);
+        Assert.NotEqual(GuestChangeStamps.OfPage(address >> 12), log.Pages[0].Stamp);
+    }
+
+    [Fact]
+    public void PageTrackingEndsAtAReadItCannotCover()
+    {
+        var unannounced = new ResolveReadLog();
+        unannounced.TrackPages(0);
+        unannounced.BeginRead(0x1000, 4);
+        unannounced.Add(0x1000, 1u);
+        Assert.True(unannounced.TracksPages);
+        unannounced.Add(0x1FFE, new byte[4]);
+        Assert.False(unannounced.TracksPages);
+
+        var wide = new ResolveReadLog();
+        wide.TrackPages(0);
+        wide.BeginRead(0x1000, 8 * 0x1000);
+        Assert.True(wide.TracksPages);
+        wide.BeginRead(0x9000, 4);
+        Assert.False(wide.TracksPages);
+
+        var cleared = new ResolveReadLog();
+        cleared.TrackPages(0);
+        cleared.ClearForPool();
+        Assert.False(cleared.TracksPages);
     }
 
     [Fact]

@@ -189,14 +189,14 @@ public sealed class NetExportsTests
 
     private const ulong OptionValueAddress = 0x1_0000_0800;
 
-    private int SetOption(ulong socket, ulong level, ulong option, int value)
+    private int SetOption(ulong socket, ulong level, ulong option, params int[] value)
     {
-        Assert.True(_ctx.Memory.TryWrite(OptionValueAddress, BitConverter.GetBytes(value)));
+        Assert.True(_ctx.Memory.TryWrite(OptionValueAddress, System.Runtime.InteropServices.MemoryMarshal.AsBytes(value.AsSpan())));
         _ctx[CpuRegister.Rdi] = socket;
         _ctx[CpuRegister.Rsi] = level;
         _ctx[CpuRegister.Rdx] = option;
         _ctx[CpuRegister.Rcx] = OptionValueAddress;
-        _ctx[CpuRegister.R8] = 4;
+        _ctx[CpuRegister.R8] = (ulong)value.Length * 4;
         return NetExports.NetSetsockopt(_ctx);
     }
 
@@ -241,6 +241,78 @@ public sealed class NetExportsTests
         {
             CloseSocket(fd);
         }
+    }
+
+    [Fact]
+    public void LingerIsAppliedToAStreamSocketAndAcceptedByADatagramSocket()
+    {
+        var stream = OpenSocket(1, 6);
+        var datagram = OpenSocket(2, 17);
+        try
+        {
+            Assert.True(NetExports.TryGetHostSocket((int)stream, out var host));
+            Assert.Equal(0, SetOption(stream, 0xFFFF, 0x0080, 1, 10));
+            Assert.Equal((true, 10), (host!.LingerState!.Enabled, host.LingerState.LingerTime));
+            Assert.Equal(0, SetOption(datagram, 0xFFFF, 0x0080, 1, 10));
+            Assert.Equal(unchecked((int)0x80410116), SetOption(stream, 0xFFFF, 0x0080, 1, -1));
+            Assert.Equal(unchecked((int)0x80410116), SetOption(stream, 0xFFFF, 0x0080, 1, 65536));
+            Assert.Equal(unchecked((int)0x80410116), SetOption(stream, 0xFFFF, 0x0080, 1));
+        }
+        finally
+        {
+            CloseSocket(stream);
+            CloseSocket(datagram);
+        }
+    }
+
+    [Fact]
+    public void ConnectReachesALoopbackListener()
+    {
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var fd = OpenSocket(1, 6);
+        try
+        {
+            Assert.Equal(unchecked((int)0x80410116), SetOption(fd, 0xFFFF, 0x1109, -1));
+            Assert.Equal(0, SetOption(fd, 0xFFFF, 0x1109, 5_000_000));
+            Assert.Equal(0, Connect(fd, System.Net.IPAddress.Loopback, ((System.Net.IPEndPoint)listener.LocalEndpoint).Port));
+            Assert.True(NetExports.TryGetHostSocket((int)fd, out var host));
+            Assert.True(host!.Connected);
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
+    }
+
+    [Fact]
+    public void ConnectReportsWhyThereIsNoConnection()
+    {
+        using var unused = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp);
+        unused.Bind(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0));
+        var port = ((System.Net.IPEndPoint)unused.LocalEndPoint!).Port;
+        var fd = OpenSocket(1, 6);
+        try
+        {
+            Assert.Equal(unchecked((int)0x80410133), Connect(fd, System.Net.IPAddress.Parse("192.0.2.1"), port));
+            Assert.Equal(unchecked((int)0x8041013D), Connect(fd, System.Net.IPAddress.Loopback, port));
+        }
+        finally
+        {
+            CloseSocket(fd);
+        }
+
+        Assert.Equal(unchecked((int)0x80410109), Connect(fd, System.Net.IPAddress.Loopback, port));
+    }
+
+    private int Connect(ulong socket, System.Net.IPAddress address, int port)
+    {
+        byte[] endpoint = [16, 2, (byte)(port >> 8), (byte)port, .. address.GetAddressBytes(), 0, 0, 0, 0, 0, 0, 0, 0];
+        Assert.True(_ctx.Memory.TryWrite(OptionValueAddress, endpoint));
+        _ctx[CpuRegister.Rdi] = socket;
+        _ctx[CpuRegister.Rsi] = OptionValueAddress;
+        _ctx[CpuRegister.Rdx] = 16;
+        return NetExports.NetConnect(_ctx);
     }
 
     [Fact]

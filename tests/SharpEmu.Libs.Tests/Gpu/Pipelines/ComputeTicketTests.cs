@@ -259,6 +259,58 @@ public sealed class ComputeTicketTests
         Assert.Equal(4, runner.Host.Calls.Count(call => call.StartsWith("dispatch", StringComparison.Ordinal)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATicketRequestedBeforeAStreamWaitIsComparedAfterIt(bool waits)
+    {
+        using var fatal = new FatalScope();
+        var tracked = new List<bool>();
+        var (cache, tickets) = CreateCache(workers: 0, validate: reads =>
+        {
+            tracked.Add(reads.TracksPages);
+            return true;
+        });
+        using var pool = tickets;
+        var runner = new StreamRunner();
+        var banks = runner.Interpreter.TypedRegisters;
+        KeptBanks(cache, out _).Shader.Compute.CopyTo(banks.Shader.Compute);
+        runner.Host.ComputeTickets = tickets;
+        runner.Host.OnDispatch = () => cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
+        const ulong label = StreamRunner.TableAddress;
+        runner.Host.WriteWords(label, new uint[] { 7 });
+        var separator = waits
+            ? StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13u, StreamRunner.Low(label), StreamRunner.High(label), 7, 0xFFFF_FFFFu, 0)
+            : StreamRunner.Packet(PacketOpcode.EventWrite, 0x0E);
+
+        runner.Run(
+            StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, Initiator),
+            StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 0x22),
+            separator,
+            StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, Initiator));
+
+        Assert.Equal(1, tickets.Served);
+        Assert.Equal(new[] { !waits }, tracked);
+    }
+
+    [Fact]
+    public void TheScanPassesIndirectArgumentBases()
+    {
+        var (_, tickets) = CreateCache(workers: 0);
+        var requested = new List<string>();
+        tickets.RequestObserver = (_, compute, x, _, _, _) => requested.Add($"{compute.UserScalars.ValueSpan(1)[0]:X} {x}");
+        var runner = new StreamRunner();
+        runner.Host.ComputeTickets = tickets;
+
+        runner.Run(
+            StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41),
+            StreamRunner.Packet(PacketOpcode.SetBase, 1, StreamRunner.Low(StreamRunner.TableAddress), StreamRunner.High(StreamRunner.TableAddress)),
+            StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 0x22),
+            StreamRunner.Packet(PacketOpcode.DispatchDirect, 2, 1, 1, 0x41));
+
+        Assert.Equal(new[] { "22 2" }, requested);
+    }
+
     [Fact]
     public void LaterScansCannotChangeAnObserversRetainedRegisters()
     {

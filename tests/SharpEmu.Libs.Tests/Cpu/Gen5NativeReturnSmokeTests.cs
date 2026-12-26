@@ -6,12 +6,14 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics.X86;
+using Iced.Intel;
 using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Cpu.Native;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using Xunit;
+using static Iced.Intel.AssemblerRegisters;
 
 namespace SharpEmu.Libs.Tests.Cpu;
 
@@ -400,6 +402,176 @@ public sealed class Gen5NativeReturnSmokeTests
             }
             Assert.True(changes.Count == 0, $"Red-zone sentinel changed: {string.Join(", ", changes)}");
         }
+    }
+
+    [Fact]
+    public async Task ContinuationStartsWithEveryRegisterOfItsContext()
+    {
+        if (!IsSupportedHost)
+            return;
+
+        if (Environment.GetEnvironmentVariable(WorkerEnvironmentVariable) != "1")
+        {
+            var result = await RunIsolatedWorker(nameof(ContinuationStartsWithEveryRegisterOfItsContext));
+            Assert.True(result.Completed, result.Output);
+            Assert.True(result.ExitCode == 0, result.Output);
+            return;
+        }
+
+        CpuRegister[] pushed =
+        [
+            CpuRegister.R15, CpuRegister.R14, CpuRegister.R13, CpuRegister.R12, CpuRegister.R11, CpuRegister.R10,
+            CpuRegister.R9, CpuRegister.R8, CpuRegister.Rdi, CpuRegister.Rsi, CpuRegister.Rbp, CpuRegister.Rbx,
+            CpuRegister.Rdx, CpuRegister.Rcx, CpuRegister.Rax,
+        ];
+        const int returnStubArea = 0x100;
+        var assembler = new Assembler(64);
+        assembler.lea(rsp, __qword_ptr[rsp - returnStubArea]);
+        assembler.push(r15); assembler.push(r14); assembler.push(r13); assembler.push(r12); assembler.push(r11);
+        assembler.push(r10); assembler.push(r9); assembler.push(r8); assembler.push(rdi); assembler.push(rsi);
+        assembler.push(rbp); assembler.push(rbx); assembler.push(rdx); assembler.push(rcx); assembler.push(rax);
+        assembler.stmxcsr(__dword_ptr[rsp - 8]);
+        assembler.fnstcw(__word_ptr[rsp - 4]);
+        assembler.lea(rsp, __qword_ptr[rsp + returnStubArea + pushed.Length * sizeof(ulong)]);
+        assembler.mov(rax, CallbackReturnValue);
+        assembler.ret();
+
+        using var memory = new PhysicalVirtualMemory();
+        memory.Map(GuestCode, 0x1000, 0, Assemble(assembler, GuestCode), ProgramHeaderFlags.Read | ProgramHeaderFlags.Execute);
+        memory.Map(GuestData, 0x4000, 0, [], ProgramHeaderFlags.Read | ProgramHeaderFlags.Write);
+        var modules = new ModuleManager();
+        modules.Freeze();
+        using var backend = new DirectExecutionBackend(modules);
+        var context = new CpuContext(new TrackedCpuMemory(memory), Generation.Gen5);
+        const ulong returnSlot = GuestData + 0x3000;
+        const ulong saved = returnSlot - returnStubArea;
+        foreach (var register in pushed) context[register] = 0x1111_0000_0000_0000UL + (ulong)register;
+        context[CpuRegister.Rsp] = returnSlot;
+        const uint mxcsr = 0x7F80;
+        const ushort controlWord = 0x027F;
+        context.Mxcsr = mxcsr;
+        context.FpuControlWord = controlWord;
+
+        var execute = typeof(DirectExecutionBackend).GetMethod(
+            "ExecuteGuestContinuationEntry", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        for (var run = 0; run < 3; run++)
+        {
+            context[CpuRegister.Rax] = 0x1111_0000_0000_0000UL;
+            object?[] arguments = [context, GuestCode, returnSlot, "synthetic-continuation-registers", null];
+            Assert.Equal("Returned", execute.Invoke(backend, arguments)?.ToString());
+            Assert.Equal(CallbackReturnValue, context[CpuRegister.Rax]);
+            for (var index = 0; index < pushed.Length; index++)
+            {
+                Assert.True(context.TryReadUInt64(saved - (ulong)(index + 1) * sizeof(ulong), out var stored));
+                Assert.Equal(0x1111_0000_0000_0000UL + (ulong)pushed[index], stored);
+            }
+
+            Assert.True(context.TryReadUInt64(saved - (ulong)(pushed.Length + 1) * sizeof(ulong), out var control));
+            Assert.Equal(mxcsr, (uint)control & ~0x3Fu);
+            Assert.Equal(controlWord, (ushort)(control >> 32));
+        }
+    }
+
+    [Fact]
+    public async Task ContendingGuestThreadsKeepAMutexExclusive()
+    {
+        if (!IsSupportedHost)
+            return;
+
+        if (Environment.GetEnvironmentVariable(WorkerEnvironmentVariable) != "1")
+        {
+            var result = await RunIsolatedWorker(nameof(ContendingGuestThreadsKeepAMutexExclusive));
+            Assert.True(result.Completed, result.Output);
+            Assert.True(result.ExitCode == 0, result.Output);
+            return;
+        }
+
+        const int threads = 4;
+        const int rounds = 2000;
+        const ulong threadEntry = GuestCode + 0x1000;
+        const ulong mutex = GuestData;
+        const ulong counter = GuestData + 0x40;
+        const ulong handles = GuestData + 0x100;
+        string[] imports = ["9UK1vLZQft4", "tn3VlD0hG60", "6UgtwV+0zb4", "onNY9Byn-W8"];
+        static ulong Stub(int index) => GuestCode + 0x2000 + (ulong)index * 16;
+
+        var worker = new Assembler(64);
+        var nextRound = worker.CreateLabel();
+        var held = worker.CreateLabel();
+        worker.push(rbx);
+        worker.mov(ebx, rounds);
+        worker.Label(ref nextRound);
+        worker.mov(rdi, mutex);
+        worker.call(Stub(0));
+        worker.mov(rax, counter);
+        worker.mov(rdx, __qword_ptr[rax]);
+        worker.mov(ecx, 20);
+        worker.Label(ref held);
+        worker.pause();
+        worker.dec(ecx);
+        worker.jnz(held);
+        worker.inc(rdx);
+        worker.mov(__qword_ptr[rax], rdx);
+        worker.mov(rdi, mutex);
+        worker.call(Stub(1));
+        worker.dec(ebx);
+        worker.jnz(nextRound);
+        worker.xor(eax, eax);
+        worker.pop(rbx);
+        worker.ret();
+
+        var main = new Assembler(64);
+        main.push(rbx);
+        for (var index = 0; index < threads; index++)
+        {
+            main.mov(rdi, handles + (ulong)index * sizeof(ulong));
+            main.xor(esi, esi);
+            main.mov(rdx, threadEntry);
+            main.mov(ecx, index);
+            main.xor(r8d, r8d);
+            main.call(Stub(2));
+        }
+
+        for (var index = 0; index < threads; index++)
+        {
+            main.mov(rax, handles + (ulong)index * sizeof(ulong));
+            main.mov(rdi, __qword_ptr[rax]);
+            main.xor(esi, esi);
+            main.call(Stub(3));
+        }
+
+        main.pop(rbx);
+        main.ret();
+
+        var code = new byte[0x3000];
+        code.AsSpan().Fill(0xCC);
+        Assemble(main, GuestCode).CopyTo(code, 0);
+        Assemble(worker, threadEntry).CopyTo(code, (int)(threadEntry - GuestCode));
+        using var memory = new PhysicalVirtualMemory();
+        memory.Map(GuestCode, (ulong)code.Length, 0, code, ProgramHeaderFlags.Read | ProgramHeaderFlags.Execute);
+        memory.Map(GuestData, 0x1000, 0, [], ProgramHeaderFlags.Read | ProgramHeaderFlags.Write);
+        var modules = new ModuleManager();
+        modules.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        modules.Freeze();
+        using var dispatcher = new CpuDispatcher(memory, modules, new DirectExecutionBackend(modules));
+        var exit = dispatcher.DispatchEntry(GuestCode, Generation.Gen5,
+            Enumerable.Range(0, imports.Length).ToDictionary(Stub, index => imports[index]),
+            new Dictionary<string, ulong>(), "synthetic-mutex-contention",
+            new CpuExecutionOptions { CpuEngine = CpuExecutionEngine.NativeOnly });
+
+        Assert.Equal(OrbisGen2Result.ORBIS_GEN2_OK, exit);
+        Assert.True(new CpuContext(memory, Generation.Gen5).TryReadUInt64(counter, out var total));
+        Assert.Equal((ulong)(threads * rounds), total);
+    }
+
+    private const ulong GuestCode = 0x0000_0008_0000_0000UL;
+    private const ulong GuestData = 0x0000_0008_0010_0000UL;
+
+    private static byte[] Assemble(Assembler assembler, ulong address)
+    {
+        using var stream = new MemoryStream();
+        assembler.Assemble(new StreamCodeWriter(stream), address);
+        return stream.ToArray();
     }
 
     private static async Task<WorkerResult> RunIsolatedWorker(string testMethod)

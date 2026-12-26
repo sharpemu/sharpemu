@@ -3,6 +3,8 @@
 
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Tests.Gpu.Pipelines;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
@@ -36,13 +38,21 @@ public sealed class DeferredDispatchRunTests
 
         public bool Active => _open || _suppressed;
 
-        public bool StopsTicketScan => false;
+        public bool StopsTicketScan { get; init; }
 
-        public bool WouldDefer(ComputeStageRegisters compute, uint initiator) => false;
+        public int OpensAt { get; init; }
+
+        public DeferredChain Chain { get; private set; }
+
+        public DeferredChain Extend(DeferredChain chain, object? program, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator) =>
+            ExtendIndirect(chain, program);
+
+        public DeferredChain ExtendIndirect(DeferredChain chain, object? program) => new(this, chain.Length + 1, chain.Length + 1 >= OpensAt);
 
         public DeferredIssue TryIssue(in DeferredIssueSite site, uint groupsX, uint groupsY, uint groupsZ, uint initiator, ulong indirectArgumentsAddress = 0)
         {
-            if (_suppressed)
+            Chain = Extend(Chain, null, interpreter.TypedRegisters.Shader.Compute, groupsX, groupsY, groupsZ, initiator);
+            if (_suppressed || (Chain.Length < OpensAt && !_open))
             {
                 return DeferredIssue.NotEligible;
             }
@@ -109,9 +119,7 @@ public sealed class DeferredDispatchRunTests
             return true;
         }
 
-        public void BreakChain()
-        {
-        }
+        public void BreakChain() => Chain = default;
     }
 
     private static uint[] UserData(uint value) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, ComputeUserData0, value);
@@ -218,6 +226,44 @@ public sealed class DeferredDispatchRunTests
         Assert.Equal(2, runs.Issued.Count);
         Assert.Equal(2, runs.Barriers);
         Assert.Equal(0x1234u, runner.Interpreter.Registers.Shader[PixelProgramLow]);
+    }
+
+    private static readonly uint[] Acquire = StreamRunner.Packet(PacketOpcode.AcquireMemory, 0, 0, 0, 0, 0, 0);
+
+    private static (List<uint> Requested, FakeRuns Runs) RunWithTickets(params uint[][] packets)
+    {
+        var guest = new PipelineTestGuest();
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        using var tickets = new ComputeTickets(cache, static _ => { }, static () => { }, static _ => true, workers: 0);
+        var requested = new List<uint>();
+        tickets.RequestObserver = (_, _, x, _, _, _) => requested.Add(x);
+        var runner = new StreamRunner();
+        var runs = new FakeRuns(runner.Interpreter) { StopsTicketScan = true, OpensAt = 3 };
+        runner.Host.ResolvesIndirectDispatchOnGpu = true;
+        runner.Host.DispatchRuns = runs;
+        runner.Host.ComputeTickets = tickets;
+        runner.Run(packets);
+        return (requested, runs);
+    }
+
+    [Fact]
+    public void TheTicketScanStopsOnlyWhereARunOpens()
+    {
+        var (requested, runs) = RunWithTickets(Dispatch(1), Acquire, Dispatch(2), Acquire, Dispatch(3), Acquire, Dispatch(4), UserData(0xA), Dispatch(5),
+            StreamRunner.Packet(PacketOpcode.EventWrite, CacheFlushEvent), Dispatch(6), Dispatch(7));
+
+        Assert.Equal(new uint[] { 2, 3, 4, 5 }, requested);
+        Assert.Equal(2, runs.Issued.Count);
+    }
+
+    [Fact]
+    public void AnIndirectDispatchCountsTowardTheRunThatStopsTheTicketScan()
+    {
+        var (requested, runs) = RunWithTickets(Dispatch(1), Acquire, Dispatch(2), DispatchBase(StreamRunner.DataAddress),
+            StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x10, 0x41), Dispatch(3), Dispatch(4));
+
+        Assert.Equal(new uint[] { 2, 0 }, requested);
+        Assert.Equal(2, runs.Issued.Count);
     }
 
     [Fact]
