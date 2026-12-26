@@ -128,6 +128,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             Assert.True(range.Written && range.Planned);
             Assert.Equal((uint)range.Base, moved.Input.Stage.Resources.FlattenedResourceTable[^3]);
             Assert.NotEqual(first.Input.Stage.Resources.FlattenedResourceTable[^3], (uint)range.Base);
+            var table = moved.Input.Stage.Program!.Bindings!.Find(DescriptorBindingKind.FlattenedResourceTable);
+            Assert.Equal(DescriptorType.UniformBuffer, DescriptorWriter.DescriptorType(table!));
             return;
         }
 

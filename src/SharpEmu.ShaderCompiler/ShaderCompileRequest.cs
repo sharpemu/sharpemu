@@ -219,6 +219,12 @@ public sealed class ShaderCompileRequest
         plan.BufferCandidateTables.Count != 0 ||
         resources.Info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
 
+    // Whether the module names every word it reads of the flattened table. The searches for an image or a buffer candidate
+    // also read behind the reserved words, as far as the host fills the table for a draw.
+    public static bool NamesFlattenedWords(ShaderResourcePlan plan, SpecializedResourceInfo resources) =>
+        plan.BufferCandidateTables.Count == 0 &&
+        resources.Info.Images.All(static image => image.IndirectSearchIterations is 0 or DescriptorConstants.DenseImageTable);
+
     public bool DynamicStorageImageIndexing { get; }
     public bool NonUniformStorageImageIndexing { get; }
 

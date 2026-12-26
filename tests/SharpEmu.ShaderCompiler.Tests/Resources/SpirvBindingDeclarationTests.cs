@@ -91,6 +91,22 @@ public sealed class SpirvBindingDeclarationTests
     }
 
     [Fact]
+    public void UniformTables_AreUniformBuffers()
+    {
+        var request = Request(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9, pushDataStartDword: PushData.DwordCount, uniformTables: true);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var module = new SpirvModuleInspector(shader.Spirv);
+        Assert.Equal(ExpectedBindings(request.Bindings, ShaderStage.Compute), module.DescriptorBindings);
+        foreach (var name in new[] { "flattenedResourceTable", "shaderData" })
+        {
+            Assert.Equal((uint)SpirvStorageClass.Uniform, module.VariableStorageClasses[module.Names.Single(pair => pair.Value == name).Key]);
+        }
+
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
     public void ThirtyTwoBufferBiasesHavePrivateLayout()
     {
         var instructions = new List<Gen5ShaderInstruction>();
@@ -240,7 +256,8 @@ public sealed class SpirvBindingDeclarationTests
             BindingLayout.CollectUserDataRegisters(plan.Graph.Program, 0, 64),
             false,
             ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
-            false);
+            false,
+            uniformFlattenedTable: ShaderCompileRequest.NamesFlattenedWords(plan, resources));
         return new ShaderCompileRequest(plan, resources, layout);
     }
 
@@ -639,6 +656,7 @@ public sealed class SpirvBindingDeclarationTests
     public void IndirectImage_CompilesWithoutTheHeapDescriptorRead()
     {
         var request = IndirectImageRequest();
+        Assert.False(request.Bindings.Find(DescriptorBindingKind.FlattenedResourceTable)!.Uniform);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
 
         var module = new SpirvModuleInspector(shader.Spirv);

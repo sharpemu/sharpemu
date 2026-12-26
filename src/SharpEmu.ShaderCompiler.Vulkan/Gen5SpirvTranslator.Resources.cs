@@ -413,10 +413,12 @@ public static partial class Gen5SpirvTranslator
                         _faultBuffer = DeclareWordBlock("faultBuffer", number);
                         break;
                     case DescriptorBindingKind.FlattenedResourceTable:
-                        _flattenedTable = DeclareWordBlock("flattenedResourceTable", number);
+                        _flattenedTableWords = binding.Uniform ? request.FlattenedTableReservedWords : 0;
+                        _flattenedTable = DeclareWordBlock("flattenedResourceTable", number, _flattenedTableWords, readOnly: true);
                         break;
                     case DescriptorBindingKind.ShaderData:
-                        _shaderData = DeclareWordBlock("shaderData", number);
+                        _shaderDataWords = binding.Uniform ? layout.ShaderDataDwordCount : 0;
+                        _shaderData = DeclareWordBlock("shaderData", number, _shaderDataWords, readOnly: true);
                         break;
                     case DescriptorBindingKind.MipStatistics:
                         _mipStatistics = DeclareWordBlock("mipStatistics", number);
@@ -655,12 +657,28 @@ public static partial class Gen5SpirvTranslator
         }
 
         // One storage block holding a runtime array of dwords.
-        private uint DeclareWordBlock(string name, uint bindingNumber)
+        private uint _shaderDataWords, _flattenedTableWords, _uniformUintPointer;
+
+        private uint UniformWords(uint block) => block == _shaderData ? _shaderDataWords : block == _flattenedTable ? _flattenedTableWords : 0;
+
+        private uint DeclareWordBlock(string name, uint bindingNumber, uint uniformWords = 0, bool readOnly = false)
         {
-            var block = _module.TypeStruct(WordRuntimeArray());
+            var storage = uniformWords == 0 ? SpirvStorageClass.StorageBuffer : SpirvStorageClass.Uniform;
+            uint array;
+            if (uniformWords != 0)
+            {
+                // Four-word rows satisfy the uniform buffer layout without scalar block layout support.
+                array = _module.TypeArrayDistinct(_uvec4Type, (uniformWords + 3) / 4);
+                _module.AddDecoration(array, SpirvDecoration.ArrayStride, 4 * sizeof(uint));
+                _uniformUintPointer = _module.TypePointer(storage, _uintType);
+            }
+            else array = WordRuntimeArray();
+
+            var block = _module.TypeStruct(array);
             _module.AddDecoration(block, SpirvDecoration.Block);
             _module.AddMemberDecoration(block, 0, SpirvDecoration.Offset, 0);
-            var variable = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.StorageBuffer, block), SpirvStorageClass.StorageBuffer);
+            if (readOnly && uniformWords == 0) _module.AddMemberDecoration(block, 0, SpirvDecoration.NonWritable);
+            var variable = _module.AddGlobalVariable(_module.TypePointer(storage, block), storage);
             _module.AddName(variable, name);
             _module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(variable, SpirvDecoration.Binding, bindingNumber);
@@ -967,6 +985,8 @@ public static partial class Gen5SpirvTranslator
             var layout = _request.Bindings;
             var value = layout.UsesPushData
                 ? _module.EntryWordLoad(_uintType, _pushConstantUintPointer, _pushData, UInt(0), UInt(layout.PushDataStartDword + dwordIndex))
+                : _shaderDataWords != 0
+                ? _module.EntryWordLoad(_uintType, _uniformUintPointer, _shaderData, UInt(0), UInt(dwordIndex >> 2), UInt(dwordIndex & 3))
                 : _module.EntryWordLoad(_uintType, _storageUintPointer, _shaderData, UInt(0), UInt(dwordIndex));
             return value != 0 ? value : LoadShaderDataDword(UInt(dwordIndex));
         }
@@ -975,6 +995,12 @@ public static partial class Gen5SpirvTranslator
         // dwords (UploadDwords, the 64 KiB GDS), so robustBufferAccess2 bounds them where the length does.
         private uint LoadBlockWord(uint block, uint dwordIndex)
         {
+            if (UniformWords(block) is > 0 and var words)
+            {
+                return !_module.TryGetConstantValue(dwordIndex, out var word) ? throw new InvalidOperationException("A uniform buffer is read at a run-time word.")
+                    : word < words ? Load(_uintType, BlockWordPointer(block, dwordIndex)) : UInt(0);
+            }
+
             if (_request.RobustBufferAccess2)
             {
                 return Load(_uintType, BlockWordPointer(block, RobustDwordIndex(dwordIndex)));
@@ -989,7 +1015,10 @@ public static partial class Gen5SpirvTranslator
         }
 
         private uint BlockWordPointer(uint block, uint dwordIndex) =>
-            _module.AddInstruction(SpirvOp.AccessChain, _storageUintPointer, block, UInt(0), dwordIndex);
+            UniformWords(block) != 0
+                ? _module.AddInstruction(SpirvOp.AccessChain, _uniformUintPointer, block, UInt(0),
+                    ShiftRightLogical(dwordIndex, UInt(2)), BitwiseAnd(dwordIndex, UInt(3)))
+                : _module.AddInstruction(SpirvOp.AccessChain, _storageUintPointer, block, UInt(0), dwordIndex);
 
         private uint IsBlockWordInRange(uint block, uint dwordIndex) =>
             _module.AddInstruction(
@@ -1006,9 +1035,9 @@ public static partial class Gen5SpirvTranslator
         {
             if (_stage is not (Gen5SpirvStage.Mesh or Gen5SpirvStage.Compute)) return;
             _storageLengthsFunction = _module.CurrentFunction;
-            if (_shaderData != 0)
+            if (_shaderData != 0 && _shaderDataWords == 0)
                 _shaderDataLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _shaderData, 0);
-            if (_flattenedTable != 0)
+            if (_flattenedTable != 0 && _flattenedTableWords == 0)
                 _flattenedTableLength = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _flattenedTable, 0);
         }
 

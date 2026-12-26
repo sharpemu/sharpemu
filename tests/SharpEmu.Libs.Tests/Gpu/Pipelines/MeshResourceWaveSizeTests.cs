@@ -49,13 +49,14 @@ public sealed class MeshResourceWaveSizeTests
                 },
             },
         };
-        var cursor = 0u;
+        var cursor = waveSize == 32 ? PushData.DwordCount : 0u;
         var userData = linked ? PipelineTestGuest.BufferDescriptor(table, 16, 1, 0) : [];
         _ = guest.Programs.GetOrCompile(guest.Source(address, ShaderStage.Mesh, userData, linked ? 8u : 0u),
             options, ref cursor, out _);
         var request = Assert.Single(guest.Compiler.Requests);
         Assert.Equal(waveSize, request.WaveSize);
         Assert.True(request.Bindings.UsesMeshDrawParameters);
+        if (waveSize == 32) Assert.Equal(!linked, request.Bindings.Find(DescriptorBindingKind.ShaderData)!.Uniform);
         Assert.Equal(linked ? 2 : 1, guest.Programs.Entries.Count());
         Assert.All(guest.Programs.Entries, entry => Assert.Equal(waveSize, entry.Plan.Graph.WaveSize));
         if (linked)

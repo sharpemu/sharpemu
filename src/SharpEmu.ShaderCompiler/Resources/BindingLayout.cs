@@ -55,7 +55,8 @@ public static class PushData
     public static uint TopFor(uint cursor, uint size) => CanFit(cursor, size) ? DwordCount - size : NoStart;
 }
 
-public sealed record DescriptorBinding(DescriptorBindingKind Kind, IReadOnlyList<uint> Resources);
+// Uniform: the host binds the words as a uniform buffer, which a driver can read as constants of the program.
+public sealed record DescriptorBinding(DescriptorBindingKind Kind, IReadOnlyList<uint> Resources, bool Uniform = false);
 
 // Which binding an image resource occupies: its class, numeric class and dimension.
 public static class ImageDescriptorBinding
@@ -714,6 +715,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public static uint CountCallTargets(Gen5ShaderProgram program) =>
         (uint)Gen5ShaderCallLinker.CallTargets(program).Length;
 
+    // The words every device takes in one uniform buffer (maxUniformBufferRange is at least 16 KiB).
+    public const uint UniformWordLimit = (16 << 10) / sizeof(uint);
+
     // Allocates one program's bindings: buffers, image groups (one element per mip for a
     // dynamic-mip storage image), samplers, shared buffers, push data or its fallback.
     public static BindingLayout Allocate(
@@ -734,6 +738,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesObjectId = false,
         bool usesLocalDataShareSpill = false,
         bool usesQuadCoverage = false,
+        bool uniformShaderData = false,
+        bool uniformFlattenedTable = false,
         bool usesMeshLocalDataPool = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
@@ -822,12 +828,12 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
 
         if (flattened && !usesTableBlock)
         {
-            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FlattenedResourceTable, []));
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FlattenedResourceTable, [], uniformFlattenedTable));
         }
 
         if (shaderDataDwords != 0 && pushStart == PushData.NoStart)
         {
-            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ShaderData, []));
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ShaderData, [], uniformShaderData && shaderDataDwords <= UniformWordLimit));
         }
 
         if (mipStatisticsCount != 0)
@@ -927,7 +933,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         HeapViewCount == other.HeapViewCount &&
         UserDataRegisters.SequenceEqual(other.UserDataRegisters) &&
         Descriptors.Count == other.Descriptors.Count &&
-        Descriptors.Zip(other.Descriptors).All(pair => pair.First.Kind == pair.Second.Kind && pair.First.Resources.SequenceEqual(pair.Second.Resources));
+        Descriptors.Zip(other.Descriptors).All(pair => pair.First.Kind == pair.Second.Kind && pair.First.Uniform == pair.Second.Uniform &&
+            pair.First.Resources.SequenceEqual(pair.Second.Resources));
 
     public override bool Equals(object? obj) => Equals(obj as BindingLayout);
 
@@ -970,7 +977,9 @@ public static class BindingLayoutValidator
             layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
             usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId, usesQuadCoverage: layout.UsesQuadCoverage,
             usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
-            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool);
+            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool,
+            uniformShaderData: layout.Find(DescriptorBindingKind.ShaderData) is { Uniform: true },
+            uniformFlattenedTable: layout.Find(DescriptorBindingKind.FlattenedResourceTable) is { Uniform: true });
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(
@@ -982,5 +991,5 @@ public static class BindingLayoutValidator
     private static string Describe(BindingLayout layout) =>
         $"push={layout.PushDataStartDword}{(layout.PushDataAtTop ? "(top)" : "")} base={layout.ShaderBaseDword} offsets={layout.MemoryOffsetDword}+{layout.MemoryOffsetCount} table={layout.UsesTableBlock} " +
         $"user=[{string.Join(",", layout.UserDataRegisters)}] " +
-        string.Join(" ", layout.Descriptors.Select(binding => $"{binding.Kind}:{string.Join(",", binding.Resources)}"));
+        string.Join(" ", layout.Descriptors.Select(binding => $"{binding.Kind}{(binding.Uniform ? "(uniform)" : "")}:{string.Join(",", binding.Resources)}"));
 }

@@ -36,7 +36,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private uint* ReserveDirectData(uint bytes, WriteDescriptorSet* write)
         {
-            var block = ReserveDirectTable(bytes, out var address, (uint)_presenter._minStorageBufferOffsetAlignment);
+            var block = ReserveDirectTable(bytes, out var address, (uint)(write->DescriptorType == DescriptorType.UniformBuffer
+                ? _deviceInfo.MinUniformBufferOffsetAlignment : _presenter._minStorageBufferOffsetAlignment));
             if (block != null) *write->PBufferInfo = new DescriptorBufferInfo(_directRing!.Handle, address - _directRing.DeviceAddress, bytes);
             return (uint*)block;
         }

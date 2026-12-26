@@ -2945,7 +2945,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             SType = StructureType.WriteDescriptorSet,
                             DstBinding = BindingLayout.NativeBindingIndex(shaderStage, binding.Kind),
-                            DescriptorType = DescriptorWriter.DescriptorType(binding.Kind),
+                            DescriptorType = DescriptorWriter.DescriptorType(binding),
                             DescriptorCount = DescriptorWriter.DescriptorCount(binding),
                         };
                         var bufferStart = bufferIndex;

@@ -208,6 +208,21 @@ public sealed class BindingLayoutTests
     }
 
     [Fact]
+    public void UniformTables_BelongToTheLayout()
+    {
+        var program = FlattenedReadReuseTests.RepeatedReadProgram(4);
+        var (plan, _, layout) = Prepare(program, userDataCount: 9, pushDataStartDword: PushData.DwordCount, uniformTables: true);
+        var (_, _, storage) = Prepare(program, userDataCount: 9, pushDataStartDword: PushData.DwordCount);
+        Assert.NotEqual(storage, layout);
+
+        // Data that some devices cannot bind as one uniform buffer stays in a storage buffer.
+        var large = BindingLayout.Allocate(plan.Info, layout.UserDataRegisters, false, true, false, PushData.DwordCount,
+            callArgumentCount: BindingLayout.UniformWordLimit / 2, uniformShaderData: true, uniformFlattenedTable: true);
+        Assert.True(large.ShaderDataDwordCount > BindingLayout.UniformWordLimit);
+        Assert.False(large.Find(DescriptorBindingKind.ShaderData)!.Uniform);
+    }
+
+    [Fact]
     public void ImageBindingAbi()
     {
         Assert.Equal(50u, BindingLayout.ImageBindingCount);

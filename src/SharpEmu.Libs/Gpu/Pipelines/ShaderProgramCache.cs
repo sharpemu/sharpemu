@@ -2909,8 +2909,12 @@ internal sealed partial class ShaderProgramCache
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
         bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
-        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesQuadCoverage = false, bool usesMeshLocalDataPool = false) =>
-        BindingLayout.Allocate(
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesQuadCoverage = false, bool usesMeshLocalDataPool = false)
+    {
+        // On large or linked programs the driver can lower uniform reads to more loads than storage reads.
+        var uniformTables = plan.Stage is ShaderStage.Compute or ShaderStage.Mesh &&
+            program.Instructions.Count <= 4096 && !Gen5ShaderCallLinker.IsLinked(program);
+        return BindingLayout.Allocate(
             resources.Info,
             BindingLayout.CollectUserDataRegisters(program, userDataBase, userDataCount, plan.Graph.ExcludedUserDataRegisters),
             BindingLayout.UsesGlobalDataShare(program),
@@ -2924,7 +2928,12 @@ internal sealed partial class ShaderProgramCache
             pushDataAtTop: pushDataAtTop,
             usesBufferLengths: usesBufferLengths,
             usesTessellationData: usesTessellationData, tableBlock: tableBlocks, usesObjectId: usesObjectId,
-            usesLocalDataShareSpill: usesLocalDataShareSpill, usesQuadCoverage: usesQuadCoverage, usesMeshLocalDataPool: usesMeshLocalDataPool);
+            usesLocalDataShareSpill: usesLocalDataShareSpill, usesQuadCoverage: usesQuadCoverage,
+            usesMeshLocalDataPool: usesMeshLocalDataPool,
+            uniformShaderData: uniformTables,
+            uniformFlattenedTable: uniformTables && plan.FlattenedTableReservedCount <= BindingLayout.UniformWordLimit &&
+                ShaderCompileRequest.NamesFlattenedWords(plan, resources));
+    }
 
     // A compute program whose LDS does not fit the device's shared memory, beside the wave exchange words the translator adds
     // there, keeps it in device memory (LocalDataShareSpill). A merged hull program keeps its LDS ring path.

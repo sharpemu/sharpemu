@@ -74,6 +74,9 @@ public static class DescriptorWriter
         };
     }
 
+    public static DescriptorType DescriptorType(DescriptorBinding binding) =>
+        binding.Uniform ? Silk.NET.Vulkan.DescriptorType.UniformBuffer : DescriptorType(binding.Kind);
+
     public static uint DescriptorCount(DescriptorBinding binding) => binding.Resources.Count == 0 ? 1u : (uint)binding.Resources.Count;
 
     public static ShaderStageFlags ShaderStageFlag(ShaderStage stage) => stage switch

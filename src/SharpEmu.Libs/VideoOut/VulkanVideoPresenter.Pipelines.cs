@@ -1384,7 +1384,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 bindings.Add(new DescriptorSetLayoutBinding
                 {
                     Binding = BindingLayout.NativeBindingIndex(stage, binding.Kind),
-                    DescriptorType = DescriptorWriter.DescriptorType(binding.Kind),
+                    DescriptorType = DescriptorWriter.DescriptorType(binding),
                     DescriptorCount = DescriptorWriter.DescriptorCount(binding),
                     StageFlags = DescriptorWriter.ShaderStageFlag(stage),
                 });

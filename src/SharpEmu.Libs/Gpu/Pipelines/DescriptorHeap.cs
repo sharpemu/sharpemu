@@ -8,7 +8,8 @@ using Silk.NET.Vulkan;
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
 // The descriptors one set of a layout takes from a pool, per pool size.
-public readonly record struct DescriptorSetDemand(uint StorageBuffers = 0, uint SampledImages = 0, uint StorageImages = 0, uint Samplers = 0)
+public readonly record struct DescriptorSetDemand(uint StorageBuffers = 0, uint SampledImages = 0, uint StorageImages = 0, uint Samplers = 0,
+    uint UniformBuffers = 0)
 {
     public static DescriptorSetDemand Of(DescriptorType type, uint count) => type switch
     {
@@ -16,20 +17,24 @@ public readonly record struct DescriptorSetDemand(uint StorageBuffers = 0, uint 
         DescriptorType.SampledImage => new DescriptorSetDemand(SampledImages: count),
         DescriptorType.StorageImage => new DescriptorSetDemand(StorageImages: count),
         DescriptorType.Sampler => new DescriptorSetDemand(Samplers: count),
+        DescriptorType.UniformBuffer => new DescriptorSetDemand(UniformBuffers: count),
         _ => throw new ArgumentOutOfRangeException(nameof(type), type, "The descriptor type has no pool size."),
     };
 
     public DescriptorSetDemand Add(in DescriptorSetDemand other) => new(
-        StorageBuffers + other.StorageBuffers, SampledImages + other.SampledImages, StorageImages + other.StorageImages, Samplers + other.Samplers);
+        StorageBuffers + other.StorageBuffers, SampledImages + other.SampledImages, StorageImages + other.StorageImages, Samplers + other.Samplers,
+        UniformBuffers + other.UniformBuffers);
 
-    public DescriptorSetDemand Scale(uint sets) => new(StorageBuffers * sets, SampledImages * sets, StorageImages * sets, Samplers * sets);
+    public DescriptorSetDemand Scale(uint sets) => new(StorageBuffers * sets, SampledImages * sets, StorageImages * sets, Samplers * sets,
+        UniformBuffers * sets);
 
     public bool Fits(in DescriptorSetDemand remaining) =>
         StorageBuffers <= remaining.StorageBuffers && SampledImages <= remaining.SampledImages &&
-        StorageImages <= remaining.StorageImages && Samplers <= remaining.Samplers;
+        StorageImages <= remaining.StorageImages && Samplers <= remaining.Samplers && UniformBuffers <= remaining.UniformBuffers;
 
     public DescriptorSetDemand Subtract(in DescriptorSetDemand taken) => new(
-        StorageBuffers - taken.StorageBuffers, SampledImages - taken.SampledImages, StorageImages - taken.StorageImages, Samplers - taken.Samplers);
+        StorageBuffers - taken.StorageBuffers, SampledImages - taken.SampledImages, StorageImages - taken.StorageImages, Samplers - taken.Samplers,
+        UniformBuffers - taken.UniformBuffers);
 }
 
 // Descriptor sets in batches per layout from one pool; a full pool retires with the current tick.
@@ -48,7 +53,7 @@ public sealed unsafe class DescriptorHeap : IDisposable
 
     private readonly GpuDeviceInfo _device;
     private readonly SubmissionScheduler _scheduler;
-    internal static readonly DescriptorSetDemand PoolCapacity = new(8192, 8192, 1024, 1024);
+    internal static readonly DescriptorSetDemand PoolCapacity = new(8192, 8192, 1024, 1024, 2 * SetsPerPool);
 
     private readonly Queue<(DescriptorPool Pool, ulong Tick)> _pendingPools = new();
     private readonly Dictionary<ulong, SetBatchState> _sets = new();
@@ -223,12 +228,14 @@ public sealed unsafe class DescriptorHeap : IDisposable
             new(DescriptorType.SampledImage, capacity.SampledImages),
             new(DescriptorType.StorageImage, capacity.StorageImages),
             new(DescriptorType.Sampler, capacity.Samplers),
+            new(DescriptorType.UniformBuffer, capacity.UniformBuffers),
         };
         var create = new DescriptorPoolCreateInfo
         {
             SType = StructureType.DescriptorPoolCreateInfo,
             MaxSets = sets,
-            PoolSizeCount = 4,
+            // A size of zero descriptors is not valid.
+            PoolSizeCount = capacity.UniformBuffers == 0 ? 4u : 5u,
             PPoolSizes = poolSizes,
         };
         var result = device.Vk.CreateDescriptorPool(device.Device, &create, null, out var pool);

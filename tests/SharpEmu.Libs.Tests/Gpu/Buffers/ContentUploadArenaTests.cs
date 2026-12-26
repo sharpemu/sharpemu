@@ -26,6 +26,7 @@ public sealed class ContentUploadArenaTests : IClassFixture<HeadlessVulkanFixtur
         worker.Run(() =>
         {
             using var arena = new ContentUploadArena(_vulkan.DeviceInfo, worker.Scheduler);
+            Assert.True(arena.TryUploadAddress([0], 16, out _));
             var first = Pattern(256, 1);
             Assert.True(arena.TryUpload(first, 16, out var firstBuffer, out var firstOffset));
             Assert.True(arena.TryUpload(Pattern(256, 1), 16, out var hitBuffer, out var hitOffset));
@@ -36,6 +37,8 @@ public sealed class ContentUploadArenaTests : IClassFixture<HeadlessVulkanFixtur
             Assert.Equal(firstBuffer.Handle, otherBuffer.Handle);
             Assert.NotEqual(firstOffset, otherOffset);
             Assert.Equal(0UL, otherOffset % 16);
+            Assert.True(arena.TryUpload(first, 256, out _, out var aligned));
+            Assert.Equal(0UL, aligned % 256);
             Assert.Contains("hits=", ContentUploadArena.TakeReport(), StringComparison.Ordinal);
         });
     }
@@ -114,6 +117,8 @@ public sealed class ContentUploadArenaTests : IClassFixture<HeadlessVulkanFixtur
             Assert.Equal(firstBuffer, again);
             Assert.Equal(!compact, nextHash == hashOffset);
             Assert.Equal(!compact, nextIdentity == identityOffset);
+            Assert.True(arena.TryUpload(words, 256, out _, out var aligned));
+            Assert.Equal(0UL, aligned % 256);
         });
     }
 

@@ -393,8 +393,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.True(ResourceMaterializer.Materialize(plan, Inputs(user), ref snapshot, ref specialization));
             var resources = ResourceMaterializer.ApplyTo(plan, specialization);
             var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(decoded, userDataBase, (uint)user.Length, plan.Graph.ExcludedUserDataRegisters),
-                false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), stage == ShaderStage.Mesh ? 16u : 0,
-                usesMeshDrawParameters: stage == ShaderStage.Mesh);
+                false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), stage == ShaderStage.Mesh ? (task ? PushData.DwordCount : 16u) : 0,
+                usesMeshDrawParameters: stage == ShaderStage.Mesh, uniformShaderData: stage == ShaderStage.Mesh,
+                uniformFlattenedTable: stage == ShaderStage.Mesh && ShaderCompileRequest.NamesFlattenedWords(plan, resources));
             var request = stage == ShaderStage.Mesh
                 ? new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32, LocalSizeX = 32, Mesh = new MeshShaderConfiguration(6, 2, 0, 2, 6, 0, false, 32, TaskLaunched: task) }
                 : stage == ShaderStage.Vertex ? new ShaderCompileRequest(plan, resources, layout)

@@ -446,6 +446,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // sealed set, so the new descriptor can replace its entry there.
             var tableBinding = 0u;
             var tableEntry = -1;
+            DescriptorBinding? tableDescriptor = null;
             DescriptorShadow? tableShadow = null;
             if (replaceTable)
             {
@@ -460,6 +461,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return DispatchHostMiss(13);
                 }
 
+                tableDescriptor = table;
                 tableBinding = BindingLayout.NativeBindingIndex(StageOf(tableProgram), DescriptorBindingKind.FlattenedResourceTable);
                 if (SyncNativeShadow(BeginBatchedGuestStateCommands()))
                 {
@@ -489,9 +491,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            if (replaceTable)
+            if (tableDescriptor is not null)
             {
-                PushTableBinding(in stage, tableBinding, tableShadow, tableEntry);
+                PushTableBinding(in stage, tableBinding, DescriptorWriter.DescriptorType(tableDescriptor), tableShadow, tableEntry);
             }
 
             if (!_dispatchHasPush)
@@ -506,7 +508,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Uploads the table as the full path does and pushes only its descriptor; the other pushed descriptors of the sealed
         // dispatch stay bound. The shadow's entry takes the new descriptor, so the next full commit compares against it.
-        private void PushTableBinding(in ShaderStageResources stage, uint binding, DescriptorShadow? shadow, int entry)
+        private void PushTableBinding(in ShaderStageResources stage, uint binding, DescriptorType type, DescriptorShadow? shadow, int entry)
         {
             var view = UploadDwords(stage.Resources.FlattenedResourceTable, "flattened resource table", stage.Program!, byIdentity: true);
             var info = new DescriptorBufferInfo { Buffer = view.Buffer, Offset = view.Offset, Range = view.Range };
@@ -514,7 +516,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SType = StructureType.WriteDescriptorSet,
                 DstBinding = binding,
-                DescriptorType = DescriptorWriter.DescriptorType(DescriptorBindingKind.FlattenedResourceTable),
+                DescriptorType = type,
                 DescriptorCount = 1,
                 PBufferInfo = &info,
             };

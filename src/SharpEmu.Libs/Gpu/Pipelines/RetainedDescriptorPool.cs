@@ -34,7 +34,7 @@ internal sealed class RetainedDescriptorPool(DescriptorPool pool)
     internal static unsafe bool CoversLayout(in DescriptorSetDemand demand, ReadOnlySpan<WriteDescriptorSet> writes)
     {
         ulong bindings = 0;
-        uint buffers = 0, sampled = 0, storage = 0, samplers = 0;
+        uint buffers = 0, sampled = 0, storage = 0, samplers = 0, uniforms = 0;
         foreach (ref readonly var write in writes)
         {
             if (write.DstBinding >= 64 || write.DstArrayElement != 0 || write.PNext != null || write.PTexelBufferView != null)
@@ -48,10 +48,11 @@ internal sealed class RetainedDescriptorPool(DescriptorPool pool)
                 case DescriptorType.SampledImage: sampled += write.DescriptorCount; break;
                 case DescriptorType.StorageImage: storage += write.DescriptorCount; break;
                 case DescriptorType.Sampler: samplers += write.DescriptorCount; break;
+                case DescriptorType.UniformBuffer: uniforms += write.DescriptorCount; break;
                 default: return false;
             }
         }
-        return new DescriptorSetDemand(buffers, sampled, storage, samplers) == demand;
+        return new DescriptorSetDemand(buffers, sampled, storage, samplers, uniforms) == demand;
     }
 
     internal bool TryCommit(GpuDeviceInfo device, ulong pipeline, DescriptorSetLayout layout, in DescriptorSetDemand demand,
