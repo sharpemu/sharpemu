@@ -32,12 +32,13 @@ internal static partial class GuestRedZonePatcher
         public void Report(int done)
         {
             var now = System.Diagnostics.Stopwatch.GetTimestamp();
-            if (System.Diagnostics.Stopwatch.GetElapsedTime(_lastReport, now) < ProgressInterval)
+            var last = Volatile.Read(ref _lastReport);
+            if (System.Diagnostics.Stopwatch.GetElapsedTime(last, now) < ProgressInterval ||
+                Interlocked.CompareExchange(ref _lastReport, now, last) != last)
             {
                 return;
             }
 
-            _lastReport = now;
             Console.Error.WriteLine(
                 $"[LOADER] {hostName} red-zone {phase}: {done}/{total} ({(total == 0 ? 100 : done * 100L / total)}%) " +
                 $"after {System.Diagnostics.Stopwatch.GetElapsedTime(_started, now).TotalSeconds:F0} s");
@@ -263,18 +264,13 @@ internal static partial class GuestRedZonePatcher
         trapSites = [];
         var trapped = trapSites;
         var scannedFunctions = 0;
-        var functionCount = 0;
-        var redZoneFunctionCount = 0;
-        var instructionCount = 0;
         var unrelocatableSites = 0;
         var refusalCounts = new int[6];
         var shaInstructionCount = 0;
         var sse4aCandidates = 0;
         var cacheLineCandidates = 0;
-        var tscCandidates = 0;
         var tscInstructionCount = 0;
-        var branchTargets = new HashSet<ulong>();
-        var candidateFunctions = new List<(List<DecodedInstruction> Instructions, bool UsesRedZone, bool CanBorrowFollowingInstructions)>();
+        var scans = new List<FunctionScan>();
 
         foreach (var header in programHeaders)
         {
@@ -305,61 +301,64 @@ internal static partial class GuestRedZonePatcher
             }
 
             segmentFunctions = AddDirectCallTargets(segmentBytes, segmentStart, segmentEnd, segmentFunctions);
-            for (var functionIndex = 0; functionIndex < segmentFunctions.Length; functionIndex++)
+            Parallel.For(0, segmentFunctions.Length, static () => new FunctionScan(), (functionIndex, _, scan) =>
             {
-                progress?.Report(scannedFunctions++);
+                progress?.Report(Interlocked.Increment(ref scannedFunctions));
                 var functionStart = segmentFunctions[functionIndex];
                 var functionEnd = functionIndex + 1 < segmentFunctions.Length
                     ? segmentFunctions[functionIndex + 1]
                     : segmentEnd;
                 if (functionEnd <= functionStart || functionEnd - functionStart > int.MaxValue)
                 {
-                    continue;
+                    return scan;
                 }
 
-                var decoded = DecodeFunction(segmentBytes, segmentStart, functionStart, functionEnd);
+                var decoded = DecodeFunction(segmentBytes, segmentStart, functionStart, functionEnd, scan.Decoded);
                 if (decoded.Count == 0)
                 {
-                    continue;
+                    return scan;
                 }
 
-                functionCount++;
-                instructionCount += decoded.Count;
-                CollectBranchTargets(decoded, branchTargets);
+                scan.Functions++;
+                scan.Instructions += decoded.Count;
+                CollectBranchTargets(decoded, scan.BranchTargets);
                 var usesRedZone = protectRedZone &&
                     (decoded.Any(static entry => UsesRedZone(entry.Instruction)) ||
                      (decoded.Any(static entry => entry.Instruction.MemoryBase == Register.RBP &&
                          unchecked((long)entry.Instruction.MemoryDisplacement64) < 0) &&
                       GuestStackFrameAnalysis.UsesFrameRedZone(decoded.Select(static entry => entry.Instruction).ToArray())));
-                var tscReads = RdtscRewrite.IsRequired
-                    ? decoded.Count(static entry => RdtscRewrite.CanRewrite(entry.Instruction))
-                    : 0;
-                tscCandidates += tscReads;
-                var rewritesHere = ShaInstructionRewrite.IsRequired || Sse4aRewrite.IsRequired || CacheLineRewrite.IsRequired || tscReads != 0;
-                if (!usesRedZone && !rewritesHere)
+                if (RdtscRewrite.IsRequired)
                 {
-                    continue;
+                    scan.TscReads += decoded.Count(static entry => RdtscRewrite.CanRewrite(entry.Instruction));
                 }
 
-                if (usesRedZone)
+                if (usesRedZone || (rewriteInstructions && decoded.Any(static entry => CanRewriteInstruction(entry.Instruction))))
                 {
-                    redZoneFunctionCount++;
+                    scan.Candidates.Add((functionStart, functionEnd, [.. decoded], usesRedZone));
                 }
-                var canBorrowFollowingInstructions = TryCollectJumpTableTargets(
-                    memory,
-                    programHeaders,
-                    imageBase,
-                    decoded,
-                    functionStart,
-                    functionEnd,
-                    branchTargets);
-                candidateFunctions.Add((decoded, usesRedZone, canBorrowFollowingInstructions));
-            }
+
+                return scan;
+            }, scan => { lock (scans) scans.Add(scan); });
         }
 
-        // Collect incoming branches from all functions and segments before replacing bytes.
-        foreach (var (decoded, usesRedZone, canBorrowFollowingInstructions) in candidateFunctions)
+        // Collect incoming branches from all functions and segments before replacing bytes. Only those into a candidate matter.
+        var candidates = scans.SelectMany(static scan => scan.Candidates).OrderBy(static candidate => candidate.Start).ToArray();
+        var candidateStarts = Array.ConvertAll(candidates, static candidate => candidate.Start);
+        var branchTargets = scans.AsParallel().SelectMany(static scan => scan.BranchTargets).Where(target =>
         {
+            var index = Array.BinarySearch(candidateStarts, target);
+            return index >= 0 || (index != -1 && target < candidates[~index - 1].End);
+        }).ToHashSet();
+        foreach (var (functionStart, functionEnd, decoded, usesRedZone) in candidates)
+        {
+            var canBorrowFollowingInstructions = TryCollectJumpTableTargets(
+                memory,
+                programHeaders,
+                imageBase,
+                decoded,
+                functionStart,
+                functionEnd,
+                branchTargets);
             sse4aCandidates += decoded.Count(static entry =>
                 Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(entry.Instruction));
             cacheLineCandidates += decoded.Count(static entry =>
@@ -423,9 +422,9 @@ internal static partial class GuestRedZonePatcher
         RemoveTrapsInsideSpans(trapped, sites);
         result = new PatchResult
         {
-            Functions = functionCount,
-            RedZoneFunctions = redZoneFunctionCount,
-            Instructions = instructionCount,
+            Functions = scans.Sum(static scan => scan.Functions),
+            RedZoneFunctions = candidates.Count(static candidate => candidate.UsesRedZone),
+            Instructions = scans.Sum(static scan => scan.Instructions),
             CandidateSites = sites.Count,
             UnrelocatableSites = unrelocatableSites,
             ControlFlowRefusals = refusalCounts[(int)SpanRefusal.ControlFlow],
@@ -436,10 +435,19 @@ internal static partial class GuestRedZonePatcher
             ShaInstructionCount = shaInstructionCount,
             Sse4aCandidates = sse4aCandidates,
             CacheLineCandidates = cacheLineCandidates,
-            TscCandidates = tscCandidates,
+            TscCandidates = scans.Sum(static scan => scan.TscReads),
             TscInstructionCount = tscInstructionCount,
         };
         return sites;
+    }
+
+    // What a thread finds in the functions that it scans: those that may get patches, and where the branches of all of them lead.
+    private sealed class FunctionScan
+    {
+        public readonly List<DecodedInstruction> Decoded = [];
+        public int Functions, Instructions, TscReads;
+        public readonly List<(ulong Start, ulong End, List<DecodedInstruction> Instructions, bool UsesRedZone)> Candidates = [];
+        public readonly List<ulong> BranchTargets = [];
     }
 
     // .eh_frame_hdr lists only the functions that have unwind entries, so the span between two entries can hold many
@@ -448,7 +456,7 @@ internal static partial class GuestRedZonePatcher
     private static ulong[] AddDirectCallTargets(byte[] segmentBytes, ulong segmentStart, ulong segmentEnd, ulong[] functionStarts)
     {
         var starts = new HashSet<ulong>(functionStarts);
-        for (var index = 0; index < functionStarts.Length; index++)
+        Parallel.For(0, functionStarts.Length, static () => new HashSet<ulong>(), (index, _, found) =>
         {
             var start = functionStarts[index];
             var end = index + 1 < functionStarts.Length ? functionStarts[index + 1] : segmentEnd;
@@ -467,10 +475,12 @@ internal static partial class GuestRedZonePatcher
                     instruction.Op0Kind == OpKind.NearBranch64 &&
                     instruction.NearBranch64 >= segmentStart && instruction.NearBranch64 < segmentEnd)
                 {
-                    starts.Add(instruction.NearBranch64);
+                    found.Add(instruction.NearBranch64);
                 }
             }
-        }
+
+            return found;
+        }, found => { lock (starts) starts.UnionWith(found); });
 
         return starts.Count == functionStarts.Length ? functionStarts : starts.Order().ToArray();
     }
@@ -479,14 +489,15 @@ internal static partial class GuestRedZonePatcher
         byte[] segmentBytes,
         ulong segmentStart,
         ulong functionStart,
-        ulong functionEnd)
+        ulong functionEnd,
+        List<DecodedInstruction>? decoded = null)
     {
         var offset = checked((int)(functionStart - segmentStart));
         var length = checked((int)(functionEnd - functionStart));
         var reader = new ArraySliceCodeReader(segmentBytes, offset, length);
         var decoder = Decoder.Create(64, reader, DecoderOptions.None);
         decoder.IP = functionStart;
-        var decoded = new List<DecodedInstruction>();
+        (decoded ??= []).Clear();
         while (decoder.IP < functionEnd && reader.CanRead)
         {
             decoder.Decode(out var instruction);
@@ -501,7 +512,7 @@ internal static partial class GuestRedZonePatcher
         return decoded;
     }
 
-    private static void CollectBranchTargets(IReadOnlyList<DecodedInstruction> instructions, HashSet<ulong> targets)
+    private static void CollectBranchTargets(IReadOnlyList<DecodedInstruction> instructions, ICollection<ulong> targets)
     {
         foreach (var decoded in instructions)
         {

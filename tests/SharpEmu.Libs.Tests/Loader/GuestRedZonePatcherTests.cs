@@ -50,40 +50,49 @@ public sealed class GuestRedZonePatcherTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void GroupingPreservesIncomingBranchFromAnotherFunction(bool separateSegment)
+    [InlineData(false, 1)]
+    [InlineData(true, 1)]
+    [InlineData(false, 1000)]
+    public void GroupingPreservesIncomingBranchFromAnotherFunction(bool separateSegment, int count)
     {
         if (!OperatingSystem.IsWindows() ||
             RuntimeInformation.ProcessArchitecture != Architecture.X64) return;
         using var memory = new PhysicalVirtualMemory();
-        var imageBase = memory.AllocateAt(0, 0x10000);
+        var jumps = 0x40UL * (ulong)count;
+        const ulong Table = 0x20000;
+        var imageBase = memory.AllocateAt(0, 0x30000);
         byte[] function = [0x48, 0x89, 0x44, 0x24, 0xF8,
             0x8B, 0x81, 0, 1, 0, 0, 0xB8, 0x2A, 0, 0, 0, 0xC3];
-        Assert.True(memory.TryWrite(imageBase, function));
         var jump = new byte[5];
-        Assert.True(GuestRedZonePatcher.TryWriteRelativeJump(jump, imageBase + 0x40, imageBase + 11));
-        Assert.True(memory.TryWrite(imageBase + 0x40, jump));
-        var header = new byte[48];
+        Assert.True(GuestRedZonePatcher.TryWriteRelativeJump(jump, imageBase + jumps, imageBase + 11));
+        var header = new byte[16 + 32 * count];
         header[0] = 1;
         header[2] = 3;
-        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(12), 2);
-        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16), imageBase);
-        BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(32), imageBase + 0x40);
-        Assert.True(memory.TryWrite(imageBase + 0x8000, header));
+        BinaryPrimitives.WriteInt32LittleEndian(header.AsSpan(12), 2 * count);
+        for (var index = 0; index < 2 * count; index++)
+        {
+            var start = imageBase + 0x40UL * (ulong)index;
+            Assert.True(memory.TryWrite(start, index < count ? function : jump));
+            BinaryPrimitives.WriteUInt64LittleEndian(header.AsSpan(16 + 16 * index), start);
+        }
+
+        Assert.True(memory.TryWrite(imageBase + Table, header));
         var headers = new List<ProgramHeader>
         {
             CreateProgramHeader(ProgramHeaderType.Load, ProgramHeaderFlags.Read | ProgramHeaderFlags.Execute,
-                0, separateSegment ? (ulong)function.Length : 0x45),
-            CreateProgramHeader(ProgramHeaderType.GnuEhFrame, ProgramHeaderFlags.Read, 0x8000, 48),
+                0, separateSegment ? (ulong)function.Length : 2 * jumps - 0x40 + 5),
+            CreateProgramHeader(ProgramHeaderType.GnuEhFrame, ProgramHeaderFlags.Read, Table, (ulong)header.Length),
         };
         if (separateSegment)
-            headers.Add(CreateProgramHeader(ProgramHeaderType.Load, ProgramHeaderFlags.Read | ProgramHeaderFlags.Execute, 0x40, 5));
-        var result = GuestRedZonePatcher.Patch(memory, memory, headers, imageBase, 0x10000);
-        Assert.Equal(0, result.FailedSites);
+            headers.Add(CreateProgramHeader(ProgramHeaderType.Load, ProgramHeaderFlags.Read | ProgramHeaderFlags.Execute, jumps, 5));
+        var result = GuestRedZonePatcher.Patch(memory, memory, headers, imageBase, 0x30000);
+        Assert.Equal((2 * count, 0), (result.Functions, result.FailedSites));
         Span<byte> target = stackalloc byte[1];
-        Assert.True(memory.TryRead(imageBase + 11, target));
-        Assert.Equal(0xB8, target[0]);
+        for (var index = 0; index < count; index++)
+        {
+            Assert.True(memory.TryRead(imageBase + 0x40UL * (ulong)index + 11, target));
+            Assert.Equal(0xB8, target[0]);
+        }
     }
 
     [Theory]
