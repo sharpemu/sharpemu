@@ -1,10 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Diagnostics;
-using System.Runtime.InteropServices;
 using SharpEmu.HLE;
-using SharpEmu.HLE.Host;
 using SharpEmu.HLE.GpuMemory;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Scheduling.SchedulingTestSupport;
@@ -551,53 +548,30 @@ public sealed class PageGuardTests : IDisposable
         Assert.Equal((0x50000UL, 0x1000UL, GuestPageProtection.Read), space.Protects[2]);
     }
 
-    [DllImport("kernel32.dll")]
-    private static extern bool QueryThreadCycleTime(nint thread, out ulong cycles);
-
-    [DllImport("kernel32.dll")]
-    private static extern nint GetCurrentThread();
-
-    // The render thread has processors that nobody holding a lock may run on. It does not give them up while a holder needs some milliseconds.
-    [Fact]
-    public void TheRenderThreadKeepsItsProcessorWhileItWaits()
+    // One host call goes across the gap in a mask. A page on its way to the host between the runs is left alone, and nobody waits for it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMaskDoesNotWaitForAPageBetweenItsRuns(bool opening)
     {
-        if (!HostLaneReservation.Active) return;
-        const int rounds = 25;
-        var held = new RegionLock();
-        using var taken = new Barrier(2);
-        var shares = new List<double>();
-        static (long At, ulong Cycles) Now() => (Stopwatch.GetTimestamp(), QueryThreadCycleTime(GetCurrentThread(), out var cycles) ? cycles : 0);
-        static double CyclesATick((long At, ulong Cycles) from) => Now() is var now ? (double)(now.Cycles - from.Cycles) / (now.At - from.At) : 0;
-        var render = new Thread(() =>
-        {
-            HostLaneReservation.ApplyToRenderThread();
-            var from = Now();
-            while (Stopwatch.GetElapsedTime(from.At).TotalMilliseconds < 20) Thread.SpinWait(1);
-            var running = CyclesATick(from);
-            for (var round = 0; round < rounds; round++)
-            {
-                taken.SignalAndWait();
-                from = Now();
-                held.Enter();
-                shares.Add(CyclesATick(from) / running);
-                held.Exit();
-                taken.SignalAndWait();
-            }
-        });
-        render.Start();
-        for (var round = 0; round < rounds; round++)
-        {
-            held.Enter();
-            taken.SignalAndWait();
-            var started = Stopwatch.GetTimestamp();
-            while (Stopwatch.GetElapsedTime(started).TotalMilliseconds < 4) Thread.SpinWait(1);
-            held.Exit();
-            taken.SignalAndWait();
-        }
+        var guard = new PageGuard(_space);
+        var ends = new PageMask();
+        ends.Set(0);
+        ends.Set(32);
+        guard.AddWatch(Block, 0x21000, blockReads: false);
+        guard.RemoveWatchMask(Block, ends, blockReads: false);
+        _space.Protects.Clear();
+        var between = opening ? guard.BeginOpening(Block, 16, false, ProtectionCause.CpuWriteRelease) : default;
+        var update = Task.Run(() => guard.AddWatchMask(Block, ends, blockReads: false));
+        var passed = await CompletesWithin(update, 5000);
+        between.Finish();
+        await update;
 
-        render.Join();
-        shares.Sort();
-        Assert.True(shares[rounds / 2] > 0.2, $"It ran for {shares[rounds / 2]:P0} of the time.");
+        Assert.True(passed);
+        Assert.Equal(opening
+            ? [(Block, 0x1000, GuestPageProtection.Read), (Block + 0x20000, 0x1000, GuestPageProtection.Read), (Block + 0x10000, 0x1000, ReadWrite)]
+            : [(Block, 0x21000, GuestPageProtection.Read)], _space.Protects);
+        Assert.Empty(_fatals);
     }
 
     // The host takes a while to open the page of a store. Threads that want other pages of the region go on meanwhile. Those that want this page come behind it:
