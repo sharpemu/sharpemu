@@ -1573,6 +1573,10 @@ public sealed unsafe class BindlessHeapDeviceTests
                     .CreateDelegate<HeapViewWriter>(presenter.Instance);
                 var feedback = PresenterUnderTest.PresenterType.GetMethod("ResolveMarkedRecords", PresenterUnderTest.InstanceMembers)!
                     .CreateDelegate<HeapFeedbackReader>(presenter.Instance);
+                // The marked group starting at row 32 contains a rejected mip range.
+                var invalid = RegisterWords.Texture(original, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4, baseLevel: 1, maxMip: 1);
+                harness.Write(table + 32 * 32, MemoryMarshal.AsBytes(invalid.AsSpan()).ToArray());
+
                 // Past the records of a small view, which is resolved whole.
                 var heap = new BindlessHeapDescriptor(false, table, 1025, 32);
                 Span<uint> view = stackalloc uint[2];

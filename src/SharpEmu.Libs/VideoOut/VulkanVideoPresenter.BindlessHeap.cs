@@ -39,7 +39,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
     // Heap record resolutions per report window ([PERF][SLICES] heap=): elements shaders marked for the first time, records that
     // resolved to a view, and why the others read null (texture memory unmapped, T# rejected, no valid range, no view of
-    // the slot's class, a format the slot cannot hold). Unresolved records are looked at again on each revalidation.
+    // the slot's class, a format the slot cannot hold). Unmapped textures can become available on revalidation.
     internal static readonly SharpEmu.HLE.Diagnostics.ThreadCounter HeapMarked = new(), HeapResolved = new(), HeapUnbacked = new(), HeapRejected = new(),
         HeapInvalid = new(), HeapViewMismatch = new(), HeapUnsupported = new(), HeapWritten = new(), HeapWrittenDeferred = new();
 
@@ -236,7 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public ResourceSlotIdentifier ImageIdentifier;
             public ImageRequest Request;
             public bool Resolved;
-            // The numeric class of the view a resolved image entry holds.
+            // A supported record may still be waiting for its texture to be mapped.
             public ImageNumericClass NumericClass;
             // Made for a record the guest wrote, not for a shader's mark: dropped when the record no longer resolves.
             public bool Written;
@@ -1678,21 +1678,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 words = extended;
             }
 
-            // A T# that had no image when it was last looked at (its texture was not mapped) is looked at again.
-            if (words.SequenceEqual(entry.Words) &&
-                (entry.Resolved || entry.Slot >= BindlessHeap.ImageKinds.Length ||
-                 HeapRecordClass(entry, words) == ImageNumericClass.Unsupported))
+            if (!words.SequenceEqual(entry.Words))
+            {
+                entry.Words = words.ToArray();
+            }
+            else if (entry.Resolved || entry.NumericClass == ImageNumericClass.Unsupported)
             {
                 return false;
             }
 
-            entry.Words = words.ToArray();
             ResolveHeapEntry(entry);
-            if (entry.Written && !entry.Resolved)
-            {
-                RemoveWrittenEntry(entry);
-            }
-
             return true;
         }
 
@@ -1743,7 +1738,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (entry.Image is not { } image)
                 {
-                    if (!entry.Resolved) RevalidateHeapEntry(entry, entry.Words);
+                    if (entry.NumericClass != ImageNumericClass.Unsupported) ResolveHeapEntry(entry);
                 }
                 else if ((entry.Index + collection) % turns == 0)
                 {
@@ -1854,10 +1849,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 ImageView view = default;
                 var generation = 0;
-                var numericClass = HeapRecordClass(entry, entry.Words);
-                if (numericClass != ImageNumericClass.Unsupported)
+                entry.NumericClass = HeapRecordClass(entry, entry.Words);
+                if (entry.NumericClass != ImageNumericClass.Unsupported)
                 {
-                    view = AcquireHeapImage(entry, numericClass);
+                    view = AcquireHeapImage(entry);
                     generation = entry.Image?.BackingGeneration ?? 0;
                     if (view.Handle != 0) HeapResolved.Increment();
                 }
@@ -1922,7 +1917,7 @@ internal static unsafe partial class VulkanVideoPresenter
             format is Format.D16Unorm or Format.D32Sfloat or Format.D24UnormS8Uint or Format.D32SfloatS8Uint or Format.D16UnormS8Uint;
 
         // Finds the record's image the way a draw finds a texture, and leaves it in the general layout the heap reads.
-        private ImageView AcquireHeapImage(HeapEntry entry, ImageNumericClass numericClass)
+        private ImageView AcquireHeapImage(HeapEntry entry)
         {
             TextureRequestResolution resolution;
             try
@@ -1930,11 +1925,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 using (ImageRequestBuilders.RejectInvalidDescriptors())
                 {
                     resolution = ImageRequestBuilders.Texture(entry.Words,
-                        HeapImageShape(entry.Slot, numericClass, entry.Region is { Heap.R128: true }));
+                        HeapImageShape(entry.Slot, entry.NumericClass, entry.Region is { Heap.R128: true }));
                 }
             }
             catch (TextureDescriptorRejectedException)
             {
+                entry.NumericClass = ImageNumericClass.Unsupported;
                 HeapRejected.Increment();
                 return default;
             }
@@ -1996,7 +1992,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var viewDescription = resolution.Request.View;
             // Depth-reference sampling needs a depth view; the view has the numeric class the shader reads the element by.
             if (!image.SupportsViewType(viewDescription) ||
-                ViewFormatRules.IsIntegerFormat(viewDescription.Format) != (numericClass != ImageNumericClass.Float) ||
+                ViewFormatRules.IsIntegerFormat(viewDescription.Format) != (entry.NumericClass != ImageNumericClass.Float) ||
                 (BindlessHeap.ImageClasses[entry.Slot].Compare && !IsDepthViewFormat(viewDescription.Format)))
             {
                 HeapViewMismatch.Increment();
@@ -2009,7 +2005,6 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.ImageIdentifier = identifier;
             entry.Request = resolution.Request;
             entry.Resolved = true;
-            entry.NumericClass = numericClass;
             if (!_heapEntriesByImage.TryGetValue(image, out var entries))
             {
                 entries = [];
