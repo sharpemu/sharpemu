@@ -573,7 +573,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private uint[] AssembleShaderData(ShaderStageResources stage, ShaderProgramInfo program, BindingLayout layout)
+        private uint[] AssembleShaderData(ShaderStageResources stage, ShaderProgramInfo program, BindingLayout layout, ReadOnlySpan<uint> heapViews)
         {
             var snapshot = stage.Resources;
             var shaderData = Scratch.ShaderData.Rent(checked((int)layout.ShaderDataDwordCount));
@@ -595,6 +595,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 shaderData[layout.ShaderBaseDword + 1] = (uint)(stage.ShaderBase >> 32);
             }
 
+            heapViews.CopyTo(shaderData.AsSpan((int)layout.HeapViewsDword));
             stage.WriteDispatchThreadLimits(shaderData);
             stage.WriteMeshDrawParameters(shaderData);
             stage.WriteObjectId(shaderData);
@@ -640,8 +641,7 @@ internal static unsafe partial class VulkanVideoPresenter
             prepared.Repeats = repeats;
 
             var layout = program.Bindings!;
-            prepared.ShaderData = AssembleShaderData(stage, program, layout);
-            heapViews.CopyTo(prepared.ShaderData.AsSpan((int)layout.HeapViewsDword));
+            prepared.ShaderData = AssembleShaderData(stage, program, layout, heapViews);
             if (layout.Find(DescriptorBindingKind.GlobalDataShare) is not null)
             {
                 descriptors.GlobalDataShare = new BufferView(_bufferCache.GdsBuffer.Handle, 0, Vk.WholeSize);
@@ -1308,8 +1308,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Scratch.SamplerClasses.Return(samplerClasses);
             }
 
-            var shaderData = AssembleShaderData(stage, program, layout);
-            heapViews.CopyTo(shaderData.AsSpan((int)layout.HeapViewsDword));
+            var shaderData = AssembleShaderData(stage, program, layout, heapViews);
             prepared.ShaderData = shaderData;
             if (layout.Find(DescriptorBindingKind.GlobalDataShare) is not null)
             {
