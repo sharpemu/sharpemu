@@ -148,6 +148,10 @@ public sealed class SliceRequestsPoolTests
         {
             field.SetValue(requests, true);
         }
+        else if (type == typeof(int))
+        {
+            field.SetValue(requests, 7);
+        }
         else if (type == typeof(long) || type == typeof(long?))
         {
             field.SetValue(requests, 7L);

@@ -1,8 +1,17 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -145,5 +154,89 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal(Bytes((ushort)0, (ushort)0, (ushort)0, (ushort)0x3c00), harness.ReadImageBytes(image));
         Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadataAddress));
         harness.Shutdown();
+    }
+
+    // The keys of two surfaces say "cleared" when a worker records the first draws to them. The join clears them in front of the recording, each with its own
+    // color and of the second one only the layer that is drawn to, and leaves nothing to the render thread. A refused recording clears with its draws.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheJoinClearsTheSurfacesARecordingDrawsTo(bool refused)
+    {
+        if (!Ready()) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        ulong Map() => harness.MapBacked(0x20000, ReadWrite);
+        var (vertices, keys) = (Map(), Map());
+        harness.Write(vertices, Triangle(-1f, -1f, 0f, -1f, -1f, 0f));
+        harness.Write(keys, Enumerable.Repeat((byte)0xFF, 0x20000).ToArray());
+        var colors = new[] { 0u, 0xFF33AA55, 0xFFCC7711 };
+        var targets = colors.Select((color, layer) =>
+        {
+            var words = RegisterWords.Color(Map(), Size, Size, GuestTileMode.RenderTarget, sliceStart: (uint)layer / 2, sliceMax: (uint)layer / 2, depth: 1);
+            var metadata = keys + (ulong)layer * 0x8000;
+            return color == 0 ? words : words with { Info = words.Info | 1u << 28, CmaskAddress = metadata, DccAddress = metadata, ClearWord0 = color };
+        }).ToArray();
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        presenter.Run(() =>
+        {
+            var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices, interpolationShader: SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f),
+                vertexShader: CreatePositionVertexShader());
+            foreach (var target in targets) new RenderExecutor(presenter.RenderHost, provider).DrawAuto(1, Banks(target), Draw());
+            harness.Cache.ObtainBuffer(keys, 0x20000, isWritten: false, allowStream: false);
+            harness.Cache.RefreshSnapshot();
+            harness.Write(keys, Enumerable.Repeat((byte)0x20, 0x20000).ToArray());
+            var inline = 0;
+            var sink = new SliceDrawSink();
+            var resolve = new RenderExecutor(presenter.RenderHost, provider, sink);
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+            {
+                inline++;
+                translation.RunDeferred(item);
+            });
+            cutter.BindToPresenter();
+            try
+            {
+                for (var i = 0; i < 12; i++)
+                {
+                    resolve.DrawAuto((ulong)i + 2, Banks(targets[i / 4]), Draw());
+                    cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
+                        typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!, sink.Draw)!);
+                }
+
+                cutter.AsProducer(host.FlushSlice);
+                var (_, done, slice) = Assert.Single(cutter.Cut());
+                Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                if (refused) RefuseRecordings(slice);
+                cutter.Run();
+                harness.Scheduler.Finish();
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+            Assert.Equal(refused ? 12 : 0, inline);
+        });
+
+        uint[] Layer(int target, int layer) =>
+            MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(TargetImage(presenter, targets[target])))[(int)(layer * Size * Size)..][..(int)(Size * Size)].ToArray();
+        var drawn = Layer(0, 0);
+        Assert.Contains(0xFF0000FF, drawn);
+        for (var target = 1; target < 3; target++) Assert.Equal(drawn.Select(pixel => pixel == 0 ? colors[target] : pixel), Layer(target, target / 2));
+        Assert.DoesNotContain(colors[2], Layer(2, 0));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // What the first recordings of a slice found unmapped has been mapped since, so they do not join.
+    private static void RefuseRecordings(object slice, int count = int.MaxValue)
+    {
+        slice.GetType().GetField("MappingVersion")!.SetValue(slice, -1L);
+        foreach (var segment in ((System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!).Cast<object>().Take(count))
+        {
+            var requests = segment.GetType().GetField("Requests")!.GetValue(segment)!;
+            requests.GetType().GetField("ReadsUnmappedMemory")!.SetValue(requests, true);
+        }
     }
 }

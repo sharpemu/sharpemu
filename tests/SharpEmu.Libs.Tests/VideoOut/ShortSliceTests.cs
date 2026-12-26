@@ -60,8 +60,23 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         }
 
         internal void Add(int position, bool dispatch = false) => AsProducer(() => _enqueue(new Marker(position, dispatch), !dispatch));
-        internal void Add(AgcExports.DeferredWork work) => AsProducer(() => _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch));
+        internal void Add(AgcExports.DeferredWork work) => AsProducer(() =>
+        {
+            if (work is SharpEmu.Libs.Gpu.Direct.DirectBatch batch) batch.Sequence = (long)ThreadType.GetProperty("NextSequence")!.GetValue(_thread)!;
+            _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch);
+        });
         internal void Call(Action action) => AsProducer(() => _post(action, "test"));
+        // A program that fills keys, which the command thread tells the workers of.
+        internal void AddFill(ulong keys, ulong size, uint value)
+        {
+            var fill = Dispatch(_presenter, keys, sizeof(uint), new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, (uint)size / 4, 0), value, size));
+            AsProducer(() => ThreadType.GetMethod("NoteMetadataWrite")!.Invoke(_thread, [_enqueue(fill, false), keys, size, value]));
+        }
+        internal void Fill(ulong address, ulong size, Action fill) => AsProducer(() =>
+        {
+            var post = ThreadType.GetMethod("PostRange")!;
+            post.Invoke(_thread, [fill, address, size, Enum.Parse(post.GetParameters()[3].ParameterType, "Fill")]);
+        });
         internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]));
         internal void InSlice(Action action) => AsProducer(() => ThreadType.GetMethod("PostInSlice")!.Invoke(_thread, [action, null, "test"]));
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);

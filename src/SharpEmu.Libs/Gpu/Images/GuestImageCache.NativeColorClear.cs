@@ -18,7 +18,7 @@ internal enum NativeColorClearPrediction : byte
     RegistrationOnly,
     // A clear to record.
     ClearCode,
-    // A view outside its slices, or metadata that cannot be read.
+    // Only the apply itself can tell or do it: a view outside its slices, metadata that cannot be read, a fill with the surface's own blocks.
     BadView,
 }
 
@@ -164,17 +164,19 @@ public sealed unsafe partial class GuestImageCache
             registered = NativeColorClearRegistered(imageIdentifier, in metadata, metadataKind, layers);
         }
 
+        var prediction = registered ? NativeColorClearPrediction.Settled : NativeColorClearPrediction.RegistrationOnly;
         Span<byte> bytes = stackalloc byte[4096];
         for (uint slice = 0; slice < layerCount; slice++)
         {
             var address = metadata.Range.Address + sliceSize * (metadata.ColorMetadataBaseLayer + slice);
             if (!_backing.TryReadBacking(address, bytes[..1]))
                 return NativeColorClearPrediction.BadView;
-            if (TryInspectColorClear(request, view.BaseLayer + slice, address, sliceSize, bytes, out _))
-                return NativeColorClearPrediction.ClearCode;
+            if (!TryInspectColorClear(request, view.BaseLayer + slice, address, sliceSize, bytes, out var operation)) continue;
+            if (operation.Kind != ColorClearKind.Fill) return NativeColorClearPrediction.BadView;
+            prediction = NativeColorClearPrediction.ClearCode;
         }
 
-        return registered ? NativeColorClearPrediction.Settled : NativeColorClearPrediction.RegistrationOnly;
+        return prediction;
     }
 
     private bool NativeColorClearRegistered(ResourceSlotIdentifier imageIdentifier, in MetadataDescription metadata,

@@ -690,21 +690,9 @@ public sealed partial class GuestImageCache
         var metadata = request.Description.Metadata;
         if (metadata.NativeColorClear) return true; // The existing native join checks re-run settlement.
         if (recorded.NativeColorClear) return false;
-
-        if (metadata.Kind == MetadataKind.Dcc && metadata.Range.Size != 0 && request.Description.Resources.Levels == 1)
-        {
-            // Explicit lookup can unregister the surface or materialize keys with the original layer index.
-            // Only use the recorded view's probe when the backing did not rebase it and has one level.
-            var layers = request.Description.TransferLayers;
-            if (_surfaceMetadata.ContainsKey(metadata.Range.Address) || image.Description.Resources.Levels != 1 ||
-                request.Description.Data.Address != image.Description.Data.Address || layers == 0 ||
-                metadata.Range.Size % layers != 0 || ((metadata.Range.Address | metadata.Range.Size / layers) & 0xfff) != 0)
-                return false;
-        }
-        // Explicit lookup proved there is no registration to consume. Its bytes are checked below.
-        // Other uses keep the conservative tracked-clear check, including a missing registration.
-        else if (recorded.Kind == MetadataKind.Dcc && AnyCoveredSliceClear(recorded.Range.Address, request.View))
-            return false;
+        if (HasExplicitKeys(request.Description)) return ExplicitLookupIsNoop(image, request);
+        // Uses without keys of their own keep the conservative tracked-clear check, including a missing registration.
+        if (recorded.Kind == MetadataKind.Dcc && AnyCoveredSliceClear(recorded.Range.Address, request.View)) return false;
 
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage && recorded.Kind == MetadataKind.Dcc && metadata.Range.Size == 0)
         {
@@ -713,6 +701,20 @@ public sealed partial class GuestImageCache
         }
 
         return DccClearMaterializationIsNoop(image, request);
+    }
+
+    private static bool HasExplicitKeys(in ImageDescription description) =>
+        description.Metadata is { Kind: MetadataKind.Dcc, NativeColorClear: false, Range.Size: not 0 } && description.Resources.Levels == 1;
+
+    // Explicit lookup can unregister the surface or materialize keys with the original layer index.
+    // Only use the recorded view's probe when the backing did not rebase it and has one level.
+    private bool ExplicitLookupIsNoop(CachedImage image, in ImageRequest request)
+    {
+        var range = request.Description.Metadata.Range;
+        var layers = request.Description.TransferLayers;
+        return !_surfaceMetadata.ContainsKey(range.Address) && image.Description.Resources.Levels == 1 &&
+               request.Description.Data.Address == image.Description.Data.Address && layers != 0 &&
+               range.Size % layers == 0 && ((range.Address | range.Size / layers) & 0xfff) == 0 && DccClearMaterializationIsNoop(image, request);
     }
 
     public bool TryPrepareTextureViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
@@ -1038,6 +1040,8 @@ public sealed partial class GuestImageCache
             var imageChanged = image.Description.HasMetadata && ReadsImageMetadata(request, image) && !MetadataUnchangedSince(metadataGeneration,
                 image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
             if (!requestChanged && !imageChanged) continue;
+            // Such a use goes by its keys alone. When a lookup has nothing to do now, any clear since was made in front of the segment.
+            if (HasExplicitKeys(request.Description) && ExplicitLookupIsNoop(image, request)) continue;
 
             var clearApplied = request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, request.View);
             if ((requestChanged && !ConsumedClearsOnly(request.Description, request, metadataGeneration, clearApplied, ref lastInert)) ||

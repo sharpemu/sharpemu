@@ -1075,7 +1075,40 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     // A worker passes a native color clear whose only change would be its registration; the join applies it after every
     // other check, unless the apply would now record a clear.
     [Fact]
-    public void JoinAppliesARegistrationOnlyNativeColorClearUnlessItWouldNowClear()
+    public void JoinAppliesARegistrationOnlyNativeColorClearUnlessItWouldNowClear() => JoinNativeColors(0x20, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        ((List<(ResourceSlotIdentifier, ImageRequest)>)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!).Add((identifier, target));
+
+        // The slice holds a clear code by the join: the segment is refused and the registration stays as it was.
+        Assert.False(ValidateSegment(presenter, slice, segment));
+        presenter.Harness.Write(target.Description.Metadata.Range.Address, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        Assert.Equal(NativeColorClearPrediction.RegistrationOnly, presenter.Harness.Images.PredictNativeColorClear(identifier, target));
+
+        Assert.True(ValidateSegment(presenter, slice, segment));
+        Assert.Equal(NativeColorClearPrediction.Settled, presenter.Harness.Images.PredictNativeColorClear(identifier, target));
+    });
+
+    // The metadata of a surface changed since the recording. An item that used it in another way than the segment noted would refuse the segment. The item
+    // that failed is none of its items.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void JoinAsksOnlyForWhatItsOwnItemsUsed(bool failed) => JoinNativeColors(0xFF, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        var (images, type) = (presenter.Harness.Images, requests.GetType());
+        images.ApplyNativeColorClear(identifier, target);
+        type.GetField("MetadataGeneration")!.SetValue(requests, images.MetadataGeneration);
+        var sampled = target;
+        sampled.Role = ImageRole.Texture;
+        ((List<ImageSliceUse>)type.GetField("Images")!.GetValue(requests)!).AddRange([new(identifier, presenter.Harness.Image(identifier), target), new(identifier, presenter.Harness.Image(identifier), sampled)]);
+        ((List<(ResourceSlotIdentifier, ImageRequest)>)type.GetField("NativeColorUses")!.GetValue(requests)!).Add((identifier, target));
+        if (failed) type.GetField("LeftImages")!.SetValue(requests, 1);
+        images.TryAbsorbDccFill(target.Description.Metadata.Range.Address, 4096, uint.MaxValue);
+        Assert.Equal(failed, ValidateSegment(presenter, slice, segment));
+    });
+
+    // A surface with fast clear metadata of one value, and an empty segment behind its lookup.
+    private void JoinNativeColors(byte keys, Action<PresenterUnderTest, ImageRequest, ResourceSlotIdentifier, object, object, object> join)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1089,10 +1122,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         target.Description.Metadata.NativeColorClear = true;
         target.Description.Metadata.PackedColorClearSupported = true;
         target.Description.Metadata.PackedColorClear = new ClearColorValue(0f, 0f, 1f, 1f);
-        harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, 4096).ToArray());
+        harness.Write(metadataAddress, Enumerable.Repeat(keys, 4096).ToArray());
         var identifier = harness.Find(ref target);
         presenter.Run(() =>
         {
+            harness.Cache.ObtainBuffer(metadataAddress, 4096, isWritten: false, allowStream: false);
             var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
             var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
             var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
@@ -1100,15 +1134,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
             requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
             requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
-            ((List<(ResourceSlotIdentifier, ImageRequest)>)requestsType.GetField("NativeColorEntries")!.GetValue(requests)!).Add((identifier, target));
-
-            // The slice holds a clear code by the join: the segment is refused and the registration stays as it was.
-            Assert.False(ValidateSegment(presenter, slice, segment));
-            harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
-            Assert.Equal(NativeColorClearPrediction.RegistrationOnly, harness.Images.PredictNativeColorClear(identifier, target));
-
-            Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));
+            join(presenter, target, identifier, slice, segment, requests);
         });
         harness.Shutdown();
     }

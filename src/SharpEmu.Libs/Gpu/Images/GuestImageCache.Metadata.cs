@@ -73,7 +73,7 @@ public sealed partial class GuestImageCache
         }
 
         var previous = image.Description.Metadata;
-        var described = previous.Equals(description.Metadata);
+        var described = previous.SameAs(description.Metadata);
         image.Description.Metadata = description.Metadata;
         // The request decides: a one-level view of an image that a texture grew into a mip chain still takes its fast clear on that level.
         if (description.Metadata.Range.Size == 0 || description.Resources.Levels != 1)
@@ -84,10 +84,10 @@ public sealed partial class GuestImageCache
         var removed = _surfaceMetadata.Remove(address, out var registration);
         if (!described || removed || !RedescribedDccKeepsJoins)
         {
-            NoteMetadataChange(address, clearOnly: RedescribedDccKeepsJoins && described && !removed, redescribed: RedescribesDcc(in previous, address, registration));
+            NoteMetadataChange(address, redescribed: RedescribesDcc(in previous, address, registration));
         }
 
-        RefreshHtileRanges(address);
+        if (removed) RefreshHtileRanges(address);
         return true;
     }
 

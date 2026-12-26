@@ -517,13 +517,13 @@ internal static partial class VulkanVideoPresenter
             return item.Sequence;
         }
 
-        private readonly record struct MetadataWrite(long Sequence, ulong Address, ulong End);
+        internal readonly record struct MetadataWrite(long Sequence, ulong Address, ulong End, uint? Fill);
 
         private const int MetadataWriteCapacity = 256;
         private readonly MetadataWrite[] _metadataWrites = new MetadataWrite[MetadataWriteCapacity];
         private long _metadataWriteCount;
 
-        public void NoteMetadataWrite(long sequence, ulong address, ulong size)
+        public void NoteMetadataWrite(long sequence, ulong address, ulong size, uint? fill = null)
         {
             if (address == 0 || size == 0 || size > ulong.MaxValue - address)
             {
@@ -531,11 +531,12 @@ internal static partial class VulkanVideoPresenter
             }
 
             var count = _metadataWriteCount;
-            _metadataWrites[count & (MetadataWriteCapacity - 1)] = new MetadataWrite(sequence, address, address + size);
+            _metadataWrites[count & (MetadataWriteCapacity - 1)] = new MetadataWrite(sequence, address, address + size, fill);
             Volatile.Write(ref _metadataWriteCount, count + 1);
         }
 
-        public long LatestPendingMetadataWrite(ulong address, ulong size, long after, long before)
+        // Without one its sequence is zero.
+        public MetadataWrite LatestPendingMetadataWrite(ulong address, ulong size, long after, long before)
         {
             var count = Volatile.Read(ref _metadataWriteCount);
             var end = address + Math.Max(size, 1UL);
@@ -545,21 +546,21 @@ internal static partial class VulkanVideoPresenter
                 Volatile.ReadBarrier();
                 if (Volatile.Read(ref _metadataWriteCount) - index >= MetadataWriteCapacity)
                 {
-                    return 0;
+                    return default;
                 }
 
                 if (write.Sequence <= after)
                 {
-                    return 0;
+                    return default;
                 }
 
                 if (write.Sequence < before && write.Address < end && address < write.End)
                 {
-                    return write.Sequence;
+                    return write;
                 }
             }
 
-            return 0;
+            return default;
         }
 
         // Runs every queued item when one of them is a fill or copy into this range.
@@ -1739,6 +1740,14 @@ internal static partial class VulkanVideoPresenter
                             RunInline(slice.Items[position], betweenItems);
                             ran++;
                         }
+                    }
+
+                    if (!joined && segment is { Draws: not 0, SerialReason: null })
+                    {
+                        // The next segment holds the draws of the batch behind these.
+                        var batch = (Gpu.Direct.DirectBatch)slice.Items[end].Work!;
+                        RunInline(PartOf(slice.Items[end], batch, batch.First, segment.Draws), betweenItems);
+                        batch.First = segment.Draws;
                     }
 
                     if (segment.SerialReason is not null)

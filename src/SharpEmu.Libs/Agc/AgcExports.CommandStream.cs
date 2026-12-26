@@ -55,7 +55,8 @@ public static partial class AgcExports
 
         void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence);
 
-        void NoteMetadataWrite(long sequence, ulong address, ulong size);
+        // fill: the word that the write leaves in all of the range, if it is known.
+        void NoteMetadataWrite(long sequence, ulong address, ulong size, uint? fill = null);
     }
 
     // The snapshots the submit-time prepass captured for one submission.
@@ -343,17 +344,17 @@ public static partial class AgcExports
             {
                 if (record.ImageClear is { } clear)
                 {
-                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size);
+                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size, clear.PackedClear);
                 }
 
                 if (record.ConstantFill is { } fill)
                 {
-                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size);
+                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size, fill.Value);
                 }
 
                 if (record.BoundedFill is { } bounded)
                 {
-                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size);
+                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size, bounded.Value);
                 }
 
                 if (record.BoundedCopy is { } copy)

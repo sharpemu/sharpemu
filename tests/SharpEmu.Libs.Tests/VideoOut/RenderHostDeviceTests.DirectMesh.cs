@@ -30,6 +30,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [Theory]
     [InlineData(false, true, false, MetadataKind.Dcc)]
     [InlineData(false, true, false, MetadataKind.Cmask)]
+    [InlineData(false, null, true, MetadataKind.Dcc)]
     [InlineData(false, null, false, MetadataKind.None, true)]
     [InlineData(false, null, false)]
     [InlineData(false, null, true)]
@@ -97,7 +98,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             }
             if (heap) SetTexture(Map(), 0.25f);
             uint[] Pixel() => heap ? [(uint)table, (uint)(table >> 32) | 32u << 16, 1, 0, (uint)record, (uint)(record >> 32), 4, 0] : [(uint)shifts, (uint)(shifts >> 32)];
-            uint[] Mesh(ulong address) => [(uint)address, (uint)(address >> 32) | 8u << 16, 3, 0, (uint)shifts, (uint)(shifts >> 32), .. (rectangles ? new uint[10] : Array.Empty<uint>())];
+            uint[] Mesh(ulong address, ulong? shift = null) => [(uint)address, (uint)(address >> 32) | 8u << 16, 3, 0, (uint)(shift ?? shifts), (uint)((shift ?? shifts) >> 32),
+                .. (rectangles ? new uint[10] : Array.Empty<uint>())];
             void Triangle(ulong address, float height) => Write(address, MemoryMarshal.Cast<float, uint>((ReadOnlySpan<float>)[-1, -1, rectangles ? 0.5f : 1, -1, -1, height]).ToArray());
             Triangle(positions, -0.5f);
             var shaders = (IShaderPipelineHost)presenter.Instance;
@@ -106,7 +108,16 @@ public sealed unsafe partial class RenderHostDeviceTests
             var sink = new SliceDrawSink();
             var executor = new RenderExecutor(presenter.RenderHost, provider, sink);
             var inline = 0;
-            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter, record: worker ? work => inline += work is DirectBatch run ? run.Published - run.First : 1 : null));
+            Action<DirectBatch, int>? recordInline = null;
+            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter, record: worker ? work =>
+            {
+                if (work is not DirectBatch run)
+                {
+                    inline++;
+                    translation.RunDeferred(work);
+                }
+                else for (var index = run.First; index < run.Published; index++, inline++) recordInline?.Invoke(run, index);
+            } : null));
             presenter.Run(cutter.BindToPresenter);
             var targets = new[] { RegisterWords.Color(Map(), Size, Size), RegisterWords.Color(Map(), Size, Size) };
             if (rectangles) targets = [.. targets, RegisterWords.Color(Map(), Size, Size)];
@@ -155,65 +166,97 @@ public sealed unsafe partial class RenderHostDeviceTests
             }
 
             byte[] Pixels(int index) => harness.ReadImageBytes(TargetImage(presenter, targets[index]));
-            void Record(int index)
+            void Record(int index) => RecordOf(batch, index);
+            void RecordOf(DirectBatch from, int index)
             {
-                ref var draw = ref batch.Draws[index];
+                ref var draw = ref from.Draws[index];
                 var resolved = new ResolvedDraw();
-                DirectDraws.Fill(resolved, in draw, batch.Words + draw.Words);
-                if (index != 0) presenter.InvokeMethod("BeginDirectCapture", draw.Variant);
+                DirectDraws.Fill(resolved, in draw, from.Words + draw.Words);
+                var captured = index != 0 || (worker && keys != 0);
+                if (captured) presenter.InvokeMethod("BeginDirectCapture", draw.Variant);
                 recorder.Record(resolved);
-                if (index != 0) presenter.InvokeMethod("EndDirectCapture");
+                if (captured) presenter.InvokeMethod("EndDirectCapture");
             }
+            byte[] last = [];
             if (keys != 0)
             {
                 var description = ImageRequestBuilders.ColorTarget(targets[1], 0xF, 0, false)!.Value.Request.Description;
                 Assert.Equal(metadata, description.Metadata.Kind);
                 var bytes = description.Metadata.Range.Size / 2;
+                // Only the second layer has been cleared while the first stays attached.
+                void ClearSecond() => Write(keys + bytes, Enumerable.Repeat(metadata == MetadataKind.Dcc ? 0x20202020u : 0, (int)bytes / 4).ToArray());
                 presenter.Run(() =>
                 {
+                    if (worker) Record(0);
                     Record(1);
                     Assert.True(presenter.RenderHost.DrawScope.IsActive);
+                    if (!worker)
+                    {
+                        ClearSecond();
+                        Assert.Equal(1, presenter.InvokeMethod("RecordDirect", batch, 1, 2, recorder));
+                    }
+
                     presenter.InvokeMethod("FlushBatchedGuestCommands");
                 });
                 harness.Finish();
+                recordInline = RecordOf;
+                // The draws in front read the keys by address. The clear comes behind them, also when the render thread runs them itself, and when a fill is
+                // still to write the keys, in front of the recording or between other draws and these.
+                foreach (var (way, height) in worker ? new[] { ("cleared", 0f), ("refused", 0.25f), ("filled in front", 0.5f), ("filled between", 0.75f) } : [])
+                {
+                    last = Pixels(0);
+                    if (!way.StartsWith("filled", StringComparison.Ordinal)) ClearSecond();
+                    Triangle(positions + 48, height);
+                    presenter.Run(() =>
+                    {
+                        harness.Cache.ObtainBuffer(keys, 0x10000, isWritten: false, allowStream: false);
+                        Evaluate(batch.Draws[0].Variant.State.Vertex!, Mesh(positions + 48, keys + bytes), batch.Words + batch.Draws[0].Words);
+                        var draws = Repeat(which: static index => index / 4);
+                        Assert.Equal(way switch { "refused" => 4, "filled between" => 1, _ => 0 }, RunInSlice(way == "filled between" ? [Repeat(which: static _ => 1), draws] : [draws],
+                            refused: way == "refused" ? 1 : 0, filled: way.StartsWith("filled", StringComparison.Ordinal) ? (keys + bytes, bytes) : null));
+                        presenter.InvokeMethod("FlushBatchedGuestCommands");
+                    });
+                    harness.Finish();
+                    Assert.NotEqual(last, Pixels(0));
+                    Assert.Equal(uint.MaxValue, harness.ReadUInt32(keys + bytes));
+                }
+
                 var pixels = Pixels(1);
                 Assert.Equal(clear, BitConverter.ToUInt32(pixels, pixels.Length / 2));
                 Assert.NotEqual(clear, BitConverter.ToUInt32(pixels));
                 return;
             }
-            byte[] last = [];
-            var second = 1;
-            DirectBatch Repeat(int draws = 8)
+            DirectBatch Repeat(int draws = 8, Func<int, int>? which = null)
             {
                 harness.Cache.RefreshSnapshot();
                 var repeated = new DirectBatch(small: true);
                 new ReadOnlySpan<uint>(batch.Words, batch.Used).CopyTo(new Span<uint>(repeated.Words, batch.Used));
                 for (var index = 0; index < draws; index++)
                 {
+                    repeated.Draws[index] = batch.Draws[which?.Invoke(index) ?? 1];
                     Assert.True(repeated.TryPublish());
                 }
 
                 return repeated;
             }
             // How many draws the workers leave to the render thread.
-            int RunInSlice(DirectBatch[] batches, bool mappedSince = false)
+            int RunInSlice(DirectBatch[] batches, int refused = 0, (ulong Keys, ulong Size)? filled = null)
             {
                 inline = 0;
                 presenter.InvokeMethod("FlushBatchedGuestCommands");
-                cutter.Call(static () => { });
-                foreach (var each in batches) cutter.Add(each);
+                if (filled is { } fill && batches.Length == 1) cutter.Fill(fill.Keys, fill.Size, () => harness.Cache.FillDccMetadata(fill.Keys, fill.Size, 0x20202020));
+                else cutter.Call(static () => { });
+                foreach (var each in batches)
+                {
+                    if (each != batches[0] && filled is { } between) cutter.AddFill(between.Keys, between.Size, 0x20202020);
+                    cutter.Add(each);
+                }
+
                 cutter.AsProducer(host.FlushSlice);
                 var (_, done, slice) = Assert.Single(cutter.Cut());
                 Assert.All(batches, static each => Assert.Null(each.Strands[0]));
                 Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
-                if (mappedSince)
-                {
-                    slice.GetType().GetField("MappingVersion")!.SetValue(slice, -1L);
-                    var segment = ((System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!).Cast<object>().Single();
-                    var requests = segment.GetType().GetField("Requests")!.GetValue(segment)!;
-                    requests.GetType().GetField("ReadsUnmappedMemory")!.SetValue(requests, true);
-                }
-
+                if (refused != 0) RefuseRecordings(slice, refused);
                 cutter.Run();
                 return inline;
             }
@@ -280,10 +323,12 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Shift(0.5f);
                 Compare(sliced: true);
-                // What a recording found unmapped has been mapped since. The render thread runs eight items while the workers record the others again,
-                // unless they come late.
-                presenter.Run(() => Assert.True(SpinWait.SpinUntil(() =>
-                    RunInSlice([.. Enumerable.Range(0, 24).Select(_ => Repeat(1))], mappedSince: true) == 8, TimeSpan.FromSeconds(10))));
+                // What a recording found unmapped has been mapped since. The render thread runs eight items, and a second slice gives the workers the others.
+                // It takes those as well where they come late.
+                long Slices() => (long)harness.Scheduler.GetType().GetField("_cutGeneration", PresenterUnderTest.InstanceMembers)!.GetValue(harness.Scheduler)!;
+                var slices = Slices();
+                presenter.Run(() => Assert.InRange(RunInSlice([.. Enumerable.Range(0, 24).Select(_ => Repeat(1))], refused: 1), 8, 24));
+                Assert.Equal(slices + 2, Slices());
                 if (arguments != 0)
                 {
                     // A worker cannot record the second draw, whose arguments are still to be written. It keeps the first one, and the render thread goes

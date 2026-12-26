@@ -5,6 +5,7 @@ using SharpEmu.HLE.GpuMemory;
 using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -325,6 +326,7 @@ public sealed partial class GuestImageCacheTests
         Set("_worker", true);
         Set("_imageCache", harness.Images);
         Set("_bufferCache", harness.Cache);
+        Set("_buffers", BufferSnapshot.Empty);
         Set("_failedSliceLookups", new List<(ulong, long)>());
         Set("_segment", segment);
         var find = hostType.GetMethod("FindImage", PresenterUnderTest.InstanceMembers)!;
@@ -333,8 +335,16 @@ public sealed partial class GuestImageCacheTests
         Assert.Single((IEnumerable)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!);
         harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, 4096).ToArray());
         Assert.Equal(NativeColorClearPrediction.ClearCode, harness.Images.PredictNativeColorClear(image, target));
+        // A segment looks at the keys once.
+        Assert.Equal(image, find.Invoke(host, [target, false]));
+        Assert.Single((IEnumerable)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!);
+        Set("_segment", Activator.CreateInstance(segmentType)!);
         var error = Assert.Throws<TargetInvocationException>(() => find.Invoke(host, [target, false]));
         Assert.IsType<SerialRequiredException>(error.InnerException);
+        // The join asks nothing for the uses of an item that the worker gave up.
+        ((IList)requests.GetType().GetField("Images")!.GetValue(requests)!).Add(new ImageSliceUse(image, harness.Image(image), target));
+        hostType.GetMethod("DropRequests", PresenterUnderTest.InstanceMembers)!.Invoke(host, [requests]);
+        Assert.Equal(1, requests.GetType().GetField("LeftImages")!.GetValue(requests));
         harness.Shutdown();
     }
 
