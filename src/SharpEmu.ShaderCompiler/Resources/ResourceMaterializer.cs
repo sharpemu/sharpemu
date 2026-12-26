@@ -590,31 +590,23 @@ public static partial class ResourceMaterializer
         var imageCount = info.Images.Count;
         var samplerCount = info.Samplers.Count;
         var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
-        var hash = OutputKeyHash(output, bufferCount, imageCount, samplerCount);
-        if (memos is not null)
+        // With a single specialization the word comparison alone decides the match.
+        ulong? hash = Volatile.Read(ref plan.NextSpecializationMemo) == 1 ? null : OutputKeyHash(output, bufferCount, imageCount, samplerCount);
+        foreach (var candidate in memos)
         {
-            foreach (var candidate in memos)
+            if (candidate is not SpecializationMemo entry || entry.RecordsPixelMipStatistics != recordPixelMipStatistics ||
+                (hash.HasValue && entry.KeyHash != hash.Value)) continue;
+
+            if (MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
+                (!statisticsDiffer || entry.StatisticsKeepGroups() ||
+                    SameImageGroups(entry.Specialization.ImageDescriptorGroups, output, bufferCount, imageCount, entry.Specialization.Images, info.Images)))
             {
-                if (candidate is SpecializationMemo entry &&
-                    ServesOutput(entry, output, hash, bufferCount, imageCount, samplerCount, recordPixelMipStatistics, info.Images, out statisticsDiffer))
-                {
-                    return entry;
-                }
+                return entry;
             }
         }
 
         statisticsDiffer = false;
         return null;
-    }
-
-    private static bool ServesOutput(SpecializationMemo memo, MaterializationProgram.Output output, ulong hash, int bufferCount, int imageCount,
-        int samplerCount, bool recordPixelMipStatistics, IReadOnlyList<ImageResource> uses, out bool statisticsDiffer)
-    {
-        statisticsDiffer = false;
-        return memo.KeyHash == hash && memo.RecordsPixelMipStatistics == recordPixelMipStatistics &&
-            MatchesOutput(memo, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
-            (!statisticsDiffer || memo.StatisticsKeepGroups() ||
-                SameImageGroups(memo.Specialization.ImageDescriptorGroups, output, bufferCount, imageCount, memo.Specialization.Images, uses));
     }
 
     private const ulong KeyHashSeed = 0xCBF2_9CE4_8422_2325ul;
