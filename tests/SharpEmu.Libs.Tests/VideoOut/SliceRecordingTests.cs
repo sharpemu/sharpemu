@@ -611,6 +611,39 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(["parked", "direct"], ran);
     }
 
+    // An unjoined slice submits its own work, and nothing is recorded after it: the completion action it parked takes the tick
+    // being recorded, and the publication behind it, which the guest waits for, is ready but not at the head of the queue.
+    [Fact]
+    public void APublicationBehindAnActionOfAnUnusedTickIsPublishedWithoutMoreGuestWork()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var scheduler = presenter.Harness.Scheduler;
+        var ran = new List<string>();
+        presenter.Run(() =>
+        {
+            var generation = scheduler.BeginSliceCut();
+            presenter.InvokeMethod("EnsureBatchedGuestCommands");
+            scheduler.QueueCompletionAction(() => ran.Add("action"));
+            var submitted = (ulong)presenter.InvokeMethod("FlushBatchedGuestCommands")!;
+            scheduler.NoteSliceJoined(generation);
+            scheduler.QueueMemoryPublication(() => ran.Add("publication"), submitted);
+            scheduler.Timeline.Wait(submitted);
+            scheduler.RunCompletedOperations();
+            Assert.Empty(ran);
+
+            presenter.InvokeMethod("FlushDueGuestBatch");
+            scheduler.Timeline.Wait(scheduler.CurrentTick - 1);
+            scheduler.RunCompletedOperations();
+            Assert.Equal(["action", "publication"], ran);
+
+            var tick = scheduler.CurrentTick;
+            presenter.InvokeMethod("FlushDueGuestBatch");
+            Assert.Equal(tick, scheduler.CurrentTick);
+        });
+        presenter.Harness.Shutdown();
+    }
+
     [Fact]
     public void JoinSkipsBufferValidationOnlyWhileTheRegistrationsMatchTheSegmentSnapshot()
     {

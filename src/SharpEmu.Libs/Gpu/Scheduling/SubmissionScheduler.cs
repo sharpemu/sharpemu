@@ -789,6 +789,25 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     internal ulong QueueMemoryPublication(Action operation, ulong dependencyTick) =>
         QueueMemoryPublication(operation, dependencyTick, out _);
 
+    // A publication is queued, and the operation in front of it waits for the tick being recorded: without another submission
+    // neither ever runs. A completion action takes that tick also when nothing was recorded since the last submission.
+    internal bool PublicationAwaitsNextSubmission
+    {
+        get
+        {
+            lock (_operationLock)
+            {
+                if (_pending.Count == 0 || _pending.Peek().Tick < CurrentTick) return false;
+                foreach (var operation in _pending)
+                {
+                    if (operation.MemoryPublication) return true;
+                }
+
+                return false;
+            }
+        }
+    }
+
     // True while the publication with this sequence is still queued, nothing was queued after it,
     // and a new publication with this dependency would take the same tick, so it may join it.
     internal bool IsLastQueuedPublication(ulong sequence, ulong dependencyTick, ulong tick)

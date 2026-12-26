@@ -193,13 +193,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 : long.MaxValue;
             RunCommandStreamSlices(renderWorkDeadline, yieldForPresentation: true);
 
-            if (BatchShouldFlush)
-            {
-                using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.Flush))
-                {
-                    FlushBatchedGuestCommands();
-                }
-            }
+            FlushDueGuestBatch();
 
             PerfOverlay.SetGuestCacheStatistics(
                 _bufferCache.TotalUsedMemory, _imageCache.TotalUsedMemory, _deviceInfo.LiveAllocations, _deviceInfo.PeakAllocations);
