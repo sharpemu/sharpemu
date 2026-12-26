@@ -793,8 +793,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
         var info = PixelStageInputResolver.ResolveWithPrior(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
             InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null, context.QuadDrop);
-        packedParameterMask = inputs.HasHalfInterpolation
-            ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
+        packedParameterMask = inputs.HalfInterpolations is { } halves
+            ? Gen5PixelInputMapping.PackedLocations(halves, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
             : 0;
         // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
         // the vertex program must declare every location the pixel program reads.
@@ -850,20 +850,20 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // The decoded program fixes which attributes it reads; SPI_PS_INPUT_CNTL can still change their locations per draw.
-    private sealed record PixelInputs(uint[] Attributes, bool HasHalfInterpolation);
+    private sealed record PixelInputs(uint[] Attributes, Gen5ShaderProgram? HalfInterpolations);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, PixelInputs> InterpolatedAttributeCache = new();
 
     private static PixelInputs CollectPixelInputs(Gen5ShaderProgram program)
     {
         SortedSet<uint>? attributes = null;
-        var hasHalf = false;
+        List<Gen5ShaderInstruction>? halves = null;
         foreach (var instruction in program.Instructions)
         {
             if (instruction.Control is not Gen5InterpolationControl interpolation) continue;
             (attributes ??= new()).Add(interpolation.Attribute);
-            hasHalf |= Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode);
+            if (Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode)) (halves ??= []).Add(instruction);
         }
-        return new(attributes?.ToArray() ?? [], hasHalf);
+        return new(attributes?.ToArray() ?? [], halves is null ? null : new(program.Address, halves));
     }
 
     internal uint[] GetPixelAttributes(Gen5ShaderProgram program) =>
