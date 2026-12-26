@@ -1037,7 +1037,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         using var held = _lock.Hold();
-        MarkImageGpuWrite(_slots[imageIdentifier], by: "depth");
+        var image = _slots[imageIdentifier];
+        MarkImageGpuWrite(image, by: "depth");
+        // The bind has used up the HTile clears of its layers. Those of the other layers stay pending.
+        image.HtileClear.Sequence = image.ContentSequence;
     }
 
     private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
@@ -1097,6 +1100,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             metadata.HasStencil = request.Description.HasStencil;
             metadata.StartsImage = request.Description.Data.Address == image.Description.Data.Address;
+            // A fill tells by its size which layers it covers, also when no bind has rendered to them yet.
+            if (metadata.StaleMask == 0 && request.View.BaseLevel == 0)
+            {
+                metadata.StaleImage = imageIdentifier;
+                metadata.StaleSliceSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers);
+            }
+
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);

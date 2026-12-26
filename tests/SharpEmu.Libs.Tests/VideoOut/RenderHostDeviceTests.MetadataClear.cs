@@ -25,7 +25,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     // A kernel that only stores to a buffer at a bound depth surface's HTILE address stands for a clear of that HTILE,
     // whatever the buffer's size: a title can clear HTILE through a buffer longer or shorter than the HTILE size of the
     // depth bind. Running the kernel instead stores HTILE words nothing reads, the depth attachment never loads a clear,
-    // and every later frame tests against the old depth.
+    // and every later frame tests against the old depth. So does a fill of a known word and size after a pass over the surface.
     [Theory]
     [InlineData(0x200u)]
     [InlineData(0x400u)]
@@ -43,7 +43,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         depth.Description.Metadata.Kind = MetadataKind.Htile;
         depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x200);
         depth.Description.HtileClearMask = 0;
-        harness.Acquire(ref depth);
+        var image = harness.Acquire(ref depth);
         Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));
 
         // The recording host takes the dispatch; the presenter's render host answers whether the store is a clear.
@@ -62,6 +62,11 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.DoesNotContain(host.Calls, call => call.StartsWith("dispatch", StringComparison.Ordinal));
         Assert.DoesNotContain("create_compute_pipeline", pipelines.Calls);
         Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+
+        harness.Images.SetMetadataSlice(metadataAddress, 0, false);
+        harness.Images.MarkHtileStale(metadataAddress, 0, 1, image, 0x200, 0x200, 1f, 0);
+        presenter.Run(() => harness.Cache.FillBuffer(metadataAddress, bytes, 0xFFFFFFF0, isGds: false));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
         harness.Shutdown();
     }
 
@@ -77,18 +82,18 @@ public sealed unsafe partial class RenderHostDeviceTests
         private readonly ulong _vertices;
         private readonly RenderExecutor _passes;
 
-        public DepthScene(HeadlessVulkan vulkan, bool stencil = false)
+        public DepthScene(HeadlessVulkan vulkan, bool stencil = false, uint layers = 1)
         {
             _vulkan = vulkan;
             Presenter = new PresenterUnderTest(vulkan);
             Presenter.LoadRenderingCommands();
             _vertices = Harness.MapBacked(0x10000, ReadWrite);
             Harness.Write(_vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
-            Target = RegisterWords.Color(Harness.MapBacked(0x10000, ReadWrite), Size, Size);
+            Target = RegisterWords.Color(Harness.MapBacked(0x10000, ReadWrite), Size, Size, sliceMax: layers - 1);
             Surface = Harness.MapBacked(0x50000, ReadWrite);
             // The memory of every layer holds 0.25.
             Harness.Write(Surface, MemoryMarshal.AsBytes(Enumerable.Repeat(0.25f, 0x30000 / sizeof(float)).ToArray().AsSpan()).ToArray());
-            Depth = RegisterWords.Depth(Surface, Size, Size, stencilBase: stencil ? Surface + 0x10000 : 0);
+            Depth = RegisterWords.Depth(Surface, Size, Size, stencilBase: stencil ? Harness.MapBacked(layers * 0x10000, ReadWrite) : 0);
             Depth = Depth with { ZInfo = Depth.ZInfo | (1u << 29), HtileBase = Surface + 0x30000 };
             _passes = Executor(SpirvFixedShaders.CreateSolidFragment(0f, 0f, 0f, 1f));
         }
@@ -99,11 +104,10 @@ public sealed unsafe partial class RenderHostDeviceTests
             new(Presenter.RenderHost, new FixedProgramProvider((IShaderPipelineHost)Presenter.Instance, _vertices, interpolationShader: fragment,
                 vertexShader: CreatePositionVertexShader(), firstProgramId: firstProgramId) { FragmentResources = resources });
 
-        // Clears load the depth 0.75 and the stencil 5.
-        public void Pass(DepthTargetWords depth)
+        public void Pass(DepthTargetWords depth, float clearDepth = 0.75f, byte clearStencil = 5)
         {
             var banks = Banks(Target);
-            (banks.Context.DepthClearValue, banks.Context.StencilClearValue, banks.Context.DepthTarget) = (0.75f, 5, depth);
+            (banks.Context.DepthClearValue, banks.Context.StencilClearValue, banks.Context.DepthTarget) = (clearDepth, clearStencil, depth);
             Presenter.Run(() => _passes.DrawAuto(1, banks, Draw()));
         }
 
@@ -133,17 +137,17 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
     }
 
-    // The pass after a fill of the HTile of three layers renders the first one alone. A texture read through the HTile finds the clear
-    // value (0.75) in the other two and the drawn depth (0) in the first. Read without it, or where the fill did not cover every layer,
-    // each shows its memory, where passes before drew 0. The draws that read are the same before and after the fill, so they come with
-    // the views they had. A surface of one layer reads as cleared, too. A later fill with expanded words ends the clear.
+    // The pass after the fill draws over layer zero. A read through HTile sees the clear only on untouched, filled layers.
     [Theory]
-    [InlineData(3u, true, true, false, (byte)64)]
-    [InlineData(3u, true, false, false, (byte)255)]
-    [InlineData(3u, false, true, false, (byte)255)]
-    [InlineData(1u, true, true, false, (byte)64)]
-    [InlineData(3u, true, true, true, (byte)255)]
-    public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, bool wholeFill, bool throughHtile, bool expanded, byte expected)
+    [InlineData(3u, 3u, true, false, (byte)64, (byte)64)]
+    [InlineData(3u, 3u, true, false, (byte)64, (byte)64, true)]
+    [InlineData(3u, 3u, false, false, (byte)255, (byte)255)]
+    [InlineData(3u, 1u, true, false, (byte)255, (byte)255)]
+    [InlineData(3u, 2u, true, false, (byte)255, (byte)64)]
+    [InlineData(1u, 1u, true, false, (byte)64, (byte)64)]
+    [InlineData(3u, 3u, true, true, (byte)255, (byte)255)]
+    public void SampledDepth_ReadsTheClearOfTheLayersNoPassRendered(uint layers, uint filled, bool throughHtile, bool expanded, byte last, byte middle,
+        bool readOnly = false)
     {
         if (!Ready()) return;
         using var scene = new DepthScene(_vulkan);
@@ -176,15 +180,17 @@ public sealed unsafe partial class RenderHostDeviceTests
         for (uint layer = 0; layer < layers; layer++) Pass(layer);
         // The host remembers a draw's resources at the second one and keeps their views from the third on.
         for (uint draw = 0; draw < 3 * layers; draw++) Assert.Equal(255, Read(draw % layers));
-        scene.FillHtile(wholeFill ? layers : 1, 0xFFFFFFF0);
+        scene.FillHtile(filled, 0xFFFFFFF0);
         if (expanded) scene.FillHtile(layers, uint.MaxValue);
-        if (layers > 1) Pass(0);
+        if (readOnly) scene.Pass(scene.Depth with { DepthControl = scene.Depth.DepthControl & ~4u });
+        else if (layers > 1) Pass(0);
         // A direct draw asks the image.
         var image = scene.Harness.Images.GetImage(Assert.Single(scene.Harness.ImagesInRange(scene.Surface, 0x8000)));
-        Assert.Equal(wholeFill && !expanded, image.MayClearDepthBeforeSample);
-        if (layers > 1) Assert.Equal(255, Read(0));
-        Assert.Equal(expected, Read(layers - 1));
-        if (wholeFill) Assert.Equal(expected, Read(layers / 2));
+        var pending = image.MayClearDepthBeforeSample;
+        if (layers > 1) Assert.Equal(readOnly ? 64 : 255, Read(0));
+        Assert.Equal(last, Read(layers - 1));
+        Assert.Equal(middle, Read(layers / 2));
+        Assert.Equal(!expanded && (layers == 1 || filled > 1), pending);
     }
 
     // A pass renders the layers all its targets have. The clear it loads, from the registers or from the HTile, leaves the other layers
@@ -222,6 +228,36 @@ public sealed unsafe partial class RenderHostDeviceTests
         scene.Pass(tests);
         scene.Pass(tests with { DepthView = 1 | (1u << 13) });
         scene.AssertLayers(scene.Depth with { DepthView = 1u << 13 }, texel => Assert.Equal(first, texel), texel => Assert.Equal(second, texel));
+    }
+
+    // The first pass clears both planes, or it writes nothing: then depth loads the clear a new surface starts with, and stencil its memory (0).
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ALayeredPassLoadsOnlyTheHtileClearsOfEachPlane(bool depthFirst, bool readOnly)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan, stencil: true, layers: 2);
+        var depth = scene.Depth with { DepthView = 1u << 13, DepthControl = 3u | (7u << 4) | (7u << 8) };
+        scene.Pass(depth with { RenderControl = readOnly ? 0u : 3u }, 0.5f, 2);
+        const uint depthOnly = 0xFFFFFFF0, stencilOnly = 0xFFFFFC0F;
+        scene.FillHtile(2, depthFirst ? stencilOnly : depthOnly);
+        scene.FillHtile(1, depthFirst ? depthOnly : stencilOnly);
+        scene.Pass(depth);
+        var image = scene.Image(depth);
+        var stencil = scene.Harness.ReadImageBytes(image, ImageAspectFlags.StencilBit);
+        var z = MemoryMarshal.Cast<byte, float>(scene.Harness.ReadImageBytes(image, ImageAspectFlags.DepthBit));
+        for (var layer = 0; layer < 2; layer++)
+        {
+            var clearDepth = (layer == 0) == depthFirst;
+            var offset = layer * (int)(Size * Size);
+            Assert.False(z.Slice(offset, (int)(Size * Size)).ContainsAnyExcept(clearDepth ? 0.75f : 0.5f));
+            Assert.False(stencil.AsSpan(offset, (int)(Size * Size)).ContainsAnyExcept((byte)(!clearDepth ? 5 : readOnly ? 0 : 2)));
+        }
+
+        Assert.Equal(default, scene.Harness.Images.PendingHtileClears(depth.HtileBase, 0, 2));
     }
 
     // An HTile that holds stencil clears each plane by its own field of the words. After a fill whose stencil field (bits 9:8) is 0

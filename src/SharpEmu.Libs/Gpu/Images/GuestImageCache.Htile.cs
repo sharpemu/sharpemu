@@ -8,10 +8,7 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-// The HTile words of depth the host renders to. The DB keeps the HTile of a depth target up to date as it renders; the host
-// keeps depth uncompressed and writes none, so a guest shader that reads the words (Rayman Legends Retold classifies tiles by
-// ZMask) found stale bytes. A bind that writes depth marks its slices stale; the words are generated from the depth image
-// when something reads the memory (PublishStaleHtiles), so a target the guest never reads costs nothing.
+// Host depth is uncompressed. Generate HTile words from the written slices only when guest memory is read.
 public sealed partial class GuestImageCache
 {
     private readonly record struct StaleHtile(ulong Address, ResourceSlotIdentifier Image, uint Slices, ulong SliceSize, ulong RangeSize,
@@ -195,7 +192,6 @@ public sealed partial class GuestImageCache
         List<StaleHtile>? work = null;
         using (var held = _lock.Hold())
         {
-            List<ulong>? gone = null;
             foreach (var (htileAddress, metadata) in _staleHtiles)
             {
                 var slices = StaleSlicesIn(htileAddress, metadata, address, size);
@@ -208,21 +204,10 @@ public sealed partial class GuestImageCache
                 metadata.ClearStale(slices);
                 (work ??= []).Add(new StaleHtile(htileAddress, metadata.StaleImage, slices, metadata.StaleSliceSize, metadata.StaleRangeSize,
                     metadata.StaleDepthClear, metadata.StaleStencilClear));
-                if (metadata.StaleMask == 0)
-                {
-                    (gone ??= []).Add(htileAddress);
-                }
+                if (metadata.StaleMask == 0) _staleHtiles.Remove(htileAddress);
             }
 
-            if (gone != null)
-            {
-                foreach (var htileAddress in gone)
-                {
-                    _staleHtiles.Remove(htileAddress);
-                }
-
-                Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
-            }
+            Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
         }
 
         if (work == null)

@@ -1562,7 +1562,8 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     [InlineData(false)]
     [InlineData(true)]
     [InlineData(false, true)]
-    public void DepthTarget_AnHtileClearEndsForEveryLayerItsPassRenders(bool atTheJoin, bool explicitClear = false)
+    [InlineData(true, false, true)]
+    public void DepthTarget_AnHtileClearEndsForEveryLayerItsPassRenders(bool atTheJoin, bool explicitClear = false, bool secondOnly = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan);
@@ -1579,6 +1580,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             else Assert.False(LoadsHtileClear(presenter, address, 0, 3));
 
             Assert.True(harness.Images.ClearMetadata(address + 0x10000));
+            if (secondOnly) Assert.True(harness.Images.SetMetadataSlice(address + 0x10000, 0, false));
             if (explicitClear) _ = LoadsHtileClear(presenter, address, 0, 2, clear: true);
             else if (atTheJoin)
             {

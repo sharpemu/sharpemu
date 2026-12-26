@@ -91,7 +91,8 @@ public sealed class SurfaceMetadata
 
     internal bool MaskedDepthClear;
 
-    // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them.
+    // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them. The image and the size of
+    // a slice are those of the last bind while no slice is stale.
     public ResourceSlotIdentifier StaleImage;
     public ulong StaleSliceSize;
     public ulong StaleRangeSize;

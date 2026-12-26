@@ -650,6 +650,55 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // A load clears every layer of its view. Layers that differ in their pending clears get them here, those with the same planes together.
+        private bool ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
+            ImageAspectFlags planes, bool onlyMixed)
+        {
+            Span<ImageAspectFlags> layers = stackalloc ImageAspectFlags[(int)view.LayerCount];
+            var pending = _imageCache.PendingHtileClears(htile, view.BaseLayer, view.LayerCount, layers) & planes;
+            foreach (ref var layer in layers) layer &= planes;
+            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return false;
+
+            EndRendering();
+            var command = BeginBatchedGuestCommands();
+            TransitionImage(image, AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit,
+                new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
+            NoteDepthAspectWrites(pending);
+            for (int first = 0, end; first < layers.Length; first = end)
+            {
+                var cleared = layers[first];
+                for (end = first + 1; end < layers.Length && layers[end] == cleared;) end++;
+                if (cleared == 0) continue;
+                var part = view with { BaseLayer = view.BaseLayer + (uint)first, LayerCount = (uint)(end - first) };
+                if ((cleared & ImageAspectFlags.DepthBit) != 0) ConsumeHtileClears(htile, part.BaseLayer, part.LayerCount);
+                if ((cleared & ImageAspectFlags.StencilBit) != 0) _imageCache.ConsumeStencilClear(htile, part.BaseLayer, part.LayerCount);
+                var attachment = new RenderingAttachmentInfo
+                {
+                    SType = StructureType.RenderingAttachmentInfo,
+                    ImageView = image.GetOrCreateView(part),
+                    ImageLayout = ImageLayout.General,
+                    LoadOp = AttachmentLoadOp.Clear,
+                    StoreOp = AttachmentStoreOp.Store,
+                    ClearValue = new ClearValue { DepthStencil = value },
+                };
+                var rendering = new RenderingInfo
+                {
+                    SType = StructureType.RenderingInfo,
+                    RenderArea = new Rect2D(new Offset2D(0, 0), area),
+                    LayerCount = part.LayerCount,
+                    PDepthAttachment = (cleared & ImageAspectFlags.DepthBit) != 0 ? &attachment : null,
+                    PStencilAttachment = (cleared & ImageAspectFlags.StencilBit) != 0 ? &attachment : null,
+                };
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    _vk.CmdBeginRendering(command, &rendering);
+                    _vk.CmdEndRendering(command);
+                }
+            }
+
+            return true;
+        }
+
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {
             if (_worker)
@@ -671,15 +720,20 @@ internal static unsafe partial class VulkanVideoPresenter
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             var layers = resolution.Request.View.LayerCount;
+            // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
+            var loadsStencil = LoadsHtileStencil(in depth);
+            var mixedClear = resolution.HasHtile && layers > 1 && ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
+                resolution.Request.View, new Extent2D(resolution.Width, resolution.Height),
+                new ClearDepthStencilValue(depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue),
+                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true);
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
             if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
                 ConsumeHtileClears(resolution.HtileAddress, layer, layers);
             }
 
-            // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
-            var stencilClear = LoadsHtileStencil(in depth) && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
-            if ((metadataClear || stencilClear) && !writes)
+            var stencilClear = loadsStencil && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
+            if ((mixedClear || metadataClear || stencilClear) && !writes)
             {
                 _imageCache.MarkDepthTargetCleared(depth.Image);
             }

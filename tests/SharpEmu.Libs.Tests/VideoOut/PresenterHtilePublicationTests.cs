@@ -50,7 +50,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
 
     // The depth surface at the start of the mapping holds the clear value everywhere but in two tiles: the tile at (3, 0) holds
     // 0.25 and 0.5, the tile at (1, 1) holds 0.75 only. The HTile sits 0x10000 into the mapping.
-    private (ulong Depth, ulong Htile) Prepare(PresenterUnderTest presenter, out ImageRequest request)
+    private (ulong Depth, ulong Htile) Prepare(PresenterUnderTest presenter, out ImageRequest request, uint layers = 1)
     {
         var harness = presenter.Harness;
         var address = harness.MapBacked(0x20000, ReadWrite);
@@ -82,8 +82,8 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         }
 
         Assert.True(harness.Memory.TryWrite(address, depthBytes));
-        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), 1, 4, 1), Format.D32Sfloat);
+        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length * layers, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), layers, 4, 1), Format.D32Sfloat);
         request.Description.Metadata.Kind = MetadataKind.Htile;
         request.Description.Metadata.Range = new GuestSpan(htile, HtileBytes);
         request.Description.HtileClearMask = 0;
@@ -384,13 +384,15 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
 
     // The render thread loads the stencil half of an HTile clear. A worker hands back a draw that uses stencil while one is pending,
     // and the join refuses its segment when one arrived after the worker recorded it.
-    [Fact]
-    public void AWorkersStencilBind_LeavesAPendingHtileStencilClearToTheRenderThread()
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    public void AWorkersStencilBind_LeavesAPendingHtileStencilClearToTheRenderThread(uint layers)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan);
-        var (address, htile) = Prepare(presenter, out var depth);
-        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+        var (address, htile) = Prepare(presenter, out var depth, layers);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height * layers);
         depth.Description.PixelFormat = Format.D32SfloatS8Uint;
         depth.Description.Metadata.StencilCompressed = true;
         depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
@@ -407,7 +409,8 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             void ClearStencil()
             {
                 Assert.True(images.ClearMetadata(htile, 0x000000F0));
-                Assert.True(images.SetMetadataSlice(htile, 0, false));
+                for (uint i = 0; i < layers; i++) Assert.True(images.SetMetadataSlice(htile, i, false));
+                if (layers > 1) Assert.True(images.ConsumeStencilClear(htile, 0, 1));
             }
 
             var bind = StencilBind(tested: true);
@@ -421,7 +424,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
                 Assert.True((bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
                 ClearStencil();
                 Assert.Equal(!worker.Target.State.StencilTestEnabled, (bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
-                Assert.True(images.ConsumeStencilClear(htile, 0, 1));
+                Assert.True(images.ConsumeStencilClear(htile, layers - 1, 1));
             }
 
             ClearStencil();

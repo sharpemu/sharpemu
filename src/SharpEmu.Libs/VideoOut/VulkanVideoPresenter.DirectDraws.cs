@@ -818,9 +818,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (recipe.ColorMetadata is { } template && !DirectColorsSettled(template)) return false;
             ref readonly var depth = ref recipe.Depth;
             if (depth.Target.Target is not { HasHtile: true } target) return true;
-            var layer = target.Request.View.BaseLayer;
-            return !_imageCache.IsMetadataCleared(target.HtileAddress, layer) &&
-                (!LoadsHtileStencil(in depth) || !_imageCache.IsStencilClearPending(target.HtileAddress, layer));
+            var view = target.Request.View;
+            var pending = _imageCache.PendingHtileClears(target.HtileAddress, view.BaseLayer, view.LayerCount);
+            return (LoadsHtileStencil(in depth) ? pending : pending & ImageAspectFlags.DepthBit) == 0;
         }
 
         private bool DirectColorsSettled(ResolvedDraw template)

@@ -1574,12 +1574,13 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (var entry in requests.DepthClears)
             {
-                if (entry.LoadsStencil && _imageCache.IsStencilClearPending(entry.Htile, entry.BaseLayer))
+                var pending = _imageCache.PendingHtileClears(entry.Htile, entry.BaseLayer, entry.HasArea ? entry.Layers : entry.View.LayerCount);
+                if (entry.LoadsStencil && (pending & ImageAspectFlags.StencilBit) != 0)
                 {
                     return false;
                 }
 
-                if (!_imageCache.IsMetadataCleared(entry.Htile, entry.BaseLayer))
+                if ((pending & ImageAspectFlags.DepthBit) == 0)
                 {
                     continue;
                 }
@@ -2664,8 +2665,9 @@ internal static unsafe partial class VulkanVideoPresenter
             // of the segment. The draw's own depth clear, or an earlier use of the image other than as depth, which a read of
             // the bindless heap can be, stops the worker.
             var layer = resolution.Request.View.BaseLayer;
+            var clears = resolution.HasHtile ? _imageCache.PendingHtileClears(resolution.HtileAddress, layer, resolution.Request.View.LayerCount) : 0;
             var pending = false;
-            if (resolution.HasHtile && (resolution.DepthClearEnabled || _imageCache.IsMetadataCleared(resolution.HtileAddress, layer)))
+            if (resolution.HasHtile && (resolution.DepthClearEnabled || (clears & ImageAspectFlags.DepthBit) != 0))
             {
                 if (resolution.DepthClearEnabled || HasNonDepthUse(depth.Image) ||
                     (_hazards is { AfterHeapRead: true } && Image(depth.Image).HeapChanged is not null))
@@ -2677,7 +2679,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var loadsStencil = LoadsHtileStencil(in depth);
-            if (loadsStencil && _imageCache.IsStencilClearPending(resolution.HtileAddress, layer))
+            if (loadsStencil && (clears & ImageAspectFlags.StencilBit) != 0)
             {
                 throw Serial("stencil clear");
             }
@@ -2810,43 +2812,16 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (var entry in clears)
             {
-                _imageCache.NoteDepthClearValue(entry.Htile, BitConverter.UInt32BitsToSingle(entry.ClearWord));
-                if (!_imageCache.IsMetadataCleared(entry.Htile, entry.BaseLayer))
+                var depth = BitConverter.UInt32BitsToSingle(entry.ClearWord);
+                _imageCache.NoteDepthClearValue(entry.Htile, depth);
+                if (entry.HasArea)
                 {
-                    continue;
+                    ClearPendingLayers(entry.Expected, entry.Htile, entry.View with { LayerCount = entry.Layers }, new Extent2D(entry.Width, entry.Height),
+                        new ClearDepthStencilValue(depth, 0), ImageAspectFlags.DepthBit, onlyMixed: false);
                 }
-
-                if (!entry.HasArea)
+                else if ((_imageCache.PendingHtileClears(entry.Htile, entry.BaseLayer, entry.View.LayerCount) & ImageAspectFlags.DepthBit) != 0)
                 {
                     throw SubmissionScheduler.Fatal($"A slice depth clear has no rendering area: htile=0x{entry.Htile:X16}.");
-                }
-
-                ConsumeHtileClears(entry.Htile, entry.BaseLayer, entry.Layers);
-                EndRendering();
-                var command = BeginBatchedGuestCommands();
-                var view = entry.View;
-                TransitionImage(entry.Expected, AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit,
-                    new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
-                var depth = new RenderingAttachmentInfo
-                {
-                    SType = StructureType.RenderingAttachmentInfo,
-                    ImageView = entry.NativeView,
-                    ImageLayout = ImageLayout.General,
-                    LoadOp = AttachmentLoadOp.Clear,
-                    StoreOp = AttachmentStoreOp.Store,
-                    ClearValue = new ClearValue { DepthStencil = new ClearDepthStencilValue(BitConverter.UInt32BitsToSingle(entry.ClearWord), 0) },
-                };
-                var rendering = new RenderingInfo
-                {
-                    SType = StructureType.RenderingInfo,
-                    RenderArea = new Rect2D(new Offset2D(0, 0), new Extent2D(entry.Width, entry.Height)),
-                    LayerCount = entry.Layers,
-                    PDepthAttachment = &depth,
-                };
-                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-                {
-                    _vk.CmdBeginRendering(command, &rendering);
-                    _vk.CmdEndRendering(command);
                 }
             }
         }
