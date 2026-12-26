@@ -118,6 +118,36 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         }
     }
 
+    // The workers get a batch of draws that cannot be strands behind other work, once the command thread has closed it and the render thread has a recipe for each draw.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AClosedBatchBehindOtherWorkBecomesASlice(bool recipes)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            for (var index = 0; index < 2; index++)
+            {
+                var batch = new SharpEmu.Libs.Gpu.Direct.DirectBatch(small: true);
+                for (var draw = 0; draw < 8; draw++)
+                {
+                    batch.Draws[draw].Variant = new(null!, default) { Recipe = recipes || draw < 7 ? this : null, Unstrandable = true };
+                    Assert.True(batch.TryPublish());
+                }
+
+                cutter.Add(batch);
+                Assert.Empty(cutter.Cut());
+            }
+
+            cutter.Call(static () => { });
+            Assert.Equal(recipes ? 1 : 0, cutter.Cut().Count);
+            Assert.Equal((3, 2), (cutter.Run(), cutter.Executed.Count));
+        });
+    }
+
     // What the command thread queues while the render thread runs an item goes to the workers behind that item, the tail only when
     // no slice stands in front of it or when the command thread waits.
     [Theory]

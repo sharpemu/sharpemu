@@ -104,7 +104,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             var recorder = new RenderRecorder(presenter.RenderHost, provider, true, returnsRecords: false);
             var sink = new SliceDrawSink();
             var executor = new RenderExecutor(presenter.RenderHost, provider, sink);
-            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter));
+            var inline = 0;
+            using var cutter = presenter.Run(() => new ShortSliceTests.Cutter(presenter, record: worker ? _ => inline++ : null));
             presenter.Run(cutter.BindToPresenter);
             var targets = new[] { RegisterWords.Color(Map(), Size, Size), RegisterWords.Color(Map(), Size, Size) };
             if (rectangles) targets = [.. targets, RegisterWords.Color(Map(), Size, Size)];
@@ -181,11 +182,34 @@ public sealed unsafe partial class RenderHostDeviceTests
             }
             byte[] last = [];
             var second = 1;
-            void Compare(bool? changed = true)
+            DirectBatch Repeat()
+            {
+                harness.Cache.RefreshSnapshot();
+                var repeated = new DirectBatch(small: true);
+                new ReadOnlySpan<uint>(batch.Words, batch.Used).CopyTo(new Span<uint>(repeated.Words, batch.Used));
+                for (var index = 0; index < 8; index++)
+                {
+                    Assert.True(repeated.TryPublish());
+                }
+
+                return repeated;
+            }
+            // How many items a worker leaves to the render thread.
+            int RunInSlice(DirectBatch repeated)
+            {
+                inline = 0;
+                presenter.InvokeMethod("FlushBatchedGuestCommands");
+                cutter.Call(static () => { });
+                cutter.Add(repeated);
+                cutter.AsProducer(host.FlushSlice);
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                cutter.Run();
+                return inline;
+            }
+            void Compare(bool? changed = true, bool sliced = false)
             {
                 presenter.Run(() =>
                 {
-
                     presenter.InvokeMethod("NoteObservation");
                     // Once it can, the second draw goes first: nobody has brought the card what it reads by address.
                     foreach (var i in batch.Draws[1].Variant.Recipe is null ? [0, 1] : (int[])[1, 0])
@@ -233,8 +257,31 @@ public sealed unsafe partial class RenderHostDeviceTests
             Triangle(positions + 48, 0.25f);
             for (var i = 0; i < 2; i++) Evaluate(batch.Draws[i].Variant.State.Vertex!, Mesh(positions + 48), batch.Words + batch.Draws[i].Words);
             Compare();
-            Write(shifts, BitConverter.SingleToUInt32Bits(0.25f));
+            // The targets keep what earlier draws covered, so each step reaches further.
+            void Shift(float distance = 0.25f) => Write(shifts, BitConverter.SingleToUInt32Bits(distance));
+            Shift();
             Compare();
+            if (worker)
+            {
+                Shift(0.5f);
+                Compare(sliced: true);
+                if (arguments != 0)
+                {
+                    // A worker cannot record the second draw. It keeps the first one, and the render thread goes on behind it.
+                    Shift(0.75f);
+                    var unknown = Map();
+                    Write(unknown, 3, 1, 0, 0);
+                    presenter.Run(() =>
+                    {
+                        var refused = Repeat();
+                        refused.Draws[1].Arguments = unknown;
+                        Assert.Equal((1, 1), (RunInSlice(refused), refused.First));
+                        presenter.InvokeMethod("FlushBatchedGuestCommands");
+                    });
+                    harness.Finish();
+                    Assert.NotEqual(last, Pixels(1));
+                }
+            }
             Triangle(source, 1);
             presenter.Run(() => harness.Cache.CopyBuffer(positions + 48, source, 24, false, false));
             if (rectangles) { Compare(); return; }
@@ -245,7 +292,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 batch.Draws[0].Count = batch.Draws[1].Count = 3;
                 Compare();
                 Instances(2);
-                Compare();
+                Compare(sliced: worker);
                 return;
             }
             Write(source + 64, 0, 1, 0, 0);

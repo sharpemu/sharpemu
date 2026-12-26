@@ -738,6 +738,7 @@ internal static unsafe partial class VulkanVideoPresenter
             else if (recipe.Entry.UsesPushDescriptors && recipe.VertexWrites != 0 && !recipe.VertexImagesOnly) recipe.Unstrandable = StrandHole.PushSet;
             RefreshDirectEpochs();
             NoteDirectImages(recipe);
+            variant.Unstrandable = recipe.Unstrandable != StrandHole.None;
             variant.Recipe = recipe;
         }
 

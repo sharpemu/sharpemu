@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.ExceptionServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -33,6 +34,25 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         var record = typeof(AgcExports.CommandStreamTranslation).GetMethod("RecordKnownColorTargets",
             BindingFlags.Static | BindingFlags.NonPublic)!.CreateDelegate<Action<RegisterBanks>>(state);
         return (record, (Dictionary<ulong, ColorTargetWords>)field.GetValue(state)!);
+    }
+
+    [Fact]
+    public void DirectBatchesReuseTheirArenasAcrossBursts()
+    {
+        if (fixture.Vulkan is null) return;
+        using var stream = new FlipStream(fixture.Vulkan);
+        var producer = new AgcExports.CommandStreamTranslation.DirectDrawProducer(stream.Translation);
+        var batches = new DirectBatch[96];
+        void Burst()
+        {
+            for (var i = 0; i < batches.Length; i++) batches[i] = producer.NextBatch(64, continues: true);
+            foreach (var batch in batches) producer.Recycle(batch, 0, reusable: true);
+        }
+
+        Burst();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        Burst();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 4096);
     }
 
     [Fact]

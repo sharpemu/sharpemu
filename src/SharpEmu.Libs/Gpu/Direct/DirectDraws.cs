@@ -177,6 +177,8 @@ internal sealed class DirectVariant(DirectState state, DirectKey key)
     internal bool Writes;
     internal bool Groupable;
     internal object? Recipe;
+    // The recipe cannot be recorded apart from the pass.
+    internal bool Unstrandable;
     internal int FailedCaptures;
     internal volatile bool Refused;
 }
@@ -227,6 +229,11 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
     internal DirectKey Targets;
     internal DirectVariant? Written;
     internal int Reached;
+    // Positive when most of its first draws cannot be strands. The workers record such a batch in slices; any other runs on the render thread, which splices its strands.
+    private int _unstrandable;
+    internal bool InSlice => _unstrandable > 0;
+    // The draws in front of it have run.
+    internal int First;
     private int _state;
 
     internal DirectBatch(bool small = false)
@@ -250,9 +257,21 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
 
     internal int State => Volatile.Read(ref _state);
 
+    // Only the render thread learns the recipe of a draw, when it records one that has none.
+    internal bool HasRecipes
+    {
+        get
+        {
+            foreach (ref readonly var draw in Draws.AsSpan(0, Published))
+                if (draw.Variant.Recipe is null) return false;
+            return true;
+        }
+    }
+
     internal bool TryPublish()
     {
         if (Interlocked.CompareExchange(ref _state, (Count + 1) << 1, Count << 1) != Count << 1) return false;
+        if (Count < DirectStrand.Draws - 1) _unstrandable += Draws[Count].Variant is { Unstrandable: true } ? 1 : -1;
         Count++;
         return true;
     }
@@ -263,7 +282,7 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
     {
         if (!Open) return null;
         var begin = Count & -DirectStrand.Draws;
-        var strand = strands && Count - begin >= DirectStrand.MinimumDraws && Volatile.Read(ref Reached) <= begin ? Split(begin, Count) : null;
+        var strand = strands && !InSlice && Count - begin >= DirectStrand.MinimumDraws && Volatile.Read(ref Reached) <= begin ? Split(begin, Count) : null;
         return (Interlocked.Or(ref _state, 1) & 1) == 0 ? strand : null;
     }
 
@@ -281,6 +300,8 @@ internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
         Targets = default;
         Written = null;
         Reached = 0;
+        First = 0;
+        _unstrandable = 0;
         Array.Clear(Strands);
         Volatile.Write(ref _state, 0);
     }

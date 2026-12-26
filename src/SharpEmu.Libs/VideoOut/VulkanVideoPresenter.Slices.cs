@@ -11,6 +11,7 @@ using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -645,6 +646,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int Attached;
         public string? SerialReason;
         public bool StopsRecording;
+        // Draws of the batch behind its items that it holds as well.
+        public int Draws;
         public bool YieldedPrefix;
         public int InlineAfter;
         public long ReleaseTo;
@@ -681,6 +684,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // Stores and labels: the worker records around them and the render thread runs them at the join.
         public int Attached;
         public int Deferred => Items.Count - Attached;
+        // The draws of batches beyond their first.
+        public int BatchDraws;
+        public int Cost => Deferred + BatchDraws;
         public readonly ConcurrentQueue<SliceSegment> Segments = new();
         public readonly ManualResetEventSlim Progress = new(false);
         public readonly ManualResetEventSlim Done = new(false);
@@ -1100,7 +1106,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             try
             {
-                if (segment.Count == 0)
+                if (segment is { Count: 0, Draws: 0 })
                 {
                     _segmentsEmpty.Increment();
                     if (segment.Buffer is { } emptyBuffer)
@@ -1831,10 +1837,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     Volatile.Write(ref slice.ItemsStarted, index + 1);
                     var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                    var depthClearMark = -1;
-                    var htileMarkCount = 0;
-                    int pendingMark = 0, nativeUses = 0, nativeEntries = 0, redescriptions = 0;
-                    long pendingWriter = 0;
                     _deferredMetadataForItem = false;
                     try
                     {
@@ -1870,6 +1872,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             _writerScopes = segment.Requests.Graphics;
                             if (segment.Requests.Graphics) segment.Requests.ImageProof = new SliceImageValidationProof(_imageCache);
                         }
+                        _mark = new RequestMark(segment.Requests);
                         if (work is null)
                         {
                             if (isStore) RecordSliceStore(slice.Items[index]);
@@ -1879,18 +1882,15 @@ internal static unsafe partial class VulkanVideoPresenter
                             continue;
                         }
 
-                        pendingMark = segment.Requests.PendingColorMetadataUses?.Count ?? 0;
-                        pendingWriter = segment.Requests.PendingMetadataWriter;
-                        nativeUses = segment.Requests.NativeColorUses.Count;
-                        nativeEntries = segment.Requests.NativeColorEntries.Count;
-                        redescriptions = segment.Requests.DccRedescriptions.Count;
-                        depthClearMark = segment.Requests.DepthClears.Count;
-                        htileMarkCount = segment.Requests.HtileMarks.Count;
                         _hazards!.AfterHeapRead = segment.Requests.Heaps.Count != 0;
                         _itemSequence = slice.Items[index].Sequence;
                         if (work is SharpEmu.Libs.Agc.AgcExports.GlobalBarrierWork)
                         {
                             RecordGuestCacheFlush();
+                        }
+                        else if (work is DirectBatch batch)
+                        {
+                            RecordSliceBatch(batch);
                         }
                         else
                         {
@@ -1927,26 +1927,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     catch (SerialRequiredException serial)
                     {
-                        // The item runs on the render thread, so the clear entries it made leave the segment.
-                        if (depthClearMark >= 0 && segment!.Requests.DepthClears.Count > depthClearMark)
-                        {
-                            var dropped = segment.Requests.DepthClears.Count - depthClearMark;
-                            segment.Requests.DepthClears.RemoveRange(depthClearMark, dropped);
-                            segment.Requests.DepthClearKeys.RemoveRange(depthClearMark, dropped);
-                        }
-
-                        if (depthClearMark >= 0 && segment!.Requests.HtileMarks.Count > htileMarkCount)
-                        {
-                            segment.Requests.HtileMarks.RemoveRange(htileMarkCount, segment.Requests.HtileMarks.Count - htileMarkCount);
-                        }
-
-                        if (depthClearMark >= 0)
-                        {
-                            segment!.Requests.DccRedescriptions.RemoveRange(redescriptions, segment.Requests.DccRedescriptions.Count - redescriptions);
-                        }
-
-                        DropPendingColorMetadata(segment!.Requests, pendingMark, pendingWriter, nativeUses, nativeEntries);
-                        segment!.SerialReason = serial.Message;
+                        DropRequests(segment!.Requests);
+                        segment.SerialReason = serial.Message;
                         segment.StopsRecording = !serial.Resumable;
                         if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _serialReasons.GetOrAdd(serial.Message, static _ => new StrongBox<long>()).Value);
                         EndSegment(slice, segment);
@@ -1978,6 +1960,42 @@ internal static unsafe partial class VulkanVideoPresenter
                 slice.Chunks = _arena!.TakeChunks();
                 slice.DescriptorPools = _sliceDescriptors!.TakePools();
                 _segment = null;
+            }
+        }
+
+        private readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries)
+        {
+            public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
+                requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count)
+            {
+            }
+        }
+
+        // In front of the item, or the draw of a batch, that the worker records.
+        private RequestMark _mark;
+
+        // The render thread runs what the worker could not record, so the clears it asked for leave the segment.
+        private void DropRequests(SliceRequests requests)
+        {
+            var clears = requests.DepthClears.Count - _mark.DepthClears;
+            requests.DepthClears.RemoveRange(_mark.DepthClears, clears);
+            requests.DepthClearKeys.RemoveRange(_mark.DepthClears, clears);
+            requests.HtileMarks.RemoveRange(_mark.HtileMarks, requests.HtileMarks.Count - _mark.HtileMarks);
+            DropPendingColorMetadata(requests, _mark.MetadataUses, _mark.MetadataWriter, _mark.ColorUses, _mark.ColorEntries);
+        }
+
+        private readonly ResolvedDraw _batchDraw = new();
+
+        private void RecordSliceBatch(DirectBatch batch)
+        {
+            for (var index = 0; index < batch.Published; index++)
+            {
+                _mark = new RequestMark(Requests);
+                _batchDraw.Reset();
+                DirectDraws.Fill(_batchDraw, in batch.Draws[index], batch.Words + batch.Draws[index].Words);
+                _hazards!.AfterHeapRead = Requests.Heaps.Count != 0;
+                _workerRecorder!.RecordBatchDraw(_batchDraw, index);
+                _segment!.Draws = index + 1 < batch.Published ? index + 1 : 0;
             }
         }
 
@@ -2210,7 +2228,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private void EndSegment(RenderSlice slice, SliceSegment segment)
         {
             EndRendering();
-            if (segment.Count == 0)
+            if (segment is { Count: 0, Draws: 0 })
             {
                 _scheduler.EndDiscardedRecording(_workerBuffer!);
             }

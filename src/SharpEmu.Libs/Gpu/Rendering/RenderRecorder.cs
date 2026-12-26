@@ -42,6 +42,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly Dictionary<ShaderProgramInfo, bool> _tableReplayablePrograms = new(ReferenceEqualityComparer.Instance);
     private bool _replayValid;
     private long _replaySequence;
+    // The place of the draw in its batch, which is one item of the stream.
+    private int _batchDraw;
+    private int _replayBatchDraw;
     private ShaderStageResources _replayVertex;
     private ShaderStageResources _replayPixel;
     private VertexInputBuffer[] _replayVertexBuffers = [];
@@ -418,6 +421,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 _pool.Return(record);
             }
         }
+    }
+
+    internal void RecordBatchDraw(ResolvedDraw record, int index)
+    {
+        _batchDraw = index;
+        try { RecordDraw(record); }
+        finally { _batchDraw = 0; }
     }
 
     private void RecordDraw(ResolvedDraw record)
@@ -1273,7 +1283,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayVertexBuffers = vertexInput.Buffers;
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
-        _replaySequence = sequence;
+        (_replaySequence, _replayBatchDraw) = (sequence, _batchDraw);
         _replayCanShareRun = canShareRun;
         _replayValid = true;
         _host.SealDrawReplay();
@@ -1296,7 +1306,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var sequence = _host.CurrentItemSequence;
-        if (sequence == 0 || sequence != _replaySequence + 1)
+        if (sequence == 0 || (_batchDraw == 0 ? sequence != _replaySequence + 1 : sequence != _replaySequence || _batchDraw != _replayBatchDraw + 1))
         {
             return ReplayMiss(0);
         }
@@ -1423,7 +1433,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x700);
         }
 
-        _replaySequence = sequence;
+        (_replaySequence, _replayBatchDraw) = (sequence, _batchDraw);
         _host.SealDrawReplay();
         _drawReplays.Increment();
         return true;

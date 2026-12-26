@@ -61,7 +61,7 @@ public static partial class AgcExports
 
         private unsafe void RunDirectBatch(DirectBatch batch)
         {
-            var index = 0;
+            var index = batch.First;
             var recorded = 0;
             do
             {
@@ -107,12 +107,12 @@ public static partial class AgcExports
             return batch.TryFinish(consumed);
         }
 
-        private sealed unsafe class DirectDrawProducer
+        internal sealed unsafe class DirectDrawProducer
         {
             private const int IndexSlots = 4096;
             private const int MaximumStates = 32768;
             private const int MaximumLargeBatches = 256;
-            private const int MaximumSpareBatches = 64;
+            private const int MaximumSpareBatches = 128;
             private const int MaximumSpareSmallBatches = 1024;
             private const ulong VertexOffsetInRegister = 1ul << 24;
             private const ulong FirstInstanceInRegister = 1ul << 25;
@@ -163,7 +163,7 @@ public static partial class AgcExports
                 if (spare.Count < (batch.Small ? MaximumSpareSmallBatches : MaximumSpareBatches)) spare.Enqueue(batch);
             }
 
-            private DirectBatch NextBatch(int words, bool continues = false)
+            internal DirectBatch NextBatch(int words, bool continues = false)
             {
                 _enqueued = false;
                 var small = words <= DirectBatch.SmallWords && (!continues || Volatile.Read(ref _largeBatches) >= MaximumLargeBatches);
@@ -474,7 +474,7 @@ public static partial class AgcExports
                         var next = batch.Count + 1;
                         var begin = next - DirectStrand.Draws;
                         var host = _owner._host;
-                        var strand = next % DirectStrand.Draws == 0 && Volatile.Read(ref batch.Reached) <= begin && host.RecordsDirectStrands ? batch.Split(begin, next) : null;
+                        var strand = next % DirectStrand.Draws == 0 && !batch.InSlice && Volatile.Read(ref batch.Reached) <= begin && host.RecordsDirectStrands ? batch.Split(begin, next) : null;
                         if (batch.TryPublish())
                         {
                             if (strand is not null) host.DispatchDirectStrand(strand);

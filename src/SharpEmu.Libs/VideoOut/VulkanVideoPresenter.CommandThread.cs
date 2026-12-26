@@ -1276,7 +1276,7 @@ internal static partial class VulkanVideoPresenter
         {
             FillUnits();
             var waited = _waitingForSync || Volatile.Read(ref _waitingForSequence) != long.MaxValue;
-            if (_cutting is not { Deferred: >= MinimumSliceItems } tail || (!waited && _queuedSlices != 0)) return;
+            if (_cutting is not { Cost: >= MinimumSliceItems } tail || (!waited && _queuedSlices != 0)) return;
             var unfinished = TakeUnfinishedGroup(tail);
             if (tail.Deferred >= 2 * RestChunkItems) SplitTail();
             else CloseSlice();
@@ -1308,17 +1308,25 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 var item = _draining[_drainIndex];
+                // A worker records a batch without strands while this thread has work in front of it. The command thread may close it until then.
+                var batch = slicing && (_cutting is not null || _unitHead < _units.Count) ? item.Work as Gpu.Direct.DirectBatch : null;
+                // Asked first, because the kind of a closed batch is settled.
+                var open = batch is { Open: true };
+                if (batch is { InSlice: false }) batch = null;
+                if (batch is not null && open) break;
+                if (batch is { HasRecipes: false }) batch = null;
                 _draining[_drainIndex++] = null!;
-                if (slicing && (item.Kind == Kind.Deferred || JoinsSlice(item)))
+                if (slicing && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
+                    if (batch is not null) cutting.BatchDraws += batch.Published - 1;
                     if (item.Kind != Kind.Deferred && ++cutting.Attached < SliceItems)
                     {
                         continue;
                     }
 
-                    var deferred = cutting.Deferred;
+                    var deferred = cutting.Cost;
                     // Give the first wave to separate workers. Once each lane has a slice, use full
                     // slices again to amortize validation, prologue recording and submission.
                     var target = _partnerSize != 0 ? _partnerSize : slicesAhead < workers ? waveSize : SliceItems;
@@ -1377,8 +1385,7 @@ internal static partial class VulkanVideoPresenter
             // The producer has temporarily run dry. Give an already substantial tail to
             // a free lane while the render thread consumes older units. Keep larger tails
             // eligible for the balanced split in RunBatch.
-            if (slicesAhead < workers && _unitHead < _units.Count &&
-                _cutting?.Deferred is >= RestChunkItems and < 2 * RestChunkItems)
+            if (slicesAhead < workers && _unitHead < _units.Count && _cutting is { Cost: >= RestChunkItems, Deferred: < 2 * RestChunkItems })
             {
                 var unfinished = TakeUnfinishedGroup(_cutting);
                 CloseSlice();
@@ -1396,8 +1403,15 @@ internal static partial class VulkanVideoPresenter
             if (last < 0 || last == items.Count - 1 || items[last].Work is null) return null;
 
             var tail = new RenderSlice();
-            for (var i = last + 1; i < items.Count; i++) tail.Items.Add(items[i]);
+            for (var i = last + 1; i < items.Count; i++)
+            {
+                tail.Items.Add(items[i]);
+                if (items[i].Work is Gpu.Direct.DirectBatch batch) tail.BatchDraws += batch.Published - 1;
+            }
+
             items.RemoveRange(last + 1, tail.Items.Count);
+            slice.Attached -= tail.Attached;
+            slice.BatchDraws -= tail.BatchDraws;
             return tail;
         }
 
@@ -1421,7 +1435,7 @@ internal static partial class VulkanVideoPresenter
         private RenderSlice? FlushCutting(int slicesAhead = 0, int limit = 0, string endLabel = "Tail")
         {
             var slice = _cutting!;
-            if (slice.Deferred >= MinimumSliceItems)
+            if (slice.Cost >= MinimumSliceItems)
             {
                 return CloseSlice();
             }
@@ -1678,9 +1692,9 @@ internal static partial class VulkanVideoPresenter
                         suffixQueued = true;
                     }
 
-                    if (segment.Count != 0)
+                    if (segment is not { Count: 0, Draws: 0 })
                     {
-                        ObserveOrderPoint(slice.Items[end - 1].OrderPoint);
+                        ObserveOrderPoint(slice.Items[segment.Draws != 0 ? end : end - 1].OrderPoint);
                     }
 
                     var timeJoin = watchHead || RenderPhaseProfile.Enabled;
@@ -1696,6 +1710,7 @@ internal static partial class VulkanVideoPresenter
                     if (joined)
                     {
                         FinishJoined(slice, segment, end);
+                        if (segment.Draws != 0) ((Gpu.Direct.DirectBatch)slice.Items[end].Work!).First = segment.Draws;
                         ran += segment.Count;
                         betweenItems();
                         CutAhead();

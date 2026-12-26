@@ -66,7 +66,11 @@ public sealed unsafe partial class RenderHostDeviceTests
             _executor = new RenderExecutor(Presenter.RenderHost, _provider, _sink);
             var one = Map(0x3F800000);
             One = [(uint)one, (uint)(one >> 32), 4, 0];
-            _commands = Presenter.Run(() => new ShortSliceTests.Cutter(Presenter, record: static _ => { }));
+            _commands = Presenter.Run(() => new ShortSliceTests.Cutter(Presenter, record: work =>
+            {
+                var batch = (DirectBatch)work;
+                Assert.Equal(batch.Published, Presenter.InvokeMethod("RecordDirect", batch, 0, batch.Published, _recorder));
+            }));
             Presenter.Run(_commands.BindToPresenter);
         }
 
@@ -85,12 +89,22 @@ public sealed unsafe partial class RenderHostDeviceTests
             Harness.Store.MarkCpuWrite(address, (ulong)words.Length * sizeof(uint));
         }
 
-        public int Add(RegisterBanks banks, params uint[] user)
+        public int Add(RegisterBanks banks, params uint[] user) => Add(banks, user, new DirectDraw { Count = VertexCount, Instances = 1 });
+
+        // An indexed draw for each of the records at these offsets from the arguments.
+        public int AddIndirect(RegisterBanks banks, uint[] user, ulong indices, ulong arguments, uint[] offsets) =>
+            Add(banks, user, new DirectDraw { IndexAddress = indices, Arguments = arguments, Offsets = offsets, Count = VertexCount, Instances = 1 });
+
+        private int Add(RegisterBanks banks, uint[] user, DirectDraw draw)
         {
             _provider.Use(user, banks.Context.RenderTargetMask > 0xF ? 2 : 1);
-            Presenter.Run(() => _executor.DrawAuto(1, banks, Draw()));
+            Presenter.Run(() =>
+            {
+                if (draw.Arguments == 0) _executor.DrawAuto(1, banks, Draw());
+                else _executor.DrawIndexedCore(1, banks, new DrawIndexedArguments(0, 0, draw.Count, draw.IndexAddress, 1, 1, 0, 0, DrawOffsetSource.IndirectArguments, draw.Arguments), draw.Offsets);
+            });
             var key = new DirectKey((ulong)Interlocked.Increment(ref _keys), 0xD1EC7);
-            var state = new DirectState(key, false);
+            var state = new DirectState(key, draw.Arguments != 0);
             state.Learn(_sink.Draw);
             Assert.Null(state.Refusal);
             var words = _batch.Words + _batch.Used;
@@ -98,7 +112,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             Evaluate(state.Pixel!, user, words);
             Assert.Null(DirectDraws.Mismatch(state, words, _sink.Draw));
             DirectDraws.Complete(new DirectCandidate(state, key, new ReadOnlySpan<uint>(words, state.WordCount).ToArray()), _sink.Draw, _executor);
-            _batch.Draws[_batch.Count] = new DirectDraw { Variant = Assert.IsType<DirectVariant>(DirectDraws.Find(key)), Count = VertexCount, Instances = 1, Words = _batch.Used };
+            _batch.Draws[_batch.Count] = draw with { Variant = Assert.IsType<DirectVariant>(DirectDraws.Find(key)), Words = _batch.Used };
             _batch.Used += state.WordCount;
             Assert.True(_batch.TryPublish());
             return _batch.Count - 1;
@@ -153,7 +167,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.True(general || draw.Variant.Recipe is not null);
         }
 
-        // The draws recorded apart from their pass, as one strand, and then run in it. Returns the pieces of the strand.
+        // The draws recorded apart from their pass, as one strand and not in a slice behind other work, and then run in it. Returns the pieces of the strand.
         public int RecordStrand(params int[] indices)
         {
             Harness.Cache.RefreshSnapshot();
@@ -168,12 +182,15 @@ public sealed unsafe partial class RenderHostDeviceTests
                 Assert.True(batch.TryPublish());
             }
 
-            var strand = batch.Split(0, batch.Count);
-            Presenter.InvokeMethod("DispatchDirectStrand", strand);
+            _commands.Call(static () => { });
+            _commands.Add(batch);
+            _commands.Call(static () => { });
+            Assert.Empty(_commands.Cut());
+            var strand = Assert.IsType<DirectStrand>(batch.Strands[0]);
             Assert.True(SpinWait.SpinUntil(() => strand.Record is not null, TimeSpan.FromSeconds(10)));
             var pieces = (int)strand.Record!.GetType().GetField("PieceCount", PresenterUnderTest.InstanceMembers)!.GetValue(strand.Record)!;
             DirectDrawTally.Spliced.Take();
-            Assert.Equal(indices.Length, Presenter.InvokeMethod("RecordDirect", batch, 0, indices.Length, _recorder));
+            _commands.Run();
             Assert.Equal(indices.Length, DirectDrawTally.Spliced.Take());
             Presenter.InvokeMethod("ReleaseDirectStrands", batch);
             return pieces;
@@ -430,6 +447,26 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.NotNull(image.HeapChanged);
         Assert.Same(image, TargetImage(draws.Presenter, target));
         Assert.True((access & AccessFlags.ColorAttachmentWriteBit) != 0, $"access={access}");
+    }
+
+    // The count passes of a piece all run before its draws. It has only one: the slots of a second can come round to those of the first.
+    [Theory]
+    [InlineData(IndirectGuardPipeline.BatchRecords / 8, 1)]
+    [InlineData(IndirectGuardPipeline.BatchRecords / 4, 2)]
+    public void APieceOfAStrandHasOneCountPass(int records, int pieces)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || !_vulkan!.SupportsSecondaryScopes) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
+        var red = RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1);
+        const uint bytes = (uint)RenderExecutor.IndexedIndirectArgumentsSize;
+        var arguments = draws.Map([.. Enumerable.Repeat(new uint[] { VertexCount, 1, 0, 0, 0 }, records).SelectMany(static record => record)]);
+        draws.Presenter.Run(() => draws.Harness.Cache.ObtainBuffer(arguments, (ulong)records * bytes, isWritten: true));
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var draw = draws.AddIndirect(Banks(target), red, draws.Map(0, 1, 2), arguments, [.. Enumerable.Range(0, records).Select(static record => (uint)record * bytes)]);
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => draws.Record(draw));
+        Assert.Equal((Red, Red), draws.Halves(target));
+
+        draws.Submit(() => Assert.Equal(pieces, draws.RecordStrand([.. Enumerable.Repeat(draw, DirectStrand.MinimumDraws)])));
     }
 
     // Draws to one target and draws to that and another are one piece of a strand, and the piece runs in the pass with both.
