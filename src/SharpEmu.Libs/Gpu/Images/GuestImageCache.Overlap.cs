@@ -130,6 +130,14 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The 16-bit depth conversion size overflows: layers={layers} wideSlice={wideSlice} narrowSlice={narrowSlice}.");
         }
 
+        if (!sourceWide && layers == 1 && !narrow.Description.IsDepth && narrow.Backing.ImageType == ImageType.Type2D &&
+            wide.Backing.ImageType == ImageType.Type2D && (narrow.Backing.Usage & ImageUsageFlags.SampledBit) != 0 &&
+            ViewFormatRules.AreImageViewFormatsCompatible(narrow.Backing.Format, Format.R16Uint, narrow.Backing.Flags))
+        {
+            _blit.Blit(source, destination, Format.R16Uint);
+            return true;
+        }
+
         var wideSize = wideSlice * layers;
         var narrowSize = narrowSlice * layers;
         var narrowCopies = DepthCopies(narrow.Description, narrowSlice, narrow.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);

@@ -256,7 +256,7 @@ public static class BlitShaders
     }
 
     // Each sample of the depth output takes one component of the source color texel.
-    public static byte[] CreateColorToMultisampleDepthFragment()
+    public static byte[] CreateColorToMultisampleDepthFragment(int depthBits = 0)
     {
         var module = new SpirvModuleBuilder();
         module.AddCapability(SpirvCapability.Shader);
@@ -266,9 +266,10 @@ public static class BlitShaders
         var intType = module.TypeInt(32, signed: true);
         var floatType = module.TypeFloat(32);
         var vec2Type = module.TypeVector(floatType, 2);
-        var vec4Type = module.TypeVector(floatType, 4);
+        var component = depthBits == 0 ? floatType : module.TypeInt(32, signed: false);
+        var vec4Type = module.TypeVector(component, 4);
         var ivec2Type = module.TypeVector(intType, 2);
-        var imageType = module.TypeImage(floatType, SpirvImageDim.Dim2D, depth: false, arrayed: false, multisampled: false, sampled: 1, SpirvImageFormat.Unknown);
+        var imageType = module.TypeImage(component, SpirvImageDim.Dim2D, depth: false, arrayed: false, multisampled: false, sampled: 1, SpirvImageFormat.Unknown);
 
         var colorVar = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.UniformConstant, imageType), SpirvStorageClass.UniformConstant);
         module.AddName(colorVar, "color");
@@ -296,7 +297,12 @@ public static class BlitShaders
         var coord = module.AddInstruction(SpirvOp.ConvertFToS, ivec2Type, scaled);
         var texel = module.AddInstruction(SpirvOp.ImageFetch, vec4Type, image, coord, 0x2, module.Constant(intType, 0));
         var sampleId = module.AddInstruction(SpirvOp.Load, intType, sampleIdVar);
-        var depth = module.AddInstruction(SpirvOp.VectorExtractDynamic, floatType, texel, sampleId);
+        var depth = module.AddInstruction(SpirvOp.VectorExtractDynamic, component, texel, sampleId);
+        if (depthBits != 0)
+        {
+            if (depthBits == 24) depth = SpirvNormalized.WidenDepth16(module, depth);
+            depth = module.AddInstruction(SpirvOp.Bitcast, floatType, SpirvNormalized.DecodeMagnitude(module, depth, depthBits));
+        }
         module.AddStatement(SpirvOp.Store, fragDepthVar, depth);
         module.AddStatement(SpirvOp.Return);
         module.EndFunction();

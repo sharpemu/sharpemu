@@ -600,16 +600,7 @@ public static class TilerShaders
         var packed = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(source, 2));
         var shift = shaderModule.Multiply(shaderModule.And(source, shaderModule.GetUnsignedConstant(2)), shaderModule.GetUnsignedConstant(8));
         var value = shaderModule.And(builder.AddInstruction(SpirvOp.ShiftRightLogical, shaderModule.UintType, packed, shift), shaderModule.GetUnsignedConstant(0xffff));
-        uint encoded;
-        if (d32)
-        {
-            encoded = SpirvNormalized.DecodeMagnitude(builder, value, 16);
-        }
-        else
-        {
-            encoded = shaderModule.Add(shaderModule.Multiply(value, shaderModule.GetUnsignedConstant(256)), shaderModule.Divide(shaderModule.Add(value, shaderModule.GetUnsignedConstant(128)), shaderModule.GetUnsignedConstant(257)));
-        }
-
+        var encoded = d32 ? SpirvNormalized.DecodeMagnitude(builder, value, 16) : SpirvNormalized.WidenDepth16(builder, value);
         var destination = shaderModule.Add(shaderModule.Add(shaderModule.LoadArgument(1), shaderModule.Multiply(y, shaderModule.LoadArgument(7))), shaderModule.Multiply(x, shaderModule.GetUnsignedConstant(4)));
         builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2)), encoded);
         builder.AddStatement(SpirvOp.Return);

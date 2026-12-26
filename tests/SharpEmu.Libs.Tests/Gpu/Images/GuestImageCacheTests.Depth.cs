@@ -1147,7 +1147,7 @@ public sealed unsafe partial class GuestImageCacheTests
         var address = harness.MapBacked(0x10000, ReadWrite);
         var depthAddress = address + 0xc000;
         var stencilAddress = address + 0xd000;
-        harness.Write(depthAddress, Bytes((ushort)0x0000, (ushort)0x2468, (ushort)0xabcd, (ushort)0xffff));
+        harness.Write(depthAddress, Bytes((ushort)0x0000, (ushort)0x0080, (ushort)0xabcd, (ushort)0xffff));
         harness.Write(stencilAddress, [0x6d, 0x6d, 0x6d, 0x6d]);
         var depth = LinearRequest(depthAddress, 8, stencilFormat, GuestPixelFormat.Bits16UNorm, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 2, 1);
         depth = AsDepthTarget(depth, stencilFormat);
@@ -1163,7 +1163,17 @@ public sealed unsafe partial class GuestImageCacheTests
         var storageId = harness.Find(ref storage, exactFormat: true);
         Assert.NotEqual(depthId, storageId);
         Assert.True(harness.Image(storageId).IsGpuModified);
-        Assert.Equal(Bytes((ushort)0x0000, (ushort)0x2468, (ushort)0xabcd, (ushort)0xffff), harness.ReadImageBytes(harness.Image(storageId)));
+        Assert.Equal(Bytes((ushort)0x0000, (ushort)0x0080, (ushort)0xabcd, (ushort)0xffff), harness.ReadImageBytes(harness.Image(storageId)));
+
+        ulong TrimScratch() => harness.Worker.Run(() => harness.Images.TilerForTest.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue));
+        TrimScratch();
+        if (stencilFormat == Format.D16UnormS8Uint) depth = AsDepthTarget(depth, Format.D32SfloatS8Uint);
+        harness.MarkGpuWritten(storageId);
+        var restored = harness.Image(harness.Find(ref depth, exactFormat: true));
+        var value = BitConverter.ToUInt32(harness.ReadImageBytes(restored, ImageAspectFlags.DepthBit), 4);
+        if (stencilFormat == Format.D24UnormS8Uint) Assert.Equal(0x8000u, value & 0xffffff);
+        else Assert.Equal(DepthFormatRule.EncodeD16AsD32(128), value);
+        Assert.Equal(0UL, TrimScratch());
         harness.Shutdown();
     }
 

@@ -13,6 +13,15 @@ internal static class SpirvNormalized
         return (((1u << digits) - 1) / ((1u << width) - 1), unit, unit * unit * (1 + unit));
     }
 
+    // Round n * 16777215 / 65535 before converting to float. A rounded D16 float can select the adjacent D24 code.
+    public static uint WidenDepth16(SpirvModuleBuilder module, uint value)
+    {
+        var u = module.TypeInt(32, signed: false);
+        var high = module.AddInstruction(SpirvOp.IMul, u, value, module.Constant(u, 256));
+        var biased = module.AddInstruction(SpirvOp.IAdd, u, value, module.Constant(u, 128));
+        return module.AddInstruction(SpirvOp.IAdd, u, high, module.AddInstruction(SpirvOp.UDiv, u, biased, module.Constant(u, 257)));
+    }
+
     public static uint DecodeMagnitude(SpirvModuleBuilder module, uint code, int width)
     {
         var u = module.TypeInt(32, signed: false);
