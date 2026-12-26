@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.ShaderCompiler.Resources;
@@ -1378,13 +1379,7 @@ public static partial class ResourceMaterializer
         {
             var offset = unchecked(table.MinOffset + (uint)index * table.CandidateSpacing);
             var words = new uint[4];
-            for (uint dword = 0; dword < 4; dword++)
-            {
-                if (!ReadScalarBufferWord(srt.Dwords, offset, dword * sizeof(uint), inputs, out words[dword]))
-                {
-                    return Fail();
-                }
-            }
+            if (!ReadScalarBuffer(srt.Dwords, offset, inputs, words)) return Fail();
 
             // A descriptor whose reserved bits are set is unbound and reads as zero.
             if ((words[3] >> 30) != 0)
@@ -1753,30 +1748,33 @@ public static partial class ResourceMaterializer
         return stride == 0 ? descriptor[2] : (ulong)stride * descriptor[2];
     }
 
-    private static bool ReadScalarBufferWord(ReadOnlySpan<uint> descriptor, uint dynamicOffset, uint immediateOffset, ResourceRuntimeInputs inputs, out uint word)
+    private static bool ReadScalarBuffer(ReadOnlySpan<uint> descriptor, ulong offset, ResourceRuntimeInputs inputs, Span<uint> words)
     {
-        word = 0;
-        var byteOffset = (ulong)dynamicOffset + immediateOffset;
-        var aligned = byteOffset & ~3ul;
+        offset &= ~3ul;
         var size = ScalarBufferSize(descriptor);
-        if (aligned > size || size - aligned < sizeof(uint))
+        var address = ((descriptor[0] | ((ulong)descriptor[1] << 32)) & AddressMask & ~3ul) + offset;
+        var bytes = (uint)words.Length * sizeof(uint);
+        if (words.Length > 1 && offset + bytes <= size && address + bytes - 1 <= AddressMask &&
+            BitConverter.IsLittleEndian && !SpeculativeReadActive && !inputs.ReadsClean && inputs.ReadCleanMemory is not null &&
+            inputs.ReadResidentMemory is { } resident && resident(address, MemoryMarshal.AsBytes(words), clean: true))
         {
             return true;
         }
 
-        var baseAddress = ((descriptor[0] | ((ulong)descriptor[1] << 32)) & AddressMask) & ~3ul;
-        if (aligned > AddressMask - baseAddress)
+        // A partial descriptor reads zero past its end. A refused range can still be read one word at a time.
+        for (var i = 0; i < words.Length; i++, offset += sizeof(uint), address += sizeof(uint))
         {
-            return Fail();
+            if (offset + sizeof(uint) > size)
+            {
+                words[i..].Clear();
+                break;
+            }
+            if (address > AddressMask) return Fail();
+            if (inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out words[i])) continue;
+            if (inputs.ReadMemory is null || !inputs.ReadMemory(address, out words[i])) return Fail();
         }
 
-        var address = baseAddress + aligned;
-        if (inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out word))
-        {
-            return true;
-        }
-
-        return inputs.ReadMemory is not null && inputs.ReadMemory(address, out word);
+        return true;
     }
 
     // Enumerates every material key that can pass the table's bounds and reads the
@@ -1892,10 +1890,9 @@ public static partial class ResourceMaterializer
         var seen = new HashSet<uint> { 0 };
         foreach (var offset in offsets)
         {
-            if (!ReadScalarBufferWord(material.Dwords, (uint)offset, indirect.MaterialImmediate, inputs, out var key))
-            {
+            uint key = 0;
+            if (!ReadScalarBuffer(material.Dwords, offset + indirect.MaterialImmediate, inputs, new Span<uint>(ref key)))
                 return Fail();
-            }
 
             if (seen.Add(key))
             {
@@ -1909,14 +1906,7 @@ public static partial class ResourceMaterializer
         foreach (var key in keys)
         {
             var candidate = new uint[8];
-            var heapOffset = key << 5;
-            for (uint dword = 0; dword < 8; dword++)
-            {
-                if (!ReadScalarBufferWord(heap.Dwords, heapOffset, dword * sizeof(uint), inputs, out candidate[dword]))
-                {
-                    return Fail();
-                }
-            }
+            if (!ReadScalarBuffer(heap.Dwords, key << 5, inputs, candidate)) return Fail();
 
             candidate = NormalizeImage(plan, candidate, "indirect-heap");
             if (!UsableImageCandidate(candidate, image.R128) || (indirect.SharedSelector && !SamplesAs(candidate, image)))
