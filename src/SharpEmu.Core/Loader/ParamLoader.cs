@@ -6,6 +6,7 @@ using System.Text.Json;
 using SharpEmu.Core;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
+using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.Logging;
 
 namespace SharpEmu.Core.Loader;
@@ -98,7 +99,7 @@ public static class Ps5ParamJsonReader
                     ReadSize(root, "kernel", "cpuPageTableSize") ?? 0,
                     ReadSize(root, "kernel", "gpuPageTableSize") ?? 0,
                     ReadSize(root, "amm", "pagetableMemorySizeInMib") ?? 0,
-                    pro: supportsPs5Pro && ConsoleHardware.IsPro);
+                    pro: supportsPs5Pro && SuperResolutionSettings.Enabled);
             return TryReadPs5Param(root);
         }
         catch (JsonException)
