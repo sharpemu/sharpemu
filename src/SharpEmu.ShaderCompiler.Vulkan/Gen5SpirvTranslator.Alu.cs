@@ -2248,16 +2248,14 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            // The narrowing of _MIXLO / _MIXHI makes every NaN 0x7E00 with its sign, so no payload of an f16 source reaches them.
-            var narrowed = instruction.Opcode != "VFmaMixF32";
             var product = Bitcast(
                 _uintType,
                 Ext(
                     50,
                     _floatType,
-                    EmitFmaMixOperand(instruction, control, 0, narrowed),
-                    EmitFmaMixOperand(instruction, control, 1, narrowed),
-                    EmitFmaMixOperand(instruction, control, 2, narrowed)));
+                    EmitFmaMixOperand(instruction, control, 0),
+                    EmitFmaMixOperand(instruction, control, 1),
+                    EmitFmaMixOperand(instruction, control, 2)));
             if (control.Clamp)
             {
                 product = EmitClampToUnitInterval(product);
@@ -2282,12 +2280,11 @@ public static partial class Gen5SpirvTranslator
 
         // Half selection applies to registers and literals. Inline constants stay f32.
         // Apply absolute value before negation for mixed-precision instructions.
-        // Without payload an f16 register is widened by OpFConvert alone: a NaN stays a NaN (16-bit SignedZeroInfNanPreserve).
+        // Without f32 NaN preservation a direct conversion can change which NaN survives the fused operation.
         private uint EmitFmaMixOperand(
             Gen5ShaderInstruction instruction,
             Gen5Vop3pControl control,
-            int index,
-            bool payloadUnseen)
+            int index)
         {
             var source = instruction.Sources[index];
             var readAsHalf =
@@ -2297,7 +2294,9 @@ public static partial class Gen5SpirvTranslator
 
             uint value;
             var raw = readAsHalf ? GetRawSource(instruction, index) : 0;
-            if (readAsHalf && payloadUnseen && _request.NativeFloat16Conversions && !_module.TryGetConstantValue(raw, out _))
+            if (readAsHalf && _request.NativeFloat16Conversions &&
+                (instruction.Opcode != "VFmaMixF32" || _request.ShaderSignedZeroInfNanPreserveFloat32Supported) &&
+                !_module.TryGetConstantValue(raw, out _))
             {
                 value = _module.AddInstruction(SpirvOp.FConvert, _floatType, _module.AddInstruction(SpirvOp.CompositeExtract,
                     HalfType(), Bitcast(_half2Type, raw), ((control.OpSelMask >> index) & 1) != 0 ? 1u : 0u));
