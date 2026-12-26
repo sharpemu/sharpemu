@@ -1270,6 +1270,31 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         run.Harness.AssertNoValidationMessages();
     }
 
+    // One T# read, stored or changed by another instruction is one image, also when the two uses are separate resources of
+    // the program: another class (ImageLoad), another mip mode (ImageStoreMip) or an equal descriptor from other registers.
+    [Theory]
+    [InlineData("ImageAtomicUmax", "ImageLoad", false)]
+    [InlineData("ImageStoreMip", "ImageAtomicUmax", false)]
+    [InlineData("ImageAtomicUmax", "ImageAtomicAdd", true)]
+    public void AMaxOfAnImageAnotherInstructionUsesIsAlwaysAnAtomic(string first, string second, bool copy)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        code.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Uint));
+        code.AddRange(ImageWords(ref pc, SecondImageRegister, FirstImageAddress, Format32Uint));
+        // The last word of the copy is a user data register that holds the same zero.
+        code[^1] = MoveScalarRegister(code[^1].Pc, SecondImageRegister + 7, 40);
+        for (uint register = 1; register < 5; register++, pc += 8) code.Add(MoveVector(pc, register, 0));
+        code.Add(Image(pc, first, FirstImageRegister, vectorAddress: 1, dmask: 1)); pc += 8;
+        code.Add(Image(pc, second, copy ? SecondImageRegister : FirstImageRegister, vectorAddress: 1, dmask: 1)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan!, Program([.. code]), UserData(), 32);
+        Assert.Equal(2, run.Resources.Info.Images.Count);
+        Assert.DoesNotContain((ushort)SpirvOp.ImageRead, SpirvOpcodes(run.Request));
+    }
+
     private static HashSet<ushort> SpirvOpcodes(ShaderCompileRequest request)
     {
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

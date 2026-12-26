@@ -7065,13 +7065,21 @@ public static partial class Gen5SpirvTranslator
         // the newest value still proves the atomic idle.
         private SpirvOp? TexelReplacedWhen(Gen5ShaderInstruction instruction, Gen5ImageControl image, SpirvImageResource resource, SpirvOp op)
         {
+            var info = _request.Resources.Info;
             if (image.Glc || !_request.Memory.TryGetIndex(instruction.Pc, 0, out var index) ||
                 _request.Memory[index].Resource != (uint)resource.ResourceIndex ||
-                _request.Memory.Entries.Any(access => access.Kind == MemoryResourceKind.Image &&
-                    access.Resource == (uint)resource.ResourceIndex && access.Opcode != instruction.Opcode))
+                info.Images[resource.ResourceIndex].IndirectRoot != DescriptorConstants.NoIndex ||
+                _request.Memory.Entries.Any(access => access.Kind == MemoryResourceKind.Image && access.Opcode != instruction.Opcode &&
+                    access.Resource < (uint)info.Images.Count && MayBeSameImage((int)access.Resource)))
             {
                 return null;
             }
+
+            // One T# is a resource of its own per class, dimension and mip mode, and a table may select any image.
+            bool MayBeSameImage(int other) =>
+                info.Images[other].Source == info.Images[resource.ResourceIndex].Source ||
+                info.Images[other].IndirectRoot != DescriptorConstants.NoIndex ||
+                info.GetCanonicalImageBinding((uint)other) == info.GetCanonicalImageBinding((uint)resource.ResourceIndex);
 
             return op switch
             {
