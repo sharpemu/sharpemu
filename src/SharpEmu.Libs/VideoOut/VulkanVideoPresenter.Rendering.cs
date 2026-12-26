@@ -1046,9 +1046,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private RenderPreparation RequirePreparation() =>
             _preparation ?? throw SubmissionScheduler.Fatal("The resource preparation is not open.");
 
+        private RenderPipelineEntry? _lastPipelineEntry;
+
+        // A draw asks for its pipeline when it binds it and again when it commits its bindings; an id is never used twice.
         private RenderPipelineEntry RequirePipelineEntry(in PipelineHandle pipeline) =>
-            _presenter._pipelineEntries.TryGetValue(pipeline.Pipeline, out var entry)
-                ? entry
+            _lastPipelineEntry is { } last && last.Id == pipeline.Pipeline
+                ? last
+                : _presenter._pipelineEntries.TryGetValue(pipeline.Pipeline, out var entry)
+                ? _lastPipelineEntry = entry
                 : throw SubmissionScheduler.Fatal($"The pipeline handle is unknown: pipeline={pipeline.Pipeline} layout={pipeline.Layout}.");
 
         // Vulkan cannot sample a stencil aspect while the same aspect is attached for writes.
