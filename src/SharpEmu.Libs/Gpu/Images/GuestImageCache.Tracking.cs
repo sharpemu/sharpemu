@@ -470,11 +470,19 @@ public sealed partial class GuestImageCache
     }
 
     private const ulong CpuReadbackFrames = 1;
-    private const ulong SmallLinearReadbackBytes = 256;
+    private const ulong SmallReadbackBytes = 256;
+
+    // A thread of the guest reads a linear image as it lies. Of the tiled ones it reads the few texels of a result, such as the light of a captured sky.
+    private static bool MayReadOnCpu(CachedImage image)
+    {
+        ref readonly var info = ref image.Description;
+        return !info.IsTiled || (image.Uses.RenderTarget && !info.IsDepth && info.Resources is { Levels: 1, Layers: 1 } &&
+            (ulong)info.Extent.Width * info.Extent.Height * info.Extent.Depth * info.BytesPerBlock <= SmallReadbackBytes);
+    }
 
     private void ScheduleReadbackAfterCpuWrite(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool cpuWritten)
     {
-        if (!_readbackLinearImages || image.Description.IsTiled)
+        if (!_readbackLinearImages || !MayReadOnCpu(image))
         {
             return;
         }
@@ -484,7 +492,7 @@ public sealed partial class GuestImageCache
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
 
-        if (image.Description.Data.Size <= SmallLinearReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
+        if (image.Description.IsTiled || image.Description.Data.Size <= SmallReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {
             ScheduleReadback(imageIdentifier, image);
         }
@@ -492,7 +500,7 @@ public sealed partial class GuestImageCache
 
     private void ScheduleReadback(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
-        if (_readbackLinearImages && !image.Description.IsTiled && !ImageDescription.IsEmptyRange(image.Description.Data) &&
+        if (_readbackLinearImages && MayReadOnCpu(image) && !ImageDescription.IsEmptyRange(image.Description.Data) &&
             !HostLayoutTargets.Holds(image.Description.Data.Address))
         {
             if (!image.IsGpuModified)

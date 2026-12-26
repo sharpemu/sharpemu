@@ -326,6 +326,44 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // An engine draws the light of a captured sky into nine texels, waits for the GPU and reads them on the CPU.
+    [Theory]
+    [InlineData(9u, true)]
+    [InlineData(64u, false)]
+    public void ScheduledReadback_PublishesOnlySmallTiledColorTargets(uint width, bool published)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong size = 0x10000;
+        const uint half = 0x38003800u;
+        const uint stale = 0xdeadbeefu;
+        var address = harness.MapBacked((int)size, ReadWrite);
+        harness.Write(address, Bytes(Enumerable.Repeat(stale, (int)(size / 4)).ToArray()));
+        var target = AsColorTarget(LinearRequest(address, size, Format.R16G16B16A16Sfloat, GuestPixelFormat.Bits16_16_16_16Float,
+            GuestImageType.Color2D, new Extent3D(width, 1, 1), 1, 8, 1));
+        target.Description.TileMode = GuestTileMode.RenderTarget;
+        target.Description.Pitch = 128;
+        target.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = size, Pitch = 128, Height = 64 };
+        harness.Images.SetLinearReadback(true);
+        var identifier = harness.Find(ref target);
+        for (var write = 0; write < 2; write++)
+        {
+            harness.Worker.Run(() => harness.Images.AcquireColorTargetView(identifier, target));
+            Assert.Equal(published, harness.Images.IsReadbackScheduled(identifier));
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, size, half + (uint)write)));
+            harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            harness.Finish();
+            var words = harness.Read(address, (int)size).Chunk(4).Select(chunk => BitConverter.ToUInt32(chunk)).ToArray();
+            Assert.Equal(published ? 2 * width : 0, (uint)words.Count(word => word == half + (uint)write));
+            Assert.Equal(published ? half + (uint)write : stale, words[0]);
+            Assert.Equal(words.Length - (published ? 2 * width : 0), words.Count(word => word == stale));
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector(endsFrame: true));
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector(endsFrame: true));
+        }
+
+        harness.Shutdown();
+    }
+
     // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a guest store lands beside it on
     // its first page (the bank starts inside a page), and the flush must still publish it.
     [Fact]

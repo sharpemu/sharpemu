@@ -229,7 +229,7 @@ public sealed partial class GuestImageCache
         }
 
         Console.Error.WriteLine(
-            $"[GPU][INFO] linear image readback address=0x{description.Data.Address:X16} bytes=0x{description.Data.Size:X} " +
+            $"[GPU][INFO] {(description.IsTiled ? "tiled" : "linear")} image readback address=0x{description.Data.Address:X16} bytes=0x{description.Data.Size:X} " +
             $"extent={description.Extent.Width}x{description.Extent.Height}x{description.Extent.Depth} layers={description.Resources.Layers} " +
             $"levels={description.Resources.Levels} format={description.PixelFormat} guest_format={description.GuestFormat} render_target={image.Uses.RenderTarget}");
     }
