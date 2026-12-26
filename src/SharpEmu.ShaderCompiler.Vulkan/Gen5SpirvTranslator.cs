@@ -11,6 +11,7 @@ public static partial class Gen5SpirvTranslator
 {
     private const uint VectorRegisterCount = 512;
     private const uint DontInline = 2;
+    private const int InlineCallLimit = 8;
     private const uint LdsDwordCount = 8192;
     // Graphics stages model LDS as a per-invocation Private array rather than
     // real workgroup-shared memory. A full 32 KB Private array per vertex/pixel
@@ -205,6 +206,7 @@ public static partial class Gen5SpirvTranslator
         private readonly Dictionary<uint, uint> _scalarRegisterVariables = new();
         private readonly Dictionary<uint, uint> _vectorRegisterVariables = new();
         private uint _vectorRegisters;
+        private uint _relativeReaderControl;
         private uint _readRelativeRegister;
         private uint _readUpperRelativeRegister;
         private uint _upperRelativeVectors;
@@ -791,6 +793,7 @@ public static partial class Gen5SpirvTranslator
                     !TryGetMoveRelativeOffsets(instruction.Pc, out _)).ToArray();
                 if (dynamicMoves.Length != 0 && dynamicMoves.All(static move => move.Opcode == "VMovrelsB32"))
                 {
+                    _relativeReaderControl = dynamicMoves.Length > InlineCallLimit ? DontInline : HelperFunctionControl;
                     _readRelativeRegister = _module.AllocateId();
                     if (_pairedLanes || _pairedMeshLanes) _readUpperRelativeRegister = _module.AllocateId();
                 }
@@ -5580,7 +5583,7 @@ public static partial class Gen5SpirvTranslator
             _module.EndFunction();
         }
 
-        private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatLoads = [];
+        private readonly Dictionary<(int Binding, uint Components), (uint Function, int Sites)> _boundFormatLoads = [];
 
         // Share the decode across loads of the same width and binding.
         private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
@@ -5592,11 +5595,10 @@ public static partial class Gen5SpirvTranslator
                 return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount);
             }
 
-            if (!_boundFormatLoads.TryGetValue((bindingIndex, componentCount), out var function))
-            {
-                function = _module.AllocateId();
-                _boundFormatLoads.Add((bindingIndex, componentCount), function);
-            }
+            var key = (bindingIndex, componentCount);
+            var (function, sites) = _boundFormatLoads.GetValueOrDefault(key);
+            if (function == 0) function = _module.AllocateId();
+            _boundFormatLoads[key] = (function, sites + 1);
 
             if (componentCount == 1)
             {
@@ -5609,10 +5611,12 @@ public static partial class Gen5SpirvTranslator
 
         private void EmitBoundFormatLoadFunctions()
         {
-            foreach (var ((binding, components), function) in _boundFormatLoads)
+            // Without outlined guest calls, let the driver specialize the decoder at each site.
+            foreach (var ((binding, components), (function, sites)) in _boundFormatLoads)
             {
                 var returnType = components == 1 ? _uintType : _uvec4Type;
-                _module.BeginFunction(returnType, _module.TypeFunction(returnType, _uintType, _uintType), 0, function);
+                var control = _outlinedBodies.Count != 0 && sites > InlineCallLimit * _outlinedBodies.Count ? DontInline : 0u;
+                _module.BeginFunction(returnType, _module.TypeFunction(returnType, _uintType, _uintType), control, function);
                 _module.AddName(function, components == 1 ? $"loadFormatX{binding}" : $"loadFormat{components}x{binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
@@ -10920,7 +10924,7 @@ public static partial class Gen5SpirvTranslator
         private void EmitRelativeRegisterReader(uint reader, Dictionary<uint, uint> registers)
         {
             if (reader == 0) return;
-            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), HelperFunctionControl, reader);
+            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), _relativeReaderControl, reader);
             _module.AddName(reader, reader == _readRelativeRegister ? "readRelativeRegister" : "readUpperRelativeRegister");
             var index = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();

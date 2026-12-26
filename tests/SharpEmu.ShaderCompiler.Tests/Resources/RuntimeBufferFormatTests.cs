@@ -83,19 +83,21 @@ public sealed class RuntimeBufferFormatTests
         Assert.NotEqual(Materialize(pixel, Rgba32Float), Materialize(pixel, R32Uint));
     }
 
-    // The decode functions leave inlining to the driver: NVIDIA compiles a large compute program that calls no function
-    // about twice as fast as one with DontInline calls.
-    [Fact]
-    public void RuntimeFormatDecodeFunctionsLeaveInliningToTheDriver()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyTheRepeatedDecoderStaysOutOfLineWithAGuestFunction(bool call)
     {
-        var plan = Extract(Program(
-            BufferLoad(0, 0, dwords: 1, formatted: true),
-            BufferLoad(8, 0, dwords: 4, formatted: true),
-            BufferStore(16, 4, dwords: 4),
-            EndProgram(24)), userDataCount: 8, runtimeBufferFormats: true);
+        var caller = Program([
+            .. Enumerable.Range(0, 16).Select(i => BufferLoad((uint)i * 8, 0, i * 16, 4, formatted: true)),
+            BufferLoad(128, 0, formatted: true), BufferStore(136, 4, dwords: 4),
+            call ? Sop1(144, "SSwappcB64", 14, Gen5Operand.Scalar(14)) : MoveScalar(144, 14, 0), EndProgram(148)]);
+        var body = Program(MoveScalar(0, 8, 1), Sop1(4, "SSetpcB64", 0, Gen5Operand.Scalar(14)));
+        var program = call ? Gen5ShaderCallLinker.Link(caller,
+            [new(144, 14, 16, 14, 148, [new(0x2000, 0, body), new(0x2000, 1, body)])]) : caller;
+        var plan = Extract(program, userDataCount: 8, runtimeBufferFormats: true);
         var controls = FunctionControls(Compile(plan, Materialize(plan, R32Uint)).Spirv);
-        Assert.Equal(3, controls.Count);
-        Assert.All(controls, control => Assert.Equal(0u, control & 2));
+        Assert.Equal<uint>(call ? [0, 2, 2, 0] : [0, 0, 0], controls);
     }
 
     // Thousands of stores can convert the same way. Each brings its own address and registers, and the conversion is in the module once,
@@ -233,7 +235,8 @@ public sealed class RuntimeBufferFormatTests
         var program = plan.Graph.Program;
         var layout = BindingLayout.Allocate(resources.Info,
             BindingLayout.CollectUserDataRegisters(program, plan.UserDataBase, plan.UserDataCount, plan.Graph.ExcludedUserDataRegisters),
-            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(program),
+            callArgumentCount: BindingLayout.CountCallArguments(program), callTargetCount: BindingLayout.CountCallTargets(program));
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = 64 },
             out var shader, out var error), error);
         return (shader.Spirv, layout);

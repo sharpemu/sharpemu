@@ -412,18 +412,20 @@ public sealed class Gen5ScalarLaneTransferTests
     // relative read. A wave64 group of 48 threads launches lanes 48-63 off: they never ran v4 = 1, so M0 is not known to
     // be 1 and the read stays dynamic. In a full group the same lanes ran the write, and the read stays bounded to v1.
     [Theory]
-    [InlineData(48u, true)]
-    [InlineData(64u, false)]
-    public void ALaneEnabledAfterLaunchKeepsARelativeReadDynamic(uint threads, bool dynamic)
+    [InlineData(48u, 1, true)]
+    [InlineData(48u, 8, true)]
+    [InlineData(48u, 16, true)]
+    [InlineData(64u, 1, false)]
+    public void ALaneEnabledAfterLaunchKeepsARelativeReadDynamic(uint threads, int reads, bool dynamic)
     {
-        var program = ResourceTestProgram.Program(
+        var program = ResourceTestProgram.Program([
             ResourceTestProgram.Vop1(0, "VMovB32", 4, ResourceTestProgram.Operand(1)),
             ResourceTestProgram.MoveScalar(4, 126, 0),
             ResourceTestProgram.MoveScalar(8, 127, 0xFFFF0000),
             ResourceTestProgram.ReadFirstLane(16, 124, 4),
-            new Gen5ShaderInstruction(20, Gen5ShaderEncoding.Vop1, "VMovrelsB32", [0u],
-                [Gen5Operand.Vector(0), Gen5Operand.Scalar(124)], [Gen5Operand.Vector(5)], null),
-            ResourceTestProgram.EndProgram(24));
+            .. Enumerable.Range(0, reads).Select(i => new Gen5ShaderInstruction(20 + 4 * (uint)i, Gen5ShaderEncoding.Vop1,
+                "VMovrelsB32", [0u], [Gen5Operand.Vector(0), Gen5Operand.Scalar(124)], [Gen5Operand.Vector(5 + (uint)i)], null)),
+            ResourceTestProgram.EndProgram(20 + 4 * (uint)reads)]);
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Compute);
         var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = threads };
         Assert.True(
@@ -432,6 +434,7 @@ public sealed class Gen5ScalarLaneTransferTests
         // A dynamic relative read goes through the register reader function; a bounded one names its registers.
         var text = System.Text.Encoding.ASCII.GetString(compiled.Spirv);
         Assert.Equal(dynamic, text.Contains("RelativeRegister", StringComparison.Ordinal));
+        Assert.Equal(reads == 16 ? 1 : 0, RuntimeBufferFormatTests.FunctionControls(compiled.Spirv).Count(c => c == 2));
         ValidateWithInstalledSdk(compiled.Spirv);
     }
 
