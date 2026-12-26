@@ -138,7 +138,6 @@ public sealed class TilerParityTests : IClassFixture<HeadlessVulkanFixture>
         var referenceWiden = hasReference ? runner.CreatePipeline(widen!, specialization) : default;
         var sharpWiden = runner.CreatePipeline(TilerShaders.CreateDepthWiden(useFloat32Depth), ReadOnlySpan<uint>.Empty);
         var referenceNarrow = hasReference ? runner.CreatePipeline(narrow!, specialization) : default;
-        var sharpNarrow = runner.CreatePipeline(TilerShaders.CreateDepthNarrow(useFloat32Depth), ReadOnlySpan<uint>.Empty);
 
         var narrowBuffer = harness.Upload(narrowInput);
         var wideBuffer = harness.Upload(wideInput);
@@ -159,8 +158,8 @@ public sealed class TilerParityTests : IClassFixture<HeadlessVulkanFixture>
                 runner.Dispatch(referenceNarrow, wideBuffer, outputs[2], unused, 0, narrowPush, 1, height, 1);
             }
             runner.Dispatch(sharpWiden, narrowBuffer, outputs[1], unused, 0, widenPush, 1, height, 1);
-            runner.Dispatch(sharpNarrow, wideBuffer, outputs[3], unused, 0, narrowPush, 1, height, 1);
         });
+        harness.NarrowDepth(wideBuffer, outputs[3], useFloat32Depth, width, height, targetStride / 4);
         var wideExpected = harness.ReadBack(outputs[0].Handle, 0, outputs[0].Size);
         var narrowExpected = harness.ReadBack(outputs[2].Handle, 0, outputs[2].Size);
         for (int y = 0; y < height; y++)

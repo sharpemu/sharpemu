@@ -161,6 +161,18 @@ public static class TilerShaders
 
         public uint Divide(uint left, uint right) => Builder.AddInstruction(SpirvOp.UDiv, UintType, left, right);
 
+        public uint StoredDepth(uint depth, float scale)
+        {
+            var scaled = Builder.AddInstruction(SpirvOp.FMul, FloatType, depth, Builder.ConstantFloat(FloatType, scale));
+            return Builder.AddInstruction(SpirvOp.ConvertFToU, UintType, Builder.AddInstruction(SpirvOp.ExtInst, FloatType, GlslInstructionSet, 2, scaled));
+        }
+
+        public uint Fetch(uint plane, uint component, uint coord)
+        {
+            var texel = Builder.AddInstruction(SpirvOp.ImageFetch, Builder.TypeVector(component, 4), plane, coord, 2, GetUnsignedConstant(0));
+            return Builder.AddInstruction(SpirvOp.CompositeExtract, component, texel, 0);
+        }
+
         public uint Plane(uint component, uint binding, out uint variable, SpirvImageFormat format = SpirvImageFormat.Unknown)
         {
             var sampled = format == SpirvImageFormat.Unknown ? 1u : 2u;
@@ -609,13 +621,15 @@ public static class TilerShaders
         var (shaderModule, main, x, y) = BeginConversion();
         var builder = shaderModule.Builder;
         ReturnOutsideRectangle(shaderModule, x, y);
-        var source = shaderModule.Add(shaderModule.Add(shaderModule.LoadArgument(0), shaderModule.Multiply(y, shaderModule.LoadArgument(6))), shaderModule.Multiply(x, shaderModule.GetUnsignedConstant(4)));
         var destination = shaderModule.Add(shaderModule.Add(shaderModule.LoadArgument(1), shaderModule.Multiply(y, shaderModule.LoadArgument(7))), shaderModule.Multiply(x, shaderModule.GetUnsignedConstant(2)));
         var shift = shaderModule.Multiply(shaderModule.And(destination, shaderModule.GetUnsignedConstant(2)), shaderModule.GetUnsignedConstant(8));
         var mask = builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, shaderModule.GetUnsignedConstant(0xffff), shift);
         var word = shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2));
         builder.AddInstruction(SpirvOp.AtomicAnd, shaderModule.UintType, word, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), builder.AddInstruction(SpirvOp.Not, shaderModule.UintType, mask));
-        var raw = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(source, 2));
+        var view = shaderModule.Plane(shaderModule.FloatType, 3, out var plane);
+        var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(shaderModule.UintType, 2), x, shaderModule.Add(y, shaderModule.LoadArgument(0)));
+        var depth = shaderModule.Fetch(view, shaderModule.FloatType, coord);
+        var raw = d32 ? builder.AddInstruction(SpirvOp.Bitcast, shaderModule.UintType, depth) : shaderModule.StoredDepth(depth, 16777215f);
         uint decoded;
         if (d32)
         {
@@ -636,7 +650,7 @@ public static class TilerShaders
         builder.AddInstruction(SpirvOp.AtomicOr, shaderModule.UintType, word, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, decoded, shift));
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();
-        return shaderModule.Finish(main, 64, 1);
+        return shaderModule.Finish(main, 64, 1, [plane]);
     }
 
     // One invocation reduces the depth and optional stencil of an 8x8 tile. HtileAddressing mirrors the output address.
@@ -661,12 +675,6 @@ public static class TilerShaders
         var outsideY = builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, top, height);
         shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.LogicalOr, shaderModule.BooleanType, outsideX, outsideY));
 
-        uint Fetch(uint plane, uint component, uint coord)
-        {
-            var texel = builder.AddInstruction(SpirvOp.ImageFetch, builder.TypeVector(component, 4), plane, coord, 2, U(0));
-            return builder.AddInstruction(SpirvOp.CompositeExtract, component, texel, 0);
-        }
-
         var depthImage = shaderModule.Plane(floatType, 3, out var depthVariable);
         uint stencilVariable = 0;
         var stencilImage = stencil ? shaderModule.Plane(uintType, 4, out stencilVariable) : 0;
@@ -686,7 +694,7 @@ public static class TilerShaders
             var pixelX = Min(shaderModule.Add(left, U(index & 7)), lastX);
             var pixelY = Min(shaderModule.Add(top, U(index >> 3)), lastY);
             var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(uintType, 2), pixelX, pixelY);
-            var depth = Fetch(depthImage, floatType, coord);
+            var depth = shaderModule.Fetch(depthImage, floatType, coord);
             uint key, stored;
             if (encoding == HtileDepthEncoding.Float32)
             {
@@ -697,9 +705,7 @@ public static class TilerShaders
             else
             {
                 // Recover the stored UNORM code before comparing the clear and quantizing the range.
-                var scale = builder.ConstantFloat(floatType, encoding == HtileDepthEncoding.Unorm16 ? 65535f : 16777215f);
-                var scaled = builder.AddInstruction(SpirvOp.FMul, floatType, depth, scale);
-                stored = key = builder.AddInstruction(SpirvOp.ConvertFToU, uintType, builder.AddInstruction(SpirvOp.ExtInst, floatType, glsl, 2, scaled));
+                stored = key = shaderModule.StoredDepth(depth, encoding == HtileDepthEncoding.Unorm16 ? 65535f : 16777215f);
             }
 
             minimum = Min(minimum, key);
@@ -707,7 +713,7 @@ public static class TilerShaders
             depthDifference = shaderModule.Or(depthDifference, shaderModule.Xor(stored, clearDepth));
             if (stencil)
             {
-                var value = Fetch(stencilImage, uintType, coord);
+                var value = shaderModule.Fetch(stencilImage, uintType, coord);
                 stencilDifference = shaderModule.Or(stencilDifference, shaderModule.Xor(value, clearStencil));
             }
         }

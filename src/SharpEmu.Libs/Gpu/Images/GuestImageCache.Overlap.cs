@@ -132,61 +132,29 @@ public sealed partial class GuestImageCache
 
         var wideSize = wideSlice * layers;
         var narrowSize = narrowSlice * layers;
-        var wideCopies = new BufferImageCopy[layers];
-        var narrowCopies = new BufferImageCopy[layers];
-        for (uint layer = 0; layer < layers; layer++)
-        {
-            wideCopies[layer] = new BufferImageCopy
-            {
-                BufferOffset = wideSlice * layer,
-                BufferRowLength = wide.Description.Pitch,
-                BufferImageHeight = wide.Description.Extent.Height,
-                ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.DepthBit, 0, layer, 1),
-                ImageExtent = wide.Description.Extent,
-            };
-            narrowCopies[layer] = new BufferImageCopy
-            {
-                BufferOffset = narrowSlice * layer,
-                BufferRowLength = narrow.Description.Pitch,
-                BufferImageHeight = narrow.Description.Extent.Height,
-                ImageSubresource = new ImageSubresourceLayers(narrow.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit, 0, layer, 1),
-                ImageExtent = narrow.Description.Extent,
-            };
-        }
-
-        var wideBuffer = _tiler.GetScratchBuffer(wideSize);
+        var narrowCopies = DepthCopies(narrow.Description, narrowSlice, narrow.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);
         var narrowBuffer = _tiler.GetScratchBuffer(narrowSize);
-        var widenLayout = new DepthConversionLayout
-        {
-            Width = wide.Description.Extent.Width,
-            Height = wide.Description.Extent.Height,
-            Layers = layers,
-            SourceRowStride = (ulong)narrow.Description.Pitch * sizeof(ushort),
-            TargetRowStride = (ulong)wide.Description.Pitch * transferBytes,
-            SourceSliceStride = narrowSlice,
-            TargetSliceStride = wideSlice,
-        };
         var useFloat32Depth = DepthFormatRule.AspectTransferFormat(wide.Backing.Format) == Format.D32Sfloat;
         if (sourceWide)
         {
-            source.DownloadToBuffer(wideCopies, wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
-            _tiler.ConvertDepth16(wideBuffer, narrowBuffer, DepthConversionDirection.Narrow, useFloat32Depth, new DepthConversionLayout
-            {
-                Width = widenLayout.Width,
-                Height = widenLayout.Height,
-                Layers = widenLayout.Layers,
-                SourceRowStride = widenLayout.TargetRowStride,
-                TargetRowStride = widenLayout.SourceRowStride,
-                SourceSliceStride = widenLayout.TargetSliceStride,
-                TargetSliceStride = widenLayout.SourceSliceStride,
-            });
+            _tiler.NarrowDepth(source, narrowBuffer, useFloat32Depth, narrow.Description.Pitch, narrowSlice);
             destination.UploadFromBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
         }
         else
         {
+            var wideBuffer = _tiler.GetScratchBuffer(wideSize);
             source.DownloadToBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
-            _tiler.ConvertDepth16(narrowBuffer, wideBuffer, DepthConversionDirection.Widen, useFloat32Depth, widenLayout);
-            destination.UploadFromBuffer(wideCopies, wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
+            _tiler.WidenDepth(narrowBuffer, wideBuffer, useFloat32Depth, new DepthConversionLayout
+            {
+                Width = wide.Description.Extent.Width,
+                Height = wide.Description.Extent.Height,
+                Layers = layers,
+                SourceRowStride = (ulong)narrow.Description.Pitch * sizeof(ushort),
+                TargetRowStride = (ulong)wide.Description.Pitch * transferBytes,
+                SourceSliceStride = narrowSlice,
+                TargetSliceStride = wideSlice,
+            });
+            destination.UploadFromBuffer(DepthCopies(wide.Description, wideSlice), wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
         }
 
         return true;

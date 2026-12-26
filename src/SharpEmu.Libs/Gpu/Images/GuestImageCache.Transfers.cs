@@ -530,7 +530,7 @@ public sealed unsafe partial class GuestImageCache
             }
 
             var widened = _tiler.GetScratchBuffer(transferSlice * layers);
-            _tiler.ConvertDepth16(depthLinear, widened, DepthConversionDirection.Widen, info.PixelFormat == Format.D32SfloatS8Uint, new DepthConversionLayout
+            _tiler.WidenDepth(depthLinear, widened, info.PixelFormat == Format.D32SfloatS8Uint, new DepthConversionLayout
             {
                 Width = info.Extent.Width,
                 Height = info.Extent.Height,
@@ -740,22 +740,15 @@ public sealed unsafe partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The depth readback layout is not supported: transferBytes={transferBytes} texelsPerSlice={texelsPerSlice} bytesPerBlock={info.BytesPerBlock}.");
         }
 
-        var transferSlice = texelsPerSlice * transferBytes;
         var guestSlice = texelsPerSlice * info.BytesPerBlock;
-        if (transferSlice > ulong.MaxValue / layers)
-        {
-            throw SubmissionScheduler.Fatal($"The depth readback size overflows: transferSlice={transferSlice} layers={layers}.");
-        }
-
-        var transferSize = transferSlice * layers;
         if (guestSlice > fullSliceSize)
         {
             throw SubmissionScheduler.Fatal($"The depth readback slice exceeds the guest slice: guestSlice={guestSlice} fullSlice={fullSliceSize}.");
         }
 
-        var copies = DepthCopies(info, fullSliceSize);
         if (transferBytes == info.BytesPerBlock)
         {
+            var copies = DepthCopies(info, fullSliceSize);
             if (!info.IsTiled)
             {
                 for (var index = 0; index < copies.Length; index++)
@@ -777,25 +770,10 @@ public sealed unsafe partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The depth readback conversion is not supported: bytesPerBlock={info.BytesPerBlock} transferBytes={transferBytes}.");
         }
 
-        for (uint layer = 0; layer < layers; layer++)
-        {
-            copies[layer].BufferOffset = transferSlice * layer;
-        }
-
-        var hostLinear = _tiler.GetScratchBuffer(transferSize);
-        image.DownloadToBuffer(copies, hostLinear.Buffer, 0, hostLinear.Size);
         var tiled = info.IsTiled;
         var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
-        _tiler.ConvertDepth16(hostLinear, guestLinear, DepthConversionDirection.Narrow, DepthFormatRule.AspectTransferFormat(info.PixelFormat) == Format.D32Sfloat, new DepthConversionLayout
-        {
-            Width = info.Extent.Width,
-            Height = info.Extent.Height,
-            Layers = layers,
-            SourceRowStride = (ulong)info.Pitch * sizeof(uint),
-            TargetRowStride = (ulong)info.Pitch * sizeof(ushort),
-            SourceSliceStride = transferSlice,
-            TargetSliceStride = fullSliceSize,
-        });
+        var d32 = DepthFormatRule.AspectTransferFormat(image.Backing.Format) == Format.D32Sfloat;
+        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize);
         if (!tiled)
         {
             return;

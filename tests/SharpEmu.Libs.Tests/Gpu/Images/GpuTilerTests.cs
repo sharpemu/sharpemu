@@ -518,7 +518,6 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
             }
         }
 
-        var narrowLayout = layout with { SourceRowStride = 160, TargetRowStride = 80, SourceSliceStride = 2048, TargetSliceStride = 1024 };
         var sourceBuffer = harness.Upload(source);
         var wideBuffer = harness.CreateDeviceLocalBuffer(2 * 2048);
         var narrowBuffer = harness.CreateDeviceLocalBuffer(2 * 1024);
@@ -526,9 +525,9 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
         {
             wideBuffer.Fill(0, wideBuffer.Size, 0);
             narrowBuffer.Fill(0, narrowBuffer.Size, 0);
-            harness.Tiler.ConvertDepth16(new TilerBufferSpan(sourceBuffer.Handle, 0, sourceBuffer.Size), new TilerBufferSpan(wideBuffer.Handle, 0, wideBuffer.Size), DepthConversionDirection.Widen, useFloat32Depth, layout);
-            harness.Tiler.ConvertDepth16(new TilerBufferSpan(wideBuffer.Handle, 0, wideBuffer.Size), new TilerBufferSpan(narrowBuffer.Handle, 0, narrowBuffer.Size), DepthConversionDirection.Narrow, useFloat32Depth, narrowLayout);
+            harness.Tiler.WidenDepth(new(sourceBuffer.Handle, 0, sourceBuffer.Size), new(wideBuffer.Handle, 0, wideBuffer.Size), useFloat32Depth, layout);
         });
+        harness.NarrowDepth(wideBuffer, narrowBuffer, useFloat32Depth, layout.Width, layout.Height, 40, layout.Layers);
         var wide = harness.ReadBack(wideBuffer.Handle, 0, wideBuffer.Size);
         var narrow = harness.ReadBack(narrowBuffer.Handle, 0, narrowBuffer.Size);
         for (var layer = 0; layer < 2; layer++)

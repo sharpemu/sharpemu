@@ -16,12 +16,6 @@ namespace SharpEmu.Libs.Gpu.Images;
 
 public readonly record struct TilerBufferSpan(VkBuffer Buffer, ulong Offset, ulong Size);
 
-public enum DepthConversionDirection
-{
-    Widen,
-    Narrow,
-}
-
 public enum ColorChannelSwap
 {
     None,
@@ -103,8 +97,8 @@ public sealed unsafe class GpuTiler : IDisposable
     private PipelineLayout _pipelineLayout;
     private Pipeline _d16ToD24;
     private Pipeline _d16ToD32;
-    private Pipeline _d24ToD16;
-    private Pipeline _d32ToD16;
+    private Pipeline _sampleD24;
+    private Pipeline _sampleD32;
     private Pipeline _swapBgra16;
     private readonly Pipeline[] _htilePipelines = new Pipeline[6];
 
@@ -167,8 +161,8 @@ public sealed unsafe class GpuTiler : IDisposable
 
         DestroyPipeline(_d16ToD24);
         DestroyPipeline(_d16ToD32);
-        DestroyPipeline(_d24ToD16);
-        DestroyPipeline(_d32ToD16);
+        DestroyPipeline(_sampleD24);
+        DestroyPipeline(_sampleD32);
         DestroyPipeline(_swapBgra16);
         foreach (var pipeline in _htilePipelines)
         {
@@ -1005,19 +999,14 @@ public sealed unsafe class GpuTiler : IDisposable
         }
     }
 
-    public void ConvertDepth16(TilerBufferSpan source, TilerBufferSpan target, DepthConversionDirection direction, bool useFloat32Depth, in DepthConversionLayout layout)
+    public void WidenDepth(TilerBufferSpan source, TilerBufferSpan target, bool useFloat32Depth, in DepthConversionLayout layout)
     {
-        ref var pipeline = ref (direction == DepthConversionDirection.Widen ? ref (useFloat32Depth ? ref _d16ToD32 : ref _d16ToD24) : ref (useFloat32Depth ? ref _d32ToD16 : ref _d24ToD16));
+        ref var pipeline = ref (useFloat32Depth ? ref _d16ToD32 : ref _d16ToD24);
         if (pipeline.Handle == 0)
-        {
-            var spirv = direction == DepthConversionDirection.Widen ? TilerShaders.CreateDepthWiden(useFloat32Depth) : TilerShaders.CreateDepthNarrow(useFloat32Depth);
-            pipeline = CreateComputePipeline(spirv, $"depth16 {direction} d32={useFloat32Depth}");
-        }
+            pipeline = CreateComputePipeline(TilerShaders.CreateDepthWiden(useFloat32Depth), $"widen depth16 d32={useFloat32Depth}");
 
-        var sourceElement = direction == DepthConversionDirection.Widen ? 2UL : 4UL;
-        var targetElement = direction == DepthConversionDirection.Widen ? 4UL : 2UL;
-        var sourceActive = layout.Width * sourceElement;
-        var targetActive = layout.Width * targetElement;
+        var sourceActive = layout.Width * 2UL;
+        var targetActive = layout.Width * 4UL;
         if (layout.Width == 0 || layout.SourceRowStride > uint.MaxValue || layout.TargetRowStride > uint.MaxValue)
         {
             throw SubmissionScheduler.Fatal($"The depth conversion layout is invalid: width={layout.Width} sourceRowStride={layout.SourceRowStride} targetRowStride={layout.TargetRowStride}.");
@@ -1135,9 +1124,55 @@ public sealed unsafe class GpuTiler : IDisposable
             throw SubmissionScheduler.Fatal($"The HTile generation extent is invalid: width={layout.Width} height={layout.Height}.");
         }
 
-        var htileBinding = BindStorage(htile, htile.Size);
-        var info = htileBinding.Info;
-        var view = ImageViewDescription.Default with { Format = source.Backing.Format, BaseLayer = layout.Slice };
+        ReadDepth(source, htile, pipeline, stencil, groupsX, groupsY, new TileTransferArguments
+        {
+            Width = layout.Width,
+            Height = layout.Height,
+            Depth = layout.Slice,
+            PitchBytes = layout.ClearDepthStored,
+            SliceBytes = layout.ClearStencil,
+            BlocksPerRow = layout.ClearQuantized,
+        });
+    }
+
+    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride)
+    {
+        ref var pipeline = ref (d32 ? ref _sampleD32 : ref _sampleD24);
+        if (pipeline.Handle == 0)
+            pipeline = CreateComputePipeline(TilerShaders.CreateDepthNarrow(d32), $"sample depth16 d32={d32}");
+
+        var extent = source.Description.Extent;
+        var layers = source.Description.Resources.Layers;
+        var stride = (ulong)pitch * sizeof(ushort);
+        var active = (ulong)extent.Width * sizeof(ushort);
+        var groups = (extent.Width + 63) / 64;
+        if (groups == 0 || groups > _device.MaxComputeWorkGroupCount.X || stride > uint.MaxValue ||
+            RequiredBytes(extent.Height, layers, stride, sliceStride, active) > target.Size)
+            throw SubmissionScheduler.Fatal("The sampled depth conversion exceeds its target or dispatch limits.");
+
+        for (uint layer = 0; layer < layers; layer++)
+        {
+            for (uint y = 0; y < extent.Height;)
+            {
+                var offset = target.Offset + layer * sliceStride + y * stride;
+                var rows = ConversionRows(offset, stride, active, extent.Height - y, StorageAlignment, _device.MaxStorageBufferRange, _device.MaxComputeWorkGroupCount.Y);
+                if (rows == 0) throw SubmissionScheduler.Fatal("A depth conversion row exceeds the storage buffer range.");
+                var range = new TilerBufferSpan(target.Buffer, offset, (rows - 1) * stride + active);
+                ReadDepth(source, range, pipeline, false, groups, rows, new TileTransferArguments
+                {
+                    Width = extent.Width, Height = rows, Depth = layer, SourceBase = y, SliceBytes = (uint)stride,
+                });
+                y += rows;
+            }
+        }
+    }
+
+    private void ReadDepth(CachedImage source, TilerBufferSpan target, Pipeline pipeline, bool stencil, uint groupsX, uint groupsY, TileTransferArguments arguments)
+    {
+        var binding = BindStorage(target, target.Size);
+        var info = binding.Info;
+        arguments.DestinationBase = binding.Base;
+        var view = ImageViewDescription.Default with { Format = source.Backing.Format, BaseLayer = arguments.Depth };
         DescriptorImageInfo Plane(ImageAspectFlags aspect) =>
             new(default, source.GetOrCreateView(view with { Aspect = aspect }), ImageLayout.General);
         Span<DescriptorImageInfo> planes = stackalloc DescriptorImageInfo[stencil ? 2 : 1];
@@ -1147,7 +1182,7 @@ public sealed unsafe class GpuTiler : IDisposable
         var vk = _device.Vk;
         _scheduler.EndRendering();
         var command = new CommandBuffer(_scheduler.Current.Handle);
-        source.Transition(AccessFlags.ShaderReadBit, new SubresourceRange(0, 1, layout.Slice, 1), command);
+        source.Transition(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, new SubresourceRange(0, 1, arguments.Depth, 1), command);
         var barrier = Barrier(info.Buffer, info.Offset, info.Range,
             AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.TransferWriteBit | AccessFlags.ShaderWriteBit,
             AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
@@ -1159,16 +1194,7 @@ public sealed unsafe class GpuTiler : IDisposable
 
         Vulkan.NativeBindingEpoch.Advance();
         BindDescriptorSet(command, WriteDescriptorSet([default, info], -1, planes));
-        PushArguments(command, new TileTransferArguments
-        {
-            DestinationBase = htileBinding.Base,
-            Width = layout.Width,
-            Height = layout.Height,
-            Depth = layout.Slice,
-            PitchBytes = layout.ClearDepthStored,
-            SliceBytes = layout.ClearStencil,
-            BlocksPerRow = layout.ClearQuantized,
-        });
+        PushArguments(command, arguments);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             vk.CmdDispatch(command, groupsX, groupsY, 1);
