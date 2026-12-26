@@ -43,4 +43,48 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.ReadImageBytes(Upload(0x71)).AsSpan().IndexOfAnyExcept((byte)0x71) < 0);
         _vulkan.AssertNoValidationMessages();
     }
+
+    // However many a frame takes, they wait for the next one instead of being made again, unless the device runs short of allocations.
+    // The largest goes first when memory is asked back.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AllScratchesOfATickReturnToThePool(bool fewAllocations)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var tiler = harness.Images.TilerForTest;
+        const int count = 20;
+        const ulong bytes = 0x10000;
+        var device = harness.Vulkan.DeviceInfo;
+        var limit = device.MaxMemoryAllocationCount;
+        try
+        {
+            if (fewAllocations) device.MaxMemoryAllocationCount = (uint)device.LiveAllocations;
+            var kept = harness.Worker.Run(() =>
+            {
+                for (var index = 0; index < count; index++) _ = tiler.GetScratchBuffer(bytes);
+                _ = tiler.GetScratchBuffer(16 * bytes);
+                harness.Scheduler.Finish();
+                return (First: tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1), Others: tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue));
+            });
+            Assert.True(kept.First >= 16 * bytes, $"{kept.First:X}");
+            Assert.InRange(kept.Others, (fewAllocations ? 8UL : count) * bytes, (fewAllocations ? 9UL : 2 * count) * bytes);
+
+            // An idle one makes room for one of another size when the device runs short of allocations later, and the others stay.
+            harness.Worker.Run(() =>
+            {
+                for (var index = 0; index < 8; index++) _ = tiler.GetScratchBuffer(bytes);
+                harness.Scheduler.Finish();
+                var live = device.LiveAllocations;
+                device.MaxMemoryAllocationCount = (uint)live;
+                _ = tiler.GetScratchBuffer(16 * bytes);
+                Assert.Equal(live, device.LiveAllocations);
+            });
+        }
+        finally
+        {
+            device.MaxMemoryAllocationCount = limit;
+        }
+    }
 }

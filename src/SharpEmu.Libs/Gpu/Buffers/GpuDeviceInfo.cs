@@ -177,7 +177,7 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
     internal float MaxSamplerLodBias { get; }
 
-    public uint MaxMemoryAllocationCount { get; }
+    public uint MaxMemoryAllocationCount { get; internal set; }
 
     public uint MaxComputeSharedMemoryBytes { get; }
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }

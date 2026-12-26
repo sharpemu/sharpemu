@@ -331,6 +331,7 @@ public sealed unsafe class GpuTiler : IDisposable
                 if (_transferScratch.Buffer is { } shared && size <= shared.Size)
                 {
                     _transferScratch.Tick = tick;
+                    shared.Residency?.Use(GpuResidency.Role.Scratch);
                     return new TilerBufferSpan(shared.Handle, 0, size);
                 }
             }
@@ -349,9 +350,15 @@ public sealed unsafe class GpuTiler : IDisposable
             }
         }
 
-        buffer ??= new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
-            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit,
-            shift >= 63 ? size : 1UL << shift);
+        if (buffer is null)
+        {
+            // An idle one of another size goes for it before the device runs out of allocations.
+            if (AllocationsRunShort) TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1);
+            buffer = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
+                BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit,
+                shift >= 63 ? size : 1UL << shift);
+        }
+
         buffer.Residency?.Use(GpuResidency.Role.Scratch);
         lock (_scratchGate)
         {
@@ -380,6 +387,9 @@ public sealed unsafe class GpuTiler : IDisposable
         }
     }
 
+    // Each scratch is a device allocation of its own, and many devices allow only 4096 of these.
+    private bool AllocationsRunShort => _device.LiveAllocations >= _device.MaxMemoryAllocationCount / 4 * 3;
+
     private void ReturnScratch(int shift, GpuBuffer buffer)
     {
         lock (_scratchGate)
@@ -394,9 +404,9 @@ public sealed unsafe class GpuTiler : IDisposable
                     _scratchPool[shift] = pooled;
                 }
 
-                if (pooled.Count < ScratchBuffersPerSize)
+                // A few of each size stay then.
+                if (pooled.Count < ScratchBuffersPerSize || !AllocationsRunShort)
                 {
-                    buffer.Residency?.Use(GpuResidency.Role.IdleScratch);
                     pooled.Add((buffer, Environment.TickCount64));
                     _scratchPooledBytes += buffer.Size;
                     return;
@@ -417,7 +427,8 @@ public sealed unsafe class GpuTiler : IDisposable
         ulong freed = 0;
         lock (_scratchGate)
         {
-            foreach (var pooled in _scratchPool.Values)
+            // The largest first: a sweep gives back only so many, whatever their size.
+            foreach (var (_, pooled) in _scratchPool.OrderByDescending(static size => size.Key))
             {
                 for (var i = 0; i < pooled.Count;)
                 {
