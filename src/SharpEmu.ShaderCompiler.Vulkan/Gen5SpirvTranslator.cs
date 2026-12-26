@@ -2027,7 +2027,8 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 _execKnownFull = IsExecKnownFull(instruction.Pc);
-                _unobservedWrites = _stage == Gen5SpirvStage.Mesh ? default : ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default;
+                _unobservedWrites = _stage != Gen5SpirvStage.Mesh || _pairedMeshLanes && _directMeshBlocks
+                    ? ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default : default;
                 CombineSiteFacts(instruction.Pc);
                 _glcLoad = IsGlcAccess(instruction, "Load");
                 _glcStore = IsGlcAccess(instruction, "Store");

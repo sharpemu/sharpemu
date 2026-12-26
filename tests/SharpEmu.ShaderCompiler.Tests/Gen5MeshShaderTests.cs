@@ -897,11 +897,12 @@ public sealed class Gen5MeshShaderTests
     [Fact]
     public void PairedMeshHalfSelectionDoesNotEmitMaskWorkForNoOps()
     {
-        byte[] Compile(int count)
+        byte[] Compile(int count, params Gen5ShaderInstruction[] prefix)
         {
             var instructions = Enumerable.Range(0, count)
                 .Select(index => ResourceTestProgram.Nop((uint)index * 4))
                 .Append(ResourceTestProgram.EndProgram((uint)count * 4)).ToArray();
+            prefix.CopyTo(instructions, 0);
             var (plan, resources, layout) = ResourceTestProgram.Prepare(
                 ResourceTestProgram.Program(instructions), ShaderStage.Mesh);
             var request = new ShaderCompileRequest(plan, resources, layout)
@@ -914,6 +915,12 @@ public sealed class Gen5MeshShaderTests
             return shader.Spirv;
         }
         Assert.Equal(Compile(1), Compile(8));
+
+        // No lane reads the old register after EXEC narrows.
+        var narrow = ResourceTestProgram.Vopc(0, "VCmpxEqU32", ResourceTestProgram.Operand(0), 0);
+        var move = ResourceTestProgram.Vop1(4, "VMovB32", 4, Gen5Operand.Vector(0));
+        static int Selects(byte[] code) => ReadInstructions(code).Count(i => i.Op == SpirvOp.Select);
+        Assert.Equal(Selects(Compile(2, narrow)), Selects(Compile(2, narrow, move)));
     }
 
     [Fact]
