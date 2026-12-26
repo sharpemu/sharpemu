@@ -132,10 +132,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Pooled;
         public bool InPool;
         public StagePreparationMemo? Preparation;
+        // The segment that holds the use of the image as it is bound here.
+        public long NotedIn;
 
         public ref readonly ImageRequest Request => ref RequestSource.Value.Request;
 
-        public void ReplaceRequest(in ImageRequest request) => RequestSource = TextureResolutionBox.Of(request);
+        public void ReplaceRequest(in ImageRequest request) => (RequestSource, NotedIn) = (TextureResolutionBox.Of(request), 0);
 
         public void CopyBindingFrom(TextureResource source)
         {
@@ -154,6 +156,7 @@ internal static unsafe partial class VulkanVideoPresenter
             MipViews = [];
             IsFeedbackSnapshot = false;
             IsHostMovie = false;
+            NotedIn = 0;
         }
 
         // Back to the state of a new object, so a reused one never carries a previous binding.
@@ -182,6 +185,7 @@ internal static unsafe partial class VulkanVideoPresenter
             MipViews = [];
             IsFeedbackSnapshot = false;
             Preparation = null;
+            NotedIn = 0;
         }
     }
 

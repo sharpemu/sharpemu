@@ -102,6 +102,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong ProvenGeneration = ulong.MaxValue;
         public ulong ProvenCollection;
         public ulong ProvenTick;
+        public long ProvenIn;
         public bool SharedSamplers, SharedSources;
         public Sampler[] SamplerHandles = [];
         public (BufferDescriptorWords Descriptor, ResourceSlotIdentifier Buffer, ulong MappedSize)[] Sources = [];
@@ -113,7 +114,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void Invalidate()
         {
-            ProvenGeneration = ulong.MaxValue;
+            (ProvenGeneration, ProvenIn) = (ulong.MaxValue, 0);
             if (Valid)
             {
                 Valid = false;
@@ -509,6 +510,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
+            // The join of a segment looks at its uses again, from the first on.
+            if (_worker && memo.ProvenIn == SegmentSerial) return true;
             var proofGeneration = _imageCache.LookupGeneration;
             var proofCollection = _imageCache.CollectionTick;
             var proofTick = _scheduler.CurrentTick;
@@ -561,6 +564,7 @@ internal static unsafe partial class VulkanVideoPresenter
             memo.ProvenGeneration = proofGeneration;
             memo.ProvenCollection = proofCollection;
             memo.ProvenTick = proofTick;
+            memo.ProvenIn = SegmentSerial;
             return true;
         }
 
@@ -792,7 +796,7 @@ internal static unsafe partial class VulkanVideoPresenter
             memo.Buffers = snapshot.Buffers;
             memo.Ranges = snapshot.DeviceAddressRanges;
             memo.ShaderBase = shaderBase;
-            memo.ProvenGeneration = ulong.MaxValue;
+            (memo.ProvenGeneration, memo.ProvenIn) = (ulong.MaxValue, 0);
             memo.RegistrationSerial = _bufferCache.RegistrationSerial;
             memo.Spans = GuestGpuMemoryHook.Current?.SpanVersion ?? 0;
             memo.Valid = true;
@@ -1576,6 +1580,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_worker)
             {
+                ref var use = ref SliceUse(address, size);
+                var known = use.IsOf(address, size, written, formatted);
+                if (known && use.LookedIn == SegmentSerial) return;
+
                 // Whether its words are stale is the render thread's to decide in stream order, as are the binds before this one.
                 if (_imageCache.OverlapsRegisteredHtile(address, size))
                 {
@@ -1589,6 +1597,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
                     throw Serial("image publication", resumable: true);
                 }
+
+                // The join does not look for images again, and work in front of the segment can still write one.
+                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) use.LookedIn = SegmentSerial;
             }
             else if (wholeImages)
             {
@@ -1639,6 +1650,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
+                if (_worker && remembered && HoldsUse(descriptor.Address, memo.Size, prepared.Resources.Info.Buffers[index]))
+                {
+                    sources[index] = (descriptor, memo.Buffer, memo.Size);
+                    continue;
+                }
+
                 // A remembered sparse range keeps its marker: its size runs over unmapped pages.
                 var sparse = remembered && memo.Buffer == GuestBufferCache.SparseBindingId;
                 var size = 0UL;
@@ -2092,7 +2109,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return NullStorageBuffer();
             }
 
-            if (!_guestMemory.CanRead(address, 1))
+            if (!(_worker && HoldsUse(address, size, resource)) && !_guestMemory.CanRead(address, 1))
             {
                 _ = IsUnresidentPrtPage(address);
                 NoteUnreadableBufferBinding();
@@ -2609,15 +2626,19 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var resource = info.Images[index];
                 var view = binding.Request.View;
-                if (prepared.Memoized && !binding.IsStorage && binding.View.Handle != 0 && binding.CachedImage is not null &&
-                    (_worker
+                var noted = binding.NotedIn == SegmentSerial;
+                if (prepared.Memoized && (noted || !binding.IsStorage) && binding.View.Handle != 0 && binding.CachedImage is { } acquired &&
+                    (binding.IsStorage
+                        ? binding.Image.Handle == acquired.Backing.Handle.Handle
+                        : _worker
                         ? _imageCache.CanReuseAcquiredForSlice(binding.ImageIdentifier, binding.Image.Handle, binding.Request.MetadataAddress)
                         : _imageCache.TryReuseAcquired(binding.ImageIdentifier, binding.Image.Handle, binding.Request.MetadataAddress)))
                 {
                     if (_worker)
                     {
-                        StopBeforePendingMetadataWrite(binding.Request, binding.CachedImage, binding.ImageIdentifier);
-                        Requests.AddImageUse(binding.ImageIdentifier, binding.CachedImage, binding.Request);
+                        StopBeforePendingMetadataWrite(binding.Request, acquired, binding.ImageIdentifier);
+                        if (!noted) Requests.AddImageUse(binding.ImageIdentifier, acquired, binding.Request);
+                        binding.NotedIn = SegmentSerial;
                     }
 
                     if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoAcquireReuses);
@@ -2674,6 +2695,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 image.Uses.Texture |= !binding.IsStorage;
                 binding.CachedImage = image;
                 binding.Image = image.Backing.Handle;
+                if (_worker) binding.NotedIn = SegmentSerial;
             }
         }
 

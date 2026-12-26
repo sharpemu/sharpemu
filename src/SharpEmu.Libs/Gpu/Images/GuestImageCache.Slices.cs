@@ -856,6 +856,9 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
+    // Whether the GPU ever wrote an image on the pages of the range.
+    internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
+
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
     public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
     {

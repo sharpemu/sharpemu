@@ -71,6 +71,20 @@ public sealed class StagePreparationRetirementTests
         var outstanding = ((Array)Get(memo, "Textures")).GetValue(0)!;
         Assert.Same(Get(texture, "RequestSource"), Get(outstanding, "RequestSource"));
         Assert.True((bool)Call(worker, "IsFreshStagePreparation", memo)!);
+
+        // A recording looks at the images of a memo once, its join at what came since. The next recording looks again.
+        void Record() => Set(worker, "_segment", Activator.CreateInstance(typeof(VulkanVideoPresenter).GetNestedType("SliceSegment", BindingFlags.NonPublic)!, nonPublic: true)!);
+        Set(cache, "_lookupEvents", Array.CreateInstance(Field(cache, "_lookupEvents").FieldType.GetElementType()!, 64));
+        Set(cache, "_lookupGeneration", 2UL);
+        Record();
+        Assert.True((bool)Call(worker, "IsFreshStagePreparation", memo)!);
+        image.Registered = false;
+        Set(cache, "_lookupGeneration", 3UL);
+        Assert.True((bool)Call(worker, "IsFreshStagePreparation", memo)!);
+        Record();
+        Assert.False((bool)Call(worker, "IsFreshStagePreparation", memo)!);
+        image.Registered = true;
+        Set(worker, "_segment", null);
         Call(memo, "Invalidate");
 
         // Two previous submissions hold the same memo-owned binding. The first retires before
@@ -156,6 +170,17 @@ public sealed class StagePreparationRetirementTests
         Set(memo, "Valid", true);
         stage.GetType().GetProperty("Memo", Members)!.SetValue(stage, memo);
         Set(texture, "Preparation", memo);
+
+        // Each recording holds the use itself, once.
+        for (var recording = 0; recording < 2; recording++)
+        {
+            var recorded = NewNested(presenter, "SliceSegment");
+            Set(worker, "_segment", recorded);
+            Call(worker, "BindImages", stage);
+            Call(worker, "BindImages", stage);
+            Assert.Single((List<ImageSliceUse>)Get(Get(recorded, "Requests"), "Images"));
+        }
+
         var segment = NewNested(presenter, "SliceSegment");
         Set(worker, "_segment", segment);
         var requests = Get(segment, "Requests");

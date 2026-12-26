@@ -1068,8 +1068,30 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.Same(merged, uses[^1].Buffer);
             Assert.Same(merged, ObtainForSlice(host, address));
             Assert.Equal(hitsBefore + 2, hits.Total);
+
+            // The next segment holds the use as well.
+            segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            SetHostField(host, "_segment", segment);
+            requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            Assert.Same(merged, ObtainForSlice(host, address));
+            Assert.Same(merged, Assert.Single((List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!).Buffer);
+
+            // Work in front of the segment writes an image over the buffer while the segment is recorded.
+            SetHostField(host, "_imageCache", harness.Images);
+            var request = ImageCacheTestSupport.LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+            var image = harness.Images.FindImage(ref request);
+            harness.Images.MarkGpuWritten(image);
+            harness.Image(image).ClearGpuModified();
+            Assert.Null(Look());
+            harness.Images.MarkGpuWritten(image);
+            Assert.Equal("image publication", Look());
         });
         harness.Shutdown();
+
+        string? Look() => Record.Exception(() => PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess",
+            PresenterUnderTest.InstanceMembers, [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!
+            .Invoke(host, [false, true, address, 4UL, false]))?.InnerException?.Message;
     }
 
     // A worker passes a native color clear whose only change would be its registration; the join applies it after every

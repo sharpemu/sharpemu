@@ -449,7 +449,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool WritesRange(GuestSpan range)
         {
-            foreach (var use in Buffers)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Buffers))
             {
                 if (use.Written && use.Address < range.Address + range.Size && range.Address < use.Address + use.Size)
                 {
@@ -676,6 +676,9 @@ internal static unsafe partial class VulkanVideoPresenter
     // Items recorded into one command buffer; the item after them, if any, needs the render thread.
     private sealed class SliceSegment
     {
+        private static long _serials;
+        public readonly long Serial = Interlocked.Increment(ref _serials);
+
         public SliceSegment() : this(new SliceRequests())
         {
         }
@@ -1834,6 +1837,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly Dictionary<CachedImage, ImageBindingState> _workerBindings = new(ReferenceEqualityComparer.Instance);
 
         private SliceSegment? _segment;
+        private long SegmentSerial => _segment?.Serial ?? -1;
         private BufferSnapshot _buffers = BufferSnapshot.Empty;
         private int _sliceDrawCount;
 
@@ -2402,16 +2406,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("slice store write", resumable: true);
             }
 
-            var cache = _sliceUses ??= new SliceUseEntry[SliceUseSlots];
-            ref var entry = ref cache[(int)(((address >> 4) ^ (address >> 17) ^ (size * 0x9E3779B1UL)) & (SliceUseSlots - 1))];
-            if (entry.Buffer is { } cached && entry.Address == address && entry.Size == size && entry.Written == isWritten &&
-                entry.Texel == isTexelBuffer && entry.InvalidateImages == invalidateImages)
+            ref var entry = ref SliceUse(address, size);
+            if (entry.Buffer is { } cached && entry.IsOf(address, size, isWritten, isTexelBuffer) && entry.InvalidateImages == invalidateImages)
             {
-                if (ReferenceEquals(entry.Snapshot, _buffers) && (isWritten || !_bufferCache.MayHaveCpuDirtyPages(address, size)))
+                var noted = entry.NotedIn == SegmentSerial && entry.ReportsPages == reportsPages;
+                if (ReferenceEquals(entry.Snapshot, _buffers) && (noted || isWritten || !_bufferCache.MayHaveCpuDirtyPages(address, size)))
                 {
                     _sliceUseHits.Increment();
                     NoteSliceWrite(cached, isWritten);
-                    Requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, cached, reportsPages));
+                    if (!noted) Requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, cached, reportsPages));
+                    (entry.NotedIn, entry.ReportsPages) = (SegmentSerial, reportsPages);
                     return (cached, cached.Offset(address), cached.RangeEndOffset - cached.Offset(address));
                 }
 
@@ -2466,7 +2470,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _bufferCache.MayHaveCpuDirtyPages(address, size))
                 requests.CleanBufferEpoch = -1;
 
-            entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, _buffers, buffer);
+            entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, _buffers, buffer) { NotedIn = SegmentSerial, ReportsPages = reportsPages };
             NoteSliceWrite(buffer, isWritten);
             requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, buffer, reportsPages));
             return (buffer, buffer.Offset(address), buffer.RangeEndOffset - buffer.Offset(address));
@@ -2646,7 +2650,25 @@ internal static unsafe partial class VulkanVideoPresenter
         private const int SliceUseSlots = 4096;
         private SliceUseEntry[]? _sliceUses;
 
-        private readonly record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer);
+        private record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer)
+        {
+            // The last segment that holds the use, and the last that looked for images over it.
+            public long NotedIn;
+            public long LookedIn;
+            public bool ReportsPages;
+
+            public readonly bool IsOf(ulong address, ulong size, bool written, bool texel) => Address == address && Size == size && Written == written && Texel == texel;
+        }
+
+        private bool HoldsUse(ulong address, ulong size, BufferResource resource)
+        {
+            ref readonly var use = ref SliceUse(address, size);
+            return use.NotedIn == SegmentSerial && use.LookedIn == SegmentSerial && use.IsOf(address, size, resource.Written, resource.Formatted) &&
+                !(resource.Written && FormattedWriteExact.Bounded);
+        }
+
+        private ref SliceUseEntry SliceUse(ulong address, ulong size) =>
+            ref (_sliceUses ??= new SliceUseEntry[SliceUseSlots])[(int)(((address >> 4) ^ (address >> 17) ^ (size * 0x9E3779B1UL)) & (SliceUseSlots - 1))];
 
         private void TransitionImage(CachedImage image, AccessFlags access, SubresourceRange? range, CommandBuffer command, bool guest = false,
             DepthAspectUse depth = default)
