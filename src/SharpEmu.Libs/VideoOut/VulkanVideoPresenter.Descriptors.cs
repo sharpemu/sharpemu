@@ -2862,7 +2862,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
-                textureCount += stage.Textures.Length;
+                // A memo keeps its own.
+                foreach (var texture in stage.Textures)
+                    if (texture.Preparation is null) textureCount++;
                 maxStageImages = Math.Max(maxStageImages, stage.Textures.Length);
             }
 
@@ -2906,8 +2908,6 @@ internal static unsafe partial class VulkanVideoPresenter
             var pixelWriteStart = -1;
             var uploadStage = bindPoint == PipelineBindPoint.Compute ? PipelineStageFlags.ComputeShaderBit : PipelineStageFlags.FragmentShaderBit;
             var pack = textureCount <= 64 && preparation.FeedbackSnapshots is not { Count: > 0 } && preparation.OverflowBuffers.Count == 0;
-            var textures = pack || textureCount == 0 ? [] : System.Buffers.ArrayPool<TextureResource>.Shared.Rent(textureCount);
-            var textureIndex = 0;
             fixed (DescriptorBufferInfo* bufferInfoPointer = bufferInfos)
             fixed (DescriptorImageInfo* imageInfoPointer = imageInfos)
             {
@@ -2949,12 +2949,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (!_worker)
                     {
                         _presenter.RecordHostMovieUploads(stage.Textures, uploadStage);
-                    }
-
-                    if (!pack)
-                    {
-                        stage.Textures.AsSpan().CopyTo(textures.AsSpan(textureIndex));
-                        textureIndex += stage.Textures.Length;
                     }
 
                     if (shaderStage == ShaderStage.Pixel)
@@ -3176,13 +3170,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 bindPoint == PipelineBindPoint.Compute ? "SharpEmu dispatch" : "SharpEmu draw", textureCount, pack, _worker);
             if (pack)
             {
-                foreach (var prepared in stages)
-                {
-                    var refs = ((PreparedStageBindings)prepared).Textures;
-                    refs.AsSpan().CopyTo(uploads.Textures.AsSpan(uploads.TextureCount));
-                    uploads.TextureCount += refs.Length;
-                }
-
                 // Recording the stage textures above can add depth feedback snapshots and overflow buffers after `pack`
                 // was decided; they retire with the packet like an unpacked draw's, or each snapshot image leaks.
                 if (preparation.FeedbackSnapshots is { Count: > 0 } snapshots)
@@ -3197,11 +3184,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
-                uploads.Textures = textures;
-                uploads.TextureCount = textureCount;
+                uploads.Textures = textureCount == 0 ? [] : System.Buffers.ArrayPool<TextureResource>.Shared.Rent(textureCount);
                 uploads.FeedbackSnapshots = preparation.FeedbackSnapshots?.ToArray() ?? [];
                 uploads.OverflowBuffers = preparation.OverflowBuffers.Count == 0 ? null : preparation.OverflowBuffers.ToArray();
             }
+
+            foreach (var prepared in stages)
+                foreach (var texture in ((PreparedStageBindings)prepared).Textures)
+                    if (texture.Preparation is null) uploads.Textures[uploads.TextureCount++] = texture;
 
             preparation.OverflowBuffers.Clear();
             preparation.Committed = true;
