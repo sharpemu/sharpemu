@@ -225,6 +225,7 @@ internal sealed partial class ShaderProgramCache
     private readonly IGuestGpuBackend _compiler;
     private readonly IShaderPipelineHost _host;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, ProgramSourceEntry> _programs = new(ProgramKeyComparer.Instance);
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _unorderedPixelsReported = new();
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, byte> _degenerateCullingReported = new();
     // A plan depends only on its key, and planning a large program takes seconds, so a rejected key stays rejected.
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ProgramKey, string> _rejectedPrograms = new(ProgramKeyComparer.Instance);
@@ -2825,6 +2826,11 @@ internal sealed partial class ShaderProgramCache
     private static ShaderCompileRequest BuildPixelRequest(IShaderPipelineHost host, ShaderResourcePlan plan,
         SpecializedResourceInfo resources, BindingLayout layout, StageCompileOptions options)
     {
+        if (plan.Memory.PixelOrder is not null && !host.PixelInterlockSupported && _unorderedPixelsReported.TryAdd(plan.Hash, 0))
+        {
+            Console.Error.WriteLine($"[GPU][WARN] hash=0x{plan.Hash:X16} overlapping fragments are not ordered on this GPU: no fragment shader interlock");
+        }
+
         var info = options.PixelInfo!;
         var interpolators = new uint[info.InputCount];
         Array.Copy(info.InterpolatorSettings, interpolators, interpolators.Length);
@@ -2850,6 +2856,7 @@ internal sealed partial class ShaderProgramCache
             PixelDepthExportEnable = info.DepthExportEnable,
             PixelStencilRefExportEnable = info.StencilRefExportEnable,
             SupportsShaderStencilExport = host.ShaderStencilExportSupported,
+            SupportsPixelInterlock = host.PixelInterlockSupported,
             PixelEarlyDepth = info.EarlyDepth,
             PixelQuadSamples = info.QuadDrop.HasFlag(QuadDrop.Samples),
             PixelInputEnable = options.PixelInputEnable,

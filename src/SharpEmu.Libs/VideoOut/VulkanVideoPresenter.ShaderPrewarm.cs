@@ -893,6 +893,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
             public bool ShaderStencilExportSupported => _inner.ShaderStencilExportSupported;
+            public bool PixelInterlockSupported => _inner.PixelInterlockSupported;
             public bool ClipDistanceEnabled => _inner.ClipDistanceEnabled;
             public bool ShaderDrawParametersSupported => _inner.ShaderDrawParametersSupported;
             public bool MeshShadersSupported => _inner.MeshShadersSupported;

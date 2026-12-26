@@ -152,6 +152,7 @@ internal interface IShaderPipelineHost
     bool PerVertexPixelInputsSupported => true;
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool ShaderStencilExportSupported => false;
+    bool PixelInterlockSupported => false;
     bool ClipDistanceEnabled => false;
     bool ShaderDrawParametersSupported => false;
 

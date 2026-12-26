@@ -29,6 +29,28 @@ public sealed partial class ShaderResourcePlan
         Hash = hash;
     }
 
+    private static (uint Wait, uint Test, uint Done)? FindPixelOrder(IReadOnlyList<Gen5ShaderInstruction> code)
+    {
+        static bool TestsExitingWave(Gen5ShaderInstruction add, Gen5ShaderInstruction compare) =>
+            add.Opcode == "SAddI32" && add.Sources.Any(s => s.Kind == Gen5OperandKind.EncodedConstant && s.Value == 239) &&
+            compare.Opcode == "SCmpGeU32" && compare.Sources[1] == add.Destinations[0];
+
+        // POPS_PACKER, initial test of POPS_EXITING_WAVE_ID, then sleep and retry until the collision clears.
+        for (var i = 0; i + 8 < code.Count; i++)
+        {
+            if (code[i].Opcode != "SSetregB32" || code[i].Sources is not [_, var hwreg] || (hwreg.Value & 63) != 25 ||
+                !TestsExitingWave(code[i + 1], code[i + 2]) ||
+                code[i + 3].Opcode != "SCbranchScc0" || !Ir.Gen5IrBranchResolver.Instance.TryGetBranchTarget(code[i + 3], out var exit) || exit != code[i + 8].Pc ||
+                code[i + 4].Opcode != "SSleep" || !TestsExitingWave(code[i + 5], code[i + 6]) ||
+                code[i + 7].Opcode != "SCbranchScc1" || !Ir.Gen5IrBranchResolver.Instance.TryGetBranchTarget(code[i + 7], out var loop) || loop != code[i + 4].Pc)
+                continue;
+
+            for (var j = i + 8; j < code.Count; j++)
+                if (code[j].Opcode == "SSendmsg" && code[j].Words is [var message] && (message & 15) == 7) return (code[i].Pc, code[i + 2].Pc, code[j].Pc);
+        }
+        return null;
+    }
+
     public ScalarValueGraph Graph { get; }
     public BufferDescriptorNormalizer? NormalizeBufferDescriptor { get; private init; }
     public ImageDescriptorNormalizer? NormalizeImageDescriptor { get; private init; }
@@ -299,6 +321,29 @@ public sealed partial class ShaderResourcePlan
 
         plan.CallRecordArguments = graph.CallRecordArguments.ToDictionary(
             static entry => entry.Key, entry => (Rewrite(entry.Value.Low), Rewrite(entry.Value.High)));
+
+        if (stage == ShaderStage.Pixel && FindPixelOrder(program.Instructions) is { } order)
+        {
+            plan.Memory.PixelOrder = order;
+            // A texture fetch can return stale data across a pixel interlock. Read through the matching storage view.
+            for (var i = 0; i < plan.Memory.Count; i++)
+            {
+                var load = plan.Memory[i];
+                if (load.Opcode != "ImageLoad" || load.Pc < order.Wait || load.Pc >= order.Done || plan.Accesses[i]?.Handle is not { } handle)
+                    continue;
+                for (var j = 0; j < plan.Memory.Count; j++)
+                {
+                    var store = plan.Memory[j];
+                    if (store.Opcode == "ImageStore" && store.Pc >= order.Wait && store.Pc < order.Done &&
+                        store.ImageDimension == load.ImageDimension && store.ImageR128 == load.ImageR128 &&
+                        plan.Accesses[j]?.Handle is { } other && graph.Equivalent(handle, other))
+                    {
+                        load.ImageClass = ImageResourceClass.Storage;
+                        break;
+                    }
+                }
+            }
+        }
 
         // Diagnostics observe rewritten values before descriptor validation.
         beforeResourceTracking?.Invoke(plan);

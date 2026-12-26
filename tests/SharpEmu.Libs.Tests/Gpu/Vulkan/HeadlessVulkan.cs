@@ -51,6 +51,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsCullDistance { get; }
     public bool SupportsTessellation { get; }
     public bool SupportsFragmentShaderBarycentric { get; private init; }
+    public bool SupportsPixelInterlock { get; private init; }
     public bool SupportsStencilExport { get; private init; }
     public bool SupportsFillRectangle { get; private init; }
     public bool SupportsConservativeRasterization { get; private init; }
@@ -753,6 +754,19 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &maintenance;
             extensionNames.AddRange(names);
         }
+        const string interlockExtension = "VK_EXT_fragment_shader_interlock";
+        var interlock = new PhysicalDeviceFragmentShaderInterlockFeaturesEXT { SType = StructureType.PhysicalDeviceFragmentShaderInterlockFeaturesExt };
+        if (HasDeviceExtensions(vk, physical, [interlockExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &interlock };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+            if (interlock.FragmentShaderPixelInterlock)
+            {
+                interlock.PNext = vulkan13Features.PNext;
+                vulkan13Features.PNext = &interlock;
+                extensionNames.Add(interlockExtension);
+            }
+        }
 
         var deviceExtensions = extensionNames.Count > 0 ? SilkMarshal.StringArrayToPtr(extensionNames.ToArray()) : 0;
         var deviceInfo = new DeviceCreateInfo
@@ -784,6 +798,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ReadbackQueue = readbackQueue,
             MemoryBudgetSupported = useMemoryBudget,
             SupportsFragmentShaderBarycentric = barycentric,
+            SupportsPixelInterlock = interlock.FragmentShaderPixelInterlock,
             SupportsStencilExport = useStencilExport,
             SupportsFillRectangle = fillRectangle,
             SupportsConservativeRasterization = conservativeRasterization,

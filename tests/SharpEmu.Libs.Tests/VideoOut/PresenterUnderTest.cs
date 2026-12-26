@@ -78,6 +78,7 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_device", vulkan.Device);
         InvokeMethod("LoadDebugUtilsCommands");
         SetField("_supportsFragmentShaderBarycentric", vulkan.SupportsFragmentShaderBarycentric);
+        SetField("_supportsPixelInterlock", vulkan.SupportsPixelInterlock);
         SetField("_supportsShaderStencilExport", vulkan.SupportsStencilExport);
         SetField("_supportsFillRectangle", vulkan.SupportsFillRectangle);
         SetField("_supportsConservativeRasterization", vulkan.SupportsConservativeRasterization);

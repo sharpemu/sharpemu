@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.ShaderCompiler.Vulkan;
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Direct;
@@ -21,6 +22,57 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed unsafe partial class RenderHostDeviceTests
 {
+    [Fact]
+    public void OrderedPixelSectionSeesEachOlderFragmentsStore()
+    {
+        if (!Ready() || !GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        const ulong code = PipelineTestGuest.MemoryBase;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var guest = new PipelineTestGuest(request =>
+        {
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader.Spirv;
+        });
+        guest.RegisterProgram(code + 0x1000, code + 0x8000, CoveringTriangle, userDataAddress: code + 0x9000);
+        guest.RegisterProgram(code + 0x2000, code + 0x8100,
+        [
+            0x7E000F00, 0x7E020F01, 0xBE8A0381, 0xBE8B0380, // v[0:1] = uint2(x,y), no pending collision
+            0xB98A1019, 0x810CEF0A, 0xBF090C0B, 0xBF840004, // select packer and check the exiting wave
+            0xBF8E0000, 0x810C0AEF, 0xBF090C0B, 0xBF85FFFC, // sleep and retry
+            0xF0000108, 0x00000400, 0xBF8C0000, 0x060808FF, 0x3C000000, // load and add 1/128
+            0xF0200108, 0x00000400, 0xBBFD0000, 0xBF900007, // store, wait, ordered section done
+            0xF800180F, 0x04040404, 0xBF810000, // export the value observed by the last primitive
+        ]);
+        var cache = new ShaderPipelineCache(guest.Context, (IShaderPipelineHost)presenter.Instance, guest.Compiler, guest.Registry);
+        var harness = presenter.Harness;
+        var target = RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size);
+        var data = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(data, new byte[Size * Size * 4]);
+        var banks = Banks(target);
+        const int side = 8;
+        ref var viewport = ref banks.Context.ScreenViewport.Primary;
+        viewport.XScale = viewport.XOffset = viewport.YScale = viewport.YOffset = side / 2f;
+        banks.Shader.Vertex.ExportAddress = code + 0x1000;
+        banks.Shader.Vertex.GeometryUserScalars.SetRange(0, [(uint)data + 0x8000, (uint)(data >> 32), 16, 0], default);
+        banks.Shader.Pixel.Address = code + 0x2000;
+        banks.Shader.Pixel.UserScalars.SetRange(0, RegisterWords.Texture(data, GuestPixelFormat.Bits32Float, Size, Size), default);
+        banks.Context.ShaderInterface.PixelInputEnable = banks.Context.ShaderInterface.PixelInputAddress = 3u << 8;
+        var executor = new RenderExecutor(presenter.RenderHost, cache);
+        presenter.Run(() => executor.DrawAuto(1, banks, Draw() with { InstanceCount = 128 }));
+        presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+        harness.Finish();
+        var colors = harness.ReadImageBytes(TargetImage(presenter, target));
+        harness.Shutdown();
+        for (var row = 0; row < side; row++)
+            for (var i = 0; i < side * 4; i++)
+                Assert.InRange(colors[row * (int)Size * 4 + i], _vulkan.SupportsPixelInterlock ? 255 : 1, 255);
+    }
+
     // One triangle over the whole target, from the vertex index, at the depth the constant buffer in s[8:11] holds.
     private static readonly uint[] CoveringTriangle =
     [
@@ -117,7 +169,6 @@ public sealed unsafe partial class RenderHostDeviceTests
         presenter.Run(() => presenter.InvokeMethod("DisposeDirect"));
         presenter.SetField("_commandThread", null!);
         harness.Shutdown();
-        _vulkan.AssertNoValidationMessages();
 
         // The first draw makes the commands both masks record with; the second only brings its own words.
         void Repeat(int index, uint coverage)

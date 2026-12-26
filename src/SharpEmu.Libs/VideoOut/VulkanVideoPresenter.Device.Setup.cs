@@ -967,6 +967,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool _supportsFragmentShaderBarycentric;
+        private bool _supportsPixelInterlock;
         private bool _supportsPerVertexPixelInputs;
         private bool _supportsShaderLayer;
         private bool _supportsShaderResourceMinLod;
@@ -1451,10 +1452,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 SType = StructureType.PhysicalDeviceVulkan13Features,
                 PNext = &colorWriteEnableFeatures,
             };
+            const string interlockExtension = "VK_EXT_fragment_shader_interlock";
+            var interlock = new PhysicalDeviceFragmentShaderInterlockFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceFragmentShaderInterlockFeaturesExt,
+                PNext = &vulkan13Features,
+            };
             var maintenance8Features = new PhysicalDeviceMaintenance8FeaturesKHR
             {
                 SType = StructureType.PhysicalDeviceMaintenance8FeaturesKhr,
-                PNext = &vulkan13Features,
+                PNext = &interlock,
             };
             var robustness2Features = new PhysicalDeviceRobustness2FeaturesEXT
             {
@@ -1512,6 +1519,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var supportsViewportIndexLayer = IsDeviceExtensionAvailable("VK_EXT_shader_viewport_index_layer") &&
                 vulkan12Features.ShaderOutputViewportIndex && vulkan12Features.ShaderOutputLayer;
             _supportsShaderDrawParameters = drawParametersFeatures.ShaderDrawParameters;
+            _supportsPixelInterlock = interlock.FragmentShaderPixelInterlock && IsDeviceExtensionAvailable(interlockExtension);
             var supportsMaintenance8 = maintenance8Features.Maintenance8;
             _supportsMaintenance8 = supportsMaintenance8;
             var supportsRobustBufferAccess2 = robustness2Features.RobustBufferAccess2;
@@ -1623,7 +1631,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[38 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[39 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1813,6 +1821,15 @@ internal static unsafe partial class VulkanVideoPresenter
                         : (supportsMaintenance8 ? &maintenance8Features : null),
                 };
                 void* renderingChain = &vulkan12Features;
+                if (_supportsPixelInterlock)
+                {
+                    var pointer = SilkMarshal.StringToPtr(interlockExtension);
+                    dynamicExtensionPointers.Add(pointer);
+                    extensions[extensionCount++] = (byte*)pointer;
+                    interlock.FragmentShaderSampleInterlock = interlock.FragmentShaderShadingRateInterlock = false;
+                    interlock.PNext = renderingChain;
+                    renderingChain = &interlock;
+                }
                 if (_supportsMeshShader)
                 {
                     meshFeatures = new PhysicalDeviceMeshShaderFeaturesEXT

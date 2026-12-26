@@ -439,6 +439,8 @@ public sealed class ShaderCompileRequest
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export). Without it the program
     // exports no reference, and the draw's fixed reference applies.
     public bool SupportsShaderStencilExport { get; init; }
+    // The device orders overlapping fragments (VK_EXT_fragment_shader_interlock). Without it an ordered section runs unordered.
+    public bool SupportsPixelInterlock { get; init; }
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
     // The draw's quad coverage can leave a pixel some of its samples: the program writes them as its sample mask.

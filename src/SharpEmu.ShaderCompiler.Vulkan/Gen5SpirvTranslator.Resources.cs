@@ -792,7 +792,7 @@ public static partial class Gen5SpirvTranslator
             var elementPointer = _module.TypePointer(SpirvStorageClass.UniformConstant, imageType);
             var variable = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.UniformConstant, arrayType), SpirvStorageClass.UniformConstant);
             _module.AddName(variable, $"{binding.Kind}");
-            if (isStorage && binding.Resources.Any(index => _request.Resources.Info.Images[(int)index].ConversionFormat == GuestImageFormat.Format8Uint))
+            if (isStorage && (_pixelOrder != null || binding.Resources.Any(index => _request.Resources.Info.Images[(int)index].ConversionFormat == GuestImageFormat.Format8Uint)))
                 _module.AddDecoration(variable, SpirvDecoration.Coherent);
             _module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(variable, SpirvDecoration.Binding, bindingNumber);

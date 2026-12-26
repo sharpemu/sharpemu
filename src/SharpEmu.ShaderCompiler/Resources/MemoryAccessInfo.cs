@@ -92,7 +92,7 @@ public sealed class MemoryAccessInfo
     public uint NumberFormat { get; init; }
     public ImageSampleFlags ImageSampleFlags { get; init; }
     public ImageDimension ImageDimension { get; init; }
-    public ImageResourceClass ImageClass { get; init; }
+    public ImageResourceClass ImageClass { get; set; }
     public bool NeedsSampler { get; init; }
     public bool AddressIsFull { get; init; }
     public bool DataSigned { get; init; }
@@ -148,6 +148,7 @@ public sealed class MemoryAccessTable
     private readonly Dictionary<(uint Pc, uint Component), int> _indexByPc = [];
 
     public IReadOnlyList<MemoryAccessInfo> Entries => _entries;
+    public (uint Wait, uint Test, uint Done)? PixelOrder { get; internal set; }
 
     public int Count => _entries.Count;
 

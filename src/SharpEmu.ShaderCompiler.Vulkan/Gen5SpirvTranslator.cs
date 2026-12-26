@@ -396,6 +396,7 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
+                _pixelOrder = _request.Memory.PixelOrder;
                 _directMeshBlocks = CanEmitDirectMeshBlocks(blocks);
                 FindLocalComparisonPredicates(blocks);
                 profile.Switch(ShaderTranslationProfile.Part.Declarations);
@@ -454,6 +455,7 @@ public static partial class Gen5SpirvTranslator
                     structuredProgram ? (ReferenceEquals(structuredBlocks, blocks) ? "structured" : "reordered") :
                     structuredForward ? "forward" : "dispatcher",
                     structuredReason, _request.Program.Instructions.Count, blocks.Count);
+                if (_pixelOrder != null && !structuredProgram) EmitInterlock(SpirvOp.BeginInvocationInterlockExt);
                 if (_request.CooperativeWave64Workgroup)
                 {
                     // The waves of a merged hull branch independently and meet at its barriers.
@@ -462,6 +464,11 @@ public static partial class Gen5SpirvTranslator
                 else if (_directMeshBlocks)
                 {
                     if (!TryEmitDirectMeshBlocks(blocks, out error)) return false;
+                }
+                else if (structuredProgram && _pixelOrder != null)
+                {
+                    // Interlock instructions must be outside the active-lane selection. Pixels start active.
+                    if (!TryStructureProgram(structuredBlocks, emit: true, out error)) return false;
                 }
                 else if (structuredProgram)
                 {
@@ -498,6 +505,8 @@ public static partial class Gen5SpirvTranslator
                 {
                     return false;
                 }
+                if (_pixelOrder != null && (!structuredProgram || _orderEnd < 0))
+                    EmitInterlock(SpirvOp.EndInvocationInterlockExt);
                 profile.Switch(ShaderTranslationProfile.Part.Finalization);
                 FlushDeviceAddressFault();
                 if (_stage == Gen5SpirvStage.Pixel &&
@@ -637,6 +646,12 @@ public static partial class Gen5SpirvTranslator
                 if (_stage == Gen5SpirvStage.Pixel)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.OriginUpperLeft);
+                    if (_pixelOrder != null && _request.SupportsPixelInterlock)
+                    {
+                        _module.AddExtension("SPV_EXT_fragment_shader_interlock");
+                        _module.AddCapability(SpirvCapability.FragmentShaderPixelInterlockExt);
+                        _module.AddExecutionMode(main, SpirvExecutionMode.PixelInterlockOrderedExt);
+                    }
                     // Rejected fragments must not write guest buffers or storage images.
                     if (_request.PixelEarlyDepth)
                     {
@@ -2001,6 +2016,12 @@ public static partial class Gen5SpirvTranslator
                     continue;
                 }
 
+                if (_pixelOrder is { } order && instruction.Pc == order.Test)
+                {
+                    // The ordered acquire already waited for the older fragment. Exit the wave-ID poll.
+                    Store(_scc, _module.ConstantBool(false));
+                    continue;
+                }
                 if (_deferGuards && ReadsOtherLanes(instruction))
                 {
                     FlushDeferredGuards();
@@ -2207,6 +2228,14 @@ public static partial class Gen5SpirvTranslator
             return TryFindOrderedBlock(blocks, targetPc, out target);
         }
 
+        private (uint Wait, uint Test, uint Done)? _pixelOrder;
+        private int _orderBegin, _orderEnd = -1;
+
+        private void EmitInterlock(SpirvOp boundary)
+        {
+            if (_request.SupportsPixelInterlock) _module.AddStatement(boundary);
+        }
+
         // Emits (or, without emit, only checks) blocks [begin, end). A branch from the range's last
         // block to leave falls through to the range end. Inside a loop body, latch is the block
         // whose backward branch the caller emits as the loop's continue, and a branch to end would
@@ -2254,6 +2283,18 @@ public static partial class Gen5SpirvTranslator
                     var pending = Load(_uintType, SkipPending());
                     Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType,
                         _module.AddInstruction(SpirvOp.IEqual, _boolType, pending, UInt((uint)index + 1)), UInt(0), pending));
+                }
+
+                // The guest poll may be conditional. Enclose it and the completion at converged boundaries in main.
+                if (_pixelOrder is { } order && begin == 0 && end == blocks.Count && latch < 0)
+                {
+                    if (!emit)
+                    {
+                        if (blocks[index].StartPc <= order.Wait) _orderBegin = index;
+                        if (blocks[index].StartPc >= order.Done && _orderEnd < 0) _orderEnd = index;
+                    }
+                    else if (index == _orderBegin) EmitInterlock(SpirvOp.BeginInvocationInterlockExt);
+                    else if (index == _orderEnd) EmitInterlock(SpirvOp.EndInvocationInterlockExt);
                 }
 
                 using var skipGuard = GuardPendingSkips(emit, skipsAtEntry);

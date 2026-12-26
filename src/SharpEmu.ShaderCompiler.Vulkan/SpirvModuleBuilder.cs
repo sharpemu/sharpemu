@@ -197,6 +197,8 @@ public enum SpirvOp : ushort
     GroupNonUniformQuadSwap = 366,
     EmitMeshTasksExt = 5294,
     SetMeshOutputsExt = 5295,
+    BeginInvocationInterlockExt = 5364,
+    EndInvocationInterlockExt = 5365,
     ReadClockKhr = 5056,
     DemoteToHelperInvocation = 5380,
     FmaKhr = 4427,
@@ -210,6 +212,7 @@ public enum SpirvCapability : uint
     InterpolationFunction = 52,
     StencilExportExt = 5013,
     FragmentBarycentricKhr = 5284,
+    FragmentShaderPixelInterlockExt = 5378,
     ClipDistance = 32,
     CullDistance = 33,
     SampledImageArrayDynamicIndexing = 29,
@@ -305,6 +308,7 @@ public enum SpirvExecutionMode : uint
     OutputVertices = 26,
     OutputPrimitivesExt = 5270,
     OutputTrianglesExt = 5298,
+    PixelInterlockOrderedExt = 5366,
 }
 
 public enum SpirvDecoration : uint
