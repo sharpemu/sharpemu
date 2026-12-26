@@ -94,6 +94,9 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         Assert.False(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
         translation.PendingWrites.Mark(0, 1, 2, PendingWriteKind.Unreported);
         Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL, VulkanVideoPresenter.RenderReadSource.Memory)!);
+        // The items of the thread count from one again.
+        translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
         var thread = NewCommandThread(presenter);
         presenter.SetField("_commandThread", thread);
 

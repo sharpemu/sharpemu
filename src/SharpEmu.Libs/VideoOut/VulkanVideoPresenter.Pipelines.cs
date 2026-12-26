@@ -529,7 +529,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!clean && _commandThread!.TryReadShadowBefore(address, destination, worker.Sequence, out var shadowSequence, out var shadowSource))
             {
                 if ((_translation.PendingWrites is { } pending && pending.HasPendingBetween(address, size, shadowSequence, worker.Sequence)) ||
-                    _commandThread.HasPendingRangeBetween(address, size, shadowSequence, worker.Sequence))
+                    _commandThread.HasPendingRangeBetween(address, size, shadowSequence, worker.Sequence) || _commandThread.HasRun(shadowSequence))
                 {
                     return RefuseResourceRead("shadowed pending");
                 }

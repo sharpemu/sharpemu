@@ -67,6 +67,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void BindToPresenter() => _presenter.SetField("_commandThread", _thread);
         internal bool WaitsForRenderThread => ThreadType.GetField("_producerState", Members)!.GetValue(_thread) is 4;
         internal void WaitThrough(long sequence) => ThreadType.GetField("_waitingForSequence", Members)!.SetValue(_thread, sequence);
+        internal void NoteKnownWrite(KnownGpuWrite known, long sequence) =>
+            ThreadType.GetMethod("NoteKnownWrite", [typeof(KnownGpuWrite), typeof(long)])!.Invoke(_thread, [known, sequence]);
         internal void AsProducer(Action emit) => PresenterUnderTest.AsCommandProducer(_thread, emit);
         internal void Write(ulong address, params byte[] data) => AsProducer(() => ThreadType.GetMethod("PostOwnedWrite")!.Invoke(_thread, [address, data, false]));
         internal int Run(int maxItems = int.MaxValue, Action? betweenItems = null) =>
@@ -299,27 +301,68 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             });
             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 3 })!);
             cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 5 })!);
+            // This store lands with the group: the writes in front of it are released then, those behind it are still pending.
+            cutter.Write(label + 8, 3);
+            var released = 0L;
+            cutter.InSlice(() => released = translation.PendingWrites!.Released);
+            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 7 })!);
             cutter.Call(() =>
             {
                 Assert.Equal(1, presenter.Harness.Read(label, 1)[0]);
-                Assert.Equal(5L, translation.PendingWrites!.Released);
+                Assert.Equal((3L, 7L), (released, translation.PendingWrites!.Released));
             });
             cutter.Write(label, 2);
             var slices = cutter.Cut();
             if (enabled)
             {
                 var slice = Assert.Single(slices);
-                Assert.Equal(3, slice.Count);
+                Assert.Equal(5, slice.Count);
                 Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(5)));
                 Assert.Equal(0, presenter.Harness.Read(label, 1)[0]);
             }
             else Assert.Empty(slices);
-            Assert.Equal(7, cutter.Run());
+            Assert.Equal(9, cutter.Run());
             Assert.Equal(enabled ? 0 : 3, inline);
             Assert.Equal(2, presenter.Harness.Read(label, 1)[0]);
             presenter.Harness.Scheduler.Finish();
         });
+    }
+
+    // Once an item has run, a later one can have replaced the value it is known to write.
+    [Fact]
+    public void AKnownValueOfAnItemThatHasRunIsNotRead()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var address = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Harness.Write(address, [9, 9, 9, 9]);
+        using var cutter = presenter.Run(() => new Cutter(presenter));
+        cutter.BindToPresenter();
+        cutter.NoteKnownWrite(new KnownGpuWrite(address, [0x01010101], 1), 1);
+        byte[] Read()
+        {
+            var bytes = new byte[4];
+            cutter.AsProducer(() => Assert.True(host.TryReadGuestWaitOperand(address, bytes)));
+            return bytes;
+        }
+
+        byte[] ReadAhead()
+        {
+            var bytes = new byte[4];
+            host.BeginWorkerResolve(2, new ResolveReadLog());
+            try { Assert.True(host.TryReadGuestOperand(address, bytes)); }
+            finally { host.EndWorkerResolve(); }
+            return bytes;
+        }
+
+        Assert.Equal([1, 1, 1, 1], Read());
+        Assert.Equal([1, 1, 1, 1], ReadAhead());
+        translation.PendingWrites!.Release(1);
+        Assert.Equal([9, 9, 9, 9], Read());
+        Assert.Throws<SerialResolveRequiredException>(() => ReadAhead());
     }
 
     // The card owns a counter. A queue that goes on behind another queue's label resets it, and its next program counts in it. The render thread waits for nothing.

@@ -637,7 +637,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw new SerialResolveRequiredException("shadowed pending write read");
             }
 
-            if (_commandThread.HasPendingRangeBetween(address, (ulong)destination.Length, shadowSequence, sequence))
+            if (_commandThread.HasPendingRangeBetween(address, (ulong)destination.Length, shadowSequence, sequence) || _commandThread.HasRun(shadowSequence))
             {
                 throw new SerialResolveRequiredException("shadowed pending range read");
             }
@@ -1038,7 +1038,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool TryReadKnownWrite(ulong address, Span<byte> destination)
         {
             var size = (ulong)destination.Length;
-            if (!_commandThread!.TryReadShadow(address, destination, out var sequence, out var source) || HasQueuedWriteAfter(address, size, sequence)) return false;
+            if (!_commandThread!.TryReadShadow(address, destination, out var sequence, out var source) || HasQueuedWriteAfter(address, size, sequence) ||
+                _commandThread.HasRun(sequence)) return false;
             Diagnostics.CommandThreadTally.NoteShadowRead((int)source);
             return true;
         }

@@ -720,6 +720,11 @@ internal static partial class VulkanVideoPresenter
             return false;
         }
 
+        // Whether the item has run: a joined segment releases its writes before the executed position moves past them. Asked after the look for newer
+        // writes, because one that was released in between has replaced the known value of an earlier item.
+        public bool HasRun(long sequence) =>
+            Volatile.Read(ref _executed) >= sequence || _presenter._translation?.PendingWrites is { } pending && pending.Released >= sequence;
+
         public bool TryReadShadow(ulong address, Span<byte> destination, out long sequence, out ShadowSource source) =>
             TryReadShadowBefore(address, destination, long.MaxValue, out sequence, out source);
 
@@ -1531,15 +1536,27 @@ internal static partial class VulkanVideoPresenter
                 return;
             }
 
-            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
-            translation.ReleaseJoined(segment.ReleaseTo);
+            // When a store lands, the writes in front of it have run and those behind it still count as pending: a read that comes now waits for them
+            // instead of laying the store over their bytes.
             if (segment.Attached != 0)
             {
                 var landed = 0;
+                var release = 0L;
                 for (var i = segment.First; i < end; i++)
-                    if (slice.Items[i].Work is null) RunAttached(slice.Items[i], segment, ref landed);
+                {
+                    if (slice.Items[i].Work is { } work)
+                    {
+                        release = Math.Max(release, AgcExports.CommandStreamTranslation.ReleaseSequence(work));
+                        continue;
+                    }
+
+                    translation.ReleaseJoined(release);
+                    RunAttached(slice.Items[i], segment, ref landed);
+                }
             }
 
+            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
+            translation.ReleaseJoined(segment.ReleaseTo);
             var last = slice.Items[end - 1];
             Volatile.Write(ref _executed, last.Sequence);
             var backlog = Interlocked.Add(ref _backlog, segment.Count);
