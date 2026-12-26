@@ -82,7 +82,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
     private static ulong ReadHeapPointee(SharpEmu.HLE.ICpuMemory memory, BindlessHeapDescriptor heap, HeapView view, uint record)
     {
-        // The shader loads the pointer through the table's V#: each dword past its range reads zero.
         Span<uint> pointer = stackalloc uint[2];
         pointer.Clear();
         var offset = (ulong)record * view.Stride + view.FieldOffset;
@@ -94,7 +93,15 @@ internal static unsafe partial class VulkanVideoPresenter
             return 0;
         }
 
-        return memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? heap.PointeeAddress(pointer) : UnreadableHeapPointer;
+        return memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? HeapPointeeOf(heap, view, record, pointer) : UnreadableHeapPointer;
+    }
+
+    // Where the record's pointer leads, from the words at its field. The shader loads the pointer through the table's V#: each
+    // dword past its range reads zero.
+    private static ulong HeapPointeeOf(BindlessHeapDescriptor heap, HeapView view, uint record, ReadOnlySpan<uint> field)
+    {
+        var dwords = heap.PointerDwordsInRange((ulong)record * view.Stride + view.FieldOffset);
+        return dwords == 0 ? 0 : heap.PointeeAddress([field[0], dwords == 1 ? 0 : field[1]]);
     }
 
     private static int ReadHeapDescriptorAt(SharpEmu.HLE.ICpuMemory memory, ulong address, uint bytes, Span<uint> words)
@@ -1080,12 +1087,24 @@ internal static unsafe partial class VulkanVideoPresenter
                     _heapPointeeSpansDirty = true;
                 }
 
+                var pointers = ReadOnlySpan<byte>.Empty;
+                int runStart = 0, runEnd = 0;
+                var lastAddress = 0ul;
                 for (var record = 0; record < records; record++)
                 {
+                    if (!reusePointers && record == runEnd)
+                    {
+                        runStart = record;
+                        pointers = ReadHeapRecordRun(view.DescriptorAddress(heap, 0), view.Stride, (int)BindlessHeapDescriptor.PointerBytes,
+                            record, records, out runEnd);
+                    }
+
                     var address = scan.Pointees[record];
                     if (!reusePointers || address == UnreadableHeapPointer)
                     {
-                        var current = ReadHeapPointee(HeapMemory, heap, view, (uint)record);
+                        var current = pointers.IsEmpty
+                            ? ReadHeapPointee(HeapMemory, heap, view, (uint)record)
+                            : HeapPointeeOf(heap, view, (uint)record, MemoryMarshal.Cast<byte, uint>(pointers.Slice((record - runStart) * (int)view.Stride, (int)BindlessHeapDescriptor.PointerBytes)));
                         if (address != current)
                         {
                             address = scan.Pointees[record] = current;
@@ -1095,6 +1114,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     // Watch the address even when its T# is currently unreadable or invalid.
                     var words = next.Slice(record * size, size);
+                    if (record != 0 && address == lastAddress)
+                    {
+                        // One record per object often names the same T# as the record before it.
+                        next.Slice((record - 1) * size, size).CopyTo(words);
+                        continue;
+                    }
+
+                    lastAddress = address;
                     if (ReadHeapDescriptorAt(HeapMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
@@ -1112,10 +1139,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
+                var run = ReadOnlySpan<byte>.Empty;
+                int runStart = 0, runEnd = 0;
                 for (var record = 0; record < records; record++)
                 {
+                    if (record == runEnd)
+                    {
+                        runStart = record;
+                        run = ReadHeapRecordRun(view.DescriptorAddress(heap, 0), view.Stride, size, record, records, out runEnd);
+                    }
+
                     var words = next.Slice(record * size, size);
-                    if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
+                    if (!run.IsEmpty)
+                    {
+                        run.Slice((record - runStart) * (int)view.Stride, size).CopyTo(words);
+                    }
+                    else if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
                     }
@@ -1138,7 +1177,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (scan.Words.Length == 0 || scan.Heap.Base != heap.Base || scan.View.Stride != view.Stride ||
                 scan.View.FieldOffset != view.FieldOffset || scan.Heap.DescriptorBytes != heap.DescriptorBytes)
             {
-                scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
+                if (records > 1) (scan.Words, scan.Scratch) = (scan.Scratch, scan.Words);
+                else scan.Words = new byte[bytes];
                 unknown = true;
             }
             else if (scan.Words.Length != bytes)
@@ -1157,7 +1197,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // The guest's bytes only: a record a transfer or a shader left on the GPU compares as it was before.
-            if (_bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
+            if (RenderPhaseProfile.Enabled && _bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
             {
                 HeapGpuDirtyScans.Increment();
             }
@@ -1207,6 +1247,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return unknown;
+        }
+
+        // The bytes of the records [record, end) of a view whose record 0 is at first, from one guest read; empty when they
+        // are read one by one: records too far apart, or a run that cannot be read whole.
+        private ReadOnlySpan<byte> ReadHeapRecordRun(ulong first, uint stride, int size, int record, int records, out int end)
+        {
+            end = records;
+            // A pointer is read dword by dword from an aligned address (ReadHeapPointee).
+            if (!HeapBulkReadsActive || stride - (uint)size > HeapRunGapBytes || ((first | stride) & 3) != 0)
+            {
+                return default;
+            }
+
+            end = Math.Min(records, record + ((int)HeapRunMaxBytes - size) / (int)stride + 1);
+            var run = (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(0, (end - 1 - record) * (int)stride + size);
+            return HeapMemory.TryRead(first + (ulong)record * stride, run) ? run : default;
         }
 
         private void ResolveWrittenRecord(BindlessHeapViewTable.Region region, uint record, ReadOnlySpan<uint> words)
@@ -1827,9 +1883,22 @@ internal static unsafe partial class VulkanVideoPresenter
                     return;
                 }
 
+                // The entries of one record, one per array that holds it, follow each other and compare one read of it, unless
+                // one of them resolved.
+                var count = 0;
+                var read = uint.MaxValue;
                 foreach (var entry in order)
                 {
-                    RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                    if (entry.Index != read)
+                    {
+                        count = ReadHeapRecord(entry, scratch);
+                        read = entry.Index;
+                    }
+
+                    if (RevalidateHeapEntry(entry, scratch[..count]))
+                    {
+                        read = uint.MaxValue;
+                    }
                 }
             }
             finally
@@ -2575,19 +2644,6 @@ internal static unsafe partial class VulkanVideoPresenter
         // is uploaded again, and each goes back to the general layout. A target of the draw being prepared waits.
         private void RefreshChangedHeapImages()
         {
-            var batch = BeginHeapBatch();
-            try
-            {
-                RefreshChangedHeapImagesInBatch();
-            }
-            finally
-            {
-                EndHeapBatch(batch);
-            }
-        }
-
-        private void RefreshChangedHeapImagesInBatch()
-        {
             CachedImage[] changed;
             lock (_heapChangedImages)
             {
@@ -2607,6 +2663,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 _heapChangedImages.Clear();
             }
 
+            var batch = BeginHeapBatch();
+            try
+            {
+                RefreshHeapImages(changed);
+            }
+            finally
+            {
+                EndHeapBatch(batch);
+            }
+        }
+
+        private void RefreshHeapImages(CachedImage[] changed)
+        {
             List<CachedImage>? waiting = null;
             foreach (var image in changed)
             {

@@ -1580,26 +1580,96 @@ public sealed unsafe class BindlessHeapDeviceTests
                     return memory.Reads - before;
                 }
 
-                Assert.Equal(2 * records, Draw());
+                // One read of the table's pointers and one of the T# they all name.
+                Assert.Equal(2, Draw());
                 presenter.InvokeMethod("NoteStreamWrite", pointee + 32, 4UL);
                 Assert.Equal(0, Draw());
 
                 presenter.InvokeMethod("NoteStreamWrite", pointee, 32UL);
-                Assert.Equal(records, Draw());
-                Assert.Equal(3 * records, memory.Reads);
+                Assert.Equal(1, Draw());
+                Assert.Equal(3, memory.Reads);
 
                 presenter.InvokeMethod("NoteStreamWrite", table, 8UL);
-                Assert.Equal(2 * records, Draw());
+                Assert.Equal(2, Draw());
                 presenter.InvokeMethod("NoteHeapMemoryChanged");
-                Assert.Equal(2 * records, Draw());
+                Assert.Equal(2, Draw());
 
                 var region = Assert.Single(presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Regions);
                 var before = memory.Reads;
                 presenter.InvokeMethod("ScanWrittenRecords", region, long.MaxValue);
-                Assert.Equal(2 * records, memory.Reads - before);
+                Assert.Equal(2, memory.Reads - before);
             }
             finally
             {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
+    // The scan reads records a stride apart in runs. It sees what one read per record sees: null and repeated pointers, more
+    // records than one run holds, and records past the end of the mapping.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AScanInRunsSeesTheRecordsThatSingleReadsSee(bool pointers)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const uint stride = 48;
+        const uint field = 16;
+        const uint tableBytes = 0x20000;
+        const uint records = tableBytes / stride + 40;
+        var table = harness.MapBacked(tableBytes, access);
+        var pointees = harness.MapBacked(0x10000, access);
+        var words = new byte[tableBytes];
+        for (var index = 0; index < words.Length; index++)
+        {
+            words[index] = (byte)(index * 7 + index / 251);
+        }
+
+        harness.Write(pointees, words.AsSpan(0, 0x1000).ToArray());
+        if (pointers)
+        {
+            for (var record = 0; record * stride + field + 8 <= tableBytes; record++)
+            {
+                BitConverter.TryWriteBytes(words.AsSpan(record * (int)stride + (int)field),
+                    record % 5 == 0 ? 0 : pointees + (ulong)(record / 3 % 100) * 32);
+            }
+        }
+
+        harness.Write(table, words);
+        var heap = new BindlessHeapDescriptor(false, table, records, stride, field, PointeeOffset: pointers ? 0 : null);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                (byte[] Words, ulong[] Pointees) Scan(bool runs)
+                {
+                    VulkanVideoPresenter.HeapBulkReadsOverride = runs;
+                    presenter.GetField<System.Collections.IDictionary>("_heapRecordScans")?.Clear();
+                    Span<uint> view = stackalloc uint[2];
+                    write([heap], view);
+                    var scan = Assert.Single(presenter.GetField<System.Collections.IDictionary>("_heapRecordScans").Values.Cast<object>());
+                    return ((byte[])scan.GetType().GetField("Words")!.GetValue(scan)!, (ulong[])scan.GetType().GetField("Pointees")!.GetValue(scan)!);
+                }
+
+                var single = Scan(runs: false);
+                var inRuns = Scan(runs: true);
+                Assert.Equal((int)records * 32, single.Words.Length);
+                Assert.Contains(single.Words, value => value != 0);
+                Assert.Equal(single.Words, inRuns.Words);
+                Assert.Equal(single.Pointees, inRuns.Pointees);
+            }
+            finally
+            {
+                VulkanVideoPresenter.HeapBulkReadsOverride = null;
                 harness.Scheduler.Finish();
                 presenter.InvokeMethod("DestroyBindlessHeap");
             }
