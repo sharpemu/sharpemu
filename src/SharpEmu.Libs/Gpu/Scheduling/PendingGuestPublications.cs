@@ -158,6 +158,7 @@ internal sealed class PendingGuestPublications
         if (entry.HeldWrite) _heldWrites = delta > 0 ? [.. _heldWrites, entry] : Array.FindAll(_heldWrites, held => !ReferenceEquals(held, entry));
     }
 
+    internal long DumpVersion => Interlocked.Read(ref _dumpVersion);
     internal bool HasPendingDumps => Volatile.Read(ref _pendingDumps) != 0;
 
     private bool AnyOverlap(ulong address, ulong size, bool includeLabels, bool skipGpuSlots)
@@ -224,14 +225,17 @@ internal sealed class PendingGuestPublications
     // For an ordinary buffer read both callbacks are no-ops if no dump overlaps, GPU slots included, which need an overlay.
     internal bool IsClearOfDumps(ulong address, ulong size, out long version)
     {
-        version = Interlocked.Read(ref _dumpVersion);
-        return _failure is null && !HasOverlap(address, size, includeLabels: false);
+        version = DumpVersion;
+        return IsClearOfDumps(address, size);
     }
 
-    internal bool DumpsUnchangedSince(long version) => _failure is null && Interlocked.Read(ref _dumpVersion) == version;
+    internal bool IsClearOfDumps(ulong address, ulong size) =>
+        _failure is null && (!HasPendingDumps || !HasOverlap(address, size, includeLabels: false));
+
+    internal bool DumpsUnchangedSince(long version) => _failure is null && DumpVersion == version;
 
     internal bool MayNeedNewOverlay(ulong address, ulong size, long checkedVersion) =>
-        Interlocked.Read(ref _dumpVersion) != checkedVersion && HasOverlap(address, size, includeLabels: false);
+        DumpVersion != checkedVersion && HasOverlap(address, size, includeLabels: false);
 
     // GPU resource reads pass includeLabels false; a deferred label only orders later writes.
     internal bool HasOverlap(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)

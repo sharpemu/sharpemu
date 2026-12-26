@@ -208,6 +208,10 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
             Assert.Equal(4, Untouched());
             Assert.Equal(uses.Count, Join());
             Assert.Equal(0, Untouched());
+
+            var between = publications.Add(1, address + 0x8000, 4);
+            Assert.Equal(uses.Count, Join());
+            publications.Publish(between, static () => { });
         });
     }
 

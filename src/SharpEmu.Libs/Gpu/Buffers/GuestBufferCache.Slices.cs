@@ -14,7 +14,7 @@ public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Wri
 // Each owner covers a superset of its reads. A dirty page or a pending dump in a gap only forces a replay.
 internal sealed class RecordedBufferReadPlan
 {
-    internal readonly record struct Run(int First, int End, int FirstOwner, int EndOwner, ulong BeginAddress, ulong EndAddress);
+    internal readonly record struct Run(int First, int End, int FirstOwner, int EndOwner);
     internal readonly record struct Owner(GpuBuffer Buffer, ulong Start, ulong End, bool Texel);
 
     internal readonly List<Run> Runs = [];
@@ -53,15 +53,11 @@ internal sealed class RecordedBufferReadPlan
             }
             _indices.Clear();
             var firstOwner = Owners.Count;
-            var beginAddress = ulong.MaxValue;
-            ulong endAddress = 0;
             var end = first;
             do
             {
                 ref readonly var use = ref uses[end++];
                 var finish = use.Address + use.Size;
-                beginAddress = Math.Min(beginAddress, use.Address);
-                endAddress = Math.Max(endAddress, finish);
                 if (_indices.TryGetValue(use.Buffer, out var index))
                 {
                     var owner = Owners[index];
@@ -74,7 +70,7 @@ internal sealed class RecordedBufferReadPlan
                     Owners.Add(new(use.Buffer, use.Address, finish, use.Texel));
                 }
             } while (end < uses.Length && CanGroup(uses[end]));
-            Runs.Add(new(first, end, firstOwner, Owners.Count, beginAddress, endAddress));
+            Runs.Add(new(first, end, firstOwner, Owners.Count));
             first = end;
         }
     }
@@ -353,7 +349,7 @@ public sealed unsafe partial class GuestBufferCache
         PendingGuestPublications publications)
     {
         if (serial != RegistrationSerial) return false;
-        if (!publications.IsClearOfDumps(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumpVersion)) return false;
+        var dumpVersion = publications.DumpVersion;
         var epoch = CpuDirtyEpoch;
         var touch = false;
         for (var i = run.FirstOwner; i < run.EndOwner; i++)
@@ -366,6 +362,7 @@ public sealed unsafe partial class GuestBufferCache
                 touch = true;
             }
             var size = owner.End - owner.Start;
+            if (!publications.IsClearOfDumps(owner.Start, size)) return false;
             if ((epoch != cleanEpoch || owner.Texel) && _tracker.MayHaveCpuDirtyPages(owner.Start, size)) return false;
             if (owner.Texel && MayHaveImageBytes(owner.Start, size) && RequireImageCache().QueryRegion(owner.Start, size).ImageBytes) return false;
         }
