@@ -107,10 +107,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 else _scheduler.Finish();
             }
             var size = (ulong)System.Numerics.BitOperations.Log2(instanceMask) * strideBytes + sizeof(ulong);
-            var publication = _guestPublications.Add(queueId, address, size);
+            var dump = _guestPublications.Add(queueId, address, size);
+            (dump.DumpMask, dump.DumpStride) = (instanceMask, strideBytes);
             try
             {
-                var dump = new OcclusionDump(publication, address, instanceMask, strideBytes);
                 if (OnCommandThread && VulkanOcclusionQueries.LazyGpuDumps)
                     _commandThread!.PostInSlice(() => RecordOcclusionDump(dump), recorded => QueueDump(dump, recorded));
                 else if (OnCommandThread)
@@ -126,50 +126,35 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private sealed class OcclusionDump(PendingGuestPublications.Entry publication, ulong address, uint instanceMask, uint strideBytes)
-        {
-            public readonly PendingGuestPublications.Entry Publication = publication;
-            public readonly ulong Address = address;
-            public readonly uint InstanceMask = instanceMask;
-            public readonly uint StrideBytes = strideBytes;
-            public ulong Result;
-            public bool Queued;
-            public bool Ready;
-        }
-
         // Takes the dump's place after the first recorded queries of its queue.
-        private void QueueDump(OcclusionDump dump, long recorded)
+        private void QueueDump(PendingGuestPublications.Entry dump, long recorded)
         {
             _recording?.DivideSamples();
             var queries = OcclusionQueries();
             _ = CurrentRecording();
-            var publication = dump.Publication;
             if (queries.HasGpuResults)
             {
                 EnsureBatchedGuestCommands();
-                publication.DumpMask = dump.InstanceMask;
-                publication.DumpStride = dump.StrideBytes;
-                publication.GpuSlot = (long)queries.RecordGpuDump(publication.Queue, recorded);
+                dump.GpuSlot = (long)queries.RecordGpuDump(dump.Queue, recorded);
             }
 
-            var slot = publication.GpuSlot;
-            dump.Queued = true;
-            queries.Dump(publication.Queue, recorded, count =>
+            var slot = dump.GpuSlot;
+            dump.DumpQueued = true;
+            queries.Dump(dump.Queue, recorded, count =>
             {
-                dump.Result = count;
-                dump.Ready = true;
+                dump.Value = count;
+                dump.Counted = true;
                 if (slot >= 0) queries.NoteDumpValue((ulong)slot, count);
             });
         }
 
-        private void RecordOcclusionDump(OcclusionDump dump)
+        private void RecordOcclusionDump(PendingGuestPublications.Entry dump)
         {
             try
             {
                 var queries = OcclusionQueries();
-                var publication = dump.Publication;
-                if (!dump.Queued) QueueDump(dump, queries.RecordedCount(publication.Queue));
-                var ready = dump.Ready;
+                if (!dump.DumpQueued) QueueDump(dump, queries.RecordedCount(dump.Queue));
+                var ready = dump.Counted;
                 var needsSubmit = !ready && queries.HasUnsubmitted;
                 if (needsSubmit)
                 {
@@ -177,8 +162,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     queries.Submit(_scheduler);
                 }
                 // Ready results also enter the FIFO so a reset cannot overtake an older dump.
-                var tick = QueueBatchedPublication(publication.Queue, new GuestPublication(publication, dump, 0, null), ready ? 0 : queries.SubmittedTick(publication.Queue));
-                _guestPublications.Register(publication, tick);
+                var tick = QueueBatchedPublication(dump, ready ? 0 : queries.SubmittedTick(dump.Queue));
+                _guestPublications.Register(dump, tick);
                 // The slice and render-loop flushes submit the open batch, and a CPU wait submits its tick.
                 // A flush here would split the slice into two submissions.
                 if (needsSubmit || tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
@@ -191,14 +176,16 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void AddStores(OcclusionDump dump)
+        private void PublishOcclusionDump(ulong address, uint instanceMask, uint strideBytes, ulong count)
         {
-            if (!dump.Ready) throw SubmissionScheduler.Fatal("The occlusion result is not complete.");
-            const ulong readyBit = 1UL << 63;
+            Span<byte> bytes = stackalloc byte[sizeof(ulong)];
             for (var block = 0; block < 24; block++)
             {
-                if ((dump.InstanceMask & (1u << block)) != 0)
-                    AddStore(dump.Address + (ulong)block * dump.StrideBytes, block == 0 ? readyBit | (dump.Result & (readyBit - 1)) : readyBit, sizeof(ulong));
+                if ((instanceMask & (1u << block)) == 0) continue;
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes, PendingGuestPublications.Entry.DumpWord(block, count));
+                var destination = address + (ulong)block * strideBytes;
+                if (!_guestMemory.TryWrite(destination, bytes))
+                    throw SubmissionScheduler.Fatal($"Cannot publish an occlusion result: address=0x{destination:X16}.");
             }
         }
 

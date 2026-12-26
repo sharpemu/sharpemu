@@ -178,23 +178,6 @@ public sealed class GuestGpuMemory : IDisposable
             left < right ? right - left < length : left - right < length;
     }
 
-    internal unsafe bool TryStoreWords(ReadOnlySpan<GuestWordStore> stores, ulong address, ulong size)
-    {
-        if (AddressSpace is not IGuestBackedSpace backing) return false;
-        using var write = BeginManagedWrite(address, size, emulatorWrite: true);
-        if (!backing.TryEnterBackingAliasAccess(out var lease)) return false;
-        try
-        {
-            if (!backing.TryResolveBackingAlias(address, size, out var target) || target == 0) return false;
-            foreach (ref readonly var store in stores) store.Land((byte*)target + (store.Address - address));
-            return true;
-        }
-        finally
-        {
-            backing.ExitBackingAliasAccess(lease);
-        }
-    }
-
     internal void ReleaseCopyDestination(ulong destination, ulong size)
     {
         if (size == 0 || !new GuestSpan(destination, size).IsValid) return;

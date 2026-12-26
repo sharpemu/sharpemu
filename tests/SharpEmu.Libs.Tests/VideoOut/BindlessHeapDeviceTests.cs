@@ -1109,7 +1109,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                 var words = MemoryMarshal.AsBytes(RegisterWords.Texture(second, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
                 var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
                 var store = pending.AddWrite(33, tableAddress, (ulong)words.Length, words, pending.Add(34, elsewhere, 4));
-                presenter.InvokeMethod("RecordDeferredWrite", store, words);
+                presenter.InvokeMethod("RecordDeferredWrite", store);
                 Assert.Equal((second, false), (Draw(), store.Completed));
             }
             finally

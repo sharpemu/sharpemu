@@ -156,15 +156,20 @@ public sealed class PendingGuestPublicationTests
         var first = pending.AddWrite(1, 0x1000, 2, [1, 2], label);
         var second = pending.AddWrite(2, 0x1001, 1, [3], label);
         Assert.Empty(pending.HeldWrites);
-        Assert.True(pending.TryLandAfter(second, () => pending.Publish(second, static () => { })));
-        Assert.Same(second, Assert.Single(pending.HeldWrites));
-        Assert.True(pending.TryLandAfter(first, () => pending.Publish(first, static () => { })));
+        void Land(ReadOnlySpan<PendingGuestPublications.Entry> writes) => pending.Complete(writes);
         var bytes = new byte[2];
+        Assert.True(pending.TryLandAfter(second, Land));
+        pending.OverlayHeldWrites(0x1000, bytes);
+        Assert.Equal([0, 3], bytes);
+        Assert.True(pending.TryLandAfter(first, Land));
+        Assert.Equal([first, second], pending.HeldWrites);
         pending.OverlayHeldWrites(0x1000, bytes);
         Assert.Equal([1, 3], bytes);
         pending.Publish(label, static () => { });
         Assert.Empty(pending.HeldWrites);
         Assert.Equal(0, pending.Count);
+        // The label still names the writes that landed with it. Their bytes are free.
+        Assert.Equal<byte[]?>([null, null], [first.Payload, second.Payload]);
     }
 
     // A held write lands right behind the newest of what its queue follows and what is still to land in its range. A label of the queue itself
@@ -178,11 +183,17 @@ public sealed class PendingGuestPublicationTests
         var own = pending.AddAfterPending(0, 0x3000, 4, requireCompletion: true)!;
         pending.Register(own, 1);
         var landed = new List<string>();
+        var names = new Dictionary<PendingGuestPublications.Entry, string>();
+        void Land(ReadOnlySpan<PendingGuestPublications.Entry> writes)
+        {
+            foreach (var write in writes) pending.Publish(write, () => landed.Add(names[write]));
+        }
+
         PendingGuestPublications.Entry Hold(string name, ulong address, PendingGuestPublications.Entry after)
         {
             var write = pending.AddWrite(0, address, 4, new byte[4], after);
-            void Land() => pending.Publish(write, () => landed.Add(name));
-            if (!pending.TryLandAfter(write, Land)) Land();
+            names[write] = name;
+            if (!pending.TryLandAfter(write, Land)) Land([write]);
             return write;
         }
 

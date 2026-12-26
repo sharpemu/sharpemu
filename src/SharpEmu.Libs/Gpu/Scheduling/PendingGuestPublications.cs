@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
+
 namespace SharpEmu.Libs.Gpu.Scheduling;
 
 internal sealed class PendingGuestPublications
@@ -10,6 +12,7 @@ internal sealed class PendingGuestPublications
         internal readonly int Queue = queue;
         internal readonly ulong Address = address;
         internal readonly ulong Size = size;
+        internal ulong End => Address + Size;
         internal ulong Tick;
         internal bool Publishing;
         internal bool Registered;
@@ -21,18 +24,22 @@ internal sealed class PendingGuestPublications
         internal byte[]? Payload;
         // The publication a held-back write lands with (none: at its place in the stream), and the writes that land with this one.
         internal Entry? After;
-        internal List<Action>? Landings;
+        internal List<Entry>? Landings;
+        internal Action<ReadOnlySpan<Entry>>? Land;
         internal Entry? LandsWith => HeldWrite ? After : this;
         internal long LandingOrdinal => LandsWith?.Ordinal ?? 0;
         // The place of the write among the items of the command thread.
         internal long Sequence;
         internal ulong Value;
+        // A dump: one word for each bit of the mask, this far apart. The first takes Value, the samples, once they are counted.
+        internal uint DumpMask;
+        internal uint DumpStride;
+        internal bool DumpQueued;
+        internal bool Counted;
         // A dump with a GPU slot can be copied into a reading buffer instead of waited for.
         internal long GpuSlot = -1;
         // Add order across all queues; the scheduler publishes entries in this order.
         internal long Ordinal;
-        internal uint DumpMask;
-        internal uint DumpStride;
         internal LinkedListNode<Entry>? Node;
 
         // Lays the payload over bytes read at the address.
@@ -40,6 +47,22 @@ internal sealed class PendingGuestPublications
         {
             var (first, end) = (Math.Max(address, Address), Math.Min(address + (ulong)bytes.Length, Address + Size));
             if (first < end) Payload.AsSpan((int)(first - Address), (int)(end - first)).CopyTo(bytes[(int)(first - address)..]);
+        }
+
+        internal static ulong DumpWord(int block, ulong samples) => 1UL << 63 | (block == 0 ? samples : 0);
+
+        // Stores the bytes of the entry at its place in memory, every word in one piece. What lies between the words of a dump stays.
+        internal unsafe void Store(byte* place)
+        {
+            if (Payload is { } bytes) bytes.CopyTo(new Span<byte>(place, bytes.Length));
+            else if (DumpMask != 0)
+                for (var mask = DumpMask; mask != 0; mask &= mask - 1)
+                {
+                    var block = System.Numerics.BitOperations.TrailingZeroCount(mask);
+                    var offset = (ulong)block * DumpStride;
+                    new GuestWordStore(Address + offset, DumpWord(block, Value), sizeof(ulong)).Land(place + offset);
+                }
+            else new GuestWordStore(Address, Value, (int)Size).Land(place);
         }
     }
 
@@ -364,13 +387,14 @@ internal sealed class PendingGuestPublications
     internal long HeldWritesQueued { get; private set; }
 
     // False when the publication the write follows has landed: then it lands at its place in the stream.
-    internal bool TryLandAfter(Entry entry, Action landing)
+    internal bool TryLandAfter(Entry entry, Action<ReadOnlySpan<Entry>> land)
     {
         lock (_gate)
         {
             ThrowIfFailed();
             if (entry.After is not { Completed: false } first) return false;
-            (first.Landings ??= new()).Add(landing);
+            (first.Landings ??= new()).Add(entry);
+            first.Land = land;
             Register(entry, first.Tick);
             return true;
         }
@@ -507,22 +531,6 @@ internal sealed class PendingGuestPublications
         }
     }
 
-    internal void BeginPublishing(List<Entry> entries)
-    {
-        lock (_gate)
-        {
-            ThrowIfFailed();
-            foreach (var entry in entries) entry.Publishing = true;
-        }
-    }
-
-    internal void FinishPublishing(List<Entry> entries)
-    {
-        lock (_gate)
-            foreach (var entry in entries) RetireLocked(entry);
-        foreach (var entry in entries) entry.Landings?.ForEach(static landing => landing());
-    }
-
     private void RetireLocked(Entry entry)
     {
         if (entry.Node is { List: not null } node)
@@ -539,8 +547,9 @@ internal sealed class PendingGuestPublications
 
         // Mostly the oldest one.
         if (entry is { HeldWrite: true, Registered: true }) _held.Remove(entry);
+        // The label it followed can stay reachable for long.
+        entry.Payload = null;
         entry.Completed = true;
-        Volatile.Write(ref _landed, _landed + 1);
     }
 
     // Diagnostic only: names the newest unpublished entry that a wait covers.
@@ -554,13 +563,23 @@ internal sealed class PendingGuestPublications
         try
         {
             write();
-            lock (_gate) RetireLocked(entry);
-            entry.Landings?.ForEach(static landing => landing());
+            Complete([entry]);
+            if (entry.Landings is { } behind) entry.Land!(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(behind));
         }
         catch (Exception exception)
         {
             Fail(exception);
             throw;
+        }
+    }
+
+    // The stores of the entries are in memory.
+    internal void Complete(ReadOnlySpan<Entry> entries)
+    {
+        lock (_gate)
+        {
+            foreach (var entry in entries) RetireLocked(entry);
+            Volatile.Write(ref _landed, _landed + 1);
         }
     }
 
@@ -583,7 +602,7 @@ internal sealed class PendingGuestPublications
         }
     }
 
-    private void ThrowIfFailed()
+    internal void ThrowIfFailed()
     {
         if (_failure is { } failure)
             throw new InvalidOperationException("Guest publication failed.", failure);

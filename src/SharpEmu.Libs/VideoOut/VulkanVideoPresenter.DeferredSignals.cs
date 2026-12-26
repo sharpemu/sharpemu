@@ -19,16 +19,16 @@ internal static unsafe partial class VulkanVideoPresenter
         private SignalBatch? _signalBatch;
         private const int PendingPublicationLimit = 4096;
 
-        // Consecutive labels and signals of one queue with the same tick publish as one scheduler entry, in order.
-        private sealed class SignalBatch(Presenter owner, int queue)
+        // Consecutive publications of one queue with the same tick are one scheduler entry. A store has no signal: its entry says all of it.
+        private sealed class SignalBatch(Presenter presenter, int queue)
         {
             public readonly int Queue = queue;
-            public readonly List<GuestPublication> Publications = new();
+            public readonly List<(PendingGuestPublications.Entry Entry, Action? Signal)> Publications = new();
             public ulong Tick;
             public ulong Sequence;
             public bool Closed;
 
-            public bool TryAdd(in GuestPublication publication)
+            public bool TryAdd((PendingGuestPublications.Entry, Action?) publication)
             {
                 lock (Publications)
                 {
@@ -38,29 +38,39 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
+            // A signal runs behind the stores in front of it, and a held-back write lands right behind the entry it follows.
             public void Publish()
             {
                 lock (Publications) Closed = true;
-                var publications = CollectionsMarshal.AsSpan(Publications);
-                for (var index = 0; index < publications.Length;)
+                var stores = presenter._publishedEntries ??= new(Publications.Count);
+                stores.Clear();
+                foreach (var (entry, signal) in Publications)
                 {
-                    var end = index;
-                    while (end < publications.Length && publications[end].Publish is null) end++;
-                    if (end != index) owner.PublishStores(publications[index..end]);
-                    else publications[end++].Publish!();
-                    index = end;
+                    if (signal is null)
+                    {
+                        stores.Add(entry);
+                        if (entry.Landings is { } behind) stores.AddRange(behind);
+                        continue;
+                    }
+
+                    presenter.LandStores(CollectionsMarshal.AsSpan(stores));
+                    stores.Clear();
+                    signal();
                 }
+
+                presenter.LandStores(CollectionsMarshal.AsSpan(stores));
+                stores.Clear();
             }
         }
 
         // Joins the open batch when the publication would take its tick right behind it.
-        private ulong QueueBatchedPublication(int queue, in GuestPublication publication, ulong dependency)
+        private ulong QueueBatchedPublication(PendingGuestPublications.Entry entry, ulong dependency, Action? signal = null)
         {
-            if (_signalBatch is { } open && open.Queue == queue &&
-                _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(in publication))
+            if (_signalBatch is { } open && open.Queue == entry.Queue &&
+                _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd((entry, signal)))
                 return open.Tick;
-            var batch = new SignalBatch(this, queue);
-            batch.Publications.Add(publication);
+            var batch = new SignalBatch(this, entry.Queue);
+            batch.Publications.Add((entry, signal));
             batch.Tick = _scheduler.QueueMemoryPublication(batch.Publish, dependency, out batch.Sequence);
             _signalBatch = batch;
             return batch.Tick;
@@ -200,7 +210,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (held.Payload is null && !TryTakePayload(held, source, fill))
                 throw SubmissionScheduler.Fatal($"Cannot read the source of a held-back copy: address=0x{source:X16} size=0x{held.Size:X}.");
-            RecordDeferredWrite(held, held.Payload!);
+            RecordDeferredWrite(held);
             return true;
 
             bool GpuOwns(ulong address) => _bufferCache.HasGpuDirtyBytes(address, held.Size) || _imageCache.QueryRegion(address, held.Size).GpuImageBytes;
@@ -239,16 +249,15 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
             if (!InCrossQueueOrderWindow(queueId)) return false;
-            var payload = source.ToArray();
-            var entry = HoldWrite(queueId, address, (ulong)source.Length, payload);
+            var entry = HoldWrite(queueId, address, (ulong)source.Length, source.ToArray());
             try
             {
                 if (OnCommandThread)
                 {
                     entry.Sequence = _commandThread!.NextSequence;
-                    _commandThread.PostHeldWrite(entry, () => RecordDeferredWrite(entry, payload));
+                    _commandThread.PostHeldWrite(entry, () => RecordDeferredWrite(entry));
                 }
-                else RecordDeferredWrite(entry, payload);
+                else RecordDeferredWrite(entry);
             }
             catch (Exception exception)
             {
@@ -259,18 +268,12 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Lands together with the foreign label it follows, so nothing the queue stores later lands first.
-        private void RecordDeferredWrite(PendingGuestPublications.Entry entry, byte[] payload)
+        private void RecordDeferredWrite(PendingGuestPublications.Entry entry)
         {
-            void Land() => PublishGuestEntry(entry, () =>
-            {
-                if (!TryWritePublication(entry.Address, payload))
-                    throw SubmissionScheduler.Fatal($"Cannot publish a held-back command write: address=0x{entry.Address:X16}.");
-            });
-
             try
             {
-                if (_guestPublications.TryLandAfter(entry, Land)) NoteStreamWrite(entry.Address, entry.Size);
-                else Land();
+                if (_guestPublications.TryLandAfter(entry, _landStores ??= LandStores)) NoteStreamWrite(entry.Address, entry.Size);
+                else LandStores([entry]);
             }
             catch (Exception exception)
             {
@@ -385,7 +388,7 @@ internal static unsafe partial class VulkanVideoPresenter
                             if (!TryWritePublication(write.Destination, bytes[..(int)entry.Size]))
                                 throw SubmissionScheduler.Fatal("Cannot publish a deferred end-of-pipe label.");
                         }
-                        if (hasSignal) _endOfPipe.CompleteDeferred(in write);
+                        _endOfPipe.CompleteDeferred(in write);
                         if (write.FlipRequestId != 0)
                         {
                             if (write.FlipIndex is -1 or -2) PresentSpecialFlip(write.FlipIndex, write.FlipRequestId);
@@ -405,7 +408,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _signalBatch = null;
                     tick = _scheduler.QueueMemoryPublication(publication!, dependency);
                 }
-                else tick = QueueBatchedPublication(entry.Queue, new GuestPublication(entry, null, write.Value, publication), dependency);
+                else tick = QueueBatchedPublication(entry, dependency, publication);
                 _guestPublications.Register(entry, tick);
                 if (tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
                 // A device query per label is costly; the render loop runs later completions.
