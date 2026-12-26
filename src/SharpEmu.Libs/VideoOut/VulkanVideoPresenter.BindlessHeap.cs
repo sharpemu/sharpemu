@@ -429,6 +429,23 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // The guest's tables with what the stream has written: guest memory takes held-back writes later.
+        private SharpEmu.HLE.ICpuMemory HeapMemory => HasPendingDumps ? _heldWriteMemory ??= new HeldWriteMemory(this) : _guestMemory;
+
+        private HeldWriteMemory? _heldWriteMemory;
+
+        private sealed class HeldWriteMemory(Presenter presenter) : SharpEmu.HLE.ICpuMemory
+        {
+            public bool TryRead(ulong address, Span<byte> destination)
+            {
+                if (!presenter._guestMemory.TryRead(address, destination)) return false;
+                presenter._guestPublications.OverlayHeldWrites(address, destination);
+                return true;
+            }
+
+            public bool TryWrite(ulong address, ReadOnlySpan<byte> source) => false;
+        }
+
         private void RebuildHeapPointeeSpans()
         {
             _heapPointeeSpansDirty = false;
@@ -1041,7 +1058,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     var address = scan.Pointees[record];
                     if (!reusePointers || address == UnreadableHeapPointer)
                     {
-                        var current = ReadHeapPointee(_guestMemory, heap, view, (uint)record);
+                        var current = ReadHeapPointee(HeapMemory, heap, view, (uint)record);
                         if (address != current)
                         {
                             address = scan.Pointees[record] = current;
@@ -1051,7 +1068,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     // Watch the address even when its T# is currently unreadable or invalid.
                     var words = next.Slice(record * size, size);
-                    if (ReadHeapDescriptorAt(_guestMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
+                    if (ReadHeapDescriptorAt(HeapMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
                     }
@@ -1059,7 +1076,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else if (view.Stride == (uint)size)
             {
-                if (!_guestMemory.TryRead(view.DescriptorAddress(heap, 0), next))
+                if (!HeapMemory.TryRead(view.DescriptorAddress(heap, 0), next))
                 {
                     return;
                 }
@@ -1069,7 +1086,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var record = 0; record < records; record++)
                 {
                     var words = next.Slice(record * size, size);
-                    if (ReadHeapDescriptor(_guestMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
+                    if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
                     }
@@ -1667,7 +1684,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             public BindlessHeapDescriptor Heap(bool sampler) => region.Descriptors with { Sampler = sampler };
 
-            public bool TryRead(ulong address, Span<byte> destination) => owner._guestMemory.TryRead(address, destination);
+            public bool TryRead(ulong address, Span<byte> destination) => owner.HeapMemory.TryRead(address, destination);
 
             public int ReadRecord(int position, Span<uint> words) => owner.ReadHeapRecord(order[position], words);
 
@@ -1723,7 +1740,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 0;
             }
 
-            var count = ReadHeapDescriptor(_guestMemory, region, entry.Index - region.View.First, words);
+            var count = ReadHeapDescriptor(HeapMemory, region, entry.Index - region.View.First, words);
             if (count == 0)
             {
                 return 0;

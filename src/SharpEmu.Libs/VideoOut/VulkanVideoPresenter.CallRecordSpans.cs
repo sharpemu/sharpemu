@@ -377,7 +377,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private bool TryReadRecord(ulong address, Span<byte> bytes) =>
-            !OnResolveWorker ? _guestMemory.TryRead(address, bytes)
+            !OnResolveWorker ? HeapMemory.TryRead(address, bytes)
             : ReadOnResolveWorker(address, bytes) ? true : throw new SerialResolveRequiredException("unreadable call record");
     }
 }

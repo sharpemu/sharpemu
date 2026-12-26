@@ -10,6 +10,7 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -1060,7 +1061,8 @@ public sealed unsafe class BindlessHeapDeviceTests
     }
 
     // The guest rewrites a record between two draws of one frame. The next draw after guest memory may have changed under
-    // the heap (a command write on it, or a new submission or guest-label wait) reads the new texture.
+    // the heap (a command write on it, or a new submission or guest-label wait) reads the new texture. So does one behind a command
+    // write that has yet to land behind another queue's label.
     [Fact]
     public void RecordRewrittenWithinAFrameResolvesAfterGuestMemoryMayHaveChanged()
     {
@@ -1103,6 +1105,12 @@ public sealed unsafe class BindlessHeapDeviceTests
                 Record(first);
                 presenter.InvokeMethod("NoteHeapMemoryChanged");
                 Assert.Equal(first, Draw());
+
+                var words = MemoryMarshal.AsBytes(RegisterWords.Texture(second, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
+                var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+                var store = pending.AddWrite(33, tableAddress, (ulong)words.Length, words, pending.Add(34, elsewhere, 4));
+                presenter.InvokeMethod("RecordDeferredWrite", store, words);
+                Assert.Equal((second, false), (Draw(), store.Completed));
             }
             finally
             {

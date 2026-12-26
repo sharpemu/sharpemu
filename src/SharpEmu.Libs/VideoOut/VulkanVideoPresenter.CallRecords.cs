@@ -122,7 +122,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 foreach (var field in callee.Buffers)
                 {
-                    if (!_guestMemory.TryRead(row.Argument + field.Immediate, MemoryMarshal.AsBytes(buffer)))
+                    if (!HeapMemory.TryRead(row.Argument + field.Immediate, MemoryMarshal.AsBytes(buffer)))
                     {
                         continue;
                     }
@@ -149,7 +149,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Span<uint> buffer = stackalloc uint[4];
             foreach (var field in callee.Buffers)
             {
-                if (!_guestMemory.TryRead(argument + field.Immediate, MemoryMarshal.AsBytes(buffer)))
+                if (!HeapMemory.TryRead(argument + field.Immediate, MemoryMarshal.AsBytes(buffer)))
                 {
                     continue;
                 }
@@ -178,7 +178,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Span<uint> words = stackalloc uint[8];
             var count = field.Sampler ? 4 : 8;
-            if (!_guestMemory.TryRead(argument + field.Immediate, MemoryMarshal.AsBytes(words[..count])))
+            if (!HeapMemory.TryRead(argument + field.Immediate, MemoryMarshal.AsBytes(words[..count])))
             {
                 return BindlessHeap.CallRecordNullIndex;
             }

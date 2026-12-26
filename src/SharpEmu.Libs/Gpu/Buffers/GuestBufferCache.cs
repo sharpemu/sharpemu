@@ -157,6 +157,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
 
+    // Runs behind a device-address sweep.
+    internal Action? OverlayHeldWrites { get; set; }
+
     internal Func<long>? PublicationOrdinal { get; set; }
 
     public bool DefersGpuWriteProtection
@@ -2302,6 +2305,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
         }
 
+        OverlayHeldWrites?.Invoke();
         _handleWindows.Clear();
         if (traceAddress != 0)
             GuestGpuMemoryHook.Trace(traceAddress, 1,
@@ -4041,6 +4045,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             buffer.CopyFrom(_scheduler.Current, staging, offset, buffer.Offset(address), (ulong)chunk, AccessFlags.HostWriteBit);
             source = source[chunk..];
             address += (ulong)chunk;
+        }
+    }
+
+    // Bytes that guest memory takes later go into the buffers over the range.
+    internal void OverlayBuffers(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        var end = address + (ulong)bytes.Length;
+        for (var index = _registry.FindFirstOverlappingIndex(address); index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
+        {
+            var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+            var (first, last) = (Math.Max(buffer.RangeBegin, address), Math.Min(buffer.RangeEnd, end));
+            if (first >= last) continue;
+            WriteDataBuffer(buffer, first, bytes[(int)(first - address)..(int)(last - address)]);
+            UploadsRecorded++;
         }
     }
 

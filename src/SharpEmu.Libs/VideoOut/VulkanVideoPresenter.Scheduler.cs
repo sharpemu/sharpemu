@@ -105,6 +105,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
+            _bufferCache.OverlayHeldWrites = OverlayHeldWrites;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;
             _bufferCache.StreamOffsetAlignment = Math.Max(_bufferCache.StreamOffsetAlignment, GuestStorageBufferOffsetAlignment);
             _bufferCache.DefersGpuWriteProtection = true;

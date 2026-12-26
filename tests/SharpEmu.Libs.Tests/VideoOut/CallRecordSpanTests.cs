@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -28,7 +29,7 @@ public sealed class CallRecordSpanTests
     // The elements stand in for the bindless heap (which needs a device): each call is listed with its slot and words and
     // gets the next number.
     private static Prepared Prepare(Mode mode, ICpuMemory memory, CallRecordCallee[] callees, ulong[] targets,
-        (ulong Target, ulong Argument)[] records, DeviceAddressRange[]? stageRanges = null)
+        (ulong Target, ulong Argument)[] records, DeviceAddressRange[]? stageRanges = null, PendingGuestPublications? pending = null)
     {
         var elements = new List<string>();
         VulkanVideoPresenter.CallRecordSpanOverride = mode;
@@ -41,6 +42,7 @@ public sealed class CallRecordSpanTests
         {
             var presenter = RuntimeHelpers.GetUninitializedObject(Presenter);
             Presenter.GetField("_guestMemory", Members)!.SetValue(presenter, memory);
+            Presenter.GetField("_guestPublications", Members)!.SetValue(presenter, pending ?? new());
             var program = new ShaderProgramInfo { CallRecordCallees = callees };
             var stage = new ShaderStageResources(program, new ResourceSnapshot())
             {
@@ -160,6 +162,24 @@ public sealed class CallRecordSpanTests
         Assert.Contains(spanned.Ranges, range => range.Base == 0x8000 && range.Size == 64);
         Assert.Single(spanned.Elements);
         Assert.Equal(BindlessHeap.CallRecordNullIndex, spanned.Words[^1]);
+    }
+
+    // A transfer behind another queue's label has not reached guest memory yet, where the old words describe no buffer.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADescriptorInAHeldWriteCounts(bool spans)
+    {
+        var (memory, written) = (new FakeCpuMemory(Base, Size), new FakeCpuMemory(Base, Size));
+        Descriptor(memory, Base, 1ul << 40, 64);
+        Descriptor(written, Base, 0x8000, 4, 16);
+        var descriptor = new byte[16];
+        written.TryRead(Base, descriptor);
+        var pending = new PendingGuestPublications();
+        pending.Register(pending.AddWrite(1, Base, 16, descriptor), 1);
+        var prepared = Prepare(spans ? Mode.On : Mode.Off, memory, Callees, Targets, [(Targets[1], Base)], pending: pending);
+        Assert.Equal(1u, prepared.Words[0]);
+        Assert.Contains(prepared.Ranges, range => range.Base == 0x8000 && range.Size == 64);
     }
 
     [Fact]

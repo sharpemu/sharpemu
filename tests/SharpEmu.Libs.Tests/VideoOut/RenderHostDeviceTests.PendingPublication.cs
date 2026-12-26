@@ -306,13 +306,14 @@ public sealed unsafe partial class RenderHostDeviceTests
     }
 
     // A held command-processor write or a pending occlusion dump over a range lands before a shader reads it, through a
-    // buffer binding or a planned device address alike.
+    // buffer binding or a planned device address alike. A shader that reads any address finds the held write in the buffer.
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
+    [InlineData(false, true, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void APendingPublicationIsVisibleToAGpuReader(bool dump, bool deviceAddress)
+    public void APendingPublicationIsVisibleToAGpuReader(bool dump, bool deviceAddress, bool planned = true)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -323,7 +324,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 3);
         var snapshot = new ResourceSnapshot
         {
-            DeviceAddressRanges = [new DeviceAddressRange(0, address, 32, true, false)],
+            DeviceAddressRanges = [new DeviceAddressRange(0, address, 32, planned, false)],
         };
         var expected = dump ? (1UL << 63) | 37 : 0x5566778899AABBCCUL;
         var previous = GuestGpuMemoryHook.Current;
@@ -334,12 +335,17 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
                 var entry = dump ? pending.Add(0, address, 8) : pending.AddWrite(33, address, 8);
+                if (!planned)
+                {
+                    entry.Payload = BitConverter.GetBytes(expected);
+                    _ = harness.Cache.FindBuffer(address, 32);
+                }
                 pending.Register(entry, harness.Scheduler.CurrentTick);
                 harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () =>
                 {
                     Assert.True(harness.Memory.TryWrite(address, BitConverter.GetBytes(expected)));
                 }));
-                harness.Scheduler.Flush();
+                if (planned) harness.Scheduler.Flush();
                 if (deviceAddress)
                 {
                     using var preparation = presenter.RenderHost.BeginPreparation();
@@ -356,7 +362,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             harness.Finish();
             var gpuValue = BinaryPrimitives.ReadUInt64LittleEndian(harness.ReadBack(buffer, offset, 8));
             Assert.Equal(expected, gpuValue);
-            Assert.Equal(0, left);
+            Assert.Equal(planned ? 0 : 1, left);
         }
         finally
         {

@@ -42,6 +42,7 @@ public class CallRecordPreparationTests
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(Presenter);
         Presenter.GetField("_guestMemory", Members)!.SetValue(presenter, memory);
+        Presenter.GetField("_guestPublications", Members)!.SetValue(presenter, new SharpEmu.Libs.Gpu.Scheduling.PendingGuestPublications());
         var program = new ShaderProgramInfo { CallRecordCallees = [new CallRecordCallee([], buffers, 64)] };
         var stage = new ShaderStageResources(program, new ResourceSnapshot()) { CallTargets = [Target], CallRecords = records };
         return ((uint[] Words, DeviceAddressRange[] Ranges))Presenter.GetMethod("PrepareCallRecords", Members)!.Invoke(presenter, [program, stage])!;

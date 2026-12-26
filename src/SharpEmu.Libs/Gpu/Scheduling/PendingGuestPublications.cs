@@ -355,6 +355,12 @@ internal sealed class PendingGuestPublications
         }
     }
 
+    // The held-back writes in the order of the stream, those too that the render thread has not come to.
+    internal Entry[] HeldWrites => _heldWrites;
+
+    // How many of them the render thread has come to since the start.
+    internal long HeldWritesQueued { get; private set; }
+
     // False when the publication the write follows has landed: then it lands at its place in the stream.
     internal bool TryLandAfter(Entry entry, Action landing)
     {
@@ -393,6 +399,13 @@ internal sealed class PendingGuestPublications
         return true;
     }
 
+    // The same for the render thread, with the writes it has come to.
+    internal void OverlayHeldWrites(ulong address, Span<byte> bytes)
+    {
+        foreach (var entry in _heldWrites)
+            if (entry is { Registered: true, Payload: not null }) entry.CopyTo(address, bytes);
+    }
+
     // The newest entry over the range, when it is a held-back write that covers all of it.
     internal Entry? NewestHeldWrite(ulong address, ulong size)
     {
@@ -418,6 +431,7 @@ internal sealed class PendingGuestPublications
         {
             entry.Tick = tick;
             entry.Registered = true;
+            if (entry.HeldWrite) HeldWritesQueued++;
             if (_queueEntries.ContainsKey(entry.Queue))
                 _queueTicks[entry.Queue] = Math.Max(_queueTicks.GetValueOrDefault(entry.Queue), tick);
         }

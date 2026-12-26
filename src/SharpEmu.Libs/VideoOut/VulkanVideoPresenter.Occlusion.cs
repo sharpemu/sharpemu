@@ -227,6 +227,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private (long Writes, long Uploads) _overlaidWrites;
+
+        // A program that reads any address takes the buffers as they are, and guest memory gets held-back writes later: they hold them now.
+        private void OverlayHeldWrites()
+        {
+            var writes = _guestPublications.HeldWrites;
+            if (writes.Length == 0 || _overlaidWrites == (_guestPublications.HeldWritesQueued, _bufferCache.UploadsRecorded)) return;
+            foreach (var write in writes)
+                if (write is { Registered: true, Payload: { } bytes }) _bufferCache.OverlayBuffers(write.Address, bytes);
+            _overlaidWrites = (_guestPublications.HeldWritesQueued, _bufferCache.UploadsRecorded);
+        }
+
         private void RecordDumpOverlay(GpuBuffer source, GpuBuffer target, ReadOnlySpan<BufferCopy> regions)
         {
             var command = _scheduler.Current;
