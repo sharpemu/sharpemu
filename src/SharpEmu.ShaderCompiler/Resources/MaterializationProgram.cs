@@ -758,6 +758,8 @@ internal sealed partial class MaterializationProgram
             var register = _tableWords[index];
             if (!valid[register])
             {
+                // A pointer can overflow before any host read can refuse it. Retry the table in stream order.
+                if (ResourceMaterializer.SpeculativeReadActive) ResourceMaterializer.TryRefuseSpeculativeRead();
                 return false;
             }
 

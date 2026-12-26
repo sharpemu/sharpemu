@@ -10,6 +10,23 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 public sealed class NormalizedFastMaterializationTests
 {
     [Fact]
+    public void OverflowingTablePointerRefusesThePreviewAndIsReadAgainInOrder()
+    {
+        var plan = Extract(Program(ScalarLoad(0, 0, 4, 2), ScalarLoad(8, 4, 6, immediateOffset: 24), EndProgram(16)));
+        var memory = new TestWordMemory { Words = [uint.MaxValue, uint.MaxValue, 0, 0, 0, 0, 0, 42] };
+        var inputs = Inputs([0x1000, 0], memory.Read);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.False(ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _, true, out var refused));
+        Assert.True(refused);
+        Assert.False(ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _));
+        memory.Words[0] = 0x1004;
+        memory.Words[1] = 0;
+        Assert.True(ResourceMaterializer.MaterializeFast(plan, inputs, ref snapshot, ref specialization, out _));
+        Assert.Equal([0x1004u, 0, 42], snapshot.FlattenedResourceTable);
+    }
+
+    [Fact]
     public void RefusedWorkerReadDiscardsTheEvaluationBeforePublishing()
     {
         var plan = Extract(Program(MoveScalar(0, 4, 0x1000), MoveScalar(4, 5, 0),

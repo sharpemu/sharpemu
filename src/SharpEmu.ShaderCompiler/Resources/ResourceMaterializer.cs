@@ -1185,7 +1185,7 @@ public static partial class ResourceMaterializer
             if (!RuntimeValueEvaluator.EvaluateSources(plan, plan.MaterializationSources, inputs, plan.CleanFlatSlots,
                 evaluateTable: true, out values, out table, out activeSources, additionalTableWords))
             {
-                SpecializationFailed(DiagnoseSnapshotEvaluationFailure(plan, inputs, activeSources));
+                SpecializationFailed($"hash=0x{plan.Hash:X16} stage={plan.Stage} {DiagnoseSnapshotEvaluationFailure(plan, inputs, activeSources)}");
                 return Fail();
             }
         }
@@ -1501,13 +1501,13 @@ public static partial class ResourceMaterializer
             {
                 var baseAddress = ((high << 32) | (uint)low) & AddressMask;
                 var relative = (long)(int)memory.Offset + (uint)dynamicOffset;
+                detail += $" base=0x{baseAddress:X16} dynamic=0x{dynamicOffset:X}";
                 if (relative >= 0 && baseAddress <= AddressMask - (ulong)relative)
                 {
                     var address = (baseAddress + (ulong)relative) & ~3ul;
                     var regular = inputs.ReadMemory is not null && inputs.ReadMemory(address, out _);
                     var clean = inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out _);
-                    detail += $" base=0x{baseAddress:X16} dynamic=0x{dynamicOffset:X} " +
-                        $"address=0x{address:X16} readable={regular} clean={clean}";
+                    detail += $" address=0x{address:X16} readable={regular} clean={clean}";
                 }
             }
 
