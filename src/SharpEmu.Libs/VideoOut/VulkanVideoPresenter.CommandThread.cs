@@ -63,8 +63,8 @@ internal static partial class VulkanVideoPresenter
             public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
-            // Runs when the segment around the call joins, with the occlusion queries recorded before the call.
-            public Action<long>? Dump;
+            // Takes its place among the occlusion queries when the segment around the call joins.
+            public PendingGuestPublications.Entry? Dump;
             public ulong Address;
             public byte[]? Data;
             // The store's length; a pooled Data can be longer.
@@ -396,7 +396,7 @@ internal static partial class VulkanVideoPresenter
         private static readonly bool SliceLabels = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_LABELS") != "0";
 
         // The render thread runs the call when it joins the segment around it, in order with the segment's stores.
-        public void PostInSlice(Action action, Action<long>? dump = null, [CallerMemberName] string caller = "")
+        public void PostInSlice(Action action, PendingGuestPublications.Entry? dump = null, [CallerMemberName] string caller = "")
         {
             Presenter.NotePost(caller);
             Enqueue(new Item

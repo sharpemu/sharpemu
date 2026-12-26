@@ -1221,7 +1221,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Every dump takes its place among the queries before anything between two dumps can submit and complete them.
                 foreach (var (item, count) in segment.Dumps ?? [])
                 {
-                    slice.Items[item].Dump!(firstQuery + count);
+                    QueueDump(slice.Items[item].Dump!, firstQuery + count);
                 }
 
                 slice.Submitted = true;

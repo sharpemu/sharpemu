@@ -112,7 +112,7 @@ internal static unsafe partial class VulkanVideoPresenter
             try
             {
                 if (OnCommandThread && VulkanOcclusionQueries.LazyGpuDumps)
-                    _commandThread!.PostInSlice(() => RecordOcclusionDump(dump), recorded => QueueDump(dump, recorded));
+                    _commandThread!.PostInSlice(() => RecordOcclusionDump(dump), dump);
                 else if (OnCommandThread)
                     _commandThread!.Post(() => RecordOcclusionDump(dump));
                 else
@@ -138,13 +138,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 dump.GpuSlot = (long)queries.RecordGpuDump(dump.Queue, recorded);
             }
 
-            var slot = dump.GpuSlot;
             dump.DumpQueued = true;
             queries.Dump(dump.Queue, recorded, count =>
             {
                 dump.Value = count;
                 dump.Counted = true;
-                if (slot >= 0) queries.NoteDumpValue((ulong)slot, count);
+                if (dump.GpuSlot >= 0) queries.NoteDumpValue((ulong)dump.GpuSlot, count);
             });
         }
 
