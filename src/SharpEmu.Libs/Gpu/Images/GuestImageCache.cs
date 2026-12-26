@@ -884,10 +884,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         if (request.Role == ImageRole.Texture)
         {
+            // Few textures share their memory's start with another image: the others are acquired under the one lock.
+            using (var held = _lock.Hold())
+            {
+                if (_slots.TryGet(imageIdentifier) is not { } texture || !SharesStartWithAnotherImage(texture))
+                {
+                    return AcquireTextureViewLocked(imageIdentifier, in request, out description);
+                }
+            }
+
             HandOverNewerImagesToTexture(imageIdentifier);
         }
 
-        using var held = _lock.Hold();
+        using (var held = _lock.Hold())
+        {
+            return AcquireTextureViewLocked(imageIdentifier, in request, out description);
+        }
+    }
+
+    private ImageView AcquireTextureViewLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageViewDescription description)
+    {
         var image = _slots[imageIdentifier];
         TouchImage(image);
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
