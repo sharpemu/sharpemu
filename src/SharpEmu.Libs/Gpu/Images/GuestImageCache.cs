@@ -882,10 +882,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return image.GetOrCreateView(request.View, out description);
     }
 
-    private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
+    // alone: the caller found no other image at the image's address, so there is no alias to synchronize.
+    private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool alone = false)
     {
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
-        if (hasData)
+        if (hasData && !alone)
         {
             // Before a storage use marks the image written: that would make it the newest alias.
             SynchronizeAliases(imageIdentifier);
