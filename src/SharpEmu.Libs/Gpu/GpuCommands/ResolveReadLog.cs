@@ -216,6 +216,7 @@ public sealed class ResolveReadLog
         TracksPages = false;
         Version = source.Version;
         Publications = source.Publications;
+        HostWrites = source.HostWrites;
     }
 
     // A worker template can have a large high-water mark while this draw uses only a few reads.

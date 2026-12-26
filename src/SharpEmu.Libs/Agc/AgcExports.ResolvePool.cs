@@ -700,6 +700,7 @@ public static partial class AgcExports
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 work.Reads.Version = worker.TemplateReads.Version;
                 work.Reads.Publications = worker.TemplateReads.Publications;
+                work.Reads.HostWrites = worker.TemplateReads.HostWrites;
                 try
                 {
                     worker.Sink.Sequence = work.Sequence;

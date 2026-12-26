@@ -313,6 +313,48 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         StopCleanReads(presenter);
     }
 
+    // A repeated draw takes the record of the draw before it, with the reads of that one: a host write since then counts for both.
+    [Fact]
+    public void ARepeatedDrawIsRefusedAfterAHostWriteSinceTheReadsItTakes()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var address = StartCleanReads(presenter);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = presenter.GetField<AgcExports.CommandStreamTranslation>("_translation");
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+        translation.GetType().GetField("_host", hidden)!.SetValue(translation, host);
+        var poolType = translation.GetType().GetNestedType("ResolvePool", BindingFlags.NonPublic)!;
+        var workerType = poolType.GetNestedType("Worker", BindingFlags.NonPublic)!;
+        var pool = RuntimeHelpers.GetUninitializedObject(poolType);
+        poolType.GetField("_owner", hidden)!.SetValue(pool, translation);
+        var worker = Activator.CreateInstance(workerType)!;
+        var sink = workerType.GetField("Sink")!.GetValue(worker)!;
+        var pipelines = new FakePipelineProvider { Graphics = RenderExecutorFixtures.Programs(vertexBuffers: [new(RenderExecutorFixtures.VertexBase, 16, 4)]) };
+        var executor = new RenderExecutor(new RecordingRenderHost(), pipelines, (IResolvedCommandSink)sink, new PendingGpuWrites(), new RecordPool());
+        workerType.GetField("Executor")!.SetValue(worker, executor);
+        var banks = RenderExecutorFixtures.Banks();
+        var arguments = RenderExecutorFixtures.Indexed(40, source: DrawOffsetSource.IndirectArguments) with { IndirectArgumentsAddress = RecordingRenderHost.MemoryBase };
+        executor.DrawIndexed(7, banks, arguments);
+        ((ResolvedDraw)workerType.GetField("Template")!.GetValue(worker)!).CopyFrom((ResolvedDraw)sink.GetType().GetField("Draw")!.GetValue(sink)!);
+        ((ResolveReadLog)workerType.GetField("TemplateReads")!.GetValue(worker)!).CopyFrom(ReadOnWorker(presenter, 5, address + 0x40, out _));
+
+        bool Repeat(long sequence)
+        {
+            var draw = new AgcExports.DeferredDraw { Sequence = sequence, Banks = banks, Indexed = true, IndexedArguments = arguments };
+            Assert.True((bool)poolType.GetMethod("TryRepeat", hidden)!.Invoke(pool, [worker, draw])!);
+            Assert.Equal(1, draw.Reads.Count);
+            return host.ValidateWorkerReads(draw.Reads);
+        }
+
+        Assert.True(Repeat(6));
+        presenter.Harness.Cache.WriteHostMemory(address + 0x40, BitConverter.GetBytes(0xA5A5A5A5u));
+        Assert.False(Repeat(7));
+        StopCleanReads(presenter);
+    }
+
     [Fact]
     public void AHostWriteElsewhereKeepsTheWorkerReads()
     {
