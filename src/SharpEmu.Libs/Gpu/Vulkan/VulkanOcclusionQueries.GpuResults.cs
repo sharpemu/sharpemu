@@ -10,7 +10,7 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 // Sums the same query results on the GPU in stream order, so GPU readers of a dump need no CPU round trip.
 internal sealed unsafe partial class VulkanOcclusionQueries
 {
-    private const uint DumpSlots = 4096;
+    private const uint DumpSlots = 8192;
     internal const ulong ReadySlotOffset = DumpSlots * sizeof(ulong);
 
     private GpuDeviceInfo? _gpuDevice;
@@ -103,7 +103,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
     }
 
     // Writes the ready bit and the group sum to a slot and returns its offset in DumpValues.
-    public ulong RecordGpuDump(int queueId)
+    public ulong RecordGpuDump(int queueId, long recorded)
     {
         if (_gpuDevice is null) throw SubmissionScheduler.Fatal("Occlusion GPU results are not enabled.");
         if (!LazyGpuDumps) ReduceThroughObservation();
@@ -116,7 +116,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries
         if (LazyGpuDumps)
         {
             var group = GroupOf(queueId);
-            _lazyDumps[slot] = new LazyDump(group, group.Recorded);
+            _lazyDumps[slot] = new LazyDump(group, recorded);
             _lazyDeferred.Increment();
             return slot;
         }

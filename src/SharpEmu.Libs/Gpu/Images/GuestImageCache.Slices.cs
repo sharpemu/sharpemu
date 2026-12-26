@@ -137,8 +137,14 @@ public sealed partial class GuestImageCache
     public bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result) =>
         TryFindImageForSlice(ref request, exactFormat, out result, nativeClearFollows: false);
 
-    internal bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result, bool nativeClearFollows)
+    internal bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result, bool nativeClearFollows) =>
+        TryFindImageForSlice(ref request, exactFormat, out result, nativeClearFollows, out var redescribes) && !redescribes;
+
+    // redescribes: the lookup is complete once the join has called RedescribeDcc for it.
+    internal bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result, bool nativeClearFollows, out bool redescribes)
     {
+        redescribes = false;
+        var metadataBaseLayer = request.View.BaseLayer;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageLookup);
         result = ResourceSlotIdentifier.Invalid;
         ValidateRequest(request);
@@ -278,7 +284,13 @@ public sealed partial class GuestImageCache
             return true;
         }
 
-        return DccClearMaterializationIsNoop(image, in request) || SliceLookupFailed(SliceLookupFailure.DccClear, request.Role);
+        if (DccClearMaterializationIsNoop(image, in request))
+        {
+            return true;
+        }
+
+        redescribes = OnlyRedescribesDcc(image, in request, metadataBaseLayer);
+        return redescribes || SliceLookupFailed(SliceLookupFailure.DccClear, request.Role);
     }
 
     // The serial overlap loop restricted to the outcomes that leave the cache unchanged; false names
@@ -512,6 +524,49 @@ public sealed partial class GuestImageCache
             return true;
         }
 
+        return DccKeysHoldNoClear(in request, request.View.BaseLayer);
+    }
+
+    private static readonly bool RedescribesAtJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_DCC_DESCRIPTION") != "0";
+
+    // Whether the lookup would change only how the image describes the DCC it already has.
+    private bool OnlyRedescribesDcc(CachedImage image, in ImageRequest request, uint metadataBaseLayer)
+    {
+        ref readonly var description = ref request.Description;
+        var range = description.Metadata.Range;
+        if (!RedescribesAtJoins || description.Metadata.Kind != MetadataKind.Dcc || description.Metadata.NativeColorClear ||
+            !RedescribesDcc(in image.Description.Metadata, range.Address, _surfaceMetadata.GetValueOrDefault(range.Address)))
+        {
+            return false;
+        }
+
+        return range.Size == 0 || description.Resources.Levels != 1 ||
+            (HasDccSliceLayout(range, description.TransferLayers) && DccKeysHoldNoClear(in request, metadataBaseLayer));
+    }
+
+    internal bool DccRedescriptionStillHolds(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer)
+    {
+        using var held = _lock.Read();
+        return _slots.TryGet(imageIdentifier) is { } image &&
+            (DccClearMaterializationIsNoop(image, in request) || OnlyRedescribesDcc(image, in request, metadataBaseLayer));
+    }
+
+    // The native checks of the join decide the rest of a native use.
+    internal bool HoldsUnclearedDcc(in ImageSliceUse use)
+    {
+        using var held = _lock.Read();
+        var keys = use.Request.Description.Metadata.Range.Address;
+        return _slots.TryGet(use.Image) is { } image && ReferenceEquals(image, use.Expected) &&
+            use.Request.Description.Metadata.Kind == MetadataKind.Dcc &&
+            RedescribesDcc(in image.Description.Metadata, keys, _surfaceMetadata.GetValueOrDefault(keys));
+    }
+
+    internal void RedescribeDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) => DescribeDcc(imageIdentifier, in request);
+
+    private bool DccKeysHoldNoClear(in ImageRequest request, uint baseLayer)
+    {
+        ref readonly var description = ref request.Description;
+        var range = description.Metadata.Range;
         var layers = description.TransferLayers;
         if (!ImageDescription.IsValidRange(range) || layers == 0 || range.Size % layers != 0)
         {
@@ -520,7 +575,7 @@ public sealed partial class GuestImageCache
 
         var view = request.View;
         var volume = description.IsVolume && view.Type == ImageViewType.Type3D;
-        var first = volume ? 0u : view.BaseLayer;
+        var first = volume ? 0u : baseLayer;
         var count = volume ? description.Extent.Depth : view.LayerCount;
         if (first >= layers || count == 0 || count > layers - first)
         {
@@ -578,8 +633,12 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    public bool CompleteLookupIsNoopForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
+    public bool CompleteLookupIsNoopForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request) =>
+        CanCompleteLookupForSlice(imageIdentifier, in request, request.View.BaseLayer, out var redescribes) && !redescribes;
+
+    internal bool CanCompleteLookupForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, uint metadataBaseLayer, out bool redescribes)
     {
+        redescribes = false;
         using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)
@@ -602,7 +661,18 @@ public sealed partial class GuestImageCache
             }
         }
 
-        return request.Role != ImageRole.DisplaySurface && DccClearMaterializationIsNoop(image, in request);
+        if (request.Role == ImageRole.DisplaySurface)
+        {
+            return false;
+        }
+
+        if (DccClearMaterializationIsNoop(image, in request))
+        {
+            return true;
+        }
+
+        redescribes = OnlyRedescribesDcc(image, in request, metadataBaseLayer);
+        return redescribes;
     }
 
     internal bool PendingColorMetadataLookupIsNoop(in ImageSliceUse use, in MetadataDescription recorded)
@@ -635,7 +705,7 @@ public sealed partial class GuestImageCache
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage && recorded.Kind == MetadataKind.Dcc && metadata.Range.Size == 0)
         {
             InertDccKeys lastInert = default;
-            if (!SampledDccKeysAreInert(image.Description, request, ref lastInert)) return false;
+            if (!DccKeysAreInert(image.Description, request, ref lastInert)) return false;
         }
 
         return DccClearMaterializationIsNoop(image, request);
@@ -959,7 +1029,7 @@ public sealed partial class GuestImageCache
             var request = use.Request;
             var requestChanged = request.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
                 request.Description.Metadata.Range.Address, MetadataKeyRangeSize(request.Description), ReadsKeyBytes(request.Description.Metadata.Kind));
-            var imageChanged = image.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
+            var imageChanged = image.Description.HasMetadata && ReadsImageMetadata(request, image) && !MetadataUnchangedSince(metadataGeneration,
                 image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
             if (!requestChanged && !imageChanged) continue;
 
@@ -975,6 +1045,12 @@ public sealed partial class GuestImageCache
 
         return true;
     }
+
+    private static readonly bool UnreadCmaskKeepsJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_UNREAD_CMASK") != "0";
+
+    // Only a color target that names a CMask reads it (ApplyNativeColorClear).
+    internal static bool ReadsImageMetadata(in ImageRequest request, CachedImage image) =>
+        !UnreadCmaskKeepsJoins || image.Description.Metadata.Kind != MetadataKind.Cmask || request.Description.Metadata.Kind == MetadataKind.Cmask;
 
     private static bool HasDepthClear(IReadOnlyList<(ResourceSlotIdentifier Image, ImageViewDescription View)>? clears, ResourceSlotIdentifier image,
         in ImageViewDescription view)

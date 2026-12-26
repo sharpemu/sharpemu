@@ -910,10 +910,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_worker)
                     {
-                        if (!_imageCache.CompleteLookupIsNoopForSlice(imageIdentifier, resolutionSource.Value.Request))
+                        if (!_imageCache.CanCompleteLookupForSlice(imageIdentifier, resolutionSource.Value.Request, memo.MetadataBaseLayer, out var redescribes))
                         {
                             throw FailedLookup(resolutionSource.Value.Request.Description.Data.Address, "dcc lookup", "repeated dcc lookup");
                         }
+
+                        if (redescribes || FollowsNativeKeys(in resolutionSource.Value.Request)) NoteDccRedescription(imageIdentifier, resolutionSource.Value.Request, memo.MetadataBaseLayer);
                     }
                     else
                     {

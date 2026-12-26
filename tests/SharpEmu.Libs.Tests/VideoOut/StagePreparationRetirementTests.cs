@@ -185,9 +185,9 @@ public sealed class StagePreparationRetirementTests
             await bind;
         }
 
-        Set(cache, "_metadataEvents", new (long, ulong, ulong, bool)[1024]);
+        Set(cache, "_metadataEvents", new (long, ulong, ulong, bool, bool)[1024]);
         Set(cache, "_metadataGeneration", 1L);
-        Call(cache, "AppendMetadataEvent", request.Description.Metadata.Range.Address, 0UL, false);
+        Call(cache, "AppendMetadataEvent", request.Description.Metadata.Range.Address, 0UL, false, false);
         var uses = (List<ImageSliceUse>)Get(requests, "Images");
         Assert.False(cache.ValidateSliceImages(uses, 0UL, 1L));
         var retained = Assert.Single(uses);

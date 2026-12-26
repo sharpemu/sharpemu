@@ -22,7 +22,11 @@ internal static partial class VulkanVideoPresenter
 
         bool IKernelWriteStream.HasPendingGpuWrite(ulong address, ulong size) => IsPendingOnCommandThread(address, size);
 
-        bool IKernelWriteStream.HasImageBytes(ulong address, ulong size) => _bufferCache.MayHaveImageBytes(address, size);
+        // An image elsewhere on the page does not own the bytes.
+        private static readonly bool ExactImageBytes = Environment.GetEnvironmentVariable("SHARPEMU_EXACT_IMAGE_BYTES") != "0";
+
+        bool IKernelWriteStream.HasImageBytes(ulong address, ulong size) =>
+            ExactImageBytes ? HoldsImageBytes(address, size) : _bufferCache.MayHaveImageBytes(address, size);
 
         bool IKernelWriteStream.HasSurfaceMetadata(ulong address, ulong size) => _imageCache.MayOverlapMetadata(address, size);
 

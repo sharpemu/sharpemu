@@ -831,6 +831,49 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    [Fact]
+    public void JoinComparesAnArenaCopyOnlyAfterItsOwnGpuRangesChange()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x40000, ImageCacheTestSupport.ReadWrite);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
+        SetUpArenaCommandThread(presenter);
+        var compared = PresenterUnderTest.PresenterType.GetProperty("ArenaReadsCompared", BindingFlags.Static | BindingFlags.NonPublic)!;
+        long Compared() => (long)compared.GetValue(null)!;
+        presenter.Run(() =>
+        {
+            var cache = harness.Cache;
+            void WriteOnGpu(ulong target, uint value)
+            {
+                cache.ObtainBuffer(target, 4, true);
+                cache.NoteKnownGpuContents(target, [value]);
+                harness.Scheduler.Finish();
+                Assert.False(cache.HasGpuDirtyBytes(target, 4));
+            }
+
+            WriteOnGpu(address, 0x04030201);
+            WriteOnGpu(address + 0x20000, 1);
+            Assert.True(cache.EverGpuWritten(address, 4));
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial);
+            ObtainArenaRead(NewArenaRecordingHost(presenter, segment, snapshot, arena), address, 4);
+            Compared();
+
+            WriteOnGpu(address + 0x20000, 2);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(0, Compared());
+
+            WriteOnGpu(address, 0xAABBCCDD);
+            Assert.False(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(1, Compared());
+        });
+        harness.Shutdown();
+    }
+
     // A page the CPU wrote stays the CPU's when a shader's store to it is reported, so it never becomes GPU-dirty and guest
     // memory keeps the bytes the arena copied. Only the resident buffer holds the store.
     [Fact]
@@ -1008,6 +1051,200 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.False(ValidateSegment(presenter, slice, segment));
             harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
             Assert.Equal(NativeColorClearPrediction.RegistrationOnly, harness.Images.PredictNativeColorClear(identifier, target));
+
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void JoinRegistersASettledNativeColorUseAgainWhenItsRegistrationWasRemoved()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        target.Description.Metadata.PackedColorClearSupported = true;
+        target.Description.Metadata.PackedColorClear = new ClearColorValue(0f, 0f, 1f, 1f);
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
+            var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var requestsType = requests.GetType();
+            requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
+            requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
+            ((List<(ResourceSlotIdentifier, ImageRequest)>)requestsType.GetField("NativeColorUses")!.GetValue(requests)!).Add((identifier, target));
+
+            Assert.Equal(NativeColorClearPrediction.RegistrationOnly, harness.Images.PredictNativeColorClear(identifier, target));
+
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void JoinDescribesTheDccOfAnImageAgainUnlessItsKeysNowHoldAClear()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            harness.Images.ApplyNativeColorClear(identifier, target);
+            var explicitUse = target;
+            explicitUse.Description.Metadata.NativeColorClear = false;
+            Assert.True(harness.Images.TryFindImageForSlice(ref explicitUse, false, out var found, false, out var redescribes));
+            Assert.Equal(identifier, found);
+            Assert.True(redescribes);
+
+            var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
+            var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var requestsType = requests.GetType();
+            requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
+            requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
+            ((List<(ResourceSlotIdentifier, ImageRequest, uint)>)requestsType.GetField("DccRedescriptions")!.GetValue(requests)!).Add((identifier, explicitUse, 0u));
+
+            harness.Write(metadataAddress, new byte[4096]);
+            Assert.False(ValidateSegment(presenter, slice, segment));
+            harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.True(harness.Images.CompleteLookupIsNoopForSlice(identifier, explicitUse));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void JoinLeavesTheKeysToTheLastUseOfTheSlice()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            harness.Images.ApplyNativeColorClear(identifier, target);
+            var explicitUse = target;
+            explicitUse.Description.Metadata.NativeColorClear = false;
+            Assert.True(harness.Images.TryFindImageForSlice(ref explicitUse, false, out var found, false, out var redescribes));
+            Assert.Equal(identifier, found);
+            Assert.True(redescribes);
+
+            var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
+            var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var requestsType = requests.GetType();
+            requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
+            requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
+            requestsType.GetMethod("DescribeDccLast")!.Invoke(requests, [identifier, explicitUse, 0u]);
+            requestsType.GetMethod("RestoreNativeDccLast")!.Invoke(requests, [identifier, target]);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));
+
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
+            requestsType.GetMethod("DescribeDccLast")!.Invoke(requests, [identifier, explicitUse, 0u]);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(NativeColorClearPrediction.RegistrationOnly, harness.Images.PredictNativeColorClear(identifier, target));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void OnlyAUseThatNamesACmaskReadsTheCmaskOfAnImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Cmask;
+        target.Description.Metadata.Range = new GuestSpan(address + 0x10000, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        harness.Write(address + 0x10000, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            harness.Images.ApplyNativeColorClear(identifier, target);
+            var image = harness.Images.PeekImage(identifier)!;
+            var plain = target;
+            plain.Role = ImageRole.Texture;
+            plain.Description.Metadata = default;
+            Assert.True(GuestImageCache.ReadsImageMetadata(target, image));
+            Assert.False(GuestImageCache.ReadsImageMetadata(plain, image));
+        });
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void JoinRegistersAColorTargetAgainThatItsSliceAlsoUsesExplicitly()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ImageCacheTestSupport.ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+        harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        presenter.Run(() =>
+        {
+            harness.Images.ApplyNativeColorClear(identifier, target);
+            var explicitUse = target;
+            explicitUse.Description.Metadata.NativeColorClear = false;
+            Assert.True(harness.Images.TryFindImageForSlice(ref explicitUse, false, out var found, false, out var redescribes));
+            Assert.Equal(identifier, found);
+            Assert.True(redescribes);
+
+            var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
+            var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var requestsType = requests.GetType();
+            requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
+            requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
+            var images = (List<ImageSliceUse>)requestsType.GetField("Images")!.GetValue(requests)!;
+            var image = harness.Images.PeekImage(identifier)!;
+            images.Add(new ImageSliceUse(identifier, image, target));
+            images.Add(new ImageSliceUse(identifier, image, explicitUse));
+            ((List<(ResourceSlotIdentifier, ImageRequest)>)requestsType.GetField("NativeColorUses")!.GetValue(requests)!).Add((identifier, target));
+            harness.Images.RedescribeDcc(identifier, explicitUse);
+            requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
 
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));

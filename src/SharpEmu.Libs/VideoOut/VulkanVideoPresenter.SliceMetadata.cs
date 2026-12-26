@@ -10,6 +10,8 @@ namespace SharpEmu.Libs.VideoOut;
 
 internal static partial class VulkanVideoPresenter
 {
+    private static readonly bool KeepsKeyOrder = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_KEY_ORDER") != "0";
+
     private readonly record struct PendingColorMetadataUse(ImageSliceUse Use, MetadataDescription CachedMetadata,
         GuestSpan RequestedRange, GuestSpan CachedRange);
 
@@ -82,6 +84,12 @@ internal static partial class VulkanVideoPresenter
             {
                 uses.Add(new PendingColorMetadataUse(use, cachedMetadata, requested, cached));
             }
+            if (KeepsKeyOrder && image is not null && request.Description.Data.Address == image.Description.Data.Address &&
+                request.Description.Metadata is { Kind: MetadataKind.Dcc, NativeColorClear: false })
+            {
+                requests.DescribeDccLast(identifier, request, request.View.BaseLayer);
+            }
+
             requests.PendingMetadataWriter = Math.Max(requests.PendingMetadataWriter, writer);
             _deferredMetadataForItem = true;
             return true;
@@ -182,6 +190,15 @@ internal static partial class VulkanVideoPresenter
         private static bool RangesOverlap(GuestSpan left, GuestSpan right) =>
             left.Size != 0 && right.Size != 0 && left.Address < right.End && right.Address < left.End;
 
+        private bool DescribesPendingKeys(SliceRequests requests, in ImageSliceUse use)
+        {
+            if (use.Request.Description.Metadata.NativeColorClear) return _imageCache.HoldsUnclearedDcc(use);
+            foreach (var (image, request, metadataBaseLayer) in requests.DccRedescriptions)
+                if (image == use.Image && SliceRequests.SameRequest(request, use.Request))
+                    return ReferenceEquals(_imageCache.PeekImage(image), use.Expected) && _imageCache.DccRedescriptionStillHolds(image, request, metadataBaseLayer);
+            return false;
+        }
+
         private bool PendingColorMetadataStillHolds(SliceRequests requests, bool native)
         {
             // This path waits in stream order through the ordinary cutter. It never runs a producer
@@ -197,7 +214,7 @@ internal static partial class VulkanVideoPresenter
                 var use = pending.Use;
                 if (!use.Image.IsValid) continue;
 
-                if (requests.NativeColorEntries.Count != 0 && use.Request.Description is
+                if (!KeepsKeyOrder && requests.NativeColorEntries.Count != 0 && use.Request.Description is
                     { Resources.Levels: 1, Metadata: { Kind: MetadataKind.Dcc, NativeColorClear: false, Range.Size: > 0 } metadata })
                 {
                     // Explicit lookup removes the registration at this address. The join applies native
@@ -213,7 +230,9 @@ internal static partial class VulkanVideoPresenter
                 var range = ColorMetadataRange(use.Expected.Description);
                 if (pending.CachedRange != range && !(relaxed && KeysReady(range))) return false;
                 // With the current description the proof keeps its identity check; a native request needs nothing more.
-                if (!_imageCache.PendingColorMetadataLookupIsNoop(use, relaxed ? current : pending.CachedMetadata)) return false;
+                if (!_imageCache.PendingColorMetadataLookupIsNoop(use, relaxed ? current : pending.CachedMetadata) &&
+                    !(KeepsKeyOrder && DescribesPendingKeys(requests, use)))
+                    return false;
                 if (use.Request.Role == ImageRole.ColorTarget && PendingColorTargetDccClear(_imageCache, use.Request) is not null) return false;
             }
 

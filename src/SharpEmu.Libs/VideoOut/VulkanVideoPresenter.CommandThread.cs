@@ -62,6 +62,8 @@ internal static partial class VulkanVideoPresenter
             public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
+            // Runs when the segment around the call joins, with the occlusion queries recorded before the call.
+            public Action<long>? Dump;
             public ulong Address;
             public byte[]? Data;
             // The store's length; a pooled Data can be longer.
@@ -82,6 +84,7 @@ internal static partial class VulkanVideoPresenter
             public long OrderPoint;
             public bool Sync;
             public bool CarryableCall;
+            public bool InSlice;
             public string? Label;
             public volatile bool Done;
             public Exception? Failure;
@@ -364,6 +367,20 @@ internal static partial class VulkanVideoPresenter
         {
             Presenter.NotePost(caller);
             Enqueue(new Item { Kind = Kind.Call, Action = action, CarryableCall = true, Label = caller });
+        }
+
+        private static readonly bool SliceLabels = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_LABELS") != "0";
+
+        // The render thread runs the call when it joins the segment around it, in order with the segment's stores.
+        public void PostInSlice(Action action, Action<long>? dump = null, [CallerMemberName] string caller = "")
+        {
+            Presenter.NotePost(caller);
+            Enqueue(new Item
+            {
+                Kind = Kind.Call, Action = action, Dump = dump, CarryableCall = true, InSlice = SliceLabels, Label = caller,
+                Graphics = _presenter._translation?.PostingGraphics == true,
+                OrderPoint = Volatile.Read(ref _orderPoints),
+            });
         }
 
         public void Run(Action action, [CallerMemberName] string caller = "")
@@ -1244,7 +1261,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
-                    if (item.Kind == Kind.Write && ++cutting.Stores < SliceItems)
+                    if (item.Kind != Kind.Deferred && ++cutting.Attached < SliceItems)
                     {
                         continue;
                     }
@@ -1265,7 +1282,7 @@ internal static partial class VulkanVideoPresenter
                         cutting.WatchHead = true;
                         split = _recentHeadMisses != 0;
                     }
-                    if (split || deferred >= target || cutting.Stores >= SliceItems)
+                    if (split || deferred >= target || cutting.Attached >= SliceItems)
                     {
                         if (deferred == 0)
                         {
@@ -1328,7 +1345,7 @@ internal static partial class VulkanVideoPresenter
         private static readonly bool SliceStores = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_STORES") != "0";
 
         private static bool JoinsSlice(Item item) =>
-            SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
+            item.InSlice || SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
 
         private RenderSlice? FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
         {
@@ -1401,7 +1418,7 @@ internal static partial class VulkanVideoPresenter
             _units.Add(new Unit { Slice = slice });
             var items = slice.Items;
             var kept = items.Count;
-            while (items[kept - 1].Kind == Kind.Write)
+            while (items[kept - 1].Kind != Kind.Deferred)
             {
                 kept--;
             }
@@ -1434,7 +1451,7 @@ internal static partial class VulkanVideoPresenter
                     var item = slice.Items[i];
                     if (item.Work is not { } work)
                     {
-                        LandSliceStore(item, segment.Requests.Stores[landed++]);
+                        RunAttached(item, segment, ref landed);
                         CompleteItem(item);
                         continue;
                     }
@@ -1450,12 +1467,12 @@ internal static partial class VulkanVideoPresenter
 
             // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
             translation.ReleaseJoined(segment.ReleaseTo);
-            if (segment.Requests.Stores.Count != 0)
+            if (segment.Attached != 0)
             {
                 var landed = 0;
                 for (var i = segment.First; i < end; i++)
                 {
-                    if (slice.Items[i].Kind == Kind.Write) LandSliceStore(slice.Items[i], segment.Requests.Stores[landed++]);
+                    if (slice.Items[i].Work is null) RunAttached(slice.Items[i], segment, ref landed);
                 }
             }
 
@@ -1482,6 +1499,19 @@ internal static partial class VulkanVideoPresenter
                     left -= done;
                 }
             }
+        }
+
+        private void RunAttached(Item item, SliceSegment segment, ref int landed)
+        {
+            if (item.Kind == Kind.Write)
+            {
+                LandSliceStore(item, segment.Requests.Stores[landed++]);
+                return;
+            }
+
+            var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
+            Execute(item);
+            NoteItemCost(item, Diagnostics.ItemCostTally.Joined, started);
         }
 
         private void LandSliceStore(Item store, in SliceStore recorded)

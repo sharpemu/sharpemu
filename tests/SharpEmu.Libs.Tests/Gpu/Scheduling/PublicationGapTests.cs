@@ -11,7 +11,7 @@ public sealed class PublicationGapTests
 {
     private static PendingGuestPublications Create()
     {
-        var pending = new PendingGuestPublications { ReusePublicationGaps = true };
+        var pending = new PendingGuestPublications();
         pending.Register(pending.Add(1, 0x1000, 0x10), 1);
         pending.Register(pending.Add(1, 0x2000, 0x10), 2);
         return pending;
@@ -84,15 +84,13 @@ public sealed class PublicationGapTests
     }
 
     [Fact]
-    public void DisabledModeAndInvalidRangesKeepReferenceBehavior()
+    public void InvalidRangesNeverOverlap()
     {
         var pending = Create();
-        pending.ReusePublicationGaps = false;
         Assert.False(pending.HasOverlap(0x1500, 4, includeLabels: false));
         Assert.False(pending.HasOverlap(0x1500, 4, includeLabels: false));
         Assert.False(pending.HasOverlap(ulong.MaxValue, 4, includeLabels: false));
         Assert.False(pending.HasOverlap(0x1000, 0, includeLabels: false));
-        pending.ReusePublicationGaps = true;
         Assert.False(pending.HasOverlap(0x2500, ulong.MaxValue - 0x2500, includeLabels: false));
         Assert.False(pending.HasOverlap(ulong.MaxValue - 1, 1, includeLabels: false));
     }

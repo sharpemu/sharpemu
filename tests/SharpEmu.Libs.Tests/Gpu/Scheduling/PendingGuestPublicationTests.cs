@@ -32,20 +32,20 @@ public sealed class PendingGuestPublicationTests
         var publications = new PendingGuestPublications();
         const ulong address = 0x10000;
         var label = publications.AddAfterPending(1, address, 4, 1, requireCompletion: true)!;
-        Assert.True(publications.TryGetClearReadSnapshot(address, 16, out var snapshot));
-        Assert.False(publications.MayNeedNewOverlay(snapshot));
+        Assert.True(publications.IsClearOfDumps(address, 16, out var version));
+        Assert.False(publications.MayNeedNewOverlay(address, 16, version));
         var disjoint = publications.Add(1, address + 16, 8);
-        Assert.True(publications.TryGetClearReadSnapshot(address, 16, out snapshot));
+        Assert.True(publications.IsClearOfDumps(address, 16, out version));
         var dump = publications.Add(1, address, 4);
         dump.GpuSlot = 3;
-        Assert.True(publications.MayNeedNewOverlay(snapshot));
-        Assert.False(publications.TryGetClearReadSnapshot(address, 16, out _));
+        Assert.True(publications.MayNeedNewOverlay(address, 16, version));
+        Assert.False(publications.IsClearOfDumps(address, 16, out _));
         publications.Publish(dump, static () => { });
         publications.Publish(disjoint, static () => { });
-        Assert.False(publications.MayNeedNewOverlay(snapshot));
+        Assert.False(publications.MayNeedNewOverlay(address, 16, version));
         publications.Publish(label, static () => { });
         publications.Fail(new InvalidOperationException("Device lost."));
-        Assert.False(publications.TryGetClearReadSnapshot(address, 16, out _));
+        Assert.False(publications.IsClearOfDumps(address, 16, out _));
         Assert.Throws<InvalidOperationException>(() => publications.OverlapTick(address, 16, includeLabels: false));
     }
 
@@ -192,7 +192,7 @@ public sealed class PendingGuestPublicationTests
         Assert.Equal(3UL, pending.OverlapTick(0x2000, 0x100, includeLabels: false));
         Assert.Equal(4UL, pending.OverlapTick(0x2000, 0x1100, includeLabels: false, skipGpuSlots: true));
         Assert.Equal(4UL, pending.OverlapTick(0x2000, 0x1100));
-        Assert.Contains(shadowed, pending.PendingDumps);
+        Assert.Contains(shadowed, pending.DumpsOver(0x2000, 8));
     }
 
     [Fact]

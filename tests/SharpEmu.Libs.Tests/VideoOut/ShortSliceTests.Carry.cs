@@ -6,6 +6,7 @@ using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -16,6 +17,7 @@ using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -53,6 +55,138 @@ public sealed partial class ShortSliceTests
             Assert.Equal(322 - firstPass, cutter.Run());
             Assert.Equal(Enumerable.Range(-80, 80).Append(161).Concat(Enumerable.Range(0, 161)), cutter.Executed);
         });
+    }
+
+    [Fact]
+    public void ASliceSpansItsLabelsInOrder()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var label = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Harness.Write(label, new byte[4]);
+        presenter.Run(() =>
+        {
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                host.EmitGlobalBarrier();
+            });
+            cutter.BindToPresenter();
+            var seen = new List<byte>();
+            for (byte group = 1; group <= 3; group++)
+            {
+                for (var i = 0; i < 4; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Write(label, group);
+                cutter.InSlice(() => seen.Add(presenter.Harness.Read(label, 1)[0]));
+            }
+
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Call(() => { });
+            var slices = cutter.Cut();
+            var workers = presenter.GetField<object?>("_workers") is not null;
+            if (workers)
+            {
+                var slice = Assert.Single(slices);
+                Assert.Equal(19, slice.Count);
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+            }
+
+            try
+            {
+                Assert.Equal(20, cutter.Run());
+                Assert.Equal(new byte[] { 1, 2, 3 }, seen);
+                Assert.Equal(workers ? 0 : 13, inline);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
+    public void AStoreBesideAnImageOnItsPageIsPostedAndOneInsideItIsNot()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var counter = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var texels = counter + 0x800;
+        var request = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(texels, 8, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        presenter.Harness.Find(ref request);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter, record: _ => { });
+            cutter.BindToPresenter();
+            try
+            {
+                var stream = (IKernelWriteStream)presenter.Instance;
+                cutter.AsProducer(() =>
+                {
+                    Assert.Equal(KernelWriteRefusal.None, KernelWritePolicy.Check(stream, counter, 4));
+                    Assert.Equal(KernelWriteRefusal.Image, KernelWritePolicy.Check(stream, texels, 4));
+                });
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
+    public void ASmallFillStaysInItsSliceAndLandsInOrder()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var label = presenter.Harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        presenter.Harness.Write(label, new byte[4]);
+        presenter.Run(() =>
+        {
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                host.EmitGlobalBarrier();
+            });
+            cutter.BindToPresenter();
+            var seen = new List<byte>();
+            for (byte group = 1; group <= 3; group++)
+            {
+                for (var i = 0; i < 4; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                var value = group;
+                cutter.AsProducer(() => host.FillBuffer(label, 4, value, isGds: false));
+                cutter.InSlice(() => seen.Add(presenter.Harness.Read(label, 1)[0]));
+            }
+
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Call(() => { });
+            var slices = cutter.Cut();
+            var workers = presenter.GetField<object?>("_workers") is not null;
+            if (workers)
+            {
+                var slice = Assert.Single(slices);
+                Assert.Equal(19, slice.Count);
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+            }
+
+            try
+            {
+                Assert.Equal(20, cutter.Run());
+                Assert.Equal(new byte[] { 1, 2, 3 }, seen);
+                Assert.Equal(workers ? 0 : 13, inline);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        presenter.Harness.Shutdown();
     }
 
     [Fact]
