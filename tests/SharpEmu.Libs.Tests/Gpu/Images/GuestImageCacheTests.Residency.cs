@@ -15,6 +15,22 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Fact]
+    public void RenewingAWarmTextureDoesNotWaitForAnotherPriorityUpdate()
+    {
+        GpuResidency.Entry? texture = null;
+        var residency = new GpuResidency((_, _) =>
+        {
+            var touch = new Thread(() => texture!.Use(Role.Texture));
+            touch.Start();
+            Assert.True(touch.Join(TimeSpan.FromSeconds(2)));
+        });
+        texture = residency.Add(new DeviceMemory(1), Role.Texture, Band.Default);
+        residency.Advance(1);
+        residency.Add(new DeviceMemory(2), Role.Depth, Band.Default);
+        Assert.True(texture.UseIsCurrent(Role.Texture));
+    }
+
+    [Fact]
     public void ResidencyRestoresColdImagesOnUseAndIgnoresRetiredHandles()
     {
         var calls = new List<(ulong, float)>();

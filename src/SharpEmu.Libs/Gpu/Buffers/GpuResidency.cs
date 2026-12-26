@@ -45,7 +45,16 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
 
         internal void Use(Role kind)
         {
-            if (UseIsCurrent(kind)) return;
+            var frame = Volatile.Read(ref owner._frame);
+            var last = Volatile.Read(ref LastUse);
+            if (Kind == kind)
+            {
+                if (last == frame) return;
+                // A warm allocation keeps its priority. A concurrent advance may have aged it during the refresh.
+                if (frame - last is > 0 and < ColdFrames && Live &&
+                    Interlocked.CompareExchange(ref LastUse, frame, last) == last && Volatile.Read(ref owner._frame) == frame) return;
+            }
+
             lock (owner._gate)
             {
                 if (!Live) return;
