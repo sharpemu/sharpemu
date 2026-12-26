@@ -23,8 +23,6 @@ public enum TilerBlockShape
     GcnThin1D,
 }
 
-// How a host depth image stores its depth aspect in the linear copy the HTile generation reads: 16-bit unorm, 24-bit unorm in the
-// low bits of a dword (X8_D24, D24_S8) or a 32-bit float.
 public enum HtileDepthEncoding
 {
     Unorm16,
@@ -184,10 +182,10 @@ public static class TilerShaders
             Builder.AddLabel(bodyLabel);
         }
 
-        public byte[] Finish(uint main, uint localX, uint localY)
+        public byte[] Finish(uint main, uint localX, uint localY, params ReadOnlySpan<uint> planes)
         {
             Builder.AddExecutionMode(main, SpirvExecutionMode.LocalSize, localX, localY, 1);
-            Builder.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [InvocationVariable, InputBufferVariable, OutputBufferVariable, ArgumentsVariable]);
+            Builder.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [InvocationVariable, InputBufferVariable, OutputBufferVariable, ArgumentsVariable, .. planes]);
             return Builder.Build();
         }
     }
@@ -612,11 +610,7 @@ public static class TilerShaders
         return shaderModule.Finish(main, 64, 1);
     }
 
-    // Writes the HTile dword of each 8x8-pixel tile of one slice from a linear copy of the depth (and stencil) aspect, as the DB
-    // would have left it: min and max Z, a ZMask that tells whether the tile still holds only the clear value, and with stencil
-    // in the HTile the stencil state. Binding 0 holds the depth at argument 0 and the stencil bytes at argument 5; binding 1 the
-    // slice's HTile at argument 1. Arguments: 2 width, 3 height, 4 slice, 6 the clear depth as the host stores it, 7 the clear
-    // stencil, 8 the clear depth as a 14-bit HTile value. HtileAddressing is the C# mirror of the dword address.
+    // One invocation reduces the depth and optional stencil of an 8x8 tile. HtileAddressing mirrors the output address.
     public static byte[] CreateHtileGeneration(HtileDepthEncoding encoding, bool stencil)
     {
         var (shaderModule, main, tileX, tileY) = BeginConversion();
@@ -638,8 +632,24 @@ public static class TilerShaders
         var outsideY = builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, top, height);
         shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.LogicalOr, shaderModule.BooleanType, outsideX, outsideY));
 
-        var depthBase = shaderModule.LoadArgument(0);
-        var stencilBase = shaderModule.LoadArgument(5);
+        uint Plane(uint component, uint binding, out uint variable)
+        {
+            var type = builder.TypeImage(component, SpirvImageDim.Dim2D, false, false, false, 1, SpirvImageFormat.Unknown);
+            variable = builder.AddGlobalVariable(builder.TypePointer(SpirvStorageClass.UniformConstant, type), SpirvStorageClass.UniformConstant);
+            builder.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            builder.AddDecoration(variable, SpirvDecoration.Binding, binding);
+            return builder.AddInstruction(SpirvOp.Load, type, variable);
+        }
+
+        uint Fetch(uint plane, uint component, uint coord)
+        {
+            var texel = builder.AddInstruction(SpirvOp.ImageFetch, builder.TypeVector(component, 4), plane, coord, 2, U(0));
+            return builder.AddInstruction(SpirvOp.CompositeExtract, component, texel, 0);
+        }
+
+        var depthImage = Plane(floatType, 3, out var depthVariable);
+        uint stencilVariable = 0;
+        var stencilImage = stencil ? Plane(uintType, 4, out stencilVariable) : 0;
         var clearDepth = shaderModule.LoadArgument(6);
         var clearStencil = shaderModule.LoadArgument(7);
         var clearQuantized = shaderModule.LoadArgument(8);
@@ -655,33 +665,21 @@ public static class TilerShaders
         {
             var pixelX = Min(shaderModule.Add(left, U(index & 7)), lastX);
             var pixelY = Min(shaderModule.Add(top, U(index >> 3)), lastY);
-            var texel = shaderModule.Add(shaderModule.Multiply(pixelY, width), pixelX);
-            uint key;
-            uint stored;
-            if (encoding == HtileDepthEncoding.Unorm16)
+            var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(uintType, 2), pixelX, pixelY);
+            var depth = Fetch(depthImage, floatType, coord);
+            uint key, stored;
+            if (encoding == HtileDepthEncoding.Float32)
             {
-                var address = shaderModule.Add(depthBase, shaderModule.Multiply(texel, U(2)));
-                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
-                var shift = shaderModule.Multiply(shaderModule.And(address, U(2)), U(8));
-                key = shaderModule.And(builder.AddInstruction(SpirvOp.ShiftRightLogical, uintType, word, shift), U(0xFFFF));
-                stored = key;
+                stored = builder.AddInstruction(SpirvOp.Bitcast, uintType, depth);
+                var negative = builder.AddInstruction(SpirvOp.UGreaterThan, shaderModule.BooleanType, stored, U(0x7FFFFFFF));
+                key = Select(negative, U(0), Min(stored, U(0x3F800000)));
             }
             else
             {
-                var address = shaderModule.Add(depthBase, shaderModule.Multiply(texel, U(4)));
-                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
-                if (encoding == HtileDepthEncoding.Unorm24)
-                {
-                    key = shaderModule.And(word, U(0xFFFFFF));
-                    stored = key;
-                }
-                else
-                {
-                    // Non-negative floats order as their bits; the range clamps to [0, 1].
-                    var negative = builder.AddInstruction(SpirvOp.UGreaterThan, shaderModule.BooleanType, word, U(0x7FFFFFFF));
-                    key = Select(negative, U(0), Min(word, U(0x3F800000)));
-                    stored = word;
-                }
+                // Recover the stored UNORM code before comparing the clear and quantizing the range.
+                var scale = builder.ConstantFloat(floatType, encoding == HtileDepthEncoding.Unorm16 ? 65535f : 16777215f);
+                var scaled = builder.AddInstruction(SpirvOp.FMul, floatType, depth, scale);
+                stored = key = builder.AddInstruction(SpirvOp.ConvertFToU, uintType, builder.AddInstruction(SpirvOp.ExtInst, floatType, glsl, 2, scaled));
             }
 
             minimum = Min(minimum, key);
@@ -689,10 +687,7 @@ public static class TilerShaders
             depthDifference = shaderModule.Or(depthDifference, shaderModule.Xor(stored, clearDepth));
             if (stencil)
             {
-                var address = shaderModule.Add(stencilBase, texel);
-                var word = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(address, 2));
-                var shift = shaderModule.Multiply(shaderModule.And(address, U(3)), U(8));
-                var value = shaderModule.And(builder.AddInstruction(SpirvOp.ShiftRightLogical, uintType, word, shift), U(0xFF));
+                var value = Fetch(stencilImage, uintType, coord);
                 stencilDifference = shaderModule.Or(stencilDifference, shaderModule.Xor(value, clearStencil));
             }
         }
@@ -753,7 +748,7 @@ public static class TilerShaders
         builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(offset, 2)), htile);
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();
-        return shaderModule.Finish(main, 8, 8);
+        return shaderModule.Finish(main, 8, 8, stencil ? [depthVariable, stencilVariable] : [depthVariable]);
     }
 
     // Swaps the 16-bit blue and red channels of BGRA16 pixels; the width argument counts pixels.

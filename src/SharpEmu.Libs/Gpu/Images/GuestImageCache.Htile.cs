@@ -242,31 +242,13 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private static bool TryDepthEncoding(Format format, out HtileDepthEncoding encoding, out uint depthBytes)
+    private static HtileDepthEncoding? DepthEncoding(Format format) => format switch
     {
-        switch (format)
-        {
-            case Format.D16Unorm:
-            case Format.D16UnormS8Uint:
-                encoding = HtileDepthEncoding.Unorm16;
-                depthBytes = 2;
-                return true;
-            case Format.X8D24UnormPack32:
-            case Format.D24UnormS8Uint:
-                encoding = HtileDepthEncoding.Unorm24;
-                depthBytes = 4;
-                return true;
-            case Format.D32Sfloat:
-            case Format.D32SfloatS8Uint:
-                encoding = HtileDepthEncoding.Float32;
-                depthBytes = 4;
-                return true;
-            default:
-                encoding = default;
-                depthBytes = 0;
-                return false;
-        }
-    }
+        Format.D16Unorm or Format.D16UnormS8Uint => HtileDepthEncoding.Unorm16,
+        Format.D24UnormS8Uint => HtileDepthEncoding.Unorm24,
+        Format.D32Sfloat or Format.D32SfloatS8Uint => HtileDepthEncoding.Float32,
+        _ => null,
+    };
 
     // The clear depth as the host image stores it, so quantisation of a 16 or 24-bit image does not read as a written pixel.
     private static uint StoredClearDepth(HtileDepthEncoding encoding, float clear) => encoding switch
@@ -289,7 +271,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Hold();
         if (_slots.TryGet(entry.Image) is not { Registered: true } image || !image.Backing.Exists || image.DepthOwner.IsValid ||
             !image.Description.IsDepth || image.Backing.Samples != 1 || slice >= image.Backing.Layers ||
-            !TryDepthEncoding(image.Backing.Format, out var encoding, out var depthBytes))
+            DepthEncoding(image.Backing.Format) is not { } encoding)
         {
             return;
         }
@@ -303,31 +285,12 @@ public sealed partial class GuestImageCache
 
         var stencil = image.Description.Metadata.StencilCompressed &&
                       (ViewFormatRules.FullAspects(image.Backing.Format) & ImageAspectFlags.StencilBit) != 0;
-        var texels = (ulong)width * height;
-        var stencilOffset = (texels * depthBytes + 255) & ~255UL;
-        var linear = _tiler.GetScratchBuffer(stencil ? stencilOffset + texels : texels * depthBytes);
-        var copies = new BufferImageCopy[stencil ? 2 : 1];
-        copies[0] = new BufferImageCopy
-        {
-            BufferOffset = linear.Offset,
-            ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.DepthBit, 0, slice, 1),
-            ImageExtent = new Extent3D(width, height, 1),
-        };
-        if (stencil)
-        {
-            copies[1] = copies[0];
-            copies[1].BufferOffset = linear.Offset + stencilOffset;
-            copies[1].ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.StencilBit, 0, slice, 1);
-        }
-
-        image.DownloadToBuffer(copies, linear.Buffer, linear.Offset, linear.Size);
         var clear = Math.Clamp(entry.DepthClear, 0f, 1f);
-        _tiler.GenerateHtile(linear, new TilerBufferSpan(buffer.Handle, bufferOffset, entry.SliceSize), encoding, stencil, new HtileGenerationLayout
+        _tiler.GenerateHtile(image, new TilerBufferSpan(buffer.Handle, bufferOffset, entry.SliceSize), encoding, stencil, new HtileGenerationLayout
         {
             Width = width,
             Height = height,
             Slice = slice,
-            StencilOffset = (uint)stencilOffset,
             ClearDepthStored = StoredClearDepth(encoding, entry.DepthClear),
             ClearStencil = entry.StencilClear,
             ClearQuantized = (uint)Math.Round(clear * 16383.0),
