@@ -1281,9 +1281,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     if (_imageCache.MayOverlapMetadata(copy.Address, copy.Size)) return RefuseSegment(1);
                     // The join itself can register native keys before submitting the segment.
-                    foreach (var (_, request) in requests.NativeColorEntries)
+                    foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries))
                     {
-                        var range = request.Description.Metadata.Range;
+                        var range = entry.Request.Description.Metadata.Range;
                         if (copy.Address < range.End && range.Address < copy.End) return RefuseSegment(1);
                     }
 
@@ -1335,8 +1335,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (changedNative) (_changedColors ??= []).Clear();
-            foreach (var (image, request) in requests.NativeColorUses)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.NativeColorUses))
             {
+                var image = use.Image;
+                ref readonly var request = ref use.Request;
                 var range = request.Description.Metadata.Range;
                 if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) || !_imageCache.NativeColorClearSettled(image, request))
                 {
@@ -1349,7 +1351,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (changedNative)
                     {
                         var colors = _changedColors!;
-                        if (colors.Count == 0 || colors[^1].Image != image || !SliceRequests.SameRequest(colors[^1].Request, request))
+                        if (colors.Count == 0 || colors[^1].Image != image ||
+                            !SliceRequests.SameRequest(CollectionsMarshal.AsSpan(colors)[^1].Request, request))
                             colors.Add((image, request));
                         continue;
                     }
@@ -1386,11 +1389,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseSegment(9);
             }
 
-            foreach (var (image, request, metadataBaseLayer) in requests.DccRedescriptions)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.DccRedescriptions))
             {
+                ref readonly var request = ref use.Request;
                 if (request.Description.Metadata.NativeColorClear) continue;
                 var keys = request.Description.Metadata.Range;
-                if (HasPendingMemoryPublication(keys.Address, keys.Size) || !_imageCache.DccRedescriptionStillHolds(image, request, metadataBaseLayer))
+                if (HasPendingMemoryPublication(keys.Address, keys.Size) || !_imageCache.DccRedescriptionStillHolds(use.Image, request, use.MetadataBaseLayer))
                 {
                     return RefuseSegment(11);
                 }
@@ -1402,10 +1406,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return RefuseSegment(8);
             }
 
-            foreach (var (image, request, _) in requests.DccRedescriptions)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.DccRedescriptions))
             {
-                if (request.Description.Metadata.NativeColorClear) _imageCache.ApplyNativeColorClear(image, request);
-                else _imageCache.RedescribeDcc(image, request);
+                if (use.Request.Description.Metadata.NativeColorClear) _imageCache.ApplyNativeColorClear(use.Image, use.Request);
+                else _imageCache.RedescribeDcc(use.Image, use.Request);
             }
 
             return true;
@@ -1433,9 +1437,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                foreach (var (_, request) in requests.NativeColorEntries)
+                foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries))
                 {
-                    var range = request.Description.Metadata.Range;
+                    var range = entry.Request.Description.Metadata.Range;
                     if (store.Address < range.End && range.Address < store.Address + store.Size)
                     {
                         return false;
@@ -1540,15 +1544,16 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 foreach (ref readonly var use in requests.ItemImages)
                     if (use.Request.Description.Metadata.NativeColorClear && !requests.HasNativeColor(use.Image, use.Request)) return false;
-                foreach (var (image, request) in _changedColors!)
-                    if ((KeepsKeyOrder ? SharesKeysUnordered(requests, image, request) : SharesKeys(requests, image, request)) || !Appliable(image, request)) return false;
+                foreach (ref readonly var use in CollectionsMarshal.AsSpan(_changedColors!))
+                    if ((KeepsKeyOrder ? SharesKeysUnordered(requests, use.Image, use.Request) : SharesKeys(requests, use.Image, use.Request)) ||
+                        !Appliable(use.Image, use.Request)) return false;
             }
-            foreach (var (image, request) in requests.NativeColorEntries)
-                if (!Appliable(image, request)) return false;
+            foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries))
+                if (!Appliable(entry.Image, entry.Request)) return false;
 
             if (changedNative)
-                foreach (var (image, request) in _changedColors!) Apply(image, request);
-            foreach (var (image, request) in requests.NativeColorEntries) Apply(image, request);
+                foreach (ref readonly var use in CollectionsMarshal.AsSpan(_changedColors!)) Apply(use.Image, use.Request);
+            foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries)) Apply(entry.Image, entry.Request);
             return true;
 
             bool Appliable(ResourceSlotIdentifier image, in ImageRequest request)
@@ -1587,7 +1592,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static ImageSliceUse? FindImageUse(SliceRequests requests, ResourceSlotIdentifier image, in ImageRequest request)
         {
-            foreach (var use in requests.Images)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.Images))
                 if (use.Image == image && SliceRequests.SameRequest(use.Request, request)) return use;
             return null;
         }
@@ -1642,7 +1647,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                foreach (var use in requests.Images)
+                foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.Images))
                 {
                     if (use.Image == entry.Image && use.Request.Role != ImageRole.DepthTarget)
                     {

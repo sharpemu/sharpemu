@@ -142,8 +142,8 @@ public sealed unsafe partial class GuestImageCache
     [SkipLocalsInit]
     internal bool NativeColorClearSettled(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
-        var description = request.Description;
-        var metadata = description.Metadata;
+        ref readonly var description = ref request.Description;
+        ref readonly var metadata = ref description.Metadata;
         if (!metadata.NativeColorClear) return true;
         var metadataKind = metadata.Kind == MetadataKind.Cmask ? SurfaceMetadataKind.CMask : SurfaceMetadataKind.Dcc;
         var view = request.View;
