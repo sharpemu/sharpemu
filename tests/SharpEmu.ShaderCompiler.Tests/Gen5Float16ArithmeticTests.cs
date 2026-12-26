@@ -272,6 +272,30 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Equal(1, opcodes.Count(op => op == (ushort)operation));
     }
 
+    [Theory]
+    [InlineData(0x7E0016F9u, 0x00060601u, 0, false)]
+    [InlineData(0x7E0016F9u, 0x00160601u, 1, false)]
+    [InlineData(0x7E0016F9u, 0x00260601u, 0, true)]
+    [InlineData(0x7E0016F9u, 0x00150601u, 1, false)]
+    [InlineData(0xD58B0000u, 0x00000101u, 0, false)]
+    [InlineData(0xD58B0000u, 0x20000101u, 1, false)]
+    [InlineData(0xD58B0100u, 0x00000101u, 0, true)]
+    public void HalfWideningAppliesTheSourceModifiersToTheHalf(uint word, uint controlWord, int negations, bool absolute)
+    {
+        var conversion = Decode([word, controlWord, SEndpgm]).Instructions[0];
+        Assert.Equal("VCvtF32F16", conversion.Opcode);
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(ResourceTestProgram.Program(
+            conversion, ResourceTestProgram.BufferAccess(8, "BufferStoreDword", 4, vectorData: 0, vectorAddress: 2),
+            ResourceTestProgram.EndProgram(16)));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = true,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Equal(negations, ReadOpcodes(shader.Spirv).Count(op => op == (ushort)SpirvOp.FNegate));
+        Assert.Equal(absolute ? 1 : 0, CountGlsl(shader.Spirv, 4));
+    }
+
     private static bool DeclaresCapability(byte[] spirv, SpirvCapability capability)
     {
         for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
@@ -285,14 +309,16 @@ public sealed class Gen5Float16ArithmeticTests
         return false;
     }
 
-    private static int CountGlslFma(byte[] spirv)
+    private static int CountGlslFma(byte[] spirv) => CountGlsl(spirv, 50);
+
+    private static int CountGlsl(byte[] spirv, uint instruction)
     {
         var count = 0;
         for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
         {
             var header = BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset));
             if ((ushort)header == (ushort)SpirvOp.ExtInst &&
-                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + 4 * sizeof(uint))) == 50) count++;
+                BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset + 4 * sizeof(uint))) == instruction) count++;
             offset += (int)(header >> 16) * sizeof(uint);
         }
 
