@@ -138,6 +138,9 @@ internal sealed class PendingGuestPublications
         var last = (address + size - 1) >> PageShift;
         if (last - first < 64)
         {
+            // Every pending page is counted in its region too, so two clear regions answer for all the pages.
+            if (last != first && Volatile.Read(ref _regionFilter[FilterSlot(address >> RegionShift)]) == 0 &&
+                Volatile.Read(ref _regionFilter[FilterSlot((address + size - 1) >> RegionShift)]) == 0) return false;
             for (var page = first; page <= last; page++)
                 if (Volatile.Read(ref _pageFilter[FilterSlot(page)]) != 0) return true;
             return false;
@@ -263,6 +266,7 @@ internal sealed class PendingGuestPublications
     internal bool HasOverlap(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
     {
         if (size == 0 || address > ulong.MaxValue - size) return false;
+        if (!includeLabels && !HasPendingDumps && _failure is null) return false;
         if (!MayOverlap(address, size)) return false;
         lock (_gate)
         {

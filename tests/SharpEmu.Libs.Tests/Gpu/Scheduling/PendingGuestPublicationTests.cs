@@ -246,6 +246,38 @@ public sealed class PendingGuestPublicationTests
         Assert.Equal(0UL, pending.OverlapTick(0x0, 0x10_0000));
     }
 
+    // The page, region and dump counts only skip the search: every answer is the one of a walk over the pending entries.
+    [Fact]
+    public void OverlapsMatchAWalkOverThePendingEntries()
+    {
+        var pending = new PendingGuestPublications();
+        var entries = new List<PendingGuestPublications.Entry>();
+        var random = new System.Random(7);
+        const int space = 0x80_0000;
+        for (var operation = 0; operation < 4000; operation++)
+        {
+            if (entries.Count > 6 || (entries.Count != 0 && random.Next(3) == 0))
+            {
+                var retired = entries[random.Next(entries.Count)];
+                pending.Publish(retired, static () => { });
+                entries.Remove(retired);
+            }
+            else
+            {
+                var at = (ulong)random.Next(1, space);
+                var bytes = (ulong)random.Next(1, random.Next(4) == 0 ? 0x4_0000 : 64);
+                entries.Add(random.Next(3) == 0 ? pending.Add(0, at, bytes) : pending.AddAfterPending(1, at, bytes, 0, requireCompletion: true)!);
+            }
+
+            var near = entries.Count != 0 && random.Next(2) == 0 ? entries[random.Next(entries.Count)].Address : (ulong)random.Next(1, space);
+            var address = near - Math.Min(near - 1, (ulong)random.Next(0x3000));
+            var size = (ulong)random.Next(1, random.Next(3) switch { 0 => 64, 1 => 0x8000, _ => 0x4_0000 });
+            bool Touches(PendingGuestPublications.Entry entry) => address < entry.Address + entry.Size && entry.Address < address + size;
+            Assert.Equal(entries.Exists(Touches), pending.HasOverlap(address, size));
+            Assert.Equal(entries.Exists(entry => !entry.DeferredLabel && Touches(entry)), pending.HasOverlap(address, size, includeLabels: false));
+        }
+    }
+
     [Fact]
     public void ResourceReadsWaitForDumpsButNotDeferredLabels()
     {
