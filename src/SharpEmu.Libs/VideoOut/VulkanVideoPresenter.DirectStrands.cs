@@ -850,7 +850,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var index = _record.IndexCount - 1; index >= piece.FirstIndices; index--)
                 {
                     ref var known = ref indices[index];
-                    if (!ReferenceEquals(known.Buffer, buffer) || known.Begin >> DirectRangeShift != address >> DirectRangeShift) continue;
+                    if (!ReferenceEquals(known.Buffer, buffer) || known.Begin >> DirectRangeShift != address >> DirectRangeShift ||
+                        address > known.End || address + size < known.Begin) continue;
                     known.Begin = Math.Min(known.Begin, address);
                     known.End = Math.Max(known.End, address + size);
                     return;
