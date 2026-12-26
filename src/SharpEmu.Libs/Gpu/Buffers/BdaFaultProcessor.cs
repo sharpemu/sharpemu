@@ -449,10 +449,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &set, 0, null);
         }
         NativeBindingEpoch.Advance();
-        var threads = _pageCount / 32;
+        var groups = (uint)(_pageCount / SpirvFixedShaders.FaultBufferPagesPerGroup);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
+            vk.CmdDispatch(command, groups, 1, 1);
         }
         if (scanWrites)
         {
@@ -461,7 +461,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             {
                 vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _writePipeline);
                 vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &writeSet, 0, null);
-                vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
+                vk.CmdDispatch(command, groups, 1, 1);
             }
         }
         // The next shaders see the cleared bitmaps and the host sees the completed lists after the tick.
