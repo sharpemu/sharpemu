@@ -501,8 +501,9 @@ public sealed partial class RenderExecutor
     // Not every linked program is such a pass. A skipped dispatch that set up later work is lost for good (a
     // shader-call path whose first dispatches are skipped during its compile can leave an object out for the rest of
     // the session), so a dispatch first waits for its module, as an unlinked dispatch does, for at most
-    // SHARPEMU_LINKED_COMPILE_WAIT_MS (default 5000, 0 = skip at once, at most 600000). A program whose compile
-    // outlasts the bound is skipped while it compiles and never waited for again.
+    // SHARPEMU_LINKED_COMPILE_WAIT_MS (default 5000, 0 = skip at once, at most 600000), and for a small module until its
+    // compile counts as slow. A program whose compile outlasts the bound is skipped while it compiles and never waited
+    // for again.
     internal static readonly long LinkedCompileWaitTicks =
         (long.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_LINKED_COMPILE_WAIT_MS"), out var waitMs) ? Math.Clamp(waitMs, 0, 600_000) : 5000) *
         System.Diagnostics.Stopwatch.Frequency / 1000;
@@ -562,8 +563,15 @@ public sealed partial class RenderExecutor
             using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
-                ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
-                    () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                bool Created() => _pipelines.TryCreateComputePipeline(input, handle, out _);
+                ready = WaitForLinkedModule(Created, () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                if (!ready && !knownSlow && _pipelines.SmallModuleCompile(handle) is not null)
+                {
+                    // This wait ends as well when the compile has to wait for memory.
+                    WaitForLinkedModule(() => Created() || _pipelines.SmallModuleCompile(handle) is null,
+                        () => _pipelines.SmallModuleCompile(handle), SlowLinkedCompileRecordTicks - bound);
+                    ready = Created();
+                }
             }
 
             var waitedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;

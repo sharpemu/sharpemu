@@ -2326,6 +2326,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // A linked program (Bindings.CallTargetCount != 0): its compile waits for LinkedCompileAdmission.
             public bool Linked;
+            // Set when the admission first holds the compile back.
+            public readonly TaskCompletionSource HeldBack = new(TaskCreationOptions.RunContinuationsAsynchronously);
         }
 
         private readonly Dictionary<ulong, PendingComputePipeline> _pendingComputePipelines = new();
@@ -2339,6 +2341,19 @@ internal static unsafe partial class VulkanVideoPresenter
             pending.Awaited = true;
             return pending.Compile;
         }
+
+        // The modules that drivers compile for minutes are larger.
+        private const int SmallModuleBytes = 4 << 20;
+
+        // Set when the presenter begins to close.
+        private readonly TaskCompletionSource _closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Nobody waits for a module whose compile waits for memory, nor for any while the presenter closes.
+        public Task? SmallModuleCompile(ShaderProgram program) =>
+            _pendingComputePipelines.TryGetValue(program.Id, out var pending) && pending.SpirvBytes is > 0 and <= SmallModuleBytes &&
+            !pending.HeldBack.Task.IsCompleted && !_closing.Task.IsCompleted &&
+            (pending.Compile.IsCompleted || Stopwatch.GetElapsedTime(pending.StartTimestamp) < TimeSpan.FromMinutes(1))
+                ? Task.WhenAny(GetComputePipelineCompletion(program)!, pending.HeldBack.Task, _closing.Task) : null;
 
         private static readonly (int Total, int Linked) _computeLimits =
             ComputeCompileLimits(Environment.ProcessorCount, OperatingSystem.IsWindows() || OperatingSystem.IsLinux());
@@ -2400,7 +2415,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private volatile bool _linkedAdmissionClosed;
 
         // Boot prewarm asks once. Demand and background work retry until admitted or shutdown closes admission.
-        private bool WaitForLinkedAdmission(ulong hash, long spirvBytes, LinkedCompileAdmission.Source source = LinkedCompileAdmission.Source.Demand)
+        private bool WaitForLinkedAdmission(ulong hash, long spirvBytes, LinkedCompileAdmission.Source source = LinkedCompileAdmission.Source.Demand,
+            TaskCompletionSource? heldBack = null)
         {
             var reported = false;
             var reportedRam = false;
@@ -2431,6 +2447,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     return false;
                 }
+
+                heldBack?.TrySetResult();
 
                 if (result == LinkedCompileAdmission.Result.WaitForRam && !reportedRam)
                 {
@@ -2606,7 +2624,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     ComputeCompileProfile.Record(ComputeCompileProfile.Part.StartDelay,
                         started.GrantedTimestamp != 0 ? started.GrantedTimestamp : started.StartTimestamp);
                     // A linked compile first waits for its admission (LinkedCompileAdmission).
-                    var linkedAdmitted = started.Linked && WaitForLinkedAdmission(started.Hash, started.SpirvBytes);
+                    var linkedAdmitted = started.Linked && WaitForLinkedAdmission(started.Hash, started.SpirvBytes, heldBack: started.HeldBack);
                     if (started.Linked && !linkedAdmitted)
                     {
                         return default;

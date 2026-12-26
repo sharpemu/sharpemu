@@ -749,6 +749,14 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
 
     public bool IsSlowLinkedCompile(ulong hash) => SlowLinkedPrograms.Contains(hash);
 
+    public bool SmallModules { get; set; }
+
+    // Completes when the compile has to wait for memory.
+    public Task HeldBack { get; set; } = new TaskCompletionSource().Task;
+
+    public Task? SmallModuleCompile(ShaderProgram program) =>
+        SmallModules && !HeldBack.IsCompleted && PendingComputeCompletion is { } compile ? Task.WhenAny(compile, HeldBack) : null;
+
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) => RecordedLinkedCompiles.Add((hash, slow));
 
     public int ComputePipelineStarts { get; private set; }

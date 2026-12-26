@@ -61,6 +61,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             input.Stage = stage;
             return TryCreateComputePipeline(input, program, out _);
         };
+        _programs.SmallModuleCompile = SmallModuleCompile;
     }
 
     public ShaderProgramCache Programs => _programs;
@@ -2294,6 +2295,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         lock (_pipelineGate)
         {
             return _host.GetComputePipelineCompletion(program);
+        }
+    }
+
+    public Task? SmallModuleCompile(ShaderProgram program)
+    {
+        lock (_pipelineGate)
+        {
+            return _host.SmallModuleCompile(program);
         }
     }
 

@@ -354,6 +354,9 @@ internal sealed partial class ShaderProgramCache
     // (ShaderPipelineCache.TryCreateComputePipeline).
     public Func<ShaderProgram, ShaderStageResources, ComputeInputInfo, bool>? TryComputePipeline { get; set; }
 
+    // See IShaderPipelineProvider.
+    public Func<ShaderProgram, Task?>? SmallModuleCompile { get; set; }
+
     // A linked compute program's translation takes up to a second or two, and its module then compiles for minutes while
     // its dispatches are skipped. With DeferLinking the translation runs on a worker too, one at a time per program like
     // its link, so the command stream does not stop for it.
@@ -745,8 +748,8 @@ internal sealed partial class ShaderProgramCache
     // Waits for the worker's link or translation of this program. Without one, only a caller that was just refused run-time
     // records resolves once more: it reported pending before starting its link of a copy per record, which the next resolve
     // starts and the loop then waits for. Any other pending program without work (a runtime-record caller whose newest
-    // module still compiles and whose ready program cannot serve this operation) is skipped as before. False for a
-    // speculative resolve.
+    // module, a large one, still compiles and whose ready program cannot serve this operation) is skipped as before. False
+    // for a speculative resolve.
     private bool WaitOrRetry(ShaderSource source, ref int idleRetries)
     {
         if (_speculative)
@@ -794,6 +797,19 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
+        var bound = Timeout.InfiniteTimeSpan;
+        if (work is null && SmallModuleCompile is { } compileOf)
+        {
+            // No program can serve this operation until the newest module is compiled, and what it sets up would be missing for good.
+            lock (_callGate)
+            {
+                work = _runtimeCompiles.Where(compiles => compiles.Key.Hash == source.Hash).SelectMany(static compiles => compiles.Value).Reverse()
+                    .Select(compile => compileOf(compile.Handle)).FirstOrDefault(static compile => compile is not null);
+            }
+
+            bound = TimeSpan.FromMinutes(1);
+        }
+
         if (work is null)
             return false;
         var started = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -803,7 +819,7 @@ internal sealed partial class ShaderProgramCache
         {
             // A failed link or translation is reported by the next resolve, as it is without the wait. On the window's
             // thread the window keeps reading its messages meanwhile.
-            HostWindowPump.Wait(work);
+            HostWindowPump.Wait(work, bound);
         }
 
         var waited = System.Diagnostics.Stopwatch.GetTimestamp() - started;

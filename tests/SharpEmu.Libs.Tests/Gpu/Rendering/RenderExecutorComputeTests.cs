@@ -176,6 +176,34 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 2, 1);
     }
 
+    // What a skipped dispatch would have set up is missing for the rest of the session.
+    [Fact]
+    public void LinkedProgram_WithASmallModuleWaitsLongerThanTheBound()
+    {
+        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 100;
+        _pipelines.SmallModules = true;
+        _pipelines.PendingComputeCompletion = Task.Delay(200);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x123B, Bindings = new BindingLayout { CallTargetCount = 1 } };
+        _pipelines.Compute = ComputeProgram(Stage(program));
+        _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
+        AssertDispatched(4, 2, 1);
+    }
+
+    [Fact]
+    public void LinkedProgram_WithASmallModuleThatIsHeldBackIsSkippedAtOnce()
+    {
+        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 100;
+        _executor.SlowLinkedCompileRecordTicks = System.Diagnostics.Stopwatch.Frequency * 5;
+        _pipelines.SmallModules = true;
+        _pipelines.PendingComputeCompletion = new TaskCompletionSource().Task;
+        _pipelines.HeldBack = Task.Delay(100);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x123C, Bindings = new BindingLayout { CallTargetCount = 1 } };
+        _pipelines.Compute = ComputeProgram(Stage(program));
+        _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
+        AssertNotDispatched();
+        Assert.Empty(_pipelines.RecordedLinkedCompiles);
+    }
+
     [Fact]
     public void LinkedProgram_WhoseCompileOutlastsTheBoundIsSkippedWithoutAnotherWait()
     {
@@ -246,7 +274,6 @@ public sealed class RenderExecutorComputeTests : IDisposable
     public void LinkedProgram_StillCompilingAfterTheRecordThreshold_IsRecordedSlowOnce()
     {
         _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 50;
-        _executor.SlowLinkedCompileRecordTicks = System.Diagnostics.Stopwatch.Frequency / 10;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _pipelines.PendingComputeCompletion = completion.Task;
         var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x1239, Bindings = new BindingLayout { CallTargetCount = 1 } };
@@ -255,7 +282,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertNotDispatched();
         Assert.Empty(_pipelines.RecordedLinkedCompiles);
 
-        Thread.Sleep(150);
+        _executor.SlowLinkedCompileRecordTicks = _executor.LinkedCompileWait;
         _executor.Dispatch(6, Banks(), 4, 2, 1, 0x41);
         _executor.Dispatch(7, Banks(), 4, 2, 1, 0x41);
         AssertNotDispatched();
