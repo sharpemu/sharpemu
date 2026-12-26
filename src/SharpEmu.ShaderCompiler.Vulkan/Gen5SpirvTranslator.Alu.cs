@@ -295,16 +295,8 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
                 case "VCvtF32F16":
-                {
-                    var unpacked = Ext(62, _vec2Type, GetRawSource(instruction, 0));
-                    var value = _module.AddInstruction(
-                        SpirvOp.CompositeExtract,
-                        _floatType,
-                        unpacked,
-                        0);
-                    result = EmitFloatResult(instruction, value);
+                    result = EmitFloatResult(instruction, GetFloat16Source(instruction, 0));
                     break;
-                }
                 case "VCvtOffF32I4":
                     result = EmitCvtOffF32I4(instruction);
                     break;
