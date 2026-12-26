@@ -1543,9 +1543,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         images.CompleteFilledRows();
         // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
         // later metadata inspection reads.
-        if (size >= 0x10000 && images.TryClearImageFromBuffer(guestAddress, size, value) && !publishFill)
+        if (size >= 0x10000)
         {
-            return;
+            var taken = images.TryClearImageFromBuffer(guestAddress, size, value);
+            // The other images inside the range (several shapes of one transient range) copy the buffer: they take the value too.
+            images.ClearImagesUnderFill(guestAddress, size, [value]);
+            if (taken && !publishFill)
+            {
+                return;
+            }
         }
 
         if ((publishFill || images.OverlapsDccMetadata(guestAddress, size)) && TryWriteFillToBacking(guestAddress, size, value))

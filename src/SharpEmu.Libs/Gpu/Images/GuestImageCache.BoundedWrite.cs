@@ -54,8 +54,21 @@ public sealed unsafe partial class GuestImageCache
             return false;
         }
 
+        // Zero bits are zero in every colour format; Vulkan clears no compressed image.
+        if (fill.IndexOfAnyExcept(0u) < 0)
+        {
+            return !description.IsBlock;
+        }
+
         if (fill.Length == 1)
         {
+            var first = (byte)fill[0];
+            if (description.PixelFormat is Format.R8Unorm or Format.R8Uint && fill[0] == first * 0x01010101u)
+            {
+                clear = description.PixelFormat == Format.R8Unorm ? new ClearColorValue(first / 255.0f) : new ClearColorValue { Uint32_0 = first };
+                return true;
+            }
+
             return PackedClearValue.TryDecodeBufferColor(description.PixelFormat, fill[0], out clear);
         }
 
@@ -90,6 +103,8 @@ public sealed unsafe partial class GuestImageCache
         }
     }
 
+    // The images inside a fill whose buffer already holds it: each is cleared to what its next refresh would untile from there.
+    // An image whose format cannot say the value exactly keeps that refresh. Metadata is applied after a refresh, so it does not matter here.
     public int ClearImagesUnderFill(ulong address, ulong size, ReadOnlySpan<uint> fill)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -113,7 +128,7 @@ public sealed unsafe partial class GuestImageCache
             var range = description.Data;
             if (range.Address < address || range.Address + range.Size > address + size || (range.Address - address) % period != 0 ||
                 !image.IsBufferModified || image.IsGpuModified || image.IsCpuDirty || image.DepthOwner.IsValid || !image.Backing.Exists ||
-                description.IsDepth || description.HasMetadata || description.Samples != 1 || image.Backing.Samples != 1 ||
+                description.IsDepth || description.Samples != 1 || image.Backing.Samples != 1 ||
                 description.Metadata.Compression != DisplayCompression.Uncompressed || !TryDecodeFill(description, fill, out var color))
             {
                 continue;

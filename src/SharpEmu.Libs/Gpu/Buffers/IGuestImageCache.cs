@@ -61,4 +61,6 @@ public interface IGuestImageCache
     bool MayHaveImageBytes(ulong address, ulong size);
 
     bool TryClearImageFromBuffer(ulong address, ulong size, uint packedClear);
+
+    int ClearImagesUnderFill(ulong address, ulong size, ReadOnlySpan<uint> fill) => 0;
 }
