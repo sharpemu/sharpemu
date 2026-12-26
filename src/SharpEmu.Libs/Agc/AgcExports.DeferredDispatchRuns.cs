@@ -203,7 +203,7 @@ public static partial class AgcExports
             internal static readonly bool ChecksOnWorkers = Environment.GetEnvironmentVariable("SHARPEMU_PARALLEL_RUN_VALIDATION") != "0";
 
             private static readonly int RunStart =
-                int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_RUN_START"), out var start) && start >= 1 ? start : 3;
+                StartsMixedRuns && int.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_DISPATCH_RUN_START"), out var start) && start >= 1 ? start : 3;
 
             private readonly CommandStreamTranslation _owner;
             private readonly Thread[] _threads;
@@ -258,8 +258,25 @@ public static partial class AgcExports
 
             public bool StopsTicketScan => !_suppressed;
 
-            public bool WouldDefer(ComputeStageRegisters compute, uint initiator) =>
-                compute.Address != 0 && _owner._pipelines!.FindDeferrableKept(compute, initiator) is not null;
+            public DeferredChain Chain => new(_lastKept, _sameCount, _sameCount >= RunStart);
+
+            public DeferredChain Extend(DeferredChain chain, object? program, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator) =>
+                RunsNothing(compute, initiator, groupsX, groupsY, groupsZ) ? default : ExtendIndirect(chain, program);
+
+            public DeferredChain ExtendIndirect(DeferredChain chain, object? program)
+            {
+                if (program is not KeptComputeProgram kept || !ShaderPipelineCache.CanDefer(kept))
+                {
+                    return default;
+                }
+
+                var length = StartsMixedRuns || ReferenceEquals(kept, chain.Program) ? chain.Length + 1 : 1;
+                return new DeferredChain(kept, length, length >= RunStart);
+            }
+
+            private bool RunsNothing(ComputeStageRegisters compute, uint initiator, uint groupsX, uint groupsY, uint groupsZ) =>
+                RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
+                RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount);
 
             public void Return(DeferredDispatch deferred) => _spare.Enqueue(deferred);
 
@@ -295,8 +312,7 @@ public static partial class AgcExports
                 var gpuThreadCounts = indirect && _owner._executor!.GpuThreadCountsFor(initiator, indirectArgumentsAddress);
                 if (compute.Address == 0 || (indirect
                     ? !GpuCommandInterpreter.DeferredIndirectDispatch || (!gpuThreadCounts && RenderExecutor.UsesThreadDimensions(initiator))
-                    : RenderExecutor.IsEmptyDirectDispatch(compute, initiator, groupsX, groupsY, groupsZ) ||
-                      RenderExecutor.ExceedsDeviceGroups(compute, initiator, groupsX, groupsY, groupsZ, _maxComputeWorkGroupCount)))
+                    : RunsNothing(compute, initiator, groupsX, groupsY, groupsZ)))
                 {
                     BreakChain();
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Empty);
@@ -332,7 +348,7 @@ public static partial class AgcExports
                         return DeferredIssue.NotEligible;
                     }
                 }
-                else if (++_sameCount < 3 && !joins)
+                else if (++_sameCount < RunStart && !joins)
                 {
                     if (tally) Diagnostics.DispatchRunTally.NoteDeferral(Diagnostics.DispatchRunTally.Deferral.Chain);
                     return DeferredIssue.NotEligible;

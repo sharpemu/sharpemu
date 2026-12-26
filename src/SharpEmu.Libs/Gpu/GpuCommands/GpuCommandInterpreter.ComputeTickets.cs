@@ -34,8 +34,8 @@ public sealed partial class GpuCommandInterpreter
     private bool TicketsCoverIndirect => ComputeTickets.CoversIndirect && _host.ResolvesIndirectDispatchOnGpu;
 
     // SHARPEMU_COMPUTE_TICKETS: requests a ticket for each dispatch that follows this one in its buffer, with the
-    // compute registers predicted on a shadow copy. Shader register writes and tables, events, waits, releases, memory writes
-    // and inert NOPs pass; any other packet ends the scan, so nothing between two scanned dispatches changes a register the
+    // compute registers predicted on a shadow copy. Shader register writes and tables, indirect argument bases, events, waits,
+    // releases, memory writes and inert NOPs pass; any other packet ends the scan, so nothing between two scanned dispatches changes a register the
     // prediction does not follow. A wrong prediction only costs the ticket: the dispatch compares the real registers before it takes
     // one, and the bytes the ticket read before it uses one.
     private void ScanComputeTickets(ComputeTickets tickets, in PacketContext packet, ulong requestedThrough)
@@ -73,11 +73,11 @@ public sealed partial class GpuCommandInterpreter
         var shadow = _ticketShadow ??= new RegisterBanks(static message => new TicketScanStop(message));
         TypedRegisters.Shader.Compute.CopyTo(shadow.Shader.Compute);
         var position = 0;
-        // The third dispatch of one shader in a row starts a deferred dispatch run, whose workers resolve it and the dispatches
-        // after it: tickets past it would go unused.
+        // A few deferrable dispatches in a row start a deferred dispatch run, whose workers resolve the last of them and the
+        // dispatches after it: tickets past it would go unused.
         var runStops = _runs is { StopsTicketScan: true };
-        var runAddress = TypedRegisters.Shader.Compute.Address;
-        var runLength = 1;
+        var chain = runStops ? _runs!.Chain : default;
+        var argumentsHeld = _indirectArguments.HasReads;
         var coversIndirect = TicketsCoverIndirect;
         while (position < available)
         {
@@ -112,7 +112,20 @@ public sealed partial class GpuCommandInterpreter
             var opcode = PacketHeader.Opcode(header);
             var address = start + (ulong)position * sizeof(uint);
             var payload = words.AsSpan(position + 1, length - 1);
-            if (opcode == PacketOpcode.SetShaderRegister)
+            if (runStops && EndsRunChain(header, payload, argumentsHeld))
+            {
+                chain = default;
+                argumentsHeld &= opcode != PacketOpcode.EventWrite;
+            }
+
+            if (opcode == PacketOpcode.SetBase)
+            {
+                if (length != 4)
+                {
+                    return true;
+                }
+            }
+            else if (opcode == PacketOpcode.SetShaderRegister)
             {
                 var offset = payload[0];
                 var values = (uint)length - 2;
@@ -183,12 +196,11 @@ public sealed partial class GpuCommandInterpreter
             }
             else if (opcode == PacketOpcode.DispatchDirect && length == 5)
             {
+                var kept = tickets.FindProgram(shadow.Shader.Compute, payload[3]);
                 if (runStops)
                 {
-                    var compute = shadow.Shader.Compute.Address;
-                    runLength = compute == runAddress ? runLength + 1 : 1;
-                    runAddress = compute;
-                    if (runLength >= 3 && _runs!.WouldDefer(shadow.Shader.Compute, payload[3]))
+                    chain = _runs!.Extend(chain, kept, shadow.Shader.Compute, payload[0], payload[1], payload[2], payload[3]);
+                    if (chain.OpensRun)
                     {
                         return ComputeTickets.NoteScanStop(ComputeTickets.ScanStopAtRun);
                     }
@@ -196,7 +208,7 @@ public sealed partial class GpuCommandInterpreter
 
                 if (address > requestedThrough)
                 {
-                    tickets.Request(this, address, shadow.Shader.Compute, payload[0], payload[1], payload[2], payload[3]);
+                    tickets.Request(this, address, shadow.Shader.Compute, payload[0], payload[1], payload[2], payload[3], kept);
                     found[count++] = address;
                     if (count == found.Length || tickets.LeadCount >= ComputeTickets.MaxLead)
                     {
@@ -206,12 +218,22 @@ public sealed partial class GpuCommandInterpreter
             }
             else if (coversIndirect && (header == PacketHeader.Make(4, PacketOpcode.DispatchIndirect) || header == PacketHeader.Make(3, PacketOpcode.DispatchIndirect)))
             {
-                runAddress = 0;
-                runLength = 0;
                 var initiator = payload[^1];
-                if (address > requestedThrough && (initiator & DispatchInitiatorUseThreadDimensions) == 0)
+                var threadCounts = (initiator & DispatchInitiatorUseThreadDimensions) != 0;
+                var kept = tickets.FindProgram(shadow.Shader.Compute, initiator, threadCounts);
+                if (runStops && DeferredIndirectDispatch)
                 {
-                    tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, initiator);
+                    chain = _runs!.ExtendIndirect(chain, threadCounts && !_host.ResolvesIndirectThreadDispatchOnGpu ? null : kept);
+                    if (chain.OpensRun)
+                    {
+                        return ComputeTickets.NoteScanStop(ComputeTickets.ScanStopAtRun);
+                    }
+                }
+
+                argumentsHeld = true;
+                if (address > requestedThrough && !threadCounts)
+                {
+                    tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, initiator, kept);
                     found[count++] = address;
                     if (count == found.Length || tickets.LeadCount >= ComputeTickets.MaxLead)
                     {

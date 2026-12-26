@@ -1429,7 +1429,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         if (kept is not { Entry: { } entry, Source: not null } || entry.HasShaderCalls ||
-            (forDeferral && (kept.Kernel is not null || kept.WorkerRefused)) ||
+            (forDeferral && !CanDefer(kept)) ||
             !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
         {
             return null;
@@ -1437,6 +1437,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         return kept;
     }
+
+    internal static bool CanDefer(KeptComputeProgram workerRebind) => workerRebind.Kernel is null && !workerRebind.WorkerRefused;
 
     internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
     {

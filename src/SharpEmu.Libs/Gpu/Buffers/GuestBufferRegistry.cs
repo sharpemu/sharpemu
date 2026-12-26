@@ -250,6 +250,39 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         }
     }
 
+    private readonly List<Entry> _refreshed = [];
+
+    public void RefreshRetirementCandidates(ulong latestTick, Func<ulong, ulong, ulong, ulong> findNewerUse)
+    {
+        for (var node = _recency.First; node is not null && node.Value.LastUseTick <= latestTick;)
+        {
+            var next = node.Next;
+            var entry = node.Value;
+            var tick = findNewerUse(entry.Address, entry.Size, latestTick);
+            if (tick > latestTick)
+            {
+                entry.LastUseTick = tick;
+                _recency.Remove(node);
+                _refreshed.Add(entry);
+            }
+
+            node = next;
+        }
+
+        if (_refreshed.Count == 0) return;
+        _refreshed.Sort(static (left, right) => left.LastUseTick.CompareTo(right.LastUseTick));
+        var position = _recency.Last;
+        for (var index = _refreshed.Count - 1; index >= 0; index--)
+        {
+            var entry = _refreshed[index];
+            while (position is not null && position.Value.LastUseTick > entry.LastUseTick) position = position.Previous;
+            if (position is null) _recency.AddFirst(entry.RecencyNode!);
+            else _recency.AddAfter(position, entry.RecencyNode!);
+        }
+
+        _refreshed.Clear();
+    }
+
     internal bool UseIsCurrent(ResourceSlotIdentifier identifier, TBuffer buffer, ulong tick) =>
         FindEntry(identifier) is { State: BufferLifetimeState.Registered } entry &&
         ReferenceEquals(entry.Resource, buffer) && tick <= entry.LastUseTick;

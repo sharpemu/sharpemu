@@ -17,7 +17,9 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
+using VkBuffer = Silk.NET.Vulkan.Buffer;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -86,6 +88,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private struct StrandPiece
     {
         public CommandBuffer Commands;
+        public CommandBuffer Guards;
         public int First;
         public int Draws;
         public int Records;
@@ -114,6 +117,7 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         internal const ulong Held = ulong.MaxValue;
         internal readonly List<CommandBuffer> Commands = new();
+        internal readonly List<CommandBuffer> Guards = new();
         internal readonly List<StrandSlab> Slabs = new();
         internal ulong Tick;
     }
@@ -124,7 +128,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal StrandBuffer[] Buffers = new StrandBuffer[1024];
         internal StrandUse[] Uses = new StrandUse[2048];
         internal StrandRecipe[] Recipes = new StrandRecipe[DirectStrand.Draws];
-        internal StrandIndices[] Indices = new StrandIndices[DirectStrand.Draws];
+        internal StrandIndices[] Indices = new StrandIndices[DirectStrand.Draws * 2];
         internal StrandStore Store = null!;
         internal ConcurrentQueue<RecordedStrand> Owner = null!;
         internal int PieceCount;
@@ -328,6 +332,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
             SetOcclusionCounting(piece.DepthCountControl);
             if (piece.Stores && _globalBarrierAfterRendering) EndRendering(ScopeBreak.DeferredFlush);
+            if (piece.Guards.Handle != 0)
+            {
+                EndRendering();
+                var guards = piece.Guards;
+                _vk.CmdExecuteCommands(BeginBatchedGuestCommands(), 1, &guards);
+                NativeBindingEpoch.Advance();
+            }
+
             if (opening || !_renderingActive)
             {
                 _nextDrawWritesMemory = piece.Stores;
@@ -458,7 +470,17 @@ internal static unsafe partial class VulkanVideoPresenter
             private int _dynamic;
             private DynamicDrawState _dynamicState;
             private ulong _indexBuffer;
+            private ulong _indexOffset;
             private IndexType _indexType;
+            private CommandBuffer _guards;
+            private bool _guarding;
+            private int _guardBuffers;
+            private GpuBuffer? _guarded;
+            private uint* _guardWords;
+            private ulong _guardBase;
+            private ulong _guardEnd;
+            private int _guardSlot;
+            private int _guardRecords;
             private int _slab;
             private uint _slabUsed;
 
@@ -537,6 +559,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _known = (DirectBuffer*)_host._presenter.DirectBufferTable;
                 if (_known == null) return;
                 _open = false;
+                _guardBuffers = 0;
                 _slab = -1;
                 _slabUsed = SlabBytes;
                 for (var index = begin; index < end; index++)
@@ -560,7 +583,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 var pushes = recipe.VertexWrites != 0 && recipe.Entry.UsesPushDescriptors;
                 if ((recipe.VertexWrites != 0 && !pushes && vertexSet == 0) || (recipe.PixelWrites != 0 && pixelSet == 0) || (pushes && !KeepsImages(recipe))) return StrandHole.Sets;
                 var records = 1;
-                if (draw.Arguments != 0 && (!_host.TryReadDirectArguments(recipe, in draw, batch.Sequence, out records) || records < 0)) return StrandHole.Arguments;
+                GpuBuffer? counts = null;
+                if (draw.Arguments != 0)
+                {
+                    if (!_host.TryReadDirectArguments(recipe, in draw, batch.Sequence, out records) || (records < 0 && !TryFindArguments(recipe, in draw, out counts))) return StrandHole.Arguments;
+                    records = Math.Abs(records);
+                }
+
                 GpuBuffer? indices = null;
                 var firstIndex = 0u;
                 var copied = false;
@@ -578,9 +607,22 @@ internal static unsafe partial class VulkanVideoPresenter
                     (recipe.Pixel is { TableDword: >= 0 } reserved && !TryReserve(reserved.BlockBytes, out pixelBlock, out pixelTable))) return StrandHole.Table;
 
                 var buffers = (vertexBlock == null ? 0 : recipe.Vertex.BufferCount) + (pixelBlock == null ? 0 : recipe.Pixel!.BufferCount);
-                if (_open && !Continues(recipe, index, buffers)) Finish();
+                var (lead, depthWritten) = _open ? (_record.Pieces[_record.PieceCount].Lead, _record.Pieces[_record.PieceCount].DepthWritten) : (index, recipe.DepthWritten);
+                if (_open && (!Continues(recipe, index, buffers) || (counts is not null && _record.Pieces[_record.PieceCount].Stores))) Finish();
                 if (!_open) Begin(recipe, index);
                 ref var piece = ref _record.Pieces[_record.PieceCount];
+                var guarded = default(BufferBinding);
+                if (counts is not null)
+                {
+                    if (!TryGuardDraw(recipe, in draw, counts, records, out guarded))
+                    {
+                        (piece.Lead, piece.DepthWritten) = (lead, depthWritten);
+                        return StrandHole.Table;
+                    }
+
+                    AddIndices(ref piece, counts, draw.Arguments, DrawArgumentBytes(recipe.Indexed, draw.Offsets));
+                }
+
                 AddRecipe(ref piece, recipe, draw.Variant, vertexSet, pixelSet);
                 if (!copied && indices is not null) AddIndices(ref piece, indices, draw.IndexAddress, (ulong)draw.Count << (recipe.IndexType == IndexType.Uint16 ? 1 : 2));
                 var words = batch.Words + draw.Words;
@@ -588,7 +630,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (pixelBlock != null) WriteStage(recipe.Pixel!, words, pixelBlock, index, pixel: true);
                 Bind(recipe, vertexSet, pixelSet);
                 if (recipe.HasPush) _host.PushDirectData(_command, recipe, words, vertexTable, pixelTable);
-                Emit(recipe, in draw, indices, firstIndex, records);
+                Emit(recipe, in draw, indices, firstIndex, records, guarded);
+                NoteDirectTextures(draw.Variant.State, words);
                 piece.Stores |= recipe.Stores;
                 piece.Draws++;
                 piece.Records += records;
@@ -620,22 +663,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             private void Begin(DirectRecipe recipe, int index)
             {
-                var commands = _record.Store.Commands;
-                if (_record.PieceCount == commands.Count)
-                {
-                    var allocation = new CommandBufferAllocateInfo
-                    {
-                        SType = StructureType.CommandBufferAllocateInfo,
-                        CommandPool = _pool,
-                        Level = CommandBufferLevel.Secondary,
-                        CommandBufferCount = 1,
-                    };
-                    CommandBuffer allocated;
-                    Check(_vk.AllocateCommandBuffers(_host._device, &allocation, &allocated), "vkAllocateCommandBuffers");
-                    commands.Add(allocated);
-                }
-
-                _command = commands[_record.PieceCount];
+                _command = RentCommands(_record.Store.Commands, _record.PieceCount);
                 _record.Pieces[_record.PieceCount] = new StrandPiece
                 {
                     Commands = _command,
@@ -689,6 +717,27 @@ internal static unsafe partial class VulkanVideoPresenter
                 _pixelSet = 0;
                 _dynamic = 0;
                 _indexBuffer = 0;
+                _guarded = null;
+                _guarding = false;
+            }
+
+            private CommandBuffer RentCommands(List<CommandBuffer> commands, int piece)
+            {
+                if (piece == commands.Count)
+                {
+                    var allocation = new CommandBufferAllocateInfo
+                    {
+                        SType = StructureType.CommandBufferAllocateInfo,
+                        CommandPool = _pool,
+                        Level = CommandBufferLevel.Secondary,
+                        CommandBufferCount = 1,
+                    };
+                    CommandBuffer allocated;
+                    Check(_vk.AllocateCommandBuffers(_host._device, &allocation, &allocated), "vkAllocateCommandBuffers");
+                    commands.Add(allocated);
+                }
+
+                return commands[piece];
             }
 
             private void Finish()
@@ -696,6 +745,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!_open) return;
                 _open = false;
                 Check(_vk.EndCommandBuffer(_command), "vkEndCommandBuffer");
+                if (_guarding) Check(_vk.EndCommandBuffer(_guards), "vkEndCommandBuffer");
                 ref var piece = ref _record.Pieces[_record.PieceCount];
                 if (piece.Draws < MinimumPiece)
                 {
@@ -709,7 +759,81 @@ internal static unsafe partial class VulkanVideoPresenter
                 piece.EndBuffer = _record.BufferCount;
                 piece.EndRecipe = _record.RecipeCount;
                 piece.EndIndices = _record.IndexCount;
+                if (_guarding)
+                {
+                    piece.Guards = _guards;
+                    _guardBuffers++;
+                }
+
                 _record.PieceCount++;
+            }
+
+            private bool TryFindArguments(DirectRecipe recipe, in DirectDraw draw, out GpuBuffer? source) =>
+                _snapshot.TryFind(draw.Arguments, DrawArgumentBytes(recipe.Indexed, draw.Offsets), out source, out _) && source is not GpuRingBuffer && source.CacheIdentifier.IsValid && (source.Offset(draw.Arguments) & 3) == 0;
+
+            private bool TryGuardDraw(DirectRecipe recipe, in DirectDraw draw, GpuBuffer source, int records, out BufferBinding guarded)
+            {
+                guarded = default;
+                ReadOnlySpan<uint> offsets = draw.Offsets;
+                var offset = source.Offset(draw.Arguments);
+                var size = DrawArgumentBytes(recipe.Indexed, offsets);
+                if (records > IndirectGuardPipeline.BatchRecords) return false;
+                if (!ReferenceEquals(_guarded, source) || _guardRecords + records > IndirectGuardPipeline.BatchRecords || offset < _guardBase || offset + size > _guardEnd)
+                {
+                    if (!_guarding)
+                    {
+                        _guards = RentCommands(_record.Store.Guards, _guardBuffers);
+                        BeginOutsideScope(_guards);
+                        _guarding = true;
+                    }
+
+                    if (!TryOpenGuards(_guards, source, offset) || offset + size > _guardEnd) return false;
+                }
+
+                var pipeline = _host._presenter.GetOrCreateIndirectGuardPipeline();
+                guarded = pipeline.ScratchSlot(_guardSlot + _guardRecords);
+                for (var record = 0; record < records; record++)
+                {
+                    var from = offset + (offsets.IsEmpty ? 0u : offsets[record]);
+                    pipeline.WriteDrawRecord(new Span<uint>(_guardWords + SpirvIndirectGuard.BatchHeaderWords + _guardRecords * SpirvIndirectGuard.PushWordCount, (int)SpirvIndirectGuard.PushWordCount),
+                        recipe.Indexed, checked((uint)((from - _guardBase) / sizeof(uint))), _guardSlot + _guardRecords, draw.Count);
+                    _guardRecords++;
+                }
+
+                _guardWords[0] = (uint)_guardRecords;
+                return true;
+            }
+
+            private void BeginOutsideScope(CommandBuffer command)
+            {
+                var inheritance = new CommandBufferInheritanceInfo { SType = StructureType.CommandBufferInheritanceInfo };
+                var info = new CommandBufferBeginInfo
+                {
+                    SType = StructureType.CommandBufferBeginInfo,
+                    Flags = CommandBufferUsageFlags.OneTimeSubmitBit,
+                    PInheritanceInfo = &inheritance,
+                };
+                Check(_vk.BeginCommandBuffer(command, &info), "vkBeginCommandBuffer");
+            }
+
+            private bool TryOpenGuards(CommandBuffer command, GpuBuffer source, ulong offset)
+            {
+                if (!TryReserve((uint)IndirectGuardPipeline.BatchWordBytes, out var words, out var target)) return false;
+                words[0] = 0;
+                var pipeline = _host._presenter.GetOrCreateIndirectGuardPipeline();
+                var device = _host._deviceInfo;
+                var alignment = Math.Max(1, device.MinStorageBufferOffsetAlignment);
+                var buffer = _record.Store.Slabs[_slab].Buffer;
+                _guardBase = offset / alignment * alignment;
+                var length = Math.Min(device.MaxStorageBufferRange & ~3u, (source.Size - _guardBase) & ~3ul);
+                _guardEnd = _guardBase + length;
+                var read = new BufferBinding(source.Handle.Handle, _guardBase);
+                var written = new BufferBinding(buffer.Handle.Handle, target - buffer.DeviceAddress);
+                _guardSlot = pipeline.RecordDrawBatch(command, read, length, written);
+                _guardWords = words;
+                _guardRecords = 0;
+                _guarded = source;
+                return true;
             }
 
             private void AddRecipe(ref StrandPiece piece, DirectRecipe recipe, DirectVariant variant, ulong vertexSet, ulong pixelSet)
@@ -726,7 +850,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var index = _record.IndexCount - 1; index >= piece.FirstIndices; index--)
                 {
                     ref var known = ref indices[index];
-                    if (!ReferenceEquals(known.Buffer, buffer) || known.Begin >> DirectRangeShift != address >> DirectRangeShift) continue;
+                    if (!ReferenceEquals(known.Buffer, buffer) || known.Begin >> DirectRangeShift != address >> DirectRangeShift ||
+                        address > known.End || address + size < known.Begin) continue;
                     known.Begin = Math.Min(known.Begin, address);
                     known.End = Math.Max(known.End, address + size);
                     return;
@@ -893,27 +1018,37 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            private void Emit(DirectRecipe recipe, in DirectDraw draw, GpuBuffer? indices, uint firstIndex, int records)
+            private void Emit(DirectRecipe recipe, in DirectDraw draw, GpuBuffer? indices, uint firstIndex, int records, BufferBinding guarded)
             {
                 var arguments = _host._directArguments;
                 if (indices is null)
                 {
-                    if (draw.Arguments == 0) _vk.CmdDraw(_command, draw.Count, draw.Instances, draw.FirstVertex, draw.FirstInstance);
+                    if (guarded.Handle != 0) _vk.CmdDrawIndirect(_command, new VkBuffer(guarded.Handle), guarded.Offset, 1, IndirectArgumentGuard.SlotBytes);
+                    else if (draw.Arguments == 0) _vk.CmdDraw(_command, draw.Count, draw.Instances, draw.FirstVertex, draw.FirstInstance);
                     else _vk.CmdDraw(_command, arguments[0], arguments[1], arguments[2], arguments[3]);
                     return;
                 }
 
                 var handle = indices.Handle;
-                if (handle.Handle != _indexBuffer || recipe.IndexType != _indexType)
+                var offset = guarded.Handle != 0 ? (ulong)firstIndex << (recipe.IndexType == IndexType.Uint16 ? 1 : 2) : 0ul;
+                if (handle.Handle != _indexBuffer || offset != _indexOffset || recipe.IndexType != _indexType)
                 {
-                    _vk.CmdBindIndexBuffer(_command, handle, 0, recipe.IndexType);
+                    _vk.CmdBindIndexBuffer(_command, handle, offset, recipe.IndexType);
                     _indexBuffer = handle.Handle;
+                    _indexOffset = offset;
                     _indexType = recipe.IndexType;
                 }
 
                 if (draw.Arguments == 0)
                 {
                     _vk.CmdDrawIndexed(_command, draw.Count, draw.Instances, firstIndex, draw.VertexOffset, draw.FirstInstance);
+                    return;
+                }
+
+                if (guarded.Handle != 0)
+                {
+                    for (var record = 0; record < records; record++)
+                        _vk.CmdDrawIndexedIndirect(_command, new VkBuffer(guarded.Handle), guarded.Offset + (ulong)record * IndirectArgumentGuard.SlotBytes, 1, IndirectArgumentGuard.SlotBytes);
                     return;
                 }
 

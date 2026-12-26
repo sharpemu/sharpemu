@@ -375,6 +375,13 @@ public sealed class AcmConvReverbTests
         var produced = new float[signal.Length];
         var ctx = new CpuContext(new ComparingMemory(_memory), Generation.Gen5);
         var block = new byte[BlockSize * sizeof(float)];
+        (ulong Address, int Size)[] callMemory =
+        [
+            (impulseDescriptors, 8), (outputDescriptors, 8), (outputGains, sizeof(float)), (stack, 0x40),
+            (inputDescriptor, 0x28), (historyChannels, 8), (historyEntry, 16), (inputBlocks, 8),
+            (impulseDescriptor, 0x20), (impulseChannels, 8), (impulseEntry, 16),
+            (outputDescriptor, 0x18), (tails, 8), (outputs, 8),
+        ];
         var contextHandle = Allocate(8);
         var batchInfo = Allocate(24);
         var batchInfos = Allocate(8);
@@ -408,9 +415,12 @@ public sealed class AcmConvReverbTests
 
             if (batched)
             {
-                WriteUInt64(impulseDescriptors, 0xDEAD_0000);
-                WriteUInt64(outputDescriptors, 0xDEAD_1000);
-                Write(outputGains, BitConverter.GetBytes(float.NaN));
+                var recorded = Array.ConvertAll(callMemory, area => ReadBytes(area.Address, area.Size));
+                foreach (var (address, size) in callMemory)
+                {
+                    Write(address, Enumerable.Repeat((byte)0xDD, size).ToArray());
+                }
+
                 ctx[CpuRegister.Rdi] = ReadUInt32(contextHandle);
                 ctx[CpuRegister.Rsi] = 1;
                 ctx[CpuRegister.Rdx] = batchInfos;
@@ -421,9 +431,10 @@ public sealed class AcmConvReverbTests
                 ctx[CpuRegister.Rsi] = ReadUInt32(batchHandle);
                 ctx[CpuRegister.Rdx] = 0;
                 Assert.Equal(0, AcmExports.AcmBatchWait(ctx));
-                WriteUInt64(impulseDescriptors, impulseDescriptor);
-                WriteUInt64(outputDescriptors, outputDescriptor);
-                Write(outputGains, BitConverter.GetBytes(1f));
+                for (var area = 0; area < callMemory.Length; area++)
+                {
+                    Write(callMemory[area].Address, recorded[area]);
+                }
             }
 
             Assert.True(_memory.TryRead(outputBlock, block));
@@ -469,6 +480,13 @@ public sealed class AcmConvReverbTests
             equal = memory.TryRead(virtualAddress, actual) && expected.SequenceEqual(actual);
             return true;
         }
+    }
+
+    private byte[] ReadBytes(ulong address, int size)
+    {
+        var bytes = new byte[size];
+        Assert.True(_memory.TryRead(address, bytes));
+        return bytes;
     }
 
     private uint ReadUInt32(ulong address)

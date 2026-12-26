@@ -809,7 +809,8 @@ public sealed partial class DirectExecutionBackend
 			}
 			else if (orbisGen2Result != OrbisGen2Result.ORBIS_GEN2_OK)
 			{
-                if (ShouldLogImportResult(importStubEntry.Nid, orbisGen2Result, out var mutexOccurrence))
+                if (!HostSessionControl.IsShutdownRequested &&
+                    ShouldLogImportResult(importStubEntry.Nid, orbisGen2Result, out var mutexOccurrence))
 				{
 					Console.Error.WriteLine(
 						$"[LOADER][WARN] Import#{num} result: {orbisGen2Result} ({importStubEntry.Nid}) " +
@@ -1653,7 +1654,8 @@ public sealed partial class DirectExecutionBackend
 		if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK)
 		{
 			var returnResult = (OrbisGen2Result)returnValue;
-            if (ShouldLogImportResult(importStubEntry.Nid, returnResult, out var mutexOccurrence))
+            if (!HostSessionControl.IsShutdownRequested &&
+                ShouldLogImportResult(importStubEntry.Nid, returnResult, out var mutexOccurrence))
 			{
 				Console.Error.WriteLine(
 					$"[LOADER][WARN] Import#{dispatchIndex} result: {returnResult} ({importStubEntry.Nid}) " +
@@ -1750,7 +1752,7 @@ public sealed partial class DirectExecutionBackend
 			cpuContext[CpuRegister.Rax] = unchecked((ulong)returnValue);
 		}
 
-        if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK &&
+        if (returnValue != (int)OrbisGen2Result.ORBIS_GEN2_OK && !HostSessionControl.IsShutdownRequested &&
             ShouldLogImportResult(importStubEntry.Nid, (OrbisGen2Result)returnValue, out var mutexOccurrence))
         {
             Console.Error.WriteLine(
@@ -1872,7 +1874,11 @@ public sealed partial class DirectExecutionBackend
 		var expectedSaveDataNoConversion =
 			string.Equals(nid, "2mfSRGdshtk", StringComparison.Ordinal) &&
 			(resultValue == unchecked((int)0x809F0008) || resultValue == unchecked((int)0x809F001E));
-		if (!expectedFileProbeMiss &&
+		var routineResult =
+			_moduleManager.TryGetExport(nid, out var export) &&
+			RoutineImportResults.Contains(export.Name, resultValue);
+		if (!routineResult &&
+			!expectedFileProbeMiss &&
 			!expectedTimedWaitTimeout &&
 			!expectedEqueueTimeout &&
 			!expectedWaitTimeout &&
@@ -2499,17 +2505,21 @@ public sealed partial class DirectExecutionBackend
 			return OrbisGen2Result.ORBIS_GEN2_OK;
 		}
 		var moduleHandle = unchecked((int)cpuContext[CpuRegister.Rdi]);
+		var logSymbols = string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_DLSYM"), "1", StringComparison.Ordinal);
 		if (!TryResolveModuleSymbolAddress(moduleHandle, symbolName, out var resolvedAddress) &&
 			!TryResolveRuntimeSymbolAddress(symbolName, out resolvedAddress) &&
 			!TryResolveRuntimeSymbolAddress(ComputePsNid(symbolName), out resolvedAddress) &&
 			!TryResolveRuntimeSymbolAlias(symbolName, out resolvedAddress))
 		{
-			Console.Error.WriteLine(
-				$"[LOADER][WARN] sceKernelDlsym failed: handle=0x{cpuContext[CpuRegister.Rdi]:X} symbol='{symbolName}'");
+			if (logSymbols || !KernelModuleRegistry.TryGetModuleByHandle(moduleHandle, out var module) || module.IsSystemModule)
+			{
+				Console.Error.WriteLine(
+					$"[LOADER][WARN] sceKernelDlsym failed: handle=0x{cpuContext[CpuRegister.Rdi]:X} symbol='{symbolName}'");
+			}
 			cpuContext[CpuRegister.Rax] = 18446744073709551615uL;
 			return OrbisGen2Result.ORBIS_GEN2_OK;
 		}
-		if (string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_LOG_DLSYM"), "1", StringComparison.Ordinal))
+		if (logSymbols)
 		{
 			Console.Error.WriteLine(
 				$"[LOADER][TRACE] sceKernelDlsym: handle=0x{moduleHandle:X} symbol='{symbolName}' -> 0x{resolvedAddress:X16}");

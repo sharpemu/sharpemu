@@ -290,7 +290,6 @@ internal static unsafe partial class VulkanVideoPresenter
         private uint _directChunkSize;
         private ulong _directChunkTick;
         private uint* _directArguments;
-        private BufferBinding _directGuard;
 
         internal void DisposeDirect()
         {
@@ -808,8 +807,10 @@ internal static unsafe partial class VulkanVideoPresenter
                         break;
                     }
 
-                    var recorded = TryRecordDirect(recipe, in draw, batch.Words + draw.Words);
+                    var words = batch.Words + draw.Words;
+                    var recorded = TryRecordDirect(recipe, in draw, words);
                     if (recorded < 0) break;
+                    NoteDirectTextures(draw.Variant.State, words);
                     records += recorded;
                 }
             }
@@ -822,7 +823,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (index == start) return 0;
-            NoteDirectTextures(batch, start, index);
             DirectDrawTally.Recorded.Add(index - start);
             _perfDrawCount.Add(records);
             PerfOverlay.RecordDraws(records);
@@ -831,15 +831,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return index - start;
         }
 
-        private static void NoteDirectTextures(DirectBatch batch, int start, int end)
+        private static void NoteDirectTextures(DirectState state, uint* words)
         {
-            for (var index = start; index < end; index++)
-            {
-                ref readonly var draw = ref batch.Draws[index];
-                var state = draw.Variant.State;
-                state.Vertex!.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
-                state.Pixel?.NoteSampledTextures(batch.Words + draw.Words, MipStatistics.Shared);
-            }
+            state.Vertex!.NoteSampledTextures(words, MipStatistics.Shared);
+            state.Pixel?.NoteSampledTextures(words, MipStatistics.Shared);
         }
 
         private void CreateDirectTables()
@@ -874,6 +869,7 @@ internal static unsafe partial class VulkanVideoPresenter
             VkBuffer indexBuffer = default;
             var firstIndex = 0u;
             var records = 1;
+            var counted = default(BufferBinding);
             for (var attempt = 0; ; attempt++)
             {
                 if (attempt == DirectAttempts)
@@ -892,6 +888,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 if (!found || (draw.Arguments != 0 && !TryReadDirectArguments(recipe, in draw, ((IRenderHost)this).CurrentItemSequence, out records))) return AbandonDirect(draw.Variant, opening);
+                if (records < 0) counted = ObtainDirectArguments(recipe, in draw);
                 if (_directSlow)
                 {
                     RefreshDirectEpochs();
@@ -906,10 +903,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_directTransientEpoch == epoch) break;
             }
 
+            var guarded = default(BufferBinding);
             if (records < 0)
             {
-                if (opening || !TryGuardDirectArguments(recipe, in draw)) return AbandonDirect(draw.Variant, opening);
                 records = -records;
+                _directCommandValid = false;
+                guarded = recipe.Indexed ? GuardIndirectIndexedDraw(counted, draw.Count, draw.Offsets) : GuardIndirectDraw(counted);
             }
 
             if (recipe.Stores && _globalBarrierAfterRendering) EndRendering(ScopeBreak.DeferredFlush);
@@ -964,10 +963,9 @@ internal static unsafe partial class VulkanVideoPresenter
                     return 1;
                 }
 
-                if (_directGuard.Handle != 0)
+                if (guarded.Handle != 0)
                 {
-                    _vk.CmdDrawIndirect(command, new VkBuffer(_directGuard.Handle), _directGuard.Offset, 1, IndirectArgumentGuard.SlotBytes);
-                    _directGuard = default;
+                    _vk.CmdDrawIndirect(command, new VkBuffer(guarded.Handle), guarded.Offset, 1, IndirectArgumentGuard.SlotBytes);
                     return 1;
                 }
 
@@ -975,7 +973,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 1;
             }
 
-            var indexOffset = _directGuard.Handle != 0 ? (ulong)firstIndex << (recipe.IndexType == IndexType.Uint16 ? 1 : 2) : 0ul;
+            var indexOffset = guarded.Handle != 0 ? (ulong)firstIndex << (recipe.IndexType == IndexType.Uint16 ? 1 : 2) : 0ul;
             if (!_shadowIndexValid || _shadowIndexBuffer.Handle != indexBuffer.Handle || _shadowIndexOffset != indexOffset || _shadowIndexType != recipe.IndexType)
             {
                 _vk.CmdBindIndexBuffer(command, indexBuffer, indexOffset, recipe.IndexType);
@@ -991,11 +989,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 1;
             }
 
-            if (_directGuard.Handle != 0)
+            if (guarded.Handle != 0)
             {
                 for (var index = 0; index < records; index++)
-                    _vk.CmdDrawIndexedIndirect(command, new VkBuffer(_directGuard.Handle), _directGuard.Offset + (ulong)index * IndirectArgumentGuard.SlotBytes, 1, IndirectArgumentGuard.SlotBytes);
-                _directGuard = default;
+                    _vk.CmdDrawIndexedIndirect(command, new VkBuffer(guarded.Handle), guarded.Offset + (ulong)index * IndirectArgumentGuard.SlotBytes, 1, IndirectArgumentGuard.SlotBytes);
                 return records;
             }
 
@@ -1393,23 +1390,13 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private bool TryGuardDirectArguments(DirectRecipe recipe, in DirectDraw draw)
+        private BufferBinding ObtainDirectArguments(DirectRecipe recipe, in DirectDraw draw)
         {
-            ReadOnlySpan<uint> offsets = draw.Offsets;
-            _directGuard = default;
-            if (!_renderingActive || !GuardsIndirectArguments || recipe.Stores) return MissDirect(DirectMiss.Arguments);
-            var epoch = _directTransientEpoch;
+            _directSlow = true;
             _directCommandValid = false;
-            var (buffer, offset) = _bufferCache.ObtainBuffer(draw.Arguments, DrawArgumentBytes(recipe.Indexed, offsets), isWritten: false);
-            RefreshDirectEpochs();
-            if (_directTransientEpoch != epoch || !DirectImagesHold(recipe) ||
-                !TryGuardDrawInBatch(new BufferBinding(buffer.Handle.Handle, offset), recipe.Indexed, draw.Count, offsets, out _directGuard))
-            {
-                _directGuard = default;
-                return MissDirect(DirectMiss.Arguments);
-            }
-
-            return true;
+            var (buffer, offset) = _bufferCache.ObtainBuffer(draw.Arguments, DrawArgumentBytes(recipe.Indexed, draw.Offsets), isWritten: false);
+            _lastObtainedBuffer = buffer;
+            return new BufferBinding(buffer.Handle.Handle, offset);
         }
 
         private bool TryReadDirectArguments(DirectRecipe recipe, in DirectDraw draw, long sequence, out int records)
@@ -1420,10 +1407,12 @@ internal static unsafe partial class VulkanVideoPresenter
             var indexed = recipe.Indexed;
             var bytes = DrawArgumentBytes(indexed, offsets);
             if ((address & 3) != 0 || records > DirectArgumentRecords) return MissDirect(DirectMiss.Arguments);
+            foreach (var offset in offsets)
+                if ((offset & 3) != 0) return MissDirect(DirectMiss.Arguments);
             if (MayHoldGpuWrites(address, bytes))
             {
                 records = -records;
-                return true;
+                return GuardsIndirectArguments || MissDirect(DirectMiss.Arguments);
             }
 
             var thread = _presenter._commandThread!;
@@ -1435,7 +1424,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var index = 0; index < records; index++)
                 {
                     var offset = offsets.IsEmpty ? 0u : offsets[index];
-                    if ((offset & 3) != 0 || !thread.ReadOverlayBefore(address + offset, MemoryMarshal.AsBytes(words), sequence)) return MissDirect(DirectMiss.Arguments);
+                    if (!thread.ReadOverlayBefore(address + offset, MemoryMarshal.AsBytes(words), sequence)) return MissDirect(DirectMiss.Arguments);
                     IndirectArgumentGuard.GuardDrawRecord(words, new Span<uint>(_directArguments + index * slotWords, slotWords), indexed, draw.Count, allowed);
                 }
             }

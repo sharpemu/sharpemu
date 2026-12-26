@@ -273,6 +273,40 @@ public sealed class GuestBufferRegistryTests
     }
 
     [Fact]
+    public void RefreshingMovesOnlyCandidatesWithANewerUse()
+    {
+        using var registry = new GuestBufferRegistry<TestBuffer>(16, 4096);
+        var buffers = new ResourceSlotIdentifier[5];
+        for (var index = 0; index < buffers.Length; index++)
+        {
+            buffers[index] = registry.AllocateBuffer(new TestBuffer(), (ulong)(index + 1) * 16, 16);
+            registry.RegisterBuffer(buffers[index], (ulong)index * 10);
+        }
+
+        var asked = new List<ulong>();
+        registry.RefreshRetirementCandidates(20, (address, size, latest) =>
+        {
+            Assert.Equal((16UL, 20UL), (size, latest));
+            asked.Add(address);
+            return address switch { 16 => 35UL, 32 => 20UL, _ => 45UL };
+        });
+        Assert.Equal([16UL, 32UL, 48UL], asked);
+
+        List<ResourceSlotIdentifier> Candidates(ulong latestTick)
+        {
+            var visited = new List<ResourceSlotIdentifier>();
+            registry.VisitRetirementCandidates(latestTick, identifier => { visited.Add(identifier); return false; });
+            return visited;
+        }
+
+        Assert.Equal([buffers[1]], Candidates(29));
+        Assert.Equal([buffers[1], buffers[3], buffers[0]], Candidates(39));
+        Assert.Equal([buffers[1], buffers[3], buffers[0], buffers[4], buffers[2]], Candidates(45));
+        registry.MarkBufferUsed(buffers[1], 46);
+        Assert.Equal([buffers[3], buffers[0], buffers[4], buffers[2], buffers[1]], Candidates(46));
+    }
+
+    [Fact]
     public void OutOfOrderRegistrationCannotBreakRetirementTraversal()
     {
         using var fatal = new FatalScope();

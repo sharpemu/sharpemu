@@ -207,7 +207,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using var preparationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PresentationPreparation);
             Presentation presentation;
-            if (_window.IsMinimized)
+            if (_window.IsMinimized || !TrySettleQueuedPresent())
             {
                 return;
             }
@@ -497,86 +497,21 @@ internal static unsafe partial class VulkanVideoPresenter
             _frameTimelines[frameSlot] = _submitTimeline;
             _frameInFlight[frameSlot] = true;
 
-            var swapchain = _swapchain;
-            var presentInfo = new PresentInfoKHR
-            {
-                SType = StructureType.PresentInfoKhr,
-                WaitSemaphoreCount = 1,
-                PWaitSemaphores = &renderFinished,
-                SwapchainCount = 1,
-                PSwapchains = &swapchain,
-                PImageIndices = &imageIndex,
-            };
-            Result presentResult;
-            using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueuePresent))
-            {
-                lock (_queueGate)
-                {
-                    presentResult = QueuePresentThroughHooks(&presentInfo);
-                }
-            }
-
-            if (presentResult == Result.ErrorOutOfDateKhr)
-            {
-                // The submitted frame still executes; RecreateSwapchainResources
-                // drains it (and every frame slot) before destroying anything.
-                RecreateSwapchainResources("vkQueuePresentKHR", presentResult);
-                CompletePresentation(in presentation, presented: false);
-                return;
-            }
-
-            CheckSwapchainResult(presentResult, "vkQueuePresentKHR");
-            recreateAfterPresent |= presentResult == Result.SuboptimalKhr;
-            VideoOutExports.ReportPresentedFrame();
-            PerfOverlay.RecordPresent();
-            RenderPhaseProfile.RecordFrame();
-            if (frameCaptured)
-            {
-                DeliverFrameCapture(frameSlot, presentation.IsHdr);
-            }
-
-            if (_swapchainReadbackPending)
-            {
-                // Diagnostics read back GPU memory and need this frame done.
-                WaitFrameSlot(frameSlot);
-                TraceSwapchainReadback();
-            }
-
-            CollectCompletedGuestSubmissions(waitForOldest: false);
             _imageInitialized[imageIndex] = true;
             _currentFrameSlot = (frameSlot + 1) % MaxFramesInFlight;
-            NoteShaderCacheSplashPresented(shaderCacheProgress is not null && presentation.Pixels is not null);
-            CompletePresentation(in presentation, presented: true);
-            if (presentation.IsSplash && !_splashPresented)
+            QueuePresent(new QueuedPresent
             {
-                _splashPresented = true;
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] Vulkan VideoOut presented splash: " +
-                    $"{presentation.Width}x{presentation.Height}");
-            }
-            else if (!presentation.IsSplash && !_firstFramePresented)
-            {
-                _firstFramePresented = true;
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] Vulkan VideoOut presented first frame: " +
-                    $"{presentation.Width}x{presentation.Height}");
-            }
-
-            if (pixels is null && !_firstGuestDrawPresented)
-            {
-                _firstGuestDrawPresented = true;
-                Console.Error.WriteLine(
-                    $"[LOADER][INFO] Vulkan VideoOut presented guest frame: " +
-                    (presentedGuestImage is not null
-                        ? $"image=0x{presentedGuestImage.Address:X16} " +
-                          $"{presentedGuestImage.Width}x{presentedGuestImage.Height}"
-                        : $"{presentation.DrawKind}"));
-            }
-
-            if (recreateAfterPresent)
-            {
-                RecreateSwapchainResources("present suboptimal", Result.SuboptimalKhr);
-            }
+                Frame = presentation,
+                GuestImage = presentedGuestImage,
+                Swapchain = _swapchain,
+                ImageIndex = imageIndex,
+                FrameSlot = frameSlot,
+                Rendered = renderFinished,
+                Tick = _submitTimeline,
+                Captured = frameCaptured,
+                Recreate = recreateAfterPresent,
+                SplashDrawn = shaderCacheProgress is not null && presentation.Pixels is not null,
+            });
         }
     }
 }

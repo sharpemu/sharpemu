@@ -8,8 +8,9 @@ using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.ShaderCompiler.Tests.Resources;
 
-// A compute program's formatted loads read their buffer's V# word 3 (format and destination selects) from shader data, so
-// dispatches over buffers of different formats, or a null buffer, share one specialization and one module.
+// The formatted loads of a compute program with compact device access read their buffer's V# word 3 (format and
+// destination selects) from shader data, so dispatches over buffers of different formats, or a null buffer, share one
+// specialization and one module. Every other program keeps the word in its module.
 [Collection("NullBufferFormatPrediction")]
 public sealed class RuntimeBufferFormatTests
 {
@@ -73,7 +74,8 @@ public sealed class RuntimeBufferFormatTests
     [Fact]
     public void FormattedStoresAndGraphicsStagesKeepTheirFormat()
     {
-        var stored = Extract(Program(BufferStore(0, 0, dwords: 4, formatted: true), EndProgram(8)), userDataCount: 8);
+        var stored = Extract(Program(BufferStore(0, 0, dwords: 4, formatted: true), EndProgram(8)), userDataCount: 8,
+            runtimeBufferFormats: true);
         Assert.Equal(-1, Assert.Single(stored.Info.Buffers).FormatSlot);
 
         var pixel = Plan(ShaderStage.Pixel);
@@ -90,7 +92,7 @@ public sealed class RuntimeBufferFormatTests
             BufferLoad(0, 0, dwords: 1, formatted: true),
             BufferLoad(8, 0, dwords: 4, formatted: true),
             BufferStore(16, 4, dwords: 4),
-            EndProgram(24)), userDataCount: 8);
+            EndProgram(24)), userDataCount: 8, runtimeBufferFormats: true);
         var controls = FunctionControls(Compile(plan, Materialize(plan, R32Uint)).Spirv);
         Assert.Equal(3, controls.Count);
         Assert.All(controls, control => Assert.Equal(0u, control & 2));
@@ -111,21 +113,98 @@ public sealed class RuntimeBufferFormatTests
         return controls;
     }
 
-    private static ShaderResourcePlan Plan(ShaderStage stage = ShaderStage.Compute)
+    [Fact]
+    public void AProgramWithoutCompactDeviceAccessBakesItsFormats()
+    {
+        var plan = Plan(runtimeBufferFormats: null);
+        Assert.False(plan.Info.UsesDeviceAddressFallback);
+        Assert.Equal(-1, plan.Info.Buffers[0].FormatSlot);
+        var floats = Materialize(plan, Rgba32Float);
+        var integers = Materialize(plan, R32Uint);
+        Assert.Equal(new BufferSpecialization(74, 0x3AC), floats.Buffers[0]);
+        Assert.Equal(new BufferSpecialization(5, 0x204), integers.Buffers[0]);
+        Assert.Equal(0u, Compile(plan, floats).Layout.BufferFormatCount);
+    }
+
+    [Fact]
+    public void AProgramWithCompactDeviceAccessReadsItsFormatsAtRunTime()
+    {
+        var code = new List<Gen5ShaderInstruction>
+        {
+            BufferLoad(0x00, 0, dwords: 4, formatted: true),
+            BufferStore(0x08, 4, dwords: 4),
+            MoveScalar(0x10, 12, 0), MoveScalar(0x18, 13, 1), MoveVector(0x20, 0, 0),
+        };
+        var pc = 0x28u;
+        for (var index = 0; index < CompactMemoryAccessPolicy.DefaultThreshold; index++, pc += 8)
+        {
+            code.Add(GlobalMemory(pc, "GlobalLoadDword", 12, 0, 1, 0));
+        }
+
+        code.Add(EndProgram(pc));
+        var plan = Extract(Program([.. code]), userDataCount: 8);
+        Assert.True(plan.Info.UsesDeviceAddressFallback);
+        Assert.Equal(0, Assert.Single(plan.Info.Buffers, buffer => buffer.Formatted).FormatSlot);
+    }
+
+    [Fact]
+    public void ALargeProgramGivesItsFormattedLoadsAndStoresSlotsOfTheirOwn()
+    {
+        var code = new List<Gen5ShaderInstruction>
+        {
+            BufferLoad(0x00, 0, dwords: 4, formatted: true),
+            BufferStore(0x08, 4, dwords: 4, formatted: true),
+        };
+        var pc = 0x10u;
+        for (var index = 0; index < SharedTranslationPolicy.LargeProgramInstructions; index++, pc += 8)
+        {
+            code.Add(MoveVector(pc, 20, (uint)index));
+        }
+
+        code.Add(EndProgram(pc));
+        var plan = Extract(Program([.. code]), userDataCount: 8);
+        Assert.Equal([0, 1], plan.Info.Buffers.Select(static buffer => buffer.FormatSlot).Order());
+
+        uint[] stored = [0x3000, 0, 64, (22u << 12) | 0xFAC];
+        var specialization = Materialize(plan, Rgba32Float, stored);
+        Assert.Equal(specialization, Materialize(plan, R32Uint, stored));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, [], false, false, false);
+        var data = new uint[layout.ShaderDataDwordCount];
+        layout.WriteBufferFormats(data, resources.Info.Buffers, [R32Uint, stored]);
+        Assert.Equal(R32Uint[3], data[layout.BufferFormatsDword + (uint)resources.Info.Buffers[0].FormatSlot]);
+        Assert.Equal(stored[3], data[layout.BufferFormatsDword + (uint)resources.Info.Buffers[1].FormatSlot]);
+    }
+
+    [Fact]
+    public void ARecordOfAModuleWithRuntimeFormatsIsRetiredOnceTheProgramBakesThem()
+    {
+        var runtime = Plan();
+        var baked = Plan(runtimeBufferFormats: null);
+        var recorded = Materialize(runtime, Rgba32Float);
+        Assert.True(ResourceMaterializer.RecordsRetiredRuntimeFormat(baked, recorded));
+        Assert.False(ResourceMaterializer.RecordsRetiredRuntimeFormat(runtime, recorded));
+        Assert.False(ResourceMaterializer.RecordsRetiredRuntimeFormat(baked, Materialize(baked, Rgba32Float)));
+        Assert.False(ResourceMaterializer.RecordsRetiredRuntimeFormat(baked, Materialize(baked, NullSelectingOne)));
+    }
+
+    private static ShaderResourcePlan Plan(ShaderStage stage = ShaderStage.Compute, bool? runtimeBufferFormats = true)
     {
         var plan = Extract(Program(
             BufferLoad(0, 0, dwords: 4, formatted: true),
             BufferStore(8, 4, dwords: 4),
-            EndProgram(16)), userDataCount: 8, stage: stage);
+            EndProgram(16)), userDataCount: 8, stage: stage, runtimeBufferFormats: runtimeBufferFormats);
         Assert.Equal(2, plan.Info.Buffers.Count);
         return plan;
     }
 
-    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words)
+    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words) => Materialize(plan, words, Output);
+
+    private static ResourceSpecialization Materialize(ShaderResourcePlan plan, uint[] words, uint[] output)
     {
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([.. words, .. Output]), ref snapshot, ref specialization));
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([.. words, .. output]), ref snapshot, ref specialization));
         return specialization;
     }
 

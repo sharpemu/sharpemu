@@ -606,8 +606,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (Interlocked.Increment(ref _pipelineBinaryRefusals) <= MaxPipelineBinaryRefusalReports)
             {
+                var level = result == Result.ErrorPipelineCompileRequiredExt ? "INFO" : "WARN";
                 Console.Error.WriteLine(
-                    $"[LOADER][WARN] Vulkan pipeline binaries refused: stage={stage} key={Convert.ToHexString(key)} result={result}");
+                    $"[LOADER][{level}] Vulkan pipeline binaries refused: stage={stage} key={Convert.ToHexString(key)} result={result}");
             }
         }
     }

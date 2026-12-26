@@ -101,6 +101,50 @@ public sealed class ReadyThreadDispatchTests
         harness.AssertQueueEmpty();
     }
 
+    [NativeX64Fact]
+    public void AWakeStartsTheThreadBeforeItReturns()
+    {
+        using var harness = new DispatchHarness();
+        var thread = harness.CreateBlockedThread(70, "wake-70");
+        harness.Start();
+        harness.WaitUntilParked();
+        lock (harness.Gate)
+        {
+            Assert.Equal(1, harness.Wake("wake-70"));
+            Assert.True(harness.HasRunner(thread));
+        }
+
+        harness.WaitUntilCompleted(thread);
+        harness.AssertCompleted(70);
+    }
+
+    [NativeX64Fact]
+    public void AThreadWokenWhileNothingDispatchesWaitsForTheDispatcher()
+    {
+        using var harness = new DispatchHarness();
+        var thread = harness.CreateBlockedThread(72, "wake-72");
+        Assert.Equal(1, harness.Wake("wake-72"));
+        Assert.Equal("Ready", harness.ReadState(thread));
+        Assert.False(harness.HasRunner(thread));
+        harness.Start();
+        harness.WaitUntilCompleted(thread);
+        harness.AssertCompleted(72);
+    }
+
+    [NativeX64Fact]
+    public void AThreadWokenWhileItsExecutorUnwindsStartsAfterTheRelease()
+    {
+        using var harness = new DispatchHarness();
+        var thread = harness.CreateBlockedThread(71, "wake-71", active: true);
+        Assert.Equal(1, harness.Wake("wake-71"));
+        Assert.Equal("Ready", harness.ReadState(thread));
+        Assert.True(harness.ReadActive(thread));
+        harness.Start();
+        harness.Release(thread);
+        harness.WaitUntilCompleted(thread);
+        harness.AssertCompleted(71);
+    }
+
     private sealed class DispatchHarness : IDisposable
     {
         private const BindingFlags PrivateInstance = BindingFlags.NonPublic | BindingFlags.Instance;
@@ -141,6 +185,27 @@ public sealed class ReadyThreadDispatchTests
             ThreadType.GetProperty("ExecutorActive")!.SetValue(thread, active);
             lock (_gate) _threads.Add(handle, thread);
             return thread;
+        }
+
+        internal object CreateBlockedThread(ulong handle, string wakeKey, bool active = false)
+        {
+            var thread = CreateThread(handle, active);
+            lock (_gate)
+            {
+                ThreadType.GetProperty("State")!.SetValue(thread, Enum.Parse(RunStateType, "Blocked"));
+                ThreadType.GetProperty("HasBlockedContinuation")!.SetValue(thread, true);
+                ThreadType.GetProperty("BlockWakeKey")!.SetValue(thread, wakeKey);
+            }
+            return thread;
+        }
+
+        internal int Wake(string wakeKey) => _backend.WakeBlockedThreads(wakeKey);
+
+        internal object Gate => _gate;
+
+        internal bool HasRunner(object thread)
+        {
+            lock (_gate) return ThreadType.GetProperty("ExecutionRunner")!.GetValue(thread) is not null;
         }
 
         internal void Enqueue(object thread)

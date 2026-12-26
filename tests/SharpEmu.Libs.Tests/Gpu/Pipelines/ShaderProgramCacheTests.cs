@@ -382,21 +382,20 @@ public sealed class ShaderProgramCacheTests : IDisposable
         Assert.Same(entry.Plan, entry.Plan);
     }
 
-    // A compute formatted load reads the bound format at run time: dispatches over other formats, or a null buffer,
-    // take the first compile.
+    // A compute program without compact device access keeps the bound format in its module: each format compiles once.
     [Fact]
-    public void FormattedLoadsOverOtherFormatsShareOneCompile()
+    public void FormattedLoadsCompileOncePerBoundFormat()
     {
         _guest.RegisterProgram(CodeA, HeaderA, PipelineTestGuest.FormatLoadProgram);
 
         var first = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint));
         var other = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Float));
-        var none = Compile(CodeA, [0, 0, 0, 1]);
+        var again = Compile(CodeA, PipelineTestGuest.BufferDescriptor(DataBase, 16, 4, Format32x4Uint));
 
-        Assert.Equal(first.Id, other.Id);
-        Assert.Equal(first.Id, none.Id);
-        Assert.Single(Assert.Single(_guest.Programs.Entries).Permutations);
-        Assert.Equal(1, _guest.Compiler.Compilations);
+        Assert.NotEqual(first.Id, other.Id);
+        Assert.Equal(first.Id, again.Id);
+        Assert.Equal(2, Assert.Single(_guest.Programs.Entries).Permutations.Count);
+        Assert.Equal(2, _guest.Compiler.Compilations);
     }
 
     [Theory]

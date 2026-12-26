@@ -129,6 +129,7 @@ public sealed class ComputeTickets : IDisposable
     private object? _scanOwner;
     private ulong _scanFrontier;
     private ulong _rescanAt;
+    private int _waitEpoch;
 
     public long Requested;
     public long Served;
@@ -184,6 +185,8 @@ public sealed class ComputeTickets : IDisposable
 
     public void EndDispatch() => _hasCurrent = false;
 
+    internal void NoteStreamWait() => Volatile.Write(ref _waitEpoch, _waitEpoch + 1);
+
     // Whether the interpreter scans ahead at this dispatch, and the last dispatch the previous scan already covered (the scan
     // skips dispatches up to it). Inside the range of the previous scan it scans again only from the dispatch that scan marked,
     // and never when that scan ended at a packet it cannot pass.
@@ -227,7 +230,14 @@ public sealed class ComputeTickets : IDisposable
     internal Action<ulong, ComputeStageRegisters, uint, uint, uint, uint>? RequestObserver { get; set; }
 
     // A dispatch the scan predicted: copied registers, then a worker rebinds it if a kept program matches.
-    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator)
+    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator) =>
+        Request(owner, address, compute, groupsX, groupsY, groupsZ, initiator, FindProgram(compute, initiator));
+
+    internal KeptComputeProgram? FindProgram(ComputeStageRegisters compute, uint initiator, bool gpuThreadCounts = false) =>
+        _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false, gpuThreadCounts);
+
+    internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator,
+        KeptComputeProgram? kept)
     {
         if (RequestObserver is { } observer)
         {
@@ -237,13 +247,7 @@ public sealed class ComputeTickets : IDisposable
             }
             observer(address, compute, groupsX, groupsY, groupsZ, initiator);
         }
-        if (_lead.Count >= MaxLead)
-        {
-            return;
-        }
-
-        var kept = _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false);
-        if (kept is null)
+        if (_lead.Count >= MaxLead || kept is null)
         {
             return;
         }
@@ -318,6 +322,11 @@ public sealed class ComputeTickets : IDisposable
             Interlocked.Increment(ref NotReady);
             Abandon(ticket);
             return null;
+        }
+
+        if (ticket.Reads.WaitEpoch != _waitEpoch)
+        {
+            ticket.Reads.StopTrackingPages();
         }
 
         if (ticket.Refused || !ShaderPipelineCache.TicketMatches(ticket, kept, compute, initiator, groupsX, groupsY, groupsZ) || !_validate(ticket.Reads))
@@ -395,6 +404,7 @@ public sealed class ComputeTickets : IDisposable
             return;
         }
 
+        ticket.Reads.TrackPages(Volatile.Read(ref _waitEpoch));
         _beginWorker(ticket.Reads);
         ticket.Reads.TrackCleanMisses = true;
         ShaderProgramCache.SpeculativeResolve = true;

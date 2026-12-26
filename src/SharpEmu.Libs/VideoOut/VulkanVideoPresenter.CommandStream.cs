@@ -490,46 +490,128 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            Span<byte> current = stackalloc byte[256];
-            var thread = _commandThread;
+            if (reads.TracksPages && TicketPagesHold(reads)) return true;
+            var uncleanPage = ulong.MaxValue;
             for (var index = 0; index < reads.Count; index++)
             {
-                var bytes = reads.Bytes(index, out var address);
-                var size = (ulong)bytes.Length;
-                // A queued fill or copy over the range, or a store, may have been queued after the ticket read and not run
-                // yet, so raw guest memory still matches: a fill refuses the ticket, and stores are read through the overlay,
-                // the view the serial rebind reads. The lock-free MayHavePending filters the locked pending-write query. A clean
-                // read is checked again with the command thread's clean test, which also refuses a page a GPU write may own and an
-                // image's GPU-modified bytes: the serial rebind would see that read refused and could take another branch.
-                // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued
-                // range, so ownership is tested again after the pending and queued states: a write that retires between the
-                // two ownership tests is refused as GPU-owned, and one a resolve worker marks before the pending test as pending.
-                if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
-                    (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
-                    (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
-                     pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
-                    (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))) ||
-                    _bufferCache.HasGpuDirtyBytes(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
+                if (OnCommandThread && !CompareCleanTicketPages(reads, ref index, ref uncleanPage)) return false;
+                if (index != reads.Count && !ValidateTicketRead(reads, index)) return false;
+            }
+
+            return true;
+        }
+
+        private bool TicketPagesHold(ResolveReadLog reads)
+        {
+            var pending = _translation.PendingWrites;
+            var hostWrites = _bufferCache.HostWrites;
+            foreach (ref readonly var read in reads.Pages)
+            {
+                var address = read.Page * CleanReadPageBytes;
+                if (read.Stamp != Gpu.Direct.GuestChangeStamps.OfPage(read.Page) || HasPendingMemoryPublication(address, CleanReadPageBytes) ||
+                    hostWrites.WrittenSince(address, CleanReadPageBytes, reads.HostWrites) ||
+                    (pending is not null && pending.MayHavePending(address, CleanReadPageBytes)) || _bufferCache.MayHaveGpuDirtyPages(address, CleanReadPageBytes) ||
+                    (read.Clean && IsGpuOwnedForCleanRead(address, CleanReadPageBytes)))
                 {
                     return false;
                 }
+            }
 
-                var rented = bytes.Length > current.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
-                try
+            return true;
+        }
+
+        private bool CompareCleanTicketPages(ResolveReadLog reads, ref int index, ref ulong uncleanPage)
+        {
+            if (index == reads.Count || _guestBacking is not { } backing || !backing.TryEnterBackingAliasAccess(out var lease)) return true;
+            try
+            {
+                var page = ulong.MaxValue;
+                byte* alias = null;
+                var imagesTested = false;
+                for (; index < reads.Count; index++)
                 {
-                    var now = rented is null ? current[..bytes.Length] : rented.AsSpan(0, bytes.Length);
-                    var read = thread is not null && thread.HasPendingStores(address, size)
-                        ? thread.ReadOverlay(address, now)
-                        : _guestMemory.TryRead(address, now);
-                    if (!read || !now.SequenceEqual(bytes))
+                    var bytes = reads.Bytes(index, out var address);
+                    if (alias == null || address - page >= CleanReadPageBytes || address - page + (ulong)bytes.Length > CleanReadPageBytes)
                     {
-                        return false;
+                        if (!TryGetCleanReadPage(address, (ulong)bytes.Length, out page, out _) || page == uncleanPage) return true;
+                        if (!TryGetCleanTicketPage(page, out alias))
+                        {
+                            uncleanPage = page;
+                            return true;
+                        }
+
+                        imagesTested = false;
                     }
+
+                    if (reads.IsClean(index) && !imagesTested)
+                    {
+                        if (_imageCache.HasGpuModifiedImageBytes(page, CleanReadPageBytes)) return true;
+                        imagesTested = true;
+                    }
+
+                    if (!new ReadOnlySpan<byte>(alias + (address - page), bytes.Length).SequenceEqual(bytes)) return false;
                 }
-                finally
+
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
+            }
+        }
+
+        private bool TryGetCleanTicketPage(ulong page, out byte* alias)
+        {
+            alias = null;
+            if (HasPendingMemoryPublication(page, CleanReadPageBytes)) return false;
+            if (!IsCleanReadPage(page, CleanReadPageBytes))
+            {
+                NoteCleanReadPage(page, CleanReadPageBytes);
+                if (!IsCleanReadPage(page, CleanReadPageBytes)) return false;
+            }
+
+            return TryGetAliasPointer(page, CleanReadPageBytes, out alias);
+        }
+
+        private bool ValidateTicketRead(ResolveReadLog reads, int index)
+        {
+            Span<byte> current = stackalloc byte[256];
+            var thread = _commandThread;
+            var bytes = reads.Bytes(index, out var address);
+            var size = (ulong)bytes.Length;
+            // A queued fill or copy over the range, or a store, may have been queued after the ticket read and not run
+            // yet, so raw guest memory still matches: a fill refuses the ticket, and stores are read through the overlay,
+            // the view the serial rebind reads. The lock-free MayHavePending filters the locked pending-write query. A clean
+            // read is checked again with the command thread's clean test, which also refuses a page a GPU write may own and an
+            // image's GPU-modified bytes: the serial rebind would see that read refused and could take another branch.
+            // The render thread makes a write GPU-owned before it releases the write's pending mark or retires its queued
+            // range, so ownership is tested again after the pending and queued states: a write that retires between the
+            // two ownership tests is refused as GPU-owned, and one a resolve worker marks before the pending test as pending.
+            if (HasPendingMemoryPublication(address, size) || _bufferCache.HasGpuDirtyBytes(address, size) ||
+                (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)) ||
+                (_translation.PendingWrites is { } pending && pending.MayHavePending(address, size) &&
+                 pending.HasPendingBetween(address, size, pending.Released, long.MaxValue)) ||
+                (thread is not null && (thread.HasShadowBefore(address, size, long.MaxValue) || thread.HasPendingRange(address, size))) ||
+                _bufferCache.HasGpuDirtyBytes(address, size) || (reads.IsClean(index) && IsGpuOwnedForCleanRead(address, size)))
+            {
+                return false;
+            }
+
+            var rented = bytes.Length > current.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
+            try
+            {
+                var now = rented is null ? current[..bytes.Length] : rented.AsSpan(0, bytes.Length);
+                var read = thread is not null && thread.HasPendingStores(address, size)
+                    ? thread.ReadOverlay(address, now)
+                    : _guestMemory.TryRead(address, now);
+                if (!read || !now.SequenceEqual(bytes))
                 {
-                    if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+                    return false;
                 }
+            }
+            finally
+            {
+                if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
             }
 
             return true;
@@ -540,12 +622,13 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ReadOnResolveWorker(ulong address, Span<byte> destination)
         {
             var size = (ulong)destination.Length;
+            var worker = _resolveWorker!;
+            worker.Reads.BeginRead(address, destination.Length);
             if (HasPendingMemoryPublication(address, size))
             {
                 throw new SerialResolveRequiredException("pending publication read");
             }
 
-            var worker = _resolveWorker!;
             if (IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
             {
                 worker.Reads.Add(address, destination);
@@ -693,6 +776,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (yieldForPresentation)
                 {
+                    if (_queuedPresent is { Completed: true, NeedsAttention: true }) break;
                     lock (_gate)
                     {
                         if (HasReadyPresentationLocked()) break;
@@ -2009,6 +2093,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // True when a guest frame can be shown now; the wait loop wakes for it.
         private bool HasReadyPresentationLocked()
         {
+            if (PresentOutstanding)
+            {
+                return false;
+            }
+
             if (_pendingGuestImagePresentations.Count > 0)
             {
                 var pending = _pendingGuestImagePresentations.Peek();

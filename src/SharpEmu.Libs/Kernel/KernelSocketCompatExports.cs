@@ -1209,6 +1209,12 @@ internal static class KernelSocketCompatExports
         return true;
     }
 
+    internal static bool TryRouteOutbound(ref IPAddress ipAddress)
+    {
+        var redirectApplied = TryApplyNetRedirect(ref ipAddress);
+        return IsGuestSocketOutboundAllowed(ipAddress, redirectApplied);
+    }
+
     private static bool IsNetRedirectConfigured()
     {
         var redirect = Environment.GetEnvironmentVariable("SHARPEMU_NET_REDIRECT");

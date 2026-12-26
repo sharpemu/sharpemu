@@ -236,21 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _frameTimelines[frameSlot] = _submitTimeline;
             _frameInFlight[frameSlot] = true;
 
-            var swapchain = _swapchain;
-            var presentInfo = new PresentInfoKHR
-            {
-                SType = StructureType.PresentInfoKhr,
-                WaitSemaphoreCount = 1,
-                PWaitSemaphores = &renderFinished,
-                SwapchainCount = 1,
-                PSwapchains = &swapchain,
-                PImageIndices = &imageIndex,
-            };
-            Result presentResult;
-            lock (_queueGate)
-            {
-                presentResult = QueuePresentThroughHooks(&presentInfo);
-            }
+            var presentResult = ShowSwapchainImage(_swapchain, imageIndex, renderFinished);
 
             _imageInitialized[imageIndex] = true;
             _currentFrameSlot = (frameSlot + 1) % MaxFramesInFlight;

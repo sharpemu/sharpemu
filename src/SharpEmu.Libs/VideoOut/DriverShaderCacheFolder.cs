@@ -26,6 +26,7 @@ internal static class DriverShaderCacheFolder
     // with a smaller limit; a size already set is kept. It is a cap, not a reservation.
     internal const string SizeVariable = "__GL_SHADER_DISK_CACHE_SIZE";
     internal const long FolderBytes = 10L << 30;
+    private static int _defaultFolderReported;
 
     // The folder to give the driver: null when the switch is off or a path is already set.
     internal static string? Resolve(string? mode, string? configuredPath, string pipelineCachePath) =>
@@ -65,8 +66,12 @@ internal static class DriverShaderCacheFolder
             var files = new DirectoryInfo(folder).GetFiles("*", SearchOption.AllDirectories);
             if (UsesDriverDefault(mode, usedBefore, files.Length))
             {
-                Console.Error.WriteLine($"[LOADER][WARN] Driver shader cache: the driver stored nothing in {folder} in earlier sessions, " +
-                    "so its own default cache folder is used.");
+                if (Interlocked.Exchange(ref _defaultFolderReported, 1) == 0)
+                {
+                    Console.Error.WriteLine($"[LOADER][INFO] Driver shader cache: the driver stored nothing in {folder} in earlier sessions, " +
+                        "so its own default cache folder is used.");
+                }
+
                 return null;
             }
 

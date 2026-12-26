@@ -178,9 +178,10 @@ internal static class ResourceTestProgram
     // The helpers plan scalar data reads into the host-flattened table unless a test asks for device reads, whatever the
     // process default (ScalarDataReadPolicy).
     public static ShaderResourcePlan Extract(Gen5ShaderProgram program, uint userDataBase = 0, uint userDataCount = 64, ShaderStage stage = ShaderStage.Compute,
-        uint waveSize = 64, bool bindlessNullDescriptors = false, bool bindlessHeap = false) =>
+        uint waveSize = 64, bool bindlessNullDescriptors = false, bool bindlessHeap = false, bool? runtimeBufferFormats = null) =>
         ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount, waveSize: waveSize,
-            bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, scalarDataOnDevice: false);
+            bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, scalarDataOnDevice: false,
+            runtimeBufferFormats: runtimeBufferFormats);
 
     // The plan, its default specialization applied, and the layout of one program.
     public static (ShaderResourcePlan Plan, SpecializedResourceInfo Resources, BindingLayout Layout) Prepare(

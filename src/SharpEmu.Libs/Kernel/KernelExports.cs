@@ -360,8 +360,12 @@ public static class KernelExports
         if (GuestThreadExecution.Scheduler is { } scheduler &&
             !scheduler.TryJoinThread(ctx, threadId, out returnValue, out var error))
         {
-            Console.Error.WriteLine(
-                $"[LOADER][ERROR] pthread_join: thread=0x{threadId:X16}: {error}");
+            if (!HostSessionControl.IsShutdownRequested)
+            {
+                Console.Error.WriteLine(
+                    $"[LOADER][ERROR] pthread_join: thread=0x{threadId:X16}: {error}");
+            }
+
             var result = string.Equals(
                 error,
                 "thread cannot join itself",

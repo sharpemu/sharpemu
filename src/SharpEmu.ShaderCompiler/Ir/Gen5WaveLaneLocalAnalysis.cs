@@ -5,6 +5,8 @@ using System.Numerics;
 
 namespace SharpEmu.ShaderCompiler.Ir;
 
+public sealed record Gen5CooperativeHalvesPlan(IReadOnlySet<uint> WaveReads, IReadOnlySet<uint> WaveBranches);
+
 public static class Gen5WaveLaneLocalAnalysis
 {
     private const int VccLo = 106;
@@ -50,6 +52,13 @@ public static class Gen5WaveLaneLocalAnalysis
         Scc,
         VccZ,
         ExecZ,
+    }
+
+    private enum Cooperation : byte
+    {
+        None,
+        Read,
+        Branch,
     }
 
     private enum Condition : byte
@@ -258,8 +267,30 @@ public static class Gen5WaveLaneLocalAnalysis
         IsLaneLocal(program, sharedFlatPcs, 0, out reason);
 
     // Only a single fully launched wave may claim its declared LDS. A second wave reuses the same lane numbers.
-    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, uint singleWaveLdsDwords, out string reason)
+    public static bool IsLaneLocal(Gen5ShaderProgram program, IReadOnlySet<uint> sharedFlatPcs, uint singleWaveLdsDwords, out string reason) =>
+        Prove(program, sharedFlatPcs, singleWaveLdsDwords, cooperative: false, launchesEveryLane: true, out _, out reason);
+
+    public static bool CanCooperate(
+        Gen5ShaderProgram program,
+        IReadOnlySet<uint> sharedFlatPcs,
+        uint singleWaveLdsDwords,
+        bool launchesEveryLane,
+        out Gen5CooperativeHalvesPlan plan,
+        out string reason) =>
+        Prove(program, sharedFlatPcs, singleWaveLdsDwords, cooperative: true, launchesEveryLane, out plan, out reason);
+
+    private static readonly Gen5CooperativeHalvesPlan NoCooperation = new(new HashSet<uint>(), new HashSet<uint>());
+
+    private static bool Prove(
+        Gen5ShaderProgram program,
+        IReadOnlySet<uint> sharedFlatPcs,
+        uint singleWaveLdsDwords,
+        bool cooperative,
+        bool launchesEveryLane,
+        out Gen5CooperativeHalvesPlan plan,
+        out string reason)
     {
+        plan = NoCooperation;
         var instructions = program.Instructions;
         if (instructions.Count == 0)
         {
@@ -281,7 +312,18 @@ public static class Gen5WaveLaneLocalAnalysis
 
         var privateSpills = singleWaveLdsDwords >= 64 && sharedFlatPcs.Count == 0 &&
             HasPrivateSpills(instructions, ops, blocks, singleWaveLdsDwords);
-        return new Analysis(ops, blocks, privateSpills).Run(out reason);
+        var analysis = new Analysis(ops, blocks, privateSpills, cooperative, launchesEveryLane);
+        if (!analysis.Run(out reason))
+        {
+            return false;
+        }
+
+        if (cooperative)
+        {
+            plan = analysis.Plan();
+        }
+
+        return true;
     }
 
     private static bool HasPrivateSpills(IReadOnlyList<Gen5ShaderInstruction> instructions, Op[] ops, Block[] blocks, uint ldsDwords)
@@ -1054,8 +1096,13 @@ public static class Gen5WaveLaneLocalAnalysis
         return defs;
     }
 
-    private sealed class Analysis(Op[] ops, Block[] blocks, bool privateSpills)
+    private sealed class Analysis(Op[] ops, Block[] blocks, bool privateSpills, bool cooperative, bool launchesEveryLane)
     {
+        private const int MaxRounds = 256;
+
+        private readonly bool[] _waveReads = new bool[ops.Length];
+        private readonly bool[] _waveBranches = new bool[blocks.Length];
+        private bool _grew;
         private readonly Op[] _ops = ops;
         private readonly Block[] _blocks = blocks;
         private readonly List<Loop> _loops = [];
@@ -1068,12 +1115,61 @@ public static class Gen5WaveLaneLocalAnalysis
                 return false;
             }
 
+            for (var round = 0; round < MaxRounds; round++)
+            {
+                _grew = false;
+                if (!RunRound(out reason))
+                {
+                    return false;
+                }
+
+                if (!_grew)
+                {
+                    return true;
+                }
+            }
+
+            reason = "analysis did not converge";
+            return false;
+        }
+
+        public Gen5CooperativeHalvesPlan Plan()
+        {
+            var reads = new HashSet<uint>();
+            for (var index = 0; index < _waveReads.Length; index++)
+            {
+                if (_waveReads[index])
+                {
+                    reads.Add(_ops[index].Pc);
+                }
+            }
+
+            var branches = new HashSet<uint>();
+            for (var block = 0; block < _waveBranches.Length; block++)
+            {
+                if (_waveBranches[block])
+                {
+                    branches.Add(_ops[_blocks[block].End - 1].Pc);
+                }
+            }
+
+            return new Gen5CooperativeHalvesPlan(reads, branches);
+        }
+
+        private void Cooperate(ref bool shared)
+        {
+            _grew |= !shared;
+            shared = true;
+        }
+
+        private bool RunRound(out string reason)
+        {
             var count = _blocks.Length;
             var input = new State[count];
             var reached = new bool[count];
             var queued = new bool[count];
             input[0].Mask = Bit(ExecLo) | Bit(ExecHi);
-            input[0].Active = true;
+            input[0].Active = launchesEveryLane;
             reached[0] = true;
             queued[0] = true;
             var work = new Queue<int>();
@@ -1095,7 +1191,7 @@ public static class Gen5WaveLaneLocalAnalysis
 
                 foreach (var successor in _blocks[block].Successors)
                 {
-                    var edge = OnEdge(_blocks[block], successor, state);
+                    var edge = _waveBranches[block] ? state : OnEdge(_blocks[block], successor, state);
                     if (reached[successor])
                     {
                         var merged = input[successor];
@@ -1129,10 +1225,19 @@ public static class Gen5WaveLaneLocalAnalysis
                 var state = input[block];
                 for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
                 {
-                    if (Check(block, index, state) is { } refused)
+                    if (Check(block, index, state, out var cooperation) is { } refused)
                     {
                         reason = $"{refused} (0x{_ops[index].Pc:X})";
                         return false;
+                    }
+
+                    if (cooperation == Cooperation.Read)
+                    {
+                        Cooperate(ref _waveReads[index]);
+                    }
+                    else if (cooperation == Cooperation.Branch)
+                    {
+                        Cooperate(ref _waveBranches[block]);
                     }
 
                     Transfer(_ops[index], ref state);
@@ -1621,9 +1726,33 @@ public static class Gen5WaveLaneLocalAnalysis
             return state;
         }
 
-        private string? Check(int block, int index, in State state)
+        private string? Check(int block, int index, in State state, out Cooperation cooperation)
         {
+            cooperation = Cooperation.None;
             var op = _ops[index];
+            if (cooperative && op.Opcode == "SBarrier")
+            {
+                return null;
+            }
+
+            if (cooperative && op.Opcode == "VReadlaneB32")
+            {
+                var lane = op.Source(1);
+                if (op.LaneFetch ||
+                    lane.Kind is not (Kind.Zero or Kind.AllOnes or Kind.Constant) && (lane.ScalarIndex < 0 || IsMask(op, 1, state)))
+                {
+                    return "V_READLANE of a lane from a lane mask";
+                }
+
+                if (op.Source(0).Kind != Kind.Vector)
+                {
+                    return "V_READLANE";
+                }
+
+                cooperation = Cooperation.Read;
+                return null;
+            }
+
             if (op.Refused is { } refused)
             {
                 return refused;
@@ -1704,7 +1833,12 @@ public static class Gen5WaveLaneLocalAnalysis
                     if (op.Opcode is "SCbranchVccz" or "SCbranchVccnz" &&
                         (!PairFacts(VccLo, state).Covers || !Test(state.Lanes, VccLo) || !Test(state.Lanes, VccHi)))
                     {
-                        return "a branch on VCC without EXEC's lanes";
+                        if (!cooperative || !Test(state.Lanes, VccLo) || !Test(state.Lanes, VccHi))
+                        {
+                            return "a branch on VCC without EXEC's lanes";
+                        }
+
+                        cooperation = Cooperation.Branch;
                     }
 
                     break;
@@ -1745,7 +1879,12 @@ public static class Gen5WaveLaneLocalAnalysis
                     {
                         if (!state.Active)
                         {
-                            return "V_READFIRSTLANE where a half may have no active lane";
+                            if (!cooperative)
+                            {
+                                return "V_READFIRSTLANE where a half may have no active lane";
+                            }
+
+                            cooperation = Cooperation.Read;
                         }
 
                         var source = op.Source(0);
@@ -1754,7 +1893,12 @@ public static class Gen5WaveLaneLocalAnalysis
                             : op.Sources.Length == 0 || !IsMask(op, 0, state);
                         if (!uniform && !Waterfall(block, index))
                         {
-                            return "V_READFIRSTLANE of a lane value outside a waterfall loop";
+                            if (!cooperative)
+                            {
+                                return "V_READFIRSTLANE of a lane value outside a waterfall loop";
+                            }
+
+                            cooperation = Cooperation.Read;
                         }
                     }
 
@@ -1846,7 +1990,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 var latch = _blocks[loop.Latch];
                 if (latch.End > latch.Start && _ops[latch.End - 1].Opcode == "SCbranchExecnz")
                 {
-                    return true;
+                    return !_waveBranches[loop.Latch];
                 }
             }
 
@@ -2114,6 +2258,45 @@ public static class Gen5WaveLaneLocalAnalysis
             return true;
         }
 
+        private bool PassesWaveOperation(int first, int second, int merge)
+        {
+            var seen = new bool[_blocks.Length];
+            var work = new Stack<int>();
+            void Visit(int block)
+            {
+                if (block != merge && !seen[block])
+                {
+                    seen[block] = true;
+                    work.Push(block);
+                }
+            }
+
+            Visit(first);
+            Visit(second);
+            while (work.TryPop(out var block))
+            {
+                if (_waveBranches[block])
+                {
+                    return true;
+                }
+
+                for (var index = _blocks[block].Start; index < _blocks[block].End; index++)
+                {
+                    if (_waveReads[index] || _ops[index].Opcode == "SBarrier")
+                    {
+                        return true;
+                    }
+                }
+
+                foreach (var successor in _blocks[block].Successors)
+                {
+                    Visit(successor);
+                }
+            }
+
+            return false;
+        }
+
         private bool WaveBranches(State[] output, bool[] reached, out string reason)
         {
             var count = _blocks.Length;
@@ -2198,7 +2381,8 @@ public static class Gen5WaveLaneLocalAnalysis
             for (var block = 0; block < count; block++)
             {
                 var current = _blocks[block];
-                if (!reached[block] || current.Condition == Condition.None || current.TrueBlock == current.FalseBlock)
+                if (!reached[block] || current.Condition == Condition.None || current.TrueBlock == current.FalseBlock ||
+                    _waveBranches[block])
                 {
                     continue;
                 }
@@ -2273,14 +2457,32 @@ public static class Gen5WaveLaneLocalAnalysis
                     }
                 }
 
+                if (cooperative && PassesWaveOperation(halfWay, waveWay, merge))
+                {
+                    Cooperate(ref _waveBranches[block]);
+                    continue;
+                }
+
                 if (!Ways(halfWay, merge, entry, half, out var halfReason))
                 {
+                    if (cooperative)
+                    {
+                        Cooperate(ref _waveBranches[block]);
+                        continue;
+                    }
+
                     reason = halfReason!;
                     return false;
                 }
 
                 if (!Ways(waveWay, merge, entry, wave, out var waveReason))
                 {
+                    if (cooperative)
+                    {
+                        Cooperate(ref _waveBranches[block]);
+                        continue;
+                    }
+
                     reason = waveReason!;
                     return false;
                 }
@@ -2301,6 +2503,12 @@ public static class Gen5WaveLaneLocalAnalysis
 
                 if (escaping.Count != 0)
                 {
+                    if (cooperative)
+                    {
+                        Cooperate(ref _waveBranches[block]);
+                        continue;
+                    }
+
                     reason = $"scalar state escapes a lane-mask branch (0x{_ops[current.End - 1].Pc:X}: {string.Join(' ', escaping)})";
                     return false;
                 }

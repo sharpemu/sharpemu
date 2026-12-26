@@ -2817,6 +2817,26 @@ public static partial class ResourceMaterializer
         return IndexSampledTables(plan, canonical, null);
     }
 
+    public static bool RecordsRetiredRuntimeFormat(ShaderResourcePlan plan, ResourceSpecialization specialization)
+    {
+        if (plan.Stage != ShaderStage.Compute)
+        {
+            return false;
+        }
+
+        var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
+        for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, specialization.Buffers.Count); index++)
+        {
+            if (plan.Info.Buffers[index] is { Formatted: true, Written: false, FormatSlot: < 0 } &&
+                specialization.Buffers[index] == unformatted)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     private static bool SeparatesSamplers(ShaderResourcePlan plan) =>
         plan.Stage != ShaderStage.Compute || plan.SharesTranslation;
 

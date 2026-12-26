@@ -4,6 +4,7 @@
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -116,11 +117,54 @@ public sealed unsafe class DirectDescriptorsTests
     [Fact]
     public void AStateThatKeepsFailingItsConversionsIsRefused()
     {
-        var state = new DirectState(default, false, false, false);
+        var state = new DirectState(default, false);
         for (var index = 0; index < 100_000; index++) state.NoteConversion(index % 5 != 0);
         Assert.Equal(DirectState.Unknown, state.Phase);
         for (var index = 0; index < 2000; index++) state.NoteConversion(false);
         Assert.Equal(DirectState.Refused, state.Phase);
+    }
+
+    [Fact]
+    public void TheWrittenRegistersOfAStageThatDeclaresNoneSeparateItsDraws()
+    {
+        var shader = new ShaderProgramRegisters();
+        Assert.Equal(0ul, DirectDigest.UndeclaredUserData(shader));
+        shader.Vertex.GeometryUserScalars.SetRange(0, [1, 2], default);
+        shader.Pixel.UserScalars.SetRange(0, [1, 2, 3, 4], default);
+        Assert.Equal((2ul << 32) | 4, DirectDigest.UndeclaredUserData(shader));
+        shader.Vertex.GeometryResource2 = GeometryResource2.Decode(2u << 1);
+        Assert.Equal(4ul, DirectDigest.UndeclaredUserData(shader));
+        shader.Pixel.Resource2 = PixelResource2.Decode(4u << 1);
+        Assert.Equal(0ul, DirectDigest.UndeclaredUserData(shader));
+    }
+
+    [Fact]
+    public void AProgramThatReadsMoreUserDataThanItsStateKeepsIsNoTemplate()
+    {
+        var state = new DirectState(default, false);
+        state.Learn(RecordOf());
+        Assert.Null(state.Refusal);
+        fixed (uint* words = _words)
+        {
+            Assert.Null(DirectDraws.Mismatch(state, words, RecordOf()));
+            Assert.Equal("vertex_shape", DirectDraws.Mismatch(state, words, RecordOf(0)));
+        }
+    }
+
+    private static ResolvedDraw RecordOf(params uint[] registers)
+    {
+        var program = new ShaderProgramInfo
+        {
+            Plan = ShaderResourcePlan.Extract(Program(EndProgram(0)), ShaderStage.Vertex, Hash, 0, 16),
+            Hash = Hash,
+            Bindings = new BindingLayout { UserDataRegisters = registers },
+        };
+        var stage = new ShaderStageResources(program, new ResourceSnapshot { UserData = new uint[registers.Length] });
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        record.State.ColorCount = 1;
+        record.State.PixelActive = false;
+        record.State.Programs = new GraphicsPrograms(new VertexInputInfo { Stage = stage }, new PixelInputInfo()) { Available = true };
+        return record;
     }
 
     private bool TryConvert(out DirectKey key)

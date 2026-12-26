@@ -330,7 +330,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 () =>
                 {
                     Console.Error.WriteLine(
-                        $"[LOADER][WARN] Vulkan VideoOut window closing; " +
+                        $"[LOADER][{(_deviceLost ? "WARN" : "INFO")}] Vulkan VideoOut window closing; " +
                         $"requested={Volatile.Read(ref _presenterCloseRequested)} " +
                         $"deviceLost={_deviceLost}");
                     VideoOutExports.NotifyPresentationWindowClosed();

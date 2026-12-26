@@ -1597,8 +1597,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public ulong Mapping;
         public ulong FullMapping;
         public ulong NotedTick;
-        public ulong AppliedTick;
-        public GuestSpan[]? TouchSpans;
+        public readonly List<GuestSpan> TouchSpans = [];
         public bool TouchPending;
         public bool Swept;
         public long Epoch = -1;
@@ -1613,8 +1612,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Mapping = mapping;
             FullMapping = fullMapping;
             NotedTick = 0;
-            AppliedTick = 0;
-            TouchSpans = null;
+            TouchSpans.Clear();
             TouchPending = false;
             Swept = false;
             Epoch = -1;
@@ -1634,7 +1632,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (!_bdaFull.InUse || _bdaFull.Mapping != mapping)
         {
-            ApplyTouches(_bdaFull);
+            DeferTouches(_bdaFull);
             _bdaFull.Reset(mapping, mapping);
         }
 
@@ -1653,7 +1651,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var fresh = _bdaWindowStates[_bdaWindowNext];
         _bdaWindowNext = (_bdaWindowNext + 1) % BdaWindowStateCount;
-        ApplyTouches(fresh);
+        DeferTouches(fresh);
         fresh.Reset(mapping, fullMapping);
         return fresh;
     }
@@ -2067,28 +2065,68 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void TouchDeviceAddressBuffers(IReadOnlyList<GuestSpan> spans, BdaSweepState state)
     {
-        state.TouchSpans ??= [.. spans];
+        if (state.TouchSpans.Count == 0)
+        {
+            state.TouchSpans.AddRange(spans);
+        }
+
         state.NotedTick = _retirementPolicy.CurrentTick;
         state.TouchPending = true;
     }
 
-    private void ApplyDeviceAddressTouches(ulong latestAppliedTick = ulong.MaxValue)
+    private void ApplyDeviceAddressTouches()
     {
-        ApplyTouches(_bdaFull, latestAppliedTick);
-        foreach (var state in _bdaWindowStates) ApplyTouches(state, latestAppliedTick);
+        ApplyTouches(_bdaFull);
+        foreach (var state in _bdaWindowStates) ApplyTouches(state);
+        ApplyReplacedTouches();
     }
 
-    private void ApplyTouches(BdaSweepState state, ulong latestAppliedTick = ulong.MaxValue)
+    private const ulong ReplacedTouchTicks = 64;
+    private readonly PendingRangeTouches _replacedTouches = new();
+    private Func<ulong, ulong, ulong, ulong>? _findPendingTouch;
+
+    private void ApplyReplacedTouches()
     {
-        if (!state.TouchPending || state.AppliedTick > latestAppliedTick) return;
+        if (_replacedTouches.IsEmpty) return;
+        MarkTouched(_replacedTouches.Spans, _replacedTouches.Tick);
+        _replacedTouches.Clear();
+    }
+
+    private void DeferTouches(BdaSweepState state)
+    {
+        if (!state.TouchPending) return;
         state.TouchPending = false;
-        state.AppliedTick = state.NotedTick;
+        if (state.NotedTick >= _replacedTouches.FirstTick + ReplacedTouchTicks) ApplyReplacedTouches();
+        _replacedTouches.Add(CollectionsMarshal.AsSpan(state.TouchSpans), state.NotedTick);
+    }
+
+    private void ApplyTouches(BdaSweepState state)
+    {
+        if (!state.TouchPending) return;
+        state.TouchPending = false;
+        MarkTouched(CollectionsMarshal.AsSpan(state.TouchSpans), state.NotedTick);
+    }
+
+    private ulong FindPendingTouch(ulong address, ulong size, ulong latestTick)
+    {
+        var newest = NewerTouch(_bdaFull, address, size, latestTick);
+        foreach (var state in _bdaWindowStates) newest = NewerTouch(state, address, size, newest);
+        return _replacedTouches.Tick > newest && PendingRangeTouches.Overlaps(_replacedTouches.Spans, address, size)
+            ? _replacedTouches.Tick : newest;
+    }
+
+    private static ulong NewerTouch(BdaSweepState state, ulong address, ulong size, ulong newest) =>
+        state.TouchPending && state.NotedTick > newest &&
+        PendingRangeTouches.Overlaps(CollectionsMarshal.AsSpan(state.TouchSpans), address, size) ? state.NotedTick : newest;
+
+    private void MarkTouched(ReadOnlySpan<GuestSpan> spans, ulong tick)
+    {
         if (_device.Residency is not null)
         {
-            foreach (var span in state.TouchSpans!) TouchResidencyInRange(span.Address, span.Size);
+            foreach (var span in spans) TouchResidencyInRange(span.Address, span.Size);
         }
 
-        _registry.MarkRangesUsed(state.TouchSpans!, state.NotedTick);
+        _registry.MarkRangesUsed(spans, tick);
         Interlocked.Increment(ref BdaTouches);
     }
 
@@ -2359,15 +2397,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return;
         }
 
+        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
+            return;
+
+        _registry.RefreshRetirementCandidates(retirement.LatestEligibleTick, _findPendingTouch ??= FindPendingTouch);
+        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
+            return;
+
         var dirtyBuffers = new List<ResourceSlotIdentifier>();
         var copies = new List<DownloadPiece>();
-        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
-            return;
-
-        ApplyDeviceAddressTouches(retirement.LatestEligibleTick);
-        if (!_registry.HasRetirementCandidate(retirement.LatestEligibleTick))
-            return;
-
         var retireCount = 0;
         _registry.VisitRetirementCandidates(retirement.LatestEligibleTick, bufferIdentifier =>
         {
@@ -2558,7 +2596,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             for (var attempt = 0; ; attempt++)
             {
                 var allowPending = attempt < MaxAsyncReadbackAttempts;
-                var markHot = attempt == 0 && slotWaits == 0 && !isWrite;
+                var markHot = attempt == 0 && slotWaits == 0;
                 var waitForSlot = slotWaits < MaxReadbackSlotWaits;
                 PendingDownload? pending = null;
                 var slotsBusy = false;
@@ -3206,7 +3244,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var buffer = _registry.GetBuffer(FindBuffer(guestAddress, size));
         var copies = CollectReadbackWindow(buffer, guestAddress, size, out var windowBegin, out var windowEnd);
 
-        if (!isWrite && allowPending && TakeEagerReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload) is { } eager)
+        if (allowPending && TakeEagerReadback(guestAddress, size, source == GuestMemoryProfile.ReadbackSource.StoreDownload) is { } eager)
         {
             return eager with { GuestAddress = guestAddress, Size = size, IsWrite = isWrite, Source = source };
         }

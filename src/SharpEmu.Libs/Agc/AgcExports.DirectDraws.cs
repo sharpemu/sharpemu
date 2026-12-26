@@ -142,6 +142,7 @@ public static partial class AgcExports
             private bool _hasContext;
             private DirectState? _last;
             private ulong _lastClass;
+            private ulong _lastUserData;
 
             internal DirectDrawProducer(CommandStreamTranslation owner)
             {
@@ -219,18 +220,19 @@ public static partial class AgcExports
                     changed |= replaced;
                 }
 
-                if (!changed && _lastClass == drawClass && _last is { } last) return last;
+                var userData = DirectDigest.UndeclaredUserData(banks.Shader);
+                if (!changed && _lastClass == drawClass && _lastUserData == userData && _last is { } last) return last;
                 var digest = new DirectDigest(_contextKey);
                 digest.Add(_programKey.Low, _programKey.High);
                 digest.Add(_userKey.Low, _userKey.High);
-                digest.Add(drawClass, 0);
+                digest.Add(drawClass, userData);
                 if (_programs is not null) digest.Add(_programs.VertexHash, _programs.PixelHash);
                 var key = digest.Key;
                 if (_states.Count >= MaximumStates) _states.Clear();
                 ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, key, out var known);
                 if (!known)
                 {
-                    state = new DirectState(key, (drawClass & (1ul << 26)) != 0, banks.Shader.Vertex.GeometryResource2.UserScalarCount == 0, banks.Shader.Pixel.Resource2.UserScalarCount == 0)
+                    state = new DirectState(key, (drawClass & (1ul << 26)) != 0)
                     {
                         VertexProgram = _programs?.VertexHash ?? 0,
                         PixelProgram = _programs?.PixelHash ?? 0,
@@ -238,6 +240,7 @@ public static partial class AgcExports
                 }
 
                 _lastClass = drawClass;
+                _lastUserData = userData;
                 return _last = state!;
             }
 
