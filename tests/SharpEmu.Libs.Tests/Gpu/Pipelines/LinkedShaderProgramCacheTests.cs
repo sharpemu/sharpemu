@@ -76,6 +76,7 @@ public sealed class LinkedShaderProgramCacheTests
         WriteRecord(guest, 0x4000);
         Assert.Equal(first, Compile(guest, source, out var movedStage));
         Assert.Equal([0x4000ul], movedStage.CallArguments!);
+        Assert.True(ResourceMaterializer.RevalidateFast(movedStage.Resources));
         Assert.Equal(0x4000u, movedStage.Resources.UserData[(int)(ScalarValueGraph.CallArgumentRegisterBase - movedStage.Program!.UserDataBase)]);
         guest.WriteWords(FunctionAddress, 0xBF800001, 0xBE80200E);
         Assert.NotEqual(first, Compile(guest, source));

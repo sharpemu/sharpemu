@@ -1224,10 +1224,13 @@ internal sealed partial class ShaderProgramCache
                         throw new InvalidOperationException("The linked plan reads a different number of call arguments than the tables hold.");
                     var linkedInputs = materializedPlan.Graph.CallArgumentRegisters != 0
                         ? inputs.WithCallArguments(source.UserDataBase, library.Arguments) : inputs;
-                    // A linked plan holds every record's resources; the cache revalidates their reads instead of walking them again.
-                    var linkedMaterialized = Materializations is { } linkedMaterializations && captureIndirectImageFailure is null
-                        ? linkedMaterializations.Materialize(materializedPlan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _)
-                        : ResourceMaterializer.Materialize(materializedPlan, linkedInputs, ref snapshot, ref specialization);
+                    bool linkedMaterialized;
+                    if (captureIndirectImageFailure is null && ResourceMaterializer.CanMaterializeFast(materializedPlan))
+                        linkedMaterialized = ResourceMaterializer.MaterializeFast(materializedPlan, linkedInputs, ref snapshot, ref specialization, out _);
+                    else if (captureIndirectImageFailure is null && Materializations is { } cache)
+                        linkedMaterialized = cache.Materialize(materializedPlan, linkedInputs, _readResidentGuestBytes, ref snapshot, ref specialization, out _);
+                    else
+                        linkedMaterialized = ResourceMaterializer.Materialize(materializedPlan, linkedInputs, ref snapshot, ref specialization);
                     if (!linkedMaterialized && _host.ResolvesAhead)
                         throw new GpuCommands.SerialResolveRequiredException("linked resource table unavailable on worker");
                     if (!linkedMaterialized && !ResourceMaterializer.Materialize(materializedPlan,
