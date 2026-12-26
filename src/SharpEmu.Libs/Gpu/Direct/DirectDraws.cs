@@ -52,7 +52,7 @@ internal sealed class DirectStage(DirectTable table, ShaderStageResources source
     }
 }
 
-internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndeclared, bool pixelUndeclared)
+internal sealed class DirectState(DirectKey key, bool indirect)
 {
     internal const int Unknown = 0;
     internal const int Ready = 1;
@@ -117,13 +117,13 @@ internal sealed class DirectState(DirectKey key, bool indirect, bool vertexUndec
         DirectTable? pixel = null;
         if (state.PixelActive && DirectDraws.TableOf(state.Programs.PixelInput.Stage, out pixel) is { } pixelRefusal) return "pixel_" + pixelRefusal;
         var words = DirectDraws.UserDataWordsOf(state.Programs.VertexInput.Stage, vertex!);
-        if (words > state.Programs.VertexInput.Stage.Resources.UserData.Length || (words != 0 && vertexUndeclared)) return "vertex_user_data";
+        if (words > state.Programs.VertexInput.Stage.Resources.UserData.Length) return "vertex_user_data";
         Vertex = new DirectStage(vertex!, state.Programs.VertexInput.Stage, words, 0);
         WordCount = Vertex.EndOffset;
         if (pixel is not null)
         {
             words = DirectDraws.UserDataWordsOf(state.Programs.PixelInput.Stage, pixel);
-            if (words > state.Programs.PixelInput.Stage.Resources.UserData.Length || (words != 0 && pixelUndeclared)) return "pixel_user_data";
+            if (words > state.Programs.PixelInput.Stage.Resources.UserData.Length) return "pixel_user_data";
             Pixel = new DirectStage(pixel, state.Programs.PixelInput.Stage, words, WordCount);
             WordCount = Pixel.EndOffset;
         }
@@ -401,7 +401,7 @@ internal static unsafe class DirectDraws
         words += stage.WordOffset;
         if (expected.ShaderBase != stage.ShaderBase || resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount ||
             resources.Samplers.Length != table.SamplerCount || resources.FlattenedResourceTable.Length != table.TableWords ||
-            resources.UserData.Length < stage.UserDataWords) return "shape";
+            resources.UserData.Length < stage.UserDataWords || UserDataWordsOf(expected, table) > stage.UserDataWords) return "shape";
         if (!resources.UserData.AsSpan(0, stage.UserDataWords).SequenceEqual(new ReadOnlySpan<uint>(words + table.WordCount, stage.UserDataWords))) return "user_data";
         if (!resources.FlattenedResourceTable.AsSpan().SequenceEqual(new ReadOnlySpan<uint>(words + table.DescriptorWords, table.TableWords))) return "flattened";
         var offsets = table.SourceOffsets;

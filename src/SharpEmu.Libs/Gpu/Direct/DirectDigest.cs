@@ -206,6 +206,13 @@ internal unsafe ref struct DirectDigest
         return Finish(bytes, at);
     }
 
+    internal static ulong UndeclaredUserData(ShaderProgramRegisters shader)
+    {
+        var vertex = shader.Vertex.GeometryResource2.UserScalarCount == 0 ? shader.Vertex.GeometryUserScalars.Count : 0;
+        var pixel = shader.Pixel.Resource2.UserScalarCount == 0 ? shader.Pixel.UserScalars.Count : 0;
+        return (ulong)vertex << 32 | pixel;
+    }
+
     internal static DirectKey OfUserConfig(UserConfigRegisters user)
     {
         var bytes = stackalloc byte[64];
