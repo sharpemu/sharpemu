@@ -247,6 +247,14 @@ public sealed class GpuCommandInterpreterRegisterTests
         Assert.Equal(0x3u, banks.Context.RenderTargetMask);
         Assert.True(banks.Stamp(RegisterStamp.ColorTargets) > before);
         Assert.Equal(untouched, banks.Stamp(RegisterStamp.DepthTargets));
+
+        const uint pixel = ShaderRegisterOffset.SpiShaderUserDataPs0;
+        runner.Host.WriteWords(Table, Pairs((pixel, 1), (pixel + 1, 2), (pixel + 2, 3), (pixel + 3, 4)));
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 1),
+            Table5(PacketOpcode.SetShaderRegisterIndirect, Table, 4));
+        Assert.Equal(banks.Stamp(RegisterStamp.ComputeUserData) + 1, banks.Stamp(RegisterStamp.PixelUserData));
+        Assert.Equal(4u, runner.Interpreter.Registers.Shader[pixel + 3]);
+        Assert.Equal(new uint[] { 1, 2, 3, 4 }, banks.Shader.Pixel.UserScalars.ValueSpan(4).ToArray());
     }
 
     [Fact]

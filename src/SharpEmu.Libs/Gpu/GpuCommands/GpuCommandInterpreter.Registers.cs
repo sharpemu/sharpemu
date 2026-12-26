@@ -365,10 +365,11 @@ public sealed partial class GpuCommandInterpreter
         var retained = gpuWritten ? default : SubmittedTable(packet.PacketAddress);
         if ((ulong)retained.Length != (ulong)count * entryBytes) retained = default;
         uint first = 0;
-        if (!retained.IsEmpty && BitConverter.IsLittleEndian && ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) &&
+        var direct = (!retained.IsEmpty || bank == RegisterBank.Shader && count >= 4) && BitConverter.IsLittleEndian && RunsNativeCommands &&
             !RenderPhaseProfile.Enabled && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectTables) &&
             !TraceRegisterTables && !RenderTrace.Enabled && _runs is not { IsOpen: true } &&
-            (bank != RegisterBank.Context || skipRepeatedContext))
+            (bank != RegisterBank.Context || skipRepeatedContext);
+        if (direct && !retained.IsEmpty)
         {
             first = ApplySubmittedPairs(bank, MemoryMarshal.Cast<byte, ulong>(retained), tableAddress, packet, payload);
             if (first == count) return;
@@ -402,6 +403,12 @@ public sealed partial class GpuCommandInterpreter
                     TraceRegisterTableRead(bank, packet, tableAddress, count, start,
                         capturedBeforeSynchronization ? beforeSynchronization[..blockBytes] : default,
                         entries);
+                }
+                if (direct && bank == RegisterBank.Shader && blockEntry == 0)
+                {
+                    blockEntry = WriteScalarPrefix(MemoryMarshal.Cast<byte, ulong>(entries));
+                    index += (uint)blockEntry;
+                    if (index == count) return;
                 }
             }
 
@@ -507,6 +514,24 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
+    private int WriteScalarPrefix(ReadOnlySpan<ulong> pairs)
+    {
+        // A marker belongs to one table entry, while a packet applies it to the whole range.
+        if (pairs.Length < 4 || TypedRegisters.UserDataMarker != UserScalarKind.Unknown || !RegisterBanks.SkipsRepeatedValues) return 0;
+
+        var offset = RegisterBankLayout.Normalize((uint)pairs[0]);
+        Span<uint> values = stackalloc uint[UserScalarRegisters.Capacity];
+        var length = 0;
+        foreach (var pair in pairs)
+        {
+            if (length == values.Length || RegisterBankLayout.Normalize((uint)pair) != offset + (uint)length) break;
+            values[length++] = (uint)(pair >> 32);
+        }
+        if (length < 4 || !TypedRegisters.TryWritePrivateScalars(offset, values[..length])) return 0;
+        Registers.Shader.SetRange(offset, values[..length]);
+        return length;
+    }
+
     // The retained pairs are immutable. Stop before a special entry so the decoder
     // can handle it at its original position with the complete block and packet.
     private uint ApplySubmittedPairs(RegisterBank bank, ReadOnlySpan<ulong> entries, ulong tableAddress,
@@ -532,7 +557,7 @@ public sealed partial class GpuCommandInterpreter
         else if (bank == RegisterBank.Shader)
         {
             var shader = Registers.Shader;
-            for (; index < entries.Length; index++)
+            for (index = WriteScalarPrefix(entries); index < entries.Length; index++)
             {
                 var pair = entries[index];
                 var offset = RegisterBankLayout.Normalize((uint)pair);
