@@ -359,7 +359,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // Render-state discovery for one shader image; the view is acquired later with the draw.
         private const int StagePreparationCapacity = 1024;
         private Dictionary<ShaderProgramInfo, StagePreparationSet>? _stagePreparations;
-        private XxHash3? _contentHasher;
+        private uint[] _contentWords = new uint[256];
 
         // Rotate at most once per period on the recording host that owns these caches.
         private const long MemoAgingMilliseconds = 30_000;
@@ -432,22 +432,27 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private ulong ContentKeyOf(ResourceSnapshot snapshot, ulong shaderBase)
         {
-            var hasher = _contentHasher ??= new XxHash3();
-            hasher.Reset();
-            Span<byte> head = stackalloc byte[sizeof(ulong)];
-            System.Buffers.Binary.BinaryPrimitives.WriteUInt64LittleEndian(head, shaderBase);
-            hasher.Append(head);
-            foreach (var words in snapshot.Images)
-            {
-                hasher.Append(System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
-            }
+            // One hash over the gathered words: the hasher's own buffering costs more than the copy for such short pieces.
+            _contentWords[0] = (uint)shaderBase;
+            _contentWords[1] = (uint)(shaderBase >> 32);
+            var length = Gather(snapshot.Samplers, Gather(snapshot.Images, 2));
+            return XxHash3.HashToUInt64(MemoryMarshal.AsBytes(_contentWords.AsSpan(0, length)));
 
-            foreach (var words in snapshot.Samplers)
+            int Gather(uint[][] descriptors, int end)
             {
-                hasher.Append(System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()));
-            }
+                foreach (var words in descriptors)
+                {
+                    if (_contentWords.Length - end < words.Length)
+                    {
+                        Array.Resize(ref _contentWords, Math.Max(end + words.Length, _contentWords.Length * 2));
+                    }
 
-            return hasher.GetCurrentHashAsUInt64();
+                    words.CopyTo(_contentWords, end);
+                    end += words.Length;
+                }
+
+                return end;
+            }
         }
 
         private static bool SameWords(uint[][] left, uint[][] right)
