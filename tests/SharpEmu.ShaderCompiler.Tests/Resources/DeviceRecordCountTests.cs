@@ -318,6 +318,18 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(4ul, spans[16].Size);
     }
 
+    // One thread starts a wave with EXEC = 1, whose upper half is zero.
+    [Theory]
+    [InlineData(8u, 1u)]
+    [InlineData(9u, 0u)]
+    public void AShortWaveReadsItsOwnExec(uint word, uint value)
+    {
+        var program = Program(Sop1(0, "SMovB64", 8, Gen5Operand.Scalar(126)), Sopc(4, "SCmpEqU32", Gen5Operand.Scalar(word), Operand(value)),
+            Branch(8, "SCbranchScc0", 2), BufferStore(12, 0), EndProgram(20));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch with { ThreadsX = 1 }, new HashSet<uint> { 12 }, out var spans));
+        Assert.Contains(12u, spans.Keys);
+    }
+
     [Fact]
     public void PartialExecWritesPreserveInactiveLanesInTheBound()
     {

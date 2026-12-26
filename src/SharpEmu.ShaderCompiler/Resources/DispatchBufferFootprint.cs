@@ -34,7 +34,10 @@ public static partial class DispatchBufferFootprint
         for (uint group = 0; group < dispatch.GroupsX; group++)
         {
             var groupSteps = 0;
-            var initial = new State(program.Instructions[0].Pc) { FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0 };
+            var initial = new State(program.Instructions[0].Pc)
+            {
+                FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0, ShortWave = dispatch.ThreadsX % dispatch.WaveSize != 0,
+            };
             for (var index = 0; index < userData.Count; index++)
                 if ((unknown & (UInt128.One << index)) == 0) initial.S[userDataBase + index] = Word.Of(userData[index]);
             void SystemRegister(uint? register, uint value)
@@ -349,6 +352,8 @@ public static partial class DispatchBufferFootprint
         public Word[] V = Enumerable.Repeat(Word.Unknown, 256).ToArray();
         public Word Scc = new(0, 1);
         public uint FullHigh;
+        // The last wave of a group starts with fewer lanes: a program can read any EXEC then.
+        public bool ShortWave;
         public int Active => S[126].Max == 0 && S[127].Max == 0 ? 0 :
             S[126].Exact && S[126].Min == uint.MaxValue && S[127].Exact && S[127].Min == FullHigh ? 1 : 2;
         public State Copy()
@@ -359,7 +364,7 @@ public static partial class DispatchBufferFootprint
         }
         public Word Read(Gen5Operand operand, bool wide = false) => operand.Kind switch
         {
-            Gen5OperandKind.ScalarRegister when operand.Value < 128 => S[operand.Value],
+            Gen5OperandKind.ScalarRegister when operand.Value < 128 => ShortWave && operand.Value >= 126 ? Word.Unknown : S[operand.Value],
             Gen5OperandKind.VectorRegister when operand.Value < 256 => V[operand.Value],
             Gen5OperandKind.LiteralConstant => Word.Of(operand.Value),
             Gen5OperandKind.EncodedConstant when wide && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)bits),
@@ -368,7 +373,7 @@ public static partial class DispatchBufferFootprint
         };
         public Word High(Gen5Operand operand) => operand.Kind switch
         {
-            Gen5OperandKind.ScalarRegister when operand.Value < 127 => S[operand.Value + 1],
+            Gen5OperandKind.ScalarRegister when operand.Value < 127 => ShortWave && operand.Value == 126 ? Word.Unknown : S[operand.Value + 1],
             Gen5OperandKind.EncodedConstant when operand.Value is >= 193 and <= 208 => Word.Of(uint.MaxValue),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.IsAperture(operand.Value) => Word.Of((uint)(Gen5InlineConstants.DecodeAperture64(operand.Value) >> 32)),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)(bits >> 32)),
