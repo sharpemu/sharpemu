@@ -1115,7 +1115,7 @@ public sealed partial class GuestImageCache
         GpuMemoryAccessProfile.CountImageQuery(gpuDirtyOnly: true);
         if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size) || !MayOwnPages(address, size)) return false;
 
-        using var held = _lock.Hold();
+        using var held = _lock.Read();
         if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive)) return false;
         for (var page = first; page < lastExclusive; page++)
         {

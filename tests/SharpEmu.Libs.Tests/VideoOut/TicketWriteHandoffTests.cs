@@ -189,7 +189,7 @@ public sealed class TicketWriteHandoffTests
             var resolver = new RenderExecutor(new RecordingRenderHost(),
                 new FakePipelineProvider { Graphics = RenderExecutorFixtures.Programs() }, resolved, pending);
             var banks = RenderExecutorFixtures.Banks();
-            var writersWaiting = typeof(SpinReadWriteLock).GetField("_writersWaiting", PresenterProbeHost.Fields)!;
+            Thread? validator = null;
             Task<(bool Ticket, bool Serial)>? validation = null;
             imageLock.EnterWrite();
             try
@@ -199,10 +199,12 @@ public sealed class TicketWriteHandoffTests
                     var command = PresenterProbeHost.AttachCommandThread(host);
                     Set(command, "_memory", memory);
                     PresenterProbeHost.BecomeProducer(command);
+                    Volatile.Write(ref validator, Thread.CurrentThread);
                     var ticket = host.ValidateTicketReads(reads);
                     return (ticket, ((IShaderPipelineHost)host).TryReadCleanGuestWord(address, out _));
                 }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
-                Assert.True(SpinWait.SpinUntil(() => (int)writersWaiting.GetValue(imageLock)! != 0, Timeout));
+                // Who waits for the lock sleeps now and then.
+                Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref validator)?.ThreadState.HasFlag(ThreadState.WaitSleepJoin) == true, Timeout));
                 resolver.DrawIndexed(1, banks.Snapshot(), RenderExecutorFixtures.Indexed(3));
                 Assert.NotNull(resolved.Draw);
                 Assert.Equal(PendingWriteKind.Target, pending.KindBetween(address, sizeof(uint), 0, long.MaxValue));

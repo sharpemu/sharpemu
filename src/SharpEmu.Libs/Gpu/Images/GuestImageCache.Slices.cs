@@ -129,11 +129,7 @@ public sealed partial class GuestImageCache
         return string.Join(",", parts);
     }
 
-    public CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier)
-    {
-        using var held = _lock.Read();
-        return _slots.TryGet(imageIdentifier);
-    }
+    public CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier) => _slots.TryGet(imageIdentifier);
 
     public bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result) =>
         TryFindImageForSlice(ref request, exactFormat, out result, nativeClearFollows: false);
@@ -612,17 +608,17 @@ public sealed partial class GuestImageCache
 
     public bool IsStaleForSlice(ResourceSlotIdentifier imageIdentifier)
     {
-        using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
         return image is null || (!image.Registered && !ImageDescription.IsEmptyRange(image.Description.Data)) || image.Binding.NeedsRebind;
     }
 
     public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing, ulong textureMetadata = 0)
     {
+        if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
+            image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing) return false;
+        if (!image.MayClearDepthBeforeSample) return true;
         using var held = _lock.Read();
-        return _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false } image && !image.DepthOwner.IsValid &&
-               !image.Binding.NeedsRebind && !image.IsCpuDirty && !image.IsBufferModified && image.Backing.Handle.Handle == backing &&
-               !SampleClearsDepth(image, textureMetadata);
+        return !SampleClearsDepth(image, textureMetadata);
     }
 
     public bool TryRememberedForSlice(ResourceSlotIdentifier imageIdentifier, ref ulong generation, ulong begin, ulong end)

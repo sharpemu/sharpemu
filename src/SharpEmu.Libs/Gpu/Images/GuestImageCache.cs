@@ -747,7 +747,6 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // The image behind a slot without touching its recency; false once the slot was erased.
     public bool TryGetImage(ResourceSlotIdentifier imageIdentifier, out CachedImage image)
     {
-        using var held = _lock.Read();
         var found = _slots.TryGet(imageIdentifier);
         image = found!;
         return found != null;

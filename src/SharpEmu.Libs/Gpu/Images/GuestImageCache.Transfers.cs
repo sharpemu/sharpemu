@@ -842,6 +842,7 @@ public sealed unsafe partial class GuestImageCache
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageDownload);
         using var held = _lock.Hold();
         // Only an image that starts at the address qualifies, and it owns the address's page: the query reads that page.
+        if (!_registeredStarts.ContainsKey(address)) return false;
         var matches = new ImageQueryResults();
         var owners = FindImagesInRange(address, 1, pageOverlap: false);
         for (var i = 0; i < owners.Count; i++)
