@@ -189,6 +189,59 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         harness.Shutdown();
     }
 
+    // Every buffer bind asks for stale words. While some are stale, a bind elsewhere must not wait for the cache's lock, and a
+    // bind that touches the last word of the HTile still publishes. A registered HTile whose words are current asks for no lock
+    // either, until the next writing bind makes them stale again.
+    [Fact]
+    public void AReadOfNoStaleWords_TakesNoLock_AndOneAtTheHtilesEndPublishes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        var (otherAddress, otherHtile) = Prepare(presenter, out var other);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var gate = (SpinReadWriteLock)typeof(GuestImageCache).GetField("_lock", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(images)!;
+            void ReadsWithoutTheLock(Action read)
+            {
+                var reader = new Thread(() => read());
+                gate.EnterRead();
+                reader.Start();
+                var returned = reader.Join(TimeSpan.FromSeconds(5));
+                gate.ExitRead();
+                reader.Join();
+                Assert.True(returned);
+            }
+
+            ReadsWithoutTheLock(() =>
+            {
+                images.PublishStaleHtiles(htile - 0x1000, 0x1000);
+                images.PublishStaleHtiles(htile + HtileBytes, 0x1000);
+            });
+
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            images.PublishStaleHtiles(htile + HtileBytes - 4, 4);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+
+            // The words of another HTile are stale meanwhile.
+            var otherAttachment = Bind(presenter, other, otherAddress, otherHtile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in otherAttachment);
+            Assert.True(images.HasStaleHtile(otherHtile, HtileBytes));
+            Assert.True(images.OverlapsRegisteredHtile(htile, HtileBytes));
+            ReadsWithoutTheLock(() => images.PublishStaleHtiles(htile, HtileBytes));
+
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            images.PublishStaleHtiles(htile, HtileBytes);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     // The surface is found with its stencil plane before anything reads the words of the depth-only bind: they come from the
     // image that took over.
     [Fact]

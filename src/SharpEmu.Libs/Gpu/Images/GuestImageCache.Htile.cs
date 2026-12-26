@@ -14,9 +14,12 @@ public sealed partial class GuestImageCache
     private readonly record struct StaleHtile(ulong Address, ResourceSlotIdentifier Image, uint Slices, ulong SliceSize, ulong RangeSize,
         float DepthClear, byte StencilClear);
 
-    // The registrations with stale slices, by HTile address; the count is read without the lock as the fast path of every read.
+    // The registrations with stale slices, by HTile address.
     private readonly Dictionary<ulong, SurfaceMetadata> _staleHtiles = new();
-    private int _staleHtileCount;
+
+    // Their ranges, replaced whole under the lock and read without it as the fast path of every read. Most reads that touch a
+    // registered HTile touch one whose words are current, or memory the guest has given to a buffer since.
+    private HtileRange[] _staleHtileRanges = [];
 
     // Only a single-sample bind of mip 0 is kept, and only its slices below 32 (the width of the stale mask); multisampled
     // targets and the HTile of other mips lie out differently and stay unmaintained, as before the words were generated.
@@ -53,7 +56,38 @@ public sealed partial class GuestImageCache
         found.StaleDepthClear = depthClear;
         found.StaleStencilClear = stencilClear;
         _staleHtiles[htileAddress] = found;
-        Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
+        if (Array.IndexOf(_staleHtileRanges, StaleRangeOf(htileAddress, found)) < 0)
+        {
+            RebuildStaleHtileRanges();
+        }
+    }
+
+    private static HtileRange StaleRangeOf(ulong address, SurfaceMetadata metadata) => new(address, address + metadata.StaleRangeSize);
+
+    // Called under the lock.
+    private void RebuildStaleHtileRanges()
+    {
+        var ranges = new HtileRange[_staleHtiles.Count];
+        var count = 0;
+        foreach (var (address, metadata) in _staleHtiles)
+        {
+            ranges[count++] = StaleRangeOf(address, metadata);
+        }
+
+        Volatile.Write(ref _staleHtileRanges, ranges);
+    }
+
+    private bool OverlapsStaleHtile(ulong address, ulong size)
+    {
+        foreach (var range in Volatile.Read(ref _staleHtileRanges))
+        {
+            if (range.Begin < address + size && address < range.End)
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private readonly record struct HtileRange(ulong Begin, ulong End);
@@ -111,7 +145,7 @@ public sealed partial class GuestImageCache
             }
         }
 
-        Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
+        RebuildStaleHtileRanges();
     }
 
     // Whether the range touches a registered HTile, stale or not: a worker reading it goes serial, and the render thread decides
@@ -154,7 +188,7 @@ public sealed partial class GuestImageCache
     // Whether the live state has stale words under the range: the render thread's view, not a worker's.
     public bool HasStaleHtile(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size))
+        if (!IsValidRange(address, size) || !OverlapsStaleHtile(address, size))
         {
             return false;
         }
@@ -184,7 +218,8 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (Volatile.Read(ref _staleHtileCount) == 0 || !IsValidRange(address, size) || !OverlapsRegisteredHtile(address, size))
+        // Every buffer bind asks: the lock is for the few that touch stale words.
+        if (Volatile.Read(ref _staleHtileRanges).Length == 0 || !IsValidRange(address, size) || !OverlapsStaleHtile(address, size))
         {
             return;
         }
@@ -192,6 +227,7 @@ public sealed partial class GuestImageCache
         List<StaleHtile>? work = null;
         using (var held = _lock.Hold())
         {
+            var registrations = _staleHtiles.Count;
             foreach (var (htileAddress, metadata) in _staleHtiles)
             {
                 var slices = StaleSlicesIn(htileAddress, metadata, address, size);
@@ -213,7 +249,7 @@ public sealed partial class GuestImageCache
                 if (metadata.StaleMask == 0) _staleHtiles.Remove(htileAddress);
             }
 
-            Volatile.Write(ref _staleHtileCount, _staleHtiles.Count);
+            if (_staleHtiles.Count != registrations) RebuildStaleHtileRanges();
         }
 
         if (work == null)
