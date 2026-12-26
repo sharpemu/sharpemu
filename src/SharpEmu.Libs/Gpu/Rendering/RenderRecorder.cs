@@ -178,6 +178,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.RequestedDepth));
     }
 
+    internal static bool SameColor(in ColorTargetState current, in ColorTargetState kept) => current.Slot == kept.Slot && SameColorTarget(in current.Resolution, in kept.Resolution);
+
     private static bool SameColorTarget(in ColorTargetResolution current, in ColorTargetResolution kept) =>
         current.BaseAddress == kept.BaseAddress && current.BackingSize == kept.BackingSize &&
         current.Extent.Width == kept.Extent.Width && current.Extent.Height == kept.Extent.Height &&

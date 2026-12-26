@@ -56,6 +56,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsConservativeRasterization { get; private init; }
     public bool SupportsMeshShaders { get; private init; }
     public bool SupportsTaskShaders { get; private init; }
+    public bool SupportsUnusedAttachments { get; private init; }
     public bool SupportsSecondaryScopes { get; private init; }
     public bool CanRequireComputeSubgroup32 { get; private init; }
     public uint SubgroupSize
@@ -455,6 +456,13 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
 
         var graphicsPipelineLibrary = (bool)graphicsPipelineLibraryFeatures.GraphicsPipelineLibrary;
+        const string unusedExtension = "VK_EXT_dynamic_rendering_unused_attachments";
+        var unused = new PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT { SType = StructureType.PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesExt };
+        if (HasDeviceExtensions(vk, physical, [unusedExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &unused };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
         const string maintenance7Extension = "VK_KHR_maintenance7";
         var maintenance7Features = new PhysicalDeviceMaintenance7FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance7FeaturesKhr };
         if (HasDeviceExtensions(vk, physical, [maintenance7Extension]))
@@ -714,6 +722,12 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             extensionNames.Add(GpuResidency.PriorityExtension);
             extensionNames.Add(GpuResidency.PageableExtension);
         }
+        if (dynamicRendering && unused.DynamicRenderingUnusedAttachments)
+        {
+            unused.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &unused;
+            extensionNames.Add(unusedExtension);
+        }
         if (maintenance7Features.Maintenance7)
         {
             maintenance7Features.PNext = vulkan13Features.PNext;
@@ -775,6 +789,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsConservativeRasterization = conservativeRasterization,
             SupportsMeshShaders = meshShaders,
             SupportsTaskShaders = taskShaders,
+            SupportsUnusedAttachments = dynamicRendering && unused.DynamicRenderingUnusedAttachments,
             SupportsSecondaryScopes = maintenance7Features.Maintenance7,
             CanRequireComputeSubgroup32 = computeSubgroup32,
             SupportsImageInt64Atomics = imageAtomicInt64,

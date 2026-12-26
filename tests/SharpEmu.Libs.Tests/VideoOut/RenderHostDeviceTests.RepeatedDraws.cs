@@ -112,6 +112,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             _provider.Fetch(Map([0, 0, 0, 0, .. descriptor]), descriptor);
         }
 
+        // The draw gets the targets of another one, as when a title goes on with its next buffer.
+        public void Retarget(int index, int other) => _batch.Draws[index].Variant.Template.CopyFrom(_batch.Draws[other].Variant.Template);
+
         // The same draw with other user data.
         public int Again(int index, params uint[] user)
         {
@@ -428,6 +431,107 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.True((access & AccessFlags.ColorAttachmentWriteBit) != 0, $"access={access}");
     }
 
+    // Draws to one target and draws to that and another are one piece of a strand, and the piece runs in the pass with both.
+    [Fact]
+    public void DrawsWithFewerTargetsShareThePieceOfAStrand()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || _vulkan is not { SupportsSecondaryScopes: true, SupportsUnusedAttachments: true }) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0),
+            ExportTarget(1, false, 4, 1, 1, 0), ExportColor(4, 1, 1, 0));
+        draws.Presenter.SetField("_supportsUnusedAttachments", true);
+        uint[] Texel(float value) => RegisterWords.Texture(draws.Map(BitConverter.SingleToUInt32Bits(value)), GuestPixelFormat.Bits32Float, 1, 1);
+        var (red, black) = (Texel(1), Texel(0));
+        var (first, second) = (RegisterWords.Color(draws.Map(), Size, Size), RegisterWords.Color(draws.Map(), Size, Size));
+        var both = HalfBanks(first, right: false);
+        both.Context.ColorTargets[1] = second;
+        both.Context.RenderTargetMask = both.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        var (one, two) = (draws.Add(HalfBanks(first, right: true), red), draws.Add(both, red));
+        for (var pass = 0; pass < 2; pass++)
+        {
+            draws.Submit(() =>
+            {
+                draws.Record(one);
+                draws.Record(two);
+            });
+        }
+
+        Assert.Equal(((Red, Red), (Red, 0u)), (draws.Halves(first), draws.Halves(second)));
+        int[] wipes = [draws.Add(Banks(first), black), draws.Add(Banks(second), black)];
+        draws.Submit(() => Array.ForEach(wipes, wipe => draws.Record(wipe, general: true)));
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand(one, one, one, one, two, two, two, two)));
+        Assert.Equal(((Red, Red), (Red, 0xFF000000)), (draws.Halves(first), draws.Halves(second)));
+    }
+
+    // The first draw of a pass loads the clear that waits in the metadata of a target, with its own clear color. The widest draw leads the piece, and one
+    // with another clear color must not load it.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheLeadOfAStrandHasTheClearColorOfItsDraws(bool same)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || _vulkan is not { SupportsSecondaryScopes: true, SupportsUnusedAttachments: true }) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0),
+            ExportTarget(1, false, 4, 1, 1, 0), ExportColor(4, 1, 1, 0));
+        draws.Presenter.SetField("_supportsUnusedAttachments", true);
+        const uint green = 0xFF00FF00;
+        var red = RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1);
+        var metadata = draws.Map([.. Enumerable.Repeat(uint.MaxValue, 0x1000)]);
+        var target = RegisterWords.Color(draws.Map(), Size, Size, GuestTileMode.RenderTarget);
+        target = target with { Info = target.Info | (1u << 28), DccAddress = metadata, ClearWord0 = green };
+        var both = HalfBanks(target with { ClearWord0 = same ? green : 0xFFFF0000 }, right: false);
+        both.Context.ColorTargets[1] = RegisterWords.Color(draws.Map(), Size, Size);
+        both.Context.RenderTargetMask = both.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        var (one, two) = (draws.Add(HalfBanks(target, right: false), red), draws.Add(both, red));
+        for (var pass = 0; pass < 2; pass++)
+        {
+            draws.Submit(() => draws.Record(one));
+            draws.Submit(() => draws.Record(two));
+        }
+
+        draws.Submit(() =>
+        {
+            Assert.True(draws.Presenter.RenderHost.TryFillDccMetadata(metadata, 0x1000, 0x20202020));
+            Assert.Equal(same ? 1 : 2, draws.RecordStrand(one, one, one, one, two, two, two, two));
+        });
+        Assert.Equal((Red, green), draws.Halves(target));
+    }
+
+    // The targets of all draws have changed since their recipes were made. A draw that reads what the lead draws to now stays apart from it.
+    [Fact]
+    public void AStrandGoesOnWithChangedTargets()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || _vulkan is not { SupportsSecondaryScopes: true, SupportsUnusedAttachments: true }) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0),
+            ExportTarget(1, false, 4, 1, 1, 0), ExportColor(4, 1, 1, 0));
+        draws.Presenter.SetField("_supportsUnusedAttachments", true);
+        uint[] Texel(float value) => RegisterWords.Texture(draws.Map(BitConverter.SingleToUInt32Bits(value)), GuestPixelFormat.Bits32Float, 1, 1);
+        var (red, black) = (Texel(1), Texel(0));
+        var targets = Enumerable.Range(0, 4).Select(_ => RegisterWords.Color(draws.Map(), Size, Size)).ToArray();
+        var last = RegisterWords.Texture(targets[3].BaseAddress, GuestPixelFormat.Bits8_8_8_8UNorm, Size, Size);
+        int[] Add(int first)
+        {
+            var both = HalfBanks(targets[first], right: false);
+            both.Context.ColorTargets[1] = targets[first + 1];
+            both.Context.RenderTargetMask = both.Context.ShaderInterface.ColorShaderMask = 0xFF;
+            var right = HalfBanks(targets[first], right: true);
+            return [draws.Add(both, red), draws.Add(right, red), draws.Add(right, last)];
+        }
+
+        var (known, next) = (Add(0), Add(2));
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => Array.ForEach(known, draw => draws.Record(draw)));
+        for (var index = 0; index < known.Length; index++) draws.Retarget(known[index], next[index]);
+        draws.Submit(() => Array.ForEach(known, draw => draws.Record(draw)));
+        int[] wipes = [draws.Add(Banks(targets[2]), black), draws.Add(Banks(targets[3]), black)];
+        draws.Submit(() => Array.ForEach(wipes, wipe => draws.Record(wipe, general: true)));
+        var (two, one, reader) = (known[0], known[1], known[2]);
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand(one, one, one, one, two, two, two, two)));
+        Assert.Equal(((Red, Red), (Red, 0xFF000000)), (draws.Halves(targets[2]), draws.Halves(targets[3])));
+
+        draws.Submit(() => draws.Record(wipes[0], general: true));
+        draws.Submit(() => Assert.Equal(2, draws.RecordStrand(two, two, two, two, reader, reader, reader, reader)));
+        Assert.Equal((Red, Red), draws.Halves(targets[2]));
+    }
+
     // Samples count from the first draw of a pass on, and that draw can come from a recipe.
     [Fact]
     public void ARepeatedDrawCountsItsSamples()
@@ -506,6 +610,88 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal((0xFF000000, Red), draws.Halves(target));
         draws.Submit(() => Assert.Equal(1, draws.RecordStrand(rightRed, left, rightRed, left, rightRed, left, right, leftRed)));
         Assert.Equal((Red, 0xFF000000), draws.Halves(target));
+    }
+
+    // The first draw that uses a plane of a depth target loads the clear that waits for it, with its own value. A later draw with more color targets leads the
+    // piece only if it would load the same.
+    [Theory]
+    [InlineData(false, 0f, 6)]
+    [InlineData(true, 1f, 5)]
+    [InlineData(true, 1f, 6)]
+    [InlineData(true, 0f, 5)]
+    public void TheFirstDrawOfAStrandSuppliesTheClearOfTheDepthTarget(bool strand, float laterDepth, byte laterStencil)
+    {
+        if (DrawBehindAClear(strand, (1, 5, true), (laterDepth, laterStencil, true)) is not { } seen) return;
+        Assert.Equal((Red, Red), seen.Halves);
+        if (strand) Assert.Equal((laterDepth, laterStencil) == (1, 5) ? 1 : 2, seen.Pieces);
+    }
+
+    // DB_STENCIL_INFO.TILE_STENCIL_DISABLE: the first draws test the plane as it was and leave its clear to the later ones.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawOfAStrandTestsStencilWithoutTheClearThatWaits(bool strand)
+    {
+        if (DrawBehindAClear(strand, (1, 5, false), (1, 5, true)) is not { } seen) return;
+        Assert.Equal((0u, Red), seen.Halves);
+        if (strand) Assert.Equal(2, seen.Pieces);
+    }
+
+    // Two zeros of different sign. Not every device keeps the sign, so the draws in their order are the measure.
+    [Fact]
+    public void AStrandKeepsTheSignOfADepthClear()
+    {
+        if (DrawBehindAClear(false, (-0f, 5, true), (0, 5, true)) is not { } ordered || DrawBehindAClear(true, (-0f, 5, true), (0, 5, true)) is not { } seen) return;
+        Assert.Equal((ordered.Depth, 2), (seen.Depth, seen.Pieces));
+    }
+
+    // Four draws on the left half and four with one more target on the right behind a pending clear of their depth target. Each brings its own values of the clear
+    // and passes where the depth is above 0 and the stencil is 5. Also the depth they leave.
+    private ((uint, uint) Halves, uint Depth, int Pieces)? DrawBehindAClear(bool strand, (float Depth, byte Stencil, bool LoadsStencil) first, (float Depth, byte Stencil, bool LoadsStencil) later)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || _vulkan is not { SupportsSecondaryScopes: true, SupportsUnusedAttachments: true }) return null;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0),
+            ExportTarget(1, false, 4, 1, 1, 0), ExportColor(4, 1, 1, 0));
+        draws.Presenter.SetField("_supportsUnusedAttachments", true);
+        var red = RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var surface = draws.Harness.MapBacked(0x50000, ReadWrite);
+        var depth = RegisterWords.Depth(surface, Size, Size, stencilBase: surface + 0x10000);
+        depth = depth with { ZInfo = depth.ZInfo | (1u << 29), HtileBase = surface + 0x30000, DepthControl = 3u | (1u << 4) | (2u << 8) | (2u << 20) };
+        int Add(bool wide, (float Depth, byte Stencil, bool LoadsStencil) clear)
+        {
+            var banks = HalfBanks(target, right: wide);
+            (banks.Context.DepthClearValue, banks.Context.StencilClearValue) = (clear.Depth, clear.Stencil);
+            banks.Context.DepthTarget = clear.LoadsStencil ? depth : depth with { StencilInfo = depth.StencilInfo | (1u << 29) };
+            banks.Context.StencilMask = new StencilMaskRegisters { TestValue = 5, Mask = 0xFF, TestValueBack = 5, MaskBack = 0xFF };
+            if (!wide) return draws.Add(banks, red);
+            banks.Context.ColorTargets[1] = RegisterWords.Color(draws.Map(), Size, Size);
+            banks.Context.RenderTargetMask = banks.Context.ShaderInterface.ColorShaderMask = 0xFF;
+            return draws.Add(banks, red);
+        }
+
+        var (one, two) = (Add(false, first), Add(true, later));
+        for (var pass = 0; pass < 2; pass++)
+        {
+            draws.Submit(() => draws.Record(one));
+            draws.Submit(() => draws.Record(two));
+        }
+
+        Assert.Equal((0u, 0u), draws.Halves(target));
+        int[] order = [one, one, one, one, two, two, two, two];
+        var pieces = 0;
+        draws.Submit(() =>
+        {
+            Assert.True(draws.Presenter.RenderHost.ClearMetadata(depth.HtileBase, 0, 0x8000));
+            if (strand) pieces = draws.RecordStrand(order);
+            else Array.ForEach(order, draw => draws.Record(draw));
+        });
+        var plane = draws.Presenter.Run(() =>
+        {
+            var request = ImageRequestBuilders.DepthTarget(depth, _vulkan.DeviceInfo)!.Value.Request;
+            return draws.Harness.Images.GetImage(draws.Harness.Images.FindImage(ref request));
+        });
+        return (draws.Halves(target), BitConverter.ToUInt32(draws.Harness.ReadImageBytes(plane, ImageAspectFlags.DepthBit)), pieces);
     }
 
     // Draws that use no stencil and draws that test it alone, in one strand. The targets are acquired once for a piece of a strand, and only a draw that

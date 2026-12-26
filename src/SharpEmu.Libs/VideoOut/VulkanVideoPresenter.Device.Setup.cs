@@ -1243,7 +1243,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 SType = StructureType.PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesExt,
             };
-            if (Agc.AgcExports.DirectDrawsEnabled && IsDeviceExtensionAvailable(UnusedAttachmentsExtensionName))
+            if (IsDeviceExtensionAvailable(UnusedAttachmentsExtensionName))
             {
                 var unusedAttachmentQuery = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &unusedAttachmentFeatures };
                 _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &unusedAttachmentQuery);
@@ -1623,7 +1623,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[37 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[38 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)

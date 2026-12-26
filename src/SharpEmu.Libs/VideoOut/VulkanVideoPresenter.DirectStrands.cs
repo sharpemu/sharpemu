@@ -95,7 +95,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public int Draws;
         public int Records;
         public int Lead;
-        public int Targets;
+        public object Leading;
         public uint DepthCountControl;
         public ImageAspectFlags DepthWritten;
         public ImageAspectFlags SampledDepth;
@@ -158,6 +158,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal void Release()
         {
+            Array.Clear(Pieces, 0, PieceCount);
             Array.Clear(Recipes, 0, RecipeCount);
             Array.Clear(Indices, 0, IndexCount);
             Volatile.Write(ref Store.Tick, Tick);
@@ -293,7 +294,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!KeepsStrandSets(recipes)) return MissStrand(StrandMiss.Sets);
             var tick = _scheduler.CurrentTick;
             var lead = batch.Draws[piece.Lead].Variant;
-            if (lead.Recipe is not DirectRecipe leading || leading.Targets != piece.Targets || (piece.DepthWritten & ~leading.DepthWritten) != 0) return MissStrand(StrandMiss.Recipe);
+            // What was planned holds for the recipe that led it, also where the lead lies outside its piece.
+            if (!ReferenceEquals(lead.Recipe, piece.Leading)) return MissStrand(StrandMiss.Recipe);
+            var leading = Unsafe.As<DirectRecipe>(piece.Leading);
             // Secondary command buffers inherit the exact attachment count.
             if (_renderingActive && _renderingState.ColorAttachmentCount != leading.Rendering.ColorAttachmentCount) EndRendering();
             var opening = FindDirectTargets(leading, lead);
@@ -641,8 +644,38 @@ internal static unsafe partial class VulkanVideoPresenter
                 (recipe.DepthWritten & ~scope.DepthWritten) == 0 && HoldsClears(scope, recipe) && (scope.Targets == recipe.Targets ||
                     (_host._presenter._supportsUnusedAttachments && CoversTargets(_coverage, scope.Targets, in scope.Rendering, recipe.Targets, in recipe.Rendering) && !recipe.Samples(scope.ColorImages)));
 
-            // The targets are acquired for the lead, and only a draw that uses stencil loads its pending clear.
-            private static bool HoldsClears(DirectRecipe scope, DirectRecipe recipe) => !LoadsHtileStencil(in recipe.Depth) || LoadsHtileStencil(in scope.Depth);
+            private static bool HoldsClears(DirectRecipe scope, DirectRecipe recipe)
+            {
+                if (ReferenceEquals(scope, recipe)) return true;
+                if (!HoldsDepthClears(in scope.Depth, in recipe.Depth)) return false;
+                // Equal attachment views may have different clear keys.
+                var (held, used) = (scope.ColorMetadata, recipe.ColorMetadata);
+                if (held == used || (held is not null && used is not null && held.State.Targets.Matches(used.State.Targets))) return true;
+                if (held is null) return false;
+                for (var index = 0; index < held.State.ColorCount && held.State.Colors[index].Slot < recipe.Rendering.ColorAttachmentCount; index++)
+                {
+                    ref readonly var color = ref held.State.Colors[index];
+                    if (used is null ? color.Resolution.Request.Description.Metadata.Kind != MetadataKind.None
+                        : index >= used.State.ColorCount || !RenderRecorder.SameColor(in color, in used.State.Colors[index])) return false;
+                }
+
+                return true;
+            }
+
+            // The targets are acquired for the lead, which loads their pending clears with its own values. Those have to be the ones the draw would load.
+            // One that uses stencil without loading its clear has to find the plane as it was.
+            private static bool HoldsDepthClears(in DepthAttachmentState scope, in DepthAttachmentState recipe)
+            {
+                var (held, used) = (scope.Target.Target, recipe.Target.Target);
+                if (!held.HasHtile || !used.HasHtile) return held.HasHtile == used.HasHtile;
+                var (clears, loads) = (scope.Target.State, recipe.Target.State);
+                if (held.HtileAddress != used.HtileAddress || held.Request.View.BaseLayer != used.Request.View.BaseLayer ||
+                    held.Request.View.LayerCount != used.Request.View.LayerCount ||
+                    BitConverter.SingleToUInt32Bits(clears.DepthClearValue) != BitConverter.SingleToUInt32Bits(loads.DepthClearValue)) return false;
+                if (!DepthUseOf(in recipe).UsesStencil) return true;
+                var loadsStencil = LoadsHtileStencil(in recipe);
+                return LoadsHtileStencil(in scope) == loadsStencil && (!loadsStencil || clears.StencilClearValue == loads.StencilClearValue);
+            }
 
             private bool CoversAll(DirectRecipe scope, int first, int end)
             {
@@ -758,7 +791,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     Commands = _command,
                     First = index,
                     Lead = lead,
-                    Targets = leading.Targets,
+                    Leading = leading,
                     DepthCountControl = recipe.DynamicState.DepthCountControl,
                     FirstBuffer = _record.BufferCount,
                     FirstRecipe = _record.RecipeCount,

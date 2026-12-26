@@ -1860,6 +1860,91 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         harness.Shutdown();
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DrawsWithFewerTargetsGoOnInTheScopeUnlessTheyReadTheOthers(bool supported)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        var presenter = scene.Presenter;
+        var harness = scene.Harness;
+        supported &= _vulkan.SupportsUnusedAttachments;
+        presenter.SetField("_supportsUnusedAttachments", supported);
+        var first = scene.Target;
+        var last = harness.MapBacked(0x10000, ReadWrite);
+        var both = Banks(first);
+        both.Context.ColorTargets[1] = RegisterWords.Color(last, Size, Size);
+        both.Context.RenderTargetMask = both.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        var two = scene.Executor(CreateSolidFragments(1f, 0x40 / 255f), 1);
+        var one = scene.Executor(SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f), 3);
+        var reader = scene.Executor(CreateInvertingFragment(), 5, new ShaderStageResources(
+            FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x60, new ShaderResourceInfo { Images = [FloatSampledImage] }),
+            new ResourceSnapshot { Images = [RegisterWords.Texture(last, GuestPixelFormat.Bits8_8_8_8UNorm, Size, Size)] }));
+        long Scopes() => presenter.GetField<long>("_renderingScopesBegun");
+        uint Center(ColorTargetWords words) => Pixel(harness.ReadImageBytes(TargetImage(presenter, words)), Size / 2, Size / 2);
+
+        presenter.Run(() =>
+        {
+            // The first use of a buffer copies its bytes, which ends a scope.
+            two.DrawAuto(1, both, Draw());
+            one.DrawAuto(1, Banks(first), Draw());
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+            var begun = Scopes();
+            for (var turn = 0; turn < 3; turn++)
+            {
+                two.DrawAuto(1, both, Draw());
+                one.DrawAuto(1, Banks(first), Draw());
+            }
+
+            Assert.Equal(supported ? 1 : 6, Scopes() - begun);
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+        });
+        harness.Finish();
+        Assert.Equal((Red, 0x40404040u), (Center(first), Center(both.Context.ColorTargets[1])));
+
+        presenter.Run(() =>
+        {
+            var begun = Scopes();
+            two.DrawAuto(1, both, Draw());
+            reader.DrawAuto(1, Banks(first), Draw());
+            Assert.Equal(2, Scopes() - begun);
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+        });
+        harness.Finish();
+        Assert.Equal((0xBFBFBFBFu, 0x40404040u), (Center(first), Center(both.Context.ColorTargets[1])));
+    }
+
+    // Every component of location n has value n.
+    private static byte[] CreateSolidFragments(params float[] values)
+    {
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        var voidType = module.TypeVoid();
+        var floatType = module.TypeFloat(32);
+        var vec4Type = module.TypeVector(floatType, 4);
+        var outputs = new uint[values.Length];
+        for (var index = 0; index < values.Length; index++)
+        {
+            outputs[index] = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Output, vec4Type), SpirvStorageClass.Output);
+            module.AddDecoration(outputs[index], SpirvDecoration.Location, (uint)index);
+        }
+
+        var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
+        module.AddLabel();
+        for (var index = 0; index < values.Length; index++)
+        {
+            var value = module.ConstantFloat(floatType, values[index]);
+            module.AddStatement(SpirvOp.Store, outputs[index], module.ConstantComposite(vec4Type, value, value, value, value));
+        }
+
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddEntryPoint(SpirvExecutionModel.Fragment, main, "main", outputs);
+        module.AddExecutionMode(main, SpirvExecutionMode.OriginUpperLeft);
+        return module.Build();
+    }
+
     [Fact]
     public void ConsecutiveDraws_ShareOneRenderingScopeAndCloseItBeforeTheSubmit()
     {

@@ -1628,6 +1628,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return _imageCache.MixedSamples.Begin(command, targets, state.Width, state.Height, state.Layers, state.Samples);
         }
 
+        private bool HoldsFewerTargets(in RenderingState state) =>
+            _presenter._supportsUnusedAttachments && !_packAfterDraw && _mixedScope is null &&
+            SameTargets(in _renderingState, in state, fewer: true);
+
         public void BeginRendering(in RenderingState state)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRenderingSetup);
@@ -1637,7 +1641,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
-            if (_renderingActive && _renderingState == state)
+            // A recipe inherits the draw's attachments even when the open scope has more.
+            if (_directCapturing is { } recipe)
+            {
+                recipe.Rendering = WithoutClears(in state, keepWords: true);
+                recipe.Targets = DirectId(_directTargetIds, WithoutClears(in state, keepWords: false));
+            }
+
+            if (_renderingActive && (_renderingState == state || HoldsFewerTargets(in state)))
             {
                 _scopeDepthWrites |= depthWrites;
                 _renderingWritesMemory |= _nextDrawWritesMemory;

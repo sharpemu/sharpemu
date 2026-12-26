@@ -724,14 +724,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _directCaptured = null;
             _directCapturing = null;
             if (variant is null || recipe is null) return;
-            if (recipe.Pipeline.Handle == 0 || !_renderingActive || _packAfterDraw || _mixedScope is not null || _renderingState.SubstitutedColorSamples != 0)
+            if (recipe.Pipeline.Handle == 0 || recipe.Targets == 0 || !_renderingActive || _packAfterDraw || _mixedScope is not null || _renderingState.SubstitutedColorSamples != 0)
             {
                 RefuseDirect(variant, "scope", always: false);
                 return;
             }
 
-            recipe.Rendering = WithoutClears(in _renderingState, keepWords: true);
-            recipe.Targets = OpenDirectTargets();
             recipe.DynamicState = _lastDynamicState;
             recipe.Dynamic = DirectId(_directDynamicIds, recipe.DynamicState);
             if (recipe.Mesh is not null || recipe.ReadsAddresses || recipe.Entry.UsesBindlessHeap || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
@@ -855,38 +853,22 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (known.Count > 1 << 16) known.Clear();
             ref var covers = ref CollectionsMarshal.GetValueRefOrAddDefault(known, (long)scopeTargets << 32 | (uint)targets, out var decided);
-            if (!decided) covers = CoversTargets(in scope, in draw);
+            if (!decided) covers = SameTargets(in scope, in draw, fewer: true);
             return covers;
         }
 
-        private static bool CoversTargets(in RenderingState scope, in RenderingState draw)
+        private static bool SameTargets(in RenderingState left, in RenderingState right, bool fewer = false)
         {
-            if (scope.Width != draw.Width || scope.Height != draw.Height || scope.Layers != draw.Layers || scope.Samples != draw.Samples ||
-                (scope.ColorSamples | draw.ColorSamples | scope.SubstitutedColorSamples | draw.SubstitutedColorSamples) != 0 ||
-                scope.ColorAttachmentCount < draw.ColorAttachmentCount ||
-                WithoutClear(scope.DepthStencilAttachment, keepWords: false) != WithoutClear(draw.DepthStencilAttachment, keepWords: false))
-            {
-                return false;
-            }
-
-            for (var index = 0; index < draw.ColorAttachmentCount; index++)
-            {
-                if (WithoutClear(scope.ColorAttachments[index], keepWords: false) != WithoutClear(draw.ColorAttachments[index], keepWords: false)) return false;
-            }
-
-            return true;
-        }
-
-        private static bool SameDirectTargets(in RenderingState left, in RenderingState right)
-        {
-            if (left.Width != right.Width || left.Height != right.Height || left.Layers != right.Layers || left.ColorAttachmentCount != right.ColorAttachmentCount ||
+            if (left.Width != right.Width || left.Height != right.Height || left.Layers != right.Layers || (fewer ? left.ColorAttachmentCount <= right.ColorAttachmentCount : left.ColorAttachmentCount != right.ColorAttachmentCount) ||
                 left.Samples != right.Samples || left.ColorSamples != right.ColorSamples || left.SubstitutedColorSamples != right.SubstitutedColorSamples)
             {
                 return false;
             }
 
-            for (var index = 0; index < left.ColorAttachmentCount; index++)
+            if (fewer && (right.DepthStencilAttachment.DepthClear || right.DepthStencilAttachment.StencilClear)) return false;
+            for (var index = 0; index < right.ColorAttachmentCount; index++)
             {
+                if (fewer && right.ColorAttachments[index].IsClear) return false;
                 if (WithoutClear(left.ColorAttachments[index], keepWords: false) != WithoutClear(right.ColorAttachments[index], keepWords: false)) return false;
             }
 
@@ -971,7 +953,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _directRecorder!.AcquireDirectTargets(out _directRendering);
             RefreshDirectEpochs();
-            if (SameDirectTargets(in _directRendering, in recipe.CurrentRendering) || TryChangeDirectTargets(recipe)) return true;
+            if (SameTargets(in _directRendering, in recipe.CurrentRendering) || TryChangeDirectTargets(recipe)) return true;
             variant.Recipe = null;
             AbandonDirect(variant, opening: true);
             return MissDirect(DirectMiss.Targets);
@@ -1189,8 +1171,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 SetDynamicState(in recipe.DynamicState);
-                _directTargetsScope = _renderingScopesBegun;
-                _directTargets = recipe.CurrentTargets;
                 _directCommandValid = false;
                 RefreshDirectEpochs();
                 NoteDirectImages(recipe);

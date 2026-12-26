@@ -153,6 +153,15 @@ public sealed unsafe partial class RenderHostDeviceTests
             }
 
             byte[] Pixels(int index) => harness.ReadImageBytes(TargetImage(presenter, targets[index]));
+            void Record(int index)
+            {
+                ref var draw = ref batch.Draws[index];
+                var resolved = new ResolvedDraw();
+                DirectDraws.Fill(resolved, in draw, batch.Words + draw.Words);
+                if (index != 0) presenter.InvokeMethod("BeginDirectCapture", draw.Variant);
+                recorder.Record(resolved);
+                if (index != 0) presenter.InvokeMethod("EndDirectCapture");
+            }
             if (keys != 0)
             {
                 var description = ImageRequestBuilders.ColorTarget(targets[1], 0xF, 0, false)!.Value.Request.Description;
@@ -160,6 +169,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var bytes = description.Metadata.Range.Size / 2;
                 presenter.Run(() =>
                 {
+                    Record(1);
                     Assert.True(presenter.RenderHost.DrawScope.IsActive);
                     presenter.InvokeMethod("FlushBatchedGuestCommands");
                 });
@@ -170,26 +180,24 @@ public sealed unsafe partial class RenderHostDeviceTests
                 return;
             }
             byte[] last = [];
+            var second = 1;
             void Compare(bool? changed = true)
             {
                 presenter.Run(() =>
                 {
+
                     presenter.InvokeMethod("NoteObservation");
                     // Once it can, the second draw goes first: nobody has brought the card what it reads by address.
                     foreach (var i in batch.Draws[1].Variant.Recipe is null ? [0, 1] : (int[])[1, 0])
                     {
-                        ref var draw = ref batch.Draws[i];
-                        if (i == 1 && draw.Variant.Recipe is not null)
+                        if (i == 1 && batch.Draws[1].Variant.Recipe is not null)
                         {
                             Assert.Equal(1, presenter.InvokeMethod("RecordDirect", batch, i, 2, recorder));
                             continue;
                         }
-                        var resolved = new ResolvedDraw();
-                        DirectDraws.Fill(resolved, in draw, batch.Words + draw.Words);
-                        if (i == 1) presenter.InvokeMethod("BeginDirectCapture", draw.Variant);
-                        recorder.Record(resolved);
-                        if (i == 1) presenter.InvokeMethod("EndDirectCapture");
+                        Record(i);
                     }
+
                     presenter.InvokeMethod("FlushBatchedGuestCommands");
                 });
                 harness.Finish();
@@ -215,6 +223,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                 }
                 SetTexture(Map(), 0.75f);
                 Compare();
+            }
+            if (rectangles)
+            {
+                batch.Draws[1].Variant.Template.CopyFrom(batch.Draws[2].Variant.Template);
+                targets[1] = targets[2];
+                Compare(changed: false);
             }
             Triangle(positions + 48, 0.25f);
             for (var i = 0; i < 2; i++) Evaluate(batch.Draws[i].Variant.State.Vertex!, Mesh(positions + 48), batch.Words + batch.Draws[i].Words);
