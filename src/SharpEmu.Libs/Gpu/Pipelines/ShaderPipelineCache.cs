@@ -348,6 +348,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return false;
         if (kept.Programs is not { } previous || kept.ProgramsStamp != programsStamp || kept.VertexUserDataStamp != vertexUserDataStamp ||
             kept.PixelUserDataStamp != pixelUserDataStamp || kept.InterfaceStamp != interfaceStamp || kept.PixelActive != pixelActive ||
+            previous.PixelInput.QuadDrop != banks.Context.QuadDrop ||
             kept.DepthBound != depthBound || kept.SampleShading != sampleShading || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
             kept.Registrations != ShaderHeaderRegistry.Registrations || kept.ExportMappingCount != targetExportMapping.Length ||
             !targetExportMapping.SequenceEqual(kept.ExportMapping.AsSpan(0, kept.ExportMappingCount)))
@@ -463,7 +464,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             tessellation = configuration;
         }
         var vertexLabel = tessellated ? "domain" : mesh is null ? "vertex" : "mesh";
-        var pair = PairOf(vertex.ExportAddress, pixelActive ? pixel.Address : 0);
+        // A pixel program that drops pixels keeps its own entries beside the plain one's.
+        var pair = PairOf(vertex.ExportAddress, (pixelActive ? pixel.Address : 0) | (ulong)context.QuadDrop << 56);
         var vertexUserData = KeptUserData(_vertexUserData = pair.VertexUserData, vertexUserDataStamp, programsStamp,
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
@@ -500,6 +502,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 out pixelOutputs, out attributeCount, out dropUnwritten, pixel.Resource1.IeeeMode, out borrowedPixel);
             if (!borrowedPixel) pixelInfo.IeeeMode = pixel.Resource1.IeeeMode;
         }
+        else if (context.QuadDrop != QuadDrop.None)
+        {
+            pixelSource = ShaderProgramCache.EmptyPixel;
+            pixelInfo = pair.PixelInput.Info ??= new PixelInputInfo { QuadDrop = context.QuadDrop };
+            borrowedPixel = true;
+        }
 
         ShaderProgram vertexProgram;
         ShaderProgram pixelProgramHandle = default;
@@ -510,7 +518,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (pixelSource is not null)
         {
             var provokingVertexLast = _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast;
-            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast);
+            var pixelOptions = pixelActive
+                ? pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast)
+                : pair.PixelInput.CompileOptions ??= new StageCompileOptions { PixelInfo = pixelInfo };
             if (!TryPreparePairProgram(pixelSource, pixelOptions, pair.Pixel, pair.PixelInput.Info, 0, ref pushDataCursor, out pixelProgramHandle, out pixelStage))
                 return new GraphicsPrograms { Available = false };
         }
@@ -564,12 +574,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         SolidColorClear? solidClear = null;
         var disableBlending = false;
         var blendDependent = false;
-        if (mesh is null && !tessellated && pixelInfo is not null && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
+        if (mesh is null && !tessellated && pixelActive && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
         {
             var vertexProgramWords = _programs.Decode(vertexSource);
             var pixelProgramWords = _programs.Decode(pixelSource!);
-            // Under alpha to mask the exported alpha decides the coverage, which a clear would ignore.
-            if (!shaderInterface.AlphaToMask &&
+            // Under alpha to mask the exported alpha decides the coverage, which a clear would ignore, as it would the quad's.
+            if (!shaderInterface.AlphaToMask && context.QuadDrop == QuadDrop.None &&
                 IsProceduralFullscreenClearPair(vertexProgramWords, vertexInfo, vertexStage, pixelProgramWords, pixelStage))
             {
                 var color = DecodeSolidClearColor(pixelStage.Resources.UserData);
@@ -782,7 +792,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
         var info = PixelStageInputResolver.ResolveWithPrior(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null);
+            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null, context.QuadDrop);
         packedParameterMask = inputs.HasHalfInterpolation
             ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
             : 0;

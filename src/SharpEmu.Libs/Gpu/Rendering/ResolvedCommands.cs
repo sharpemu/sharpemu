@@ -113,6 +113,7 @@ internal sealed class ResolvedDraw
     public bool PrimitiveRestart;
     public GuestPrimitiveType PrimitiveType;
     public uint ObjectId;
+    public uint QuadCoverage;
     public DrawEmission Emission;
     public uint[]? IndirectOffsets;
     public uint IndirectBytes;
@@ -163,6 +164,7 @@ internal sealed class ResolvedDraw
         Topology = source.Topology;
         PrimitiveRestart = source.PrimitiveRestart;
         PrimitiveType = source.PrimitiveType;
+        QuadCoverage = source.QuadCoverage;
         Emission = source.Emission;
         Index = source.Index;
         TessellationIndexAddress = source.TessellationIndexAddress;
@@ -214,6 +216,7 @@ internal sealed class ResolvedDraw
         PrimitiveRestart = false;
         PrimitiveType = default;
         ObjectId = 0;
+        QuadCoverage = 0;
         Emission = default;
         IndirectOffsets = null;
         IndirectBytes = 0;

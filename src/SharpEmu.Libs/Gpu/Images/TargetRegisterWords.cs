@@ -90,6 +90,9 @@ public readonly record struct DepthTargetWords(
     public bool BackFaceEnabled => ((DepthControl >> 7) & 0x1) != 0;
     public uint StencilCompare => (DepthControl >> 8) & 0x7;
     public uint StencilCompareBack => (DepthControl >> 20) & 0x7;
+    // The tests of a draw leave the target as it is.
+    public bool OnlyTests => !DepthClearEnabled && !StencilClearEnabled && (!DepthWriteEnabled || DepthWriteDisabled) &&
+        (!StencilTestEnabled || StencilWriteDisabled);
     public bool ResummarizeEnabled => ((RenderControl >> 4) & 0x1) != 0;
     public bool StencilCompressDisabled => ((RenderControl >> 5) & 0x1) != 0;
     public bool DepthCompressDisabled => ((RenderControl >> 6) & 0x1) != 0;

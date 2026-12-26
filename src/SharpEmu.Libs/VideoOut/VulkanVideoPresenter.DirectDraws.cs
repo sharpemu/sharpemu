@@ -64,12 +64,13 @@ internal static unsafe partial class VulkanVideoPresenter
             private static (int, int)[] MapUserData(DirectStage stage, PreparedStageBindings prepared)
             {
                 var registers = prepared.Layout.UserDataRegisters;
-                var map = new (int, int)[registers.Count];
-                for (var index = 0; index < map.Length; index++)
+                var map = new (int, int)[registers.Count + (stage.QuadCoverageWord < 0 ? 0 : 1)];
+                for (var index = 0; index < registers.Count; index++)
                 {
                     map[index] = (index, stage.UserDataOffset + (int)(registers[index] - prepared.Program.UserDataBase));
                 }
 
+                if (stage.QuadCoverageWord >= 0) map[^1] = ((int)prepared.Layout.QuadCoverageDword, stage.QuadCoverageWord);
                 return map;
             }
         }

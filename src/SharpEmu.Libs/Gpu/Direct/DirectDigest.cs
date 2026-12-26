@@ -72,6 +72,7 @@ internal unsafe ref struct DirectDigest
         Put(ref at, context.DepthCountControl);
         Put(ref at, context.RenderTargetMask);
         Put(ref at, context.ScanModeControl1);
+        Put(ref at, context.QuadDrop);
         Put(ref at, context.ShaderStages);
         Put(ref at, context.ReservedDepthRegister);
         Put(ref at, context.ReservedDepthRegister1);

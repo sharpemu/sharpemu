@@ -2019,6 +2019,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     Synchronization2 = true,
                     SubgroupSizeControl = _canRequireComputeSubgroup32 || _canRequireComputeSubgroup64,
                     ComputeFullSubgroups = _supportsMeshShader,
+                    ShaderDemoteToHelperInvocation = true,
                     PNext = renderingChain,
                 };
                 FsrDeviceFeatures fsrFeatures = default;

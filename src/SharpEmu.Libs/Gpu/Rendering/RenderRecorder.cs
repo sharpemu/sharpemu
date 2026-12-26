@@ -754,12 +754,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             vertexInput.Stage = meshStage;
         }
 
-        // The kept programs serve other draws: this draw's object id goes on a copy of the stage.
-        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true })
+        // The kept programs serve other draws: this draw's object id and quad coverage go on a copy of the stage.
+        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true } or { UsesQuadCoverage: true })
         {
-            var objectStage = pixelInput.Stage with { ObjectId = record.ObjectId };
+            var drawStage = pixelInput.Stage with { ObjectId = record.ObjectId, QuadCoverage = record.QuadCoverage };
             pixelInput = pixelInput.WithoutStage();
-            pixelInput.Stage = objectStage;
+            pixelInput.Stage = drawStage;
         }
 
         IPreparedBindings vertexBindings;
@@ -1117,6 +1117,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
+            : layout.UsesQuadCoverage ? "quad_coverage"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"

@@ -14,7 +14,7 @@ internal static class RegisterContent
             SameArray(a.BlendControls, b.BlendControls) && Same(in a.BlendColor, in b.BlendColor) && SameArray(a.ColorTargets, b.ColorTargets) &&
             a.RenderTargetMask == b.RenderTargetMask && SameViewports(a.ScreenViewport, b.ScreenViewport) &&
             Same(in a.Clip, in b.Clip) && Same(in a.ColorControl, in b.ColorControl) && Same(in a.DepthRenderOverride, in b.DepthRenderOverride) &&
-            a.ScanModeControl1 == b.ScanModeControl1 && Same(in a.ScanMode, in b.ScanMode) && SameSampleLocations(a.SampleLocations, b.SampleLocations) &&
+            a.ScanModeControl1 == b.ScanModeControl1 && a.QuadMask == b.QuadMask && Same(in a.ScanMode, in b.ScanMode) && SameSampleLocations(a.SampleLocations, b.SampleLocations) &&
             Same(in a.AntialiasingConfig, in b.AntialiasingConfig) && a.ShaderStages == b.ShaderStages && Same(in a.DepthTarget, in b.DepthTarget) &&
             a.ReservedDepthRegister == b.ReservedDepthRegister && a.ReservedDepthRegister1 == b.ReservedDepthRegister1 &&
             a.ReservedDepthRegister3 == b.ReservedDepthRegister3 && SameTable(a.UnmodeledTableRegisters, b.UnmodeledTableRegisters) &&

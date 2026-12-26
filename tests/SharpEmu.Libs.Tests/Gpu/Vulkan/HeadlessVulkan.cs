@@ -526,6 +526,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             Synchronization2 = true,
             ComputeFullSubgroups = meshShaders,
             SubgroupSizeControl = computeSubgroup32,
+            ShaderDemoteToHelperInvocation = true,
         };
         addressFeatures = new PhysicalDeviceBufferDeviceAddressFeatures
         {

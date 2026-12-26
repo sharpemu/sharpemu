@@ -432,6 +432,8 @@ public sealed class ShaderCompileRequest
     public bool SupportsShaderStencilExport { get; init; }
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
+    // The draw's quad coverage can leave a pixel some of its samples: the program writes them as its sample mask.
+    public bool PixelQuadSamples { get; init; }
     public uint PixelInputEnable { get; init; }
     // The draw's color attachments hold fewer samples than it rasterizes (mixed attachment samples), so the program shades once
     // per pixel: no sample id is read, and the sample-rate barycentrics (PERSP_SAMPLE, LINEAR_SAMPLE) read at the pixel center unless

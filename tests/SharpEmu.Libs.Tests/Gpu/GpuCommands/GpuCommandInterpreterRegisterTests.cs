@@ -114,6 +114,24 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
+    public void QuadMask_IsWholeAfterAClearAndTakesTheFirstZeroOfATable()
+    {
+        var runner = new StreamRunner();
+        ContextRegisters Context() => runner.Interpreter.TypedRegisters.Context;
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0xFFFE_0001, 0x0003_0002));
+        Assert.Equal(0x0003_0002_FFFE_0001ul, Context().QuadMask);
+        Assert.Equal(0xFF00_00FFu, Context().QuadCoverage);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaConfig, 1));
+        Assert.Equal(0xFF02_0201u, Context().QuadCoverage);
+
+        runner.Run(StreamRunner.CustomPacket(Nop, PacketCustomCode.ContextState, (uint)ContextStateOperation.Clear, 0));
+        Assert.Equal(uint.MaxValue, Context().QuadCoverage);
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0), (ContextRegisterOffset.PaScAaMaskX0Y1X1Y1, 0)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 2));
+        Assert.Equal(0u, Context().QuadCoverage);
+    }
+
+    [Fact]
     public void TypedBanks_FollowTheContextStateAndTheReset()
     {
         var runner = new StreamRunner();

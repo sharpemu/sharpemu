@@ -1475,6 +1475,10 @@ public static partial class Gen5SpirvTranslator
             {
                 _waveLowering.InitializeMasks();
             }
+            if (_request.Bindings.UsesQuadCoverage)
+            {
+                EmitQuadCoverage();
+            }
             if (_pixelExecExcludesHelpers)
             {
                 _waveLowering.StoreWaveMask(126, _module.AddInstruction(SpirvOp.LogicalNot, _boolType, Load(_boolType, HelperInvocationInput())));

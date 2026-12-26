@@ -1573,6 +1573,7 @@ public sealed class RenderExecutorDrawTests : IDisposable
         (record.State.ColorCount, record.State.PixelActive) = (1, false);
         record.State.Programs = Programs(vertexStage: Stage(program));
         Assert.Equal(linked ? "vertex_calls" : null, SharpEmu.Libs.Gpu.Direct.DirectDraws.Refuses(record, indirect: false));
+        Assert.Equal(!linked, RenderExecutor.StoresNothing(program));
 
         var inputs = new AgcExports.HeldWriterTemplates.Inputs(1, 0, banks.Context.ShaderStages, -1, -1, _executor.ProgramTargets(banks));
         var templates = new AgcExports.HeldWriterTemplates(new TestWordMemory().Read, null);

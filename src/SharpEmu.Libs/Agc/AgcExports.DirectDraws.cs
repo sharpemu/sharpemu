@@ -345,8 +345,8 @@ public static partial class AgcExports
 
                 var phase = state.Phase;
                 // The first draw of a state goes on even so: its pipeline is made for it.
-                if (draw.Arguments != 0 && offsets is null && phase != DirectState.Unknown &&
-                    _owner._executor!.DrawsNothing(draw.Arguments))
+                if (state.LeavesNothing(banks.Context.QuadCoverage) ||
+                    (draw.Arguments != 0 && offsets is null && phase != DirectState.Unknown && _owner._executor!.DrawsNothing(draw.Arguments)))
                 {
                     return true;
                 }
@@ -454,6 +454,7 @@ public static partial class AgcExports
                 scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(pixel.Table, scalars, pixel.ShaderBase, words + pixel.WordOffset, _registers)) return false;
                 scalars.CopyTo(new Span<uint>(words + pixel.UserDataOffset, pixel.UserDataWords));
+                if (pixel.QuadCoverageWord >= 0) words[pixel.QuadCoverageWord] = banks.Context.QuadCoverage;
                 return true;
             }
 

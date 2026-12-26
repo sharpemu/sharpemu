@@ -272,9 +272,11 @@ public sealed partial class RenderExecutor
         CanDrawIndirectOnGpu(banks, in first) && DrawHasTargets(banks) && !MeshDrawTrace.Active;
 
     internal static bool SafeForRun(ShaderProgramInfo? program) =>
-        program is { UsesDeviceAddresses: false, CallRecordCallees.Count: 0 } && program.Frontend?.RequiresOrderedImagePreparation != true &&
-        !Array.Exists(program.Buffers, static buffer => buffer.Written) && !WritesStorageImage(program) &&
-        program.Bindings?.UsesBindlessHeap != true &&
+        program is { UsesDeviceAddresses: false } && StoresNothing(program) && program.Frontend?.RequiresOrderedImagePreparation != true &&
+        program.Bindings?.UsesBindlessHeap != true;
+
+    internal static bool StoresNothing(ShaderProgramInfo program) =>
+        !StoresToNonBufferMemory(program) && !Array.Exists(program.Buffers, static buffer => buffer.Written) &&
         program.Bindings?.Find(SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is null;
 
     internal void DrawIndexedCore(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments, uint[]? offsets = null)
@@ -813,6 +815,8 @@ public sealed partial class RenderExecutor
         var context = banks.ShareContext();
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
+        // A draw without a pixel stage takes one that only drops pixels.
+        state.PixelActive |= pixelInput.QuadDrop != QuadDrop.None;
         var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
         var writeStages = PipelineStageFlags.None;
         if (HasBufferWrites(vertexInput.Stage))
@@ -831,6 +835,7 @@ public sealed partial class RenderExecutor
         record.PrimitiveRestart = primitiveRestart;
         record.PrimitiveType = (GuestPrimitiveType)banks.UserConfig.PrimitiveType;
         record.ObjectId = banks.UserConfig.ObjectId;
+        record.QuadCoverage = context.QuadCoverage;
         record.Emission = emission;
         record.Index = indexSource;
         record.Context = context;

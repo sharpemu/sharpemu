@@ -26,8 +26,10 @@ internal sealed unsafe class DirectStage(DirectTable table, ShaderStageResources
     internal readonly int UserDataWords = userDataWords;
     internal readonly int WordOffset = wordOffset;
     internal readonly int RangeCount = source.Program.UsesDeviceAddresses ? table.RangeCount : 0;
+    // The word of the draw's quad coverage, behind its user data, or -1.
+    internal readonly int QuadCoverageWord = source.Program.Bindings is { UsesQuadCoverage: true } ? wordOffset + table.WordCount + userDataWords : -1;
     internal int UserDataOffset => WordOffset + Table.WordCount;
-    internal int EndOffset => WordOffset + Table.WordCount + UserDataWords;
+    internal int EndOffset => UserDataOffset + UserDataWords + (QuadCoverageWord < 0 ? 0 : 1);
     private readonly int[] _sampledTextures = SampledTexturesOf(table, source.Program, wordOffset);
 
     private static int[] SampledTexturesOf(DirectTable table, ShaderProgramInfo program, int wordOffset)
@@ -85,13 +87,18 @@ internal sealed class DirectState(DirectKey key, bool indirect)
     private int _phase;
     private int _skipped;
     private int _conversionCost;
+    private bool _storesNothing;
+
+    // Pixels without a sample start no pixel program, so only a store of an earlier stage is left of such a draw.
+    internal bool LeavesNothing(uint quadCoverage) => quadCoverage == 0 && _storesNothing;
 
     internal bool Skips() => Interlocked.Increment(ref _skipped) <= 32;
 
     internal bool RanPrograms(ResolvedDraw record)
     {
         if (VertexProgram == 0 || record.State.Programs is not { Available: true } programs) return true;
-        return programs.VertexInput.Stage.Program?.Hash == VertexProgram && (!record.State.PixelActive || programs.PixelInput.Stage.Program?.Hash == PixelProgram);
+        return programs.VertexInput.Stage.Program?.Hash == VertexProgram && (!record.State.PixelActive ||
+            programs.PixelInput.Stage.Program?.Hash is var pixel && (pixel == PixelProgram || pixel == ShaderProgramCache.EmptyPixel.Hash));
     }
 
     internal void NoteConversion(bool converted)
@@ -116,6 +123,8 @@ internal sealed class DirectState(DirectKey key, bool indirect)
         lock (this)
         {
             if (_phase != Unknown) return;
+            _storesNothing = record is { Kind: ResolvedDrawKind.Draw, State.Programs: { Available: true, VertexInput.Stage.Program: { } vertex } } &&
+                RenderExecutor.StoresNothing(vertex);
             var reason = DirectDraws.Refuses(record, Indirect);
             if (reason is null) reason = Build(record);
             Refusal = reason;
@@ -340,8 +349,8 @@ internal static unsafe class DirectDraws
         if (record.IndexedTrace is not null) return "trace";
         var vertex = programs.VertexInput.Stage;
         if (RefusesStage(in vertex) is { } vertexReason) return "vertex_" + vertexReason;
-        if (!state.PixelActive) return null;
         var pixel = programs.PixelInput.Stage;
+        if (!state.PixelActive || pixel.Program?.Hash == ShaderProgramCache.EmptyPixel.Hash) return null;
         if (!fetches && vertex.Program!.Buffers.Length == 0 && vertex.Program.Images.Length == 0 && pixel.Program is { Buffers.Length: 0, Images.Length: 0 }) return "fill";
         return RefusesStage(in pixel) is { } pixelReason ? "pixel_" + pixelReason : null;
     }
@@ -493,6 +502,7 @@ internal static unsafe class DirectDraws
         record.SubmitId = draw.SubmitId;
         record.PacketAddress = draw.PacketAddress;
         record.ObjectId = draw.ObjectId;
+        if (variant.State.Pixel is { QuadCoverageWord: >= 0 and var coverage }) record.QuadCoverage = words[coverage];
         var indexed = template.Emission.Indexed;
         record.Debug = indexed
             ? new DebugInformation(RecordedOperation.DrawIndex, draw.SubmitId, draw.Count, 0, 1, draw.Instances, draw.IndexAddress)

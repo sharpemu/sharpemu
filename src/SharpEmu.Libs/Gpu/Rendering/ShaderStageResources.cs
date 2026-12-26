@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -131,6 +132,9 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     // The draw's VGT_OBJECT_ID, for a pixel program that writes the ObjPrimID output.
     public uint ObjectId { get; init; }
 
+    // The draw's ContextRegisters.QuadCoverage, for a pixel program that drops the pixels it leaves out.
+    public uint QuadCoverage { get; init; }
+
     public uint[]? TessellationData { get; init; }
 
     internal TessellationBufferRanges? TessellationBuffers { get; init; }
@@ -208,6 +212,11 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
         }
 
         shaderData[(int)layout.ObjectIdDword] = ObjectId;
+    }
+
+    public void WriteQuadCoverage(Span<uint> shaderData)
+    {
+        if (Program?.Bindings is { UsesQuadCoverage: true } layout) shaderData[(int)layout.QuadCoverageDword] = QuadCoverage;
     }
 
     public void WriteMeshDrawParameters(Span<uint> shaderData)
@@ -388,13 +397,16 @@ public sealed class PixelInputInfo
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }
     public bool StencilRefExportEnable { get; init; }
+    // Kept in the byte of the export enables, so saved records keep their form.
+    internal QuadDrop QuadDrop { get; init; }
     internal byte DepthStencilExportFlags
     {
-        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0) | (int)QuadDrop << 2);
         init
         {
             DepthExportEnable = (value & 1) != 0;
             StencilRefExportEnable = (value & 2) != 0;
+            QuadDrop = (QuadDrop)(value >> 2);
         }
     }
     public bool SampleMaskExportEnable { get; init; }
