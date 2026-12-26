@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Host;
 using SharpEmu.HLE.Host.Posix;
@@ -329,6 +330,27 @@ public sealed unsafe class HostViewMemoryTests
 
         using var recovered = CreateBacking(views);
         Assert.Equal(BackingSize, recovered.Size);
+    }
+
+    [Fact]
+    public void ACreationThatFailsAtTheLastSectionGivesTheOthersBack()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var process = Process.GetCurrentProcess();
+        var (addresses, handles) = (process.VirtualMemorySize64, process.HandleCount);
+        SetAliasFailure(true);
+        try
+        {
+            Assert.False(HostViewMemory.Create().TryCreateDemandCommittedBacking(32 * WindowsHostViews.SectionBytes, out _, out _));
+        }
+        finally
+        {
+            SetAliasFailure(false);
+        }
+
+        process.Refresh();
+        Assert.True(process.VirtualMemorySize64 < addresses + 16 * (long)WindowsHostViews.SectionBytes);
+        Assert.True(process.HandleCount < handles + 16);
     }
 
     [Fact]

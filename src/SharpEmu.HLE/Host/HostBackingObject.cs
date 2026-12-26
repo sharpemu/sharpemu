@@ -8,7 +8,9 @@ public sealed class HostBackingObject : IDisposable
     private readonly Action<HostBackingObject> _release;
 
     internal readonly object Gate = new();
-    internal nint Handle;
+    // The sections behind the backing, each PartBytes long but the last. A view lies within one of them.
+    internal nint[] Sections = [];
+    internal ulong PartBytes { get; init; } = ulong.MaxValue;
     internal bool DemandCommitted { get; init; }
     internal int Descriptor = -1;
     // The committed ranges of a demand-committed backing, and the native commit calls made for them.
@@ -27,6 +29,9 @@ public sealed class HostBackingObject : IDisposable
     public ulong Size { get; }
 
     internal bool IsDisposed { get; private set; }
+
+    // How many of the bytes from the offset on lie in the part of the first.
+    internal ulong BytesInPart(ulong offset, ulong size) => Math.Min(size, PartBytes - offset % PartBytes);
 
     // Wait for an active mapping operation. The owner must remove guest views before disposal.
     public void Dispose()
