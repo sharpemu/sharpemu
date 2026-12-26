@@ -38,6 +38,8 @@ public static class NetExports
     private const int NetErrnoTooManyOpenFiles = 24;
     private const int NetErrnoNotInitialized = 200;
     private const int NetErrnoResolverNoDns = 225;
+    private const int SocketLevel = 0xFFFF;
+    private const int SocketOptionLinger = 0x0080;
     private const int MaxNameLength = 256;
     private const int EpollIdBase = 1024;
     private const int EpollCapacity = 32;
@@ -437,8 +439,43 @@ public static class NetExports
             return ctx.SetReturn(0);
         }
 
+        if (level == SocketLevel && option == SocketOptionLinger)
+        {
+            Span<byte> value = stackalloc byte[2 * sizeof(int)];
+            if (valueLength < value.Length || valueAddress == 0 || !ctx.Memory.TryRead(valueAddress, value))
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            var lingers = BinaryPrimitives.ReadInt32LittleEndian(value) != 0;
+            var seconds = BinaryPrimitives.ReadInt32LittleEndian(value[sizeof(int)..]);
+            if (seconds is < 0 or > ushort.MaxValue)
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+
+            try
+            {
+                if (socket.SocketType == SocketType.Stream)
+                {
+                    socket.LingerState = new LingerOption(lingers, seconds);
+                }
+            }
+            catch (SocketException)
+            {
+                return SetNetError(ctx, NetErrorInvalidArgument, NetErrnoInvalidArgument);
+            }
+            catch (ObjectDisposedException)
+            {
+                return SetNetError(ctx, NetErrorBadFileDescriptor, NetErrnoBadFileDescriptor);
+            }
+
+            TraceNet("socket.linger", id, lingers ? 1UL : 0UL, unchecked((ulong)seconds), 0);
+            return ctx.SetReturn(0);
+        }
+
         // ORBIS_NET_SOL_SOCKET options with a plain int value, applied to the host socket.
-        if (level == 0xFFFF && option is 0x0008 or 0x1001 or 0x1002 or 0x1005 or 0x1006 or 0x0800)
+        if (level == SocketLevel && option is 0x0008 or 0x1001 or 0x1002 or 0x1005 or 0x1006 or 0x0800)
         {
             if (!TryReadSocketOptionInt(ctx, valueAddress, valueLength, out var intValue))
             {
