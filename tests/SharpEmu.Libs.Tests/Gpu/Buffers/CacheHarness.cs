@@ -285,6 +285,20 @@ internal sealed class CacheHarness : IDisposable
 
     public void Write(ulong address, byte[] bytes) => Assert.True(Memory.TryWriteBacking(address, bytes));
 
+    // For the worker: a store that the cache does not know of, as a shader makes it through a device address. GpuBuffer.Fill tells the cache of its write.
+    public unsafe void StoreUnnoticed(GpuBuffer buffer, ulong offset, uint value)
+    {
+        var (vk, command) = (_vulkan.DeviceInfo.Vk, new CommandBuffer(Scheduler.Current.Handle));
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.MemoryWriteBit, DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+        };
+        vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        vk.CmdFillBuffer(command, buffer.Handle, offset, sizeof(uint), value);
+        vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        Cache.NoteDeviceAddressWriter();
+    }
+
     // Copies a device range into a fresh download buffer and waits for it.
     public byte[] ReadBack(GpuBuffer buffer, ulong offset, ulong size) => Worker.Run(() =>
     {

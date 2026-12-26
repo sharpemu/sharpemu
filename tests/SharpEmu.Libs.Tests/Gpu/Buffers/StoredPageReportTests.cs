@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Vulkan;
@@ -137,7 +138,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         // and scans of the programs in front of it are still to come.
         public bool MapAnew(uint offset, int seed)
         {
-            var size = Harness.Granularity;
+            var size = Math.Max(Harness.Granularity, GuestSpaceOwner.GuestPage);
             var address = Address + offset / size * size;
             var waits = false;
             Assert.True(Harness.Cache.DownloadToCpu(address, size));
@@ -161,9 +162,8 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         {
             var marks = Harness.Cache.FaultBuffer;
             var page = Address + offset >> GuestBufferCache.CachingPageBits;
-            Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: false).Buffer.Fill(offset, 4, value);
+            Harness.StoreUnnoticed(Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: false).Buffer, offset, value);
             marks.Fill((marks.Size - 128) / 2 + page / 32 * 4, 4, 1u << (int)(page % 32));
-            Harness.Cache.NoteDeviceAddressWriter();
             Expect(offset, value);
         });
 
@@ -285,9 +285,10 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
 
     // The GPU queue waits for no report of a program that still runs, and a store through a device address is unknown until a scan tells of it.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void AReadOnTheGpuQueueGetsTheNewestBytes(bool throughAddress)
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    public void AReadGetsTheNewestBytes(bool throughAddress, bool onGpuQueue)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var heap = new Heap(fixture.Vulkan);
@@ -309,8 +310,138 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         }
 
         Assert.True(heap.IsCards((uint)offset));
-        Assert.True(heap.Harness.Worker.Run(() => cache.DownloadToCpu(heap.Address + (uint)offset, 4)));
+        bool Read() => cache.DownloadToCpu(heap.Address + (uint)offset, 4);
+        Assert.True(onGpuQueue ? heap.Harness.Worker.Run(Read) : Read());
         Assert.Equal(heap.Expected[offset..(offset + 4)], heap.Harness.ReadBacking(heap.Address + (uint)offset, 4));
+    }
+
+    // Such a store holds the stream only where a copy made now would have it. It is not lost when the pages around it go back before it has run.
+    [Fact]
+    public void AStoreThroughAnAddressThatHasNotRunHoldsNoReadOfAnotherPage()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var (cache, scheduler) = (heap.Harness.Cache, heap.Harness.Scheduler);
+        cache.EagerReadbacksEnabled = false;
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        Assert.False(cache.HasUnreportedStores);
+        heap.StoreThroughDeviceAddress(0x3000, 3);
+        Assert.True(cache.HasUnreportedStores);
+        var recording = scheduler.CurrentTick;
+
+        Assert.True(heap.IsCards(0x5000));
+        Assert.False(cache.HasNewerBytes(heap.Address + 0x5000, 4));
+        Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x5000, 4, GuestMemoryProfile.ReadbackSource.CommandMemoryRead));
+        Assert.Equal(recording, scheduler.CurrentTick);
+        Assert.False(heap.IsCards(0x5000));
+
+        heap.Pump(finish: true);
+        heap.Pump(finish: true);
+        Assert.False(cache.HasUnreportedStores);
+        Assert.True(cache.DownloadToCpu(heap.Address + 0x3000, 4));
+        Assert.Equal(3u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
+    }
+
+    // Without a queue of their own the copies run behind it, so a read of the stream gets it.
+    [Fact]
+    public void AReadOnTheOnlyQueueGetsAStoreThroughAnAddressThatHasNotRun()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var cache = heap.Harness.Cache;
+        heap.Harness.Worker.Run(() =>
+        {
+            cache.AsyncReadback!.Dispose();
+            cache.AsyncReadback = null;
+        });
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        Assert.False(cache.HasNewerBytes(heap.Address + 0x3000, 4));
+        heap.StoreThroughDeviceAddress(0x3000, 3);
+
+        Assert.True(cache.HasNewerBytes(heap.Address + 0x3000, 4));
+        Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x3000, 4, GuestMemoryProfile.ReadbackSource.CommandMemoryRead));
+        Assert.Equal(3u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
+    }
+
+    // A scan that finds more pages than its list holds leaves the rest to a later one. Readers wait for that one, whatever younger programs are scanned before.
+    [Fact]
+    public void StoresThatDidNotFitTheListOfAScanStayUnknown()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var (cache, scheduler) = (heap.Harness.Cache, heap.Harness.Scheduler);
+        cache.EagerReadbacksEnabled = false;
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        Assert.False(cache.HasNewerBytes(heap.Address + 0x3000, 4));
+        heap.Harness.Worker.Run(() =>
+        {
+            var marks = cache.FaultBuffer;
+            var elsewhere = heap.Address + (4ul << 30) >> GuestBufferCache.CachingPageBits;
+            marks.Fill((marks.Size - 128) / 2 + elsewhere / 32 * 4, 0x900, uint.MaxValue);
+            cache.NoteDeviceAddressWriter();
+            cache.ProcessPendingFaultBuffer();
+            var full = scheduler.CurrentTick;
+            scheduler.Flush();
+            cache.NoteDeviceAddressWriter();
+            cache.ProcessPendingFaultBuffer();
+            scheduler.Wait(full);
+            scheduler.RunCompletedOperations();
+            cache.ProcessPendingFaultBuffer();
+            cache.NoteDeviceAddressWriter();
+        });
+        Assert.True(cache.HasNewerBytes(heap.Address + 0x3000, 4));
+    }
+
+    // A program stores to one page through an address again and again. Its next store is recorded, and no scan has told of it: neither a read around the
+    // page nor a copy from before gives the page back.
+    [Theory]
+    [InlineData("the rest is the same in both copies")]
+    [InlineData("a program has stored to another page")]
+    [InlineData("a copy from before lands")]
+    [InlineData("a copy from before is under way")]
+    [InlineData("a guest thread joins a copy from before")]
+    public void APageThatIsStoredToThroughAnAddressAgainIsNotGivenBack(string when)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var cache = heap.Harness.Cache;
+        cache.EagerReadbacksEnabled = when.Contains("from before");
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        if (when.StartsWith("a program")) heap.Dispatch(0x4_0000, 0x4_0000, 2);
+        if (cache.EagerReadbacksEnabled)
+        {
+            // A window that has been read back is copied ahead when the GPU stores to it again.
+            heap.StoreThroughDeviceAddress(0x3000, 2);
+            heap.Pump(finish: true);
+            Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x3000, 4, GuestMemoryProfile.ReadbackSource.CommandMemoryRead));
+        }
+
+        heap.StoreThroughDeviceAddress(0x3000, 3);
+        heap.Pump(finish: true);
+        heap.Pump(finish: true);
+        Assert.True(heap.IsCards(0x3000));
+        Assert.Equal(cache.EagerReadbacksEnabled, cache.EagerReadbacksStarted != 0);
+
+        heap.StoreThroughDeviceAddress(0x3000, 4);
+        var source = GuestMemoryProfile.ReadbackSource.CommandMemoryRead;
+        if (when.StartsWith("a guest thread"))
+        {
+            heap.Harness.Worker.Run(heap.Harness.Scheduler.Finish);
+            source = GuestMemoryProfile.ReadbackSource.StoreDownload;
+        }
+        else if (!when.EndsWith("under way"))
+        {
+            Thread.Sleep(cache.EagerReadbacksEnabled ? 50 : 0);
+            heap.Harness.Worker.Run(cache.PumpEagerReadbacks);
+            Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x5000, 4, GuestMemoryProfile.ReadbackSource.ShaderResourceRead));
+        }
+
+        Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x3000, 4, source));
+        Assert.Equal(4u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
     }
 
     // Programs overlap in time over one range. The report of each names the pages it stored to, not those of a program in front of it.

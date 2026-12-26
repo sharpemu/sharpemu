@@ -62,7 +62,7 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]
-    public unsafe void AReadOfTheStreamRightBehindTheStoreGetsItsBytes(bool submitted, bool ownThread)
+    public void AReadOfTheStreamRightBehindTheStoreGetsItsBytes(bool submitted, bool ownThread)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan!);
@@ -74,16 +74,7 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
             var (buffer, offset) = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: true);
             buffer.Fill(offset, 2 * Page, 0x11111111);
             harness.Scheduler.Finish();
-            // Not GpuBuffer.Fill, which tells the cache of its write.
-            var (vk, command) = (_vulkan!.DeviceInfo.Vk, new CommandBuffer(harness.Scheduler.Current.Handle));
-            var barrier = new MemoryBarrier
-            {
-                SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.MemoryWriteBit, DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
-            };
-            vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
-            vk.CmdFillBuffer(command, buffer.Handle, offset + 0x100, 4, 0x12345678);
-            vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
-            harness.Cache.NoteDeviceAddressWriter();
+            harness.StoreUnnoticed(buffer, offset + 0x100, 0x12345678);
             if (submitted) harness.Scheduler.Flush();
             if (!ownThread) Assert.True(Read());
         });

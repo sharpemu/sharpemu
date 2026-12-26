@@ -790,11 +790,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _readBack.PublishChanges();
     }
 
+    // Whether a copy made now would hold a store through an address that no scan has told of. With a queue of their own the copies run
+    // beside the newest work, otherwise behind all of it.
+    private bool CopiesHoldUnknownStores => AsyncReadback is null ? _faults.HasUnpublishedWrites : !_faults.HasPublishedWrites(_scheduler.CompletedTick);
+
     // For threads that read guest memory whatever its protection says: whether it may lack bytes the GPU owns. Asks the queued writes first.
     internal bool HasNewerBytes(ulong address, ulong size)
     {
         if (!HasGpuDirtyBytes(address, size)) return false;
-        if (_faults.HasUnpublishedWrites) return true;
+        if (CopiesHoldUnknownStores) return true;
         foreach (var range in Volatile.Read(ref _awaitedReports))
             if (range.Address < address + size && address < range.End) return true;
         return !_readBack.PublishedContains(address, size);
@@ -917,7 +921,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 if (_scheduler.IsTickKnownComplete(tick))
                 {
                     // Of a store through an address only the scan behind it tells.
-                    if (_faults.HasUnpublishedWrites) return false;
+                    if (CopiesHoldUnknownStores || !_faults.HasPublishedWrites(tick)) return false;
                     foreach (var (range, _, copy) in over) TakeStoredPages(range, copy, Shared(range, window)!.Value, noteWrites: false);
                     GiveBackUnstored(window);
                     return _readBack.Contains(first, end - first);
@@ -936,7 +940,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool ReleaseUnstored(ulong window)
     {
         using var gate = _reportGate.EnterScope();
-        if (_faults.HasUnpublishedWrites) return false;
+        if (CopiesHoldUnknownStores) return false;
         return IsReportOpen(window) || _reports.Exists(report => Shared(report.Range, window) is not null) || GiveBackUnstored(window);
     }
 
@@ -3046,7 +3050,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Behind a resource read come clean reads of other pages. So it wants the whole window, as a readback brings it.
         if (!isWrite && !_relay.IsGpuQueueThread && TryTakeUnstored(guestAddress, size) &&
             (source != GuestMemoryProfile.ReadbackSource.ShaderResourceRead ||
-             !HasGpuDirtyBytes(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes))) return true;
+             LandingRanges(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes, _scheduler.CompletedTick, new GuestSpan(guestAddress, size)).Count == 0)) return true;
         if (!_relay.IsGpuQueueThread && AsyncReadback is { } readback && GuestReadsAwaitOffQueue)
         {
             var guestFault = !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload;
@@ -3601,7 +3605,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             var pending = _eagerDownloads[index];
             if (guestAddress >= pending.WindowBegin && size <= pending.WindowEnd - pending.WindowBegin &&
-                guestAddress - pending.WindowBegin <= pending.WindowEnd - pending.WindowBegin - size)
+                guestAddress - pending.WindowBegin <= pending.WindowEnd - pending.WindowBegin - size &&
+                !MayLackStore(pending.Ticket.WaitTick, guestAddress, size))
             {
                 _eagerDownloads.RemoveAt(index);
                 ForgetTransfer(pending);
@@ -3754,7 +3759,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var busy = false;
         if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
-            streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead))
+            streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead &&
+                !_readBack.PublishedContains(guestAddress, size)))
         {
             foreach (var copy in copies)
             {
@@ -3857,7 +3863,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var published = 0;
             for (var index = 0; index < copies.Count; index++)
             {
-                owned[index] = IsPieceCurrent(pending, index) ? _gpuModifiedRanges.GetOverlappingRanges(copies[index].Address, copies[index].Size) : [];
+                owned[index] = IsPieceCurrent(pending, index)
+                    ? LandingRanges(copies[index].Address, copies[index].Size, pending.Ticket.WaitTick, consumed ? new GuestSpan(pending.GuestAddress, pending.Size) : default)
+                    : [];
                 if (owned[index].Count != 0)
                 {
                     published++;
@@ -3949,6 +3957,34 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 copy.Buffer.ReleaseForeignRead();
             }
         }
+    }
+
+    // Whether a copy that holds the stores up to the tick can lack one to the range: a store through an address, recorded behind it, of which no scan has
+    // told yet. Programs that store so go back to the same pages.
+    private bool MayLackStore(ulong tick, ulong address, ulong size) => _faults.UnpublishedWriterTick > tick && _storeDiff.AnyTracked(address, size);
+
+    // The bytes of the GPU in a range that guest memory may take from such a copy. A page that can lack a store stays with the GPU unless it is asked for.
+    private List<GuestSpan> LandingRanges(ulong address, ulong size, ulong tick, GuestSpan asked)
+    {
+        List<GuestSpan> ranges;
+        _gpuModifiedGate.EnterReadLock();
+        try
+        {
+            ranges = _gpuModifiedRanges.GetOverlappingRanges(address, size);
+        }
+        finally
+        {
+            _gpuModifiedGate.ExitReadLock();
+        }
+
+        if (ranges.Count == 0 || !MayLackStore(tick, address, size)) return ranges;
+        var landing = new AvlSpanSet();
+        foreach (var range in ranges) landing.Add(range.Address, range.Size);
+        _storeDiff.VisitTracked(address, size, page =>
+        {
+            if (page >= asked.End || asked.Address >= page + StoreDiffUploads.PageBytes) landing.Remove(page, StoreDiffUploads.PageBytes);
+        });
+        return landing.GetOverlappingRanges(address, size);
     }
 
     private bool IsPieceCurrent(PendingDownload pending, int index)
@@ -4543,8 +4579,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        // The stream reads in order. A thread of the guest has seen a label behind the stores it reads.
-        var waitTick = streamRead ? _faults.UnpublishedWriterTick : 0;
+        // The stream reads in order what the GPU has stored to. A thread of the guest has seen a label behind the stores it reads.
+        var waitTick = Math.Max(_scheduler.CompletedTick, streamRead ? _faults.UnpublishedWriterTick : 0);
         var total = 0UL;
         var ticks = new ulong[copies.Count];
         for (var index = 0; index < copies.Count; index++)

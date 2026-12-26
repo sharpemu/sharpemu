@@ -226,10 +226,12 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     private readonly record struct SourceRead(ulong Begin, ulong End, ulong Value);
 
-    internal sealed class Ticket(Slot slot, ulong value, ReadbackPiece[] pieces, ulong[] offsets, ulong[] sizes)
+    internal sealed class Ticket(Slot slot, ulong value, ulong waitTick, ReadbackPiece[] pieces, ulong[] offsets, ulong[] sizes)
     {
         public Slot Slot { get; } = slot;
         public ulong Value { get; } = value;
+        // The copies hold every store of the main queue up to this tick.
+        public ulong WaitTick { get; } = waitTick;
         public ReadbackPiece[] Pieces { get; } = pieces;
         public ulong[] Offsets { get; } = offsets;
         public ulong[] Sizes { get; } = sizes;
@@ -641,7 +643,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             _pendingSubmits.Add((command, waitTick, signalValue));
             slot.Busy = true;
             NoteSourceReads(pieces, signalValue);
-            return new Ticket(slot, signalValue, pieces, offsets, sizes);
+            return new Ticket(slot, signalValue, waitTick, pieces, offsets, sizes);
         }
 
         FlushPendingSubmitsLocked();
@@ -680,7 +682,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         lock (_queueGate) _signals.Submitted(vk.QueueSubmit2(_queue, 1, &submit, default), signalValue);
         slot.Busy = true;
         NoteSourceReads(pieces, signalValue);
-        return new Ticket(slot, signalValue, pieces, offsets, sizes);
+        return new Ticket(slot, signalValue, waitTick, pieces, offsets, sizes);
     }
 
     private void NoteSourceReads(ReadbackPiece[] pieces, ulong signalValue)

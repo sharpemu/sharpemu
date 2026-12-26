@@ -100,7 +100,7 @@ public sealed partial class GuestBufferCache
             // An eager transfer is still owned by the read-ahead list. Taking it by identity
             // prevents an intervening remap, demand or shutdown from handing us a recycled slot.
             var index = _eagerDownloads.FindIndex(entry => ReferenceEquals(entry, hint));
-            if (index < 0) return;
+            if (index < 0 || MayLackStore(hint.Ticket.WaitTick, address, size)) return;
             _eagerDownloads.RemoveAt(index);
             ForgetTransfer(hint);
             NoteHotReadback(address, size, guestFault: true);
