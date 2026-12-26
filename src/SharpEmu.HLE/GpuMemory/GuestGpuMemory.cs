@@ -452,6 +452,23 @@ public sealed class GuestGpuMemory : IDisposable
         _ = Images?.MarkCpuWrite(address, size);
     }
 
+    // Stores of the guest that raised no fault because their view was being mapped again (SharedBackingViews): their pages are marked
+    // now, and where the GPU copy of a page is the newer one, it takes the bytes, too.
+    public void NoteUnseenStores(List<(ulong Address, byte[] Bytes)> stores)
+    {
+        if (Volatile.Read(ref _attachment)?.Gpu is { IsGpuQueueThread: false } gpu)
+        {
+            _ = gpu.TryPost(() => NoteUnseenStores(stores));
+            return;
+        }
+
+        foreach (var (address, bytes) in stores)
+        {
+            MarkManagedWriteParts(address, (ulong)bytes.Length, landed: true, emulatorWrite: false);
+            Buffers?.StoreOverGpuData(address, bytes);
+        }
+    }
+
     public void PrepareEmulatorWrite(ulong address, ulong size)
     {
         if (!CoversWrites(address, size))

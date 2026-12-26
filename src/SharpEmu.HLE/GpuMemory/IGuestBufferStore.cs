@@ -22,6 +22,12 @@ public interface IGuestBufferStore
     {
     }
 
+    // Called on the GPU queue after the guest stored these bytes without a fault. Where the GPU copy of a page is the newer one, they
+    // go into that copy, as a fault would have put them over what its download brings.
+    void StoreOverGpuData(ulong address, ReadOnlySpan<byte> bytes)
+    {
+    }
+
     bool DownloadToCpu(ulong address, ulong size);
 
     bool NoteEmulatorWrite(ulong address, ulong size)

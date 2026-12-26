@@ -265,6 +265,28 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         Assert.DoesNotContain(FailingHostViews.Op.MapView, host.Log);
     }
 
+    // The rest of a cut view takes stores from the moment it is mapped again until its pages have their access back.
+    [Fact]
+    public void AStoreToTheRestOfACutViewIsFound()
+    {
+        if (!Supported) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, BackingSize);
+        var unit = Math.Max(host.Granularity, Page);
+        var address = AcquireRange(owner, host, 2 * unit);
+        Assert.True(owner.MapShared(address, 2 * unit, 0, HostPageProtection.ReadWrite, out _));
+        *(ulong*)(address + 8) = 1;
+        Assert.True(owner.SetAccess(address, unit, HostPageProtection.NoAccess));
+        host.AfterMapView = () =>
+        {
+            host.AfterMapView = null;
+            *(uint*)(address + 12) = 7;
+        };
+        Assert.True(owner.UnmapShared(address + unit, unit));
+        var (at, bytes) = Assert.Single(owner.TakeUnseenStores()!);
+        Assert.Equal((address + 12, 7u), (at, BitConverter.ToUInt32(bytes)));
+    }
+
     [Fact]
     public void OwnershipRejections_NeverReachTheHost()
     {

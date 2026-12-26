@@ -104,6 +104,8 @@ public sealed class GuestSpaceOwner : IDisposable
 
     public bool TryCopyBacking(ulong destination, ulong source, ulong size) => _views.TryCopyBacking(destination, source, size);
 
+    public List<(ulong Address, byte[] Bytes)>? TakeUnseenStores() => _views.TakeUnseenStores();
+
     public bool IsBacked(ulong address, ulong size) => _views.Contains(address, size);
 
     public bool IsBackedWithoutLock(ulong address, ulong size) => _views.ContainsWithoutLock(address, size);

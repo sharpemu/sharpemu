@@ -1660,7 +1660,9 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
         finally
         {
+            var unseen = _backedSpace?.TakeUnseenStores();
             _gate.ExitWriteLock();
+            GuestGpuMemoryHook.NoteUnseenStores(unseen);
         }
     }
 
@@ -1709,7 +1711,9 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
         finally
         {
+            var unseen = _backedSpace?.TakeUnseenStores();
             _gate.ExitWriteLock();
+            GuestGpuMemoryHook.NoteUnseenStores(unseen);
         }
     }
 

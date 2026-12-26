@@ -321,6 +321,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             GuestGpuMemoryHook.Trace(address, size, $"buffer-write-landed tracked={tracked}");
     }
 
+    void IGuestBufferStore.StoreOverGpuData(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        while (_scheduler.Active && !bytes.IsEmpty)
+        {
+            var part = bytes[..(int)Math.Min((ulong)bytes.Length, TrackerLayout.PageBytes - address % TrackerLayout.PageBytes)];
+            // Under an image the page comes back first, and the store lands over it.
+            if (_tracker.HasGpuDirtyPages(address, (ulong)part.Length) && !TryWriteOverGpuBytes(address, part) &&
+                ((IGuestBufferStore)this).MarkCpuWrite(address, (ulong)part.Length))
+                _ = _backing.TryWriteBacking(address, part);
+            address += (ulong)part.Length;
+            bytes = bytes[part.Length..];
+        }
+    }
+
     bool IGuestBufferStore.MayHoldGpuData(ulong address, ulong size) =>
         _tracker.MayHaveGpuDirtyPages(address, size) || MayHoldShaderStores(address, size);
 
