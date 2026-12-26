@@ -4487,6 +4487,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		List<GuestThreadState>? moreClaimed = null;
 		using (LockGate("WakeBlockedThreads"))
 		{
+			var dispatches = _readyDispatchThread is not null && !_readyDispatchStop;
 			foreach (var thread in _guestThreads.Values)
 			{
 				if (wakeCount >= maxCount)
@@ -4510,7 +4511,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 				thread.BlockReason = null;
 				thread.BlockDeadlineTimestamp = 0;
 				wakeCount++;
-				if (thread.ExecutorActive)
+				if (thread.ExecutorActive || !dispatches)
 				{
 					QueueReadyGuestThreadLocked(thread);
 					continue;
