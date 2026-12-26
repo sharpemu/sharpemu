@@ -110,6 +110,8 @@ public sealed class GuestSpaceOwner : IDisposable
 
     public bool IsBackedWithoutLock(ulong address, ulong size) => _views.ContainsWithoutLock(address, size);
 
+    public bool IsWholeViews(ulong address, ulong size) => _views.IsWholeViews(address, size);
+
     public bool IsRestoredView(ulong address) => _views.IsRestoredView(address);
 
     public bool TryReserveAddressRange(ulong address, ulong size)
@@ -339,6 +341,14 @@ public sealed class GuestSpaceOwner : IDisposable
             }
         }
 
+        // Lets protection of other addresses go on. The locks of the range are held already, so taking them again cannot wait.
+        public void KeepRange(object[] protectionLocks, ulong address, ulong size)
+        {
+            var range = new ProtectionRangeScope(protectionLocks, address, size, profileWait: false);
+            _protectionScope.Dispose();
+            _protectionScope = range;
+        }
+
         public void Dispose()
         {
             _protectionScope.Dispose();
@@ -347,6 +357,7 @@ public sealed class GuestSpaceOwner : IDisposable
     }
 
     private const int ProtectionLockCount = 256;
+    private const int MaxLockRefusals = 16;
     private const int ProtectionBlockShift = 22;
 
     private static ProtectionStripe[] CreateProtectionLocks()
@@ -376,11 +387,21 @@ public sealed class GuestSpaceOwner : IDisposable
             using var profile = profileWait ? GpuMemoryAccessProfile.MeasureBackingProtectionWait() : default;
             try
             {
-                while (_acquiredLockCount < _lockCount)
+                for (var refusals = 0; _acquiredLockCount < _lockCount;)
                 {
+                    var stripe = protectionLocks[GetLockIndex(_acquiredLockCount)];
                     var taken = false;
-                    try { Monitor.Enter(protectionLocks[GetLockIndex(_acquiredLockCount)], ref taken); }
+                    try
+                    {
+                        if (_acquiredLockCount == 0 || refusals == MaxLockRefusals) Monitor.Enter(stripe, ref taken);
+                        else Monitor.TryEnter(stripe, ref taken);
+                    }
                     finally { if (taken) _acquiredLockCount++; }
+                    if (taken) continue;
+                    // Its owner can sit in the host for long. Nobody has to wait for the other locks meanwhile.
+                    refusals++;
+                    Dispose();
+                    lock (stripe) { }
                 }
             }
             catch
@@ -417,7 +438,7 @@ public sealed class GuestSpaceOwner : IDisposable
             return false;
         }
 
-        using (EnterMappingLock())
+        lock (_mappingLock)
         {
             for (ulong done = 0; done < size;)
             {
@@ -442,24 +463,38 @@ public sealed class GuestSpaceOwner : IDisposable
     // Called under _mappingLock.
     private bool MapSharedView(ulong address, ulong size, ulong offset, HostPageProtection protection, out HostViewFailure failure)
     {
-        if (!TryTakeFreeRange(address, size))
+        var scope = EnterMappingLock();
+        try
         {
-            failure = HostViewFailure.AddressUnavailable;
-            return false;
-        }
+            if (!TryTakeFreeRange(address, size))
+            {
+                failure = HostViewFailure.AddressUnavailable;
+                return false;
+            }
 
-        if (_views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure))
-        {
             if (!TryAddMappedRange(address, size, RangeKind.Backed))
             {
                 OnFatal($"Cannot map shared backing. A mapped range overlaps 0x{address:X16}.");
             }
 
-            return true;
+            // The host call takes a while, and a title that streams maps piece after piece.
+            scope.KeepRange(_protectionLocks, address, size);
+            if (_views.TryMapReservedRange(address, size, offset, GetBackingProtection(protection), out failure))
+            {
+                return true;
+            }
+        }
+        finally
+        {
+            scope.Dispose();
         }
 
-        AddFreeRange(address, size);
-        return false;
+        using (EnterMappingLock())
+        {
+            _ = TryRemoveMappedRanges(address, size, RangeKind.Backed);
+            AddFreeRange(address, size);
+            return false;
+        }
     }
 
     public bool UnmapShared(ulong address, ulong size)
@@ -470,29 +505,57 @@ public sealed class GuestSpaceOwner : IDisposable
             return false;
         }
 
-        using (EnterMappingLock())
+        lock (_mappingLock)
         {
-            if (!HasOnlyRangeKind(address, size, RangeKind.Backed))
+            bool whole;
+            var scope = EnterMappingLock();
+            try
             {
-                return false;
-            }
-
-            using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingUnmapHost))
-            {
-                if (!_views.Unmap(address, size, out var holePreserved) || !holePreserved)
+                if (!HasOnlyRangeKind(address, size, RangeKind.Backed))
                 {
                     return false;
                 }
+
+                whole = _views.IsWholeViews(address, size);
+                if (whole)
+                {
+                    // Protection of the range waits, and finds nothing mapped then.
+                    RemoveBackedRange();
+                    scope.KeepRange(_protectionLocks, address, size);
+                }
+
+                bool unmapped;
+                using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingUnmapHost))
+                    unmapped = _views.Unmap(address, size, out var holePreserved) && holePreserved;
+                if (unmapped)
+                {
+                    if (!whole) RemoveBackedRange();
+                    AddFreeRange(address, size);
+                    return true;
+                }
+            }
+            finally
+            {
+                scope.Dispose();
             }
 
+            if (whole)
+            {
+                // The views still stand. Each is a range of its own, as the host changes the access of one view at a time.
+                using (EnterMappingLock())
+                    foreach (var view in _views.ViewsIn(address, size)) _ = TryAddMappedRange(view.Address, view.Size, RangeKind.Backed);
+            }
+
+            return false;
+        }
+
+        void RemoveBackedRange()
+        {
             using var bookkeepingProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BackingUnmapBookkeeping);
             if (!TryRemoveMappedRanges(address, size, RangeKind.Backed))
             {
                 OnFatal($"No shared backing record exists at 0x{address:X16}.");
             }
-
-            AddFreeRange(address, size);
-            return true;
         }
     }
 

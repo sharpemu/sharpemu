@@ -54,6 +54,51 @@ public sealed unsafe partial class GuestSpaceOwnerTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void AMappingHoldsUpNoProtectionOfOtherBlocks(bool unmap)
+    {
+        if (!Supported) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, BackingSize);
+        var address = AcquireRange(owner, host, 2 * ProtectionBlockBytes);
+        var otherAddress = address + ProtectionBlockBytes;
+        Assert.True(owner.MapShared(otherAddress, Page, Page, HostPageProtection.ReadWrite, out _));
+        if (unmap) Assert.True(owner.MapShared(address, Page, 0, HostPageProtection.ReadWrite, out _));
+        WithProtectionPaused(host, address,
+            () => Assert.True(unmap ? owner.UnmapShared(address, Page) : owner.MapShared(address, Page, 0, HostPageProtection.ReadWrite, out _)),
+            () => Assert.True(owner.SetTransientAccess(otherAddress, Page, HostPageProtection.ReadOnly)),
+            mustCompleteWhilePaused: true, pauseMapping: true);
+    }
+
+    // A mapping change needs the locks of all blocks. While it waits for one, protection of the others goes on.
+    [Fact]
+    public void AChangeThatWaitsForOneProtectionHoldsUpNoOther()
+    {
+        if (!Supported) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, BackingSize);
+        var address = AcquireRange(owner, host, 3 * ProtectionBlockBytes);
+        var (other, paused) = (address, address + ProtectionBlockBytes);
+        // The locks are taken in the order of their index.
+        if (other / ProtectionBlockBytes % 256 > paused / ProtectionBlockBytes % 256) (other, paused) = (paused, other);
+        Assert.True(owner.MapShared(other, Page, 0, HostPageProtection.ReadWrite, out _));
+        Assert.True(owner.MapShared(paused, Page, Page, HostPageProtection.ReadWrite, out _));
+        var changed = false;
+        var change = new Thread(() => changed = owner.MapShared(address + 2 * ProtectionBlockBytes, Page, 2 * Page, HostPageProtection.ReadWrite, out _)) { IsBackground = true };
+        WithProtectionPaused(host, paused,
+            () => Assert.True(owner.SetTransientAccess(paused, Page, HostPageProtection.ReadOnly)),
+            () =>
+            {
+                change.Start();
+                Assert.False(change.Join(200));
+                Assert.True(owner.SetTransientAccess(other, Page, HostPageProtection.ReadOnly));
+            },
+            mustCompleteWhilePaused: true);
+        Assert.True(change.Join(TimeSpan.FromSeconds(5)) && changed);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void ProtectionOrdersLockCollisionsAndFullLockCoverage(bool coverAllLocks)
     {
         if (!Supported) return;
@@ -231,7 +276,7 @@ public sealed unsafe partial class GuestSpaceOwnerTests
             if (currentAddress != address || Interlocked.Exchange(ref intercepted, 1) != 0) return;
             Pause();
         };
-        if (pauseMapping) host.AfterMapView = Pause;
+        if (pauseMapping) (host.AfterMapView, host.AfterUnmapView) = (Pause, (_, _) => Pause());
         var protectionThread = new Thread(() =>
         {
             try { protection(); }
@@ -267,6 +312,7 @@ public sealed unsafe partial class GuestSpaceOwnerTests
                 Assert.True(competitorThread.Join(TimeSpan.FromSeconds(10)));
             host.BeforeChangeAccess = null;
             host.AfterMapView = null;
+            host.AfterUnmapView = null;
         }
         Assert.Null(protectionFailure);
         Assert.Null(competitorFailure);

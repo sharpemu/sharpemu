@@ -287,6 +287,27 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         Assert.Equal((address + 12, 7u), (at, BitConverter.ToUInt32(bytes)));
     }
 
+    // The host changes the access of one view at a time, also after it has refused to unmap them.
+    [Fact]
+    public void ViewsThatStayMappedKeepTheirBorders()
+    {
+        if (!Supported) return;
+        const ulong view = SharedBackingViews.LargestView;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, 2 * view);
+        var address = ProbeGuestAddress(host, 2 * view);
+        Assert.True(owner.TryReserveAddressRange(address, 2 * view));
+        Assert.True(owner.MapShared(address, 2 * view, 0, HostPageProtection.ReadWrite, out _));
+        host.FailNext(FailingHostViews.Op.UnmapView);
+        Assert.False(owner.UnmapShared(address, 2 * view));
+
+        var changes = new List<(ulong, ulong)>();
+        host.BeforeChangeAccess = (start, size) => changes.Add((start - address, size));
+        Assert.True(owner.SetAccess(address, 2 * view, HostPageProtection.ReadOnly));
+        Assert.Equal([(0, view), (view, view)], changes);
+        Assert.True(owner.UnmapShared(address, 2 * view));
+    }
+
     [Fact]
     public void OwnershipRejections_NeverReachTheHost()
     {

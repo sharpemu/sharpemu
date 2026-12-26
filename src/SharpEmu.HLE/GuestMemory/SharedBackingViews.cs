@@ -732,26 +732,53 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     public bool Contains(ulong address, ulong size)
     {
-        if (size == 0 || ulong.MaxValue - address < size)
+        // A change holds the lock over its host call. Only a no has to wait for that: the rest of a cut view is on its way back.
+        if (ContainsWithoutLock(address, size))
         {
-            return false;
+            return true;
         }
 
         lock (_lock)
         {
-            var end = address + size;
-            var current = address;
-            while (current < end)
+            return ContainsWithoutLock(address, size);
+        }
+    }
+
+    // The views from the address on, one behind the other, up to the end of the range.
+    public List<(ulong Address, ulong Size)> ViewsIn(ulong address, ulong size)
+    {
+        var views = new List<(ulong, ulong)>();
+        lock (_lock)
+        {
+            for (var view = _views.FindAtOrBelow(address); view.Size != 0 && view.Address == address && size != 0; view = _views.FindAtOrBelow(address))
             {
-                if (!TryFindRecord(current, 1, out var record))
+                views.Add((view.Address, view.Size));
+                address += view.Size;
+                size -= Math.Min(size, view.Size);
+            }
+        }
+
+        return views;
+    }
+
+    // Whether the range cuts no view and leaves none out.
+    public bool IsWholeViews(ulong address, ulong size)
+    {
+        lock (_lock)
+        {
+            var current = address;
+            while (current < address + size)
+            {
+                var record = _views.FindAtOrBelow(current);
+                if (record.Size == 0 || record.Address != current)
                 {
                     return false;
                 }
 
-                current = Math.Min(end, record.Address + record.Size);
+                current += record.Size;
             }
 
-            return true;
+            return current == address + size;
         }
     }
 
