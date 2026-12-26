@@ -532,7 +532,6 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             return;
         }
 
-        WaitForHandedOffSubmissions();
         var worker = _submitWorker;
         if (worker is null)
         {
@@ -578,7 +577,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
     }
 
-    // The submit thread sends the work up to the tick, for a reader that waits for it. This thread waits only for a batch that is still on its way.
+    // The submit thread sends the work up to the tick, for a reader that waits for it. This thread waits only when the driver is several batches behind.
     internal void HandOff(ulong tick)
     {
         if (tick >= CurrentTick) FlushDeferred(default);
