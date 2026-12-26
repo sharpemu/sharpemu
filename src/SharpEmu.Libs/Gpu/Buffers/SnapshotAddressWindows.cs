@@ -3,6 +3,7 @@
 
 using System.Runtime.CompilerServices;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
@@ -21,8 +22,14 @@ internal static class SnapshotAddressWindows
     // The old planner can construct a handle by reading guest memory on the CPU. If the GPU
     // rereads that pointer it could still land inside the old wide window but outside ours.
     // Verify the actual frozen shader inputs even for siblings that keep their wide window.
-    internal static bool MatchesBase(ShaderProgramInfo program, DeviceAddressRange range, ReadOnlySpan<uint> data, ReadOnlySpan<uint> table)
+    internal static bool MatchesBase(ShaderProgramInfo program, DeviceAddressRange range, ReadOnlySpan<uint> data, ReadOnlySpan<uint> table) =>
+        TryGetBase(program, range, data, table, out var start, out var size) && (range.Base, range.Size) == (start, size);
+
+    // The range from the pointer that the program was handed.
+    internal static bool TryGetBase(ShaderProgramInfo program, DeviceAddressRange range, ReadOnlySpan<uint> data, ReadOnlySpan<uint> table,
+        out ulong start, out ulong size)
     {
+        start = size = 0;
         if (!range.Planned || range.Written || program.Plan is not { } plan || range.Handle >= plan.DeviceAddressRanges.Count ||
             Bases.GetValue(program, BuildBases)[range.Handle] is not { } source) return false;
         Span<ulong> stack = stackalloc ulong[MaxSteps];
@@ -31,9 +38,11 @@ internal static class SnapshotAddressWindows
         // Reproduce EvaluateRange's 48-bit pointer, signed displacement and scalar alignment
         // without incrementing its materialization counters a second time.
         var first = handle.Bounded ? handle.FirstByte : Math.Min(handle.FirstByte, 0);
-        var start = unchecked((low | ((ulong)high << 32)) + (ulong)first) & 0xFFFF_FFFF_FFFFul;
+        start = unchecked((low | ((ulong)high << 32)) + (ulong)first) & 0xFFFF_FFFF_FFFFul;
         var pad = handle.AlignScalarReads ? start & 3ul : 0;
-        return range.Base == start - pad && range.Size == (handle.Bounded ? handle.Extent : DeviceAddressRangePlanner.MaxRangeBytes) + pad;
+        start -= pad;
+        size = (handle.Bounded ? handle.Extent : DeviceAddressRangePlanner.MaxRangeBytes) + pad;
+        return true;
     }
 
     private static AddressBase?[] BuildBases(ShaderProgramInfo program)
@@ -42,15 +51,41 @@ internal static class SnapshotAddressWindows
         var result = new AddressBase?[plan.DeviceAddressRanges.Count];
         if (program.Stage is not (ShaderStageKind.Compute or ShaderStageKind.Pixel) ||
             program.TessellationFactorBuffer >= 0 || program.CallRecordCallees.Count != 0 ||
-            program.Bindings is null || !FiniteAddressWindows.CanUseGraph(plan)) return result;
+            program.Bindings is null || !FiniteAddressWindows.KnowsRegisters(plan)) return result;
+        var usable = FiniteAddressWindows.CanUseGraph(plan);
+        // The lanes that the mask left out can hold an older pointer in their vector registers.
+        var masked = usable ? [] : plan.Graph.Program.Instructions.Where(static i => i.Control is Gen5GlobalMemoryControl { ScalarAddress: >= 106 })
+            .Select(static i => i.Pc).ToHashSet();
         foreach (var range in plan.DeviceAddressRanges)
         {
             var low = new List<Step>();
             var high = new List<Step>();
-            if (range.Plannable && Compile(program, range.BaseLow, low, 0) && Compile(program, range.BaseHigh, high, 0))
+            if (range.Plannable && !range.MemoryIndices.Any(index => masked.Contains(plan.Memory[index].Pc)) &&
+                (HandedWord(range.BaseLow) ?? (usable ? range.BaseLow : null)) is { } baseLow &&
+                (HandedWord(range.BaseHigh) ?? (usable ? range.BaseHigh : null)) is { } baseHigh &&
+                Compile(program, baseLow, low, 0) && Compile(program, baseHigh, high, 0))
                 result[range.Handle] = new(low.ToArray(), high.ToArray());
         }
         return result;
+    }
+
+    // The word handed to the program that the value is on every path, or null. In a scalar register the mask has no part in it.
+    private static ScalarValue? HandedWord(ScalarValue value)
+    {
+        ScalarValue? word = null;
+        var seen = new HashSet<ScalarValue>();
+        var open = new Stack<ScalarValue>([value]);
+        while (open.TryPop(out var next))
+        {
+            if (!seen.Add(next)) continue;
+            if (next.Kind == ScalarValueKind.Phi)
+                foreach (var operand in next.Operands) open.Push(operand);
+            else if (next.Kind is ScalarValueKind.UserData or ScalarValueKind.ResourceTableWord &&
+                (word is null || (word.Kind, word.Payload) == (next.Kind, next.Payload))) word = next;
+            else return null;
+        }
+
+        return word;
     }
 
     internal static bool TryAppend(ShaderProgramInfo program, uint handle, ulong address,

@@ -1126,6 +1126,101 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         harness.Shutdown();
     }
 
+    // One dispatch of a slice reads a word its scalars name, the other its whole window, since it reads the mask. The page between the two waits.
+    // Handed another pointer than its window was planned with, the second takes all that a window of the slice reaches, its own pointer's included.
+    [Theory]
+    [InlineData(true, false, new[] { false, true, false })]
+    [InlineData(false, false, new[] { false, false, false })]
+    [InlineData(false, true, new[] { true, false, false })]
+    public void PrepareDeviceAddresses_ASliceStaysNarrowWhileEveryPointerIsKnown(bool known, bool alone, bool[] waiting)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x30000, ReadWrite);
+        uint[] Scalars(ulong pointer) => [(uint)pointer, (uint)(pointer >> 32), 0x40];
+        ShaderStageResources Stage(ulong pointer, ulong planned, bool mask = false)
+        {
+            var load = ScalarLoad(mask ? 4u : 0, 0, 30, dynamicOffsetRegister: 2);
+            var plan = Extract(mask ? Program(Sop1(0, "SAndSaveexecB64", 28, SharpEmu.ShaderCompiler.Gen5Operand.Scalar(2)), load, EndProgram(12)) : Program(load, EndProgram(8)), 0, 3);
+            return new(WindowedProgram(plan, 3, usesFlattenedTable: false), new ResourceSnapshot
+            {
+                UserData = Scalars(pointer), DeviceAddressRanges = DeviceAddressRangePlanner.Evaluate(plan, Inputs(Scalars(planned))),
+            });
+        }
+
+        var second = Stage(address + (known ? 0x20000u : 0x10000u), address + 0x20000, mask: known);
+        Assert.Equal(waiting, PagesWaitingBehind(presenter, address, alone ? [second] : [Stage(address, address), second]));
+        presenter.Harness.Shutdown();
+    }
+
+    // Both pointers of the dispatch are known, but only what it reads through the second. The page between the two waits.
+    [Fact]
+    public void PrepareDeviceAddresses_ADispatchIsNarrowThroughOneOfItsPointers()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x30000, ReadWrite);
+        var plan = SharpEmu.Libs.Tests.Gpu.Buffers.ActiveAddressWindowTests.MixedLoads();
+        var table = new uint[plan.TableReads.Count];
+        var ranges = plan.DeviceAddressRanges.Select(range =>
+        {
+            var pointer = address + (range.Handle == 0 ? 0x28010u : 0x10u);
+            (table[range.BaseLow.Payload], table[range.BaseHigh.Payload]) = ((uint)pointer, (uint)(pointer >> 32));
+            return new DeviceAddressRange(range.Handle, unchecked(pointer + (ulong)range.FirstByte), DeviceAddressRangePlanner.MaxRangeBytes, true, false);
+        }).ToArray();
+        var stage = new ShaderStageResources(WindowedProgram(plan, 8, usesFlattenedTable: true), new ResourceSnapshot
+        {
+            UserData = new uint[8], FlattenedResourceTable = table, DeviceAddressRanges = ranges,
+        });
+        Assert.Equal([false, true, false], PagesWaitingBehind(presenter, address, stage));
+        presenter.Harness.Shutdown();
+    }
+
+    private static ShaderProgramInfo WindowedProgram(ShaderResourcePlan plan, uint registers, bool usesFlattenedTable) => new()
+    {
+        Stage = ShaderStageKind.Compute, Hash = plan.Hash, Plan = plan, UserDataCount = registers, UsesDeviceAddresses = true,
+        DeviceAddressReadsWindowed = plan.DeviceAddressReadsWindowed, DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes,
+        Resources = new SpecializedResourceInfo { Info = plan.Info },
+        Bindings = BindingLayout.Allocate(plan.Info, Enumerable.Range(0, (int)registers).Select(static index => (uint)index).ToArray(), false, usesFlattenedTable, false, 0),
+    };
+
+    // Which of the pages at 0, 64 and 160 KiB still wait for their upload when a slice with these dispatches has swept what they read.
+    private static bool[] PagesWaitingBehind(PresenterUnderTest presenter, ulong address, params ShaderStageResources[] stages)
+    {
+        var harness = presenter.Harness;
+        ulong[] pages = [address, address + 0x10000, address + 0x28000];
+        var waiting = new bool[pages.Length];
+        presenter.SetField("_prologueWindowSpans", new List<GuestSpan>());
+        var segment = Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_segment", PresenterUnderTest.InstanceMembers)!.FieldType)!;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x30000, isWritten: false);
+                presenter.SetField("_segment", segment);
+                foreach (var stage in stages)
+                {
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    _ = presenter.RenderHost.PrepareBindings(stage);
+                    presenter.SetField("_worker", true);
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.SetField("_worker", false);
+                }
+
+                foreach (var page in pages) Assert.True(harness.Store.MarkCpuWrite(page, 4));
+                presenter.InvokeMethod("RecordSlicePrologue", segment.GetType().GetField("Requests")!.GetValue(segment));
+                for (var index = 0; index < pages.Length; index++) waiting[index] = harness.Cache.HasCpuDirtyPages(pages[index], 4);
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        return waiting;
+    }
+
     [Fact]
     public void PrepareBindings_MergesDeviceAddressRangesBeforeBuffersAreBound()
     {

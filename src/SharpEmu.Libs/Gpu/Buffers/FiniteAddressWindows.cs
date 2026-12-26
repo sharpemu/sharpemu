@@ -22,16 +22,20 @@ internal static class FiniteAddressWindows
 
     internal static bool CanUseGraph(ShaderResourcePlan plan)
     {
-        var instructions = plan.Graph.Program.Instructions;
         // The symbolic graph starts with full EXEC. The backend can enter a partial wave.
         // A shader reading that mask can fold it into an apparently constant offset.
-        return !(Gen5ShaderCallLinker.IsLinked(plan.Graph.Program) || instructions.Any(i =>
+        return KnowsRegisters(plan) && !plan.Graph.Program.Instructions.Any(i =>
             i.Opcode.Contains("exec", StringComparison.OrdinalIgnoreCase) ||
-            i.Opcode.Contains("Movrel", StringComparison.OrdinalIgnoreCase) || i.Opcode.Contains("GprIdx", StringComparison.OrdinalIgnoreCase) ||
-            i.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64" or "VReadfirstlaneB32" or "VReadlaneB32" or "VWritelaneB32" ||
+            i.Opcode is "VReadfirstlaneB32" or "VReadlaneB32" or "VWritelaneB32" ||
             i.Sources.Any(s => s is { Kind: Gen5OperandKind.ScalarRegister, Value: 126 or 127 } or
-                { Kind: Gen5OperandKind.EncodedConstant, Value: 252 })));
+                { Kind: Gen5OperandKind.EncodedConstant, Value: 252 }));
     }
+
+    // Whether the graph has seen every store to a register: the program calls nothing and names none by another.
+    internal static bool KnowsRegisters(ShaderResourcePlan plan) =>
+        !(Gen5ShaderCallLinker.IsLinked(plan.Graph.Program) || plan.Graph.Program.Instructions.Any(i =>
+            i.Opcode.Contains("Movrel", StringComparison.OrdinalIgnoreCase) || i.Opcode.Contains("GprIdx", StringComparison.OrdinalIgnoreCase) ||
+            i.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64"));
 
     internal static bool HasSteadyExec(ShaderResourcePlan plan)
     {

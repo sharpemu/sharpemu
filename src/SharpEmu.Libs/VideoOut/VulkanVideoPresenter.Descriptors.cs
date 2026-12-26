@@ -1750,7 +1750,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (windowed)
                     {
                         Requests.BdaWindows.AddRange(_bdaWindows);
-                        Requests.FiniteProof |= CollectFiniteWindows(preparation, Requests.FiniteWindows);
+                        Requests.FiniteProof |= FindReadWindows(preparation, Requests.FiniteWindows);
                     }
                     else
                     {
@@ -1785,17 +1785,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 GuestBufferCache.ClipSpansToWindows(spans, _bdaWindows, _bdaWindowSpans);
                 _finiteWindows.Clear();
-                var proof = CollectFiniteWindows(preparation, _finiteWindows);
-                if (proof == WindowProof.Unknown && BoundedDeviceAddressReads && !preparation.WritesDeviceAddresses &&
-                    preparation.Stages.Count == 1 && preparation.Stages[0] is { CallRecordRanges.Length: 0 } stage &&
-                    stage.Stage.Resources.DeviceAddressRanges is { Length: 2 } ranges)
-                {
-                    _finiteWindows.Clear();
-                    if (ActiveAddressWindows.TryAppend(stage.Program, ranges, stage.Stage.Resources.FlattenedResourceTable,
-                        _finiteWindows, out var narrower, mixed: true) && narrower)
-                        proof = WindowProof.Narrowed;
-                }
-                PrepareWindows(_bdaWindowSpans, _bdaSpanMapping, _finiteWindows, proof);
+                PrepareWindows(_bdaWindowSpans, _bdaSpanMapping, _finiteWindows, FindReadWindows(preparation, _finiteWindows));
                 return;
             }
 
@@ -1823,6 +1813,22 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly List<(ulong Start, ulong End)> _finiteWindows = [];
         private readonly List<GuestSpan> _finiteMapped = [];
 
+        // Adds what the stages can read. A stage whose pointers are not known for sure proves nothing for its whole slice.
+        private WindowProof FindReadWindows(RenderPreparation preparation, List<(ulong Start, ulong End)> windows)
+        {
+            var first = windows.Count;
+            var proof = CollectFiniteWindows(preparation, windows);
+            var whole = windows.Count;
+            if (proof == WindowProof.Narrowed || !BoundedDeviceAddressReads || preparation.WritesDeviceAddresses ||
+                preparation.Stages.Count != 1 || preparation.Stages[0] is not { CallRecordRanges.Length: 0 } stage ||
+                stage.Stage.Resources.DeviceAddressRanges is not { Length: 2 } ranges ||
+                !ActiveAddressWindows.TryAppend(stage.Program, ranges, stage.Stage.Resources.FlattenedResourceTable, windows, out var narrower, mixed: true))
+                return proof;
+            // Its windows take the place of the whole ones, unless they are no better.
+            windows.RemoveRange(narrower ? first : whole, narrower ? whole - first : windows.Count - whole);
+            return narrower ? WindowProof.Narrowed : proof;
+        }
+
         private static WindowProof CollectFiniteWindows(RenderPreparation preparation, List<(ulong Start, ulong End)> windows)
         {
             if (!BoundedDeviceAddressReads || preparation.WritesDeviceAddresses) return WindowProof.Unknown;
@@ -1837,30 +1843,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (var index = 0; index < ranges.Length; index++)
                 {
                     var range = ranges[index];
-                    if (range.Handle != index || !SnapshotAddressWindows.MatchesBase(program, range, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable))
-                    {
-                        if (index == 0 && program.Stage == ShaderStageKind.Compute &&
-                            ActiveAddressWindows.TryAppend(program, ranges, stage.Stage.Resources.FlattenedResourceTable, windows, out var narrowed))
-                        {
-                            if (narrowed) proof |= WindowProof.Narrowed;
-                            break;
-                        }
-                        return WindowProof.Unknown;
-                    }
-                    if (!program.DeviceAddressReadsWindowed || range.Size < DeviceAddressRangePlanner.MaxRangeBytes)
+                    var known = range.Handle == index && SnapshotAddressWindows.MatchesBase(program, range, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable);
+                    if (known && (!program.DeviceAddressReadsWindowed || range.Size < DeviceAddressRangePlanner.MaxRangeBytes))
                     {
                         if (range.Size != 0) windows.Add((range.Base, range.Base + range.Size));
                         continue;
                     }
-                    if (FiniteAddressWindows.ForHandle(program.Plan, range.Handle) is { } bands &&
+                    if (known && FiniteAddressWindows.ForHandle(program.Plan, range.Handle) is { } bands &&
                         plan.DeviceAddressWindowBytes == program.DeviceAddressWindowBytes)
                     {
                         foreach (var band in bands) windows.Add((range.Base + band.Address, range.Base + band.End));
                         proof |= WindowProof.Narrowed;
                     }
-                    else if (SnapshotAddressWindows.TryAppend(program, range.Handle,
+                    else if (known && SnapshotAddressWindows.TryAppend(program, range.Handle,
                         range.Base, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable, windows))
                         proof |= WindowProof.Narrowed;
+                    else if (index == 0 && program.Stage == ShaderStageKind.Compute &&
+                        ActiveAddressWindows.TryAppend(program, ranges, stage.Stage.Resources.FlattenedResourceTable, windows, out var narrowed))
+                    {
+                        if (narrowed) proof |= WindowProof.Narrowed;
+                        break;
+                    }
+                    else if (!known) return WindowProof.Unknown;
                     else windows.Add((range.Base, range.Base + program.DeviceAddressWindowBytes));
                 }
             }
@@ -1938,13 +1942,17 @@ internal static unsafe partial class VulkanVideoPresenter
                         continue;
                     }
 
-                    if (bytes == 0 || range.Base >= DeviceAddressSpaceEnd || DeviceAddressSpaceEnd - range.Base < bytes)
+                    // The program reads from the pointer it was handed, whatever guest memory held when the range was planned.
+                    var handed = SnapshotAddressWindows.TryGetBase(stage.Program, range, stage.ShaderData, stage.Stage.Resources.FlattenedResourceTable,
+                        out var start, out _) ? start : range.Base;
+                    if (bytes == 0 || Math.Max(range.Base, handed) > DeviceAddressSpaceEnd - bytes)
                     {
                         windows.Clear();
                         return false;
                     }
 
                     windows.Add((range.Base, range.Base + bytes));
+                    if (handed != range.Base) windows.Add((handed, handed + bytes));
                 }
             }
 
