@@ -190,6 +190,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
     {
         if (!IsSupportedHost || !IdleWaitHooks.IsSupported) return;
         var calls = AssembleRegisterCheck(worked);
+        *(long*)(_data + WorkOffset) = 1;
         var result = (ulong)_data + OutputOffset + ResultOffset;
         var run = (delegate* unmanaged<void>)_code;
         run();
@@ -264,6 +265,72 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OneWorkerOfAPoolStaysAwake(bool afterOneThatEnds)
+    {
+        if (!IsSupportedHost || !IdleWaitHooks.IsSupported) return;
+        var call = AssembleRegisterCheck(false)[0];
+        var code = (nint)_code;
+        Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(1_000_000, [call], []), IdleWaitHooks.SingleWaiter));
+        IdleWaitHooks.SetPolicy(call, new IdleWaitHooks.Policy(0, 0, 1, 5000, 5000));
+        if (afterOneThatEnds)
+        {
+            var first = new Thread(() =>
+            {
+                for (var round = 0; round < 1000; round++) ((delegate* unmanaged<void>)code)();
+            });
+            first.Start();
+            first.Join();
+            Thread.Sleep(5);
+        }
+
+        // On a busy host the workers can begin too far apart: then a later one takes over. One try in which they begin together is enough.
+        var rounds = new int[4];
+        Assert.True(Enumerable.Range(0, 50).Any(_ => OneStaysAwake(code, rounds)), string.Join(' ', rounds));
+    }
+
+    // The one that stays awake takes work. Its place is free at once for the next that begins to wait.
+    [Fact]
+    public void AWorkerThatTakesWorkGivesItsPlaceAway()
+    {
+        if (!IsSupportedHost || !IdleWaitHooks.IsSupported) return;
+        var calls = AssembleRegisterCheck(true);
+        Assert.True(IdleWaitHooks.TryInstall(new IdleLoop(1_000_000, [calls[1]], [calls[0]]), IdleWaitHooks.SingleWaiter));
+        IdleWaitHooks.SetPolicy(calls[1], new IdleWaitHooks.Policy(0, 0, 1, 100, 100));
+        bool StaysAwakeAfter(int times, bool work)
+        {
+            *(long*)(_data + WorkOffset) = work ? 1 : 0;
+            for (var time = 0; time < times; time++) ((delegate* unmanaged<void>)_code)();
+            return IdleWaitHooks.HasAwakeWorker(calls[1]);
+        }
+
+        Assert.Equal([true, false, true], new[] { StaysAwakeAfter(10, work: false), StaysAwakeAfter(1, work: true), StaysAwakeAfter(10, work: false) });
+    }
+
+    private static bool OneStaysAwake(nint code, int[] rounds)
+    {
+        Array.Clear(rounds);
+        var stopping = false;
+        using var start = new Barrier(rounds.Length);
+        var threads = Enumerable.Range(0, rounds.Length).Select(index => new Thread(() =>
+        {
+            start.SignalAndWait();
+            while (!Volatile.Read(ref stopping))
+            {
+                ((delegate* unmanaged<void>)code)();
+                Interlocked.Increment(ref rounds[index]);
+            }
+        })).ToArray();
+        foreach (var thread in threads) thread.Start();
+        SpinWait.SpinUntil(() => rounds.Max() > 500, 100);
+        var alone = rounds.Max() > 500 && rounds.Order().ElementAt(2) * 4 < rounds.Max();
+        Volatile.Write(ref stopping, true);
+        foreach (var thread in threads) thread.Join();
+        return alone;
+    }
+
     private static bool IsSupportedHost =>
         OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
 
@@ -284,8 +351,16 @@ public sealed unsafe class IdleLoopTests : IDisposable
             for (var index = 6; index < 16; index++) a.movups(__xmmword_ptr[rsp + (index - 6) * 16], new AssemblerRegisterXMM(Register.XMM0 + index));
             a.mov(rax, output);
             for (var index = 0; index < 16; index++) a.vmovups(new AssemblerRegisterYMM(Register.YMM0 + index), __ymmword_ptr[rax + index * 32]);
-            if (worked) a.Label(ref work);
-            if (worked) a.call(target);
+            if (worked)
+            {
+                var idle = a.CreateLabel();
+                a.cmp(__qword_ptr[rax + (WorkOffset - OutputOffset)], 0);
+                a.je(idle);
+                a.Label(ref work);
+                a.call(target);
+                a.Label(ref idle);
+            }
+
             for (var index = 0; index < _checkedRegisters.Length; index++) a.mov(_checkedRegisters[index], Pattern(index));
             a.cmp(al, 0x80);
             a.Label(ref wait);

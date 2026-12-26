@@ -41,6 +41,9 @@ internal static unsafe class IdleWaitHooks
     private const int ScaleOffset = 16;
     private const int MinimumOffset = 24;
     private const int MaximumOffset = 32;
+    // The cell of the one worker of a pool that waits like a single waiter, or 0. Other loops have no seat.
+    private const int SeatOffset = 40;
+    private const int NoSeat = 1;
 
     private const int PlaceOffset = 0;
     private const int StartOffset = 8;
@@ -69,6 +72,7 @@ internal static unsafe class IdleWaitHooks
     private static readonly Dictionary<ulong, ulong> _targets = [];
     private static readonly List<(ulong Start, int Used)> _regions = [];
     private static byte* _cells;
+    private static ulong _singleWaiter;
     private static int* _attachedCells;
     private static uint _tlsSlot;
 
@@ -103,13 +107,13 @@ internal static unsafe class IdleWaitHooks
     {
         lock (_gate)
         {
-            var policyAddress = (ulong)NativeMemory.AlignedAlloc(CacheLineBytes, CacheLineBytes);
-            WritePolicy(policyAddress, policy);
+            var policyAddress = AllocatePolicy(policy);
+            *(ulong*)(policyAddress + SeatOffset) = NoSeat;
             _loops.Add(new Loop(loop.WaitCalls[0], loop.Instructions, policyAddress));
             var identifier = _loops.Count;
             foreach (var work in loop.WorkCalls)
             {
-                if (!TryRedirect(work, target => EmitWorkStub(target, identifier))) return false;
+                if (!TryRedirect(work, target => EmitWorkStub(target, identifier, policyAddress))) return false;
             }
 
             var roundLimit = (int)Ticks(RoundMarginMicroseconds) + loop.Instructions * CyclesPerInstruction;
@@ -121,7 +125,9 @@ internal static unsafe class IdleWaitHooks
     {
         lock (_gate)
         {
-            WritePolicy(_loops[FindLoop(waitCall)].Policy, policy);
+            var address = _loops[FindLoop(waitCall)].Policy;
+            WritePolicy(address, policy);
+            Interlocked.CompareExchange(ref *(ulong*)(address + SeatOffset), 0, NoSeat);
         }
     }
 
@@ -141,6 +147,15 @@ internal static unsafe class IdleWaitHooks
         {
             var identifier = FindLoop(waitCall) + 1;
             return Enumerable.Range(0, CellsInUse).Count(index => IsAsleep(index) && Volatile.Read(ref *(int*)(Cell(index) + LoopOffset)) == identifier);
+        }
+    }
+
+    // Whether a worker of the pool holds the place of the one that waits like a single waiter.
+    internal static bool HasAwakeWorker(ulong waitCall)
+    {
+        lock (_gate)
+        {
+            return Volatile.Read(ref *(ulong*)(_loops[FindLoop(waitCall)].Policy + SeatOffset)) is not (0 or NoSeat);
         }
     }
 
@@ -228,6 +243,13 @@ internal static unsafe class IdleWaitHooks
 
     private static ulong Ticks(double microseconds) => (ulong)(microseconds * KernelRuntimeCompatExports.HostTscFrequency / 1_000_000);
 
+    private static ulong AllocatePolicy(in Policy policy)
+    {
+        var address = (ulong)NativeMemory.AlignedAlloc(CacheLineBytes, CacheLineBytes);
+        WritePolicy(address, policy);
+        return address;
+    }
+
     private static void WritePolicy(ulong address, in Policy policy)
     {
         Volatile.Write(ref *(ulong*)(address + ScaleOffset),
@@ -256,6 +278,7 @@ internal static unsafe class IdleWaitHooks
         _cells = (byte*)NativeMemory.AlignedAlloc(CellCount * CacheLineBytes, CacheLineBytes);
         NativeMemory.Clear(_cells, CellCount * CacheLineBytes);
         _attachedCells = (int*)NativeMemory.AllocZeroed(sizeof(int));
+        _singleWaiter = AllocatePolicy(SingleWaiter);
         return true;
     }
 
@@ -295,14 +318,29 @@ internal static unsafe class IdleWaitHooks
         return region;
     }
 
-    private static byte[] EmitWorkStub(ulong target, int identifier)
+    private static byte[] EmitWorkStub(ulong target, int identifier, ulong policyAddress)
     {
         var a = new Assembler(64);
         var unknown = a.CreateLabel();
+        var stays = a.CreateLabel();
         a.push(rcx);
         EmitReadCell(a, 0x48, 0x0C);
         a.jrcxz(unknown);
         a.mov(__dword_ptr[rcx + WorkedOffset], identifier);
+        a.pushfq();
+        a.push(rax);
+        a.mov(rax, policyAddress);
+        a.cmp(__qword_ptr[rax + SeatOffset], rcx);
+        a.jne(stays);
+        // Another worker can take it in this moment.
+        a.push(rdx);
+        a.xor(edx, edx);
+        a.xchg(rax, rcx);
+        a.@lock.cmpxchg(__qword_ptr[rcx + SeatOffset], rdx);
+        a.pop(rdx);
+        a.Label(ref stays);
+        a.pop(rax);
+        a.popfq();
         a.Label(ref unknown);
         a.pop(rcx);
         EmitJump(a, target);
@@ -317,6 +355,9 @@ internal static unsafe class IdleWaitHooks
         var restart = a.CreateLabel();
         var worked = a.CreateLabel();
         var longWait = a.CreateLabel();
+        var free = a.CreateLabel();
+        var seated = a.CreateLabel();
+        var sleeper = a.CreateLabel();
         var done = a.CreateLabel();
 
         a.push(rax);
@@ -398,6 +439,28 @@ internal static unsafe class IdleWaitHooks
         a.Label(ref longWait);
         a.bt(__qword_ptr[r8 + AwakeLoopsOffset], (byte)AwakeLoopBit(identifier));
         a.jc(done);
+        // One worker of a pool waits like a single waiter: work that follows other work finds it awake instead of waiting for a timer.
+        a.mov(rax, __qword_ptr[rcx + SeatOffset]);
+        a.cmp(rax, r8);
+        a.je(seated);
+        a.cmp(rax, NoSeat);
+        a.je(sleeper);
+        a.jb(free);
+        a.cmp(__dword_ptr[rax + LoopOffset], identifier);
+        a.jne(free);
+        // A holder that sleeps by now, or never comes back, loses it to one that has begun to wait since.
+        a.mov(r9, __qword_ptr[r8 + StartOffset]);
+        a.sub(r9, __qword_ptr[rax + StartOffset]);
+        a.cmp(r9, (int)Ticks(SingleWaiter.SleepAfterMicroseconds));
+        a.jle(sleeper);
+        a.Label(ref free);
+        a.@lock.cmpxchg(__qword_ptr[rcx + SeatOffset], r8);
+        a.jne(sleeper);
+        a.Label(ref seated);
+        a.mov(rcx, _singleWaiter);
+        a.cmp(rdx, __qword_ptr[rcx + YieldOffset]);
+        a.jb(done);
+        a.Label(ref sleeper);
         EmitLongWait(a, NativeLibrary.Load("kernel32.dll"));
         a.jmp(done);
         return Assemble(a);
