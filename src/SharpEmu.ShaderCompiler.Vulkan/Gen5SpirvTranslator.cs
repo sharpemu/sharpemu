@@ -114,6 +114,7 @@ public static partial class Gen5SpirvTranslator
         private readonly bool _usesBufferAtomics;
         // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
         private readonly bool _usesGlcBufferLoads;
+        private bool CoherentBuffers => _usesBufferAtomics || _usesGlcBufferLoads;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -10293,6 +10294,11 @@ public static partial class Gen5SpirvTranslator
                 _ => _vec4Type,
             };
 
+        // NVIDIA's driver can take a word of a bound buffer from before the program's own store to it, as in a loop that adds to
+        // what it stored one round before.
+        private bool LoadsAnew(int binding) => _glcLoad ||
+            !CoherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
+
         private uint LoadBufferWord(int binding, uint dwordAddress)
         {
             // robustBufferAccess2 reads zero past the view's range, as the selects below do. A view ends on a whole dword
@@ -10300,7 +10306,7 @@ public static partial class Gen5SpirvTranslator
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), _glcLoad);
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), LoadsAnew(binding));
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10310,7 +10316,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), _glcLoad);
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), LoadsAnew(binding));
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,

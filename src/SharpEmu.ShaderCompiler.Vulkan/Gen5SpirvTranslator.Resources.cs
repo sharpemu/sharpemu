@@ -584,7 +584,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddName(_globalBuffers, "guestBuffers");
             _module.AddDecoration(_globalBuffers, SpirvDecoration.DescriptorSet, 0);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Binding, bindingNumber);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (CoherentBuffers)
             {
                 // A program with buffer atomics, or with loads past its wave's cache (GLC), communicates through guest memory
                 // with its other thread groups, so its plain loads must see their stores and not a cached line from before
@@ -623,7 +623,7 @@ public static partial class Gen5SpirvTranslator
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Binding, bindingNumber);
             _module.AddDecoration(_globalBuffers, SpirvDecoration.Aliased);
             _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Aliased);
-            if (_usesBufferAtomics || _usesGlcBufferLoads)
+            if (CoherentBuffers)
             {
                 _module.AddDecoration(_globalBufferPairs, SpirvDecoration.Coherent);
             }
@@ -868,7 +868,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint TableWordPointer(uint origin, uint dwordAddress)
         {
-            if (!_usesBufferAtomics && !_usesGlcBufferLoads)
+            if (!CoherentBuffers)
             {
                 // Guest indices can set the sign bit. The host table itself fits in a signed index.
                 return PhysicalWordPointer(origin, Widen(dwordAddress));
