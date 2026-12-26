@@ -227,6 +227,42 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         harness.AssertNoValidationMessages();
     }
 
+    // A copy of both planes moves both, and one of a single plane leaves the other plane of the destination as it is.
+    [Theory]
+    [InlineData(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit)]
+    [InlineData(ImageAspectFlags.DepthBit)]
+    [InlineData(ImageAspectFlags.StencilBit)]
+    public void CopyDepthStencilFrom_MovesTheRequestedPlanes(ImageAspectFlags aspects)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        const uint width = 67, height = 35;
+        using var harness = new ImageTestHarness(_vulkan);
+        var description = DepthTarget(width, height, 1);
+        description.PixelFormat = Format.D32SfloatS8Uint;
+        var depthCopies = ImageTestHarness.WholeImageCopies(description, 0);
+        var stencilCopies = ImageTestHarness.WholeImageCopies(description, 0);
+        stencilCopies[0].ImageSubresource.AspectMask = ImageAspectFlags.StencilBit;
+        var images = new CachedImage[2];
+        var depths = new byte[2][];
+        var stencils = new byte[2][];
+        for (var index = 0; index < 2; index++)
+        {
+            var values = new float[width * height];
+            var random = new System.Random(index + 1);
+            for (var texel = 0; texel < values.Length; texel++) values[texel] = (float)random.NextDouble();
+            images[index] = harness.CreateImage(description);
+            depths[index] = MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
+            stencils[index] = ImageTestHarness.Pattern((int)(width * height), (uint)index + 7);
+            harness.UploadImage(images[index], depths[index], depthCopies);
+            harness.UploadImage(images[index], stencils[index], stencilCopies);
+        }
+
+        harness.Run(() => images[1].CopyDepthStencilFrom(images[0], new SubresourceRange(0, 1, 0, 1), images[0].Backing.Extent, aspects));
+        Assert.Equal(depths[(aspects & ImageAspectFlags.DepthBit) != 0 ? 0 : 1], harness.ReadImage(images[1], depthCopies, (ulong)depths[0].Length));
+        Assert.Equal(stencils[(aspects & ImageAspectFlags.StencilBit) != 0 ? 0 : 1], harness.ReadImage(images[1], stencilCopies, (ulong)stencils[0].Length));
+        harness.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void Reinterpret_KeepsPerCallResourcesApartWithinOneTick()
     {
