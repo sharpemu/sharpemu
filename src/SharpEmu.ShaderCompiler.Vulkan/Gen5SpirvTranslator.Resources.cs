@@ -1325,14 +1325,14 @@ public static partial class Gen5SpirvTranslator
             });
         }
 
-        // Sets the bits of the guest pages a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
+        // Sets the bits of the guest blocks a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
         private void EmitStoredPageMarks(string opcode, int slot, uint byteAddress)
         {
             var first = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)slot);
-            void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(10)),
+            void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2)),
                 _storedPage, _storedPages, () => UInt(0));
             Mark(byteAddress);
-            // An element of up to 16 bytes can end in the next page.
+            // An element of up to 16 bytes can end in the next block.
             if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
                 Mark(IAdd(byteAddress, UInt(15)));
         }
@@ -1360,8 +1360,14 @@ public static partial class Gen5SpirvTranslator
                         _module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
                         _module.AddInstruction(SpirvOp.INotEqual, _boolType, page, firstPage));
                     EmitConditional(LogicalAnd(inRange, marks), () =>
-                        _module.AddInstruction(SpirvOp.AtomicOr, _uintType, BlockWordPointer(bitmap, word), UInt(1), UInt(0),
-                            ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)))));
+                    {
+                        // Another invocation has mostly set the bit before. A look at it spares the writes to one word.
+                        var pointer = BlockWordPointer(bitmap, word);
+                        var bit = ShiftLeftLogical(UInt(1), BitwiseAnd(page, UInt(31)));
+                        var bits = _module.AddInstruction(SpirvOp.AtomicLoad, _uintType, pointer, UInt(1), UInt(0));
+                        EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, BitwiseAnd(bits, bit), UInt(0)), () =>
+                            _module.AddInstruction(SpirvOp.AtomicOr, _uintType, pointer, UInt(1), UInt(0), bit));
+                    });
                 }
 
                 if (_request.Stage != ShaderStage.Pixel)

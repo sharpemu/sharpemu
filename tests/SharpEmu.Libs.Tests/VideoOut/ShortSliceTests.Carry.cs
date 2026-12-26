@@ -398,32 +398,89 @@ public sealed partial class ShortSliceTests
         presenter.LoadRenderingCommands();
         var harness = presenter.Harness;
         var keys = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        presenter.Run(() => Assert.Equal(1, RunInASlice(presenter, keys, sizeof(uint), new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, 1024, 0), 0, 4096))));
+        harness.Shutdown();
+    }
+
+    // Readers keep away from an equal page while a store through an address is unknown. The next submission scans for it, in the middle of the guest's.
+    [Fact]
+    public void TheSubmissionBehindAStoreThroughAnAddressScansForIt()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        void Submit()
+        {
+            harness.Scheduler.Flush();
+            harness.Scheduler.Wait(harness.Scheduler.CurrentTick - 1);
+            harness.Scheduler.RunCompletedOperations();
+        }
+
+        presenter.Run(() =>
+        {
+            cache.ObtainBuffer(address, 0x2000, isWritten: true);
+            Assert.True(cache.TryWriteOverGpuBytes(address, new byte[0x2000]));
+            cache.ObtainBuffer(address, 0x2000, isWritten: true, reportsPages: true);
+            harness.Scheduler.Finish();
+            cache.PumpEagerReadbacks();
+            Assert.Equal((true, false), (cache.HasGpuDirtyPages(address, 16), cache.HasNewerBytes(address, 16)));
+            cache.NoteDeviceAddressWriter();
+            Submit();
+            Assert.True(cache.HasNewerBytes(address, 16));
+            Submit();
+            Assert.Equal((true, false), (cache.HasGpuDirtyPages(address, 16), cache.HasNewerBytes(address, 16)));
+        });
+        harness.Shutdown();
+    }
+
+    // The programs of a slice run behind the command buffer that is open when it joins. The next submission copies the marks of the pages they stored to.
+    [Fact]
+    public void AProgramOfASliceKeepsThePageItStoredTo()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        const uint bytes = 1 << 20;
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        var heap = harness.MapBacked(bytes, ImageCacheTestSupport.ReadWrite);
+        presenter.Run(() =>
+        {
+            cache.ObtainBuffer(heap, bytes, isWritten: false);
+            cache.RefreshSnapshot();
+            Assert.Equal(0, RunInASlice(presenter, heap, bytes, null));
+            harness.Scheduler.Finish();
+            cache.PumpEagerReadbacks();
+            Assert.Equal((true, false), (cache.HasNewerBytes(heap, 4), cache.HasNewerBytes(heap + 0x1000, 4)));
+        });
+        harness.Shutdown();
+    }
+
+    // Records one dispatch and the barriers behind it on a worker. Returns how many of them were left to the render thread.
+    private static int RunInASlice(PresenterUnderTest presenter, ulong output, uint bytes, ComputeImageClear? clear)
+    {
         var host = (ICommandStreamHost)presenter.Instance;
         var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
         presenter.SetField("_translation", translation);
-        presenter.Run(() =>
+        var stage = MakeAtomicAddStage(presenter, output, out var module, bytes: bytes);
+        var dispatch = new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear,
+            Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } };
+        var inline = 0;
+        using var cutter = new Cutter(presenter, record: work => { inline++; translation.RunDeferred(work); });
+        cutter.BindToPresenter();
+        try
         {
-            var stage = MakeAtomicAddStage(presenter, keys, out var module);
-            var fill = new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true,
-                Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } },
-                ImageClear = new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, 1024, 0), 0, 4096) };
-            var inline = 0;
-            using var cutter = new Cutter(presenter, record: work => { inline++; translation.RunDeferred(work); });
-            cutter.BindToPresenter();
-            try
-            {
-                cutter.Call(() => { });
-                cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
-                    typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!, fill)!);
-                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                cutter.Call(() => { });
-                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
-                cutter.Run();
-                Assert.Equal(1, inline);
-            }
-            finally { presenter.SetField("_commandThread", null!); }
-        });
-        harness.Shutdown();
+            cutter.Call(() => { });
+            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
+                typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!, dispatch)!);
+            for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Call(() => { });
+            Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+            cutter.Run();
+            return inline;
+        }
+        finally { presenter.SetField("_commandThread", null!); }
     }
 
     internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint))

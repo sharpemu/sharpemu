@@ -24,7 +24,7 @@ public unsafe class GpuBuffer : IDisposable
 
     public const BufferUsageFlags AddressedFlags = AllFlags | BufferUsageFlags.ShaderDeviceAddressBit;
 
-    private const AccessFlags MemoryAccess = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit;
+    internal const AccessFlags MemoryAccess = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit;
     private const AccessFlags HostAccess = AccessFlags.HostReadBit | AccessFlags.HostWriteBit;
 
     private static readonly SharpEmuLogger Log = SharpEmuLog.For("GPU");

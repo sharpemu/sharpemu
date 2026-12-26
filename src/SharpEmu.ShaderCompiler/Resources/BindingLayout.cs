@@ -34,7 +34,8 @@ public enum DescriptorBindingKind : uint
     // (LocalDataShareSpill).
     LocalDataShareSpill,
 
-    // Only compute programs that report the pages they store to (BufferResource.ReportsPages) bind this: one bit per page.
+    // Only compute programs that report what they store to (BufferResource.ReportsPages) bind this: one bit per block of guest memory
+    // (BindingLayout.StoredBlockBits).
     StoredPages,
 }
 
@@ -362,6 +363,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public const uint ImageBindingCount = 50;
     public const uint NoShaderBase = uint.MaxValue;
     public const uint ShaderBaseDwordCount = 2;
+    // The size of a block of StoredPages, as a power of two.
+    public const int StoredBlockBits = 8;
     private const int ScalarRegisterCount = 256;
 
     public uint PushDataStartDword { get; init; } = PushData.NoStart;

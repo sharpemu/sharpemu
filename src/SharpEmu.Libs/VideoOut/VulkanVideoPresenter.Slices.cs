@@ -1154,6 +1154,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (segment.Requests.WritesDeviceAddresses) _bufferCache.NoteDeviceAddressWriter();
                     NoteSliceHeapUse(segment.Requests);
                     _ = _scheduler.FlushDeferred([segment.Buffer!]);
+                    _bufferCache.ReportsRunLater = false;
                 }
 
                 var firstQuery = _occlusionQueries?.RecordedCount(_occlusionQueueId) ?? 0;
@@ -1687,6 +1688,8 @@ internal static unsafe partial class VulkanVideoPresenter
             EnsureBatchedGuestCommands();
             if (requests.MarksCalls) PollCallMarks();
             RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
+            _bufferCache.CopyStoredPages();
+            _bufferCache.ReportsRunLater = true;
             var uploadsBefore = _bufferCache.UploadsRecorded;
             var pairsBefore = _bufferCache.UploadBarrierPairs;
             var prologueTick = _scheduler.CurrentTick;

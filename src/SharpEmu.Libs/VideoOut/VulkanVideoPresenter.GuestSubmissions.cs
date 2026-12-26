@@ -135,6 +135,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _ = bundle;
             _recording?.EndRendering();
+            _bufferCache?.CopyStoredPages();
+            _bufferCache?.ScanBehindDeviceAddressWriters();
             _occlusionQueries?.Submit(_scheduler);
             if (!_batchOpen)
             {

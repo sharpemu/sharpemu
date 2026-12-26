@@ -14,6 +14,7 @@ using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
@@ -56,6 +57,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly GpuBuffer _gds;
     private readonly Lazy<GpuBuffer> _imageAtomicLocks;
     private readonly Lazy<GpuBuffer> _storedPages;
+    private readonly Lazy<GpuBuffer> _storedPageCopies;
     private readonly SparseAddressTable? _sparseTable;
     private readonly GpuBuffer _bdaPageTable;
     private GpuBuffer? _bdaFallback;
@@ -112,16 +114,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _storeDiff = new StoreDiffUploads(guest);
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
-        // Host initialization is visible on the first submission. Worker recordings can share the allocation.
-        Lazy<GpuBuffer> Cleared(GpuBufferUsage usage, ulong size) => new(() =>
+        _imageAtomicLocks = new(() =>
         {
-            var buffer = new GpuBuffer(device, scheduler, usage, 0, GpuBuffer.AllFlags, size);
+            // Host initialization is visible on the first submission. Worker recordings can share this allocation.
+            var buffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, 4096 * sizeof(uint));
             buffer.Mapped.Clear();
             buffer.Flush(0, buffer.Size);
             return buffer;
         });
-        _imageAtomicLocks = Cleared(GpuBufferUsage.Stream, 4096 * sizeof(uint));
-        _storedPages = Cleared(GpuBufferUsage.Download, StoredPagesBytes);
+        _storedPages = new(() => new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, StoredPagesBytes));
+        _storedPageCopies = new(() => new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, StoredPageCopiesBytes));
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages);
@@ -169,11 +171,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public GpuBuffer ImageAtomicLocks => _imageAtomicLocks.Value;
 
-    // One bit per 4 KiB guest page, address modulo 16 GiB, set by programs that report the pages they store to
-    // (BufferResource.ReportsPages).
+    // One bit per block of guest memory, address modulo 16 GiB, set by programs that report what they store to
+    // (BufferResource.ReportsPages) and taken out again by CopyStoredPages. The CPU's data often lies on the pages of a program's.
     public GpuBuffer StoredPages => _storedPages.Value;
 
-    private const ulong StoredPagesBytes = 512 * 1024;
+    private const ulong StoredBlockBytes = 1ul << BindingLayout.StoredBlockBits;
+    private const ulong StoredPagesBytes = 8 * MiB;
+    private const ulong StoredPageCopiesBytes = 16 * MiB;
+    // The guest bytes a word of it stands for.
+    private const ulong StoredPagesSpan = 32 * StoredBlockBytes;
 
     public GpuBuffer BdaPageTableBuffer => _bdaPageTable;
 
@@ -739,13 +745,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // then only programs that report their stored pages were bound over them. A page that a report names leaves the set.
     private readonly AvlSpanSet _readBack = new();
     private Action<ulong>? _forgetStoredPage;
-    // The bindings whose report is still to be read: the newest one per range, in tick order.
-    private readonly List<(GuestSpan Range, ulong Tick)> _reports = [];
+    // The bindings whose report is still to be read, in stream order, with the submission that copies their marks and the place of the copy. The tick is
+    // zero until then.
+    private readonly List<(GuestSpan Range, ulong Tick, ulong Copy)> _reports = [];
+    private readonly GpuBuffer.CopyRun _storedPageRun = new();
+    private ulong _nextStoredPageCopy;
+    private bool _storedPagesCleared;
+    // The programs of the newest bindings run behind the command buffer that is open.
+    internal bool ReportsRunLater { get; set; }
 
     // The ranges of _reports for other threads. A report is published in front of the marks of its program and leaves behind the pages it names.
     private GuestSpan[] _awaitedReports = [];
 
-    private void PublishReports() => Volatile.Write(ref _awaitedReports, _reports.Select(static report => report.Range).ToArray());
+    private void PublishReports() => Volatile.Write(ref _awaitedReports, _reports.Select(static report => report.Range).Distinct().ToArray());
 
     // Only a later scan tells of stores through device addresses (BdaFaultProcessor), so a page that had one stays out.
     private void NoteReadBack(ulong address, ulong size)
@@ -776,11 +788,58 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool AwaitReport(ulong address, ulong size, bool reportsPages)
     {
         if (!reportsPages || !_readBack.Overlaps(address, size)) return false;
+        if (!_storedPagesCleared) StoredPages.Fill(0, StoredPagesBytes, 0);
+        _storedPagesCleared = true;
         var range = new GuestSpan(address, size);
-        _reports.RemoveAll(report => report.Range == range);
-        _reports.Add((range, _scheduler.CurrentTick));
-        PublishReports();
+        for (var index = _reports.Count - 1; index >= 0 && _reports[index].Tick == 0; index--)
+            if (_reports[index].Range == range) return true;
+        _reports.Add((range, 0, 0));
+        if (!_awaitedReports.Contains(range)) PublishReports();
         return true;
+    }
+
+    // Where the marks of a range lie. A range that goes over the end of the bitmap takes all of it.
+    private static (ulong Offset, ulong Bytes) MarksOf(GuestSpan range)
+    {
+        var offset = range.Address / StoredPagesSpan * sizeof(uint) % StoredPagesBytes;
+        var bytes = ((range.End - 1) / StoredPagesSpan - range.Address / StoredPagesSpan + 1) * sizeof(uint);
+        return offset + bytes <= StoredPagesBytes ? (offset, bytes) : (0, StoredPagesBytes);
+    }
+
+    // The marks of the programs in front of this point go to the host and leave the bitmap: a report names only what the programs of its own copy stored
+    // to. Without room for all of them they stay for a later copy, since ranges can share words.
+    internal void CopyStoredPages()
+    {
+        var first = _reports.FindIndex(static report => report.Tick == 0);
+        if (first < 0 || ReportsRunLater) return;
+        var bytes = 0ul;
+        for (var index = first; index < _reports.Count; index++) bytes += MarksOf(_reports[index].Range).Bytes;
+        // Together they are never more than the bitmap: ranges can share words, and one over the end of it takes all of it.
+        var whole = bytes > StoredPagesBytes;
+        if (whole) bytes = StoredPagesBytes;
+        var begin = _nextStoredPageCopy + bytes <= StoredPageCopiesBytes ? _nextStoredPageCopy : 0;
+        var end = begin + bytes;
+        if (_reports.Exists(report => report.Tick != 0 && report.Copy < end && begin < report.Copy + MarksOf(report.Range).Bytes)) return;
+        _nextStoredPageCopy = end;
+        _storedPageRun.Begin(_scheduler.Current, destinationAfter: GpuBuffer.MemoryAccess | AccessFlags.HostReadBit);
+        for (var index = first; index < _reports.Count; index++)
+        {
+            var range = _reports[index].Range;
+            var marks = MarksOf(range);
+            _reports[index] = (range, _scheduler.CurrentTick, whole ? begin + marks.Offset : begin);
+            if (whole) continue;
+            _storedPageRun.Add(StoredPages, marks.Offset, _storedPageCopies.Value, begin, marks.Bytes);
+            begin += marks.Bytes;
+        }
+
+        if (whole) _storedPageRun.Add(StoredPages, 0, _storedPageCopies.Value, begin, bytes);
+
+        _storedPageRun.End();
+        for (var index = first; index < _reports.Count; index++)
+        {
+            var marks = MarksOf(_reports[index].Range);
+            StoredPages.Fill(marks.Offset, marks.Bytes, 0);
+        }
     }
 
     // Reads the reports of the programs that have run and returns the windows the CPU used lately to it. The others return when
@@ -788,14 +847,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private void LandReports()
     {
         var count = 0;
-        while (count < _reports.Count && _scheduler.IsTickKnownComplete(_reports[count].Tick) && _faults.HasPublishedWrites(_reports[count].Tick)) count++;
+        while (count < _reports.Count && _reports[count].Tick is not 0 and var tick && _scheduler.IsTickKnownComplete(tick) && _faults.HasPublishedWrites(tick)) count++;
         if (count == 0) return;
         var landed = _reports.GetRange(0, count);
         _reports.RemoveRange(0, count);
-        TakeStoredPages(landed);
+        foreach (var report in landed) TakeStoredPages(report.Range, report.Copy);
         _readBack.PublishChanges();
-        PublishReports();
-        foreach (var (range, _) in landed)
+        if (landed.Exists(report => !_reports.Exists(later => later.Range == report.Range))) PublishReports();
+        foreach (var (range, _, _) in landed)
         {
             for (var first = range.Address & ~(ReadbackWindowBytes - 1); first < range.End;)
             {
@@ -811,6 +870,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Returns whether a release happened or waits for that report.
     private bool ReleaseUnstored(ulong address, ulong size)
     {
+        // Only a later scan tells of stores through device addresses (BdaFaultProcessor).
+        if (_faults.HasUnpublishedWrites) return false;
         if (_reports.Exists(later => later.Range.Address < address + size && address < later.Range.End)) return true;
         var released = _readBack.GetOverlappingRanges(address, size)
             .SelectMany(span => _gpuModifiedRanges.GetOverlappingRanges(span.Address, span.Size)).ToList();
@@ -829,29 +890,47 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
-    // The bytes of a page that a report names are only in the buffer now.
-    private void TakeStoredPages(List<(GuestSpan Range, ulong Tick)> landed)
+    // The bytes of the blocks that a report names are only in the buffer now.
+    private void TakeStoredPages(GuestSpan range, ulong copy)
     {
-        const ulong wordBytes = 32 * TrackerLayout.PageBytes;
-        StoredPages.Invalidate(0, StoredPagesBytes);
-        var words = MemoryMarshal.Cast<byte, uint>(StoredPages.Mapped);
-        foreach (var (range, _) in landed)
+        var marks = MarksOf(range);
+        _storedPageCopies.Value.Invalidate(copy, marks.Bytes);
+        var words = MemoryMarshal.Cast<byte, uint>(_storedPageCopies.Value.Mapped.Slice((int)copy, (int)marks.Bytes));
+        var (begin, end) = (0ul, 0ul);
+        for (var word = range.Address / StoredPagesSpan; word <= (range.End - 1) / StoredPagesSpan; word++)
         {
-            for (var word = range.Address / wordBytes; word <= (range.End - 1) / wordBytes; word++)
+            var left = words[(int)((word * sizeof(uint) % StoredPagesBytes - marks.Offset) / sizeof(uint))..];
+            if (left[0] == 0)
             {
-                for (var bits = words[(int)(word % (uint)words.Length)]; bits != 0; bits &= bits - 1)
+                var skipped = left.IndexOfAnyExcept(0u);
+                word += (uint)(skipped < 0 ? left.Length : skipped) - 1;
+                continue;
+            }
+
+            for (var bits = left[0]; bits != 0;)
+            {
+                var first = BitOperations.TrailingZeroCount(bits);
+                var count = BitOperations.TrailingZeroCount(~(bits >> first));
+                bits &= (uint)(ulong.MaxValue << (first + count));
+                var block = word * StoredPagesSpan + (ulong)first * StoredBlockBytes;
+                if (block != end)
                 {
-                    var page = (word * 32 + (uint)BitOperations.TrailingZeroCount(bits)) * TrackerLayout.PageBytes;
-                    _readBack.Remove(page, TrackerLayout.PageBytes);
-                    if (FindOwner(page, TrackerLayout.PageBytes) is { } owner) NoteHotWindowWrite(owner, page, TrackerLayout.PageBytes);
+                    TakeStoredBlocks(begin, end);
+                    begin = block;
                 }
+
+                end = block + (ulong)count * StoredBlockBytes;
             }
         }
 
-        // An outstanding program may have set its bits already. A bit that stays set too long only keeps its page GPU-owned.
-        if (_reports.Count != 0) return;
-        words.Clear();
-        StoredPages.Flush(0, StoredPagesBytes);
+        TakeStoredBlocks(begin, end);
+    }
+
+    private void TakeStoredBlocks(ulong begin, ulong end)
+    {
+        if (begin == end) return;
+        _readBack.Remove(begin, end - begin);
+        if (FindOwner(begin, end - begin) is { } owner) NoteHotWindowWrite(owner, begin, end - begin);
     }
 
     private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported)
@@ -2682,6 +2761,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // Until the scan behind a store through an address readers keep away from every page (HasNewerBytes), and a guest submission can be long. So the scan
+    // comes at the end of the first submission without such a program. The faults of what runs behind it still wait for theirs (_faultProcessPending).
+    internal void ScanBehindDeviceAddressWriters()
+    {
+        if (_faults.EndsDeviceAddressWriters) ProcessFaultBuffer();
+    }
+
     public void RunGarbageCollector()
     {
         using var foreignRead = _device.Slabs.BeginForeignRead();
@@ -2874,7 +2960,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _bdaFallbackAddress?.Dispose();
         _localDataShareSpill?.Dispose();
         if (_imageAtomicLocks.IsValueCreated) _imageAtomicLocks.Value.Dispose();
+        _reports.Clear();
         if (_storedPages.IsValueCreated) _storedPages.Value.Dispose();
+        if (_storedPageCopies.IsValueCreated) _storedPageCopies.Value.Dispose();
         _gds.Dispose();
         _faults.Dispose();
     }

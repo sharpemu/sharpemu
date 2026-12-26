@@ -36,6 +36,7 @@ public sealed class DeviceStoreMarkTests
         uint helper = 0;
         var helperLoad = -1;
         var elect = -1;
+        var look = -1;
         var loaded = new HashSet<uint>();
         for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
         {
@@ -52,9 +53,14 @@ public sealed class DeviceStoreMarkTests
             {
                 elect = offset;
             }
+            else if (op == SpirvOp.AtomicLoad && elect >= 0)
+            {
+                look = offset;
+            }
         }
 
         Assert.True(elect >= 0, "the store marks its page by an elected lane");
+        Assert.True(look >= 0, "the lane sets the bit only when it is not set yet");
         if (excludesHelpers)
         {
             Assert.True(helperLoad >= 0 && helperLoad < elect, "helpers are left out before the election");

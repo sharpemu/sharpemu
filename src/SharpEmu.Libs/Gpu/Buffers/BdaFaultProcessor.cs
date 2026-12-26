@@ -281,7 +281,17 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal bool HasUnpublishedWrites => _writeScanRequested || ScanPending;
     // Whether the cache knows every store through a device address that was recorded up to the tick.
     internal bool HasPublishedWrites(ulong tick) => !HasUnpublishedWrites || (LastProcessedScanTick > tick && !_writeListOverflowed);
-    internal void NoteDeviceAddressWriter() => _writeScanRequested = true;
+
+    internal void NoteDeviceAddressWriter()
+    {
+        _writerTick = _scheduler.CurrentTick;
+        _writeScanRequested = true;
+    }
+
+    private ulong _writerTick;
+
+    // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
+    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
 
     public void ProcessFaultBuffer()
     {

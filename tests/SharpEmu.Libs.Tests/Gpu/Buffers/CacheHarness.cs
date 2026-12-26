@@ -31,10 +31,12 @@ internal sealed class CacheWorker : IDisposable
     {
         Relay = new GpuWorkerRelay(Wake);
         Device = new LoggingTickDevice(vulkan.NewTickDevice());
-        Scheduler = new SubmissionScheduler(Device, hooks?.Rendering ?? new RecordingRenderingState(), hooks?.PrepareSubmit, hooks?.Submitted);
+        Scheduler = new SubmissionScheduler(Device, hooks?.Rendering ?? new RecordingRenderingState(), hooks?.PrepareSubmit ?? (_ => PrepareSubmit?.Invoke()), hooks?.Submitted);
         _thread = new Thread(Run) { IsBackground = true };
         _thread.Start();
     }
+
+    public Action? PrepareSubmit { get; set; }
 
     public GpuWorkerRelay Relay { get; }
 
@@ -169,6 +171,7 @@ internal sealed class CacheHarness : IDisposable
 
         var space = backing?.Invoke(Memory) ?? Memory;
         Cache = new GuestBufferCache(vulkan.DeviceInfo, Worker.Scheduler, Worker.Relay, Gpu.Pages, guest ?? Memory, space);
+        Worker.PrepareSubmit = Cache.CopyStoredPages;
         Images = new GuestImageCache(vulkan.DeviceInfo, Worker.Scheduler, Gpu.Pages, Cache, space, readbackLinearImages);
         Cache.ImageCache = Images;
         Cache.AllocatesMappedBuffers = false;

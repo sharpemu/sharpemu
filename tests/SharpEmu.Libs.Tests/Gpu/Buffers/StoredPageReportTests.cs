@@ -248,6 +248,70 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         heap.CheckFreePages();
     }
 
+    // The GPU queue waits for no report of a program that still runs, and a store through a device address is unknown until a scan tells of it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AReadOnTheGpuQueueGetsTheNewestBytes(bool throughAddress)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var cache = heap.Harness.Cache;
+        cache.EagerReadbacksEnabled = false;
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        var offset = throughAddress ? 0x3000 : 0x5000;
+        if (throughAddress)
+        {
+            heap.Pump(finish: true);
+            Assert.False(cache.HasNewerBytes(heap.Address + (uint)offset, 4));
+            heap.StoreThroughDeviceAddress((uint)offset, 3);
+            heap.Harness.Worker.Run(heap.Harness.Scheduler.Finish);
+        }
+        else
+        {
+            Assert.True(cache.DownloadToCpu(heap.Address, 4));
+            heap.Dispatch(0x4_0000, 0x5000, 2);
+        }
+
+        Assert.True(heap.IsCards((uint)offset));
+        Assert.True(heap.Harness.Worker.Run(() => cache.DownloadToCpu(heap.Address + (uint)offset, 4)));
+        Assert.Equal(heap.Expected[offset..(offset + 4)], heap.Harness.ReadBacking(heap.Address + (uint)offset, 4));
+    }
+
+    // Programs overlap in time over one range. The report of each names the pages it stored to, not those of a program in front of it.
+    [Fact]
+    public void AReportNamesOnlyWhatItsOwnProgramStored()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        bool Newer(uint offset) => heap.Harness.Cache.HasNewerBytes(heap.Address + offset, Page);
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Harness.Worker.Run(heap.Harness.Scheduler.Finish);
+        heap.Dispatch(0x40_0000, 0x40_0000, 2);
+        // The next binding uploads the page.
+        heap.StoreOnCpu(0x80_0008, 3);
+        heap.Dispatch(0, 0, 4);
+        heap.Pump(finish: true);
+        Assert.Equal((false, true, true), (Newer(0x80_0000), Newer(0x40_0000), Newer(0)));
+        heap.CheckFreePages();
+    }
+
+    // Three ranges over a multiple of 16 GiB, whose marks take the whole bitmap each, more than there is room for.
+    [Fact]
+    public void ReportsLandWhenTheirMarksTogetherAreMoreThanTheBitmap()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var (memory, cache) = (heap.Harness, heap.Harness.Cache);
+        var wide = Enumerable.Range(6, 3).Select(index => memory.MapBacked(0x20_0000, ReadWrite, ((ulong)index << 34) - 0x10_0000)).ToArray();
+        Assert.All(wide, address => Assert.Equal((1ul << 34) - 0x10_0000, address % (1ul << 34)));
+        memory.Worker.Run(() => Array.ForEach(wide, address => cache.ObtainBuffer(address, 0x20_0000, isWritten: true, reportsPages: true)));
+        heap.Dispatch(0x80_0000, 0x5000, 1);
+        heap.Pump(finish: true);
+        Assert.Equal((true, false, false), (cache.HasNewerBytes(heap.Address + 0x5000, 8), cache.HasNewerBytes(heap.Address + 0x7000, Page), cache.HasNewerBytes(wide[0], 0x20_0000)));
+        heap.CheckFreePages();
+    }
+
     // An upload makes bytes the same in both copies. What gets into the buffer behind it does not, and guest memory never hears of it: a program that
     // reports its pages is bound next, and the CPU still gets these bytes.
     [Theory]
