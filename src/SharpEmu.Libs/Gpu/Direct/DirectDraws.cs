@@ -329,7 +329,7 @@ internal static unsafe class DirectDraws
     {
         if (stage.Program is not { Bindings: { } layout } program) return "program";
         if (program.UsesDeviceAddresses) return "device_addresses";
-        if (program.CallRecordCallees.Count != 0 || layout.CallArgumentCount != 0 || layout.CallTargetCount != 0) return "calls";
+        if (program.IsLinked || program.CallRecordCallees.Count != 0 || layout.CallArgumentCount != 0 || layout.CallTargetCount != 0) return "calls";
         if (layout.UsesBindlessHeap || layout.HeapViewCount != 0) return "heap";
         if (layout.UsesObjectId || layout.UsesMeshDrawParameters || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";

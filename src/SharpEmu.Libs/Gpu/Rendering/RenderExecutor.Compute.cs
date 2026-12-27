@@ -668,7 +668,7 @@ public sealed partial class RenderExecutor
         // surface and the HTILE that describes it in one dispatch - and dropping it loses that work and leaves the
         // surface marked cleared (Black Myth: Wukong's characters failed every depth-equal base pass draw).
         if ((ulong)groupsX * groupsY * groupsZ < MetadataClearMinimumGroups ||
-            program.Images.Length != 0 || program.SamplerCount != 0 || program.WritesDeviceAddresses)
+            program.Images.Length != 0 || program.SamplerCount != 0 || program.WritesDeviceAddresses || program.IsLinked)
         {
             return null;
         }

@@ -201,6 +201,22 @@ public sealed class Gen5ShaderCallLinkerTests
         Assert.Equal(0u, Assert.Single(linked.Instructions, instruction => instruction.Control is ShaderCallFaultControl).Pc);
     }
 
+    // A program stores through addresses when a function it holds does. The call of one that it does not hold only leaves its record.
+    [Theory]
+    [InlineData("none", false, false)]
+    [InlineData("a load", false, false)]
+    [InlineData("a store", true, false)]
+    [InlineData("an atomic", true, true)]
+    public void ALinkedProgramStoresWhatItsFunctionsStore(string function, bool stores, bool counts)
+    {
+        var access = function switch { "a load" => BufferLoad(0, 0), "a store" => BufferStore(0, 0), _ => BufferAtomicAdd(0, 0) };
+        var caller = Program(Sop1(0, "SSwappcB64", 14, Gen5Operand.Scalar(14)), EndProgram(4));
+        var linked = Gen5ShaderCallLinker.Link(caller, [new(0, 14, 16, 14, 4,
+            function == "none" ? [] : [new(0x2000, 0x3000, Program(access, Sop1(8, "SSetpcB64", 0, Gen5Operand.Scalar(14))))])]);
+        var info = ShaderResourcePlan.Extract(linked, ShaderStage.Compute, Hash, 0, 4).Info;
+        Assert.Equal((true, true, stores, counts), (info.IsLinked, info.UsesDeviceAddresses, info.WritesDeviceAddresses, info.CountsThroughDeviceAddresses));
+    }
+
     private static Gen5ShaderProgram Link(Gen5ShaderProgram body)
     {
         var caller = Program(Sop1(0, "SSwappcB64", 14, Gen5Operand.Scalar(14)), EndProgram(4));

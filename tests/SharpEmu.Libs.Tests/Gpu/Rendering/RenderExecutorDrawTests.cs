@@ -1561,6 +1561,25 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Null(templates.Predict(pair, inputs, banks, out _));
     }
 
+    // The guest can put a function into a call table later. So each draw of a linked program reads the table, also of one that holds no function yet.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawOfALinkedProgramIsNeitherKeptNorPredicted(bool linked)
+    {
+        var (pair, banks) = ((VertexShader, PixelShader), Banks());
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Vertex, Bindings = new BindingLayout(), IsLinked = linked };
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        (record.State.ColorCount, record.State.PixelActive) = (1, false);
+        record.State.Programs = Programs(vertexStage: Stage(program));
+        Assert.Equal(linked ? "vertex_calls" : null, SharpEmu.Libs.Gpu.Direct.DirectDraws.Refuses(record, indirect: false));
+
+        var inputs = new AgcExports.HeldWriterTemplates.Inputs(1, 0, banks.Context.ShaderStages, -1, -1, _executor.ProgramTargets(banks));
+        var templates = new AgcExports.HeldWriterTemplates(new TestWordMemory().Read, null);
+        templates.Learn(pair, inputs, record);
+        Assert.Equal(linked, templates.Predict(pair, inputs, banks, out _) is null);
+    }
+
     [Fact]
     public void TargetRestoreWitnessFollowsRebuiltAttachmentsAndResetsWithTheDraw()
     {

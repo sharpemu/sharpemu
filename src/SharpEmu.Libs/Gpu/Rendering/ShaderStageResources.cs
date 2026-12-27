@@ -63,6 +63,7 @@ public class ShaderProgramInfo
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
     public bool CountsThroughDeviceAddresses { get; init; }
+    public bool IsLinked { get; init; }
     public bool DeviceAddressReadsBounded { get; init; }
 
     // See ShaderResourcePlan.DeviceAddressReadsWindowed.

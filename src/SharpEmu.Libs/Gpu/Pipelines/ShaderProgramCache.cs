@@ -3295,6 +3295,7 @@ internal sealed partial class ShaderProgramCache
             UsesDeviceAddresses = info.UsesDeviceAddresses,
             WritesDeviceAddresses = info.WritesDeviceAddresses,
             CountsThroughDeviceAddresses = info.CountsThroughDeviceAddresses,
+            IsLinked = info.IsLinked,
             DeviceAddressReadsBounded = entry.Plan.DeviceAddressReadsBounded,
             DeviceAddressReadsWindowed = entry.Plan.DeviceAddressReadsWindowed,
             DeviceAddressWindowBytes = entry.Plan.DeviceAddressWindowBytes,

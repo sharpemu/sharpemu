@@ -17,6 +17,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
@@ -798,6 +799,42 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             });
             Assert.True(cache.TrySynchronizeCpuRead(address, 4));
             Assert.Equal(writer ? 37u : 0u, BitConverter.ToUInt32(harness.Read(address, 4)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
+    // Nothing of a function that the program does not hold runs. So no store keeps the host away from memory, and the record of the call arrives.
+    [Fact]
+    public void ACallOfAnUnknownFunctionStoresNothingAndIsReported()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x8000, false);
+                // The program holds one function, and s[14:15] name none.
+                var caller = Program(Sop1(0, "SSwappcB64", 14, Gen5Operand.Scalar(14)), EndProgram(4));
+                var function = new ShaderCallTarget(0x2000, 0, Program(Sop1(0, "SSetpcB64", 0, Gen5Operand.Scalar(14))));
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, address, out var module, Gen5ShaderCallLinker.Link(caller, [new(0, 14, 16, 14, 4, [function])]));
+                var program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } };
+                var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, 0) { Compute = program };
+                new RenderRecorder(presenter.RenderHost, provider, true).Record(new ResolvedDispatch { Program = program, GroupsX = 1, GroupsY = 1, GroupsZ = 1 });
+                Assert.False(harness.Cache.HasUnreportedStores);
+                harness.Cache.ProcessPendingFaultBuffer();
+                Assert.Contains("unlinked function", Assert.Throws<SchedulerFatalException>(harness.Scheduler.Finish).Message);
+            });
         }
         finally
         {

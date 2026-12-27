@@ -92,7 +92,7 @@ public static partial class AgcExports
         {
             writes = null;
             if (stage.Program is not { } program) return true;
-            if (program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is not null || stage.CallTargets is { Length: > 0 } ||
+            if (program.IsLinked || program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is not null || stage.CallTargets is { Length: > 0 } ||
                 program.WritesDeviceAddresses || stage.Resources.DeviceAddressRanges.Any(static range => range.Written)) return false;
             var plan = program.Plan;
             var planned = plan is not null && plan.ResourceBranches.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.DeviceRecordCounts is null &&

@@ -306,12 +306,9 @@ public sealed partial class ShaderResourcePlan
             .Distinct()
             .ToList();
         plan.Info.HeapViewCount = (uint)plan.HeapRecordSources.Count;
-        if (program.Instructions.Any(instruction => instruction.Control is ShaderCallFaultControl))
-        {
-            // A shader call reaches code the program does not show, so it may store anywhere.
-            plan.Info.UsesDeviceAddresses = true;
-            plan.Info.WritesDeviceAddresses = true;
-        }
+        // A call of a function that the program does not hold runs none of it and leaves a record in the fault buffer.
+        plan.Info.IsLinked = program.Instructions.Any(instruction => instruction.Control is ShaderCallFaultControl);
+        plan.Info.UsesDeviceAddresses |= plan.Info.IsLinked;
         // A program with shader calls, or a program with many device-address dwords (CompactMemoryAccessPolicy),
         // reads device addresses without branches; an access it does not make reads the host's fallback address.
         if (plan.Info.UsesDeviceAddresses &&

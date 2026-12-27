@@ -740,6 +740,19 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // The call of a function that the program does not hold is reported only when the program runs.
+    [Fact]
+    public void MetadataClear_RefusesAProgramWithCalls()
+    {
+        _host.ClearableMetadata.Add(MetadataAddress);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [new(false, true, false, false, false, 4)], IsLinked = true };
+        _pipelines.Compute = ComputeProgram(Stage(program, buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_metadata", StringComparison.Ordinal));
+        AssertDispatched(4, 1, 1);
+    }
+
     [Fact]
     public void MetadataClear_WithAMismatchedBufferCountIsFatal()
     {

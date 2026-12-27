@@ -206,6 +206,9 @@ public sealed class ShaderResourceInfo
     // One of them is an atomic.
     public bool CountsThroughDeviceAddresses { get; set; }
 
+    // The program is linked with its shader calls. It can miss a function that the guest puts into a call table later.
+    public bool IsLinked { get; set; }
+
     // Some image access reads its image or sampler from a bindless heap through descriptor set 1.
     public bool UsesBindlessHeap { get; set; }
 
@@ -253,6 +256,7 @@ public sealed class ShaderResourceInfo
         UsesDeviceAddresses = UsesDeviceAddresses,
         WritesDeviceAddresses = WritesDeviceAddresses,
         CountsThroughDeviceAddresses = CountsThroughDeviceAddresses,
+        IsLinked = IsLinked,
         UsesBindlessHeap = UsesBindlessHeap,
         NonUniformImageIndexing = NonUniformImageIndexing,
         HeapViewCount = HeapViewCount,
