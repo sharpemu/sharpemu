@@ -1831,8 +1831,6 @@ public static partial class Gen5SpirvTranslator
             StoreS(register.Value, value);
         }
 
-        private enum SharedMemoryPhase { None, Read, Write }
-
         private IReadOnlyList<ShaderBlock>? _dispatcherStartBlocks;
         private int _dispatcherStart;
 

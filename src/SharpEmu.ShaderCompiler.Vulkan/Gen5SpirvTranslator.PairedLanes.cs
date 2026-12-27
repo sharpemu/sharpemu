@@ -474,32 +474,29 @@ public static partial class Gen5SpirvTranslator
 
             // The lanes of a guest wave complete their LDS accesses in order, so a lane may read what another lane
             // of its wave just wrote without a barrier. The invocations of a host subgroup are not in lockstep: as
-            // the emulated lowering does, separate writes from the next reads, reads from the next writes, and end
-            // every block that touched LDS with a barrier. A group of one wave waits for the whole group. LDS atomics are
-            // left unordered against the reads and writes around them, as in the emulated lowering.
-            private int _sharedMemoryPhase;
+            // the emulated lowering does, separate reads, writes and atomics from each other, and end every block that
+            // touched LDS with a barrier. A group of one wave waits for the whole group.
+            private SharedMemoryPhase _sharedMemoryPhase;
 
-            public void BeginBlock() => _sharedMemoryPhase = 0;
+            public void BeginBlock() => _sharedMemoryPhase = SharedMemoryPhase.None;
 
             public void BeforeInstruction(Gen5ShaderInstruction instruction)
             {
                 if (instruction.Opcode == "SBarrier")
                 {
-                    _sharedMemoryPhase = 0;
+                    _sharedMemoryPhase = SharedMemoryPhase.None;
                     return;
                 }
 
-                var phase = instruction.Control is not Gen5DataShareControl { Gds: false } ? 0
-                    : instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal) ? 1
-                    : instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? 2 : 0;
-                if (phase == 0) return;
-                if (_sharedMemoryPhase != 0 && _sharedMemoryPhase != phase) SharedMemoryBarrier();
+                var phase = SharedMemoryPhaseOf(instruction);
+                if (phase == SharedMemoryPhase.None) return;
+                if (_sharedMemoryPhase != SharedMemoryPhase.None && _sharedMemoryPhase != phase) SharedMemoryBarrier();
                 _sharedMemoryPhase = phase;
             }
 
             public void EndBlock()
             {
-                if (_sharedMemoryPhase != 0) SharedMemoryBarrier();
+                if (_sharedMemoryPhase != SharedMemoryPhase.None) SharedMemoryBarrier();
             }
 
             private void SharedMemoryBarrier()

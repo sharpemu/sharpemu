@@ -50,8 +50,6 @@ public static partial class Gen5SpirvTranslator
             // its masks and broadcasts come from that subgroup alone.
             private readonly bool _halfAlone;
 
-            private enum SharedMemoryPhase { None, Read, Write }
-
             public EmulatedWave64Lowering(CompilationContext context)
             {
                 _context = context;
@@ -300,11 +298,7 @@ public static partial class Gen5SpirvTranslator
                     return;
                 }
 
-                var nextPhase = instruction.Control is Gen5DataShareControl { Gds: false }
-                    ? instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal) ? SharedMemoryPhase.Read
-                    : instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? SharedMemoryPhase.Write
-                    : SharedMemoryPhase.None
-                    : SharedMemoryPhase.None;
+                var nextPhase = SharedMemoryPhaseOf(instruction);
                 if (instruction.Opcode == "SBarrier")
                 {
                     _sharedMemoryPhase = SharedMemoryPhase.None;
