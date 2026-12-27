@@ -1190,6 +1190,62 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The GPU thread writes a stream store into guest memory itself, past the write watches. It is a guest store all the
+    // same: an evicted image's readback, still to land or landing now, must not replace it with the image's older bytes.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StoreOverGpuBytes_IsKeptByAnEvictedImagesReadback(bool whileLanding)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = Color32(address, 8192);
+        var imageIdentifier = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 0x8000, 0x11111111u)));
+
+        var store = address + 0x5000;
+        // The value the bytes already have, which a comparison of the page cannot tell from no store at all.
+        var value = whileLanding ? 0x44444444u : 0u;
+        bool Store() => harness.Worker.Run(() => harness.Cache.TryWriteOverGpuBytes(store, Bytes(value)));
+        var storing = new TaskCompletionSource<Task<bool>>();
+        var storedWhileLanding = false;
+        if (whileLanding)
+        {
+            harness.Images.LandingDecidedForTest = () =>
+            {
+                var task = Task.Run(Store);
+                storedWhileLanding = task.Wait(200);
+                storing.SetResult(task);
+            };
+        }
+
+        harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(0, 0, ulong.MaxValue, 81);
+            harness.Images.ResetRecency(new[] { imageIdentifier }, 81);
+            harness.Images.RunGarbageCollector();
+            harness.Images.LandingDecidedForTest = null;
+        });
+        Assert.False(harness.Images.Contains(imageIdentifier));
+
+        if (whileLanding)
+        {
+            harness.Worker.Run(() => harness.Scheduler.Flush());
+            Assert.True(await (await storing.Task.WaitAsync(TimeSpan.FromSeconds(20))).WaitAsync(TimeSpan.FromSeconds(20)));
+        }
+        else
+        {
+            Assert.True(Store());
+        }
+
+        harness.Finish();
+        Assert.False(storedWhileLanding);
+        Assert.Equal(0x11111111u, harness.ReadUInt32(address));
+        Assert.Equal(value, harness.ReadUInt32(store));
+        harness.Shutdown();
+    }
+
     // A store reported while a readback is landing waits for the landing and lands after it, as it would after
     // the GPU's own write. It waits before it takes the image lock, so the cache stays usable meanwhile.
     [Fact]

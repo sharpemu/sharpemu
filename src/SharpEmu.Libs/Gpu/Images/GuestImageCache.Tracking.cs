@@ -647,6 +647,43 @@ public sealed partial class GuestImageCache
         InvalidateAliases(address, size);
     }
 
+    // A stream store the GPU thread is about to write into guest memory itself, past the write watches. No image in use holds
+    // its bytes (QueryRegion), but as with any guest store the readbacks still to land keep them, one landing now finishes
+    // first, and an image parked over them reads them again when it is next used.
+    public void NoteStoreIntoBacking(ulong address, ulong size)
+    {
+        _readbackLandings.NoteGuestStore(address, size);
+        if (!MayOwnPages(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        if (_parked.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+        {
+            if (_slots.TryGet(imageIdentifier) is { Parked: true } image && image.WatchedOverlaps(address, size))
+            {
+                InvalidateWrittenBytes(imageIdentifier, image, address, size);
+            }
+        }
+    }
+
+    private void InvalidateWrittenBytes(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size)
+    {
+        if (TryInvalidateLayers(image, address, size))
+        {
+            return;
+        }
+
+        image.InvalidateCpuWrite(address, size);
+        UnwatchImage(imageIdentifier);
+    }
+
     // A byte overlap makes an image definitely dirty; a page-only overlap unwatches an edge page
     // or makes the image maybe dirty. Returns whether any image shares a page with the range.
     private bool InvalidateAliases(ulong address, ulong size)
@@ -675,13 +712,7 @@ public sealed partial class GuestImageCache
             covered = true;
             if (owner.WatchedOverlaps(address, size))
             {
-                if (TryInvalidateLayers(owner, address, size))
-                {
-                    continue;
-                }
-
-                owner.InvalidateCpuWrite(address, size);
-                UnwatchImage(imageIdentifier);
+                InvalidateWrittenBytes(imageIdentifier, owner, address, size);
                 continue;
             }
 

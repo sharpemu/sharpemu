@@ -4603,6 +4603,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true);
         WriteDataBuffer(destination, guestAddress, data);
+        RequireImageCache().NoteStoreIntoBacking(guestAddress, size);
         if (!TryWriteBacking(guestAddress, data))
         {
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{size:X16}");

@@ -29,6 +29,9 @@ public interface IGuestImageCache
 
     void InvalidateMemory(ulong address, ulong size);
 
+    // Before the GPU thread writes a stream store into guest memory itself, over bytes no image in use holds.
+    void NoteStoreIntoBacking(ulong address, ulong size) { }
+
     void InvalidateMemoryFromGpu(ulong address, ulong size);
 
     void InvalidateMemoryFromGpuFill(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size);

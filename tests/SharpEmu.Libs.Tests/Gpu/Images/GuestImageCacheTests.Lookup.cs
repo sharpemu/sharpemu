@@ -172,6 +172,34 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The same for a stream store the GPU thread writes into guest memory itself, past the write watches.
+    [Fact]
+    public void FindImage_AParkedImageTakesTheBytesOfAStoreOverGpuBytes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint width = 128;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        harness.Write(address, Bytes(Enumerable.Repeat(0x11111111u, (int)(width * width)).ToArray()));
+        var filled = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(width, width, 1), 1, 4, 1);
+        var filledId = harness.Acquire(ref filled);
+        AgeBeyondTheRemovalWindow(harness, filledId);
+        var inside = LinearRequest(address + 0x8000, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(64, 64, 1), 1, 4, 1);
+        harness.Acquire(ref inside);
+        Assert.True(harness.Image(filledId).Parked);
+
+        Assert.True(harness.Worker.Run(() => harness.Cache.TryWriteOverGpuBytes(address, Bytes(0x22222222u))));
+
+        var again = LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(width, width, 1), 1, 4, 1);
+        Assert.Equal(filledId, harness.Acquire(ref again));
+        Assert.Equal(Bytes(0x22222222u, 0x11111111u), harness.ReadImageBytes(harness.Image(filledId))[..8]);
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FindImage_AnImageFilledFromGuestMemoryIsParkedAndReusedWithTheNewerBytes()
     {
