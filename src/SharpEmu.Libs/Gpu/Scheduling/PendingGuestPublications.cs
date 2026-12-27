@@ -140,8 +140,32 @@ internal sealed class PendingGuestPublications
 
     internal bool HasPendingDumps => Volatile.Read(ref _pendingDumps) != 0;
 
-    // Under the lock: the ranged entries that overlap the range, oldest first. The list is reused by the next call.
-    private List<Entry> FindOverlaps(ulong address, ulong size)
+    private bool AnyOverlap(ulong address, ulong size, bool includeLabels, bool skipGpuSlots)
+    {
+        var first = address >> PageShift;
+        var last = (address + size - 1) >> PageShift;
+        if (last - first < (ulong)_entriesByPage.Count)
+        {
+            for (var page = first; page <= last; page++)
+                if (_entriesByPage.TryGetValue(page, out var entries) && Holds(entries)) return true;
+            return false;
+        }
+
+        foreach (var (page, entries) in _entriesByPage)
+            if (page >= first && page <= last && Holds(entries)) return true;
+        return false;
+
+        bool Holds(List<Entry> entries)
+        {
+            foreach (var entry in entries)
+                if (address < entry.Address + entry.Size && entry.Address < address + size &&
+                    (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0)))) return true;
+            return false;
+        }
+    }
+
+    // Under the lock: the ranged entries that overlap the range, oldest first if ordered. The list is reused by the next call.
+    private List<Entry> FindOverlaps(ulong address, ulong size, bool ordered = true)
     {
         _found.Clear();
         var first = address >> PageShift;
@@ -167,7 +191,7 @@ internal sealed class PendingGuestPublications
                 if (page >= first && page <= last) Collect(page, entries);
         }
 
-        if (pages > 1) _found.Sort(static (left, right) => left.Ordinal.CompareTo(right.Ordinal));
+        if (ordered && pages > 1) _found.Sort(static (left, right) => left.Ordinal.CompareTo(right.Ordinal));
         return _found;
     }
 
@@ -197,9 +221,7 @@ internal sealed class PendingGuestPublications
         lock (_gate)
         {
             ThrowIfFailed();
-            foreach (var entry in FindOverlaps(address, size))
-                if (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0))) return true;
-            return false;
+            return AnyOverlap(address, size, includeLabels, skipGpuSlots);
         }
     }
 
@@ -371,7 +393,7 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             ulong tick = 0;
-            foreach (var entry in FindOverlaps(address, size))
+            foreach (var entry in FindOverlaps(address, size, ordered: false))
             {
                 if (!entry.Publishing && (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0))))
                     tick = Math.Max(tick, entry.Tick);
