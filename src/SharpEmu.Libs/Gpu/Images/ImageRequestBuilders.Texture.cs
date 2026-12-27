@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 
@@ -608,10 +609,23 @@ public static partial class ImageRequestBuilders
     // After the lookup: a stencil association redirects to its depth owner; the view rules run on the owner.
     public static ResourceSlotIdentifier ValidateTextureOwner(GuestImageCache cache, ResourceSlotIdentifier imageIdentifier, in TextureRequestResolution resolution)
     {
-        var image = cache.PeekImage(imageIdentifier) ?? throw SubmissionScheduler.Fatal($"The texture owner was released: image={imageIdentifier.Index}.");
-        if (image.DepthOwner.IsValid)
+        var image = cache.PeekImage(imageIdentifier, out var depthOwner);
+        if (depthOwner.IsValid)
         {
-            return image.DepthOwner;
+            return depthOwner;
+        }
+
+        // The render thread can release an image between a recording worker's lookup and this check. A released stencil record
+        // has no owner and no format any more: the render thread looks the texture up again.
+        if (SubmissionScheduler.ReadOnlyThread &&
+            (image is null || (!image.Registered && !ImageDescription.IsEmptyRange(image.Description.Data))))
+        {
+            throw new SerialRequiredException("image released", resumable: true);
+        }
+
+        if (image is null)
+        {
+            throw SubmissionScheduler.Fatal($"The texture owner was released: image={imageIdentifier.Index}.");
         }
 
         var storage = resolution.Request.Role == ImageRole.StorageImage;

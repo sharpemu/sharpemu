@@ -4,7 +4,10 @@
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.VideoOut;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -295,6 +298,65 @@ public sealed partial class GuestImageCacheTests
             viewFormat == Format.R8Unorm ? GuestPixelFormat.Bits8UNorm : GuestPixelFormat.Bits8UInt,
             GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
         Assert.Equal(plane, harness.Find(ref again));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A recording worker looks a stencil view up while the render thread replaces images. When the depth image goes between
+    // the worker's lookup and its look at what was found, its plane's record goes with it: the item goes to the render
+    // thread, whose own lookup finds an image that serves the view.
+    [Theory]
+    [InlineData(false)] // The released record waits for the GPU in its slot, without an owner or a format.
+    [InlineData(true)] // The slot was erased.
+    public void StencilPlaneTexture_RecordReleasedAfterAWorkersLookupGoesSerial(bool erased)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var depthAddress = address + 0xc000;
+        var stencilAddress = address + 0xd000;
+        harness.Write(depthAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
+        harness.Write(stencilAddress, [0x07, 0x07, 0x07, 0x07]);
+        var depth = AsDepthTarget(LinearRequest(depthAddress, 16, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, 4);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        var texture = LinearRequest(stencilAddress, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        var sliceTexture = texture;
+        Assert.True(harness.Images.TryFindImageForSlice(ref sliceTexture, false, out var record));
+        var resolution = new TextureRequestResolution(sliceTexture, false, Format.R8Uint, 0x924);
+        Assert.Equal(depthId, ImageRequestBuilders.ValidateTextureOwner(harness.Images, record, resolution));
+
+        // The render thread replaces the depth image with a storage image of its memory.
+        var storage = AsStorage(LinearRequest(depthAddress, 16, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1));
+        Assert.NotEqual(depthId, harness.Find(ref storage, exactFormat: true));
+        if (erased) harness.Finish();
+        var released = harness.Images.PeekImage(record);
+        Assert.Equal(erased, released is null);
+        if (released is not null)
+        {
+            Assert.False(released.Registered);
+            Assert.False(released.DepthOwner.IsValid);
+            Assert.Equal(Format.Undefined, released.Description.PixelFormat);
+        }
+
+        using var fatal = new FatalScope();
+        Exception? thrown = null;
+        var worker = new Thread(() =>
+        {
+            SubmissionScheduler.MarkReadOnlyThread(operation => new SerialRequiredException(operation));
+            thrown = Record.Exception(() => ImageRequestBuilders.ValidateTextureOwner(harness.Images, record, resolution));
+        });
+        worker.Start();
+        worker.Join();
+        Assert.Empty(fatal.Messages);
+        Assert.True(Assert.IsType<SerialRequiredException>(thrown).Resumable);
+
+        var found = harness.Find(ref texture);
+        Assert.Equal(found, ImageRequestBuilders.ValidateTextureOwner(harness.Images, found, new TextureRequestResolution(texture, false, Format.R8Uint, 0x924)));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }

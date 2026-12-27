@@ -137,6 +137,16 @@ public sealed partial class GuestImageCache
 
     public CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier) => _slots.TryGet(imageIdentifier);
 
+    // The image with the depth image it leads to when it is a stencil plane's record, as one state: the render thread
+    // moves such a record to another depth image, detaching it first, under the lock.
+    internal CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier, out ResourceSlotIdentifier depthOwner)
+    {
+        using var held = _lock.Read();
+        var image = _slots.TryGet(imageIdentifier);
+        depthOwner = image?.DepthOwner ?? ResourceSlotIdentifier.Invalid;
+        return image;
+    }
+
     public bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result) =>
         TryFindImageForSlice(ref request, exactFormat, out result, nativeClearFollows: false);
 
