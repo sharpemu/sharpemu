@@ -9,6 +9,11 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     // A buffer this large is never grown, and one that a request only partly overlaps is trimmed instead of merged.
     public const ulong LargeBufferSize = 1UL << 30;
 
+    // The most one growth adds. The added range takes device memory although no request named it, and it joins the
+    // buffers it reaches, so a buffer of hundreds of MiB must not double. Past this size a region that keeps filling
+    // is recreated once per step.
+    public const ulong GrowthLimit = 32UL << 20;
+
     // Growth stops here: a range that reaches the limit by merging alone is not grown further.
     public ulong SizeLimit { get; init; } = ulong.MaxValue;
 
@@ -34,8 +39,8 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     {
         var expandsLeft = bufferBegin < Begin;
         var expandsRight = bufferEnd > End;
-        // A buffer that a request runs past grows by its own size in that direction (it doubles), so a
-        // region the guest fills in consecutive chunks, upwards or downwards, is recreated O(log n)
+        // A buffer that a request runs past grows by its own size in that direction (it doubles), up to GrowthLimit,
+        // so a region the guest fills in consecutive chunks, upwards or downwards, is recreated a few
         // times instead of once per chunk, whatever the chunk size. Growth is limited to the guest
         // mapping that holds the request: it never reserves address space the guest has not mapped.
         // Only the first buffer of a range grows, so several included buffers do not compound.
@@ -52,7 +57,7 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             _grewBuffer = true;
             // Whole caching pages: the registry refuses an unaligned range.
             // Growth never passes SizeLimit: a buffer past the large-buffer size is trimmed, not grown.
-            var growth = (bufferEnd - bufferBegin) & ~pageMask;
+            var growth = Math.Min(bufferEnd - bufferBegin, GrowthLimit) & ~pageMask;
             growth = Math.Min(growth, Room() & ~pageMask);
             if (appendsToBuffer)
             {

@@ -214,4 +214,41 @@ public sealed class BufferMergeRangeTests
         Assert.True(prepending.IncludeBuffer(103 * PageSize, 108 * PageSize, 0));
         Assert.Equal(99 * PageSize, prepending.Begin);
     }
+
+    private const ulong MiB = 1UL << 20;
+
+    // What growth reserves is allocated in device memory and bound to nothing the guest asked for.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALargeBufferGrowsByABoundedStep(bool growsLeft)
+    {
+        const ulong size = 480 * MiB;
+        var range = growsLeft
+            ? new BufferMergeRange(Base - MiB, Base + PageSize)
+            : new BufferMergeRange(Base + size - PageSize, Base + size + MiB);
+        Assert.Equal(growsLeft, range.IncludeBuffer(Base, Base + size, 0));
+        Assert.Equal(growsLeft ? Base - 33 * MiB : Base, range.Begin);
+        Assert.Equal(growsLeft ? Base + size : Base + size + 33 * MiB, range.End);
+    }
+
+    // A region of 256 MiB filled in chunks of 64 KiB, upwards: the buffer is made again a few times, not once per chunk.
+    [Fact]
+    public void ARegionFilledInChunksIsRecreatedAFewTimes()
+    {
+        const ulong chunk = 64 * 1024;
+        var (begin, end, recreated) = (Base, Base + chunk, 0);
+        for (var at = Base; at < Base + 256 * MiB; at += chunk)
+        {
+            // Each request starts in the bytes before it, as an unaligned chunk does.
+            if (at + chunk <= end) continue;
+            var range = new BufferMergeRange(at - PageSize, at + chunk);
+            range.IncludeBuffer(begin, end, 0);
+            (begin, end) = (range.Begin, range.End);
+            recreated++;
+        }
+
+        Assert.InRange(recreated, 1, 20);
+        Assert.InRange(end, Base + 256 * MiB, Base + 288 * MiB);
+    }
 }
