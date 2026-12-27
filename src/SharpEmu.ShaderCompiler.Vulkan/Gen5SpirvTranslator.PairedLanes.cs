@@ -636,6 +636,16 @@ public static partial class Gen5SpirvTranslator
             instruction.Control is Gen5DataShareControl { Gds: false } &&
             instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal);
 
+        // Only EXEC-predicated operations. WRITELANE can target an inactive lane,
+        // and lane reads and DPP can need sources from either half.
+        private static bool CanOmitUpperMeshHalf(Gen5ShaderInstruction instruction) =>
+            instruction.Control is not (Gen5DppControl or Gen5Dpp8Control) &&
+            instruction.Opcode is not ("VWritelaneB32" or "VReadlaneB32" or "VReadfirstlaneB32") &&
+            (instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or
+                Gen5ShaderEncoding.Vop3 or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Mubuf or Gen5ShaderEncoding.Mtbuf ||
+             instruction.Control is Gen5DataShareControl { Gds: false } &&
+                instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal));
+
         private bool TryEmitPairedInstruction(Gen5ShaderInstruction instruction, out string error,
             bool continuesSharedMemoryReads)
         {
@@ -684,8 +694,9 @@ public static partial class Gen5SpirvTranslator
                         Load(_boolType, _exec), UInt(1), UInt(0));
                 }
             }
+            var lowerOnly = _lowerMeshLanePcs?.Contains(instruction.Pc) == true;
             _collectWaveMasks = true;
-            for (var half = 0; half < 2; half++)
+            for (var half = 0; half < (lowerOnly ? 1 : 2); half++)
             {
                 // DPP source collection leaves the second half selected.
                 if (half != 0 || instruction.Control is Gen5DppControl) SelectMeshHalf(half);
@@ -697,7 +708,8 @@ public static partial class Gen5SpirvTranslator
             {
                 uint Ballot(uint condition) => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType,
                     _module.AddInstruction(SpirvOp.GroupNonUniformBallot, _uvec4Type, UInt(3), condition), 0);
-                StoreS64(register, Pair64(Ballot(conditions[0]), Ballot(conditions[1])));
+                // An inactive lane contributes a zero bit, even if the old mask had it set.
+                StoreS64(register, Pair64(Ballot(conditions[0]), lowerOnly ? UInt(0) : Ballot(conditions[1])));
             }
             // Consecutive reads do not change LDS. Join once after the final read.
             if (instruction.Control is Gen5DataShareControl { Gds: false } && !continuesSharedMemoryReads)

@@ -2264,6 +2264,10 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
+                // A structured mesh prefix cannot exhaust the budget before the first
+                // loop, but only blocks on the taken path count towards that loop's limit.
+                if (emit && _directMeshBlocks && _meshLoopRegions.Count != 0) AdvanceMeshBlockBudget();
+
                 if (index == latch)
                 {
                     if (_pendingSkips.Count != skipsAtEntry)
@@ -3810,6 +3814,13 @@ public static partial class Gen5SpirvTranslator
 
         private uint LdsPointer(uint index, int dword) => LdsPointer(dword == 0 ? index : IAdd(index, UInt((uint)dword)));
 
+        // The pool has exactly _ldsGuestDwords words. Inside a whole-operand range check
+        // each component already fits. Keep wrapping for unchecked and workgroup accesses.
+        private uint LdsOperandPointer(uint index, int dword) =>
+            _pairedMeshLanes && _meshLocalDataSlot != 0
+                ? MeshLocalDataPointer(dword == 0 ? index : IAdd(index, UInt((uint)dword)))
+                : LdsPointer(index, dword);
+
         // A DS read of `dwords` consecutive words: 0 outside the guest allocation, as on the hardware (a negative address too).
         // A multi-dword access (B64/B96/B128, each address of a READ2_B64/WRITE2_B64) is checked as one operand: if any of its
         // dwords is outside, the read returns 0 in all of them and the write stores none. AMD's RDNA3 ISA (3.3.4.1) specifies
@@ -3821,7 +3832,7 @@ public static partial class Gen5SpirvTranslator
 
         private uint[] LoadLdsWhen(uint index, int dwords, uint inRange)
         {
-            uint[] Emit() => [.. Enumerable.Range(0, dwords).Select(dword => Load(_uintType, LdsPointer(index, dword)))];
+            uint[] Emit() => [.. Enumerable.Range(0, dwords).Select(dword => Load(_uintType, LdsOperandPointer(index, dword)))];
             return inRange == 0 ? Emit() : LdsValuesOrZero(inRange, Emit);
         }
 
@@ -3852,7 +3863,7 @@ public static partial class Gen5SpirvTranslator
             EmitConditional(active, () =>
             {
                 for (var dword = 0; dword < values.Length; dword++)
-                    Store(pointers?[dword] ?? LdsPointer(index, dword), values[dword]);
+                    Store(pointers?[dword] ?? LdsOperandPointer(index, dword), values[dword]);
             });
         }
 
