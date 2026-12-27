@@ -125,6 +125,32 @@ public sealed unsafe class DirectDescriptorsTests
     }
 
     [Fact]
+    public void DirectUserConfigKeepsTopologyButIgnoresThePerDrawIndexOffset()
+    {
+        var user = new UserConfigRegisters { PrimitiveType = 4 };
+        var key = DirectDigest.OfUserConfig(user);
+        user.IndexOffset = 8;
+        Assert.Equal(key, DirectDigest.OfUserConfig(user));
+        user.PrimitiveType = 5;
+        Assert.NotEqual(key, DirectDigest.OfUserConfig(user));
+    }
+
+    [Fact]
+    public void DirectProgramsIgnoreTheMeshDataPointerButKeepProgramIdentity()
+    {
+        var shader = new ShaderProgramRegisters();
+        shader.Vertex.ExportAddress = 0x1000;
+        shader.Vertex.GeometryUserDataAddress = 0x2000;
+        var key = DirectDigest.OfPrograms(shader, 1);
+
+        shader.Vertex.GeometryUserDataAddress = 0x3000;
+        Assert.Equal(key, DirectDigest.OfPrograms(shader, 1));
+        Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 2));
+        shader.Vertex.GeometryAddress = 0x4000;
+        Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 1));
+    }
+
+    [Fact]
     public void TheWrittenRegistersOfAStageThatDeclaresNoneSeparateItsDraws()
     {
         var shader = new ShaderProgramRegisters();

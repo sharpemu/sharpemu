@@ -843,6 +843,31 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void ObtainBuffer_StreamReadFollowsAReplacedBackingView()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong size = 0x10000;
+        var address = harness.MapBacked(size, ReadWrite);
+        byte[] ReadStream() => harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address + 0x80, 0x80, isWritten: false);
+            Assert.IsType<GpuRingBuffer>(buffer);
+            return buffer.Mapped.Slice((int)offset, 0x80).ToArray();
+        });
+
+        harness.Write(address + 0x80, Pattern(0x80, 3));
+        Assert.Equal(Pattern(0x80, 3), ReadStream());
+        harness.Gpu.Unregister(address, size);
+        Assert.True(harness.Memory.TryUnmapBacked(address, size));
+        Assert.True(harness.Memory.TryMapBacked(address, size, size, ReadWrite, out _));
+        harness.Gpu.Register(address, size, ReadWrite);
+        harness.Write(address + 0x80, Pattern(0x80, 4));
+        Assert.Equal(Pattern(0x80, 4), ReadStream());
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void ObtainBuffer_RepeatedStreamReadInOneObservationSharesTheCopy()
     {
         if (_vulkan is null) return;
