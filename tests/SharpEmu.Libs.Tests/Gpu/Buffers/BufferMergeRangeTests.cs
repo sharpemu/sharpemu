@@ -251,4 +251,32 @@ public sealed class BufferMergeRangeTests
         Assert.InRange(recreated, 1, 20);
         Assert.InRange(end, Base + 256 * MiB, Base + 288 * MiB);
     }
+
+    // Every recreation adds one to the stream score, so a long fill reaches the stream expansion. It stays in the
+    // mapping as growth does: a range that leaves it no longer fits the mapping's sparse arena.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFillAcrossTheStreamExpansionStaysInsideTheMapping(bool downwards)
+    {
+        const ulong chunk = 64 * 1024, mapping = 1024 * MiB;
+        var mappingEnd = Base + mapping;
+        var (begin, end, score, expansions) = downwards ? (mappingEnd - chunk, mappingEnd, 0, 0) : (Base, Base + chunk, 0, 0);
+        for (var filled = chunk; filled < mapping; filled += chunk)
+        {
+            var at = downwards ? mappingEnd - filled - chunk : Base + filled;
+            if (at >= begin && at + chunk <= end) continue;
+            var range = downwards
+                ? new BufferMergeRange(at, at + chunk + PageSize, Base, mappingEnd)
+                : new BufferMergeRange(at - PageSize, at + chunk, Base, mappingEnd);
+            range.IncludeBuffer(begin, end, score);
+            (begin, end) = (range.Begin, range.End);
+            score = range.HasStreamExpansion ? 0 : score + 1;
+            expansions += range.HasStreamExpansion ? 1 : 0;
+            Assert.InRange(begin, Base, mappingEnd);
+            Assert.InRange(end, Base, mappingEnd);
+        }
+
+        Assert.True(expansions > 0);
+    }
 }

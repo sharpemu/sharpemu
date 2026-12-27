@@ -265,4 +265,35 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         });
         harness.Shutdown();
     }
+
+    // A buffer merged from many small ones has a stream score past the threshold, so its next merge takes the stream
+    // expansion. At the edge of the mapping that must not push the range out of the arena.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamExpansionAtTheMappingEdgeStaysInTheArena(bool atTheEnd)
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        harness.Write(address, Pattern(Region));
+
+        harness.Worker.Run(() =>
+        {
+            // The same requests, mirrored when they start from the end of the mapping.
+            GpuBuffer Obtain(ulong begin, ulong size) => cache.ObtainBuffer(
+                address + (atTheEnd ? Region - begin - size : begin), size, isWritten: true).Buffer;
+            for (var index = 0UL; index < 20; index++) Obtain(index * 0x10000, 0x4000);
+            var merged = Obtain(0, Large);
+            Assert.True(merged.IsArenaBacked);
+            Assert.True(merged.StreamScore > 16);
+            // Runs past the end of the merged buffer.
+            var next = Obtain(merged.RangeSize - 0x4000, 0x8000);
+            Assert.True(next.IsArenaBacked, $"standalone buffer of 0x{next.Size:X} bytes at 0x{next.CpuAddress:X}");
+            Assert.Equal(merged.Handle.Handle, next.Handle.Handle);
+        });
+        harness.Shutdown();
+    }
 }

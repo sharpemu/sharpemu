@@ -17,7 +17,7 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     // Growth stops here: a range that reaches the limit by merging alone is not grown further.
     public ulong SizeLimit { get; init; } = ulong.MaxValue;
 
-    // Growth and stream expansion never cross these addresses (a large neighbour, or the point a buffer is trimmed at).
+    // Growth and stream expansion do not cross these addresses either (a large neighbour, or the point a buffer is trimmed at).
     public ulong NeighborFloor { get; init; }
     public ulong NeighborCeiling { get; init; } = ulong.MaxValue;
 
@@ -28,7 +28,7 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     public ulong End { get; private set; } = end;
     public bool HasStreamExpansion { get; private set; }
 
-    // Without known mapping bounds, growth is limited only by the address-space floor and ceiling.
+    // Without known mapping bounds, growth and stream expansion are limited only by the address-space floor and ceiling.
     public BufferMergeRange(ulong begin, ulong end)
         : this(begin, end, 0, PageOwnerTable.AddressSpaceSize)
     {
@@ -51,6 +51,10 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
         End = Math.Max(End, bufferEnd);
         const ulong pageMask = GuestBufferCache.CachingPageSize - 1;
         const ulong minimumBegin = GuestBufferCache.CachingPageSize * 2;
+        // Growth and stream expansion stop at the guest mapping: a range that leaves it reserves memory the guest has not
+        // mapped, and it no longer fits the sparse arena of that mapping.
+        var ceiling = Math.Min(Math.Min(limitEnd & ~pageMask, PageOwnerTable.AddressSpaceSize), NeighborCeiling & ~pageMask);
+        var floor = Math.Max(Math.Max((limitBegin + pageMask) & ~pageMask, minimumBegin), (NeighborFloor + pageMask) & ~pageMask);
         var grewLeft = false;
         if (appendsToBuffer || prependsToBuffer)
         {
@@ -61,7 +65,6 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             growth = Math.Min(growth, Room() & ~pageMask);
             if (appendsToBuffer)
             {
-                var ceiling = Math.Min(Math.Min(limitEnd & ~pageMask, PageOwnerTable.AddressSpaceSize), NeighborCeiling & ~pageMask);
                 if (End < ceiling)
                 {
                     End += Math.Min(growth, ceiling - End);
@@ -69,7 +72,6 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             }
             else
             {
-                var floor = Math.Max(Math.Max((limitBegin + pageMask) & ~pageMask, minimumBegin), (NeighborFloor + pageMask) & ~pageMask);
                 if (Begin > floor)
                 {
                     Begin -= Math.Min(growth, Begin - floor);
@@ -85,9 +87,9 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
 
         HasStreamExpansion = true;
         const ulong expansionSize = GuestBufferCache.CachingPageSize * 128;
-        if (expandsRight && End < NeighborCeiling)
+        if (expandsRight && End < ceiling)
         {
-            End += Math.Min(Math.Min(expansionSize, Room()), Math.Min(PageOwnerTable.AddressSpaceSize - End, NeighborCeiling - End));
+            End += Math.Min(Math.Min(expansionSize, Room()), ceiling - End);
         }
 
         if (!expandsLeft)
@@ -95,10 +97,9 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             return grewLeft;
         }
 
-        var expansionFloor = Math.Max(minimumBegin, (NeighborFloor + pageMask) & ~pageMask);
-        if (Begin > expansionFloor)
+        if (Begin > floor)
         {
-            Begin -= Math.Min(Math.Min(expansionSize, Room()), Begin - expansionFloor);
+            Begin -= Math.Min(Math.Min(expansionSize, Room()), Begin - floor);
         }
 
         return true;

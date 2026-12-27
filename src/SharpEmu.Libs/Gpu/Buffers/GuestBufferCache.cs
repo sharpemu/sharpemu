@@ -5184,8 +5184,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // A range of this size grows in place, in the arena. A standalone buffer grows by a copy into a larger one, and both
     // copies stay allocated until the GPU is done with the old one: near the memory budget that pushes other memory out.
-    private const ulong DefaultArenaBufferSize = 256UL << 20;
-    internal ulong ArenaBufferSize => Math.Min(LargeBufferSize, DefaultArenaBufferSize);
+    internal ulong ArenaBufferSize { get => Math.Min(LargeBufferSize, field); set; } = 256UL << 20;
 
     // Off, every large buffer takes the trim path below (what a device without sparse binding does).
     internal bool SparseArenasEnabled { get; set; } = true;
