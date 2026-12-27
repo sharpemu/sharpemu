@@ -30,6 +30,8 @@ internal static partial class VulkanVideoPresenter
 
         bool IKernelWriteStream.HasSurfaceMetadata(ulong address, ulong size) => _imageCache.MayOverlapMetadata(address, size);
 
+        public bool IsPlainMemory(ulong address, ulong size) => !HoldsImageBytes(address, size) && !_imageCache.MayOverlapMetadata(address, size);
+
         void IKernelWriteStream.PostWrite(ulong address, ReadOnlySpan<byte> data)
         {
             _commandThread!.PostWrite(address, data, kernel: true);

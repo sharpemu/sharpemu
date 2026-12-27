@@ -284,6 +284,10 @@ public interface ICommandStreamHost
     // True when a read-modify-write must wait for the same reason; the caller suspends and retries.
     bool MustHoldForCrossQueueOrder(int queueId) => false;
 
+    bool IsPlainMemory(ulong address, ulong size) => false;
+
+    bool TryCopyOnGpu(ulong destination, ulong source, ulong size) => false;
+
     // Returns false when a pending publication hides the bytes from the command processor.
     bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
     {
