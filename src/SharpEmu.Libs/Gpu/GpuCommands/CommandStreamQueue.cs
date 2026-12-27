@@ -46,6 +46,8 @@ public sealed class CommandStreamQueue
     private readonly int[] _releaseChecks = new int[QueueCount];
     private readonly List<CommandSubmission> _olderHeads = [];
     private int _nextQueue;
+    // The queue of the last slice, or -1 when that was a flip preparation or a frame boundary.
+    private int _lastListQueue = -1;
     private int _submissionCount;
     private ulong _admissionOrdinal;
     private bool _accepting = true;
@@ -572,6 +574,7 @@ public sealed class CommandStreamQueue
                 queue.RemoveFirst();
                 _submissionCount--;
                 _nextQueue = (selected + 1) % QueueCount;
+                _lastListQueue = IsMarker(submission) ? -1 : selected;
                 _waitingReleases[selected] = 0;
                 if (_landings is not null)
                 {
@@ -972,7 +975,7 @@ public sealed class CommandStreamQueue
         {
             var queueId = (_nextQueue + offset) % QueueCount;
             if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value) &&
-                !OlderStartsFirstLocked(head.Value, previous))
+                !OlderStartsFirstLocked(head.Value))
             {
                 return queueId;
             }
@@ -997,7 +1000,9 @@ public sealed class CommandStreamQueue
     // Submissions of other queues start in the order the guest submitted them, so a short compute job the guest waits for does
     // not run behind a long younger submission of a lower queue. Started submissions keep the round robin, and the next
     // submission of the queue that ran last holds nobody. The older head can run itself, so one of the two always does.
-    private bool OlderStartsFirstLocked(CommandSubmission submission, int previous)
+    // Flip preparations and frame boundaries are ours, not the guest's: on the GPU the submission behind one starts as if the
+    // one in front of it had long ended. It counts as the head, also right after the queue ran the marker.
+    private bool OlderStartsFirstLocked(CommandSubmission submission)
     {
         if (!CanStart(submission))
         {
@@ -1006,8 +1011,15 @@ public sealed class CommandStreamQueue
 
         for (var queueId = 0; queueId < QueueCount; queueId++)
         {
-            if (queueId != previous && _queues[queueId].First is { } head &&
-                head.Value.AdmissionOrdinal < submission.AdmissionOrdinal && CanStart(head.Value) && !head.Value.Blocked)
+            var head = _queues[queueId].First;
+            var older = head;
+            while (older is not null && IsMarker(older.Value))
+            {
+                older = older.Next;
+            }
+
+            if (older is not null && (queueId != _lastListQueue || older != head) &&
+                older.Value.AdmissionOrdinal < submission.AdmissionOrdinal && CanStart(older.Value) && !older.Value.Blocked)
             {
                 return true;
             }
@@ -1016,8 +1028,10 @@ public sealed class CommandStreamQueue
         return false;
     }
 
-    private static bool CanStart(CommandSubmission submission) => !submission.Started &&
-        submission.Kind is not (CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary);
+    private static bool CanStart(CommandSubmission submission) => !submission.Started && !IsMarker(submission);
+
+    private static bool IsMarker(CommandSubmission submission) =>
+        submission.Kind is CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary;
 
     // A head without a soft wait, or whose release completed on the GPU, whose deadline passed, or any head once the queue
     // stops.
