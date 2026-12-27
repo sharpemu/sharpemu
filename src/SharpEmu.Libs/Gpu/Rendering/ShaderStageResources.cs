@@ -69,6 +69,8 @@ public class ShaderProgramInfo
     public bool WritesDeviceAddresses { get; init; }
     public bool CountsThroughDeviceAddresses { get; init; }
     public bool IsLinked { get; init; }
+    // A draw or dispatch of it has stored through addresses before.
+    internal bool HasStored { get; set; }
     public bool DeviceAddressReadsBounded { get; init; }
 
     // See ShaderResourcePlan.DeviceAddressReadsWindowed.

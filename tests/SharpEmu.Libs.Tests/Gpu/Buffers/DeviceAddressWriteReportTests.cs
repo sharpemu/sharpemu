@@ -124,6 +124,34 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    // Behind the last sweep the guest stores to a word of a page, and orders nothing. A program then stores to another word of it, for the first time.
+    [Fact]
+    public void TheFirstStoreOfAProgramStaysBesideOneOfTheGuest()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Cache.ObservationGated = true;
+        (GpuBuffer Buffer, ulong Offset) Obtain() => harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        void Sweep() => harness.Cache.PrepareBda([new GuestSpan(address, 0x10000)]);
+        var (buffer, offset) = Obtain();
+        harness.Worker.Run(Sweep);
+        Assert.True(harness.Store.MarkCpuWrite(address + 0x100, 4));
+        harness.Write(address + 0x100, [1, 1, 1, 1]);
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.ExpectDeviceAddressWriter(storesFirst: true);
+            Sweep();
+            harness.StoreUnnoticed(buffer, offset, 0x81818181);
+            harness.Scheduler.Finish();
+            harness.Cache.NoteDeviceAddressWrites(address, TrackerLayout.PageBytes);
+        });
+        _ = Obtain();
+        Assert.Equal([0x81, 0x81, 0x81, 0x81], harness.ReadBack(buffer, offset, 4));
+        Assert.Equal([1, 1, 1, 1], harness.ReadBack(buffer, offset + 0x100, 4));
+        harness.Shutdown();
+    }
+
     // The guest CPU wrote a tracker page after its last upload: nothing says which bytes the shader changed, so that
     // page stays with the CPU; the other tracker pages of the reported or bound page turn GPU-owned.
     [Theory]

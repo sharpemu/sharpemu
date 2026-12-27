@@ -389,6 +389,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool NeedsBdaSweep;
         public bool NeedsBdaTouch;
         public bool WritesDeviceAddresses;
+        // Those that have not stored through addresses before.
+        public readonly List<ShaderProgramInfo> NewWriters = [];
         public bool ReadsUnmappedMemory;
         public bool CopiedIndirectArguments;
         public bool MarksCalls;
@@ -551,6 +553,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
+            NewWriters.Clear();
             ReadsUnmappedMemory = false;
             CopiedIndirectArguments = false;
             MarksCalls = false;
@@ -1178,7 +1181,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                if (segment.Requests.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter();
+                if (segment.Requests.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter(RecordingHost.StoresFirst(segment.Requests.NewWriters));
                 RecordSlicePrologue(segment.Requests);
                 if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
@@ -2033,11 +2036,11 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
-            int ColorClears, int DccRedescriptions, int Images, bool DeviceAddresses)
+            int ColorClears, int DccRedescriptions, int Images, int NewWriters, bool DeviceAddresses)
         {
             public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
                 requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count, requests.NativeColorClears.Count,
-                requests.DccRedescriptions.Count, requests.Images.Count, requests.UsesDeviceAddresses)
+                requests.DccRedescriptions.Count, requests.Images.Count, requests.NewWriters.Count, requests.UsesDeviceAddresses)
             {
             }
         }
@@ -2056,6 +2059,7 @@ internal static unsafe partial class VulkanVideoPresenter
             requests.NativeColorEntries.RemoveRange(_mark.ColorEntries, requests.NativeColorEntries.Count - _mark.ColorEntries);
             requests.NativeColorClears.RemoveRange(_mark.ColorClears, requests.NativeColorClears.Count - _mark.ColorClears);
             requests.DccRedescriptions.RemoveRange(_mark.DccRedescriptions, requests.DccRedescriptions.Count - _mark.DccRedescriptions);
+            requests.NewWriters.RemoveRange(_mark.NewWriters, requests.NewWriters.Count - _mark.NewWriters);
             DropPendingColorMetadata(requests, _mark.MetadataUses, _mark.MetadataWriter);
             requests.LeftImages = requests.Images.Count - _mark.Images;
         }

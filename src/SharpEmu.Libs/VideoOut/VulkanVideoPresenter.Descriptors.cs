@@ -1758,12 +1758,18 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
+                AddNewWriters(preparation, Requests.NewWriters);
                 Requests.BdaSpans = spans;
                 Requests.BdaMapping = _bdaSpanMapping;
                 return;
             }
 
-            if (preparation.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter();
+            if (preparation.WritesDeviceAddresses)
+            {
+                AddNewWriters(preparation, _newWriters);
+                _bufferCache.ExpectDeviceAddressWriter(StoresFirst(_newWriters));
+            }
+
             if (RenderPhaseProfile.Enabled)
             {
                 foreach (var stage in preparation.Stages)
@@ -1791,6 +1797,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _bufferCache.PrepareBda(spans, _bdaSpanMapping);
+        }
+
+        private readonly List<ShaderProgramInfo> _newWriters = [];
+
+        private static void AddNewWriters(RenderPreparation preparation, List<ShaderProgramInfo> writers)
+        {
+            foreach (var stage in preparation.Stages)
+                if (stage.Program is { WritesDeviceAddresses: true, HasStored: false }) writers.Add(stage.Program);
+        }
+
+        internal static bool StoresFirst(List<ShaderProgramInfo> writers)
+        {
+            var any = writers.Count != 0;
+            foreach (var program in writers) program.HasStored = true;
+            writers.Clear();
+            return any;
         }
 
         private bool DeviceAddressesReachUnbackedStores(bool windowed)

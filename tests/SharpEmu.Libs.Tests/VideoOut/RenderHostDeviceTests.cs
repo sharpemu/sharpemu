@@ -1221,6 +1221,66 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         return waiting;
     }
 
+    // The guest has ordered nothing since the last sweep. Only a program that has not stored through addresses before makes another one.
+    [Fact]
+    public void PrepareDeviceAddresses_SweepsAgainForAProgramThatStoresForTheFirstTime()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Cache.ObservationGated = true;
+        ShaderStageResources Writer() => new(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true,
+            Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo() }, Bindings = BindingLayout.Allocate(new ShaderResourceInfo(), [], false, false, false, 0),
+        }, new ResourceSnapshot());
+        bool Sweeps(ShaderStageResources stage)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            _ = presenter.RenderHost.PrepareBindings(stage);
+            presenter.RenderHost.PrepareDeviceAddresses();
+            return !harness.Cache.HasCpuDirtyPages(address, 4);
+        }
+
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+                var (first, second) = (Writer(), Writer());
+                Assert.Equal((true, false, true, false), (Sweeps(first), Sweeps(first), Sweeps(second), Sweeps(first)));
+
+                // A worker records one new writer and gives the next one up. When its segment joins, only the first has stored.
+                var (recorded, refused) = (Writer(), Writer());
+                var segment = Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_segment", PresenterUnderTest.InstanceMembers)!.FieldType)!;
+                var requests = segment.GetType().GetField("Requests")!.GetValue(segment)!;
+                presenter.SetField("_segment", segment);
+                foreach (var stage in new[] { recorded, refused })
+                {
+                    presenter.SetField("_mark", Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_mark", PresenterUnderTest.InstanceMembers)!.FieldType, requests)!);
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    _ = presenter.RenderHost.PrepareBindings(stage);
+                    presenter.SetField("_worker", true);
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.SetField("_worker", false);
+                }
+
+                presenter.InvokeMethod("DropRequests", requests);
+                presenter.InvokeMethod("StoresFirst", requests.GetType().GetField("NewWriters")!.GetValue(requests));
+                Assert.Equal((false, true), (Sweeps(recorded), Sweeps(refused)));
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void PrepareBindings_MergesDeviceAddressRangesBeforeBuffersAreBound()
     {
