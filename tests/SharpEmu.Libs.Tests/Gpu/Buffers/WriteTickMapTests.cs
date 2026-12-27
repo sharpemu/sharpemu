@@ -110,4 +110,19 @@ public sealed class WriteTickMapTests
         Assert.Equal(6UL, map.MaxTick(Chunk, 0x1000));
         Assert.Equal(2UL, map.MaxTick(16 * Chunk, 0x100));
     }
+
+    [Fact]
+    public void ACloneKeepsItsTicksWhenTheOriginalGoesOn()
+    {
+        var map = new WriteTickMap();
+        map.Assign(0, 0x1000, 2);
+        map.Prune(3);
+        map.Assign(Chunk, 0x1000, 6);
+        var clone = map.Clone();
+        map.Assign(Chunk, 0x1000, 9);
+
+        Assert.Equal((1, 2UL), (clone.Count, clone.Floor));
+        Assert.Equal(6UL, clone.MaxTick(Chunk, 0x1000));
+        Assert.Equal(9UL, map.MaxTick(Chunk, 0x1000));
+    }
 }

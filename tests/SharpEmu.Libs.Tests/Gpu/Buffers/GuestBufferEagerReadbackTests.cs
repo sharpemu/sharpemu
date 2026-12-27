@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GuestMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -49,6 +50,75 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
             }));
 
             Assert.Equal(0x02020202u, BitConverter.ToUInt32(harness.Read(address + 0x40, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+            harness.Shutdown();
+        }
+    }
+
+    // A stream store beside a shader's bytes leaves the page to the GPU, so a guest read of the label waits for them. In a
+    // page the guest reads they are read ahead once the shader is done, whatever tick the store's own copy is in.
+    [Fact]
+    public void AStoreBesideGpuBytesDoesNotDelayTheirReadAhead()
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            GpuWrite(harness, address, 0x01010101);
+            QueueRead(harness, address);
+
+            GpuWrite(harness, address, 0x02020202);
+            harness.Worker.Run(() => harness.Scheduler.Finish());
+            harness.Worker.Run(() => Assert.True(harness.Cache.TryWriteOverGpuBytes(address + 0x200, BitConverter.GetBytes(7u))));
+            Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
+
+            Assert.True(WaitUntil(() =>
+            {
+                harness.Worker.Run(() => harness.Cache.PumpEagerReadbacks());
+                return !harness.Cache.HasGpuDirtyBytes(address, 0x100);
+            }));
+            Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(address));
+            Assert.Equal(0x02020202u, BitConverter.ToUInt32(harness.Read(address + 0x40, 4)));
+            Assert.Equal(7u, BitConverter.ToUInt32(harness.Read(address + 0x200, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+            harness.Shutdown();
+        }
+    }
+
+    // Nor does a guest thread that faults on the page wait for the store's copy, which may not even be submitted yet.
+    [Fact]
+    public void AGuestReadOfAPageWithAStoreWaitsForTheShaderOnly()
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            GpuWrite(harness, address, 0x02020202);
+            harness.Worker.Run(() => harness.Scheduler.Flush());
+            var recording = harness.Worker.Run(() =>
+            {
+                Assert.True(harness.Cache.TryWriteOverGpuBytes(address + 0x200, BitConverter.GetBytes(7u)));
+                return harness.Scheduler.CurrentTick;
+            });
+
+            Assert.True(harness.Store.DownloadToCpu(address + 0x200, 8));
+
+            Assert.Equal(recording, harness.Scheduler.CurrentTick);
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x100));
+            Assert.Equal(0x02020202u, BitConverter.ToUInt32(harness.Read(address + 0x40, 4)));
+            Assert.Equal(7u, BitConverter.ToUInt32(harness.Read(address + 0x200, 4)));
         }
         finally
         {

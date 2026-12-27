@@ -427,6 +427,7 @@ public unsafe class GpuBuffer : IDisposable
             if (tick > from._writeTicks.Floor)
             {
                 _writeTicks.Assign(Offset(begin + position), length, tick);
+                _readbackTicks?.Assign(Offset(begin + position), length, tick);
             }
         }
     }
@@ -439,6 +440,10 @@ public unsafe class GpuBuffer : IDisposable
 
     private readonly WriteTickMap _writeTicks = new();
     private int _writeTickPruneCount = 64;
+
+    // The same without the writes whose bytes guest memory holds too, made by the first of them. A tick covers a page, and
+    // such a write must not hold up a readback of the bytes beside it.
+    private WriteTickMap? _readbackTicks;
 
     // Called by every path that records a GPU write into this buffer.
     public void NoteGpuWrite() => NoteGpuWrite(Offset(RangeBegin), RangeSize);
@@ -453,7 +458,7 @@ public unsafe class GpuBuffer : IDisposable
 
     public void NoteGpuWrite(ulong offset, ulong size) => NoteGpuWrite(offset, size, PipelineStageFlags.AllCommandsBit);
 
-    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages)
+    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false)
     {
         TouchResidency();
         GpuWrites++;
@@ -475,12 +480,22 @@ public unsafe class GpuBuffer : IDisposable
 
         size = Math.Min(size, Size - offset);
         _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
+        if (alsoInGuestMemory)
+        {
+            _readbackTicks ??= _writeTicks.Clone();
+        }
+        else
+        {
+            _readbackTicks?.Assign(offset, size, tick);
+        }
+
         _writeTicks.Assign(offset, size, tick);
         if (_writeTicks.Count >= _writeTickPruneCount)
         {
             if (Volatile.Read(ref _foreignReads) == 0)
             {
                 _writeTicks.Prune(_scheduler.Timeline.CompletedTick + 1);
+                _readbackTicks?.Prune(_scheduler.Timeline.CompletedTick + 1);
             }
 
             _writeTickPruneCount = Math.Max(64, _writeTicks.Count * 2);
@@ -488,6 +503,9 @@ public unsafe class GpuBuffer : IDisposable
     }
 
     public ulong LastGpuWriteTickIn(ulong offset, ulong size) => _writeTicks.MaxTick(offset, size);
+
+    // The tick a readback of GPU-owned bytes waits for.
+    internal ulong LastReadbackWriteTickIn(ulong offset, ulong size) => (_readbackTicks ?? _writeTicks).MaxTick(offset, size);
 
     public void Write(ulong offset, ReadOnlySpan<byte> source)
     {
@@ -543,7 +561,8 @@ public unsafe class GpuBuffer : IDisposable
         AccessFlags sourceBefore = AccessFlags.MemoryWriteBit,
         AccessFlags destinationBefore = MemoryAccess,
         AccessFlags sourceAfter = MemoryAccess,
-        AccessFlags destinationAfter = MemoryAccess)
+        AccessFlags destinationAfter = MemoryAccess,
+        bool alsoInGuestMemory = false)
     {
         if (size == 0 || sourceOffset > source.Size || size > source.Size - sourceOffset || destinationOffset > Size || size > Size - destinationOffset)
         {
@@ -556,7 +575,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         command.EndRendering();
-        NoteGpuWrite(destinationOffset, size, PipelineStageFlags.TransferBit);
+        NoteGpuWrite(destinationOffset, size, PipelineStageFlags.TransferBit, alsoInGuestMemory);
         if (IsMapped)
         {
             command.NoteMappedMemoryWrite();

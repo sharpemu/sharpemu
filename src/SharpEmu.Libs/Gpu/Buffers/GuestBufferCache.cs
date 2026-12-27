@@ -500,7 +500,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
         ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false,
-        bool reportsPages = false)
+        bool reportsPages = false, bool alsoInGuestMemory = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -592,7 +592,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ = SynchronizeBuffer(buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages: false);
         if (isWritten)
         {
-            buffer.NoteGpuWrite(buffer.Offset(guestAddress), size);
+            buffer.NoteGpuWrite(buffer.Offset(guestAddress), size, PipelineStageFlags.AllCommandsBit, alsoInGuestMemory);
             if (Diagnostics.DccWriterTrace.Enabled)
             {
                 if (traceShaderHash != 0)
@@ -604,7 +604,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 Diagnostics.DccWriterTrace.RecordWrite(guestAddress, size);
             }
 
-            TrackWrittenRange(buffer, guestAddress, size, AwaitReport(guestAddress, size, reportsPages));
+            TrackWrittenRange(buffer, guestAddress, size, AwaitReport(guestAddress, size, reportsPages), alsoInGuestMemory);
             lock (_reportGate) _beingBound.RemoveAt(_beingBound.Count - 1);
         }
         else OverlayGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
@@ -1164,7 +1164,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (noteWrites && FindOwner(begin, end - begin) is { } owner) NoteHotWindowWrite(owner, begin, end - begin);
     }
 
-    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported)
+    // alsoInGuestMemory: the caller writes the bytes there too, so no readback or read-ahead has to wait for this write.
+    private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported, bool alsoInGuestMemory = false)
     {
         WrittenRangeMarks++;
         if (!_gpuModifiedRanges.Contains(address, size))
@@ -1179,7 +1180,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (reported) return;
         ForgetReadBack(address, size);
-        NoteHotWindowWrite(buffer, address, size);
+        if (!alsoInGuestMemory) NoteHotWindowWrite(buffer, address, size);
     }
 
     // The image cache publishes an image's GPU-only contents into the buffer over the same bytes before a
@@ -3587,7 +3588,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var copies = CollectReadbackWindow(buffer, hot.Address, hot.Size, out var begin, out var end);
         if (copies.Count != 1 || copies[0].Size > MaxMappedReadbackBytes) return;
         var piece = copies[0];
-        var writer = buffer.LastGpuWriteTickIn(piece.SourceOffset, piece.Size);
+        var writer = buffer.LastReadbackWriteTickIn(piece.SourceOffset, piece.Size);
         if (writer == 0 || writer > tail) return;
         _capturedBytes ??= new byte[MaxMappedReadbackBytes];
         buffer.MappedRange(piece.SourceOffset, (int)piece.Size).CopyTo(_capturedBytes);
@@ -3770,7 +3771,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var waitTick = 0UL;
         foreach (var copy in copies)
         {
-            waitTick = Math.Max(waitTick, buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size));
+            waitTick = Math.Max(waitTick, buffer.LastReadbackWriteTickIn(copy.SourceOffset, copy.Size));
         }
         return waitTick > _scheduler.Timeline.CompletedTick ? waitTick : 0;
     }
@@ -4190,7 +4191,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool IsPieceCurrent(PendingDownload pending, int index)
     {
         var copy = pending.Copies[index];
-        return copy.Buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size) == pending.WriteTicks[index] &&
+        return copy.Buffer.LastReadbackWriteTickIn(copy.SourceOffset, copy.Size) == pending.WriteTicks[index] &&
                ReferenceEquals(FindOwner(copy.Address, copy.Size), copy.Buffer);
     }
 
@@ -4268,14 +4269,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         CompleteRetirementAfterSubmittedWork(bufferIdentifier);
     }
 
-    private void WriteDataBuffer(GpuBuffer buffer, ulong address, ReadOnlySpan<byte> source)
+    private void WriteDataBuffer(GpuBuffer buffer, ulong address, ReadOnlySpan<byte> source, bool alsoInGuestMemory = false)
     {
         var staging = _stageCapacity.Request((ulong)source.Length);
         while (!source.IsEmpty)
         {
             var chunk = (int)Math.Min((ulong)source.Length, staging.Size);
             var offset = staging.Copy(source[..chunk], 4);
-            buffer.CopyFrom(_scheduler.Current, staging, offset, buffer.Offset(address), (ulong)chunk, AccessFlags.HostWriteBit);
+            buffer.CopyFrom(_scheduler.Current, staging, offset, buffer.Offset(address), (ulong)chunk, AccessFlags.HostWriteBit, alsoInGuestMemory: alsoInGuestMemory);
             source = source[chunk..];
             address += (ulong)chunk;
         }
@@ -4474,7 +4475,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 var placement = planner.Append(copy.SourceOffset, copy.Size, copy.Buffer.Size);
                 batch.Add(new PlannedDownload(copy.Buffer, copy.Address, placement,
-                    copy.Buffer.LastGpuWriteTickIn(copy.SourceOffset, placement.DataSize)));
+                    copy.Buffer.LastReadbackWriteTickIn(copy.SourceOffset, placement.DataSize)));
                 copy = copy with
                 {
                     SourceOffset = copy.SourceOffset + placement.DataSize,
@@ -4601,8 +4602,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return false;
         }
 
-        var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true);
-        WriteDataBuffer(destination, guestAddress, data);
+        var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true, alsoInGuestMemory: true);
+        WriteDataBuffer(destination, guestAddress, data, alsoInGuestMemory: true);
         RequireImageCache().NoteStoreIntoBacking(guestAddress, size);
         if (!TryWriteBacking(guestAddress, data))
         {
@@ -4788,7 +4789,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var ticks = new ulong[copies.Count];
         for (var index = 0; index < copies.Count; index++)
         {
-            var written = copies[index].Buffer.LastGpuWriteTickIn(copies[index].SourceOffset, copies[index].Size);
+            var written = copies[index].Buffer.LastReadbackWriteTickIn(copies[index].SourceOffset, copies[index].Size);
             if (written == 0)
             {
                 Interlocked.Increment(ref ReadbacksNoWriter);
@@ -4842,7 +4843,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         for (var index = 0; index < copies.Count; index++)
         {
             var copy = copies[index];
-            var written = copy.Buffer.LastGpuWriteTickIn(copy.SourceOffset, copy.Size);
+            var written = copy.Buffer.LastReadbackWriteTickIn(copy.SourceOffset, copy.Size);
             // A GPU-modified range with no recorded writer: keep the conservative path.
             if (written == 0)
             {
@@ -4918,7 +4919,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var size = (ulong)bytes.Length;
         using var gate = _reportGate.EnterScope();
         if (ReferenceEquals(FindOwner(address, size), buffer) && _gpuModifiedRanges.Contains(address, size) &&
-            buffer.LastGpuWriteTickIn(buffer.Offset(address), size) == writer)
+            buffer.LastReadbackWriteTickIn(buffer.Offset(address), size) == writer)
         {
             if (!TryWriteBacking(address, bytes))
             {
