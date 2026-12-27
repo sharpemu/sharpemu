@@ -5056,7 +5056,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    private OverlapSpan ResolveOverlaps(ulong guestAddress, ulong size, bool allowTrim = true)
+    private OverlapSpan ResolveOverlaps(ulong guestAddress, ulong size, bool allowTrim = true, ulong inPlaceSize = ulong.MaxValue)
     {
         // Growth stays inside the guest mapping that holds the request.
         var hasBounds = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
@@ -5071,11 +5071,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var range = hasBounds
             ? new BufferMergeRange(guestAddress, guestAddress + size, mappingBegin, mappingEnd)
             {
-                SizeLimit = LargeBufferSize, NeighborFloor = floor, NeighborCeiling = ceiling,
+                SizeLimit = LargeBufferSize, InPlaceSize = inPlaceSize, NeighborFloor = floor, NeighborCeiling = ceiling,
             }
             : new BufferMergeRange(guestAddress, guestAddress + size)
             {
-                SizeLimit = LargeBufferSize, NeighborFloor = floor, NeighborCeiling = ceiling,
+                SizeLimit = LargeBufferSize, InPlaceSize = inPlaceSize, NeighborFloor = floor, NeighborCeiling = ceiling,
             };
         var first = _registry.FindFirstOverlappingIndex(range.Begin);
         var last = first;
@@ -5245,7 +5245,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var mappingKnown = _backing.TryGetMappingBounds(guestAddress, out var mappingBegin, out var mappingEnd);
         var arenaPossible = required is not null ||
             (mappingKnown && SparseArenasEnabled && SparseGuestArena.IsSupported(_device) && !_arenasRefused.Contains(mappingBegin));
-        var overlap = ResolveOverlaps(guestAddress, size, allowTrim: !arenaPossible);
+        var overlap = ResolveOverlaps(guestAddress, size, allowTrim: !arenaPossible,
+            inPlaceSize: arenaPossible ? ArenaBufferSize : ulong.MaxValue);
         var arena = required is not null
             ? required.Contains(overlap.Begin, overlap.End) ? required : null
             : arenaPossible ? ObtainArena(overlap.Begin, overlap.End, mappingBegin, mappingEnd) : null;
@@ -5254,7 +5255,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return ResourceSlotIdentifier.Invalid;
         }
 
-        if (arenaPossible && arena is null && overlap.End - overlap.Begin >= LargeBufferSize)
+        // The arena did not take a range of its size: it becomes a standalone buffer, which is trimmed and grows as one.
+        if (arenaPossible && arena is null && overlap.End - overlap.Begin >= ArenaBufferSize)
         {
             overlap = ResolveOverlaps(guestAddress, size);
         }

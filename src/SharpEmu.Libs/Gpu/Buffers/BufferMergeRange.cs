@@ -9,13 +9,16 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     // A buffer this large is never grown, and one that a request only partly overlaps is trimmed instead of merged.
     public const ulong LargeBufferSize = 1UL << 30;
 
-    // The most one growth adds. The added range takes device memory although no request named it, and it joins the
-    // buffers it reaches, so a buffer of hundreds of MiB must not double. Past this size a region that keeps filling
-    // is recreated once per step.
+    // The most one growth adds to a buffer that grows in place. The added range takes device memory although no request
+    // named it, and it joins the buffers it reaches, so a buffer of hundreds of MiB must not double.
     public const ulong GrowthLimit = 32UL << 20;
 
     // Growth stops here: a range that reaches the limit by merging alone is not grown further.
     public ulong SizeLimit { get; init; } = ulong.MaxValue;
+
+    // From this size a buffer grows in place, in a sparse arena, and a small step costs no copy. Below it, or without an
+    // arena (the default), growth copies the whole buffer and keeps the old one until the GPU is done, so it must double.
+    public ulong InPlaceSize { get; init; } = ulong.MaxValue;
 
     // Growth and stream expansion do not cross these addresses either (a large neighbour, or the point a buffer is trimmed at).
     public ulong NeighborFloor { get; init; }
@@ -39,8 +42,8 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
     {
         var expandsLeft = bufferBegin < Begin;
         var expandsRight = bufferEnd > End;
-        // A buffer that a request runs past grows by its own size in that direction (it doubles), up to GrowthLimit,
-        // so a region the guest fills in consecutive chunks, upwards or downwards, is recreated a few
+        // A buffer that a request runs past grows by its own size in that direction (it doubles), so a
+        // region the guest fills in consecutive chunks, upwards or downwards, is recreated O(log n)
         // times instead of once per chunk, whatever the chunk size. Growth is limited to the guest
         // mapping that holds the request: it never reserves address space the guest has not mapped.
         // Only the first buffer of a range grows, so several included buffers do not compound.
@@ -61,7 +64,8 @@ internal struct BufferMergeRange(ulong begin, ulong end, ulong limitBegin, ulong
             _grewBuffer = true;
             // Whole caching pages: the registry refuses an unaligned range.
             // Growth never passes SizeLimit: a buffer past the large-buffer size is trimmed, not grown.
-            var growth = Math.Min(bufferEnd - bufferBegin, GrowthLimit) & ~pageMask;
+            var untilInPlace = InPlaceSize > End - Begin ? InPlaceSize - (End - Begin) : 0;
+            var growth = Math.Min(bufferEnd - bufferBegin, Math.Max(untilInPlace, GrowthLimit)) & ~pageMask;
             growth = Math.Min(growth, Room() & ~pageMask);
             if (appendsToBuffer)
             {

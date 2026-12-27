@@ -296,4 +296,50 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         });
         harness.Shutdown();
     }
+
+    // In the arena growth copies nothing and is bounded. A standalone buffer doubles: a bounded step would copy all of it
+    // once per step.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlyABufferInTheArenaGrowsByTheBoundedStep(bool arenas)
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!, backingBytes: 96 * Mib);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        cache.SparseArenasEnabled = arenas;
+        const ulong size = 36 * Mib;
+        var address = harness.MapBacked(80 * Mib, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            cache.ObtainBuffer(address, size, isWritten: true);
+            var grown = cache.ObtainBuffer(address + size - 0x4000, 0x8000, isWritten: true).Buffer;
+            Assert.Equal(arenas, grown.IsArenaBacked);
+            Assert.Equal(size + 0x4000 + (arenas ? BufferMergeRange.GrowthLimit : size), grown.RangeSize);
+        });
+        harness.Shutdown();
+    }
+
+    // The arena can still refuse the merged range. The range is then resolved again as a standalone buffer's.
+    [Fact]
+    public void ABufferTheArenaRefusesDoubles()
+    {
+        if (!Ready()) return;
+        const ulong mapping = 80 * Mib, size = 36 * Mib;
+        using var harness = new CacheHarness(_vulkan!, backingBytes: 2 * mapping);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var second = harness.MapBackedNeighbours(mapping, 2) + mapping;
+        harness.Worker.Run(() =>
+        {
+            Assert.True(cache.ObtainBuffer(second - mapping, Large, isWritten: true).Buffer.IsArenaBacked);
+            // Starts in the first mapping, whose arena ends before it does; the second mapping cannot get its own then.
+            Assert.False(cache.ObtainBuffer(second - 0x10000, size + 0x10000, isWritten: true).Buffer.IsArenaBacked);
+            var grown = cache.ObtainBuffer(second + size - 0x4000, 0x8000, isWritten: true).Buffer;
+            Assert.False(grown.IsArenaBacked);
+            Assert.Equal(2 * (size + 0x10000) + 0x4000, grown.RangeSize);
+        });
+        harness.Shutdown();
+    }
 }
