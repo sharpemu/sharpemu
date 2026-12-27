@@ -39,14 +39,6 @@ public sealed unsafe class DescriptorHeap : IDisposable
     public const uint SetsPerPool = 1024;
     public const uint SetBatch = 32;
 
-    private static readonly DescriptorPoolSize[] PoolSizes =
-    [
-        new(DescriptorType.StorageBuffer, 8192),
-        new(DescriptorType.SampledImage, 8192),
-        new(DescriptorType.StorageImage, 1024),
-        new(DescriptorType.Sampler, 1024),
-    ];
-
     private sealed class SetBatchState
     {
         public readonly DescriptorSet[] Sets = new DescriptorSet[SetBatch];
@@ -221,25 +213,31 @@ public sealed unsafe class DescriptorHeap : IDisposable
         return pool;
     }
 
-    internal static DescriptorPool CreatePool(GpuDeviceInfo device)
-    {
-        fixed (DescriptorPoolSize* poolSizes = PoolSizes)
-        {
-            var create = new DescriptorPoolCreateInfo
-            {
-                SType = StructureType.DescriptorPoolCreateInfo,
-                MaxSets = SetsPerPool,
-                PoolSizeCount = (uint)PoolSizes.Length,
-                PPoolSizes = poolSizes,
-            };
-            var result = device.Vk.CreateDescriptorPool(device.Device, &create, null, out var pool);
-            if (result != Result.Success)
-            {
-                throw SubmissionScheduler.Fatal($"vkCreateDescriptorPool failed: result={result}.");
-            }
+    internal static DescriptorPool CreatePool(GpuDeviceInfo device) => CreatePool(device, SetsPerPool, in PoolCapacity);
 
-            return pool;
+    internal static DescriptorPool CreatePool(GpuDeviceInfo device, uint sets, in DescriptorSetDemand capacity)
+    {
+        var poolSizes = stackalloc DescriptorPoolSize[]
+        {
+            new(DescriptorType.StorageBuffer, capacity.StorageBuffers),
+            new(DescriptorType.SampledImage, capacity.SampledImages),
+            new(DescriptorType.StorageImage, capacity.StorageImages),
+            new(DescriptorType.Sampler, capacity.Samplers),
+        };
+        var create = new DescriptorPoolCreateInfo
+        {
+            SType = StructureType.DescriptorPoolCreateInfo,
+            MaxSets = sets,
+            PoolSizeCount = 4,
+            PPoolSizes = poolSizes,
+        };
+        var result = device.Vk.CreateDescriptorPool(device.Device, &create, null, out var pool);
+        if (result != Result.Success)
+        {
+            throw SubmissionScheduler.Fatal($"vkCreateDescriptorPool failed: result={result}.");
         }
+
+        return pool;
     }
 
     public void Dispose()

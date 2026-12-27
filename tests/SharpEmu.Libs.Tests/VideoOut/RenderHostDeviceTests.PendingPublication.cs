@@ -46,7 +46,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () =>
                 {
                     Assert.False(SubmissionScheduler.InDeferredOperation);
-                    presenter.InvokeMethod("PublishOcclusionDump", address, 1u, 8u, 37UL);
+                    Assert.True(harness.Memory.TryWrite(address, BitConverter.GetBytes((1UL << 63) | 37)));
                 }));
                 harness.Scheduler.Flush();
                 if (deferredLabel)
@@ -235,8 +235,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 pending.Register(entry, harness.Scheduler.CurrentTick);
                 harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () =>
                 {
-                    if (dump) presenter.InvokeMethod("PublishOcclusionDump", address, 1u, 8u, 37UL);
-                    else Assert.True(harness.Memory.TryWrite(address, BitConverter.GetBytes(0x5566778899AABBCCUL)));
+                    Assert.True(harness.Memory.TryWrite(address, BitConverter.GetBytes(expected)));
                 }));
                 harness.Scheduler.Flush();
                 if (deviceAddress)

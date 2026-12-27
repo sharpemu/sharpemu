@@ -139,10 +139,16 @@ public static class StageStaticKey
         {
             key.Add(size);
         }
+
+        if (info.Geometry.WaveSize == 64 && info.Execution.DeviceSubgroupLaneCount == 32)
+        {
+            key.Add(PairedMeshMark);
+        }
     }
 
     private const uint TaskLaunchedMark = 0x7A5C1A0Du;
     private const uint TaskIndexedMark = 0x7A5C1A0Eu;
+    private const uint PairedMeshMark = 0x4D4C3334u;
 
     // The dispatch mode is static; exact thread limits arrive with each dispatch.
     public static void Build(ComputeInputInfo info, List<uint> key)

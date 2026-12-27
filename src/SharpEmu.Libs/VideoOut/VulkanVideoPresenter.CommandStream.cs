@@ -1407,6 +1407,19 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.CopyBuffer(destination, source, size, destinationIsGds, sourceIsGds);
         }
 
+        public bool TryCopyOnGpu(ulong destination, ulong source, ulong size)
+        {
+            if (!OnCommandThread || destination == 0 || source == 0 || size > ulong.MaxValue - destination || size > ulong.MaxValue - source ||
+                (source < destination + size && destination < source + size) || !IsPlainMemory(destination, size)) return false;
+            _commandThread!.PostRange(() =>
+            {
+                using var transferScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemoryTransfer);
+                EnsureBatchedGuestCommands();
+                _bufferCache.CopyBuffer(destination, source, size, dstGds: false, srcGds: false, onGpu: true);
+            }, destination, size, CommandThread.RangeKind.Copy);
+            return true;
+        }
+
         public void TraceGuestWrite(string operation, ulong address, ulong size) =>
             _imageCache.TraceGuestWrite(operation, address, size);
 
@@ -1668,7 +1681,11 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (OnCommandThread)
             {
-                if (!_guestPublications.HasQueue(queueId) && _translation.TryEndFrameBeforeCapture(handle, index))
+                // A recorded AGC request already owns its slot. CaptureFlip reads the last
+                // registered graphics publication in FIFO order, before the separately
+                // queued completion can register itself. Later parser reservations have no tick.
+                if (((queueId == 0 && index >= 0) || !_guestPublications.HasQueue(queueId)) &&
+                    _translation.TryEndFrameBeforeCapture(handle, index))
                 {
                     PostGpuFlip(handle, index, mode, argument, recordedId: requestId);
                     return;

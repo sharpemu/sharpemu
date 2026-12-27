@@ -110,7 +110,8 @@ public interface ICommandStreamHost
     internal IndirectArgumentWrites? IndirectArgumentWrites => null;
     internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
 
-    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers) => false;
+    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers,
+        Direct.DirectVertexInput? vertices = null) => false;
 
     internal long DirectOrder => 0;
 
@@ -283,6 +284,10 @@ public interface ICommandStreamHost
 
     // True when a read-modify-write must wait for the same reason; the caller suspends and retries.
     bool MustHoldForCrossQueueOrder(int queueId) => false;
+
+    bool IsPlainMemory(ulong address, ulong size) => false;
+
+    bool TryCopyOnGpu(ulong destination, ulong source, ulong size) => false;
 
     // Returns false when a pending publication hides the bytes from the command processor.
     bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)

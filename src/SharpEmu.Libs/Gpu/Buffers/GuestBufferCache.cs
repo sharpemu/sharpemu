@@ -475,7 +475,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
                 var stream = _streamCapacity.Request(size);
                 if (stream.TryMap(size, out var streamOffset, StreamOffsetAlignment, allowWait: false) &&
-                    _backing.TryReadBacking(guestAddress, stream.Mapped.Slice((int)streamOffset, (int)size)))
+                    TryReadStreamSource(guestAddress, stream.Mapped.Slice((int)streamOffset, (int)size)))
                 {
                     stream.Commit();
                     if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-stream-upload", guestAddress, size, $"offset=0x{streamOffset:X}");
@@ -710,6 +710,52 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private StreamCopyShares _streamCopyShares = new();
     public static long StreamCleaned;
     public static long StreamUses;
+
+    // Cache the mapping only. Every upload still reads the current bytes under a fresh lease.
+    private object? _streamSnapshot;
+    private readonly (ulong Page, ulong Alias)[] _streamPages = new (ulong, ulong)[256];
+
+    private bool TryReadStreamSource(ulong address, Span<byte> destination)
+    {
+        var offset = address & (CachingPageSize - 1);
+        if (offset + (ulong)destination.Length <= CachingPageSize && _backing.TryEnterBackingAliasAccess(out var lease))
+        {
+            try
+            {
+                if (TryGetStreamPage(address - offset, out var alias))
+                {
+                    new ReadOnlySpan<byte>((void*)(alias + offset), destination.Length).CopyTo(destination);
+                    return true;
+                }
+            }
+            finally { _backing.ExitBackingAliasAccess(lease); }
+        }
+
+        // A multi-view read can wait for a copy reservation, so release the lease first.
+        return _backing.TryReadBacking(address, destination);
+    }
+
+    private bool TryGetStreamPage(ulong page, out ulong alias)
+    {
+        alias = 0;
+        if (_backing.BackingAliasSnapshot is not { } snapshot) return false;
+        if (!ReferenceEquals(_streamSnapshot, snapshot))
+        {
+            Array.Clear(_streamPages);
+            _streamSnapshot = snapshot;
+        }
+
+        ref var entry = ref _streamPages[(page >> CachingPageBits) & (uint)(_streamPages.Length - 1)];
+        if (entry.Page == page && entry.Alias != 0)
+        {
+            alias = entry.Alias;
+            return true;
+        }
+
+        if (!_backing.TryResolveBackingAlias(page, CachingPageSize, out alias) || alias == 0) return false;
+        entry = (page, alias);
+        return true;
+    }
 
     private bool StreamUseExceeded(ulong guestAddress, ulong size)
     {
@@ -1342,7 +1388,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds)
+    public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds, bool onGpu = false)
     {
         if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);
         if (!srcGds) CompleteGuestPublications?.Invoke(srcVaddr, size, PublicationAccess.HostRead);
@@ -1365,7 +1411,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);
         var srcRegion = srcMemory ? images.QueryRegion(srcVaddr, size) : default;
         var dstRegion = dstMemory ? images.QueryRegion(dstVaddr, size) : default;
-        if (srcMemory && dstMemory && !HasGpuDirtyBytes(srcVaddr, size) && !HasGpuDirtyBytes(dstVaddr, size) &&
+        if (!onGpu && srcMemory && dstMemory && !HasGpuDirtyBytes(srcVaddr, size) && !HasGpuDirtyBytes(dstVaddr, size) &&
             !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
         {
             if (dstRegion.ImageBytes)

@@ -60,6 +60,10 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
 
     public bool HasUnsubmitted => _recorded.Count != 0;
 
+    internal bool IsActive => _active;
+
+    internal bool HasRoom => _current is { } block && !IsFull(block);
+
     internal long RecordedCount(int queueId) => GroupOf(queueId).Recorded;
 
     internal ulong SubmittedTick(int queueId) => GroupOf(queueId).SubmittedTick;
@@ -99,20 +103,26 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
         return false;
     }
 
+    public void PrepareScope(CommandBuffer command, ulong tick)
+    {
+        if (_active)
+            throw SubmissionScheduler.Fatal("An occlusion query is already active.");
+        if (_current is { } block && !IsFull(block) && (block.SubmittedTick == 0 || block.SubmittedTick == tick)) return;
+        _current = RentBlock(command);
+    }
+
     public void Begin(CommandBuffer command, int queueId, uint depthCountControl = 0)
     {
         if (_active)
             throw SubmissionScheduler.Fatal("An occlusion query is already active.");
+        if (!HasRoom)
+            throw SubmissionScheduler.Fatal("An occlusion query began in a scope that has no query left.");
 
-        if (_current is null || IsFull(_current))
-        {
-            _current = RentBlock(command);
-            _recorded.Add(_current);
-        }
-
+        if (_current!.Count == 0) _recorded.Add(_current);
         _current.Queues[_current.Count] = queueId;
         var group = GroupOf(queueId);
         group.Recorded++;
+        if (_current.SubmittedTick != 0) group.SubmittedTick = _current.SubmittedTick;
         _current.Groups[_current.Count] = group;
         _current.Sequences[_current.Count] = group.Recorded;
         vulkan.CmdBeginQuery(command, _current.Pool, _current.Next, QueryControlFlags.PreciseBit);
@@ -191,6 +201,7 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
 
         block.Adopted = true;
         _recorded.Add(block);
+        if (_current is { Count: not 0 }) _current = null;
     }
 
     internal void ReturnBlock(Block block)
@@ -267,11 +278,12 @@ internal sealed unsafe partial class VulkanOcclusionQueries(Vk vulkan, Device de
             scheduler.QueueCompletionAction(() => Complete(submitted, scheduler));
         }
         _recorded.Clear();
-        _current = null;
+        if (HasGpuResults && !LazyGpuDumps) _current = null;
     }
 
     private void Complete(Block block, SubmissionScheduler scheduler)
     {
+        if (ReferenceEquals(_current, block)) _current = null;
         Span<ulong> results = stackalloc ulong[(int)block.Count];
         fixed (ulong* data = results)
         {

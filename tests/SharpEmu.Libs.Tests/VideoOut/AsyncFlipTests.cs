@@ -489,6 +489,42 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         Assert.Equal(!retireBefore || requireGpu, execution.Suspended);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RecordedFlipCapturesOnlyThePrecedingGraphicsPublication(bool retireBeforeCapture)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var publications = stream.Presenter.GetField<PendingGuestPublications>("_guestPublications");
+        var older = publications.AddOrdering(0);
+        Assert.True(VideoOutExports.ReserveAgcFlip(stream.Handle, 0, 1, 11, out var request));
+        var label = (ulong)stream.Port.GetType().GetField("Labels")!.GetValue(stream.Port)!;
+        var packet = new PacketContext(PacketHeader.Make(8, PacketOpcode.ReleaseMemory), 0, 0, 8, 8);
+        stream.Presenter.SetField("FlipCaptureStartedForTest", (Action)(() =>
+        {
+            if (!retireBeforeCapture) publications.Publish(older, static () => { });
+        }));
+        stream.Run(() =>
+        {
+            stream.Interpreter.ReleaseMemoryNativePacket(packet,
+                [0x06200504, 0x02010000, (uint)label, (uint)(label >> 32), 0, 0, 0x08000000 | (uint)(request & 255)]);
+            stream.Host.DrawIndexed(2, default);
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.True(stream.SawIndexedDraw);
+            publications.Register(older, stream.Presenter.Harness.Scheduler.CurrentTick);
+            if (retireBeforeCapture) publications.Publish(older, static () => { });
+        });
+        Assert.Same(retireBeforeCapture ? null : older, surface.PeekPublication());
+        Assert.Equal(0, publications.Count);
+        Assert.Equal(request, surface.Dequeue());
+        VideoOutExports.MarkFlipPresented(request);
+        Assert.True(stream.Host.IsFlipDone(stream.Handle, 0));
+    }
+
     [Fact]
     public void UnrelatedPublicationOnAnotherQueueDoesNotGateTheFlip()
     {

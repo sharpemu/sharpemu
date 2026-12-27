@@ -203,14 +203,15 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void NoteDirectSubmission() => _directMemory?.NoteSubmission();
 
-        public bool TryEvaluateDirect(DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers)
+        public bool TryEvaluateDirect(DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers, DirectVertexInput? vertices)
         {
             var reader = _directMemory ??= new DirectMemoryReader(this);
             if (!reader.Begin()) return false;
             try
             {
                 var memory = new DirectMemory(reader);
-                fixed (uint* words = userData) return table.TryEvaluate(ref memory, words, userData.Length, shaderBase, output, registers);
+                fixed (uint* words = userData)
+                    return table.TryEvaluate(ref memory, words, userData.Length, shaderBase, output, registers) && (vertices is null || vertices.TryEvaluate(ref memory, words, output));
             }
             finally
             {

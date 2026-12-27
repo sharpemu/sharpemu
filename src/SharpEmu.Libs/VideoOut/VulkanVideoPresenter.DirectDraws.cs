@@ -36,14 +36,18 @@ internal static unsafe partial class VulkanVideoPresenter
             internal readonly bool[] Formatted = Array.ConvertAll(prepared.Program.Buffers, static buffer => buffer.Formatted);
             internal readonly int WordOffset = stage.WordOffset;
             internal readonly int BufferCount = stage.Table.BufferCount;
-            internal readonly int TableDword = prepared.Layout.UsesTableBlock ? (int)(prepared.Layout.PushDataStartDword + prepared.Layout.TableBlockDword) : -1;
+            internal readonly int TableDword = prepared.Layout.UsesTableBlock ? DataStart(prepared.Layout) + (int)prepared.Layout.TableBlockDword : -1;
             internal readonly int FlattenedSource = stage.WordOffset + stage.Table.DescriptorWords;
             internal readonly int FlattenedTarget = (int)prepared.Layout.TableFlattenedDword;
             internal readonly int FlattenedWords = prepared.Layout.UsesFlattenedTable ? stage.Table.TableWords : 0;
-            internal readonly (int Push, int Word)[] UserData = MapUserData(stage, prepared);
+            internal readonly (int Data, int Word)[] UserData = MapUserData(stage, prepared);
+            internal readonly uint[] Data = prepared.Layout.UsesPushData ? [] : prepared.ShaderData.AsSpan(0, (int)prepared.Layout.ShaderDataDwordCount).ToArray();
 
+            internal uint DataBytes => (uint)Data.Length * sizeof(uint);
             internal uint BlockBytes => (uint)(FlattenedTarget + FlattenedWords) * sizeof(uint);
             internal bool UsesPushData => _layout.UsesPushData;
+
+            private static int DataStart(BindingLayout layout) => layout.UsesPushData ? (int)layout.PushDataStartDword : 0;
 
             private static (int, int)[] MapUserData(DirectStage stage, PreparedStageBindings prepared)
             {
@@ -51,7 +55,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var map = new (int, int)[registers.Count];
                 for (var index = 0; index < map.Length; index++)
                 {
-                    map[index] = ((int)prepared.Layout.PushDataStartDword + index, stage.UserDataOffset + (int)(registers[index] - prepared.Program.UserDataBase));
+                    map[index] = (DataStart(prepared.Layout) + index, stage.UserDataOffset + (int)(registers[index] - prepared.Program.UserDataBase));
                 }
 
                 return map;
@@ -69,6 +73,8 @@ internal static unsafe partial class VulkanVideoPresenter
             internal bool Stores;
             internal bool Indexed;
             internal IndexType IndexType;
+            internal int VertexStreams;
+            internal int StreamWords;
             internal DirectRecipeStage Vertex = null!;
             internal DirectRecipeStage? Pixel;
             internal byte[] Descriptors = [];
@@ -77,10 +83,15 @@ internal static unsafe partial class VulkanVideoPresenter
             internal int PixelWrites;
             internal int VertexSet;
             internal int PixelSet;
+            internal int VertexData = -1;
+            internal int PixelData = -1;
+            internal bool VertexSetHasData;
+            internal bool PixelSetHasData;
             internal GuestImageCache.RememberedTexture[] Remembered = [];
             internal ulong Generation;
             internal bool SharesMemory;
             internal CachedImage? Written;
+            internal CachedImage[] ColorImages = [];
             internal bool Plain = true;
             internal CachedImage[] Images = [];
             internal int[] ImageBackings = [];
@@ -104,6 +115,17 @@ internal static unsafe partial class VulkanVideoPresenter
             internal StrandHole Unstrandable;
             internal IShaderFrontend? Frontend;
             internal uint[][] PreparedTextures = [];
+
+            internal bool HasData => VertexSetHasData || PixelSetHasData;
+            internal bool KeepsVertexSet => VertexWrites != 0 && !VertexSetHasData && !Entry.UsesPushDescriptors;
+            internal bool KeepsPixelSet => PixelWrites != 0 && !PixelSetHasData;
+
+            internal bool Samples(CachedImage[] images)
+            {
+                foreach (var image in images)
+                    if (Array.IndexOf(Images, image) >= 0) return true;
+                return false;
+            }
 
             internal static TextureResource[] CopyTextures(TextureResource[] source)
             {
@@ -158,6 +180,27 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 VertexWrites = vertexWrites;
                 PixelWrites = writes.Length - vertexWrites;
+                VertexData = DataWrite(writes, ShaderStage.Vertex);
+                PixelData = DataWrite(writes, ShaderStage.Pixel);
+                VertexSetHasData = (uint)VertexData < (uint)vertexWrites || (uint)PixelData < (uint)vertexWrites;
+                PixelSetHasData = VertexData >= vertexWrites || PixelData >= vertexWrites;
+            }
+
+            private static int DataWrite(ReadOnlySpan<WriteDescriptorSet> writes, ShaderStage stage)
+            {
+                for (var index = 0; index < writes.Length; index++)
+                    if (writes[index].DstBinding == BindingLayout.NativeBindingIndex(stage, DescriptorBindingKind.ShaderData)) return index;
+                return -1;
+            }
+
+            internal int CopySet(bool pixel, WriteDescriptorSet* writes, DescriptorBufferInfo* data)
+            {
+                var first = pixel ? VertexWrites : 0;
+                var count = pixel ? PixelWrites : VertexWrites;
+                new ReadOnlySpan<WriteDescriptorSet>(Writes + first, count).CopyTo(new Span<WriteDescriptorSet>(writes, count));
+                if ((uint)(VertexData - first) < (uint)count) writes[VertexData - first].PBufferInfo = data;
+                if ((uint)(PixelData - first) < (uint)count) writes[PixelData - first].PBufferInfo = data + 1;
+                return count;
             }
         }
     }
@@ -191,6 +234,12 @@ internal static unsafe partial class VulkanVideoPresenter
             public ulong Size;
             public long Epoch;
             public uint Held;
+        }
+
+        private struct DirectData
+        {
+            public uint* Words;
+            public DescriptorBufferInfo Info;
         }
 
         private struct DirectProof
@@ -243,6 +292,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static readonly ThreadCounter[] _directMisses = NewThreadCounters((int)DirectMiss.Count);
         private readonly Dictionary<RenderingState, int> _directTargetIds = new();
+        private readonly Dictionary<long, bool> _directCoverage = new();
         private readonly Dictionary<DynamicDrawState, int> _directDynamicIds = new();
         private readonly Dictionary<DirectKey, int> _directSetIds = new();
         private int _directNextId;
@@ -290,6 +340,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private uint _directChunkSize;
         private ulong _directChunkTick;
         private uint* _directArguments;
+        private readonly BufferBinding[] _directStreams = new BufferBinding[DirectVertexInput.MaximumAttributes];
 
         internal void DisposeDirect()
         {
@@ -472,6 +523,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 Stores = template.WritesMemory,
                 Indexed = template.Emission.Indexed,
                 IndexType = template.Index.Type,
+                VertexStreams = variant.VertexStreams,
+                StreamWords = state.VertexInput?.StreamOffset ?? 0,
                 Generation = _imageCache.LookupGeneration,
             };
             var remembered = new List<GuestImageCache.RememberedTexture>();
@@ -554,13 +607,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            var colorImages = new List<CachedImage>();
             foreach (var identifier in _trackedImageBindings)
             {
                 if (!_imageCache.TryGetImage(identifier, out var target) || !target.Binding.IsTarget) continue;
                 var data = target.Description.Data;
                 remembered.Add(new GuestImageCache.RememberedTexture(identifier, true, data.Address, data.End));
+                if (!ReferenceEquals(target, depthImage)) colorImages.Add(target);
             }
 
+            recipe.ColorImages = [.. colorImages];
             recipe.Remembered = [.. remembered];
             recipe.Images = [.. images];
             recipe.ImageBackings = [.. images.Select(static image => image.BackingGeneration)];
@@ -609,7 +665,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private int DirectSetId(PipelineLayout layout, ReadOnlySpan<WriteDescriptorSet> writes, TextureResource[] textures, out bool imagesOnly)
         {
             imagesOnly = true;
-            foreach (ref readonly var write in writes) imagesOnly &= write.PBufferInfo == null;
+            foreach (ref readonly var write in writes)
+                imagesOnly &= write.PBufferInfo == null || write.DstBinding % (uint)DescriptorBindingKind.Count == (uint)DescriptorBindingKind.ShaderData;
             var digest = new DirectDigest(new DirectKey(layout.Handle, (ulong)writes.Length));
             var key = DescriptorWriter.DescriptorKey(writes, ref _descriptorKeyScratch);
             fixed (ulong* words = key) digest.Add((byte*)words, key.Length * sizeof(ulong));
@@ -710,8 +767,38 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private bool DirectTargetsOpen(DirectRecipe recipe) =>
-            _renderingActive && OpenDirectTargets() == recipe.Targets && (recipe.DepthWritten & ~_scopeDepthWrites) == 0;
+        private bool DirectTargetsOpen(DirectRecipe recipe)
+        {
+            if (!_renderingActive || (recipe.DepthWritten & ~_scopeDepthWrites) != 0) return false;
+            var open = OpenDirectTargets();
+            return open == recipe.Targets || (_presenter._supportsUnusedAttachments && CoversTargets(_directCoverage, open, in _renderingState, recipe));
+        }
+
+        private static bool CoversTargets(Dictionary<long, bool> known, int targets, in RenderingState scope, DirectRecipe recipe)
+        {
+            if (known.Count > 1 << 16) known.Clear();
+            ref var covers = ref CollectionsMarshal.GetValueRefOrAddDefault(known, (long)targets << 32 | (uint)recipe.Targets, out var decided);
+            if (!decided) covers = CoversTargets(in scope, in recipe.Rendering);
+            return covers;
+        }
+
+        private static bool CoversTargets(in RenderingState scope, in RenderingState draw)
+        {
+            if (scope.Width != draw.Width || scope.Height != draw.Height || scope.Layers != draw.Layers || scope.Samples != draw.Samples ||
+                (scope.ColorSamples | draw.ColorSamples | scope.SubstitutedColorSamples | draw.SubstitutedColorSamples) != 0 ||
+                scope.ColorAttachmentCount < draw.ColorAttachmentCount ||
+                WithoutClear(scope.DepthStencilAttachment, keepWords: false) != WithoutClear(draw.DepthStencilAttachment, keepWords: false))
+            {
+                return false;
+            }
+
+            for (var index = 0; index < draw.ColorAttachmentCount; index++)
+            {
+                if (WithoutClear(scope.ColorAttachments[index], keepWords: false) != WithoutClear(draw.ColorAttachments[index], keepWords: false)) return false;
+            }
+
+            return true;
+        }
 
         private static bool SameDirectTargets(in RenderingState left, in RenderingState right)
         {
@@ -841,7 +928,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _directBuffers = (DirectBuffer*)NativeMemory.AlignedAlloc((nuint)sizeof(DirectBuffer) << DirectBufferBits, 64);
             NativeMemory.Clear(_directBuffers, (nuint)sizeof(DirectBuffer) << DirectBufferBits);
-            _directPush = (uint*)NativeMemory.AlignedAlloc(PushData.ByteSize, 64);
+            _directPush = (uint*)NativeMemory.AlignedAlloc(DirectStage.MaximumDataWords * sizeof(uint), 64);
             _directArguments = (uint*)NativeMemory.AlignedAlloc(DirectArgumentRecords * IndirectArgumentGuard.SlotWords * sizeof(uint), 64);
             _directProofs = new DirectProof[1 << DirectBufferBits];
             _directBlocks = new DirectRange[1 << DirectBlockBits];
@@ -866,6 +953,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var validated = false;
             ulong vertexTable;
             ulong pixelTable = 0;
+            var vertexData = default(DirectData);
+            var pixelData = default(DirectData);
             VkBuffer indexBuffer = default;
             var firstIndex = 0u;
             var records = 1;
@@ -879,8 +968,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var epoch = _directTransientEpoch;
-                var found = TryWriteDirectStage(recipe.Vertex, words, out vertexTable) && (recipe.Pixel is not { } pixel || TryWriteDirectStage(pixel, words, out pixelTable));
+                var found = TryWriteDirectStage(recipe.Vertex, words, out vertexTable) && TryReserveDirectData(recipe.Vertex, out vertexData) &&
+                    (recipe.Pixel is not { } pixel || (TryWriteDirectStage(pixel, words, out pixelTable) && TryReserveDirectData(pixel, out pixelData)));
                 found = found && (!recipe.Indexed || TryFindDirectIndices(recipe, in draw, out indexBuffer, out firstIndex));
+                if (found && recipe.VertexStreams != 0) FindDirectStreams(recipe, words);
                 if (_directUploads)
                 {
                     _directUploads = false;
@@ -942,7 +1033,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 NoteDirectImages(recipe);
             }
 
-            if (!ReferenceEquals(recipe, _directLast)) NoteDirectDepthWrites(recipe);
+            if (!ReferenceEquals(recipe, _directLast)) NoteDirectDepthWrites(recipe, recipe.DepthWritten);
 
             if (recipe.Stores)
             {
@@ -953,7 +1044,15 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_directCommandValid) RefreshDirectCommand();
             if (!ReferenceEquals(recipe, _directBound)) BindDirectRecipe(recipe);
             var command = _directCommand;
+            if (recipe.HasData)
+            {
+                WriteDirectData(recipe, words, vertexTable, pixelTable, vertexData.Words, pixelData.Words);
+                BindDirectData(command, recipe, in vertexData, in pixelData);
+            }
+
             if (recipe.HasPush) PushDirectData(command, recipe, words, vertexTable, pixelTable);
+            if (recipe.VertexStreams != 0) BindDirectStreams(command, recipe.VertexStreams);
+            CountSamples(command);
             _directLast = recipe;
             if (!recipe.Indexed)
             {
@@ -1009,16 +1108,63 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var push = _directPush;
             fixed (uint* template = recipe.Push) Unsafe.CopyBlock(push, template, PushData.ByteSize);
-            var vertex = recipe.Vertex;
-            foreach (var (target, source) in vertex.UserData) push[target] = words[source];
-            if (vertex.TableDword >= 0) Unsafe.WriteUnaligned(push + vertex.TableDword, vertexTable);
-            if (recipe.Pixel is { } pixel)
+            if (recipe.Vertex.UsesPushData) SetDirectData(recipe.Vertex, words, vertexTable, push);
+            if (recipe.Pixel is { UsesPushData: true } pixel) SetDirectData(pixel, words, pixelTable, push);
+            _vk.CmdPushConstants(command, recipe.Entry.Layout, recipe.PushStages, 0, PushData.ByteSize, push);
+        }
+
+        private static void SetDirectData(DirectRecipeStage stage, uint* words, ulong table, uint* data)
+        {
+            foreach (var (target, source) in stage.UserData) data[target] = words[source];
+            if (stage.TableDword >= 0) Unsafe.WriteUnaligned(data + stage.TableDword, table);
+        }
+
+        private void WriteDirectData(DirectRecipe recipe, uint* words, ulong vertexTable, ulong pixelTable, uint* vertexData, uint* pixelData)
+        {
+            if (vertexData != null) WriteDirectData(recipe.Vertex, words, vertexTable, vertexData);
+            if (pixelData != null) WriteDirectData(recipe.Pixel!, words, pixelTable, pixelData);
+        }
+
+        private void WriteDirectData(DirectRecipeStage stage, uint* words, ulong table, uint* target)
+        {
+            var data = _directPush;
+            fixed (uint* template = stage.Data) Unsafe.CopyBlock(data, template, stage.DataBytes);
+            SetDirectData(stage, words, table, data);
+            Unsafe.CopyBlock(target, data, stage.DataBytes);
+        }
+
+        private bool TryReserveDirectData(DirectRecipeStage stage, out DirectData data)
+        {
+            data = default;
+            if (stage.DataBytes == 0) return true;
+            data.Words = (uint*)ReserveDirectTable(stage.DataBytes, out var address, (uint)_deviceInfo.MinStorageBufferOffsetAlignment);
+            if (data.Words == null) return MissDirect(DirectMiss.Table);
+            data.Info = new DescriptorBufferInfo(_directRing!.Handle, address - _directRing.DeviceAddress, stage.DataBytes);
+            return true;
+        }
+
+        private void BindDirectData(CommandBuffer command, DirectRecipe recipe, in DirectData vertex, in DirectData pixel)
+        {
+            var data = stackalloc DescriptorBufferInfo[] { vertex.Info, pixel.Info };
+            var writes = stackalloc WriteDescriptorSet[Math.Max(recipe.VertexWrites, recipe.PixelWrites)];
+            var entry = recipe.Entry;
+            if (recipe.VertexSetHasData)
             {
-                foreach (var (target, source) in pixel.UserData) push[target] = words[source];
-                if (pixel.TableDword >= 0) Unsafe.WriteUnaligned(push + pixel.TableDword, pixelTable);
+                var count = recipe.CopySet(pixel: false, writes, data);
+                if (entry.UsesPushDescriptors) _presenter._pushDescriptorApi.CmdPushDescriptorSet(command, PipelineBindPoint.Graphics, entry.Layout, 0, (uint)count, writes);
+                else BindDirectData(command, entry.Layout, 0, _descriptorHeap.Commit(entry.SetLayout, in entry.Demand), writes, count);
+                _directVertexSet = 0;
             }
 
-            _vk.CmdPushConstants(command, recipe.Entry.Layout, recipe.PushStages, 0, PushData.ByteSize, push);
+            if (!recipe.PixelSetHasData) return;
+            BindDirectData(command, entry.Layout, Presenter.PixelDescriptorSet, _descriptorHeap.Commit(entry.PixelSetLayout, in entry.PixelDemand), writes, recipe.CopySet(pixel: true, writes, data));
+            _directPixelSet = 0;
+        }
+
+        private void BindDirectData(CommandBuffer command, PipelineLayout layout, uint index, DescriptorSet set, WriteDescriptorSet* writes, int count)
+        {
+            DescriptorHeap.WriteSet(_deviceInfo, set, new Span<WriteDescriptorSet>(writes, count));
+            _vk.CmdBindDescriptorSets(command, PipelineBindPoint.Graphics, layout, index, 1, &set, 0, null);
         }
 
         private void RefreshDirectCommand()
@@ -1049,7 +1195,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _directPixelSet = 0;
             }
 
-            if (recipe.VertexWrites != 0 && _directVertexSet != recipe.VertexSet)
+            if (recipe.VertexWrites != 0 && !recipe.VertexSetHasData && _directVertexSet != recipe.VertexSet)
             {
                 if (entry.UsesPushDescriptors)
                     _presenter._pushDescriptorApi.CmdPushDescriptorSet(command, PipelineBindPoint.Graphics, entry.Layout, 0, (uint)recipe.VertexWrites, recipe.Writes);
@@ -1057,7 +1203,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _directVertexSet = recipe.VertexSet;
             }
 
-            if (recipe.PixelWrites != 0 && _directPixelSet != recipe.PixelSet)
+            if (recipe.KeepsPixelSet && _directPixelSet != recipe.PixelSet)
             {
                 BindDirectSet(command, recipe, Presenter.PixelDescriptorSet, pixel: true);
                 _directPixelSet = recipe.PixelSet;
@@ -1072,13 +1218,13 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.CmdBindDescriptorSets(command, PipelineBindPoint.Graphics, recipe.Entry.Layout, index, 1, &bound, 0, null);
         }
 
-        private void NoteDirectDepthWrites(DirectRecipe recipe)
+        private void NoteDirectDepthWrites(DirectRecipe recipe, ImageAspectFlags written)
         {
-            if (recipe.DepthWritten == 0) return;
-            NoteDepthAspectWrites(recipe.DepthWritten);
+            if (written == 0) return;
+            NoteDepthAspectWrites(written);
             if (recipe.DepthImage is { Backing.SubresourceStates: null } image)
             {
-                image.Backing.State = DepthAspectRule.NoteAttachmentWrites(image.Backing.State, recipe.DepthWritten);
+                image.Backing.State = DepthAspectRule.NoteAttachmentWrites(image.Backing.State, written);
             }
         }
 
@@ -1170,10 +1316,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private byte* ReserveDirectTable(uint bytes, out ulong address)
+        private byte* ReserveDirectTable(uint bytes, out ulong address, uint alignment = TableBlockAlignment)
         {
             bytes = (bytes + TableBlockAlignment - 1) & ~(TableBlockAlignment - 1);
-            var used = _directChunkUsed;
+            var used = (_directChunkUsed + alignment - 1) & ~(alignment - 1);
             if (_directChunkTick != _directEpochs.Tick || used + bytes > _directChunkSize)
             {
                 var size = Math.Max(DirectChunkBytes, bytes);
@@ -1252,6 +1398,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryHoldDirectRange(GpuBuffer buffer, ulong address, ulong size, out DirectProof proof)
         {
+            if (buffer is GpuRingBuffer || !buffer.CacheIdentifier.IsValid)
+            {
+                proof = default;
+                return false;
+            }
+
             proof = new DirectProof
             {
                 Spans = GuestGpuMemoryHook.Current?.SpanVersion ?? 0,
@@ -1260,7 +1412,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Tick = _scheduler.CurrentTick,
                 Owner = buffer.CacheIdentifier,
             };
-            return buffer is not GpuRingBuffer && buffer.CacheIdentifier.IsValid && !_bufferCache.MayHaveCpuDirtyPages(address, size);
+            return !_bufferCache.MayHaveCpuDirtyPages(address, size);
         }
 
         private bool DirectImagesOver(ulong address, ulong size) => _imageCache.MayHaveImageBytes(address, size) || _imageCache.OverlapsRegisteredHtile(address, size);
@@ -1348,6 +1500,33 @@ internal static unsafe partial class VulkanVideoPresenter
             buffer = found.Handle;
             firstIndex = (uint)(offset >> shift);
             return ((offset & ((1ul << shift) - 1)) == 0 && offset >> shift <= uint.MaxValue) || MissDirect(DirectMiss.Table);
+        }
+
+        private void FindDirectStreams(DirectRecipe recipe, uint* words)
+        {
+            words += recipe.StreamWords;
+            for (var index = 0; index < recipe.VertexStreams; index++)
+            {
+                var size = DirectVertexInput.StreamSize(words, index);
+                if (size == 0)
+                {
+                    _directStreams[index] = ((IRenderHost)this).NullBuffer;
+                    continue;
+                }
+
+                var (buffer, offset) = ObtainDirectIndices(DirectVertexInput.StreamAddress(words, index), size);
+                _directStreams[index] = new BufferBinding(buffer.Handle.Handle, offset);
+            }
+        }
+
+        private void BindDirectStreams(CommandBuffer command, int count)
+        {
+            var streams = _directStreams.AsSpan(0, count);
+            if (VertexBuffersAlreadyBound(command, streams)) return;
+            var buffers = stackalloc VkBuffer[count];
+            var offsets = stackalloc ulong[count];
+            for (var index = 0; index < count; index++) (buffers[index], offsets[index]) = (new VkBuffer(streams[index].Handle), streams[index].Offset);
+            _vk.CmdBindVertexBuffers(command, 0, (uint)count, buffers, offsets);
         }
 
         private (GpuBuffer Buffer, ulong Offset) ObtainDirectIndices(ulong address, ulong size)

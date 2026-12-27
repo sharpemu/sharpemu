@@ -353,6 +353,12 @@ public static class VertexInputResolver
             current.SequenceEqual(kept.Words);
     }
 
+    internal static uint ApplyAttributeFormat(uint word3, uint attribute)
+    {
+        var format = (attribute >> 5) & 0x1FFu;
+        return format == 0 ? word3 : (word3 & ~((0x7Fu << 12) | 0xFFFu)) | (((format >> 2) & 0x7Fu) << 12) | DestinationSelectForChannels((format & 0x3u) + 1u);
+    }
+
     public static List<VertexAttributeResource> ApplySemantics(ReadOnlySpan<uint> semantics, VertexTableWords tables)
     {
         var resources = new List<VertexAttributeResource>(semantics.Length);
@@ -361,22 +367,11 @@ public static class VertexInputResolver
             var semantic = new ShaderInputSemantic(word);
             var attribute = tables.Words[(int)(semantic.Semantic - tables.FirstAttribute)];
             var index = attribute & 0x1Fu;
-            var format = (attribute >> 5) & 0x1FFu;
             var offset = (attribute >> 14) & 0xFFFu;
             var fetchIndex = (attribute >> 26) & 0x1u;
             var descriptor = BufferDescriptorWords.From(tables.Words.AsSpan(
                 tables.AttributeCount + (int)(index - tables.FirstBuffer) * VertexTableWords.DescriptorWords, VertexTableWords.DescriptorWords));
-            if (format != 0)
-            {
-                var bufferFormat = format >> 2;
-                var channels = (format & 0x3u) + 1u;
-                descriptor = descriptor with
-                {
-                    Word3 = (descriptor.Word3 & ~((0x7Fu << 12) | 0xFFFu)) |
-                            ((bufferFormat & 0x7Fu) << 12) |
-                            DestinationSelectForChannels(channels),
-                };
-            }
+            descriptor = descriptor with { Word3 = ApplyAttributeFormat(descriptor.Word3, attribute) };
 
             if (offset != 0)
             {

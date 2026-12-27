@@ -189,7 +189,9 @@ internal unsafe ref struct DirectDigest
         Put(ref at, vertex.HullResource1);
         Put(ref at, vertex.HullResource2);
         Put(ref at, vertex.GeometryAddress);
-        Put(ref at, vertex.GeometryUserDataAddress);
+        // A previous mesh draw can leave a different GeometryUserDataAddress each frame.
+        // ShaderPipelineCache.SourceOf uses it only for fused mesh programs, which
+        // DirectDraws.Refuses excludes from this cache.
         Put(ref at, vertex.GeometryResource1);
         Put(ref at, vertex.GeometryResource2);
         Put(ref at, vertex.ExportResource1);
@@ -218,7 +220,7 @@ internal unsafe ref struct DirectDigest
         var bytes = stackalloc byte[64];
         var at = bytes;
         Put(ref at, user.PrimitiveType);
-        Put(ref at, user.IndexOffset);
+        // TryDraw resolves IndexOffset into each draw's vertex offset before looking up the variant.
         Put(ref at, user.PrimitiveResetControl);
         Put(ref at, user.GeometryEngineControl);
         Put(ref at, user.GeometryEngineUserVectorEnable);

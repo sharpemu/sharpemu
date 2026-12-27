@@ -17,6 +17,8 @@ namespace SharpEmu.Libs.Gpu.Direct;
 
 internal sealed class DirectStage(DirectTable table, ShaderStageResources source, int userDataWords, int wordOffset)
 {
+    internal const int MaximumDataWords = 256;
+
     internal readonly DirectTable Table = table;
     internal readonly ulong ShaderBase = source.ShaderBase;
     internal readonly IShaderFrontend? Frontend = source.Program!.Frontend;
@@ -64,6 +66,7 @@ internal sealed class DirectState(DirectKey key, bool indirect)
     internal readonly bool Indirect = indirect;
     internal DirectStage? Vertex;
     internal DirectStage? Pixel;
+    internal DirectVertexInput? VertexInput;
     internal int WordCount;
     internal string? Refusal;
     internal DirectVariant? Last;
@@ -116,8 +119,10 @@ internal sealed class DirectState(DirectKey key, bool indirect)
         if (DirectDraws.TableOf(state.Programs.VertexInput.Stage, out var vertex) is { } vertexRefusal) return "vertex_" + vertexRefusal;
         DirectTable? pixel = null;
         if (state.PixelActive && DirectDraws.TableOf(state.Programs.PixelInput.Stage, out pixel) is { } pixelRefusal) return "pixel_" + pixelRefusal;
-        var words = DirectDraws.UserDataWordsOf(state.Programs.VertexInput.Stage, vertex!);
-        if (words > state.Programs.VertexInput.Stage.Resources.UserData.Length) return "vertex_user_data";
+        var input = state.Programs.VertexInput;
+        var words = DirectDraws.UserDataWordsOf(input.Stage, vertex!);
+        if (input.FetchEmbedded) words = Math.Max(words, DirectVertexInput.UserDataWordsOf(input));
+        if (words > input.Stage.Resources.UserData.Length) return "vertex_user_data";
         Vertex = new DirectStage(vertex!, state.Programs.VertexInput.Stage, words, 0);
         WordCount = Vertex.EndOffset;
         if (pixel is not null)
@@ -126,6 +131,13 @@ internal sealed class DirectState(DirectKey key, bool indirect)
             if (words > state.Programs.PixelInput.Stage.Resources.UserData.Length) return "pixel_user_data";
             Pixel = new DirectStage(pixel, state.Programs.PixelInput.Stage, words, WordCount);
             WordCount = Pixel.EndOffset;
+        }
+
+        if (input.FetchEmbedded)
+        {
+            WordCount = (WordCount + 1) & ~1;
+            VertexInput = new DirectVertexInput(input, WordCount);
+            WordCount += VertexInput.WordCount;
         }
 
         WordCount = (WordCount + 7) & ~7;
@@ -142,6 +154,7 @@ internal sealed class DirectVariant(DirectState state, DirectKey key)
     internal PendingMark[] WriteMarks = [];
     internal GuestSpan[] TargetSpans = [];
     internal DirectKey TargetKey;
+    internal int VertexStreams;
     internal bool Writes;
     internal bool Groupable;
     internal object? Recipe;
@@ -300,14 +313,15 @@ internal static unsafe class DirectDraws
         if (programs is not { Available: true }) return "programs";
         if (programs.MeshInput is not null || programs.Tessellation is not null || programs.VertexInput.Tessellation is not null) return "geometry";
         if (programs.SolidClear is not null || record.Index.HostData is not null) return "adapted";
-        if (programs.VertexInput.Buffers.Length != 0 || programs.VertexInput.Attributes.Length != 0 || programs.VertexInput.FetchEmbedded) return "vertex_input";
+        var fetches = programs.VertexInput.FetchEmbedded;
+        if (fetches ? !DirectVertexInput.Supports(programs.VertexInput) : programs.VertexInput.Buffers.Length != 0 || programs.VertexInput.Attributes.Length != 0) return "vertex_input";
         if (state.ColorCount == 0 && !state.Depth.HasTarget) return "targetless";
         if (record.IndexedTrace is not null) return "trace";
         var vertex = programs.VertexInput.Stage;
         if (RefusesStage(in vertex) is { } vertexReason) return "vertex_" + vertexReason;
         if (!state.PixelActive) return null;
         var pixel = programs.PixelInput.Stage;
-        if (vertex.Program!.Buffers.Length == 0 && vertex.Program.Images.Length == 0 && pixel.Program is { Buffers.Length: 0, Images.Length: 0 }) return "fill";
+        if (!fetches && vertex.Program!.Buffers.Length == 0 && vertex.Program.Images.Length == 0 && pixel.Program is { Buffers.Length: 0, Images.Length: 0 }) return "fill";
         return RefusesStage(in pixel) is { } pixelReason ? "pixel_" + pixelReason : null;
     }
 
@@ -322,6 +336,12 @@ internal static unsafe class DirectDraws
         if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)
         {
+            if (descriptor.Kind == DescriptorBindingKind.ShaderData)
+            {
+                if (layout.ShaderDataDwordCount > DirectStage.MaximumDataWords) return "data_size";
+                continue;
+            }
+
             if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) == ShaderCompiler.Resources.ImageResourceClass.None && descriptor.Kind != DescriptorBindingKind.Samplers)
                 return "binding_" + descriptor.Kind;
         }
@@ -357,6 +377,7 @@ internal static unsafe class DirectDraws
             return;
         }
 
+        var streams = 0;
         fixed (uint* pointer = words)
         {
             if (Mismatch(state, pointer, record) is { } mismatch)
@@ -364,9 +385,11 @@ internal static unsafe class DirectDraws
                 DirectDrawTally.NoteRefusal("mismatch_" + mismatch);
                 return;
             }
+
+            if (state.VertexInput is { } input) streams = input.StreamCount(pointer);
         }
 
-        var variant = new DirectVariant(state, candidate.Variant);
+        var variant = new DirectVariant(state, candidate.Variant) { VertexStreams = streams };
         variant.Template.CopyFrom(record);
         variant.Template.IndirectOffsets = null;
         var marks = new List<PendingMark>();
@@ -391,6 +414,7 @@ internal static unsafe class DirectDraws
         ref readonly var draw = ref record.State;
         if (draw.PixelActive != (state.Pixel is not null)) return "pixel_active";
         if (StageMismatch(state.Vertex!, words, draw.Programs.VertexInput.Stage) is { } vertex) return "vertex_" + vertex;
+        if (state.VertexInput is { } input && !input.Matches(words, draw.Programs.VertexInput)) return "vertex_input";
         return state.Pixel is { } stage && StageMismatch(stage, words, draw.Programs.PixelInput.Stage) is { } pixel ? "pixel_" + pixel : null;
     }
 
@@ -466,8 +490,11 @@ internal static unsafe class DirectDraws
 
         var programs = template.State.Programs;
         var state = variant.State;
+        var vertex = StageOf(state.Vertex!, words, programs.VertexInput.Stage);
         record.State.Programs = new GraphicsPrograms(
-            programs.VertexInput.CopyWithStage(StageOf(state.Vertex!, words, programs.VertexInput.Stage)),
+            state.VertexInput is { } input
+                ? programs.VertexInput.CopyWithStage(in vertex, input.BuffersOf(words), input.AttributesOf(words, programs.VertexInput.Attributes))
+                : programs.VertexInput.CopyWithStage(in vertex),
             state.Pixel is { } pixel ? programs.PixelInput.CopyWithStage(StageOf(pixel, words, programs.PixelInput.Stage)) : programs.PixelInput)
         {
             Vertex = programs.Vertex,

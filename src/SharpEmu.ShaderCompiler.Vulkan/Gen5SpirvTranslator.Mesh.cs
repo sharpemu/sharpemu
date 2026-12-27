@@ -318,6 +318,7 @@ public static partial class Gen5SpirvTranslator
         private bool TryEmitDirectMeshBlocks(IReadOnlyList<ShaderBlock> blocks, out string error)
         {
             error = string.Empty;
+            FindLowerMeshLanes(blocks);
             var cursor = 0;
             foreach (var region in _meshLoopRegions)
             {
@@ -332,21 +333,190 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
+        private HashSet<uint>? _lowerMeshLanePcs;
+
+        // s3 holds the per-wave vertex and primitive counts. Both fit in the low half for
+        // small input groups, even when the output and its compaction need the whole wave.
+        // Index-group records supply their own counts, independent of the draw capacities.
+        private void FindLowerMeshLanes(IReadOnlyList<ShaderBlock> blocks)
+        {
+            if (!_pairedMeshLanes || _sharedCalls is not null ||
+                _request.Mesh is not { IndexGroups: false, InputVertexCountPerWorkgroup: <= 32, InputPrimitiveCountPerWorkgroup: <= 32 })
+                return;
+
+            var instructions = _request.Program.Instructions;
+            // The subset analysis assumes CMPX narrows EXEC. DPP can merge old VCC
+            // bits instead. Also exclude implicit SGPR writes it doesn't track.
+            if (instructions.Any(static op =>
+                op.Control is Gen5DppControl && op.Opcode.StartsWith("VCmpx", StringComparison.Ordinal) ||
+                op.Opcode is "SBitreplicateB64B32" or "VAddcU32" or "VSubbU32" or "VSubbrevU32" ||
+                op.Control is ShaderCallEntryControl or ShaderCallMatchControl or ShaderCallGroupControl or ShaderCallFaultControl))
+                return;
+
+            // A mask established before the first loop and outside all forward skips
+            // dominates every subsequent block. Covers tracks narrowing, saves and restores
+            // through branches and loops, and stops proving the bound when EXEC widens.
+            var prefixEnd = _meshLoopRegions.Count == 0 ? blocks.Count : _meshLoopRegions[0].Start;
+            var furthestTarget = 0u;
+            uint? maskStart = null;
+            uint? laneRegister = null;
+            for (var b = 0; b < blocks.Count; b++)
+            {
+                var block = blocks[b];
+                var fullExec = false;
+                uint? lowCount = null;
+                for (var i = block.StartIndex; i < block.EndIndex; i++)
+                {
+                    var op = instructions[i];
+                    if (maskStart is { } start && CanOmitUpperMeshHalf(op))
+                    {
+                        _execSubsets ??= new Ir.Gen5ExecSubsetAnalysis(_request.Program, wave32: false);
+                        if (_execSubsets.Covers(start, op.Pc)) (_lowerMeshLanePcs ??= []).Add(op.Pc);
+                    }
+
+                    // After any possible write to s3 we can still use a proven mask,
+                    // but cannot derive another one from the input counts.
+                    if (b >= prefixEnd) continue;
+                    if (MayWriteScalar(op, 3))
+                    {
+                        prefixEnd = b;
+                        continue;
+                    }
+                    if (IsBranch(op.Opcode) && TryGetBranchTargetPc(op, out var target))
+                        furthestTarget = Math.Max(furthestTarget, target);
+
+                    if (op.Pc >= furthestTarget && i + 1 < block.EndIndex &&
+                        (i > block.StartIndex && IsMeshVertexMask(instructions[i - 1], op) ||
+                         laneRegister is { } lane && IsMeshPrimitiveMask(op, lane)))
+                        maskStart = instructions[i + 1].Pc;
+
+                    // Both MBCNTs must run under full EXEC in a block that cannot be skipped.
+                    // DS reads list all their destinations, unlike general memory operations.
+                    if (laneRegister is { } id && (IsMeshSharedMemoryRead(op)
+                        ? op.Destinations.Contains(Gen5Operand.Vector(id)) : MayWriteVectorRegister(op, id)))
+                        laneRegister = null;
+                    if (MayWriteExec(op))
+                    {
+                        fullExec = op.Pc >= furthestTarget && op is { Opcode: "SMovB64",
+                            Destinations: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }],
+                            Sources: [{ Kind: Gen5OperandKind.EncodedConstant, Value: 193 }] };
+                        lowCount = null;
+                    }
+                    if (!fullExec) continue;
+                    if (op is { Opcode: "VMbcntHiU32B32", Sources: [_, { Kind: Gen5OperandKind.VectorRegister } lo, ..] } &&
+                        lo.Value == lowCount && IsLaneCount(op, out var hi))
+                        laneRegister = hi;
+                    if (lowCount is { } temp && MayWriteVectorRegister(op, temp)) lowCount = null;
+                    if (op is { Opcode: "VMbcntLoU32B32", Sources: [_, var initial, ..] } &&
+                        TryGetConstantOperand(initial, out var zero) && zero == 0 && IsLaneCount(op, out var dest))
+                        lowCount = dest;
+                }
+            }
+        }
+
+        private static bool IsLaneCount(Gen5ShaderInstruction op, out uint register)
+        {
+            register = 0;
+            if (op is not { Destinations: [{ Kind: Gen5OperandKind.VectorRegister } result],
+                Control: null or Gen5Vop3Control { AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0 } } ||
+                !TryGetConstantOperand(op.Sources[0], out var mask) || mask != uint.MaxValue) return false;
+            register = result.Value;
+            return true;
+        }
+
+        // S_BFE_U64 EXEC, source, (s3 << 16) extracts at most s3[6:0] bits.
+        private static bool IsMeshVertexMask(Gen5ShaderInstruction shift, Gen5ShaderInstruction extract) =>
+            shift is { Opcode: "SLshlB32", Sources: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 3 }, var amount],
+                Destinations: [{ Kind: Gen5OperandKind.ScalarRegister, Value: < 124 } control] } &&
+            TryGetConstantOperand(amount, out var bits) && bits == 16 &&
+            extract is { Opcode: "SBfeU64", Sources: [_, var width],
+                Destinations: [{ Kind: Gen5OperandKind.ScalarRegister, Value: 126 }] } && width == control;
+
+        // V_CMPX_LT_U32 lane_id, s3.byte1
+        private static bool IsMeshPrimitiveMask(Gen5ShaderInstruction op, uint lane) =>
+            op is { Opcode: "VCmpxLtU32", Sources: [var index, { Kind: Gen5OperandKind.ScalarRegister, Value: 3 }],
+                Control: Gen5SdwaControl { Source0Select: 6, Source1Select: 1, Source1SignExtend: false,
+                    AbsoluteMask: 0, NegateMask: 0 } } && index == Gen5Operand.Vector(lane);
+
+        // Before the first loop every wave visits a block at most once. Keep forward
+        // branches structured where there is a single entry and a common fallthrough.
+        // LDS synchronization rejoins skipped waves at the outer selection, so it
+        // cannot be nested in one of these ranges.
+        private int MeshSelectionEnd(IReadOnlyList<ShaderBlock> blocks, int start, int end, int[] firstSource)
+        {
+            var join = start;
+            var limit = start;
+            for (var index = start; index < end; index++)
+            {
+                if (index > start && firstSource[index] < start) break;
+                var block = blocks[index];
+                for (var i = block.StartIndex; i < block.EndIndex; i++)
+                {
+                    var op = _request.Program.Instructions[i];
+                    if (op.Opcode is "SBarrier" or "SEndpgm" || op.Control is Gen5DataShareControl { Gds: false })
+                        return limit;
+                }
+                var last = TerminatorOf(block);
+                if (IsBranch(last.Opcode))
+                {
+                    if (last.Control is not (null or ShaderLinkedBranchControl) ||
+                        last.Opcode != "SBranch" && !IsStructuredCondition(last.Opcode) ||
+                        !TryResolveBranchBlock(blocks, last, out var target) || target <= index || target >= blocks.Count || target > end)
+                        break;
+                    join = Math.Max(join, target);
+                }
+                if (index + 1 >= join) limit = index + 1;
+            }
+            return limit;
+        }
+
+        private bool CanStructureMeshSelection(IReadOnlyList<ShaderBlock> blocks, int start, int end)
+        {
+            if (end <= start + 1) return false;
+            // A pending skip would need a landing block outside this selection.
+            var closed = TryStructureRange(blocks, start, end, end, emit: false, out _) && _pendingSkips.Count == 0;
+            _pendingSkips.Clear();
+            return closed;
+        }
+
         private bool TryEmitDirectMeshRange(IReadOnlyList<ShaderBlock> blocks, int start, int end, out string error)
         {
             error = string.Empty;
+            int[]? firstSource = null;
+            if (start == 0 && end > 1 && (_meshLoopRegions.Count == 0 || end == _meshLoopRegions[0].Start) &&
+                _pairedMeshLanes && _sharedCalls is null && StructuredControlFlow)
+            {
+                firstSource = new int[end];
+                Array.Fill(firstSource, end);
+                for (var i = 0; i < end; i++)
+                {
+                    var last = TerminatorOf(blocks[i]);
+                    if (IsBranch(last.Opcode) && TryResolveBranchBlock(blocks, last, out var target) && target < end)
+                        firstSource[target] = Math.Min(firstSource[target], i);
+                }
+            }
             for (var index = start; index < end; index++)
             {
                 var selected = _module.AddInstruction(SpirvOp.IEqual, _boolType,
                     Load(_uintType, _programCounter), UInt((uint)index));
                 _meshBlockActive = LogicalAnd(Load(_boolType, _programActive), selected);
                 BeginMeshBlockSelection();
-                if (!TryEmitBlock(blocks, index, out error))
+                var stop = firstSource is null ? index : MeshSelectionEnd(blocks, index, end, firstSource);
+                if (CanStructureMeshSelection(blocks, index, stop))
                 {
-                    error = $"block=0x{blocks[index].StartPc:X}: {error}";
-                    return false;
+                    if (!TryStructureRange(blocks, index, stop, stop, emit: true, out error)) return false;
+                    Store(_programCounter, UInt((uint)stop));
+                    index = stop - 1;
                 }
-                if (_meshLoopRegions.Count != 0) AdvanceMeshBlockBudget();
+                else
+                {
+                    if (!TryEmitBlock(blocks, index, out error))
+                    {
+                        error = $"block=0x{blocks[index].StartPc:X}: {error}";
+                        return false;
+                    }
+                    if (_meshLoopRegions.Count != 0) AdvanceMeshBlockBudget();
+                }
                 _module.AddStatement(SpirvOp.Branch, _meshBlockMerge);
                 _module.AddLabel(_meshBlockMerge);
 
