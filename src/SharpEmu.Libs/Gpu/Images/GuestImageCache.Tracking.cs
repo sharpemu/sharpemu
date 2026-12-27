@@ -567,6 +567,9 @@ public sealed partial class GuestImageCache
         return InvalidateAliases(address, size);
     }
 
+    internal bool IgnoresCpuWrites(ulong address, ulong size) =>
+        _readbackLandings.Pending.Length == 0 && !MayOwnPages(address, size) && !MayOverlapMetadata(address, size) && !MayHoldDccKeyFills(address, size);
+
     private const ulong MaxLockFreeOwnerPages = 64;
 
     private bool MayOwnPages(ulong address, ulong size)

@@ -402,6 +402,37 @@ internal sealed class PendingGuestPublications
         }
     }
 
+    internal void BeginPublishing(List<Entry> entries)
+    {
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            foreach (var entry in entries) entry.Publishing = true;
+        }
+    }
+
+    internal void FinishPublishing(List<Entry> entries)
+    {
+        lock (_gate)
+            foreach (var entry in entries) RetireLocked(entry);
+    }
+
+    private void RetireLocked(Entry entry)
+    {
+        if (entry.Node is { List: not null } node)
+        {
+            _entries.Remove(node);
+            Index(entry, -1);
+            if (--_queueEntries[entry.Queue] == 0)
+            {
+                _queueEntries.Remove(entry.Queue);
+                _queueTicks.Remove(entry.Queue);
+                _queueNewest.Remove(entry.Queue);
+            }
+        }
+        entry.Completed = true;
+    }
+
     // Diagnostic only: names the newest unpublished entry that a wait covers.
     internal void Publish(Entry entry, Action write)
     {
@@ -413,21 +444,7 @@ internal sealed class PendingGuestPublications
         try
         {
             write();
-            lock (_gate)
-            {
-                if (entry.Node is { List: not null } node)
-                {
-                    _entries.Remove(node);
-                    Index(entry, -1);
-                    if (--_queueEntries[entry.Queue] == 0)
-                    {
-                        _queueEntries.Remove(entry.Queue);
-                        _queueTicks.Remove(entry.Queue);
-                        _queueNewest.Remove(entry.Queue);
-                    }
-                }
-                entry.Completed = true;
-            }
+            lock (_gate) RetireLocked(entry);
         }
         catch (Exception exception)
         {

@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
 
@@ -18,17 +19,16 @@ internal static unsafe partial class VulkanVideoPresenter
         private SignalBatch? _signalBatch;
         private const int PendingPublicationLimit = 4096;
 
-        // Consecutive labels and signals of one queue with the same tick publish as one scheduler entry.
-        // Each keeps its own publish step, in order, so checks, failures, and wakes stay per entry.
-        private sealed class SignalBatch(int queue)
+        // Consecutive labels and signals of one queue with the same tick publish as one scheduler entry, in order.
+        private sealed class SignalBatch(Presenter owner, int queue)
         {
             public readonly int Queue = queue;
-            public readonly List<Action> Publications = new();
+            public readonly List<GuestPublication> Publications = new();
             public ulong Tick;
             public ulong Sequence;
             public bool Closed;
 
-            public bool TryAdd(Action publication)
+            public bool TryAdd(in GuestPublication publication)
             {
                 lock (Publications)
                 {
@@ -41,17 +41,25 @@ internal static unsafe partial class VulkanVideoPresenter
             public void Publish()
             {
                 lock (Publications) Closed = true;
-                foreach (var publication in Publications) publication();
+                var publications = CollectionsMarshal.AsSpan(Publications);
+                for (var index = 0; index < publications.Length;)
+                {
+                    var end = index;
+                    while (end < publications.Length && publications[end].Publish is null) end++;
+                    if (end != index) owner.PublishStores(publications[index..end]);
+                    else publications[end++].Publish!();
+                    index = end;
+                }
             }
         }
 
         // Joins the open batch when the publication would take its tick right behind it.
-        private ulong QueueBatchedPublication(int queue, Action publication, ulong dependency)
+        private ulong QueueBatchedPublication(int queue, in GuestPublication publication, ulong dependency)
         {
             if (_signalBatch is { } open && open.Queue == queue &&
-                _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(publication))
+                _scheduler.IsLastQueuedPublication(open.Sequence, dependency, open.Tick) && open.TryAdd(in publication))
                 return open.Tick;
-            var batch = new SignalBatch(queue);
+            var batch = new SignalBatch(this, queue);
             batch.Publications.Add(publication);
             batch.Tick = _scheduler.QueueMemoryPublication(batch.Publish, dependency, out batch.Sequence);
             _signalBatch = batch;
@@ -268,7 +276,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     dependency = _scheduler.CurrentTick;
                 }
                 var isFlip = write.FlipRequestId != 0;
-                Action publication = () => PublishDeferredSignal(entry, isFlip, () =>
+                Action? publication = !hasSignal && !isFlip && entry.Size != 0 ? null : () => PublishDeferredSignal(entry, isFlip, () =>
                 {
                     try
                     {
@@ -297,9 +305,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (isFlip)
                 {
                     _signalBatch = null;
-                    tick = _scheduler.QueueMemoryPublication(publication, dependency);
+                    tick = _scheduler.QueueMemoryPublication(publication!, dependency);
                 }
-                else tick = QueueBatchedPublication(entry.Queue, publication, dependency);
+                else tick = QueueBatchedPublication(entry.Queue, new GuestPublication(entry, null, write.Value, publication), dependency);
                 _guestPublications.Register(entry, tick);
                 if (tick == _scheduler.CurrentTick) EnsureBatchedGuestCommands();
                 // A device query per label is costly; the render loop runs later completions.

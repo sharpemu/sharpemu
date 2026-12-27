@@ -176,11 +176,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     queries.Submit(_scheduler);
                 }
                 // Ready results also enter the FIFO so a reset cannot overtake an older dump.
-                var tick = QueueBatchedPublication(publication.Queue, () => PublishGuestEntry(publication, () =>
-                {
-                    if (!dump.Ready) throw SubmissionScheduler.Fatal("The occlusion result is not complete.");
-                    PublishOcclusionDump(dump.Address, dump.InstanceMask, dump.StrideBytes, dump.Result);
-                }), ready ? 0 : queries.SubmittedTick(publication.Queue));
+                var tick = QueueBatchedPublication(publication.Queue, new GuestPublication(publication, dump, 0, null), ready ? 0 : queries.SubmittedTick(publication.Queue));
                 _guestPublications.Register(publication, tick);
                 // The slice and render-loop flushes submit the open batch, and a CPU wait submits its tick.
                 // A flush here would split the slice into two submissions.
@@ -194,17 +190,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void PublishOcclusionDump(ulong address, uint instanceMask, uint strideBytes, ulong count)
+        private void AddStores(OcclusionDump dump)
         {
+            if (!dump.Ready) throw SubmissionScheduler.Fatal("The occlusion result is not complete.");
             const ulong readyBit = 1UL << 63;
-            Span<byte> bytes = stackalloc byte[sizeof(ulong)];
             for (var block = 0; block < 24; block++)
             {
-                if ((instanceMask & (1u << block)) == 0) continue;
-                BinaryPrimitives.WriteUInt64LittleEndian(bytes, block == 0 ? readyBit | (count & (readyBit - 1)) : readyBit);
-                var destination = address + (ulong)block * strideBytes;
-                if (!_guestMemory.TryWrite(destination, bytes))
-                    throw SubmissionScheduler.Fatal($"Cannot publish an occlusion result: address=0x{destination:X16}.");
+                if ((dump.InstanceMask & (1u << block)) != 0)
+                    AddStore(dump.Address + (ulong)block * dump.StrideBytes, block == 0 ? readyBit | (dump.Result & (readyBit - 1)) : readyBit, sizeof(ulong));
             }
         }
 
