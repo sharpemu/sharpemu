@@ -24,6 +24,8 @@ internal sealed unsafe partial class VulkanOcclusionQueries
 
     public bool HasGpuResults => _gpuDevice is not null;
 
+    internal bool DumpsInsideScopes => !HasGpuResults || (LazyGpuDumps && _nextDumpSlot != 0);
+
     // Slot values for pending dumps, followed by one slot that holds only the ready bit.
     public GpuBuffer DumpValues => _dumpValues ?? throw SubmissionScheduler.Fatal("Occlusion GPU results are not enabled.");
 

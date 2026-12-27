@@ -110,7 +110,8 @@ public interface ICommandStreamHost
     internal IndirectArgumentWrites? IndirectArgumentWrites => null;
     internal bool TryReadIndirectBacking(ulong address, Span<byte> bytes) => false;
 
-    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers) => false;
+    internal unsafe bool TryEvaluateDirect(Direct.DirectTable table, ReadOnlySpan<uint> userData, ulong shaderBase, uint* output, ulong* registers,
+        Direct.DirectVertexInput? vertices = null) => false;
 
     internal long DirectOrder => 0;
 

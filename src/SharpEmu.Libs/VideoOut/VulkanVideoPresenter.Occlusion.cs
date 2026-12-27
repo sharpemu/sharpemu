@@ -139,7 +139,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // Takes the dump's place after the first recorded queries of its queue.
         private void QueueDump(OcclusionDump dump, long recorded)
         {
-            _recording?.EndRendering();
+            _recording?.DivideSamples();
             var queries = OcclusionQueries();
             _ = CurrentRecording();
             var publication = dump.Publication;
@@ -284,9 +284,19 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void CountWorkerSamples(CommandBuffer command)
+        private void CountSamples(CommandBuffer command)
         {
-            if (!_worker || !_occlusionCounting || _workerQueryActive || _workerQueryBlock is not { } block)
+            if (!_occlusionCounting)
+                return;
+            if (!_worker)
+            {
+                if (_presenter._occlusionQueries is { IsActive: false } queries)
+                    queries.Begin(command, _presenter._occlusionQueueId, VisibilityResultTrace.Enabled
+                        ? _presenter.CommandStream.GetInterpreter(_presenter._occlusionQueueId).TypedRegisters.Context.DepthCountControl : 0);
+                return;
+            }
+
+            if (_workerQueryActive || _workerQueryBlock is not { } block)
                 return;
             _presenter._occlusionQueries!.BeginInBlock(command, block);
             _workerQueryActive = true;
@@ -300,6 +310,22 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter._occlusionQueries!.EndInBlock(command, _workerQueryBlock!);
             _workerQueryActive = false;
             _segmentQueries++;
+        }
+
+        internal void DivideSamples()
+        {
+            if (!_renderingActive)
+                return;
+            if (_presenter._occlusionQueries is { DumpsInsideScopes: true } queries)
+            {
+                if (!queries.IsActive)
+                    return;
+                queries.End(new CommandBuffer(CurrentRecording().Handle));
+                if (queries.HasRoom)
+                    return;
+            }
+
+            EndRendering();
         }
 
         // A dump divides the samples of the scope around it without ending the scope.

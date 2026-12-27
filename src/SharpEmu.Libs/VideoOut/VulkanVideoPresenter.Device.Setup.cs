@@ -976,7 +976,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private const string Maintenance5ExtensionName = "VK_KHR_maintenance5";
         private const string Maintenance7ExtensionName = "VK_KHR_maintenance7";
         private const string NestedCommandBufferExtensionName = "VK_EXT_nested_command_buffer";
+        private const string UnusedAttachmentsExtensionName = "VK_EXT_dynamic_rendering_unused_attachments";
         internal bool _supportsSecondaryScopes;
+        internal bool _supportsUnusedAttachments;
         // SHARPEMU_GPU_CHECKPOINTS=1: see GpuHangReport.
         private const string DeviceCheckpointsExtensionName = "VK_NV_device_diagnostic_checkpoints";
         private const string ImageViewMinLodExtensionName = "VK_EXT_image_view_min_lod";
@@ -1003,7 +1005,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var names = new List<string>();
             for (var index = 0; index < count; index++)
             {
-                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name and not (Maintenance7ExtensionName or NestedCommandBufferExtensionName))
+                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name and not (Maintenance7ExtensionName or NestedCommandBufferExtensionName or UnusedAttachmentsExtensionName))
                 {
                     names.Add(name);
                 }
@@ -1227,6 +1229,17 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _supportsSecondaryScopes = secondaryScopesName is not null;
+
+            var unusedAttachmentFeatures = new PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT
+            {
+                SType = StructureType.PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesExt,
+            };
+            if (Agc.AgcExports.DirectDrawsEnabled && IsDeviceExtensionAvailable(UnusedAttachmentsExtensionName))
+            {
+                var unusedAttachmentQuery = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &unusedAttachmentFeatures };
+                _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &unusedAttachmentQuery);
+                _supportsUnusedAttachments = unusedAttachmentFeatures.DynamicRenderingUnusedAttachments;
+            }
 
             var pipelineBinaryFeatures = new PhysicalDevicePipelineBinaryFeaturesKHR
             {
@@ -1560,6 +1573,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var viewportIndexLayerExtension = (byte*)SilkMarshal.StringToPtr("VK_EXT_shader_viewport_index_layer");
             var maintenance5Extension = (byte*)SilkMarshal.StringToPtr(Maintenance5ExtensionName);
             var secondaryScopesExtension = secondaryScopesName is null ? null : (byte*)SilkMarshal.StringToPtr(secondaryScopesName);
+            var unusedAttachmentsExtension = _supportsUnusedAttachments ? (byte*)SilkMarshal.StringToPtr(UnusedAttachmentsExtensionName) : null;
             var imageViewMinLodExtension = (byte*)SilkMarshal.StringToPtr(ImageViewMinLodExtensionName);
             var fillRectangleExtension = (byte*)SilkMarshal.StringToPtr(FillRectangleExtensionName);
             var mixedSamplesExtension = _mixedSamplesExtensionName is null ? null : (byte*)SilkMarshal.StringToPtr(_mixedSamplesExtensionName);
@@ -1579,7 +1593,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[36 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[37 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1656,6 +1670,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (secondaryScopesExtension is not null)
                 {
                     extensions[extensionCount++] = secondaryScopesExtension;
+                }
+
+                if (unusedAttachmentsExtension is not null)
+                {
+                    extensions[extensionCount++] = unusedAttachmentsExtension;
                 }
 
                 if (_supportsPipelineBinaries)
@@ -1807,6 +1826,11 @@ internal static unsafe partial class VulkanVideoPresenter
                         PNext = renderingChain,
                     };
                     renderingChain = &nestedCommandBufferFeatures;
+                }
+                if (_supportsUnusedAttachments)
+                {
+                    unusedAttachmentFeatures.PNext = renderingChain;
+                    renderingChain = &unusedAttachmentFeatures;
                 }
                 if (_supportsPipelineBinaries)
                 {
@@ -2096,6 +2120,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SilkMarshal.Free((nint)maintenance8Extension);
                 SilkMarshal.Free((nint)maintenance5Extension);
                 SilkMarshal.Free((nint)secondaryScopesExtension);
+                SilkMarshal.Free((nint)unusedAttachmentsExtension);
                 SilkMarshal.Free((nint)imageViewMinLodExtension);
                 SilkMarshal.Free((nint)unifiedImageLayoutsExtension);
                 SilkMarshal.Free((nint)fillRectangleExtension);

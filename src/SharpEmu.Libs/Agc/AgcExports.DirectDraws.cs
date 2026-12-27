@@ -113,6 +113,9 @@ public static partial class AgcExports
             private const int MaximumStates = 32768;
             private const int MaximumLargeBatches = 256;
             private const int MaximumSpareBatches = 64;
+            private const int MaximumSpareSmallBatches = 1024;
+            private const ulong VertexOffsetInRegister = 1ul << 24;
+            private const ulong FirstInstanceInRegister = 1ul << 25;
 
             private struct IndexRange
             {
@@ -157,13 +160,13 @@ public static partial class AgcExports
                 if (!reusable) return;
                 Array.Clear(batch.Draws, 0, consumed);
                 var spare = batch.Small ? _spareSmall : _spare;
-                if (spare.Count < MaximumSpareBatches) spare.Enqueue(batch);
+                if (spare.Count < (batch.Small ? MaximumSpareSmallBatches : MaximumSpareBatches)) spare.Enqueue(batch);
             }
 
-            private DirectBatch NextBatch(int words)
+            private DirectBatch NextBatch(int words, bool continues = false)
             {
                 _enqueued = false;
-                var small = words <= DirectBatch.SmallWords && Volatile.Read(ref _largeBatches) >= MaximumLargeBatches;
+                var small = words <= DirectBatch.SmallWords && (!continues || Volatile.Read(ref _largeBatches) >= MaximumLargeBatches);
                 if (!small) Interlocked.Increment(ref _largeBatches);
                 if ((small ? _spareSmall : _spare).TryDequeue(out var spare)) spare.Reset();
                 else spare = new DirectBatch(small);
@@ -255,6 +258,30 @@ public static partial class AgcExports
                 return true;
             }
 
+            private bool StreamsMapped(DirectVertexInput input, uint* words)
+            {
+                var streams = words + input.StreamOffset;
+                for (var index = 0; index < input.AttributeCount; index++)
+                {
+                    var size = DirectVertexInput.StreamSize(streams, index);
+                    if (size != 0 && !IndicesMapped(DirectVertexInput.StreamAddress(streams, index), size)) return false;
+                }
+
+                return true;
+            }
+
+            private static void AddFetchOffsets(DirectVertexInput input, uint* userData, ref DirectDraw draw, ulong drawClass, bool fromArguments, uint indexOffset)
+            {
+                if (fromArguments ? (drawClass & VertexOffsetInRegister) != 0 : indexOffset == 0)
+                {
+                    var offset = input.VertexOffset(userData);
+                    if ((drawClass & 1) != 0) draw.VertexOffset += (int)offset;
+                    else draw.FirstVertex += offset;
+                }
+
+                if (!fromArguments || (drawClass & FirstInstanceInRegister) != 0) draw.FirstInstance += input.InstanceOffset(userData);
+            }
+
             internal bool TryDraw(ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments,
                 uint[]? offsets, out DirectCandidate? candidate)
             {
@@ -275,7 +302,7 @@ public static partial class AgcExports
                     draw.VertexOffset = indexedArguments.BaseVertex;
                     draw.FirstInstance = indexedArguments.FirstInstance;
                     drawClass = 1 | (ulong)(uint)(indexedArguments.StartInstanceUserData + 1) << 8 | (ulong)(uint)(indexedArguments.BaseVertexUserData + 1) << 16 |
-                        (indexedArguments.BaseVertexInRegister ? 1ul << 24 : 0) | (indexedArguments.FirstInstanceInRegister ? 1ul << 25 : 0) |
+                        (indexedArguments.BaseVertexInRegister ? VertexOffsetInRegister : 0) | (indexedArguments.FirstInstanceInRegister ? FirstInstanceInRegister : 0) |
                         (ulong)indexedArguments.IndexTypeAndSize << 32;
                 }
                 else
@@ -289,7 +316,7 @@ public static partial class AgcExports
                     draw.FirstVertex = autoArguments.FirstVertex;
                     draw.FirstInstance = autoArguments.FirstInstance;
                     drawClass = (ulong)(uint)(autoArguments.StartInstanceUserData + 1) << 8 | (ulong)(uint)(autoArguments.BaseVertexUserData + 1) << 16 |
-                        (autoArguments.FirstVertexInRegister ? 1ul << 24 : 0) | (autoArguments.FirstInstanceInRegister ? 1ul << 25 : 0);
+                        (autoArguments.FirstVertexInRegister ? VertexOffsetInRegister : 0) | (autoArguments.FirstInstanceInRegister ? FirstInstanceInRegister : 0);
                 }
 
                 if (draw.Arguments != 0) drawClass |= 1ul << 26;
@@ -336,6 +363,18 @@ public static partial class AgcExports
                 }
 
                 var digest = new DirectDigest(state.Key);
+                if (state.VertexInput is { } input)
+                {
+                    if (!StreamsMapped(input, words))
+                    {
+                        DirectDrawTally.Unmapped.Increment();
+                        return false;
+                    }
+
+                    input.AddLayout(words, ref digest);
+                    AddFetchOffsets(input, words + state.Vertex!.UserDataOffset, ref draw, drawClass, source == DrawOffsetSource.IndirectArguments, banks.UserConfig.IndexOffset);
+                }
+
                 if (_programs is not null)
                 {
                     var converted = _descriptors.TryNormalize(state.Vertex!, words, ref digest) && (state.Pixel is not { } sampled || _descriptors.TryNormalize(sampled, words, ref digest));
@@ -385,9 +424,10 @@ public static partial class AgcExports
 
             private DirectBatch WritableBatch(int words)
             {
-                if (_batch is { Open: true } batch && batch.Fits(words)) return batch;
-                if (_batch is { } full) Close(full);
-                return NextBatch(words);
+                if (_batch is not { Open: true } batch) return NextBatch(words);
+                if (batch.Fits(words)) return batch;
+                Close(batch);
+                return NextBatch(words, continues: true);
             }
 
             private void Close(DirectBatch batch)
@@ -400,7 +440,7 @@ public static partial class AgcExports
             {
                 var vertex = state.Vertex!;
                 var scalars = banks.Shader.Vertex.GeometryUserScalars.ValueSpan(vertex.UserDataWords);
-                if (!_owner._host.TryEvaluateDirect(vertex.Table, scalars, vertex.ShaderBase, words, _registers)) return false;
+                if (!_owner._host.TryEvaluateDirect(vertex.Table, scalars, vertex.ShaderBase, words, _registers, state.VertexInput)) return false;
                 scalars.CopyTo(new Span<uint>(words + vertex.UserDataOffset, vertex.UserDataWords));
                 if (state.Pixel is not { } pixel) return true;
                 scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);

@@ -189,6 +189,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 owner.MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
+                owner.CountSamples(command);
                 owner._presenter._cmdDrawMeshTasks(command, 1, 1, 1);
                 _drawn = true;
                 // The buffers stay retained until the GPU has read them.
@@ -295,6 +296,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var command = owner.BeginBatchedGuestCommands();
                 owner._gpuCommandProfile?.WriteMarker(command, VulkanCommandProfile.IntervalKind.Preparation);
                 owner.MarkGraphicsCheckpoint(command, GpuHangReport.RecordKind.MeshDraw);
+                owner.CountSamples(command);
                 owner._presenter._cmdDrawMeshTasksIndirect(command, resources.CommandBuffer, 0, 1, 12);
                 owner._presenter._occlusionQueries?.TraceDraw();
                 if (MeshDrawTrace.Active) MeshDrawTrace.RecordedCommand((ulong)command.Handle);

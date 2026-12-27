@@ -284,9 +284,11 @@ public sealed class VertexInputInfo
     }
 
     // Initialize the refreshed input once, without cloning the old stage over it first.
-    internal VertexInputInfo CopyWithStage(in ShaderStageResources stage) => new()
+    internal VertexInputInfo CopyWithStage(in ShaderStageResources stage) => CopyWithStage(in stage, Buffers, Attributes);
+
+    internal VertexInputInfo CopyWithStage(in ShaderStageResources stage, VertexInputBuffer[] buffers, VertexAttributeResource[] attributes) => new()
     {
-        Tessellation = Tessellation, Buffers = Buffers, Attributes = Attributes, FetchEmbedded = FetchEmbedded,
+        Tessellation = Tessellation, Buffers = buffers, Attributes = attributes, FetchEmbedded = FetchEmbedded,
         FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, IeeeMode = IeeeMode,
         ScratchDwords = ScratchDwords, PositionExportControl = PositionExportControl, ClipSpace = ClipSpace,
         StartInstanceUserData = StartInstanceUserData, BaseVertexUserData = BaseVertexUserData, Stage = stage,
