@@ -2121,7 +2121,8 @@ internal static partial class VulkanVideoPresenter
                 {
                     var data = item.Data.AsSpan(0, item.Length);
                     var disjoint = _memory is IGuestBackedSpace { SupportsDisjointPageOffsetAccess: true };
-                    var overGpu = item.Kernel || item.Joined;
+                    // A kernel store and a store of a segment were checked for metadata when they were posted and joined.
+                    var overGpu = item.Kernel || item.Joined || _presenter.LandsOverGpuBytes(item.Address, (ulong)item.Length);
                     if (item.RecordedOnGpu && _presenter._bufferCache.TryLandRecordedStore(item.Address, data))
                     {
                         RetireStoreLocked(item, true);

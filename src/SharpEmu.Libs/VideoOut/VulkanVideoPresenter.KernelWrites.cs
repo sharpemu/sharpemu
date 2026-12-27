@@ -245,6 +245,11 @@ internal static partial class VulkanVideoPresenter
 
         internal bool LandStoreForTest(ulong address, byte[] data) => TryLandChangedStoreBytes(address, data);
 
+        // Whether the store may land as TryApplyKernelWriteOverGpuBytes lands it. One over surface metadata or on a page of
+        // clear keys takes the ordinary guest write, which reports it to the image cache.
+        internal bool LandsOverGpuBytes(ulong address, ulong size) =>
+            _bufferCache.ImageCache is not null && _bufferCache.MayHaveGpuDirtyPages(address, size) && !_imageCache.HoldsClearKeys(address, size);
+
         // On the render thread at the store's stream position: a store into GPU-dirty pages lands on both copies.
         internal bool TryApplyKernelWriteOverGpuBytes(ulong address, ReadOnlySpan<byte> data)
         {
