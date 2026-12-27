@@ -206,6 +206,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var format = current.Target.Format;
         return SameDepthTarget(current.Target, kept.Target) &&
             current.State.AttachmentWriteAspects(format) == kept.State.AttachmentWriteAspects(format) &&
+            // Only an acquisition for a stencil test brought the stencil plane into the image (GuestImageCache.AcquireDepthTargetCore).
+            (kept.State.StencilTestEnabled || !current.State.StencilTestEnabled) &&
             current.State.DepthClearEnabled == kept.State.DepthClearEnabled &&
             current.State.DepthClearValue.Equals(kept.State.DepthClearValue) &&
             current.State.StencilClearEnabled == kept.State.StencilClearEnabled &&
