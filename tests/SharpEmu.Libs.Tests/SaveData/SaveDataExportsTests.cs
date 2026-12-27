@@ -1032,6 +1032,72 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)second))));
     }
 
+    // The title is told of the space and the number of its saves, not of the copy that a cancel would bring back, also when that stays behind.
+    [Fact]
+    public void TheCopyOfAnUpdateCountsForNothing()
+    {
+        (ulong Size, ulong Count) Told()
+        {
+            ulong Read(Func<CpuContext, int> export)
+            {
+                Assert.True(_memory.TryWrite(EventOut, new byte[8]));
+                Assert.Equal(0, export(Reg(rsi: EventOut)));
+                var value = new byte[8];
+                Assert.True(_memory.TryRead(EventOut, value));
+                return BinaryPrimitives.ReadUInt64LittleEndian(value);
+            }
+
+            return (Read(SaveDataExports.SaveDataGetAllSize), Read(SaveDataExports.SaveDataGetSaveDataCount));
+        }
+
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        File.WriteAllBytes(Path.Combine(SlotDir, "a"), new byte[1 << 20]);
+        var told = Told();
+        Assert.InRange(told.Size, 1024UL, 1100UL);
+        Assert.Equal(1UL, told.Count);
+        Prepare(SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000)), 2);
+        Assert.True(File.Exists(Path.Combine(Copy, "a")));
+        Assert.Equal(told, Told());
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+        Assert.Equal(told, Told());
+        File.WriteAllBytes(Path.Combine(_root, TitleId, "loose"), new byte[2048]);
+        Directory.CreateDirectory(Path.Combine(_root, TitleId, "SCE_SLOT"));
+        Assert.Equal((told.Size + 2, told.Count + 1), Told());
+    }
+
+    // An update that was left open brings nothing back over a save that came after it.
+    [Theory]
+    [InlineData("deleted", "")]
+    [InlineData("deleted and made again", "slot/a=later")]
+    [InlineData("moved by a conversion", "copy/a=new,copy/b=old,copy/c=old")]
+    [InlineData("saved again", "slot/a=later,slot/b=old,slot/c=old")]
+    [InlineData("saved again and committed", "slot/a=later,slot/b=old,slot/c=old")]
+    [InlineData("saved in another update, which is cancelled too", "slot/a=old,slot/b=old,slot/c=old")]
+    [InlineData("prepared at the mount point that is gone", "slot/a=old,slot/b=old,slot/c=old")]
+    public void AnUpdateLeftOpenTakesNoLaterSaveAway(string then, string expected)
+    {
+        var resource = PrepareUpdate();
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountPointStr)));
+        if (then.StartsWith("prepared")) Prepare(resource, 2);
+        if (then.StartsWith("deleted")) Assert.Equal(0, Delete(DirName));
+        if (then.StartsWith("moved")) Assert.Equal(0, ConvertSlot(DirName, "SAVE0001"));
+        if (then.Contains("again") || then.Contains("another"))
+        {
+            Assert.Equal(0, Mount(then.StartsWith("deleted") ? MountModeCreate : 0));
+            var other = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+            if (then.Contains("another")) Prepare(other, 2);
+            File.WriteAllText(Path.Combine(SlotDir, "a"), "later");
+            Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: then.Contains("committed") ? 1u : 0u, rsi: MountPointStr)));
+            Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)other)));
+        }
+
+        Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+
+        Assert.Equal(expected, string.Join(',', SaveFiles()));
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
     private void Prepare(int resource, uint mode = 0)
     {
         Span<byte> param = stackalloc byte[0x28];

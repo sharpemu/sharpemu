@@ -107,7 +107,7 @@ public static class SaveDataExports
         int UserId,
         string TitleId,
         string DirName);
-    private sealed record MountEntry(string SlotDir, string DirName, int UserId, ulong Blocks);
+    private sealed record MountEntry(string SlotDir, string DirName, int UserId, ulong Blocks, bool ReadOnly);
     private sealed class PreparedUpdate(MountEntry? mount, string? before)
     {
         public readonly MountEntry? Mount = mount;
@@ -655,6 +655,7 @@ public static class SaveDataExports
                         if (destPtr != 0) Directory.Move(destPath, sourcePath);
                         throw;
                     }
+                    if (destPtr != 0) ForgetCopies(operation.SlotDir);
                     eventName = dest;
                 }
             }
@@ -1091,7 +1092,7 @@ public static class SaveDataExports
             KernelMemoryCompatExports.RegisterGuestPathMount(mountPoint, savePath);
             lock (_mountGate)
             {
-                _mounts[mountPoint] = new MountEntry(savePath, dirName, userId, slotBlocks);
+                _mounts[mountPoint] = new MountEntry(savePath, dirName, userId, slotBlocks, (mountMode & MountModeReadOnly) != 0);
             }
 
             TraceSaveData(
@@ -1265,6 +1266,21 @@ public static class SaveDataExports
         }
     }
 
+    // The save that the open updates of the slot began from is no longer the one to go back to.
+    private static void ForgetCopies(string slot)
+    {
+        lock (_mountGate)
+        lock (_stateGate)
+        {
+            foreach (var update in _preparedTransactionResources.Values)
+            {
+                if (!SlotPathComparer.Equals(update.Mount?.SlotDir, slot)) continue;
+                DropCopy(update.Before);
+                update.Before = null;
+            }
+        }
+    }
+
     private static int EndUpdates(Func<KeyValuePair<int, PreparedUpdate>, bool> which, bool cancel)
     {
         lock (_mountGate)
@@ -1340,6 +1356,14 @@ public static class SaveDataExports
                     var result = EndUpdates(update => ReferenceEquals(update.Value.Mount, mount), cancel: (mode & UmountModeCancel) != 0);
                     if (result != 0) return SetReturn(ctx, result);
                 }
+
+                // What a mount leaves without an update of its own is a later save, and no cancel of an earlier update may take it away.
+                lock (_stateGate)
+                {
+                    if (!mount.ReadOnly && (mode & UmountModeCancel) == 0 &&
+                        !_preparedTransactionResources.Values.Any(update => ReferenceEquals(update.Mount, mount))) ForgetCopies(mount.SlotDir);
+                }
+
                 _mounts.Remove(mountPoint);
                 KernelMemoryCompatExports.UnregisterGuestPathMount(mountPoint);
             }
@@ -1829,6 +1853,7 @@ public static class SaveDataExports
             if ((File.GetAttributes(slotDir) & FileAttributes.Directory) == 0) return missingResult;
 
             Directory.Delete(slotDir, recursive: true);
+            ForgetCopies(operation.SlotDir);
             return 0;
         }
         catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
