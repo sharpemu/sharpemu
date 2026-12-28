@@ -2831,9 +2831,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw Serial("depth clear");
                 }
 
-                if (loadsStencil)
+                // The join acquires the target for the segment's first draw on it. Without a use of stencil it claims no stencil plane, so
+                // the first draw that uses stencil begins the next segment.
+                if (resolution.Request.Description.HasStencil && DepthUseOf(in depth).UsesStencil && !ClaimsStencilPlane(depth.Image, resolution.Request))
                 {
-                    NoteStencilLoad(depth.Image, resolution.Request.View);
+                    throw new SerialRequiredException("stencil claim", resumable: true, beginsSegment: _segment is not { Count: 0, Draws: 0 });
                 }
 
                 return new DepthAttachmentAcquisition(keptView, keptImage.Backing.Samples, false);
@@ -2884,6 +2886,19 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var key in Requests.DepthClearKeys)
             {
                 if (key.Image == image && key.View == view)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private bool ClaimsStencilPlane(ResourceSlotIdentifier image, in ImageRequest request)
+        {
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Requests.Images))
+            {
+                if (use.Image == image && use.Depth is { UsesStencil: true } && SliceRequests.SameRequest(use.Request, request))
                 {
                     return true;
                 }

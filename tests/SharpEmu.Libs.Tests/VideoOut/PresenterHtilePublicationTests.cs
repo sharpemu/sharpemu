@@ -547,8 +547,8 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             foreach (var worker in new[] { untested, bind })
             {
                 var host = WorkerHost(presenter, out var requests);
-                _ = ((IRenderHost)host).AcquireDepthAttachment(in untested);
                 _ = ((IRenderHost)host).AcquireDepthAttachment(in worker);
+                _ = ((IRenderHost)host).AcquireDepthAttachment(in untested);
                 Assert.True((bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
                 ClearStencil();
                 Assert.Equal(!worker.Target.State.StencilTestEnabled, (bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
@@ -559,6 +559,41 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             var late = WorkerHost(presenter, out _);
             _ = ((IRenderHost)late).AcquireDepthAttachment(in untested);
             Assert.Equal("stencil clear", Assert.Throws<SerialRequiredException>(() => ((IRenderHost)late).AcquireDepthAttachment(in bind)).Message);
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // The join acquires a depth target for the first draw of a segment on it, and claims its stencil plane only when that draw uses
+    // stencil. The first one that does behind draws that do not begins the next segment.
+    [Fact]
+    public void AWorkersFirstDrawWithStencil_BeginsASegmentThatClaimsThePlane()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        presenter.Run(() =>
+        {
+            var plain = Bind(presenter, depth, address, htile, writes: false);
+            var tested = plain;
+            tested.Target = tested.Target with { State = tested.Target.State with { StencilTestEnabled = true } };
+            _ = presenter.RenderHost.AcquireDepthAttachment(in tested);
+
+            var host = WorkerHost(presenter, out _);
+            _ = ((IRenderHost)host).AcquireDepthAttachment(in plain);
+            var segment = host.GetType().GetField("_segment", PresenterUnderTest.InstanceMembers)!.GetValue(host)!;
+            segment.GetType().GetField("Count")!.SetValue(segment, 1);
+            var refused = Assert.Throws<SerialRequiredException>(() => ((IRenderHost)host).AcquireDepthAttachment(in tested));
+            Assert.Equal(("stencil claim", true), (refused.Message, refused.BeginsSegment));
+
+            var next = WorkerHost(presenter, out var requests);
+            foreach (var draw in new[] { tested, plain, tested }) _ = ((IRenderHost)next).AcquireDepthAttachment(in draw);
+            var use = Assert.Single((List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!);
+            Assert.True(use.Depth is { UsesStencil: true });
         });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();
