@@ -609,6 +609,7 @@ public static partial class Gen5SpirvTranslator
                 EmitMaskedStoreFunctions();
                 // Last: any function above may store through a device address.
                 EmitDeviceWriteMarkFunction();
+                EmitKeepMissingStoreFunction();
 
                 var model = _stage switch
                 {

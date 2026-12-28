@@ -695,6 +695,96 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // Shader stores to pages that had no buffer (BdaFaultProcessor), in the order the shaders made them. They go into guest
+    // memory, from where the page's buffer takes them with its next upload; a page that got a buffer the GPU has written
+    // since has no such upload, and they go into the buffer as well. The buffer of a clean page may hold newer stores nobody
+    // reported yet, so the next upload sends only what changed here.
+    internal void ApplyKeptStores(ReadOnlySpan<KeptStore> stores)
+    {
+        const int pageBytes = StoreDiffUploads.PageBytes;
+        var pages = new Dictionary<ulong, List<KeptStore>>();
+        var lastPage = ulong.MaxValue;
+        List<KeptStore> list = [];
+        foreach (var store in stores)
+        {
+            var page = store.Address & ~(ulong)(pageBytes - 1);
+            if (page != lastPage)
+            {
+                lastPage = page;
+                if (!pages.TryGetValue(page, out list!))
+                    pages.Add(page, list = []);
+            }
+
+            list.Add(store);
+        }
+
+        var bytes = new byte[pageBytes];
+        var written = new bool[pageBytes];
+        foreach (var (page, pageStores) in pages)
+        {
+            if (!_backing.IsBackedRange(page, pageBytes))
+                continue;
+
+            using var claim = ReserveGpuWrite(page, pageBytes);
+            var buffer = HasGpuDirtyPages(page, pageBytes) ? FindOwner(page, pageBytes) : null;
+            if (!_backing.TryReadBacking(page, bytes))
+                continue;
+
+            if (buffer is null && !_tracker.HasCpuDirtyPages(page, pageBytes) && FindOwner(page, pageBytes) is not null)
+            {
+                _storeDiff.Track(page, pageBytes);
+                _storeDiff.KeepBeforeStore(page, _backing);
+            }
+
+            Array.Clear(written);
+            foreach (var store in pageStores)
+            {
+                var offset = (int)(store.Address - page);
+                for (var index = 0; index < sizeof(uint) && offset + index < pageBytes; index++)
+                {
+                    var mask = (byte)(store.Mask >> (8 * index));
+                    if (mask == 0)
+                        continue;
+                    bytes[offset + index] = (byte)(bytes[offset + index] & ~mask | (byte)(store.Value >> (8 * index)) & mask);
+                    written[offset + index] = true;
+                }
+            }
+
+            // The stores ran before the page had a buffer, so what the GPU wrote through one is newer.
+            if (buffer is not null)
+            {
+                foreach (var owned in _gpuModifiedRanges.GetOverlappingRanges(page, pageBytes))
+                    Array.Clear(written, (int)(owned.Address - page), (int)owned.Size);
+            }
+
+            for (var start = 0; start < pageBytes; start++)
+            {
+                if (!written[start])
+                    continue;
+                var end = start + 1;
+                while (end < pageBytes && written[end])
+                    end++;
+                var address = page + (ulong)start;
+                var run = bytes.AsSpan(start, end - start);
+                _backing.TryWriteBacking(address, run);
+                HostWrites.Note(address, (ulong)run.Length);
+                BumpGpuModifiedVersion(address, (ulong)run.Length);
+                if (buffer is not null)
+                {
+                    WriteDataBuffer(buffer, address, run);
+                    _storeDiff.NoteDownloaded(address, run);
+                }
+
+                start = end;
+            }
+
+            // Leaves a GPU-dirty page as it is.
+            IndirectArgumentWrites.Invalidate(page, pageBytes);
+            _tracker.MarkLandedCpuWrite(page, pageBytes);
+            ImageCache?.InvalidateMemoryCopiesFromDeviceWrite(page, pageBytes);
+        }
+    }
+
     // A reported page the CPU keeps (not accepted above) whose uploads are diffed: read it back, so its shader bytes reach guest
     // memory and the shadow (StoreDiffUploads.TryMergeShaderBytes). The shadow holds what the last recorded upload brings, but
     // the read sees submitted work only: with that upload still to be submitted, the bytes it replaces would pass for a shader's
@@ -1957,6 +2047,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         buffer.GpuWrites != mark.Writes && buffer.LastGpuWriteTickIn(buffer.Offset(guestAddress), size) >= mark.Tick;
 
     public void ProcessFaultBuffer() => _faults.ProcessFaultBuffer();
+    internal ulong KeptStoreOffset => _faults.KeptStoreOffset;
 
     // Differential uploads of reported pages (see StoreDiffUploads).
     public long ShadowPages => _storeDiff.ShadowPages;

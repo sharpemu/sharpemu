@@ -1321,13 +1321,13 @@ public static partial class Gen5SpirvTranslator
         {
             var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, And64(address64, ULong(DeviceAddressMask)),
                 ULong(DeviceAddressPageBits)));
-            EmitPageMark(page, _deviceAddressWrittenPage, _faultBuffer, () =>
-            {
-                // Both bitmaps have the same size; the last 32 words are the trace records.
-                var length = _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0);
-                return ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, length, UInt(32)), UInt(1));
-            });
+            EmitPageMark(page, _deviceAddressWrittenPage, _faultBuffer, FaultBitmapWords);
         }
+
+        // The words of the fault bitmap, and of the write bitmap after it: one bit per page of the page table.
+        private uint FaultBitmapWords() => _request.DeviceAddressPageCount is uint count
+            ? UInt((count + 31) / 32)
+            : ShiftRightLogical(IAdd(_module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0), UInt(31)), UInt(5));
 
         // Sets the bits of the guest blocks a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
         private void EmitStoredPageMarks(string opcode, int slot, uint byteAddress)
@@ -1489,7 +1489,7 @@ public static partial class Gen5SpirvTranslator
             {
                 _module.AddStatement(SpirvOp.Store, DeviceWordPointer(pointer), value, 2u, 4u);
                 MarkDeviceAddressWrite(address64);
-            });
+            }, () => EmitConditional(allowed, () => KeepMissingStore(address64, value, UInt(uint.MaxValue))));
         }
 
         private void StoreDeviceMaskedWord(uint address64, uint value, uint mask, uint allowed)
@@ -1507,7 +1507,7 @@ public static partial class Gen5SpirvTranslator
                         () => _module.AddStatement(SpirvOp.Store, wordPointer, value, 2u, 4u),
                         () => EmitMaskedWordExchange(wordPointer, value, mask));
                     MarkDeviceAddressWrite(address64);
-                });
+                }, () => KeepMissingStore(address64, value, mask));
             });
         }
 

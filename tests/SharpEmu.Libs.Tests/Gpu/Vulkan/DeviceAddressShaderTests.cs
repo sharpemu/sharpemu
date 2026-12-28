@@ -842,6 +842,31 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(MissingPage_RecordsAFaultAndReadsZero));
     }
 
+    // The page of a store gets its buffer only after the dispatch, so the store itself is kept for it.
+    [Theory]
+    [InlineData("GlobalStoreDword", 8, 0x12345678u, 8u, 0x12345678u, uint.MaxValue)]
+    [InlineData("GlobalStoreByte", 9, 0x12345678u, 8u, 0x00007800u, 0x0000FF00u)]
+    public void MissingPage_KeepsTheStore(string opcode, int offset, uint value, uint wordOffset, uint word, uint mask)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true))
+        {
+            return;
+        }
+
+        var run = new Run(vulkan, Program(
+            MoveVector(0, OffsetRegister, 0),
+            MoveVector(8, 1, value),
+            GlobalMemory(16, opcode, AddressLow, OffsetRegister, 1, 1, offset),
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 1),
+            EndProgram(32)));
+        run.Dispatch(GuestBase, writtenRange: (GuestBase, PageSize));
+        var address = GuestBase + wordOffset;
+        Assert.Equal([1u, 0u, 0u, 0u, (uint)address, (uint)(address >> 32), word, mask], run.KeptStores(1));
+        Assert.False(run.PageWritten(GuestBase));
+        run.Finish(output, nameof(MissingPage_KeepsTheStore));
+    }
+
     [Fact]
     public void MissingPagesSharingOneBitmapWord_AllRecordFaults()
     {
@@ -1386,8 +1411,8 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             _harness = new ImageTestHarness(vulkan);
             _runner = new LayoutComputeRunner(_harness, Request, shader.Spirv);
             _result = _runner.CreateBuffer(ResultBytes);
-            // As BdaFaultProcessor lays it out: the fault bitmap, a write bitmap of the same size, then 32 words of trace records.
-            _fault = _runner.CreateBuffer(2 * BitmapBytes(tableEntries) + 128);
+            // As BdaFaultProcessor lays it out: the fault bitmap, a write bitmap of the same size, the kept stores, then 32 words of trace records.
+            _fault = _runner.CreateBuffer(2 * BitmapBytes(tableEntries) + KeptStoreListBytes + 128);
             _tableEntries = tableEntries;
             _callArguments = Gen5ShaderCallLinker.CallEntryArguments(program);
             _callTargets = Gen5ShaderCallLinker.CallTargets(program);
@@ -1451,9 +1476,15 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             return ReadWord(_runner.ReadBack(_fault, 0, _fault.Size), (int)(pageIndex / 32) * 4);
         }
 
+        private const ulong KeptStoreListBytes = 16 + 16 * 64;
+
         private static ulong BitmapBytes(ulong tableEntries) => (tableEntries + 31) / 32 * 4;
 
-        // The fault bitmap and the trace records; the write bitmap between them is PageWritten's.
+        // The header and the first count entries of the kept stores, after the two bitmaps.
+        public uint[] KeptStores(int count) => System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(
+            _runner.ReadBack(_fault, 2 * BitmapBytes(_tableEntries), (ulong)(16 + 16 * count))).ToArray();
+
+        // The fault bitmap and the trace records; the write bitmap and the kept stores between them have their own readers.
         public uint[] FaultWords()
         {
             var bytes = _runner.ReadBack(_fault, 0, _fault.Size);
@@ -1461,7 +1492,7 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             var words = new List<uint>();
             for (var offset = 0; offset < bytes.Length; offset += 4)
             {
-                if (offset < bitmapBytes || offset >= 2 * bitmapBytes) words.Add(ReadWord(bytes, offset));
+                if (offset < bitmapBytes || offset >= 2 * bitmapBytes + (int)KeptStoreListBytes) words.Add(ReadWord(bytes, offset));
             }
 
             return words.ToArray();

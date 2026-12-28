@@ -164,7 +164,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
             var marks = Harness.Cache.FaultBuffer;
             var page = Address + offset >> GuestBufferCache.CachingPageBits;
             Harness.StoreUnnoticed(Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: false).Buffer, offset, value);
-            marks.Fill((marks.Size - 128) / 2 + page / 32 * 4, 4, 1u << (int)(page % 32));
+            marks.Fill(GuestBufferCache.CachingPageCount / 8 + page / 32 * 4, 4, 1u << (int)(page % 32));
             Expect(offset, value);
         });
 
@@ -381,7 +381,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         {
             var marks = cache.FaultBuffer;
             var elsewhere = heap.Address + (4ul << 30) >> GuestBufferCache.CachingPageBits;
-            marks.Fill((marks.Size - 128) / 2 + elsewhere / 32 * 4, 0x900, uint.MaxValue);
+            marks.Fill(GuestBufferCache.CachingPageCount / 8 + elsewhere / 32 * 4, 0x900, uint.MaxValue);
             cache.NoteDeviceAddressWriter();
             cache.ProcessPendingFaultBuffer();
             var full = scheduler.CurrentTick;
