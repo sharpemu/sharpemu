@@ -335,8 +335,9 @@ public sealed partial class GuestImageCache
     }
 
     // The newest GPU-written other size of this surface that the GPU wrote after the image, when its shared rectangle can
-    // be copied. Sizes share their start address, so only the images over the first byte are candidates.
-    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier)
+    // be copied. Sizes share their start address, so only the images over the first byte are candidates. With refreshed, the
+    // one an image would take that no longer waits for its refresh.
+    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier, bool refreshed = false)
     {
         var image = _slots[imageIdentifier];
         if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) ||
@@ -368,7 +369,7 @@ public sealed partial class GuestImageCache
         var source = _slots[newest];
         // Newer guest bytes reach the image through its own refresh; copying the sibling
         // would paint stale GPU contents over them.
-        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || image.IsBufferModified ||
+        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || (image.IsBufferModified && !refreshed) ||
             Math.Min(source.Description.Extent.Width, image.Description.Extent.Width) == 0 ||
             Math.Min(source.Description.Extent.Height, image.Description.Extent.Height) == 0)
         {

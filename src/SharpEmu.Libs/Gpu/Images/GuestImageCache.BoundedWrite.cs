@@ -105,6 +105,8 @@ public sealed unsafe partial class GuestImageCache
 
     // The images inside a fill whose buffer already holds it: each is cleared to what its next refresh would untile from there.
     // An image whose format cannot say the value exactly keeps that refresh. Metadata is applied after a refresh, so it does not matter here.
+    // So does one with a larger size of its surface that was drawn after it: only the wait for the refresh keeps a texture use from copying
+    // that older drawing over the fill.
     public int ClearImagesUnderFill(ulong address, ulong size, ReadOnlySpan<uint> fill)
     {
         if (SubmissionScheduler.ReadOnlyThread)
@@ -129,7 +131,8 @@ public sealed unsafe partial class GuestImageCache
             if (range.Address < address || range.Address + range.Size > address + size || (range.Address - address) % period != 0 ||
                 !image.IsBufferModified || image.IsGpuModified || image.IsCpuDirty || image.DepthOwner.IsValid || !image.Backing.Exists ||
                 description.IsDepth || description.Samples != 1 || image.Backing.Samples != 1 ||
-                description.Metadata.Compression != DisplayCompression.Uncompressed || !TryDecodeFill(description, fill, out var color))
+                description.Metadata.Compression != DisplayCompression.Uncompressed || !TryDecodeFill(description, fill, out var color) ||
+                FindNewerResizedSibling(imageIdentifier, refreshed: true).IsValid)
             {
                 continue;
             }

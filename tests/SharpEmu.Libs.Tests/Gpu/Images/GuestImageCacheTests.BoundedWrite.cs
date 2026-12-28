@@ -116,6 +116,45 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A title with a dynamic resolution draws a larger size of a surface, then clears the smaller one by a fill of its memory and samples it.
+    // The larger one was drawn after the last use of the smaller, but before the fill.
+    [Fact]
+    public unsafe void AFillOfOneSizeOfASurfaceIsNotHiddenByALargerSizeDrawnBeforeIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(4 * RowsBlockBytes, ReadWrite);
+        ImageRequest Size(uint width, uint height)
+        {
+            var request = LinearRequest(address, (ulong)width * height, Format.R8Unorm, GuestPixelFormat.Bits8UNorm, GuestImageType.Color2D, new Extent3D(width, height, 1), 1, 1, 1);
+            request.Description.TileMode = GuestTileMode.RenderTarget;
+            return request;
+        }
+
+        var small = AsColorTarget(Size(256, 512));
+        var smallId = harness.Acquire(ref small);
+        var large = AsColorTarget(Size(512, 512));
+        var largeId = harness.Acquire(ref large);
+        Assert.NotEqual(smallId, largeId);
+        harness.Worker.Run(() =>
+        {
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            var image = harness.Image(largeId);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearColorValue(0.5f);
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+            harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        harness.MarkGpuWritten(largeId);
+
+        harness.Worker.Run(() => harness.Cache.FillBuffer(address, 2 * RowsBlockBytes, 0, isGds: false));
+        var texture = Size(256, 512);
+        Assert.Equal(smallId, harness.Acquire(ref texture));
+
+        Assert.All(harness.ReadImageBytes(harness.Image(smallId)), texel => Assert.Equal(0, texel));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void AVerifiedBoundedWriteThatWritesItsWholeRangeAndNothingElsePasses()
     {
