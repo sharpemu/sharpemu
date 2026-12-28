@@ -918,9 +918,23 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (_readBack.PublishedContains(address, size)) return;
         using var gate = _reportGate.EnterScope();
+        AddReadBack(address, size);
+        _readBack.PublishChanges();
+    }
+
+    // The ranges one readback brought in, published together.
+    private void NoteReadBack(List<GuestSpan> ranges)
+    {
+        using var gate = _reportGate.EnterScope();
+        foreach (var range in ranges)
+            if (!_readBack.Contains(range.Address, range.Size)) AddReadBack(range.Address, range.Size);
+        _readBack.PublishChanges();
+    }
+
+    private void AddReadBack(ulong address, ulong size)
+    {
         _readBack.Add(address, size);
         _storeDiff.VisitTracked(address, size, _forgetStoredPage ??= page => _readBack.Remove(page, StoreDiffUploads.PageBytes));
-        _readBack.PublishChanges();
     }
 
     private void ForgetReadBack(ulong address, ulong size)
@@ -1549,36 +1563,22 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // and only a page the range shares at either end can still hold another GPU-modified range.
     private void ClearGpuDirtyPagesOfRemovedRange(ulong guestAddress, ulong size)
     {
+        if (UnmodifiedPages(guestAddress, size) is { Size: not 0 } pages)
+        {
+            _tracker.ClearGpuDirtyPages(pages.Address, pages.Size);
+        }
+    }
+
+    // The pages of a removed range without the first and last one if other bytes there are still GPU-modified.
+    private GuestSpan UnmodifiedPages(ulong guestAddress, ulong size)
+    {
         const ulong pageBytes = TrackerLayout.PageBytes;
         var end = guestAddress + size;
         var firstPage = guestAddress & ~(pageBytes - 1);
         var lastPage = (end - 1) & ~(pageBytes - 1);
-        var startPartial = guestAddress != firstPage;
-        var endPartial = end != lastPage + pageBytes;
-        var innerBegin = startPartial ? firstPage + pageBytes : firstPage;
-        var innerEnd = endPartial ? lastPage : end;
-        if (innerBegin < innerEnd)
-        {
-            _tracker.ClearGpuDirtyPages(innerBegin, innerEnd - innerBegin);
-        }
-
-        if (startPartial)
-        {
-            ClearGpuDirtyPageIfUnmodified(firstPage);
-        }
-
-        if (endPartial && (lastPage != firstPage || !startPartial))
-        {
-            ClearGpuDirtyPageIfUnmodified(lastPage);
-        }
-    }
-
-    private void ClearGpuDirtyPageIfUnmodified(ulong page)
-    {
-        if (!_gpuModifiedRanges.Overlaps(page, TrackerLayout.PageBytes))
-        {
-            _tracker.ClearGpuDirtyPages(page, TrackerLayout.PageBytes);
-        }
+        var begin = guestAddress != firstPage && _gpuModifiedRanges.Overlaps(firstPage, pageBytes) ? firstPage + pageBytes : firstPage;
+        var finish = end != lastPage + pageBytes && _gpuModifiedRanges.Overlaps(lastPage, pageBytes) ? lastPage : lastPage + pageBytes;
+        return begin < finish ? new GuestSpan(begin, finish - begin) : default;
     }
 
     // Surface state the GPU writes as it renders (the HTile words of a depth target): a GPU write of the range, not a guest
@@ -4037,6 +4037,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         PromotionsBudgetFull.Increment();
     }
 
+    private readonly List<GuestSpan> _landedPages = [];
+
     private bool CompleteReadMemoryOnGpu(PendingDownload pending, bool consumed)
     {
         using var readbackScope = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.BufferReadback);
@@ -4084,12 +4086,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             foreach (var span in landed) NoteWrittenBehindStores(span.Address, span.Size, pending.Ticket.WaitTick);
 
+            _landedPages.Clear();
             foreach (var span in landed)
             {
                 BumpGpuModifiedVersion(span.Address, span.Size);
-                ClearGpuDirtyPagesOfRemovedRange(span.Address, span.Size);
-                NoteReadBack(span.Address, span.Size);
+                if (UnmodifiedPages(span.Address, span.Size) is { Size: not 0 } pages) _landedPages.Add(pages);
             }
+
+            _tracker.ClearGpuDirtyPages(_landedPages);
+            NoteReadBack(landed);
 
             var stale = copies.Count - published;
             if (pending.Eager)

@@ -350,6 +350,12 @@ public sealed class TrackedRegion
         }
     }
 
+    public void ClearGpuDirty(in PageMask pages)
+    {
+        _gpuDirty &= ~pages;
+        Open(pages & ~_readable);
+    }
+
     // The GPU wants the pages no more and has not changed them. It often takes them again before anybody looks at them, so they stay closed until
     // OpenForReads or a store of the CPU.
     public void GiveBack(ulong address, ulong size)

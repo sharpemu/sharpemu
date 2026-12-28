@@ -430,6 +430,37 @@ public sealed partial class GuestPageTracker
 
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
 
+    // The same for several ranges: each block takes its lock and changes its protection once per run of ranges in it.
+    public void ClearGpuDirtyPages(List<GuestSpan> ranges)
+    {
+        RejectUploadCallbackReentry();
+        TrackedRegion? open = null;
+        var pages = new PageMask();
+        foreach (var range in ranges)
+        {
+            VisitRegions(range.Address, range.Size, create: false, (region, offset, bytes) =>
+            {
+                if (!ReferenceEquals(region, open))
+                {
+                    Clear();
+                    open = region;
+                }
+
+                pages.SetRange((int)(offset / PageBytes), (int)((offset + bytes + PageBytes - 1) / PageBytes));
+                return false;
+            });
+        }
+
+        Clear();
+
+        void Clear()
+        {
+            if (open is null) return;
+            using (open.Lock.Hold()) open.ClearGpuDirty(in pages);
+            pages = default;
+        }
+    }
+
     // As ClearGpuDirtyPages, but the host opens a page only for a store or in OpenForReads.
     public void GiveBackGpuPages(ulong vaddr, ulong size)
     {
