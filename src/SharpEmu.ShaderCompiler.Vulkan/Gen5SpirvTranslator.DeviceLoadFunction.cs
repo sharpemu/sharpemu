@@ -160,9 +160,8 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_voidType, _ulongType, _uintType, _uintType);
-            _module.BeginFunction(_voidType, functionType, dontInline, _keepMissingStoreFunction);
+            _module.BeginFunction(_voidType, functionType, HelperFunctionControl, _keepMissingStoreFunction);
             _module.AddName(_keepMissingStoreFunction, "keepMissingStore");
             var address = _module.AddFunctionParameter(_ulongType);
             var value = _module.AddFunctionParameter(_uintType);
