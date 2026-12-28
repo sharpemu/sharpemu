@@ -386,7 +386,8 @@ public sealed partial class GpuCommandInterpreter
             if (settled == executeCount) return payloadDwords + executeCount;
 
             // Another queue may meet the wait while the predicate is on its way. Lists of compute queues stay in order without a pause.
-            if (waits && !IsComputeQueue &&
+            // At shutdown the thread that has to land the predicate drains the queues itself.
+            if (waits && !IsComputeQueue && Queues?.IsStopping != true &&
                 (paused.Predicate ?? _host.BeginGuestReadback(address, sizeof(uint))) is { IsCompleted: false } predicate)
             {
                 _conditionalBlock = new ConditionalBlock(SubmitId, packet.PacketAddress, settled, predicate);

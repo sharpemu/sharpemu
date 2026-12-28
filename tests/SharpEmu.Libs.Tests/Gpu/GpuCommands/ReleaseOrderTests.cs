@@ -163,6 +163,19 @@ public sealed class ReleaseOrderTests
     }
 
     [Fact]
+    public void ShutdownReadsThePredicateInsteadOfPausingForIt()
+    {
+        // The render thread drains the queue then, and the readback needs that thread.
+        var (host, queue) = NewQueue();
+        _ = EnqueueConditionalWait(host, queue, Label);
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+
+        queue.StopAccepting();
+        Assert.Equal(IdleOutcome.Completed, queue.DrainForShutdown(cancelBlockedOnNoProgress: true));
+        Assert.Equal(3u, queue.GetInterpreter(0).InstanceCount);
+    }
+
+    [Fact]
     public void ReleaseLandsWhileAnOlderComputeSubmissionWaitsForIt()
     {
         var (host, queue) = NewQueue();
