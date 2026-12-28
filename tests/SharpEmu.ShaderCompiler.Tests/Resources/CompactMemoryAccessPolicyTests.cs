@@ -296,7 +296,8 @@ public sealed class CompactMemoryAccessPolicyTests
     }
 
     // The dwords of one load share a page lookup in the default lowering too: the first and the last dword's pages, one
-    // missing-page report each, and every dword reads its own word on either page.
+    // missing-page report each, and every dword reads its own word on either page. A lane's load has one more lookup in its
+    // code, for the dwords that lie on one page.
     [Theory]
     [InlineData(InputAddress)]
     [InlineData(InputAddress + 0x3FF8)]
@@ -305,7 +306,7 @@ public sealed class CompactMemoryAccessPolicyTests
         var global = Compile(Program(
             MoveScalar(0x00, 12, unchecked((uint)input)), MoveScalar(0x08, 13, (uint)(input >> 32)), MoveVector(0x10, 0, 0),
             GlobalMemory(0x18, "GlobalLoadDwordx4", 12, 0, 1, 0, dwords: 4), EndProgram(0x20)), compact: false);
-        Assert.Equal(2, Opcodes(global).Count(op => op == SpirvOp.AtomicOr));
+        Assert.Equal(3, Opcodes(global).Count(op => op == SpirvOp.AtomicOr));
         var executor = new SpirvExecutor(global);
         executor.Run(Word, (_, _) => throw new InvalidOperationException("the program stores nothing"));
         for (var dword = 0u; dword < 4; dword++)

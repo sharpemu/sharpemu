@@ -5277,8 +5277,8 @@ public static partial class Gen5SpirvTranslator
 
             if (instruction.Opcode.StartsWith("BufferLoadDword", StringComparison.Ordinal))
             {
-                // The shared compact helpers emit ordinary loads. A GLC access must stay at the guest instruction.
-                if (_compactMemoryAccess && !control.Glc)
+                // The range helpers emit ordinary loads. A GLC access must stay at the guest instruction.
+                if ((_compactMemoryAccess || control.DwordCount > 1 && !_request.TraceDeviceAddressFaults) && !control.Glc)
                 {
                     var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, (int)control.DwordCount);
                     for (uint index = 0; index < control.DwordCount; index++)

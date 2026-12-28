@@ -142,14 +142,16 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         }
     }
 
-    // In the default lowering a formatted read through a run-time V# reads its element's dwords once: the code looks the
-    // element up in the page table twice (its first dword's page and, when the element crosses a page, its last dword's),
-    // not once for each of two dwords of every component (eight).
+    // In the default lowering a read of several dwords through a run-time V#, formatted or raw, reads its element's dwords
+    // once: the code looks up the page of an element that lies on one page and, for one that crosses a page end, its first
+    // and its last dword's, not one page per dword (four, and eight for the two dwords of every formatted component).
     [Theory]
     [InlineData("BufferLoadFormatXy", 2u)]
     [InlineData("BufferLoadFormatD16X", 1u)]
     [InlineData("BufferLoadFormatXyzw", 4u)]
-    public void DefaultLoweringLooksAFormattedElementUpOncePerPage(string opcode, uint dwords)
+    [InlineData("BufferLoadDwordx2", 2u)]
+    [InlineData("BufferLoadDwordx4", 4u)]
+    public void DefaultLoweringLooksAnElementUpOncePerPage(string opcode, uint dwords)
     {
         static Gen5ShaderProgram Read(string? opcode, uint dwords)
         {
@@ -169,7 +171,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
 
         var lookups = PageTableLookups(Compile(Read(opcode, dwords), compact: false).Spirv) -
             PageTableLookups(Compile(Read(null, 0), compact: false).Spirv);
-        Assert.Equal(2, lookups);
+        Assert.Equal(3, lookups);
     }
 
     // OpAccessChain instructions into the page table block.
