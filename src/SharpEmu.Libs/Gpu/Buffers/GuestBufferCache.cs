@@ -928,6 +928,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
             }
 
+            Pipelines.ShaderProgramCache.NoteGpuWait();
             // Only the GPU queue ends a submission. What it is binding now is bound when it gets to this.
             if (tick <= _scheduler.HandedOffTick) _scheduler.Timeline.Wait(tick);
             else if (!_relay.TryRunOnGpuQueue(() => _scheduler.HandOff(tick))) return false;
@@ -3076,6 +3077,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (!isWrite && !_relay.IsGpuQueueThread && TryTakeUnstored(guestAddress, size) &&
             (source != GuestMemoryProfile.ReadbackSource.ShaderResourceRead ||
              LandingRanges(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes, _scheduler.CompletedTick, new GuestSpan(guestAddress, size)).Count == 0)) return true;
+        Pipelines.ShaderProgramCache.NoteGpuWait();
         if (!_relay.IsGpuQueueThread && AsyncReadback is { } readback && GuestReadsAwaitOffQueue)
         {
             var guestFault = !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload;

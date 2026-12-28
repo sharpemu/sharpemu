@@ -990,6 +990,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Diagnostics.CommandThreadTally.NoteRoundTrip(elapsed);
             RoundTripTotals.NoteRead((int)source * 2 + (publication ? 0 : 1), elapsed, address, ReadSite());
+            if (!publication) Gpu.Pipelines.ShaderProgramCache.NoteGpuWait();
         }
 
         // Command memory and polled labels: pages with a pending publication go through the render thread, the

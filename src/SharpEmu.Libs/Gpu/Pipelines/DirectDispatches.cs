@@ -29,7 +29,7 @@ internal sealed partial class ShaderPipelineCache
         ComputeStageRegisters compute, uint x, uint y, uint z, bool indirect)
     {
         if (kept.Kernel is not null) return null;
-        var entry = kept.Entry!;
+        var entry = kept.Entry!.Serving;
         var plan = entry.Plan;
         if (plan.Info.WritesDeviceAddresses && plan.WrittenRangeCount == 0) return null;
         if (!ReferenceEquals(kept.DirectPlan, plan))
@@ -103,7 +103,7 @@ internal sealed partial class ShaderProgramCache
             return null;
 
         var permutation = CurrentPermutation(entry, plan, specialization, cursor);
-        if (permutation is null || !ReferenceEquals(entry.Plan, plan)) return null;
+        if (permutation is null || (entry.ServedByHostWords && !permutation.PipelineReady) || !ReferenceEquals(entry.Plan, plan)) return null;
         var program = permutation.Program;
         if (!indirect && MayFill(program)) return null;
 

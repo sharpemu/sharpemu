@@ -105,6 +105,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
         return true;
     }
 
+    public long GuestFlips { get; set; }
+
     // Told the address of every word in front of its read.
     public Action<ulong>? WordRead { get; set; }
 

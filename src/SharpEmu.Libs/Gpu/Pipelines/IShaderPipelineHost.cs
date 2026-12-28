@@ -108,6 +108,9 @@ internal interface IShaderPipelineHost
 
     bool TableBlocks => false;
 
+    // How many frames the guest has flipped.
+    long GuestFlips => 0;
+
     bool GraphicsSubgroupOperationsEnabled { get; }
 
     // The device supports shaderSharedInt64Atomics, so LDS 64-bit atomics can be
