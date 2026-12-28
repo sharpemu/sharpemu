@@ -1554,28 +1554,6 @@ internal static partial class VulkanVideoPresenter
         {
             if (segment.Count == 0) return;
             var translation = _presenter._translation;
-            if (Volatile.Read(ref _waitingForSequence) != long.MaxValue)
-            {
-                var landed = 0;
-                for (var i = segment.First; i < end; i++)
-                {
-                    var item = slice.Items[i];
-                    if (item.Work is not { } work)
-                    {
-                        RunAttached(item, segment, ref landed);
-                        CompleteItem(item);
-                        continue;
-                    }
-
-                    translation.ReleaseJoined(AgcExports.CommandStreamTranslation.ReleaseSequence(work));
-                    translation.RecycleJoined(work);
-                    CompleteItem(item);
-                    if (RenderPhaseProfile.Enabled)
-                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Joined, 0);
-                }
-                return;
-            }
-
             // When a store lands, the writes in front of it have run and those behind it still count as pending: a read that comes now waits for them
             // instead of laying the store over their bytes.
             if (segment.Attached != 0)
@@ -1591,6 +1569,8 @@ internal static partial class VulkanVideoPresenter
                     }
 
                     translation.ReleaseJoined(release);
+                    // A producer that waits for one of the items in front goes on while this one runs.
+                    if (i != segment.First && Volatile.Read(ref _waitingForSequence) != long.MaxValue) CompleteItem(slice.Items[i - 1]);
                     RunAttached(slice.Items[i], segment, ref landed);
                 }
             }

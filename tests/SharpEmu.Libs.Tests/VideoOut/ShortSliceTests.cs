@@ -381,10 +381,12 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         });
     }
 
+    // Whether or not the command thread waits for the group, its records go back to their pool behind the join.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores(bool held)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores(bool held, bool waits)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var fatal = new FatalScope();
@@ -420,7 +422,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 Assert.Equal(1, presenter.Harness.Read(label, 1)[0]);
                 Assert.True(translation.PendingWrites!.Released < 3);
             });
-            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 3 })!);
+            var first = new ResolvedDraw { Sequence = 3 };
+            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, first)!);
             cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             // This store lands with the group: the writes in front of it are released then, those behind it are still pending.
             if (held)
@@ -435,6 +438,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.InSlice(() =>
             {
                 Assert.Equal(3, presenter.Harness.Read(label + 8, 1)[0]);
+                if (enabled) Assert.Equal(3, first.Sequence);
                 released = translation.PendingWrites!.Released;
             });
             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 7 })!);
@@ -453,6 +457,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 Assert.Equal(0, presenter.Harness.Read(label, 1)[0]);
             }
             else Assert.Empty(slices);
+            if (waits) cutter.WaitThrough(long.MaxValue - 1);
             Assert.Equal(9, cutter.Run());
             Assert.Equal(enabled ? 0 : 3, inline);
             Assert.Equal(2, presenter.Harness.Read(label, 1)[0]);
