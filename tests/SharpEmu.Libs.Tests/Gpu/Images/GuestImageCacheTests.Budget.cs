@@ -208,12 +208,17 @@ public sealed partial class GuestImageCacheTests
         var worker = idleRequest;
         Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
 
+        // The budget counts its bytes as on their way until the GPU has copied the contents.
+        var pending = typeof(GuestImageCache).GetField("_pendingBudgetBytes", BindingFlags.NonPublic | BindingFlags.Instance)!;
         harness.Worker.Run(() =>
         {
+            var bytes = (long)image.Backing.AllocationSize;
             harness.Images.ResetRecency([idle, clean], 100);
             harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 100);
+            Assert.Equal(bytes, (long)pending.GetValue(harness.Images)!);
         });
         harness.Finish();
+        Assert.Equal(0L, (long)pending.GetValue(harness.Images)!);
         Assert.True(image.Backing.InSystemMemory);
         Assert.False(harness.Image(used).Backing.InSystemMemory);
         Assert.False(harness.Image(clean).Backing.InSystemMemory);

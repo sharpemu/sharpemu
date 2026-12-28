@@ -279,7 +279,13 @@ public sealed partial class GuestImageCache
         image.ExchangeBacking(replacement);
         image.MovedOutIdle = true;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-        RetireAfterCurrentTick(replacement);
+        // A sample of the budget counts them as on their way until the GPU is done with them (ShouldScanImages).
+        Interlocked.Add(ref _pendingBudgetBytes, (long)size);
+        _scheduler.QueueCompletionAction(() =>
+        {
+            replacement.Dispose();
+            Interlocked.Add(ref _pendingBudgetBytes, -(long)size);
+        });
         return size;
     }
 

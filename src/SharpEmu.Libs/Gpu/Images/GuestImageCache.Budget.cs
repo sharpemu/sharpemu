@@ -38,6 +38,8 @@ public sealed partial class GuestImageCache
             _hasBudget = budget != 0;
             var target = BudgetReclaimTarget(budget, usage, ref _nearBudget);
             var heap = _device.LocalBudgetHeap;
+            // Without a shortage no more unused targets move out.
+            _idleTargetShortfall = 0;
             if (target > 0)
             {
                 // Completions may already cover the shortage. Recheck the driver on the next sample.
