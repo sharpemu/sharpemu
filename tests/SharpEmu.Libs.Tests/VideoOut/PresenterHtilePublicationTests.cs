@@ -237,6 +237,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
     public void ARead_AfterTheWrittenDepthMovedToAColorImage_PublishesWordsFromTheDepth(bool boundAgain, Format format)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan);
         var (address, htile) = Prepare(presenter, out var depth);
         presenter.Run(() =>
@@ -271,6 +272,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
     public void ARead_WhileAColorImageHoldsTheDepth_LeavesStencilWordsStale()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan);
         var (address, htile) = Prepare(presenter, out var depth);
         depth.Description.PixelFormat = Format.D32SfloatS8Uint;
@@ -299,6 +301,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
     public void AClear_OfTheHtileWhileAColorImageHoldsTheDepth_ReachesTheNextDepthBind()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan);
         var (address, htile) = Prepare(presenter, out var depth);
         presenter.Run(() =>
@@ -321,6 +324,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
     public void TheHtileOfAMovedDepth_IsForgottenWithTheImageThatHoldsIt()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan);
         var (address, htile) = Prepare(presenter, out var depth);
         presenter.Run(() =>

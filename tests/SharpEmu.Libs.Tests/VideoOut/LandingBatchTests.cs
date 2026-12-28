@@ -30,6 +30,7 @@ public sealed class LandingBatchTests(HeadlessVulkanFixture fixture) : IClassFix
     private void Run(Action<PresenterUnderTest, ulong> test)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
         presenter.SetField("_supportsPreciseOcclusion", true);
         var harness = presenter.Harness;

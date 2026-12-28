@@ -4,6 +4,7 @@
 using System.Reflection;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -133,6 +134,7 @@ public sealed partial class GuestImageCacheTests
     public void BudgetRetirementCoversAShortageOfManySmallTextures()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var harness = new CacheHarness(_vulkan);
         const int count = 40;
         var address = harness.MapBacked(count * 0x4000, ReadWrite);
@@ -159,6 +161,7 @@ public sealed partial class GuestImageCacheTests
     public void AParkedImageIsReleasedAfterASecondNearTheBudget()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var harness = new CacheHarness(_vulkan);
         const uint width = 128;
         var address = harness.MapBacked(0x20000, ReadWrite);
@@ -189,6 +192,7 @@ public sealed partial class GuestImageCacheTests
     public void AnUnusedTargetMovesToSystemMemoryAndReturnsOnItsNextUse()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
         var idleRequest = AsColorTarget(Color32(address));

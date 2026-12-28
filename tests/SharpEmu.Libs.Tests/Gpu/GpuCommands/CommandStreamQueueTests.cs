@@ -336,9 +336,8 @@ public sealed class CommandStreamQueueTests
         Enqueue(host, queue, Graphics + 0x100, 2, CreateInstanceCountPacket(1));
         EnqueueCompute(host, queue, 0x33, Compute, 3, CreateInstanceCountPacket(1));
 
-        while (queue.ProcessOne() != SliceResult.NoWork)
-        {
-        }
+        var slices = 0;
+        while (queue.ProcessOne() != SliceResult.NoWork) Assert.True(++slices < 16, "the queue did not settle");
 
         var order = host.Calls.Where(call => call.StartsWith("begin", StringComparison.Ordinal)).Select(call => call.Split(' ')[^1]);
         Assert.Equal(["1", "2", "3"], order);
