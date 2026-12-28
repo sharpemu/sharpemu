@@ -381,13 +381,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var held = _lock.Hold();
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
+            var planes = FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false);
+            var plane = SelectStencilPlane(planes, request);
+            if (plane.IsValid)
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    TouchImage(_slots[candidate]);
-                    return candidate;
-                }
+                TouchImage(_slots[plane]);
+                return plane;
             }
         }
 
@@ -764,21 +763,48 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
-    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    // A resolution change can leave several depth images sharing the stencil base. Prefer the
+    // requested layout, then the most recent GPU write. Smaller views can still use a larger attachment.
+    private ResourceSlotIdentifier SelectStencilPlane(ImageQueryResults candidates, in ImageRequest request)
+    {
+        var best = ResourceSlotIdentifier.Invalid;
+        var bestExact = false;
+        var bestWrite = -1L;
+        for (var index = 0; index < candidates.Count; index++)
+        {
+            var candidate = candidates[index];
+            if (StencilSourceFor(candidate, request) is not { } source) continue;
+
+            var exact = SameExtent(source.Backing.Extent, request.Description.Extent);
+            if (bestExact && !exact) continue;
+            if (exact == bestExact && source.GpuWriteSequence <= bestWrite) continue;
+
+            best = candidate;
+            bestExact = exact;
+            bestWrite = source.GpuWriteSequence;
+        }
+
+        return best;
+    }
+
+    private CachedImage? StencilSourceFor(ResourceSlotIdentifier candidate, in ImageRequest request)
     {
         ref readonly var wanted = ref request.Description;
-        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
-            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
-            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+        if (_slots.TryGet(candidate) is not { } record ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size)
         {
-            return false;
+            return null;
         }
+
+        if (!record.DepthOwner.IsValid || _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+            return null;
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
-            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height
+            ? depth : null;
     }
 
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the

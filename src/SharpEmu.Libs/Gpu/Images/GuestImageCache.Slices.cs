@@ -161,14 +161,9 @@ public sealed partial class GuestImageCache
         // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
-            {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
-            }
+            var planes = CollectImagesInRange(request.Description.Data.Address, 1);
+            result = SelectStencilPlane(planes, request);
+            if (result.IsValid) return true;
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
