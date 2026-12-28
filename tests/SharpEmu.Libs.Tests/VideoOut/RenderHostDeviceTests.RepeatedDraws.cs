@@ -186,6 +186,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         // How often a persistent buffer was asked for by its range.
         public long Obtained => (long)typeof(GuestBufferCache).GetField("_obtainMemoClock", PresenterUnderTest.InstanceMembers)!.GetValue(Harness.Cache)!;
 
+        // Whether the render thread has looked for the buffer of this descriptor by itself.
+        public bool Resolved(uint[] descriptor)
+        {
+            var table = new ReadOnlySpan<uint>((uint*)System.Reflection.Pointer.Unbox(PresenterUnderTest.PresenterType.GetProperty("DirectBufferTable", PresenterUnderTest.InstanceMembers)!.GetValue(Presenter.Instance)!), 16 << 16);
+            for (var entry = 0; entry < table.Length; entry += 16)
+                if (table.Slice(entry, 4).SequenceEqual(descriptor)) return true;
+            return false;
+        }
+
         // The draws recorded apart from their pass, as one strand and not in a slice behind other work, and then run in it. Returns the pieces of the strand.
         public int RecordStrand(params int[] indices) => RecordStrand(indices, static () => { }, indices.Length);
 
@@ -854,6 +863,41 @@ public sealed unsafe partial class RenderHostDeviceTests
         draws.Write(page + (count - 1) * sizeof(uint), 0u);
         draws.Submit(() => draws.RecordTogether(others[0], others[^1] + 1));
         Assert.Equal((0u, 0u), draws.Halves(target));
+    }
+
+    // The ranges that the draws of a strand name in one page hold together. They are looked up one by one when the page was written behind the worker, or
+    // when another buffer holds it by then.
+    [Theory]
+    [InlineData("nothing")]
+    [InlineData("store")]
+    [InlineData("other buffer")]
+    public void AStrandLooksOnceAtThePageOfItsRanges(string between)
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || vulkan is not { SupportsDynamicRendering: true, SupportsSecondaryScopes: true }) return;
+        using var draws = new RepeatedDraws(vulkan, true, ExportRed(0));
+        const int count = DirectStrand.MinimumDraws;
+        const uint bufferBytes = 0x4000;
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        // The page tables of the images count by the megabyte.
+        for (var gap = 0; gap < 32; gap++) draws.Map();
+        var page = draws.Map([.. Enumerable.Repeat(0x3F800000u, count + 1)]);
+        uint[] Dword(int index) => [(uint)page + (uint)index * sizeof(uint), (uint)(page >> 32), 4, 0];
+        void Obtain(uint bytes) => draws.Harness.Cache.ObtainBuffer(page, bytes, isWritten: false, allowStream: false);
+        var first = draws.Add(Banks(target), Dword(0));
+        draws.Submit(() => Obtain(bufferBytes));
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => draws.Record(first));
+        Assert.Equal((Red, Red), draws.Halves(target));
+
+        int[] others = [.. Enumerable.Range(1, count).Select(index => draws.Again(first, Dword(index)))];
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand(others, () =>
+        {
+            if (between == "nothing") return;
+            draws.Write(page + count * sizeof(uint), 0u);
+            if (between == "other buffer") Obtain(4 * bufferBytes);
+        }, count)));
+        Assert.Equal(between == "nothing" ? (Red, Red) : (0u, 0u), draws.Halves(target));
+        Assert.Equal(between != "nothing", draws.Resolved(Dword(count)));
     }
 
     // User data that does not fit into the push constants lies in a buffer. Each draw of a strand binds its own.

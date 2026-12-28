@@ -1664,12 +1664,31 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool TryWriteDirectBuffer(DirectBuffer* entry, int slot, GpuBuffer buffer, ulong offset, ulong size, out Vector128<uint> record)
         {
             _directViews[slot] = DirectViewOf(buffer, offset, size);
+            entry->Record = record = DirectRecordOf(buffer, offset, size, out var bytes);
+            return bytes >> 2 <= uint.MaxValue || MissDirect(DirectMiss.Footprint);
+        }
+
+        private static Vector128<uint> DirectRecordOf(GpuBuffer buffer, ulong offset, ulong size, out ulong bytes)
+        {
             var exact = buffer.DeviceAddress + offset;
             var bias = (uint)(exact % sizeof(uint));
-            var bytes = StorageBufferViewRange(size + bias, buffer.RangeEndOffset - offset + bias, ulong.MaxValue);
+            bytes = StorageBufferViewRange(size + bias, buffer.RangeEndOffset - offset + bias, ulong.MaxValue);
             exact -= bias;
-            entry->Record = record = Vector128.Create((uint)exact, (uint)(exact >> 32), (uint)(bytes >> 2), bias);
-            return bytes >> 2 <= uint.MaxValue || MissDirect(DirectMiss.Footprint);
+            return Vector128.Create((uint)exact, (uint)(exact >> 32), (uint)(bytes >> 2), bias);
+        }
+
+        private Vector128<uint> NullDirectRecord() => Vector128.Create((uint)NullBufferAddress, (uint)(NullBufferAddress >> 32), 0u, 0u);
+
+        // The memory a buffer descriptor names, of no bytes for one that reads zero; false when its size overflows.
+        private static bool TryFindDirectRange(uint* words, out ulong address, out ulong size)
+        {
+            var descriptor = BufferDescriptorWords.From(new ReadOnlySpan<uint>(words, 4));
+            address = descriptor.Address;
+            size = 0;
+            if (words[3] >> 30 != 0 || address == 0) return true;
+            if (descriptor.Footprint() is not { } footprint) return false;
+            size = footprint;
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1695,17 +1714,9 @@ internal static unsafe partial class VulkanVideoPresenter
             entry->Epoch = 0;
             entry->Held = 0;
             entry->Key = key;
-            record = Vector128.Create((uint)NullBufferAddress, (uint)(NullBufferAddress >> 32), 0u, 0u);
-            var descriptor = BufferDescriptorWords.From(new ReadOnlySpan<uint>(words, 4));
-            var absent = words[3] >> 30 != 0 || descriptor.Address == 0;
-            ulong requested = 0;
-            if (!absent)
-            {
-                if (descriptor.Footprint() is not { } footprint) return MissDirect(DirectMiss.Footprint);
-                requested = footprint;
-            }
-
-            if (requested == 0)
+            record = NullDirectRecord();
+            if (!TryFindDirectRange(words, out var address, out var size)) return MissDirect(DirectMiss.Footprint);
+            if (size == 0)
             {
                 _directViews[slot] = new DirectView(NullStorageBuffer(), 0);
                 entry->Record = record;
@@ -1715,8 +1726,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
-            var address = descriptor.Address;
-            var size = requested;
             if (TryFindInGranule(address, size, out var around))
             {
                 if (!TryWriteDirectBuffer(entry, slot, around, around.Offset(address), size, out record)) return false;

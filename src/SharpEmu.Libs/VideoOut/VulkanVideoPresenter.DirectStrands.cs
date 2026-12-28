@@ -63,9 +63,20 @@ internal static unsafe partial class VulkanVideoPresenter
         public Vector128<uint> Record;
         public int Slot;
         public int Uses;
+        public int Area;
         public short Draw;
         public short Index;
         public bool Pixel;
+    }
+
+    // Ranges of one buffer that lie in one granule of guest memory. While the granule holds the buffer with nothing to do before a read, their
+    // records are the ones the worker wrote.
+    private struct StrandArea
+    {
+        public GpuBuffer Buffer;
+        public ulong Begin;
+        public ulong End;
+        public bool Held;
     }
 
     private struct StrandUse
@@ -108,6 +119,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int EndRecipe;
         public int FirstIndices;
         public int EndIndices;
+        public int FirstArea;
+        public int EndArea;
         public bool ReadsAddresses;
         public bool ReadsHeap;
         public int FirstHeap;
@@ -137,6 +150,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal readonly StrandPiece[] Pieces = new StrandPiece[DirectStrand.Draws];
         internal StrandBuffer[] Buffers = new StrandBuffer[1024];
         internal StrandUse[] Uses = new StrandUse[2048];
+        internal StrandArea[] Areas = new StrandArea[256];
         internal StrandRecipe[] Recipes = new StrandRecipe[DirectStrand.Draws];
         internal StrandIndices[] Indices = new StrandIndices[DirectStrand.Draws * 2];
         internal BindlessHeapDescriptor[] Heaps = new BindlessHeapDescriptor[DirectStrand.Draws];
@@ -148,6 +162,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal int UseCount;
         internal int RecipeCount;
         internal int IndexCount;
+        internal int AreaCount;
         internal int HeapCount;
         internal int Next;
         internal ulong Tick;
@@ -161,6 +176,7 @@ internal static unsafe partial class VulkanVideoPresenter
             UseCount = 0;
             RecipeCount = 0;
             IndexCount = 0;
+            AreaCount = 0;
             HeapCount = 0;
             Next = 0;
             Tick = 0;
@@ -171,6 +187,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Array.Clear(Pieces, 0, PieceCount);
             Array.Clear(Recipes, 0, RecipeCount);
             Array.Clear(Indices, 0, IndexCount);
+            Array.Clear(Areas, 0, AreaCount);
             Volatile.Write(ref Store.Tick, Tick);
             Owner.Enqueue(this);
         }
@@ -480,12 +497,21 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryProveStrandBuffers(DirectBatch batch, RecordedStrand strand, in StrandPiece piece)
         {
+            var areas = strand.Areas;
+            for (var index = piece.FirstArea; index < piece.EndArea; index++)
+            {
+                // The ranges of one that did not hold are proven one by one, and get other records. It stays with that.
+                ref var area = ref areas[index];
+                area.Held = area.Held && TryFindInGranule(area.Begin, area.End - area.Begin, out var around) && ReferenceEquals(around, area.Buffer);
+            }
+
             var epoch = _directBufferEpoch;
             var transient = _directTransientEpoch;
             var buffers = strand.Buffers;
             for (var index = piece.FirstBuffer; index < piece.EndBuffer; index++)
             {
                 ref var used = ref buffers[index];
+                if (used.Area == StrandRecorder.NoMemory || (used.Area >= 0 && areas[used.Area].Held)) continue;
                 var entry = _directBuffers + used.Slot;
                 Vector128<uint> record;
                 if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == used.Key) record = entry->Record;
@@ -529,6 +555,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             private const int KeyBits = 12;
             private const int MaximumBuffers = 1 << (KeyBits - 1);
+            // StrandBuffer.Area of a range in no area, and of one that reads zero.
+            private const int NoArea = -1;
+            internal const int NoMemory = -2;
+            private const int NearAreas = 64;
             private const uint SlabBytes = 16 * 1024;
             private const ulong MemoryBytes = 4UL << 20;
             private const int MinimumPiece = 4;
@@ -903,6 +933,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     FirstBuffer = _record.BufferCount,
                     FirstRecipe = _record.RecipeCount,
                     FirstIndices = _record.IndexCount,
+                    FirstArea = _record.AreaCount,
                     FirstHeap = _record.HeapCount,
                 };
                 ref readonly var rendering = ref leading.Rendering;
@@ -982,6 +1013,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _record.BufferCount = piece.FirstBuffer;
                     _record.RecipeCount = piece.FirstRecipe;
                     _record.IndexCount = piece.FirstIndices;
+                    _record.AreaCount = piece.FirstArea;
                     _record.HeapCount = piece.FirstHeap;
                     return;
                 }
@@ -989,6 +1021,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 piece.EndBuffer = _record.BufferCount;
                 piece.EndRecipe = _record.RecipeCount;
                 piece.EndIndices = _record.IndexCount;
+                piece.EndArea = _record.AreaCount;
                 piece.EndHeap = _record.HeapCount;
                 if (_guarding)
                 {
@@ -1268,10 +1301,52 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     var added = _record.BufferCount++;
                     _keys[probe] = _serial << 32 | (uint)added;
-                    var known = _known + slot;
-                    buffers[added] = new StrandBuffer { Key = key, Record = known->Key == key ? known->Record : default, Slot = slot, Uses = -1, Draw = (short)draw, Index = (short)index, Pixel = pixel };
+                    var area = FindArea(descriptor, out var record);
+                    if (area == NoArea)
+                    {
+                        var known = _known + slot;
+                        if (known->Key == key) record = known->Record;
+                    }
+
+                    buffers[added] = new StrandBuffer { Key = key, Record = record, Slot = slot, Uses = -1, Area = area, Draw = (short)draw, Index = (short)index, Pixel = pixel };
                     return added;
                 }
+            }
+
+            private int FindArea(uint* descriptor, out Vector128<uint> record)
+            {
+                record = default;
+                if (!TryFindDirectRange(descriptor, out var address, out var size)) return NoArea;
+                if (size == 0)
+                {
+                    record = _host.NullDirectRecord();
+                    return NoMemory;
+                }
+
+                var granule = address >> DirectGranuleShift;
+                if (size > 1 << DirectGranuleShift || address + size - 1 >> DirectGranuleShift != granule) return NoArea;
+                // The view ends at a whole dword, which can lie behind the end of the buffer.
+                var reach = size + sizeof(uint);
+                var areas = _record.Areas;
+                var index = _record.AreaCount;
+                // Ranges that lie together come together. An area noted again is only asked for again.
+                var first = Math.Max(_record.Pieces[_record.PieceCount].FirstArea, index - NearAreas);
+                while (--index >= first)
+                    if (areas[index].Begin >> DirectGranuleShift == granule && areas[index].Buffer.IsInBounds(address, reach)) break;
+                if (index < first)
+                {
+                    if (!_snapshot.TryFind(address, reach, out var found, out _) || found is GpuRingBuffer || !found.CacheIdentifier.IsValid || !found.HasDeviceAddress) return NoArea;
+                    index = _record.AreaCount++;
+                    if (index == areas.Length) Array.Resize(ref _record.Areas, index * 2);
+                    areas = _record.Areas;
+                    areas[index] = new StrandArea { Buffer = found, Begin = address, End = address + size, Held = true };
+                }
+
+                ref var area = ref areas[index];
+                area.Begin = Math.Min(area.Begin, address);
+                area.End = Math.Max(area.End, address + size);
+                record = DirectRecordOf(area.Buffer, area.Buffer.Offset(address), size, out _);
+                return index;
             }
 
             private void Bind(DirectRecipe recipe, ulong vertexSet, ulong pixelSet)
