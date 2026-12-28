@@ -251,6 +251,13 @@ public sealed partial class ShaderResourcePlan
     // The accesses whose bindless image or sampler descriptor reads as null.
     public IReadOnlyList<uint> NullBindlessDescriptorPcs { get; private set; } = [];
 
+    // Planned with every word the host does not bind with left to the shader (Extract's deviceWords), or able to be. The shader
+    // pays for reading them, and a dispatch that could replay its recording by the host words of its table
+    // (RenderRecorder.UnreplayableReason) no longer can, so that plan is for a program whose host keeps waiting for the GPU to
+    // write its words.
+    public bool DeviceWords { get; private set; }
+    public bool CanUseDeviceWords { get; private set; }
+
     // Planned with preferHeapRecords (see ResourceTracker.Track).
     public bool PreferredHeapRecords { get; private set; }
 
@@ -271,7 +278,7 @@ public sealed partial class ShaderResourcePlan
         ImageDescriptorNormalizer? normalizeImageDescriptor = null, Func<long>? imageNormalizationVersion = null,
         StableImageDescriptorLimits stableImageLimits = default, bool? scalarDataOnDevice = null,
         bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
-        bool? runtimeBufferFormats = null)
+        bool? runtimeBufferFormats = null, bool deviceWords = false)
     {
         var finished = program;
         program = program.Held();
@@ -287,7 +294,10 @@ public sealed partial class ShaderResourcePlan
         var recordCounts = DeviceRecordCountPlan.Create(graph, stage);
         plan.HasRecordCounts = recordCounts is not null;
         plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? recordCounts : null;
-        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
+        var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts,
+            deviceWords, bindlessHeap);
+        plan.DeviceWords = deviceWords && reads.ScalarDataOnDevice;
+        plan.CanUseDeviceWords = !deviceWords && reads.ScalarDataOnDevice && reads.Reads.Count != 0;
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
         ScalarValue RewriteRead(ScalarValue read)

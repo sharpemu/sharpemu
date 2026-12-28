@@ -16,6 +16,12 @@ public sealed class ResourceTableReadPlanner
     private readonly ulong _hash;
     private readonly bool _scalarDataOnDevice;
     private readonly DeviceRecordCountPlan? _deviceRecordCounts;
+    // Leave every scalar word on the device that the host does not bind with, not only those at an immutable address.
+    private readonly bool _allDeviceWords;
+    private readonly bool _bindlessHeap;
+    // While an image's words are collected for a host with a bindless heap: an index only the shader knows is a heap
+    // record's, which the host resolves from the heap's V# alone.
+    private bool _skipDeviceIndices;
     private readonly List<ResourceTableRead> _reads = [];
     private readonly List<ScalarValue> _dynamicReads = [];
     private readonly HashSet<ScalarValue> _dynamicReadSet = [];
@@ -27,7 +33,7 @@ public sealed class ResourceTableReadPlanner
     private readonly Dictionary<ScalarValue, ScalarValue> _replacements = [];
 
     private ResourceTableReadPlanner(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice,
-        DeviceRecordCountPlan? deviceRecordCounts)
+        DeviceRecordCountPlan? deviceRecordCounts, bool allDeviceWords, bool bindlessHeap)
     {
         _graph = graph;
         _validator = new RuntimeValueValidator(graph, graph.UserDataBase, graph.UserDataCount, 0);
@@ -37,17 +43,20 @@ public sealed class ResourceTableReadPlanner
         _scalarDataOnDevice = scalarDataOnDevice && stage == ShaderStage.Compute && graph.CallArgumentRegisters == 0 &&
             !Gen5ShaderCallLinker.IsLinked(graph.Program) &&
             !graph.Program.Instructions.Any(instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64");
+        _allDeviceWords = _scalarDataOnDevice && allDeviceWords;
+        _bindlessHeap = bindlessHeap;
     }
 
     public sealed record Result(
         IReadOnlyList<ResourceTableRead> Reads,
         IReadOnlyList<ScalarValue> DynamicReads,
         IReadOnlyDictionary<ScalarValue, ScalarValue> Replacements,
-        IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex);
+        IReadOnlyDictionary<int, uint> FlattenedSlotByMemoryIndex,
+        bool ScalarDataOnDevice);
 
     public static Result Plan(ScalarValueGraph graph, ShaderStage stage, ulong hash, bool scalarDataOnDevice = false,
-        DeviceRecordCountPlan? deviceRecordCounts = null) =>
-        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts).Run();
+        DeviceRecordCountPlan? deviceRecordCounts = null, bool allDeviceWords = false, bool bindlessHeap = false) =>
+        new ResourceTableReadPlanner(graph, stage, hash, scalarDataOnDevice, deviceRecordCounts, allDeviceWords, bindlessHeap).Run();
 
     // A descriptor assembled from a record the shader writes must see those stores, even in a one-thread dispatch.
     private void MarkStoredWords()
@@ -108,24 +117,21 @@ public sealed class ResourceTableReadPlanner
             }
         }
 
-        foreach (var access in _graph.Accesses)
+        for (var index = 0; index < _graph.Accesses.Length; index++)
         {
-            if (access?.Handle is { } handle)
+            // Images last: what they leave out, another access may need.
+            if (!_allDeviceWords || _graph.Memory[index].Kind != MemoryResourceKind.Image) CollectHandles(index);
+        }
+
+        if (_allDeviceWords)
+        {
+            _skipDeviceIndices = _bindlessHeap;
+            for (var index = 0; index < _graph.Accesses.Length; index++)
             {
-                for (var component = 0; component < handle.Operands.Length; component++)
-                {
-                    if (component != 2 || _deviceRecordCounts?.SkipCount(handle) != true)
-                        Collect(handle.Operands[component], 0);
-                }
+                if (_graph.Memory[index].Kind == MemoryResourceKind.Image) CollectHandles(index);
             }
 
-            if (access?.SamplerHandle is { } sampler)
-            {
-                foreach (var dword in sampler.Operands)
-                {
-                    Collect(dword, 0);
-                }
-            }
+            _skipDeviceIndices = false;
         }
 
         var validator = new RuntimeValueValidator(_graph, _graph.UserDataBase, _graph.UserDataCount, _reads.Count);
@@ -137,13 +143,41 @@ public sealed class ResourceTableReadPlanner
             {
                 // Leave data-only reads in the shader. The existing scalar-address lowering and bounded
                 // DeviceAddressRangePlanner path own residency and producer visibility for these exact bytes.
-                if (hostValues is not null && CanReadOnDevice(read, hostValues)) continue;
+                if (hostValues is not null && CanReadOnDevice(read, hostValues))
+                {
+                    _graph.Memory[read.MemoryIndex].DeviceOnly = _allDeviceWords;
+                    continue;
+                }
+
                 Collect(read, _graph.Memory[read.MemoryIndex].Pc);
             }
         }
 
         PatchReads();
-        return new Result(_reads, _dynamicReads, _replacements, _flattenedSlotByMemoryIndex);
+        return new Result(_reads, _dynamicReads, _replacements, _flattenedSlotByMemoryIndex, _scalarDataOnDevice);
+    }
+
+    private void CollectHandles(int index)
+    {
+        var access = _graph.Accesses[index];
+        // The host reads an address access's base for its range only when it can evaluate both words; any other address is
+        // the shader's own.
+        if (access?.Handle is { } handle && !(_allDeviceWords && handle.Kind == ScalarValueKind.AddressHandle && !handle.Operands.All(_validator.Validate)))
+        {
+            for (var component = 0; component < handle.Operands.Length; component++)
+            {
+                if (component != 2 || _deviceRecordCounts?.SkipCount(handle) != true)
+                    Collect(handle.Operands[component], 0);
+            }
+        }
+
+        if (access?.SamplerHandle is { } sampler)
+        {
+            foreach (var dword in sampler.Operands)
+            {
+                Collect(dword, 0);
+            }
+        }
     }
 
     private HashSet<ScalarValue> HostConsumerValues()
@@ -154,13 +188,18 @@ public sealed class ResourceTableReadPlanner
             if (value is null || !values.Add(value)) return;
             foreach (var operand in value.Operands) Visit(operand);
         }
-        foreach (var access in _graph.Accesses)
+        // With all words on the device an address access's offset is bounded without its value, and a branch on a device word
+        // counts as undecided.
+        if (!_allDeviceWords)
         {
-            // Range bounds and resource activation can be evaluated by the host too.
-            if (access?.Handle?.Kind == ScalarValueKind.AddressHandle) Visit(access.Offset);
-            Visit(access?.Active);
+            foreach (var access in _graph.Accesses)
+            {
+                // Range bounds and resource activation can be evaluated by the host too.
+                if (access?.Handle?.Kind == ScalarValueKind.AddressHandle) Visit(access.Offset);
+                Visit(access?.Active);
+            }
+            foreach (var condition in _graph.BranchConditions.Values) Visit(condition);
         }
-        foreach (var condition in _graph.BranchConditions.Values) Visit(condition);
         foreach (var argument in _graph.CallRecordArguments.Values)
         {
             Visit(argument.Low);
@@ -179,6 +218,8 @@ public sealed class ResourceTableReadPlanner
             memory.Offset > DeviceAddressRangePlanner.MaxRangeBytes - sizeof(uint) ||
             read.Operands[0] is not { Kind: ScalarValueKind.AddressHandle, Operands.Length: 2 } handle)
             return false;
+        // The words of this address itself stay with the host for its range.
+        if (_allDeviceWords) return true;
         // A pointer loaded from memory would reintroduce host reads to plan residency. Admit only an address
         // computed entirely from immutable dispatch inputs; no first-lane, loop, memory, or descriptor chain.
         bool MemoryFree(ScalarValue value, HashSet<ScalarValue> visiting)
@@ -221,9 +262,10 @@ public sealed class ResourceTableReadPlanner
         }
 
         _visiting.Add(value);
-        foreach (var operand in value.Operands)
+        var skipIndex = _skipDeviceIndices && _validator.IsRawRead(value) && !_validator.Validate(value.Operands[1]);
+        for (var index = 0; index < value.Operands.Length; index++)
         {
-            Collect(operand, usePc);
+            if (index != 1 || !skipIndex) Collect(value.Operands[index], usePc);
         }
 
         _visiting.RemoveAt(_visiting.Count - 1);

@@ -108,6 +108,8 @@ public sealed class MemoryAccessInfo
     public bool OffsetEnabled { get; init; }
     public bool PlanningOnly { get; set; }
     internal bool ReadAfterWrite { get; set; }
+    // A scalar read the shader makes itself although the host could: its value counts as unknown to the host.
+    public bool DeviceOnly { get; set; }
     // A FLAT access whose address derives from an LDS/scratch aperture. Set by the
     // device-address planner; such an access is routed per lane like the hardware
     // and has no device-address range of its own.
@@ -137,7 +139,7 @@ public sealed class MemoryAccessInfo
         DataSigned == other.DataSigned && Typed == other.Typed && Formatted == other.Formatted &&
         ImageHasMip == other.ImageHasMip && ImageRawLoad == other.ImageRawLoad && ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
         IndexEnabled == other.IndexEnabled && OffsetEnabled == other.OffsetEnabled &&
-        Resource == other.Resource && Sampler == other.Sampler && PlanningOnly == other.PlanningOnly &&
+        Resource == other.Resource && Sampler == other.Sampler && PlanningOnly == other.PlanningOnly && DeviceOnly == other.DeviceOnly &&
         DeviceDescriptor == other.DeviceDescriptor && AddressSpace == other.AddressSpace;
 }
 
