@@ -259,6 +259,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private const int DirectAttempts = 8;
         private const int DirectCaptures = 256;
         private const int DirectArgumentRecords = 64;
+        private const int DirectGranuleShift = 16;
+        private const int DirectGranuleBits = 12;
 
         // DirectBuffer.Held of a range with images over it, by how its shader reads it (HoldsUnderImages).
         private const uint HeldUnderImages = 2;
@@ -297,6 +299,16 @@ internal static unsafe partial class VulkanVideoPresenter
             public long Epoch;
             public GpuBuffer? Buffer;
             public DirectProof Proof;
+        }
+
+        // The part of a buffer in one granule of guest memory, or none if something in it has to be done before a read. It holds for one buffer epoch.
+        private struct DirectGranule
+        {
+            public ulong Index;
+            public long Epoch;
+            public ulong Begin;
+            public ulong End;
+            public GpuBuffer? Buffer;
         }
 
         private struct DirectEpochs
@@ -339,6 +351,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private DirectProof[] _directProofs = [];
         private DirectRange[] _directBlocks = [];
         private DirectRange[] _directIndices = [];
+        private DirectGranule[] _directGranules = [];
         private uint* _directPush;
         private DirectEpochs _directEpochs;
         private long _directEpochSerial = 2;
@@ -1129,6 +1142,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _directProofs = new DirectProof[1 << DirectBufferBits];
             _directBlocks = new DirectRange[1 << DirectBlockBits];
             _directIndices = new DirectRange[1 << DirectIndexBits];
+            _directGranules = new DirectGranule[1 << DirectGranuleBits];
         }
 
         private void FinishDirectGroup()
@@ -1623,7 +1637,39 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // Draws name many small ranges side by side, others each frame. One look at the memory around them answers for all of them.
+        private bool TryFindInGranule(ulong address, ulong size, [NotNullWhen(true)] out GpuBuffer? buffer)
+        {
+            var index = address >> DirectGranuleShift;
+            ref var granule = ref _directGranules[index & ((1 << DirectGranuleBits) - 1)];
+            if (granule.Epoch != _directBufferEpoch || granule.Index != index)
+            {
+                granule = new DirectGranule { Index = index, Epoch = _directBufferEpoch };
+                if (_bufferCache.FindRegistered(address, size) is { } over)
+                {
+                    var begin = Math.Max(over.RangeBegin, index << DirectGranuleShift);
+                    var end = Math.Min(over.RangeEnd, (index + 1) << DirectGranuleShift);
+                    if (_guestMemory.CanRead(begin, end - begin) && !DirectImagesOver(begin, end - begin) && TryFindCleanBuffer(begin, end - begin, out var found, out _))
+                        (granule.Begin, granule.End, granule.Buffer) = (begin, end, found);
+                }
+            }
+
+            buffer = granule.Buffer;
+            return buffer is not null && address >= granule.Begin && address + size <= granule.End;
+        }
+
         private bool DirectImagesOver(ulong address, ulong size) => _imageCache.MayHaveImageBytes(address, size) || _imageCache.OverlapsRegisteredHtile(address, size);
+
+        private bool TryWriteDirectBuffer(DirectBuffer* entry, int slot, GpuBuffer buffer, ulong offset, ulong size, out Vector128<uint> record)
+        {
+            _directViews[slot] = DirectViewOf(buffer, offset, size);
+            var exact = buffer.DeviceAddress + offset;
+            var bias = (uint)(exact % sizeof(uint));
+            var bytes = StorageBufferViewRange(size + bias, buffer.RangeEndOffset - offset + bias, ulong.MaxValue);
+            exact -= bias;
+            entry->Record = record = Vector128.Create((uint)exact, (uint)(exact >> 32), (uint)(bytes >> 2), bias);
+            return bytes >> 2 <= uint.MaxValue || MissDirect(DirectMiss.Footprint);
+        }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TryResolveDirectBuffer(DirectBuffer* entry, int slot, Vector128<uint> key, uint* words, DirectRecipeStage stage, int index, out Vector128<uint> record)
@@ -1670,6 +1716,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var address = descriptor.Address;
             var size = requested;
+            if (TryFindInGranule(address, size, out var around))
+            {
+                if (!TryWriteDirectBuffer(entry, slot, around, around.Offset(address), size, out record)) return false;
+                entry->Epoch = _directBufferEpoch;
+                return true;
+            }
+
             var formatted = stage.Formatted[index];
             if (!_guestMemory.CanRead(address, size))
             {
@@ -1700,14 +1753,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false, isTexelBuffer: formatted, default, stage.Program.Hash);
             }
 
-            _directViews[slot] = DirectViewOf(buffer, offset, size);
-            var exact = buffer.DeviceAddress + offset;
-            var bias = (uint)(exact % sizeof(uint));
-            var bytes = StorageBufferViewRange(size + bias, buffer.RangeEndOffset - offset + bias, ulong.MaxValue);
-            if (bytes >> 2 > uint.MaxValue) return MissDirect(DirectMiss.Footprint);
-            exact -= bias;
-            record = Vector128.Create((uint)exact, (uint)(exact >> 32), (uint)(bytes >> 2), bias);
-            entry->Record = record;
+            if (!TryWriteDirectBuffer(entry, slot, buffer, offset, size, out record)) return false;
             entry->Address = address;
             entry->Size = size;
             if (!clean && DirectImagesOver(address, size))

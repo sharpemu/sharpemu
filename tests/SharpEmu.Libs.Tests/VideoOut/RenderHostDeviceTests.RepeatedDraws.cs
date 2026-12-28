@@ -808,11 +808,22 @@ public sealed unsafe partial class RenderHostDeviceTests
         var page = draws.Map([.. Enumerable.Repeat(0x3F800000u, count)]);
         uint[] Dword(int index) => [(uint)page + (uint)index * sizeof(uint), (uint)(page >> 32), 4, 0];
         var first = draws.Add(Banks(target), Dword(0));
-        draws.Submit(() => draws.Harness.Cache.ObtainBuffer(page, count * sizeof(uint), isWritten: false, allowStream: false));
+        draws.Submit(() => draws.Harness.Cache.ObtainBuffer(page, 0x10000, isWritten: false, allowStream: false));
         for (var pass = 0; pass < 2; pass++) draws.Submit(() => draws.Record(first));
 
         int[] others = [.. Enumerable.Range(1, count - 1).Select(index => draws.Again(first, Dword(index)))];
         long found = 0;
+        draws.Submit(() =>
+        {
+            found = draws.Obtained;
+            draws.RecordTogether(others[0], others[^1] + 1);
+            found = draws.Obtained - found;
+        });
+        Assert.Equal((Red, Red), draws.Halves(target));
+        Assert.Equal(0, found);
+
+        // A store beside the ranges, in memory of the same buffer.
+        draws.Write(page + 0x8000, 0u);
         draws.Submit(() =>
         {
             found = draws.Obtained;
