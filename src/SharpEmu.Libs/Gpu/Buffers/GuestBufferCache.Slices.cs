@@ -240,6 +240,7 @@ public sealed unsafe partial class GuestBufferCache
             return false;
         }
 
+        NoteWrittenBehindStores(address, size);
         HostWrites.Note(address, size);
         if (_tracker.MayHaveGpuDirtyPages(address, size) && HasGpuDirtyBytes(address, size))
         {

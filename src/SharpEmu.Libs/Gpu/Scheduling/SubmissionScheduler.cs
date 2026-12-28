@@ -63,6 +63,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private ulong _lastMemoryDrainTick;
     private bool _publishingMemory;
     internal bool PublishesMemory => _publishingMemory;
+    // The submission whose publication runs, or 0.
+    internal ulong PublishingTick { get; private set; }
     // Runs in front of each publication with its submission: what else of the submissions up to it belongs in guest memory goes there first.
     internal Action<ulong>? BeforeMemoryPublication { get; set; }
     private ulong _pendingTailTick;
@@ -699,9 +701,14 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 try
                 {
                     BeforeMemoryPublication?.Invoke(operation.Tick);
+                    PublishingTick = operation.Tick;
                     operation.Callback();
                 }
-                finally { _publishingMemory = false; }
+                finally
+                {
+                    _publishingMemory = false;
+                    PublishingTick = 0;
+                }
             }
             else
             {

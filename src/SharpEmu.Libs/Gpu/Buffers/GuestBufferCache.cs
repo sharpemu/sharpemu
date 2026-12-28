@@ -696,11 +696,30 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // What the queue wrote to guest memory while stores of shaders to pages without a buffer were on their way there, each with the last submission that
+    // had made any by then. Behind the stores in the stream, they are newer, and no page that belongs to the GPU tells so any more.
+    private readonly List<(GuestSpan Range, ulong Writer)> _writtenBehindStores = [];
+
+    // through: the submission the bytes come from, for those that land when it has completed.
+    private void NoteWrittenBehindStores(ulong address, ulong size, ulong through = ulong.MaxValue)
+    {
+        if (_scheduler.PublishingTick is not 0 and var publishing) through = Math.Min(through, publishing);
+        var writer = Math.Min(_faults.KeptStoresOnTheWay, through);
+        if (writer == 0) return;
+        lock (_writtenBehindStores) _writtenBehindStores.Add((new GuestSpan(address, size), writer));
+    }
+
+    internal void ForgetWrittenBehindStores(ulong writer)
+    {
+        lock (_writtenBehindStores) _writtenBehindStores.RemoveAll(write => write.Writer <= writer);
+    }
+
     // Shader stores to pages that had no buffer (BdaFaultProcessor), in the order the shaders made them. They go into guest
     // memory, from where the page's buffer takes them with its next upload; a page that got a buffer the GPU has written
     // since has no such upload, and they go into the buffer as well. The buffer of a clean page may hold newer stores nobody
     // reported yet, so the next upload sends only what changed here.
-    internal void ApplyKeptStores(ReadOnlySpan<KeptStore> stores)
+    // writer: the last submission that made any of them.
+    internal void ApplyKeptStores(ReadOnlySpan<KeptStore> stores, ulong writer)
     {
         const int pageBytes = StoreDiffUploads.PageBytes;
         var pages = new Dictionary<ulong, List<KeptStore>>();
@@ -721,6 +740,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var bytes = new byte[pageBytes];
         var written = new bool[pageBytes];
+        GuestSpan[] newer;
+        lock (_writtenBehindStores)
+            newer = [.. _writtenBehindStores.Where(write => write.Writer >= writer).Select(static write => write.Range)];
         foreach (var (page, pageStores) in pages)
         {
             if (!_backing.IsBackedRange(page, pageBytes))
@@ -756,6 +778,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 foreach (var owned in _gpuModifiedRanges.GetOverlappingRanges(page, pageBytes))
                     Array.Clear(written, (int)(owned.Address - page), (int)owned.Size);
+            }
+
+            foreach (var range in newer)
+            {
+                var (from, to) = (Math.Max(range.Address, page), Math.Min(range.End, page + pageBytes));
+                if (from < to) Array.Clear(written, (int)(from - page), (int)(to - from));
             }
 
             for (var start = 0; start < pageBytes; start++)
@@ -1396,6 +1424,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
         }
 
+        NoteWrittenBehindStores(guestAddress, (ulong)data.Length);
         HostWrites.Note(guestAddress, (ulong)data.Length);
         // Registered buffers are ordered and disjoint: walk only the ones the write overlaps.
         var end = guestAddress + (ulong)data.Length;
@@ -1638,6 +1667,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
     {
+        NoteWrittenBehindStores(guestAddress, size);
         if (size <= int.MaxValue && _backing.TryEnterBackingAliasAccess(out var lease))
         {
             try
@@ -1823,6 +1853,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _gpuModifiedRanges.Remove(destination, size);
         }
 
+        NoteWrittenBehindStores(destination, size);
         BumpGpuModifiedVersion(destination, size);
         ClearGpuDirtyPagesOfRemovedRange(destination, size);
         Interlocked.Increment(ref _mirroredCopies);
@@ -4030,6 +4061,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 foreach (var span in landed) _gpuModifiedRanges.Remove(span.Address, span.Size);
             }
 
+            foreach (var span in landed) NoteWrittenBehindStores(span.Address, span.Size, pending.Ticket.WaitTick);
+
             foreach (var span in landed)
             {
                 BumpGpuModifiedVersion(span.Address, span.Size);
@@ -4553,6 +4586,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _gpuModifiedRanges.Remove(guestAddress, size);
         }
 
+        NoteWrittenBehindStores(guestAddress, size);
         BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
         NoteReadBack(guestAddress, size);

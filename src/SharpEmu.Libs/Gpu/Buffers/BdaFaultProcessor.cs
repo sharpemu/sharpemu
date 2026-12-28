@@ -94,6 +94,15 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private readonly Queue<(ulong Tick, int Slot, int List)> _keptCounts = new();
     private int _nextKeptCount;
     private bool _landsKeptStores;
+    private ulong _landedKeptTick;
+    // The last submission whose stores are not in guest memory yet, or 0.
+    internal ulong KeptStoresOnTheWay => _writerTick > _landedKeptTick ? _writerTick : 0;
+
+    private void NoteLanded(ulong tick)
+    {
+        _landedKeptTick = Math.Max(_landedKeptTick, tick);
+        _cache.ForgetWrittenBehindStores(tick);
+    }
 
     public BdaFaultProcessor(GpuDeviceInfo device, SubmissionScheduler scheduler, GuestBufferCache cache, int pageBits, ulong pageCount)
     {
@@ -365,7 +374,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (count.List != _keptListEmptied) continue;
                 var offset = (ulong)count.Slot * KeptStoreHeaderBytes;
                 _keptCountBuffer.Invalidate(offset, KeptStoreHeaderBytes);
-                _ = ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick);
+                if (ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick, count.Tick)) NoteLanded(count.Tick);
             }
         }
         finally
@@ -483,6 +492,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
         var keptList = _keptListEmptied;
+        var writer = _writerTick;
         if (scanWrites)
         {
             LastRecordedScanTick = scanTick;
@@ -526,7 +536,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (keptList == _keptListEmptied)
                 {
                     var applied = _keptStoresApplied;
-                    inMemory = ApplyCompletedKeptStores(keptStores, scanTick);
+                    inMemory = ApplyCompletedKeptStores(keptStores, scanTick, writer);
+                    if (inMemory) NoteLanded(writer);
                     quiet = inMemory && keptStores != 0 && applied == _keptStoresApplied;
                     _keptListFilling = inMemory && keptStores >= MaxKeptStores / 2;
                 }
@@ -638,7 +649,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     // The guest may reuse memory once the submission that stored to it has completed, and it writes a page without a buffer
     // unseen. So the stores of a completed scan go into guest memory at once: they stay as they are in the list until it is
     // emptied, and the readback queue reads them past the frames still queued. True when all are there.
-    private bool ApplyCompletedKeptStores(uint reported, ulong scanTick)
+    // writer: the last submission that made any of them.
+    private bool ApplyCompletedKeptStores(uint reported, ulong scanTick, ulong writer)
     {
         const uint piece = 65536;
         var end = Math.Min(reported, MaxKeptStores);
@@ -655,14 +667,14 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 var stores = new byte[count * KeptStoreBytes];
                 readback.Wait(ticket!);
                 readback.Complete(ticket!, (_, bytes) => bytes.CopyTo(stores));
-                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores));
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
             }
             else
             {
                 // Every slot is taken, as slow frames can have it: the synchronous one is free on this thread.
                 var stores = new byte[count * KeptStoreBytes];
                 readback.Read(pieces, scanTick, (_, bytes) => bytes.CopyTo(stores));
-                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores));
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
             }
 
             Interlocked.Add(ref KeptStores, count);
@@ -688,16 +700,18 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _keptStoresApplied = 0;
         _keptListEmptied++;
         _keptListFilling = false;
+        var writer = _writerTick;
         _scheduler.QueueCompletionAction(() =>
         {
             download.Invalidate(0, size);
-            ApplyKeptStores(MemoryMarshal.Cast<byte, uint>(download.Mapped[..(int)size]), first, (uint)stores);
+            ApplyKeptStores(MemoryMarshal.Cast<byte, uint>(download.Mapped[..(int)size]), first, (uint)stores, writer);
+            NoteLanded(writer);
             download.Dispose();
             next?.Invoke();
         }, releases: false);
     }
 
-    private void ApplyKeptStores(ReadOnlySpan<uint> list, uint first, uint capacity)
+    private void ApplyKeptStores(ReadOnlySpan<uint> list, uint first, uint capacity, ulong writer)
     {
         var total = list[0];
         var count = (int)Math.Min(total - Math.Min(first, total), capacity);
@@ -709,7 +723,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             Console.Error.WriteLine($"[GPU][WARN] Shader stores to memory without a buffer exceeded the list: kept={first + capacity} dropped={lost} total_dropped={dropped}");
         }
 
-        _cache.ApplyKeptStores(MemoryMarshal.Cast<uint, KeptStore>(list.Slice((int)(KeptStoreHeaderBytes / 4), count * 4)));
+        _cache.ApplyKeptStores(MemoryMarshal.Cast<uint, KeptStore>(list.Slice((int)(KeptStoreHeaderBytes / 4), count * 4)), writer);
     }
 
     public void Dispose()

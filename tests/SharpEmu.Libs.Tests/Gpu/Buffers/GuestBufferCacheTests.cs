@@ -2175,7 +2175,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             var (target, targetOffset) = harness.Cache.ObtainBuffer(address, 64, isWritten);
             if (isWritten) target.Fill(targetOffset, 64, 0xCAFEF00D);
             var (version, ranges) = (harness.Cache.GpuModifiedVersion, harness.Cache.GpuRangeChanges.Ordinal);
-            harness.Cache.ApplyKeptStores([new KeptStore(address + 60, 1, uint.MaxValue), new KeptStore(address + 64, 2, uint.MaxValue)]);
+            harness.Cache.ApplyKeptStores([new KeptStore(address + 60, 1, uint.MaxValue), new KeptStore(address + 64, 2, uint.MaxValue)], harness.Scheduler.CurrentTick);
             // A slice that copied the page before compares its copy again.
             Assert.NotEqual(version, harness.Cache.GpuModifiedVersion);
             Assert.True(harness.Cache.GpuRangeChanges.WrittenSince(address + 64, 4, ranges));
@@ -2201,7 +2201,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         {
             var (target, targetOffset) = harness.Cache.ObtainBuffer(address, 64, isWritten: true);
             target.Fill(targetOffset, 64, 0xCAFEF00D);
-            harness.Cache.ApplyKeptStores([new KeptStore(address + 256, 2, uint.MaxValue), new KeptStore(address + 260, 5, 0xF)]);
+            harness.Cache.ApplyKeptStores([new KeptStore(address + 256, 2, uint.MaxValue), new KeptStore(address + 260, 5, 0xF)], harness.Scheduler.CurrentTick);
         });
         Assert.True(harness.Cache.HasGpuDirtyPages(address, 0x1000));
 
@@ -2285,6 +2285,66 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             harness.Scheduler.Finish();
         });
         Assert.Equal((5u, 7u), (seen, BitConverter.ToUInt32(harness.ReadBacking(address, 4))));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // What the queue writes on the host behind a store on its way to a page without a buffer is newer, and what it wrote in front of it is older. A copy
+    // that guest memory took over leaves no page of the GPU to tell. A label can land while a later submission has stored to its place already.
+    [Theory]
+    [InlineData("write", true)]
+    [InlineData("fill", true)]
+    [InlineData("mirrored copy", true)]
+    [InlineData("write in front", false)]
+    [InlineData("label of the submission in front", false)]
+    public void KeptStoresLeaveWhatTheQueueWroteBehindThem(string how, bool isNewer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (source, nines) = (address + 2 * Page, Enumerable.Repeat((byte)9, 16).ToArray());
+        harness.Write(source, nines);
+        harness.Worker.Run(() =>
+        {
+            if (how.StartsWith("label"))
+            {
+                harness.Cache.NoteDeviceAddressWriter();
+                harness.Scheduler.QueueMemoryPublication(() => harness.Cache.WriteHostMemory(address, nines));
+                harness.Scheduler.Wait(harness.Scheduler.Flush());
+            }
+
+            if (how == "write in front") harness.Cache.WriteHostMemory(address, nines);
+            uint[] list = [2, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue, (uint)address + 32, (uint)(address >> 32), 6, uint.MaxValue];
+            PutKept(harness, 0, list);
+            harness.Cache.NoteDeviceAddressWriter();
+            if (how.StartsWith("label")) harness.Scheduler.RunCompletedOperations();
+            harness.Scheduler.Flush();
+            switch (how)
+            {
+                case "write": harness.Cache.WriteHostMemory(address, nines); break;
+                case "fill": harness.Cache.FillBuffer(address, 16, 0x09090909, false); break;
+                case "mirrored copy":
+                    var (buffer, offset) = harness.Cache.ObtainBuffer(address, 16, isWritten: true);
+                    buffer.Fill(offset, 16, 0x09090909);
+                    harness.Cache.MirrorDeviceCopy(address, source, 16);
+                    break;
+            }
+
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        byte[] expected = [.. isNewer ? nines[..4] : new byte[] { 5, 0, 0, 0 }, .. nines[4..], .. new byte[16], 6, 0, 0, 0];
+        Assert.Equal(expected, harness.ReadBacking(address, 36));
+        var (bound, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(expected, harness.ReadBack(bound, start, 36));
         harness.Worker.Run(() =>
         {
             harness.Cache.Shutdown();
