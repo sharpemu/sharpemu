@@ -114,6 +114,33 @@ public sealed class HeapRecordReplanTests : IDisposable
         }
     }
 
+    // Programs are planned beside each other, so several can outgrow their bindings at once: the next session knows them all.
+    [Fact]
+    public void ProgramsThatOutgrowTheirBindingsTogetherAreAllRemembered()
+    {
+        const int programs = 256;
+        _guest.Host.SupportsBindlessHeap = true;
+        var path = _guest.Host.HeapRecordPath = Path.GetTempFileName();
+        try
+        {
+            var cache = new ShaderProgramCache(_guest.Context, _guest.Compiler, _guest.Host);
+            var remember = typeof(ShaderProgramCache).GetMethod("RememberHeapRecords", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+                .CreateDelegate<Action<ShaderSource>>(cache);
+            var threads = Enumerable.Range(0, 4).Select(thread => new Thread(() =>
+            {
+                for (var program = thread; program < programs; program += 4)
+                    remember(new ShaderSource(new RegisteredShader(Code, 0, 4, 0, 0, 0, 0), (ulong)program, [], 0, ShaderStage.Pixel));
+            })).ToArray();
+            foreach (var thread in threads) thread.Start();
+            foreach (var thread in threads) thread.Join();
+            Assert.Equal(programs, File.ReadLines(path).Distinct().Count());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // A worker defers unreadable descriptors. Linked shaders can lose the page while reading the call table.
     [Theory]
     [InlineData(false)]

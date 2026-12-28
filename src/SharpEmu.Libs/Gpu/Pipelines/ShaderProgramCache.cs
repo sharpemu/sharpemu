@@ -2100,7 +2100,8 @@ internal sealed partial class ShaderProgramCache
         try
         {
             new FileInfo(path).Directory?.Create();
-            File.AppendAllText(path, key + "\n");
+            // Another program's thread may append now, and the file opens for one writer at a time.
+            lock (_heapPrograms) File.AppendAllText(path, key + "\n");
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }
