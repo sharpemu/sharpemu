@@ -217,9 +217,13 @@ internal sealed partial class RenderRecorder
     private void RecordTessellation(ResolvedDraw record, ref DrawState state)
     {
         if (LayOutHull(record, state.Programs) is not { } layout) { _host.ResetBindings(); return; }
+        var batchCapacity = (ulong)layout.GroupsPerBatch * layout.PatchesPerGroup;
+        // A worker that gives the draw up behind its first part leaves that part drawn, and the render thread draws all of them.
+        if (_host.IsRecordingWorker && layout.TotalPatches > batchCapacity)
+            throw new SerialRequiredException("tessellated draw in parts", resumable: true);
+
         if (RenderPhaseProfile.Enabled)
         {
-            var batchCapacity = (ulong)layout.GroupsPerBatch * layout.PatchesPerGroup;
             TessellationProfile.RecordDraw(record.Draw.InstanceCount, layout.Patches,
                 (long)((layout.TotalPatches + batchCapacity - 1) / batchCapacity), layout.GroupsPerBatch == 1);
         }
@@ -244,7 +248,7 @@ internal sealed partial class RenderRecorder
             ReleaseHullSlots();
             for (uint firstPatch = 0; firstPatch < layout.TotalPatches;)
             {
-                var batchPatches = (uint)Math.Min((ulong)layout.GroupsPerBatch * layout.PatchesPerGroup, layout.TotalPatches - firstPatch);
+                var batchPatches = (uint)Math.Min(batchCapacity, layout.TotalPatches - firstPatch);
                 var (data, buffers) = HullData(record, in layout, firstPatch, batchPatches, default);
                 DispatchHull(in layout, data, buffers, layout.Groups(batchPatches));
                 _host.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);

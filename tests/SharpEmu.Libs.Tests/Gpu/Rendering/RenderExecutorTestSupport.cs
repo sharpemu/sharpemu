@@ -347,6 +347,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
+    public bool IsRecordingWorker { get; set; }
+
     // Kept only for a test that asks: other tests count allocations.
     public List<ShaderStageResources>? PreparedStages { get; init; }
 

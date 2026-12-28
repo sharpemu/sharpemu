@@ -242,6 +242,18 @@ public sealed class TessellationHullBatchTests : IDisposable
         Assert.All(hulls, static hull => Assert.Equal((17ul * ControlPoints * 2 + 3) & ~3ul, hull.TessellationBuffers!.Indices.Size));
     }
 
+    // The render thread records a draw that a worker gives up from the start: a part that the worker has drawn would be drawn twice.
+    [Fact]
+    public void AWorkerHandsADrawOfSeveralPartsOverBeforeItDrawsOne()
+    {
+        var draw = Assert.Single(Resolve(2 * FactorBytesPerGroup / 4, 17));
+        var hulls = 0;
+        _host.IsRecordingWorker = true;
+        _host.PreparationFailure = stage => stage.Program?.Stage == ShaderStageKind.Compute && ++hulls == 2 ? new SerialRequiredException("arena", resumable: true) : null;
+        Assert.True(Assert.Throws<SerialRequiredException>(() => _recorder.Record(draw)).Resumable);
+        Assert.Empty(Steps());
+    }
+
     // The hulls that a worker records ahead meet the conditions of the draw in front of them: no heap that only the render thread can make, and no
     // order point or wait in between.
     [Theory]
