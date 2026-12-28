@@ -1401,14 +1401,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (notResident == null)
         {
-            return ResidentImageBacking.TryRead(_backing, guestAddress, destination);
+            return ReadImageBytes(guestAddress, destination);
         }
 
         var read = 0;
         foreach (var (begin, end) in HeldRanges((ulong)destination.Length, notResident))
         {
             destination[read..(int)begin].Clear();
-            if (!ResidentImageBacking.TryRead(_backing, guestAddress + begin, destination[(int)begin..(int)end]))
+            if (!ReadImageBytes(guestAddress + begin, destination[(int)begin..(int)end]))
             {
                 return false;
             }
@@ -1419,6 +1419,33 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         destination[read..].Clear();
         return true;
     }
+
+    // A scene brings gigabytes of textures at once, and the render thread waits for every copy: the sweep's copying threads share
+    // a large one.
+    private bool ReadImageBytes(ulong guestAddress, Span<byte> destination)
+    {
+        if (destination.Length < ParallelImageCopyBytes)
+        {
+            return ResidentImageBacking.TryRead(_backing, guestAddress, destination);
+        }
+
+        var size = (ulong)destination.Length;
+        var pieces = (int)((size + SweepPieceBytes - 1) / SweepPieceBytes);
+        if (_sweepPieces.Length < pieces)
+            _sweepPieces = new ParallelGuestCopy.Piece[Math.Max(pieces, _sweepPieces.Length * 2)];
+        fixed (byte* staged = destination)
+        {
+            var count = 0;
+            for (ulong done = 0; done < size; done += SweepPieceBytes)
+                _sweepPieces[count++] = new ParallelGuestCopy.Piece(guestAddress + done, (nint)(staged + done),
+                    (int)Math.Min(SweepPieceBytes, size - done));
+
+            return _sweepCopy.Run(_sweepPieces, count, parallel: true, _readImage ??= (address, bytes) => ResidentImageBacking.TryRead(_backing, address, bytes));
+        }
+    }
+
+    internal const int ParallelImageCopyBytes = 1024 * 1024;
+    private ParallelGuestCopy.Reader? _readImage;
 
     // A GPU-side write into guest memory waits out overlapping reserved managed CPU writes (GuestWriteReservations); entered
     // before the tracker, image and backing locks and held through the write's publication.

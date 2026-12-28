@@ -132,6 +132,25 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The render thread waits for the bytes of every image a scene brings, so the copying threads help with a large one.
+    [Theory]
+    [InlineData(GuestBufferCache.ParallelImageCopyBytes - 4, false)]
+    [InlineData(3 * GuestBufferCache.ParallelImageCopyBytes + 4, true)]
+    public void ALargeImageSourceIsStagedWithTheCopyWorkers(int size, bool helped)
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || Environment.ProcessorCount == 1) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(4UL * GuestBufferCache.ParallelImageCopyBytes, ReadWrite);
+        var expected = Pattern(size, 41);
+        harness.Write(address, expected);
+        var source = harness.Worker.Run(() => harness.Cache.ObtainBufferForImage(address, (ulong)size));
+        Assert.Equal(expected, harness.ReadBack(source.Buffer, source.Offset, (ulong)size));
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var copy = typeof(GuestBufferCache).GetField("_sweepCopy", hidden)!.GetValue(harness.Cache)!;
+        Assert.Equal(helped, copy.GetType().GetField("_helpers", hidden)!.GetValue(copy) is not null);
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ImageUploadFailureIdentifiesAHoleBetweenBackedEndpoints()
     {
