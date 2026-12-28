@@ -306,6 +306,82 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.Equal(2u, runner.Interpreter.InstanceCount);
     }
 
+    [Fact]
+    public void ConditionalExecute_AnotherQueueMeetsTheWaitBeforeThePredicateArrives()
+    {
+        var runner = RunnerWithGpuWrittenPredicate(1);
+        var readbacks = new List<TaskCompletionSource>();
+        runner.Host.GuestReadback = address =>
+        {
+            Assert.Equal(Predicate, address);
+            readbacks.Add(new TaskCompletionSource());
+            return readbacks[^1].Task;
+        };
+        var packets = new[] { Conditional(WaitBlock(Label, 1)), CreateInstanceCountPacket(2) };
+
+        Assert.Equal(SubmissionProgress.Blocked, runner.Run(packets));
+        Assert.Equal(SubmissionProgress.Blocked, runner.Run());
+        Assert.Single(readbacks);
+
+        runner.Host.WriteDword(Label, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+        Assert.DoesNotContain(Predicate, runner.Host.OperandReads);
+
+        // The next submission of the same list starts its own.
+        runner.Interpreter.SubmitId++;
+        runner.Host.WriteDword(Label, 0);
+        Assert.Equal(SubmissionProgress.Blocked, runner.Run(packets));
+        Assert.Equal(2, readbacks.Count);
+    }
+
+    [Theory]
+    [InlineData(0u, SubmissionProgress.Complete)]
+    [InlineData(1u, SubmissionProgress.Blocked)]
+    public void ConditionalExecute_ThePredicateDecidesOnceItArrives(uint predicate, SubmissionProgress progress)
+    {
+        var runner = RunnerWithGpuWrittenPredicate(predicate);
+        var readback = new TaskCompletionSource();
+        runner.Host.GuestReadback = _ => readback.Task;
+        runner.Host.WriteDword(Label, 1);
+
+        Assert.Equal(SubmissionProgress.Blocked,
+            runner.Run(Conditional(WaitBlock(Label, 1), WaitBlock(Label + 8, 1)), CreateInstanceCountPacket(2)));
+
+        // The first wait has passed; the guest may give its label to the next frame.
+        runner.Host.WriteDword(Label, 0);
+        runner.Host.GpuWrittenCommandData = null;
+        readback.SetResult();
+        Assert.Equal(progress, runner.Run());
+
+        runner.Host.WriteDword(Label + 8, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+    }
+
+    // A fill or an evaluated dispatch still to run on the GPU: its value is known, so nothing waits for the GPU.
+    [Theory]
+    [InlineData(0u, SubmissionProgress.Complete)]
+    [InlineData(1u, SubmissionProgress.Blocked)]
+    public void ConditionalExecute_APredicateTheStreamKnowsDecidesAtOnce(uint predicate, SubmissionProgress progress)
+    {
+        var runner = RunnerWithGpuWrittenPredicate(predicate);
+        var readbacks = 0;
+        runner.Host.KnownGpuWrite = static address => address == Predicate;
+        runner.Host.GuestReadback = _ =>
+        {
+            readbacks++;
+            return new TaskCompletionSource().Task;
+        };
+
+        Assert.Equal(progress, runner.Run(Conditional(WaitBlock(Label, 1)), CreateInstanceCountPacket(2)));
+        Assert.Equal(0, readbacks);
+
+        runner.Host.WriteDword(Label, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+    }
+
     [Theory]
     [InlineData(0u, 1u)]
     [InlineData(1u, 7u)]

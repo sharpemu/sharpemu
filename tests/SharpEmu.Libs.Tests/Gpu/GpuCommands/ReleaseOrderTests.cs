@@ -107,6 +107,61 @@ public sealed class ReleaseOrderTests
         Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
     }
 
+    // A graphics submission that starts with a block of one wait, on a predicate the GPU still writes. Returns its readback.
+    private static TaskCompletionSource EnqueueConditionalWait(RecordingCommandStreamHost host, CommandStreamQueue queue, ulong label)
+    {
+        const ulong predicate = StreamRunner.DataAddress + 0x800;
+        var readback = new TaskCompletionSource();
+        host.GpuWrittenCommandData = (address, size) => !readback.Task.IsCompleted && address < predicate + 4 && predicate < address + size;
+        host.GuestReadback = _ => readback.Task;
+        var wait = Wait32(3, label, 1);
+        Enqueue(host, queue, null, Graphics, 2,
+            StreamRunner.Packet(PacketOpcode.ConditionalExecute, StreamRunner.Low(predicate), StreamRunner.High(predicate), 0, (uint)wait.Length),
+            wait, Instances(3));
+        return readback;
+    }
+
+    [Fact]
+    public void OlderComputeSubmissionMeetsAConditionalWaitBeforeItsPredicateArrives()
+    {
+        var (host, queue) = NewQueue();
+        RunOnFirstCompute(host, queue);
+        Enqueue(host, queue, FirstCompute, Compute, 1, Release32(Label, 1));
+        EnqueueConditionalWait(host, queue, Label);
+
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(1u, host.ReadDword(Label));
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(3u, queue.GetInterpreter(0).InstanceCount);
+        Assert.Empty(host.OperandReads);
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+    }
+
+    [Fact]
+    public void YoungerComputeSubmissionDoesNotOvertakeAPauseForAPredicate()
+    {
+        // The GPU would have run on past the block, whose predicate is zero.
+        var (host, queue) = NewQueue();
+        RunOnFirstCompute(host, queue);
+        var readback = EnqueueConditionalWait(host, queue, Label);
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(7));
+
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Assert.Equal(SliceResult.AllBlocked, queue.ProcessOne());
+        Assert.Equal(1u, queue.GetInterpreter(2).InstanceCount);
+
+        readback.SetResult();
+        queue.NotifyPublicationCompleted();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(3u, queue.GetInterpreter(0).InstanceCount);
+        Assert.Equal(1u, queue.GetInterpreter(2).InstanceCount);
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+    }
+
     [Fact]
     public void ReleaseLandsWhileAnOlderComputeSubmissionWaitsForIt()
     {

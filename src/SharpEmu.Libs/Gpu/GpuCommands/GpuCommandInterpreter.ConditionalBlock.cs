@@ -10,15 +10,22 @@ public sealed partial class GpuCommandInterpreter
 {
     private const uint MaxSettledBlockDwords = 256;
 
+    // The conditional block the queue is paused at: the dwords of it that are done, and the readback of its predicate.
+    private readonly record struct ConditionalBlock(ulong SubmitId, ulong PacketAddress, uint SettledDwords, Task Predicate);
+
+    private ConditionalBlock? _conditionalBlock;
+
     // Reading a predicate the GPU wrote costs a wait for that work. A conditional block of markers and waits needs none once
     // its waits are met: skipped or executed, it leaves nothing behind. Returns the dwords at the front of the block that
-    // are done that way. The first packet with any other effect ends the count.
-    private uint SettleConditionalBlock(ulong address, uint dwords)
+    // are done that way, from the given ones on. The first packet with any other effect ends the count; waits: it is a wait whose
+    // label does not meet it yet.
+    private uint SettleConditionalBlock(ulong address, uint dwords, uint settled, out bool waits)
     {
+        waits = false;
         // A soft wait (EndOfPipeLandings) can delay a wait that is met.
         if (dwords is 0 or > MaxSettledBlockDwords || Landings is not null)
         {
-            return 0;
+            return settled;
         }
 
         Span<uint> copy = stackalloc uint[(int)dwords];
@@ -27,13 +34,12 @@ public sealed partial class GpuCommandInterpreter
         {
             if (!_host.TryPeekGuest(address, MemoryMarshal.AsBytes(copy)))
             {
-                return 0;
+                return settled;
             }
 
             words = copy;
         }
 
-        var settled = 0u;
         while (settled < dwords)
         {
             var header = words[(int)settled];
@@ -44,10 +50,18 @@ public sealed partial class GpuCommandInterpreter
             }
 
             var body = words.Slice((int)settled + 1, (int)length - 1);
-            if (length > 1 && !IsInertMarker(header, length, body) &&
-                (PacketHeader.PacketType(header) != 3 || LabelWait.Parse(header, body) is not { } wait || !PassesWait(in wait)))
+            if (length > 1 && !IsInertMarker(header, length, body))
             {
-                break;
+                if (PacketHeader.PacketType(header) != 3 || LabelWait.Parse(header, body) is not { } wait)
+                {
+                    break;
+                }
+
+                if (!PassesWait(in wait))
+                {
+                    waits = true;
+                    break;
+                }
             }
 
             settled += length;

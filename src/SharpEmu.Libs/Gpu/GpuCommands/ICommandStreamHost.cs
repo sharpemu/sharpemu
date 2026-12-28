@@ -177,6 +177,10 @@ public interface ICommandStreamHost
     // them, or its bytes are not in guest memory.
     bool TryPeekGuest(ulong address, Span<byte> destination) => false;
 
+    // Starts to bring what the work before this packet writes there into guest memory. The task completes once a read no longer waits
+    // for that work, and the host then retries the suspended queues. Null: only a read brings the bytes in.
+    Task? BeginGuestReadback(ulong address, ulong size) => null;
+
     // Draws resolve ahead of the stream on this many worker threads; zero resolves them on the stream thread.
     int ResolveWorkerCount => 0;
 

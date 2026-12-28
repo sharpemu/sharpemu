@@ -153,8 +153,14 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return TryReadGuest(address, destination);
     }
 
+    // Whether earlier GPU work that is still to run writes these bytes, with a value the stream knows.
+    public Func<ulong, bool>? KnownGpuWrite { get; set; }
+
     public bool TryPeekGuest(ulong address, Span<byte> destination) =>
-        !HasGpuWrittenCommandData(address, (ulong)destination.Length) && GuestMemory.TryRead(address, destination);
+        (KnownGpuWrite?.Invoke(address) == true || !HasGpuWrittenCommandData(address, (ulong)destination.Length)) && GuestMemory.TryRead(address, destination);
+
+    public Func<ulong, Task?>? GuestReadback { get; set; }
+    public Task? BeginGuestReadback(ulong address, ulong size) => GuestReadback?.Invoke(address);
 
     // Reads of a command buffer that name the rest of it (TryReadCommandSpan), in order.
     public List<(ulong Address, int Length, ulong Span, bool Operand)> CommandSpanReads { get; } = new();

@@ -377,11 +377,23 @@ public sealed partial class GpuCommandInterpreter
         }
 
         // What is done whatever the predicate says needs no predicate.
-        var settled = 0u;
+        var paused = _conditionalBlock is { } last && last.SubmitId == SubmitId && last.PacketAddress == packet.PacketAddress ? last : default;
+        _conditionalBlock = null;
+        var settled = paused.SettledDwords;
         if (!_host.TryPeekGuest(address, stackalloc byte[sizeof(uint)]))
         {
-            settled = SettleConditionalBlock(packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount);
+            settled = SettleConditionalBlock(packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount, settled, out var waits);
             if (settled == executeCount) return payloadDwords + executeCount;
+
+            // Another queue may meet the wait while the predicate is on its way. Lists of compute queues stay in order without a pause.
+            if (waits && !IsComputeQueue &&
+                (paused.Predicate ?? _host.BeginGuestReadback(address, sizeof(uint))) is { IsCompleted: false } predicate)
+            {
+                _conditionalBlock = new ConditionalBlock(SubmitId, packet.PacketAddress, settled, predicate);
+                Queues?.HoldLaterWork(QueueId, AdmissionOrdinal);
+                Suspend();
+                return payloadDwords;
+            }
         }
 
         if (ReadDword(address) != 0) return payloadDwords + settled;

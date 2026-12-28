@@ -531,6 +531,13 @@ public sealed partial class CommandStreamQueue
         return waits;
     }
 
+    // The queue pauses its submission until a predicate arrives (GpuCommandInterpreter.ConditionalExecutePacket). As at a release that
+    // waits, the pause is ours, so what was handed in later does not run ahead of the submission (HeldByReleaseLocked).
+    internal void HoldLaterWork(int queueId, ulong admissionOrdinal)
+    {
+        lock (_gate) _waitingReleases[queueId] = admissionOrdinal;
+    }
+
     // A release waits for this submission (YieldToOlderWork).
     private bool ReleaseWaitsForLocked(CommandSubmission submission)
     {

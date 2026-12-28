@@ -3846,6 +3846,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private static readonly bool GuestReadsAwaitOffQueue =
         Environment.GetEnvironmentVariable("SHARPEMU_ASYNC_GUEST_READBACK") != "0";
 
+    // Whether a read off the GPU queue waits for its readback there (ReadMemoryOrAwaitShutdown) instead of on the queue.
+    internal bool WaitsForReadbacksOffQueue => GuestReadsAwaitOffQueue && AsyncReadback is not null;
+
     private bool AwaitShutdown()
     {
         lock (_shutdownGate)
