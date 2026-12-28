@@ -113,6 +113,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _guest = guest;
         _storeDiff = new StoreDiffUploads(guest);
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
+        scheduler.BeforeMemoryPublication = _faults.LandKeptStores;
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
         _imageAtomicLocks = new(() =>
         {
@@ -2974,6 +2975,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // comes at the end of the first submission without such a program. The faults of what runs behind it still wait for theirs (_faultProcessPending).
     internal void ScanBehindDeviceAddressWriters()
     {
+        _faults.CountKeptStores();
         if (_faults.EndsDeviceAddressWriters) ProcessFaultBuffer();
     }
 

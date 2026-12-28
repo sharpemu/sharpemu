@@ -63,6 +63,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private ulong _lastMemoryDrainTick;
     private bool _publishingMemory;
     internal bool PublishesMemory => _publishingMemory;
+    // Runs in front of each publication with its submission: what else of the submissions up to it belongs in guest memory goes there first.
+    internal Action<ulong>? BeforeMemoryPublication { get; set; }
     private ulong _pendingTailTick;
     private ulong _enqueueSequence;
     private const int MaxDeferredSubmissions = 8;
@@ -694,7 +696,11 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
                 if (InsideTickCallback)
                     throw Fatal("Cannot publish guest memory inside a completion callback.");
                 _publishingMemory = true;
-                try { operation.Callback(); }
+                try
+                {
+                    BeforeMemoryPublication?.Invoke(operation.Tick);
+                    operation.Callback();
+                }
                 finally { _publishingMemory = false; }
             }
             else

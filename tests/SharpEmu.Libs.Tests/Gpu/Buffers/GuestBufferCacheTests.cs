@@ -2253,6 +2253,72 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    private static void PutKept(CacheHarness harness, ulong offset, uint[] words)
+    {
+        var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan());
+        harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset + offset,
+            (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+    }
+
+    // The label of a submission lets the guest use its memory again, and the scan of its stores comes with a later one. They are there before the label.
+    [Fact]
+    public void KeptStoresAreInMemoryBeforeTheLabelOfTheirSubmission()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var seen = 0u;
+        harness.Worker.Run(() =>
+        {
+            PutKept(harness, 0, [1, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Scheduler.QueueMemoryPublication(() =>
+            {
+                seen = BitConverter.ToUInt32(harness.ReadBacking(address, 4));
+                harness.Write(address, BitConverter.GetBytes(7u));
+            });
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((5u, 7u), (seen, BitConverter.ToUInt32(harness.ReadBacking(address, 4))));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // Without a queue for readbacks the list is copied and emptied once a scan has counted one store, while programs behind it have added many more.
+    [Fact]
+    public void EveryStoreAddedSinceTheCountLandsWithoutAReadbackQueue()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var dropped = BdaFaultProcessor.KeptStoresDropped;
+        harness.Worker.Run(() =>
+        {
+            PutKept(harness, 0, [1, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Flush();
+            PutKept(harness, 0, [9000, 0, 0, 0]);
+            PutKept(harness, BdaFaultProcessor.KeptStoreHeaderBytes + 8999 * BdaFaultProcessor.KeptStoreBytes, [(uint)address + 4, (uint)(address >> 32), 6, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal([5, 0, 0, 0, 6, 0, 0, 0], harness.ReadBacking(address, 8));
+        Assert.Equal(dropped, BdaFaultProcessor.KeptStoresDropped);
+        harness.Shutdown();
+    }
+
     // Stores that come over several scans each reach guest memory with their own scan, once, and a scan that brings none
     // empties the list. What the shaders put into the emptied list is new again.
     [Fact]

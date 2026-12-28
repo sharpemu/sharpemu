@@ -87,6 +87,13 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private int _keptListEmptied;
     // Half the list is used: it is emptied before the next scan.
     private bool _keptListFilling;
+    // The count of the list behind each submission with a program that stores through addresses. The scan comes with a later submission, but once this
+    // one has ended the guest may use the memory for something else.
+    private const int MaxKeptCounts = 1024;
+    private readonly GpuBuffer _keptCountBuffer;
+    private readonly Queue<(ulong Tick, int Slot, int List)> _keptCounts = new();
+    private int _nextKeptCount;
+    private bool _landsKeptStores;
 
     public BdaFaultProcessor(GpuDeviceInfo device, SubmissionScheduler scheduler, GuestBufferCache cache, int pageBits, ulong pageCount)
     {
@@ -99,6 +106,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _faultBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
             2 * _faultBufferSize + KeptStoreAreaSize + TraceRecordBytes);
         _traceDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * 256);
+        _keptCountBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxKeptCounts * KeptStoreHeaderBytes);
         _downloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageFaultAreaSize);
         _writeDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageWriteAreaSize);
 
@@ -331,6 +339,41 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
     internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
 
+    // At the end of a submission.
+    internal void CountKeptStores()
+    {
+        var tick = _scheduler.CurrentTick;
+        if (!_writeScanRequested || _writerTick != tick || _keptCounts.Count == MaxKeptCounts) return;
+        var slot = _nextKeptCount;
+        _nextKeptCount = (slot + 1) % MaxKeptCounts;
+        _keptCountBuffer.CopyFrom(_scheduler.Current, FaultBuffer, KeptStoreOffset, (ulong)slot * KeptStoreHeaderBytes, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
+        _keptCounts.Enqueue((tick, slot, _keptListEmptied));
+        _scheduler.QueueCompletionAction(() => LandKeptStores(tick), releases: false);
+    }
+
+    // Puts the stores of the completed submissions into guest memory, in front of the first label or signal that tells the guest of their end.
+    internal void LandKeptStores(ulong completed)
+    {
+        if (_landsKeptStores) return;
+        _landsKeptStores = true;
+        try
+        {
+            while (_keptCounts.TryPeek(out var count) && count.Tick <= completed)
+            {
+                _keptCounts.Dequeue();
+                // Of a list that was emptied since, the copy in front of that has the stores.
+                if (count.List != _keptListEmptied) continue;
+                var offset = (ulong)count.Slot * KeptStoreHeaderBytes;
+                _keptCountBuffer.Invalidate(offset, KeptStoreHeaderBytes);
+                _ = ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick);
+            }
+        }
+        finally
+        {
+            _landsKeptStores = false;
+        }
+    }
+
     public void ProcessFaultBuffer()
     {
         var waitTick = _faultAreas[_currentArea];
@@ -349,8 +392,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         // each other without a gap: wait for them here. That is once per half a list, at a scene change.
         if (_keptListFilling && LastRecordedScanTick < _scheduler.CurrentTick)
         {
-            _scheduler.Wait(LastRecordedScanTick);
+            _scheduler.Wait(_scheduler.CurrentTick - 1);
             _scheduler.RunCompletedOperations();
+            if (_keptListFilling && !ScanPending) EmptyKeptStores(_keptStoresApplied, null);
         }
 
         _retryFaultScan = false;
@@ -539,7 +583,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 MapFaultedPages(_faultWindows, scanTick);
                 // A scan still in flight takes its stores from the list. A quiet one waits for the writers no scan has seen
                 // as well, whose stores may not fit the copy.
-                if (_keptListFilling && !ScanPending || quiet && !HasUnpublishedWrites) EmptyKeptStores(keptStores, null);
+                if (_keptListFilling && !ScanPending && _keptCounts.Count == 0 || quiet && !HasUnpublishedWrites) EmptyKeptStores(keptStores, null);
             }
             else
             {
@@ -632,8 +676,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private void EmptyKeptStores(uint reported, Action? next)
     {
         var first = _keptStoresApplied;
-        // Dispatches recorded since the count was read may have added more.
-        var stores = Math.Min(Math.Max(2UL * reported, 4096), MaxKeptStores) - first;
+        // Programs may have added any number since the count was read, unless none has run.
+        var stores = (HasUnpublishedWrites ? MaxKeptStores : Math.Min(reported, MaxKeptStores)) - first;
         var size = KeptStoreHeaderBytes + stores * KeptStoreBytes;
         var download = new GpuBuffer(_device, _scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, size);
         download.CopyFrom(_scheduler.Current, _faultBuffer, KeptStoreOffset, 0, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
@@ -679,6 +723,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _downloadBuffer.Dispose();
         _writeDownloadBuffer.Dispose();
         _traceDownloadBuffer.Dispose();
+        _keptCountBuffer.Dispose();
         _faultBuffer.Dispose();
     }
 
