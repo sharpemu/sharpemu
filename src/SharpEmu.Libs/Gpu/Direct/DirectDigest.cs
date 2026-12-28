@@ -78,8 +78,10 @@ internal unsafe ref struct DirectDigest
         Put(ref at, context.ReservedDepthRegister1);
         Put(ref at, context.ReservedDepthRegister3);
         Put(ref at, context.DepthClearValue);
-        Put(ref at, context.DepthBoundsMin);
-        Put(ref at, context.DepthBoundsMax);
+        // The bounds only matter while the test is on, and the draws behind a pass that set them find them new each frame.
+        var bounds = context.DepthTarget.DepthBoundsEnabled;
+        Put(ref at, bounds ? context.DepthBoundsMin : 0f);
+        Put(ref at, bounds ? context.DepthBoundsMax : 0f);
         Put(ref at, (uint)context.StencilClearValue);
         Put(ref at, compositeDepthSize is null ? 0u : 1u);
         Put(ref at, compositeDepthSize ?? 0);
