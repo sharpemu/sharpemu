@@ -2310,7 +2310,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return RegisterPipeline(entry);
         }
 
-        // The stream owns the layouts. The worker can translate the module and load a driver cache shard.
+        // The pending entry owns the layouts. A worker can replace them with the prewarm's layouts before it completes.
         private sealed class PendingComputePipeline : PendingPipeline
         {
             public required DescriptorSetLayout SetLayout;
@@ -2592,16 +2592,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 LinkedCache = linkedCache,
                 Linked = linked,
             };
-            // The prewarm's pipeline for this module and layout is taken instead of compiled again. It keeps the layouts
-            // it was compiled with, so once its pending entry is published this request's own, defined the same, go; the
-            // completed-compile branch above registers it. A publication that throws destroys what was taken.
+            // A ready prewarm pipeline can be registered through the completed-compile path without a worker.
             if (!linked && TakePrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors, bindlessHeap,
                     requiredSubgroupSize, out var prewarmed))
             {
                 try
                 {
-                    started.SetLayout = prewarmed.SetLayout;
-                    started.Layout = prewarmed.Layout;
+                    AdoptPrewarmedComputeLayouts(started, prewarmed);
                     started.Compile = Task.FromResult(prewarmed.Pipeline);
                     started.CompletedTimestamp = ComputeCompileProfile.Start();
                     _pendingComputePipelines.Add(key, started);
@@ -2612,8 +2609,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw;
                 }
 
-                _vk.DestroyPipelineLayout(_device, layout, null);
-                _vk.DestroyDescriptorSetLayout(_device, setLayout, null);
                 return TryCreateComputePipeline(description, out handle);
             }
 
@@ -2656,7 +2651,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
                             if (!started.Linked && JoinPrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors,
                                     bindlessHeap, requiredSubgroupSize) is { } joined)
-                                return joined;
+                            {
+                                AdoptPrewarmedComputeLayouts(started, joined);
+                                return joined.Pipeline;
+                            }
 
                             // Importing a MoltenVK cache compiles its MSL libraries.
                             // Keep that work inside the same bounded compiler slot.
@@ -2690,6 +2688,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return false;
+        }
+
+        private void AdoptPrewarmedComputeLayouts(PendingComputePipeline pending, PrewarmedComputePipeline prewarmed)
+        {
+            // Keep the layouts used to create the pipeline alive until the pipeline is destroyed.
+            _vk.DestroyPipelineLayout(_device, pending.Layout, null);
+            _vk.DestroyDescriptorSetLayout(_device, pending.SetLayout, null);
+            pending.Layout = prewarmed.Layout;
+            pending.SetLayout = prewarmed.SetLayout;
         }
 
         // A compute program has one pipeline: the pipeline cache keys it by the program and never drops it, so once that

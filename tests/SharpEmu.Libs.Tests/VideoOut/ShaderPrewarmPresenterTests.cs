@@ -87,13 +87,17 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
     }
 
     // The session's request for the module and layout the prewarm built takes the prewarm's pipeline, with no compile.
-    [Fact]
-    public void TheSessionTakesThePrewarmsPipeline()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheSessionTakesThePrewarmsPipeline(bool translatesOnWorker)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
 
         using var presenter = new PresenterUnderTest(vulkan);
+        var host = (IShaderPipelineHost)presenter.Instance;
+        if (translatesOnWorker && !host.TranslatesComputeOnCompiler) return;
         byte[] runtime;
         ShaderProgramInfo info;
         using (var list = ShaderPrewarmList.Open(_directory)!)
@@ -115,22 +119,34 @@ public sealed class ShaderPrewarmPresenterTests(HeadlessVulkanFixture fixture) :
         var (record, code) = Assert.Single(reloaded.LoadedComputes());
         presenter.SetField("_prewarmedShaderIdentities", new ConcurrentDictionary<string, byte>(StringComparer.Ordinal));
         presenter.InvokeMethod("PrewarmComputePipeline", record, code, new FakeShaderCompiler(Compile), false, true);
-        var handover = presenter.GetField<ICollection>("_prewarmedComputePipelines");
-        Assert.Single(handover);
+        var handover = presenter.GetField<IDictionary>("_prewarmedComputePipelines");
+        var prewarmed = Assert.Single(handover.Values.Cast<object>());
+        var layout = (PipelineLayout)prewarmed.GetType().GetProperty("Layout")!.GetValue(prewarmed)!;
 
-        var registered = presenter.Run(() =>
+        var pipeline = presenter.Run(() =>
         {
-            var host = (IShaderPipelineHost)presenter.Instance;
-            var program = new ShaderProgram(1, host.CreateShaderModule(
-                new SharpEmu.Libs.Gpu.Vulkan.VulkanCompiledGuestShader(runtime), ShaderStage.Compute, info.Hash, 1));
-            return host.TryCreateComputePipeline(new ComputePipelineDescription
+            ulong CreateModule() => host.CreateShaderModule(
+                new SharpEmu.Libs.Gpu.Vulkan.VulkanCompiledGuestShader(runtime), ShaderStage.Compute, info.Hash, 1);
+            var program = new ShaderProgram(1, translatesOnWorker ? 0 : CreateModule());
+            if (translatesOnWorker) info.ComputeModule = new Lazy<ulong>(CreateModule);
+            var description = new ComputePipelineDescription
             {
                 Program = program, Stage = info, Input = PipelineTestGuest.ComputeOptions(threadsX: 64).ComputeInfo!,
-            }, out _);
+            };
+            var registered = host.TryCreateComputePipeline(description, out var handle);
+            Assert.Equal(!translatesOnWorker, registered);
+            if (!registered)
+            {
+                var completion = host.GetComputePipelineCompletion(program);
+                Assert.NotNull(completion);
+                completion.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult();
+                Assert.True(host.TryCreateComputePipeline(description, out handle));
+            }
+
+            return handle;
         });
 
-        // A compile would leave the request pending (false) until the next call.
-        Assert.True(registered);
+        Assert.Equal(layout.Handle, pipeline.Layout);
         Assert.Empty(handover);
         Assert.Equal(1, presenter.GetField<int>("_prewarmedComputeTaken"));
         vulkan.AssertNoValidationMessages();

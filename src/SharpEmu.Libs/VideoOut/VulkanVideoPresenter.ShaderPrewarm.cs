@@ -683,10 +683,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The prewarm's pipeline for this module and layout once its compile, if the prewarm is running one, ends; null when
-        // the prewarm builds none. The pipeline keeps to the requester's layouts: the handover key holds the set signature,
-        // heap use and subgroup size, so they are defined the same, and the prewarm's own layouts go.
-        private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+        // If the prewarm is compiling this module and layout, wait for it before taking the pipeline and its layouts.
+        private PrewarmedComputePipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
             bool bindlessHeap, uint requiredSubgroupSize)
         {
             if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity))
@@ -703,9 +701,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (build is not null) Interlocked.Increment(ref _prewarmedComputeJoined);
-            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
-            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
-            return prewarmed.Pipeline;
+            return prewarmed;
         }
 
         private int _prewarmedComputeJoined;
