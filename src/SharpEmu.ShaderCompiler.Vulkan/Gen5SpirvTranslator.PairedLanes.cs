@@ -23,7 +23,7 @@ public static partial class Gen5SpirvTranslator
 
     // An image kernel runs over a whole target and waits for its texels, not for arithmetic: paired, a host subgroup keeps
     // twice the texels in flight and the halves exchange their masks without a workgroup barrier. A buffer access costs
-    // twice when paired, so a kernel with more than a few of them stays emulated. Ghost of Yotei on an RTX 3080, every
+    // twice when paired, so a kernel with more than a few of them stays unpaired. Ghost of Yotei on an RTX 3080, every
     // one-wave kernel timed both ways: 0.6-0.9 times the emulated time for the kernels chosen here (village 2 ms per frame,
     // boss fight 1.7 ms), 1.1-1.6 times for the buffer kernels.
     private static bool ReadsMostlyImages(Gen5ShaderProgram program)
@@ -48,6 +48,15 @@ public static partial class Gen5SpirvTranslator
         private const uint PairedHalfLaneCount = 32;
 
         private static readonly string? PairedWave64Mode = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED");
+
+        // The image rule leaves out what the paired lowering runs differently: groups that end inside a wave, whose missing
+        // lanes meet no barrier and answer no lane read, and LDS in device memory.
+        private bool PairsLanes(ShaderCompileRequest request)
+        {
+            var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            return PairsWave64Lanes(PairedWave64Mode, threads,
+                UsesLdsSpill || EmulatedWave64Lowering.GroupCanBePartial(this, threads) ? null : request.Program);
+        }
 
         private readonly bool _pairedLanes;
         private int _laneHalf;

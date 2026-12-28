@@ -315,18 +315,16 @@ public static partial class Gen5SpirvTranslator
             {
                 _waveLowering = new NativeWave32Lowering(this);
             }
+            // Halves that never meet are the fastest form. An image kernel whose halves have to meet runs paired instead.
             else if (_stage == Gen5SpirvStage.Compute &&
                      request.HostComputeSubgroup32 &&
-                     CanRunHalfWaves(request, _physicalAxisOfLogical, out var cooperation))
+                     CanRunHalfWaves(request, _physicalAxisOfLogical, out var cooperation) &&
+                     (cooperation is null || !PairsLanes(request)))
             {
                 _waveLowering = new HalfWave64Lowering(this, cooperation);
             }
-            // The image rule leaves out what the paired lowering runs differently: groups that end inside a wave, whose missing
-            // lanes meet no barrier and answer no lane read, and LDS in device memory.
             else if (_stage == Gen5SpirvStage.Compute && request.HostComputeSubgroup32 &&
-                     (PairsWave64Lanes(PairedWave64Mode, (ulong)_localSizeX * _localSizeY * _localSizeZ,
-                          UsesLdsSpill || EmulatedWave64Lowering.GroupCanBePartial(this, (ulong)_localSizeX * _localSizeY * _localSizeZ)
-                              ? null : request.Program) ||
+                     (PairsLanes(request) ||
                       (PairedWave64Mode != "0" && request.Program.Instructions.Any(Ir.Gen5WaveLaneLocalAnalysis.WaitsForTheWavesStores))))
             {
                 _pairedLanes = true;
