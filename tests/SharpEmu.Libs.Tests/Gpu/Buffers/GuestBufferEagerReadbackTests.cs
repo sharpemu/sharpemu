@@ -127,6 +127,53 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
         }
     }
 
+    // A label tells the guest that the work in front of it has run. A store through a device address in that work is not known before
+    // its report, so the read that shows the label waits for it and takes no read-ahead from before.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AGuestReadOfAStoreHoldsTheUnreportedStoresInFrontOfIt(bool readAhead, bool published)
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        try
+        {
+            var address = harness.MapBacked(0x10000, ReadWrite);
+            GpuWrite(harness, address, 0x01010101);
+            if (readAhead) QueueRead(harness, address);
+            GpuWrite(harness, address, 0x02020202);
+            harness.Worker.Run(() =>
+            {
+                harness.Scheduler.Finish();
+                if (readAhead) harness.Cache.PumpEagerReadbacks();
+                Assert.Equal(readAhead ? 1 : 0, harness.Cache.EagerReadbacksStarted);
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false);
+                harness.StoreUnnoticed(buffer, offset + 0x40, 0x03030303);
+                void Label() => Assert.True(harness.Cache.TryWriteOverGpuBytes(address + 0x200, BitConverter.GetBytes(7u)));
+                if (published)
+                {
+                    harness.Scheduler.QueueMemoryPublication(Label);
+                    harness.Scheduler.Finish();
+                }
+                else Label();
+            });
+
+            // The access faults again while the page is protected.
+            Assert.True(WaitUntil(() => harness.Store.DownloadToCpu(address + 0x200, 8) && !harness.Cache.HasGpuDirtyBytes(address, 0x100)));
+
+            Assert.Equal(7u, BitConverter.ToUInt32(harness.Read(address + 0x200, 4)));
+            Assert.Equal(0x03030303u, BitConverter.ToUInt32(harness.Read(address + 0x40, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+            harness.Shutdown();
+        }
+    }
+
     // A small buffer has one hot entry: a write in another readback window of the same buffer still reads it ahead.
     [Fact]
     public void AWriteAnywhereInASmallHotBufferReadsItAhead()

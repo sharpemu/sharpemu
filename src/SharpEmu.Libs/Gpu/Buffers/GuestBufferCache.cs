@@ -4607,6 +4607,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true, alsoInGuestMemory: true);
         WriteDataBuffer(destination, guestAddress, data, alsoInGuestMemory: true);
+        // The store can be a label, which tells the guest that the work in front of it has run. While no scan has told of all stores
+        // through device addresses in that work, a readback that shows the label has to hold them. A publication lands behind its work.
+        var writer = _faults.UnpublishedWriterTick;
+        if (_scheduler.PublishingTick is not 0 and var publishing) writer = Math.Min(writer, publishing);
+        if (writer != 0) destination.HoldReadbacks(destination.Offset(guestAddress), size, writer);
         RequireImageCache().NoteStoreIntoBacking(guestAddress, size);
         if (!TryWriteBacking(guestAddress, data))
         {

@@ -445,6 +445,9 @@ public unsafe class GpuBuffer : IDisposable
     // such a write must not hold up a readback of the bytes beside it.
     private WriteTickMap? _readbackTicks;
 
+    // What a readback of a page has to hold besides (HoldReadbacks).
+    private WriteTickMap? _heldReadbackTicks;
+
     // Called by every path that records a GPU write into this buffer.
     public void NoteGpuWrite() => NoteGpuWrite(Offset(RangeBegin), RangeSize);
 
@@ -496,6 +499,7 @@ public unsafe class GpuBuffer : IDisposable
             {
                 _writeTicks.Prune(_scheduler.Timeline.CompletedTick + 1);
                 _readbackTicks?.Prune(_scheduler.Timeline.CompletedTick + 1);
+                _heldReadbackTicks?.Prune(_scheduler.Timeline.CompletedTick + 1);
             }
 
             _writeTickPruneCount = Math.Max(64, _writeTicks.Count * 2);
@@ -505,7 +509,11 @@ public unsafe class GpuBuffer : IDisposable
     public ulong LastGpuWriteTickIn(ulong offset, ulong size) => _writeTicks.MaxTick(offset, size);
 
     // The tick a readback of GPU-owned bytes waits for.
-    internal ulong LastReadbackWriteTickIn(ulong offset, ulong size) => (_readbackTicks ?? _writeTicks).MaxTick(offset, size);
+    internal ulong LastReadbackWriteTickIn(ulong offset, ulong size) =>
+        Math.Max((_readbackTicks ?? _writeTicks).MaxTick(offset, size), _heldReadbackTicks?.MaxTick(offset, size) ?? 0);
+
+    // Readbacks of these pages wait for the tick as well.
+    internal void HoldReadbacks(ulong offset, ulong size, ulong tick) => (_heldReadbackTicks ??= new()).Assign(offset, size, tick);
 
     public void Write(ulong offset, ReadOnlySpan<byte> source)
     {
