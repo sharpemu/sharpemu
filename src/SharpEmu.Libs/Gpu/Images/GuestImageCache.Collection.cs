@@ -240,8 +240,23 @@ public sealed partial class GuestImageCache
 
     public void NoteDestroyedImageReclaim() => Interlocked.Increment(ref _destroyedImageReclaims);
 
-    public bool HoldsManyDestroyedImages => (ulong)Math.Max(0, Volatile.Read(ref _pendingDestroyBytes)) >=
-        (_nearBudget ? Math.Min(256 * MiB, _memoryPressureBytes) : _memoryPressureBytes);
+    // The bytes a reclaim behind a submission could not free: slices cut ahead of the stream still name those images.
+    private ulong _unreclaimedBytes;
+
+    private ulong PendingDestroyBytes => (ulong)Math.Max(0, Volatile.Read(ref _pendingDestroyBytes));
+
+    // They do not ask for another reclaim, or every draw until those slices join would submit and wait for the GPU.
+    public void NoteUnreclaimedImages() => _unreclaimedBytes = PendingDestroyBytes;
+
+    public bool HoldsManyDestroyedImages
+    {
+        get
+        {
+            var pending = PendingDestroyBytes;
+            _unreclaimedBytes = Math.Min(_unreclaimedBytes, pending);
+            return pending - _unreclaimedBytes >= (_nearBudget ? Math.Min(256 * MiB, _memoryPressureBytes) : _memoryPressureBytes);
+        }
+    }
 
     // Test seams: thresholds, the recency order and the private state the tests inspect.
     internal void SetCollectionThresholds(ulong trigger, ulong pressure, ulong critical, ulong tick)

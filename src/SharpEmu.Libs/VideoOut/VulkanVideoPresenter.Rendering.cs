@@ -1040,6 +1040,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 EndRendering();
                 FlushBatchedGuestCommands();
                 _presenter.ReclaimDestroyedImages();
+                _imageCache.NoteUnreclaimedImages();
             }
 
             EnsureGuestSubmissionCapacity();
