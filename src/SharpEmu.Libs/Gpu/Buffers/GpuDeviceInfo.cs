@@ -282,13 +282,20 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
             Priority = GpuResidency.Value(initial), PNext = info.PNext };
         var allocation = info;
         if (initial != GpuResidency.Band.Default) allocation.PNext = &priority;
+        var released = Volatile.Read(ref _completedReleases);
         var result = AllocateOnce(&allocation, out memory);
+        // A free may have finished between the driver's decision and the queue check.
+        if (result == Result.ErrorOutOfDeviceMemory && (FinishReleases() || released != Volatile.Read(ref _completedReleases)))
+        {
+            result = AllocateOnce(&allocation, out memory);
+        }
         if (result == Result.ErrorOutOfDeviceMemory && ReleaseIdleMemory is { } release)
         {
             var heap = GetMemoryHeapIndex(info.MemoryTypeIndex);
             var freed = release(heap, info.AllocationSize);
             if (freed != 0)
             {
+                FinishReleases();
                 result = AllocateOnce(&allocation, out memory);
             }
         }
@@ -314,7 +321,68 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         }
 
         Residency?.Remove(memory);
-        Vk.FreeMemory(Device, memory, null);
         Interlocked.Decrement(ref _liveAllocations);
+        if (ReleaseMemoryAtOnce)
+        {
+            Vk.FreeMemory(Device, memory, null);
+            return;
+        }
+
+        lock (_releases)
+        {
+            _releases.Enqueue(memory);
+            if (_releaseThread is not null)
+            {
+                Monitor.PulseAll(_releases);
+                return;
+            }
+
+            _releaseThread = new Thread(RunReleases) { IsBackground = true, Name = "GPU memory release" };
+            _releaseThread.Start();
+        }
+    }
+
+    // vkFreeMemory can wait for the card, and nobody needs its result: a thread of its own makes the calls. Near the memory
+    // budget they run at once, so that the next allocation finds the room.
+    internal bool ReleaseMemoryAtOnce { get; set; }
+
+    private readonly Queue<DeviceMemory> _releases = new();
+    private Thread? _releaseThread;
+    private int _completedReleases;
+
+    private void RunReleases()
+    {
+        while (true)
+        {
+            DeviceMemory memory;
+            lock (_releases)
+            {
+                while (!_releases.TryPeek(out memory))
+                {
+                    if (Monitor.Wait(_releases, 10_000) || _releases.Count != 0) continue;
+                    _releaseThread = null;
+                    return;
+                }
+            }
+
+            Vk.FreeMemory(Device, memory, null);
+            lock (_releases)
+            {
+                _releases.Dequeue();
+                Interlocked.Increment(ref _completedReleases);
+                Monitor.PulseAll(_releases);
+            }
+        }
+    }
+
+    // Returns once every requested release is through; false when there was none.
+    internal bool FinishReleases()
+    {
+        lock (_releases)
+        {
+            if (_releases.Count == 0) return false;
+            while (_releases.Count != 0) Monitor.Wait(_releases);
+            return true;
+        }
     }
 }

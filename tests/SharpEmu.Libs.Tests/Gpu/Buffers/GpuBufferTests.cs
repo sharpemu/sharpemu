@@ -49,6 +49,60 @@ public sealed class GpuBufferTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void FailedAllocationWaitsForMemoryStillBeingFreed()
+    {
+        if (_vulkan is null) return;
+        var info = _vulkan.DeviceInfo;
+        var request = new MemoryAllocateInfo { SType = StructureType.MemoryAllocateInfo, AllocationSize = 0x10000 };
+        info.FinishReleases();
+        Assert.Equal(Result.Success, info.AllocateMemory(request, out var first));
+        var live = info.LiveAllocations;
+        var releases = typeof(GpuDeviceInfo).GetField("_releases", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(info)!;
+        var attempts = 0;
+        DeviceMemory second;
+        // The release thread takes nothing while the queue is held.
+        lock (releases)
+        {
+            info.FreeMemory(first);
+            Assert.Equal(live - 1, info.LiveAllocations);
+            info.SimulateExhaustedMemoryType = _ => ++attempts == 1;
+            try { Assert.Equal(Result.Success, info.AllocateMemory(request, out second)); }
+            finally { info.SimulateExhaustedMemoryType = null; }
+        }
+
+        Assert.Equal(2, attempts);
+        info.ReleaseMemoryAtOnce = true;
+        try { info.FreeMemory(second); }
+        finally { info.ReleaseMemoryAtOnce = false; }
+        Assert.False(info.FinishReleases());
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
+    public void AllocationRetriesWhenTheReleaseFinishesDuringTheFailedCall()
+    {
+        if (_vulkan is null) return;
+        var info = _vulkan.DeviceInfo;
+        var request = new MemoryAllocateInfo { SType = StructureType.MemoryAllocateInfo, AllocationSize = 0x10000 };
+        info.FinishReleases();
+        Assert.Equal(Result.Success, info.AllocateMemory(request, out var first));
+        var releases = typeof(GpuDeviceInfo).GetField("_releases", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(info)!;
+        lock (releases)
+        {
+            info.FreeMemory(first);
+            // The driver has decided the heap is full. Its pending free completes before that error returns.
+            info.SimulateExhaustedMemoryType = _ => info.FinishReleases();
+            try
+            {
+                Assert.Equal(Result.Success, info.AllocateMemory(request, out var second));
+                info.FreeMemory(second);
+            }
+            finally { info.SimulateExhaustedMemoryType = null; }
+        }
+        info.FinishReleases();
+    }
+
+    [Fact]
     public void FixtureDisposalFreesRetainedSlabMemory()
     {
         var fixture = new HeadlessVulkanFixture();

@@ -238,6 +238,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     {
         Vk.DeviceWaitIdle(Device);
         _deviceInfo?.Slabs.Destroy();
+        _deviceInfo?.FinishReleases();
         _deviceInfo?.DxgiBudget?.Dispose();
         Vk.DestroyDevice(Device, null);
         if (_debugUtils is { } debugUtils)

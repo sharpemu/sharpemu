@@ -89,6 +89,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _scheduler.Dispose();
                 _deviceInfo.DxgiBudget?.Dispose();
                 _deviceInfo.Slabs.Destroy();
+                _deviceInfo.FinishReleases();
                 DestroyGuestPipelineCaches();
                 if (_pipelineCache.Handle != 0)
                 {
