@@ -142,8 +142,8 @@ internal static unsafe partial class VulkanVideoPresenter
             internal DirectKey[] TargetNames = [];
             internal int Dynamic;
             internal long ImageEpoch;
-            internal ulong VertexHandle;
-            internal ulong PixelHandle;
+            internal KeptDescriptorSet? VertexKept;
+            internal KeptDescriptorSet? PixelKept;
             internal StrandHole Unstrandable;
             internal IShaderFrontend? Frontend;
             internal uint[][] PreparedTextures = [];
@@ -398,19 +398,19 @@ internal static unsafe partial class VulkanVideoPresenter
             _directArguments = null;
         }
 
-        private DescriptorSet FindDirectSet(DirectRecipe recipe, bool pixel)
+        private KeptDescriptorSet FindDirectSet(DirectRecipe recipe, bool pixel)
         {
             var sets = _directSets ??= new KeptDescriptorSets(_deviceInfo, _scheduler);
             var entry = recipe.Entry;
             if (pixel)
             {
                 var found = sets.Find(recipe.PixelSet, recipe.PixelImagesOnly, entry.PixelSetLayout, in entry.PixelDemand, recipe.Writes + recipe.VertexWrites, recipe.PixelWrites);
-                recipe.PixelHandle = found.Handle;
+                Volatile.Write(ref recipe.PixelKept, found);
                 return found;
             }
 
             var vertex = sets.Find(recipe.VertexSet, recipe.VertexImagesOnly, entry.SetLayout, in entry.Demand, recipe.Writes, recipe.VertexWrites);
-            recipe.VertexHandle = vertex.Handle;
+            Volatile.Write(ref recipe.VertexKept, vertex);
             return vertex;
         }
 
@@ -1381,7 +1381,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            var bound = FindDirectSet(recipe, pixel);
+            var bound = FindDirectSet(recipe, pixel).Set;
             _vk.CmdBindDescriptorSets(command, PipelineBindPoint.Graphics, entry.Layout, index, 1, &bound, 0, null);
         }
 

@@ -76,8 +76,8 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         public object Recipe;
         public DirectVariant Variant;
-        public ulong VertexSet;
-        public ulong PixelSet;
+        public KeptDescriptorSet? VertexSet;
+        public KeptDescriptorSet? PixelSet;
     }
 
     private struct StrandIndices
@@ -694,8 +694,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 ref readonly var draw = ref batch.Draws[index];
                 if (_recipes[index - _firstDraw] is not { } recipe) return StrandHole.Recipe;
                 if (recipe.Unstrandable != StrandHole.None) return recipe.Unstrandable;
-                var vertexSet = Volatile.Read(ref recipe.VertexHandle);
-                var pixelSet = Volatile.Read(ref recipe.PixelHandle);
+                var (vertexKept, pixelKept) = (Volatile.Read(ref recipe.VertexKept), Volatile.Read(ref recipe.PixelKept));
+                var (vertexSet, pixelSet) = (vertexKept?.Set.Handle ?? 0, pixelKept?.Set.Handle ?? 0);
                 var entry = recipe.Entry;
                 var pushes = recipe.VertexWrites != 0 && entry.UsesPushDescriptors;
                 if ((recipe.KeepsVertexSet && vertexSet == 0) || (recipe.KeepsPixelSet && pixelSet == 0) || ((pushes || recipe.HasData) && !KeepsImages(recipe))) return StrandHole.Sets;
@@ -744,7 +744,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     AddIndices(ref piece, counts, draw.Arguments, DrawArgumentBytes(recipe.Indexed, draw.Offsets));
                 }
 
-                AddRecipe(ref piece, recipe, draw.Variant, vertexSet, pixelSet);
+                AddRecipe(ref piece, recipe, draw.Variant, vertexKept, pixelKept);
                 if (!copied && indices is not null) AddIndices(ref piece, indices, draw.IndexAddress, (ulong)draw.Count << (recipe.IndexType == IndexType.Uint16 ? 1 : 2));
                 for (var stream = 0; stream < recipe.VertexStreams; stream++)
                 {
@@ -949,7 +949,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
-            private void AddRecipe(ref StrandPiece piece, DirectRecipe recipe, DirectVariant variant, ulong vertexSet, ulong pixelSet)
+            private void AddRecipe(ref StrandPiece piece, DirectRecipe recipe, DirectVariant variant, KeptDescriptorSet? vertexSet, KeptDescriptorSet? pixelSet)
             {
                 var recipes = _record.Recipes;
                 for (var index = _record.RecipeCount - 1; index >= piece.FirstRecipe; index--)

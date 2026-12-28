@@ -88,6 +88,82 @@ public sealed unsafe class DescriptorHeapTests(HeadlessVulkanFixture fixture) : 
         vulkan.AssertNoValidationMessages();
     }
 
+    // Two contents that go to the same slot in turn, as two draws of every frame do.
+    [Fact]
+    public void KeptSets_OfTwoContentsInOnePlaceStay()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new ImageTestHarness(vulkan);
+        var layout = CreateSamplerLayout(harness, 1);
+        try
+        {
+            harness.Run(() =>
+            {
+                using var kept = new KeptDescriptorSets(harness.Device, harness.Scheduler);
+                static uint SlotOf(int content) => (uint)content * 2654435769u >> 19;
+                var other = 2;
+                while (SlotOf(other) != SlotOf(1)) other++;
+                var demand = new DescriptorSetDemand(Samplers: 1);
+                var first = kept.Find(1, true, layout, in demand, null, 0);
+                var second = kept.Find(other, true, layout, in demand, null, 0);
+                Assert.True(kept.Keeps(1, true, first));
+                Assert.True(kept.Keeps(other, true, second));
+                Assert.Equal(2, kept.Writes);
+            });
+        }
+        finally
+        {
+            harness.Finish();
+            harness.Run(() => harness.Vk.DestroyDescriptorSetLayout(harness.Device.Device, layout, null));
+        }
+    }
+
+    // The set goes back when another content takes its place, and is written again when the first content returns.
+    [Fact]
+    public void KeptSets_AreNotKeptWhenWrittenAgain()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new ImageTestHarness(vulkan);
+        var layout = CreateSamplerLayout(harness, 1);
+        KeptDescriptorSets? kept = null;
+        try
+        {
+            static uint SlotOf(int content) => (uint)content * 2654435769u >> 19;
+            int[] others = [.. Enumerable.Range(2, 1 << 16).Where(static content => SlotOf(content) == SlotOf(1)).Take(2)];
+            KeptDescriptorSet Find(int content)
+            {
+                KeptDescriptorSet? found = null;
+                var demand = new DescriptorSetDemand(Samplers: 1);
+                harness.Run(() => found = (kept ??= new KeptDescriptorSets(harness.Device, harness.Scheduler)).Find(content, true, layout, in demand, null, 0));
+                harness.Finish();
+                return found!;
+            }
+
+            var first = Find(1);
+            foreach (var other in new[] { others[0], others[1], others[0] }) Find(other);
+            var again = Find(1);
+            Assert.Equal(first.Set.Handle, again.Set.Handle);
+            harness.Run(() =>
+            {
+                Assert.False(kept!.Keeps(1, true, first));
+                Assert.True(kept.Keeps(1, true, again));
+            });
+        }
+        finally
+        {
+            harness.Finish();
+            harness.Run(() =>
+            {
+                kept?.Dispose();
+                harness.Vk.DestroyDescriptorSetLayout(harness.Device.Device, layout, null);
+            });
+        }
+    }
+
     [Fact]
     public void RetiredPool_IsResetOnlyAfterItsTickCompletes()
     {
