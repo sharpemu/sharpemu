@@ -24,7 +24,7 @@ public enum SliceResult
 }
 
 // Submissions of every queue; one thread runs the slices, other threads enqueue and wait.
-public sealed class CommandStreamQueue
+public sealed partial class CommandStreamQueue
 {
     private sealed record ControlBarrier(ulong CutoffOrdinal, Action Work, Action Cancel);
 
@@ -224,8 +224,9 @@ public sealed class CommandStreamQueue
     }
 
     private const int MaxStreamStores = 1024;
-    // The dwords the stream stored last, each with the time of the guest by then (GuestClock).
-    private readonly Dictionary<ulong, (uint Value, long Time)> _streamStores = [];
+    // The dwords the stream stored last, each with the time of the guest by then (GuestClock). A release adds the graphics submission it lets
+    // lists follow and what was there before (CommandStreamQueue.RunAhead.cs).
+    private readonly Dictionary<ulong, (uint Value, long Time, uint? Before, ulong Followed)> _streamStores = [];
 
     // Called before the store, so that a step the guest takes because it saw the value is a later one.
     internal void NoteStreamStore(ulong address, ulong value, bool is64Bit)
@@ -234,8 +235,8 @@ public sealed class CommandStreamQueue
         if ((address & 3) != 0) return;
         if (_streamStores.Count >= MaxStreamStores) _streamStores.Clear();
         var time = GuestClock.Now;
-        _streamStores[address] = ((uint)value, time);
-        if (is64Bit) _streamStores[address + sizeof(uint)] = ((uint)(value >> 32), time);
+        _streamStores[address] = ((uint)value, time, null, 0);
+        if (is64Bit) _streamStores[address + sizeof(uint)] = ((uint)(value >> 32), time, null, 0);
     }
 
     // Something else was stored there, or a wait found another value.
@@ -489,18 +490,21 @@ public sealed class CommandStreamQueue
         get { lock (_gate) return _admissionOrdinal + 1; }
     }
 
-    // For a release or a flip (GpuCommandInterpreter.YieldsToOlderWork): whether compute work admitted before the given order can still go
-    // on. It runs first, without soft waits, and the release checks again. Work whose wait is unmet holds nothing up; where a look at the
+    // For a release or a flip (GpuCommandInterpreter.YieldsToOlderWork) of the submission with the given order: whether compute work older
+    // than it can still go on or, behind a graphics submission, a list that follows it (FindFollowers) and was admitted before the second
+    // order. It runs first, without soft waits, and the release checks again. Work whose wait is unmet holds nothing up; where a look at the
     // wait cannot tell, the work runs once, and again after other work got on. What only the host holds back goes on by itself: with
     // nothing else to run, the release is blocked until something wakes the queues.
-    internal bool YieldToOlderWork(int queueId, ulong admissionOrdinal, bool again, out bool blocked)
+    internal bool YieldToOlderWork(int queueId, ulong admissionOrdinal, ulong admittedBefore, bool again, out bool blocked)
     {
+        if (queueId == 0) FindFollowers(admissionOrdinal);
         _olderHeads.Clear();
         lock (_gate)
         {
             for (var other = 1; other < QueueCount; other++)
             {
-                if (other != queueId && _queues[other].First is { } head && head.Value.AdmissionOrdinal < admissionOrdinal) _olderHeads.Add(head.Value);
+                if (other != queueId && _queues[other].First is { } head && head.Value.AdmissionOrdinal < admittedBefore &&
+                    (head.Value.AdmissionOrdinal < admissionOrdinal || head.Value.PassedOrdinal == admissionOrdinal)) _olderHeads.Add(head.Value);
             }
         }
 
@@ -522,7 +526,7 @@ public sealed class CommandStreamQueue
         }
 
         var waits = (runs || held) && _releaseChecks[queueId]++ < MaxReleaseChecks;
-        _waitingReleases[queueId] = waits ? admissionOrdinal : 0;
+        _waitingReleases[queueId] = waits ? admittedBefore : 0;
         blocked = !runs;
         return waits;
     }
@@ -530,9 +534,29 @@ public sealed class CommandStreamQueue
     // A release waits for this submission (YieldToOlderWork).
     private bool ReleaseWaitsForLocked(CommandSubmission submission)
     {
-        foreach (var ordinal in _waitingReleases)
+        for (var queueId = 0; queueId < QueueCount; queueId++)
         {
-            if (ordinal > submission.AdmissionOrdinal)
+            if (_waitingReleases[queueId] > submission.AdmissionOrdinal && _queues[queueId].First is { } head &&
+                (head.Value.AdmissionOrdinal > submission.AdmissionOrdinal || head.Value.AdmissionOrdinal == submission.PassedOrdinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // A release that waits (YieldToOlderWork) holds back the submissions admitted after its own: the pause is ours, and on the GPU the
+    // releasing queue would have run on ahead of them. Only the lists that follow a graphics submission pass it. The oldest waiting release
+    // is never held and waits for nothing that it holds back, so one of them always lands. While only the host holds back what a compute
+    // release waits for, it is blocked itself and holds nobody: the graphics would idle behind it.
+    private bool HeldByReleaseLocked(CommandSubmission submission)
+    {
+        for (var queueId = 0; queueId < QueueCount; queueId++)
+        {
+            if (_waitingReleases[queueId] != 0 && _queues[queueId].First is { } head &&
+                head.Value.AdmissionOrdinal < submission.AdmissionOrdinal && head.Value.AdmissionOrdinal != submission.PassedOrdinal &&
+                (queueId == 0 || !head.Value.Blocked))
             {
                 return true;
             }
@@ -621,9 +645,12 @@ public sealed class CommandStreamQueue
         }
 
         bool complete;
+        // A list that no longer follows has not run a packet: it is held (HeldByReleaseLocked), not blocked on a wait.
+        var held = false;
         try
         {
-            complete = RunSlice(submission!, mayDeferForLanding, completedGpuTick);
+            held = !submission!.Started && submission.PassedOrdinal != 0 && !StillFollows(submission);
+            complete = !held && RunSlice(submission, mayDeferForLanding, completedGpuTick);
         }
         catch (Exception exception)
         {
@@ -660,7 +687,7 @@ public sealed class CommandStreamQueue
                 submission.DeferredSinceTicks = deferral is null ? 0 : deferredSince;
                 // A release that waits for older work stays runnable: it checks again on its next turn.
                 var yielded = _interpreters[submission.QueueId]?.TakeReleaseYield() == true;
-                submission.Blocked = deferral is null && !yielded && retryGeneration == _retryGeneration;
+                submission.Blocked = !held && deferral is null && !yielded && retryGeneration == _retryGeneration;
                 submission.BlockedSinceTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                 submission.BlockedPacketAddress = submission.Commands.CurrentPacketAddress;
                 _queues[submission.QueueId].AddFirst(submission);
@@ -745,6 +772,7 @@ public sealed class CommandStreamQueue
         processor.MayDeferForLanding = mayDeferForLanding;
         processor.CompletedGpuTick = completedGpuTick;
         processor.Queues = this;
+        _running = submission;
         processor.AdmissionOrdinal = submission.AdmissionOrdinal;
         _host.BeginSubmission(submission.QueueId, submission.SubmissionId, submission.GeometrySnapshots);
         processor.ConstantEngineComplete = true;
@@ -964,7 +992,7 @@ public sealed class CommandStreamQueue
                 var queueId = (_nextQueue + offset) % QueueCount;
                 if (_queues[queueId].First is { } head &&
                     (head.Value.AdmissionOrdinal <= control.CutoffOrdinal || ReleaseWaitsForLocked(head.Value)) &&
-                    !head.Value.Blocked)
+                    !head.Value.Blocked && !HeldByReleaseLocked(head.Value))
                 {
                     return queueId;
                 }
@@ -975,7 +1003,7 @@ public sealed class CommandStreamQueue
         {
             var queueId = (_nextQueue + offset) % QueueCount;
             if (_queues[queueId].First is { } head && !head.Value.Blocked && DeferralReadyLocked(head.Value) &&
-                !OlderStartsFirstLocked(head.Value))
+                !HeldByReleaseLocked(head.Value) && !OlderStartsFirstLocked(head.Value))
             {
                 return queueId;
             }
@@ -987,7 +1015,7 @@ public sealed class CommandStreamQueue
             for (var offset = 0; offset < QueueCount; offset++)
             {
                 var queueId = (_nextQueue + offset) % QueueCount;
-                if (_queues[queueId].First is { } head && !head.Value.Blocked)
+                if (_queues[queueId].First is { } head && !head.Value.Blocked && !HeldByReleaseLocked(head.Value))
                 {
                     return queueId;
                 }
@@ -1019,7 +1047,8 @@ public sealed class CommandStreamQueue
             }
 
             if (older is not null && (queueId != _lastListQueue || older != head) &&
-                older.Value.AdmissionOrdinal < submission.AdmissionOrdinal && CanStart(older.Value) && !older.Value.Blocked)
+                older.Value.AdmissionOrdinal < submission.AdmissionOrdinal && CanStart(older.Value) && !older.Value.Blocked &&
+                !HeldByReleaseLocked(head!.Value) && !HeldByReleaseLocked(older.Value))
             {
                 return true;
             }

@@ -167,7 +167,11 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     // Whether a look at a wait tells what it would read.
     public bool PeeksWaits { get; set; } = true;
-    public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) => PeeksWaits && GuestMemory.TryRead(address, destination);
+    // A look at a label that is held back finds it before it is in memory.
+    public delegate bool HeldLabelPeek(int queueId, ulong address, Span<byte> destination);
+    public HeldLabelPeek? PeekedLabel { get; set; }
+    public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) =>
+        PeekedLabel?.Invoke(queueId, address, destination) == true || (PeeksWaits && GuestMemory.TryRead(address, destination));
 
     public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination)
     {

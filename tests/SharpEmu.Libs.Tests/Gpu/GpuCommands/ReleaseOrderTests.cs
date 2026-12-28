@@ -6,8 +6,9 @@ using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.GpuCommands;
 
-// A release or a flip the CPU can observe lands after the compute submissions handed in before the stream reached it that can
-// still run, a soft wait included, and never waits for one that is blocked. For a compute queue only older ones count.
+// A release or a flip the CPU can observe lands after the older compute submissions that can still run, a soft wait included, and never
+// waits for one that is blocked. Behind a graphics submission the younger lists it kicked with a label count too; other younger work
+// stays behind the release.
 [Collection(CommandStreamQueueStateCollection.Name)]
 public sealed class ReleaseOrderTests
 {
@@ -78,6 +79,31 @@ public sealed class ReleaseOrderTests
 
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
         Assert.Equal(1u, host.ReadDword(Label));
+        Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+    }
+
+    [Fact]
+    public void YoungerComputeSubmissionDoesNotOvertakeAWaitingRelease()
+    {
+        // The next frame's cull was submitted without a wait and ran while this frame's graphics submission waited at a
+        // release: it overwrote the flags that submission had not read yet.
+        var (host, queue) = NewQueue();
+        RunOnFirstCompute(host, queue);
+        Enqueue(host, queue, FirstCompute, Compute, 1, Instances(5));
+        Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1), Instances(3));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(7));
+
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(5u, queue.GetInterpreter(1).InstanceCount);
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(1u, host.ReadDword(Label));
+        Assert.Equal(3u, queue.GetInterpreter(0).InstanceCount);
+        Assert.Equal(1u, queue.GetInterpreter(2).InstanceCount);
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
         Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
     }
 
@@ -269,5 +295,268 @@ public sealed class ReleaseOrderTests
         Assert.Equal(1u, host.ReadDword(Label));
         Assert.Equal(SliceResult.Completed, queue.ProcessOne());
         Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
+    }
+
+    // CommandStreamQueue.RunAhead.cs. The first release writes Label, which most of the younger lists here wait for, and lets the older
+    // compute submission go on, for which the graphics submission pauses again at its second release. As in the game, the lists are
+    // submitted without a copy of their commands.
+    private static (RecordingCommandStreamHost Host, CommandStreamQueue Queue) GraphicsPausesAtTwoReleases(bool softWaits = false, bool wide = false)
+    {
+        var (host, queue) = NewQueue(softWaits);
+        EnqueuePausingGraphics(host, queue, wide);
+        return (host, queue);
+    }
+
+    private static void EnqueuePausingGraphics(RecordingCommandStreamHost host, CommandStreamQueue queue, bool wide = false)
+    {
+        Enqueue(host, queue, FirstCompute, Compute, 1, Wait32(3, Label, 1));
+        Enqueue(host, queue, null, Graphics, 2, wide ? Release64(Label, 1) : Release32(Label, 1), Instances(3), Release32(SecondLabel, 1), Instances(4));
+    }
+
+    private static uint[] Release64(ulong label, ulong value) =>
+        StreamRunner.Packet(PacketOpcode.ReleaseMemory, 0x28u | (5u << 8), 2u << 29,
+            StreamRunner.Low(label), StreamRunner.High(label), StreamRunner.Low(value), StreamRunner.High(value), 0);
+
+    // The instance counts of two queues before the slice in which the second release lands.
+    private static (uint, uint) InstancesBeforeTheSecondRelease(RecordingCommandStreamHost host, CommandStreamQueue queue)
+    {
+        var seen = (0u, 0u);
+        for (var slices = 0; slices < 32 && host.ReadDword(SecondLabel) == 0; slices++)
+        {
+            seen = (queue.GetInterpreter(2).InstanceCount, queue.GetInterpreter(3).InstanceCount);
+            queue.ProcessOne();
+        }
+
+        Assert.Equal((1u, 4u), (host.ReadDword(SecondLabel), queue.GetInterpreter(0).InstanceCount));
+        return seen;
+    }
+
+    private static void RunUntilNothingCanRun(CommandStreamQueue queue)
+    {
+        var slices = 0;
+        while (queue.ProcessOne() is not (SliceResult.AllBlocked or SliceResult.NoWork)) Assert.True(++slices < 32, "the queue did not settle");
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ListsThatFollowAPausedSubmissionRunInItsPause(bool softWaits)
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases(softWaits);
+        const ulong own = Label + 0x80;
+        // The first list starts with work, waits for the graphics label and releases its own; the second waits for that one.
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(6), Wait32(3, Label, 1), Instances(7), Release32(own, 9));
+        Enqueue(host, queue, FirstCompute + 2, Compute + 0x200, 4, Wait32(3, own, 9), Instances(8));
+
+        Assert.Equal((7u, 8u), InstancesBeforeTheSecondRelease(host, queue));
+        Assert.Equal(9u, host.ReadDword(own));
+    }
+
+    private static uint[] FirstWaitForm(string form) => form switch
+    {
+        "native 32 equal" => Wait32(3, Label, 1),
+        "native 32 at least" => Wait32(5, Label, 1),
+        "native 64 equal" => StreamRunner.Packet(PacketOpcode.WaitRegisterMemory64, 0x13, Low, High, 1, 0, uint.MaxValue, uint.MaxValue, 0),
+        "native 64 at least" => StreamRunner.Packet(PacketOpcode.WaitRegisterMemory64, 0x15, Low, High, 1, 0, uint.MaxValue, uint.MaxValue, 0),
+        "wrapped 32, six dwords" => StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.WaitMemory32, Low, High, uint.MaxValue, 0x13, 1),
+        "wrapped 32, seven dwords" => StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.WaitMemory32, Low, High, uint.MaxValue, 1, 0x115, 0x19),
+        "wrapped 64" => StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.WaitMemory64, Low, High, uint.MaxValue, uint.MaxValue, 1, 0, 0x13, 0),
+        "partial mask" => StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13, Low, High, 1, 0xFFFF, 0),
+        "not equal" => Wait32(4, Label, 0),
+        "conditional wait" => Wait32(3 | 0x40, Label, 1),
+        "behind an indirect buffer" => StreamRunner.Concat(
+            StreamRunner.Packet(PacketOpcode.IndirectBuffer, StreamRunner.Low(Compute + 0x800), StreamRunner.High(Compute + 0x800), 2), Wait32(3, Label, 1)),
+        "behind a conditional execution" => StreamRunner.Concat(
+            StreamRunner.Packet(PacketOpcode.ConditionalExecute, Low, High, 0, 0), Wait32(3, Label, 1)),
+        "behind a rewind" => StreamRunner.Concat(StreamRunner.Packet(PacketOpcode.Rewind, 1u << 31), Wait32(3, Label, 1)),
+        _ => throw new ArgumentOutOfRangeException(nameof(form)),
+    };
+
+    private static uint Low => StreamRunner.Low(Label);
+
+    private static uint High => StreamRunner.High(Label);
+
+    [Theory]
+    [InlineData("native 32 equal", true)]
+    [InlineData("native 32 at least", true)]
+    [InlineData("native 64 equal", true)]
+    [InlineData("native 64 at least", true)]
+    [InlineData("wrapped 32, six dwords", true)]
+    [InlineData("wrapped 32, seven dwords", true)]
+    [InlineData("wrapped 64", true)]
+    [InlineData("partial mask", true)]
+    [InlineData("not equal", true)]
+    [InlineData("conditional wait", false)]
+    [InlineData("behind an indirect buffer", false)]
+    [InlineData("behind a conditional execution", false)]
+    [InlineData("behind a rewind", false)]
+    public void EveryFormOfAnUnconditionalFirstWaitIsReadAndAnythingElseStaysHeld(string form, bool ahead)
+    {
+        // The other 64-bit waits read a label that a 32-bit release wrote.
+        var (host, queue) = GraphicsPausesAtTwoReleases(wide: form == "native 64 at least");
+        host.WriteWords(Compute + 0x800, StreamRunner.Packet(PacketOpcode.Nop, 0));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, FirstWaitForm(form), Instances(7));
+
+        Assert.Equal(ahead ? 7u : 1u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+    }
+
+    [Theory]
+    [InlineData("no wait")]
+    [InlineData("own label")]
+    [InlineData("nobody wrote the value")]
+    [InlineData("the previous frame wrote the value")]
+    [InlineData("the label had the value before")]
+    public void ListThatDoesNotFollowThePausedSubmissionStaysHeld(string list)
+    {
+        // The cull at a camera cut has no wait. The other lists wait for a value this frame's graphics submission did not bring.
+        const ulong other = Label + 0x80;
+        var (host, queue) = NewQueue();
+        if (list == "nobody wrote the value") host.WriteDword(other, 5);
+        if (list == "the label had the value before") host.WriteDword(Label, 1);
+        if (list == "the previous frame wrote the value")
+        {
+            Enqueue(host, queue, null, SecondGraphics, 1, Release32(other, 5));
+            Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        }
+
+        EnqueuePausingGraphics(host, queue);
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, list switch
+        {
+            "no wait" => Instances(6),
+            "own label" => StreamRunner.Concat(Release32(Label, 1), Wait32(3, Label, 1)),
+            "the label had the value before" => Wait32(3, Label, 1),
+            _ => Wait32(3, other, 5),
+        }, Instances(7));
+
+        Assert.Equal(1u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+    }
+
+    [Theory]
+    [InlineData(false, 1u)]
+    [InlineData(true, 6u)]
+    public void AnOlderHeldListIsNotPassed(bool behindAListThatRunsAhead, uint olderQueue)
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        if (behindAListThatRunsAhead) Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Wait32(3, Label, 1), Instances(6));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x200, 4, Instances(9));
+        Enqueue(host, queue, FirstCompute + 2, Compute + 0x300, 5, Wait32(3, Label, 1), Instances(7));
+
+        Assert.Equal((olderQueue, 1u), InstancesBeforeTheSecondRelease(host, queue));
+        RunUntilNothingCanRun(queue);
+        Assert.Equal((9u, 7u), (queue.GetInterpreter(2).InstanceCount, queue.GetInterpreter(3).InstanceCount));
+    }
+
+    [Fact]
+    public void AListThatRunsAheadMayBlockAgainOnTheSubmissionItPassed()
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Wait32(3, Label, 1), Instances(6), Wait32(3, SecondLabel, 1), Instances(7));
+
+        Assert.Equal(6u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AListIsReadAgainBeforeItRunsAhead(bool resetLabel)
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(6), Wait32(3, Label, 1), Instances(7));
+        for (var slices = 0; slices < 16 && queue.GetInterpreter(0).InstanceCount != 3; slices++) queue.ProcessOne();
+        Assert.Equal((3u, 0u), (queue.GetInterpreter(0).InstanceCount, host.ReadDword(SecondLabel)));
+
+        // The list was read in the first pause. Now the guest resets the label, or replaces the wait by a NOP.
+        if (resetLabel) host.WriteDword(Label, 0);
+        else host.WriteWords(Compute + 0x108, StreamRunner.Packet(PacketOpcode.Nop, 0, 0, 0, 0, 0, 0));
+
+        Assert.Equal(1u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(resetLabel ? 6u : 7u, queue.GetInterpreter(2).InstanceCount);
+        host.WriteDword(Label, 1);
+        queue.RetryBlocked();
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+    }
+
+    // A label holds the same value in every frame. In the second one the list is read while the note of the first frame is still the
+    // newest: it names a submission that has ended, and must not stick.
+    [Fact]
+    public void AListFollowsTheNewestReleaseOfALabelThatRepeats()
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        InstancesBeforeTheSecondRelease(host, queue);
+        RunUntilNothingCanRun(queue);
+        host.WriteDword(Label, 0);
+        host.WriteDword(SecondLabel, 0);
+        Enqueue(host, queue, null, Graphics + 0x100, 3, Release32(Label + 0x80, 1), Instances(5), Release32(Label, 1), Instances(6),
+            Release32(SecondLabel, 1), Instances(7));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 4, Wait32(3, Label, 1), Instances(8));
+
+        for (var slices = 0; slices < 48 && host.ReadDword(SecondLabel) == 0 && queue.GetInterpreter(2).InstanceCount != 8; slices++) queue.ProcessOne();
+        Assert.Equal((8u, 0u), (queue.GetInterpreter(2).InstanceCount, host.ReadDword(SecondLabel)));
+    }
+
+    [Fact]
+    public void AListTheGpuMayStillWriteStaysHeld()
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        host.GpuWrittenCommandData = static (address, _) => address == Compute + 0x100;
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Wait32(3, Label, 1), Instances(7));
+
+        Assert.Equal(1u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+    }
+
+    // A list that started while the graphics submission waited for the CPU follows it by the wait it stands at, or by one it has passed
+    // since. The end of the frame waits for it as for one that has not started.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TheEndOfAFrameLandsAfterAKickedListThatHadStarted(bool passedItsWait)
+    {
+        const ulong graphicsGo = Label + 0x80;
+        const ulong computeGo = Label + 0x90;
+        var (host, queue) = NewQueue();
+        var (kick, stop) = (Release32(SecondLabel, 7), Wait32(3, graphicsGo, 1));
+        Enqueue(host, queue, null, Graphics, 1, passedItsWait ? kick : stop, passedItsWait ? stop : kick, Release32(Label, 7));
+        Enqueue(host, queue, FirstCompute, Compute, 2, Wait32(3, SecondLabel, 7), passedItsWait ? Wait32(3, computeGo, 1) : Instances(1), Instances(5));
+        RunUntilNothingCanRun(queue);
+        Assert.Equal((0u, 1u), (host.ReadDword(Label), queue.GetInterpreter(1).InstanceCount));
+
+        host.WriteDword(graphicsGo, 1);
+        host.WriteDword(computeGo, 1);
+        queue.RetryBlocked();
+        for (var slices = 0; slices < 24 && host.ReadDword(Label) == 0; slices++) queue.ProcessOne();
+        Assert.Equal((7u, 5u), (host.ReadDword(Label), queue.GetInterpreter(1).InstanceCount));
+    }
+
+    // While only the host holds the older work back, the release is blocked and the younger list still behind it.
+    [Fact]
+    public void YoungerListStaysHeldWhileTheHostHoldsTheOlderWorkBack()
+    {
+        var (host, queue) = NewQueue();
+        var held = true;
+        host.DeferredLabelRead = (int _, ulong address, ulong _, out bool deferred, out ulong value) =>
+        {
+            (deferred, value) = (false, 0);
+            return !held || address != SecondLabel;
+        };
+        Enqueue(host, queue, FirstCompute, Compute, 1, Wait32(3, SecondLabel, 0), Instances(5));
+        Enqueue(host, queue, null, Graphics, 2, Release32(Label, 1), Instances(3));
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(7));
+
+        RunUntilNothingCanRun(queue);
+        Assert.Equal((0u, 1u), (host.ReadDword(Label), queue.GetInterpreter(2).InstanceCount));
+        held = false;
+        queue.NotifyPublicationCompleted();
+        for (var slices = 0; slices < 24 && host.ReadDword(Label) == 0; slices++) queue.ProcessOne();
+        Assert.Equal((5u, 3u, 1u), (queue.GetInterpreter(1).InstanceCount, queue.GetInterpreter(0).InstanceCount, queue.GetInterpreter(2).InstanceCount));
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
     }
 }

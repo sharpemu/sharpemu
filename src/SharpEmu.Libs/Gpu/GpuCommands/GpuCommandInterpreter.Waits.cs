@@ -84,11 +84,12 @@ public sealed partial class GpuCommandInterpreter
         if (!satisfied)
         {
             if (!deferred) Queues?.ForgetStreamStores(address, is64Bit ? 8UL : 4UL);
-            _unmetWait = (compareFunction, address, reference, mask, is64Bit);
+            UnmetWait = new LabelWait(compareFunction, address, reference, mask, is64Bit);
             Suspend();
             return;
         }
 
+        Queues?.NoteMetWait(new LabelWait(compareFunction, address, reference, mask, is64Bit));
         // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
         // stream stored it itself.
         if (!deferred && Queues?.HoldsStreamStore(address, value, is64Bit, _host.NewestGuestOrderPoint) != true)
@@ -106,16 +107,10 @@ public sealed partial class GpuCommandInterpreter
     }
 
     // The wait that stopped the last slice of this queue.
-    private (uint Function, ulong Address, ulong Reference, ulong Mask, bool Is64Bit)? _unmetWait;
+    internal LabelWait? UnmetWait { get; private set; }
 
     // Whether the label the queue stopped at meets its wait by now. Null when a look cannot tell.
-    internal bool? MeetsWait()
-    {
-        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
-        bytes.Clear();
-        return _unmetWait is { } wait && _host.TryPeekWaitOperand(QueueId, wait.Address, bytes[..(wait.Is64Bit ? sizeof(ulong) : sizeof(uint))]) &&
-            WaitOperation.TryCompare(BitConverter.ToUInt64(bytes), wait.Reference, wait.Mask, wait.Function, out var met) ? met : null;
-    }
+    internal bool? MeetsWait() => UnmetWait?.IsMet(_host, QueueId);
 
     // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the wait of this packet passed, on a label another queue's release wrote, but the
     // work in front of that release has not completed on the GPU. While another queue's head may run, the packet suspends

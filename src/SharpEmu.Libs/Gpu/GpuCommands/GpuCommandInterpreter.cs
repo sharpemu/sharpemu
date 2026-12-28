@@ -258,7 +258,7 @@ public sealed partial class GpuCommandInterpreter
 
         execution.Suspended = false;
         execution.MadeProgress = false;
-        _unmetWait = null;
+        UnmetWait = null;
         HeldByHost = false;
         _suspendedForLanding = false;
         // A soft wait of a submission that will not run again (dropped, cancelled or discarded) ends here.
@@ -691,7 +691,7 @@ public sealed partial class GpuCommandInterpreter
         return consumed;
     }
 
-    private static bool WaitsForMemory(uint header) => PacketHeader.Opcode(header) switch
+    internal static bool WaitsForMemory(uint header) => PacketHeader.Opcode(header) switch
     {
         PacketOpcode.WaitRegisterMemory or PacketOpcode.WaitRegisterMemory64 or PacketOpcode.MemorySemaphore or PacketOpcode.Rewind => true,
         PacketOpcode.Nop => PacketHeader.CustomCode(header) is PacketCustomCode.WaitMemory32 or PacketCustomCode.WaitMemory64 or PacketCustomCode.WaitFlipDone,

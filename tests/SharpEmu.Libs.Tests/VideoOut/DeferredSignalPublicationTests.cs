@@ -312,6 +312,49 @@ public sealed class DeferredSignalPublicationTests
         Assert.Equal(0, harness.Pending.Count);
     }
 
+    // A list that passes a paused release (CommandStreamQueue.RunAhead.cs) starts on a label that is still held back, sees the store the
+    // graphics held back in front of it, and keeps its own store behind the label. The release it passed is not there yet.
+    [Fact]
+    public void AListThatPassesAReleaseKeepsItsOrderToHeldBackStores()
+    {
+        const ulong label = StreamRunner.LabelAddress;
+        const ulong end = label + 0x10;
+        const ulong foreign = label + 0x20;
+        const ulong flag = label + 0x200;
+        const ulong reply = label + 0x280;
+        const ulong list = StreamRunner.DataAddress + 0x400;
+        using var harness = new DeferredSignalHarness();
+        harness.Pending.ForwardHeldWrites = true;
+        var host = harness.Runner.Host;
+        host.PeekedLabel = (queue, address, bytes) =>
+            harness.Pending.TryOverlayLabels(queue, address, bytes, out var covered, out _) && covered == (1 << bytes.Length) - 1;
+        harness.AddDump();
+        harness.Pending.Register(harness.Pending.AddOrdering(9), harness.Scheduler.CurrentTick);
+        harness.Scheduler.Flush();
+        // Another queue's label is held back, so the store of the graphics behind a wait for it is too.
+        Assert.True(((ICommandStreamHost)harness.Presenter).TryDeferEndOfPipe(9, new EndOfPipeWrite(EndOfPipeWriteKind.Write32, 1, foreign, 1)));
+
+        static uint[] Wait(ulong address, uint value) => StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13,
+            StreamRunner.Low(address), StreamRunner.High(address), value, uint.MaxValue, 0);
+        static uint[] Store(ulong address, uint value) => StreamRunner.Packet(PacketOpcode.WriteData, 0x00000500u,
+            StreamRunner.Low(address), StreamRunner.High(address), value);
+        static uint[] Instances(uint count) => StreamRunner.Packet(PacketOpcode.NumInstances, count);
+        var graphics = StreamRunner.Concat(Wait(foreign, 1), Store(flag, 5), Label(label, 1), Instances(3), Label(end, 1), Instances(4));
+        var compute = StreamRunner.Concat(Wait(label, 1), Wait(flag, 5), Store(reply, 6), Instances(7));
+        host.WriteWords(StreamRunner.CommandAddress, graphics);
+        host.WriteWords(list, compute);
+        harness.Queue.EnqueueGraphics(StreamRunner.CommandAddress, (uint)graphics.Length, 1, null);
+        harness.Queue.EnqueueCompute(0x21, list, (uint)compute.Length, 2, null);
+
+        for (var slices = 0; slices < 8 && harness.Queue.GetInterpreter(2).InstanceCount != 7; slices++) harness.Queue.ProcessOne();
+        Assert.Equal((7u, 3u), (harness.Queue.GetInterpreter(2).InstanceCount, harness.Queue.GetInterpreter(0).InstanceCount));
+        Assert.Equal((0u, 0u, 0u), (host.ReadDword(flag), host.ReadDword(label), host.ReadDword(reply)));
+
+        Assert.Equal(SliceResult.Completed, harness.Queue.ProcessOne());
+        PublishAll(harness);
+        Assert.Equal((5u, 1u, 6u, 1u), (host.ReadDword(flag), host.ReadDword(label), host.ReadDword(reply), host.ReadDword(end)));
+    }
+
     [Fact]
     public void ReadModifyWriteAfterForeignLabelWaitSuspendsUntilTheLabelPublishes()
     {
