@@ -35,15 +35,22 @@ internal sealed unsafe class SparseGuestArena
     private readonly bool[] _resident;
     private readonly List<DeviceMemory> _memories = [];
     private DeviceMemory _zero;
-    private CommandPool _clearPool;
-    private CommandBuffer _clear;
-    private VkSemaphore _prior, _boundSemaphore;
-    private Fence _fence;
-    private bool _pending, _incompleteSubmission;
+    private readonly List<Bind> _binds = [];
+    private bool _incompleteSubmission;
     private int _references = 1;
     // While the arena is being made a failure is reported to the caller instead of ending the process.
     private bool _creating = true;
     private VkBuffer _handle;
+
+    // What one bind and the clear behind it hold until the fence signals.
+    private sealed class Bind
+    {
+        public CommandPool ClearPool;
+        public CommandBuffer Clear;
+        public VkSemaphore Prior, Bound;
+        public Fence Fence;
+        public bool Pending;
+    }
 
     private SparseGuestArena(GpuDeviceInfo device, SubmissionScheduler scheduler, VkBuffer handle, ulong begin, ulong size,
         uint memoryType, ulong granule, ulong deviceAddress)
@@ -230,25 +237,26 @@ internal sealed unsafe class SparseGuestArena
         var submitted = false;
         // Every block aliases the zero block, so clearing the first clears it.
         Submit(binds, binds.AsSpan(0, 1), ref submitted);
-        WaitPrevious();
+        foreach (var bind in _binds) Wait(bind);
     }
 
     // The same bracket as SparseAddressTable.Submit: sparse bindings have no implicit ordering with command buffers, so
     // earlier work finishes before the bind and every later submission on the queue waits for the zeroing that follows it.
+    // The queue orders a bind behind the one before it, so nothing here waits for the GPU: a load binds the blocks of a
+    // growing buffer many times within one submission.
     private void Submit(ReadOnlySpan<SparseMemoryBind> binds, ReadOnlySpan<SparseMemoryBind> cleared, ref bool submitted)
     {
-        WaitPrevious();
-        PrepareSync();
-        RecordClear(cleared);
+        var bind = TakeBind();
+        RecordClear(bind, cleared);
         fixed (SparseMemoryBind* p = binds)
         {
             var buffer = new SparseBufferMemoryBindInfo { Buffer = _handle, BindCount = (uint)binds.Length, PBinds = p };
-            var prior = _prior;
-            var bound = _boundSemaphore;
+            var prior = bind.Prior;
+            var bound = bind.Bound;
             var before = new SubmitInfo { SType = StructureType.SubmitInfo, SignalSemaphoreCount = 1, PSignalSemaphores = &prior };
             var submit = new BindSparseInfo { SType = StructureType.BindSparseInfo, BufferBindCount = 1, PBufferBinds = &buffer,
                 WaitSemaphoreCount = 1, PWaitSemaphores = &prior, SignalSemaphoreCount = 1, PSignalSemaphores = &bound };
-            var clear = _clear;
+            var clear = bind.Clear;
             var all = PipelineStageFlags.AllCommandsBit;
             var after = new SubmitInfo { SType = StructureType.SubmitInfo, WaitSemaphoreCount = 1, PWaitSemaphores = &bound,
                 PWaitDstStageMask = &all, CommandBufferCount = 1, PCommandBuffers = &clear };
@@ -258,52 +266,59 @@ internal sealed unsafe class SparseGuestArena
                 _incompleteSubmission = true;
                 Check(_device.Vk.QueueBindSparse(_device.SparseQueue, 1, &submit, default), "queue bind sparse");
                 submitted = true;
-                Check(_device.Vk.QueueSubmit(_device.SparseQueue, 1, &after, _fence), "queue submit after the bind");
-                _pending = true;
+                Check(_device.Vk.QueueSubmit(_device.SparseQueue, 1, &after, bind.Fence), "queue submit after the bind");
+                bind.Pending = true;
                 _incompleteSubmission = false;
             }
         }
     }
 
-    private void PrepareSync()
+    // One whose work the GPU has finished, or a new one.
+    private Bind TakeBind()
     {
-        if (_fence.Handle != 0) return;
-        var info = new SemaphoreCreateInfo { SType = StructureType.SemaphoreCreateInfo };
-        Check(_device.Vk.CreateSemaphore(_device.Device, &info, null, out _prior), "creating a semaphore");
-        Check(_device.Vk.CreateSemaphore(_device.Device, &info, null, out _boundSemaphore), "creating a semaphore");
+        foreach (var used in _binds)
+        {
+            if (used.Pending && _device.Vk.GetFenceStatus(_device.Device, used.Fence) == Result.Success) Wait(used);
+            if (!used.Pending) return used;
+        }
+
+        var bind = new Bind();
+        _binds.Add(bind);
+        var vk = _device.Vk;
+        var semaphore = new SemaphoreCreateInfo { SType = StructureType.SemaphoreCreateInfo };
+        Check(vk.CreateSemaphore(_device.Device, &semaphore, null, out bind.Prior), "creating a semaphore");
+        Check(vk.CreateSemaphore(_device.Device, &semaphore, null, out bind.Bound), "creating a semaphore");
         var fence = new FenceCreateInfo { SType = StructureType.FenceCreateInfo };
-        Check(_device.Vk.CreateFence(_device.Device, &fence, null, out _fence), "creating a fence");
+        Check(vk.CreateFence(_device.Device, &fence, null, out bind.Fence), "creating a fence");
+        var pool = new CommandPoolCreateInfo { SType = StructureType.CommandPoolCreateInfo,
+            Flags = CommandPoolCreateFlags.TransientBit, QueueFamilyIndex = _device.SparseQueueFamily };
+        Check(vk.CreateCommandPool(_device.Device, &pool, null, out bind.ClearPool), "creating the clear pool");
+        var clear = new CommandBufferAllocateInfo { SType = StructureType.CommandBufferAllocateInfo,
+            CommandPool = bind.ClearPool, Level = CommandBufferLevel.Primary, CommandBufferCount = 1 };
+        Check(vk.AllocateCommandBuffers(_device.Device, &clear, out bind.Clear), "allocating the clear buffer");
+        return bind;
     }
 
-    private void WaitPrevious()
+    private void Wait(Bind bind)
     {
-        if (!_pending) return;
-        var fence = _fence;
-        Check(_device.Vk.WaitForFences(_device.Device, 1, &fence, true, ulong.MaxValue), "waiting for the previous bind");
-        _pending = false;
+        if (!bind.Pending) return;
+        var fence = bind.Fence;
+        Check(_device.Vk.WaitForFences(_device.Device, 1, &fence, true, ulong.MaxValue), "waiting for a bind");
         Check(_device.Vk.ResetFences(_device.Device, 1, &fence), "resetting the bind fence");
+        Check(_device.Vk.ResetCommandPool(_device.Device, bind.ClearPool, 0), "resetting the clear pool");
+        bind.Pending = false;
     }
 
-    private void RecordClear(ReadOnlySpan<SparseMemoryBind> binds)
+    private void RecordClear(Bind bind, ReadOnlySpan<SparseMemoryBind> cleared)
     {
         var vk = _device.Vk;
-        if (_clearPool.Handle == 0)
-        {
-            var info = new CommandPoolCreateInfo { SType = StructureType.CommandPoolCreateInfo,
-                Flags = CommandPoolCreateFlags.TransientBit, QueueFamilyIndex = _device.SparseQueueFamily };
-            Check(vk.CreateCommandPool(_device.Device, &info, null, out _clearPool), "creating the clear pool");
-            var alloc = new CommandBufferAllocateInfo { SType = StructureType.CommandBufferAllocateInfo,
-                CommandPool = _clearPool, Level = CommandBufferLevel.Primary, CommandBufferCount = 1 };
-            Check(vk.AllocateCommandBuffers(_device.Device, &alloc, out _clear), "allocating the clear buffer");
-        }
-        else Check(vk.ResetCommandPool(_device.Device, _clearPool, 0), "resetting the clear pool");
         var begin = new CommandBufferBeginInfo { SType = StructureType.CommandBufferBeginInfo, Flags = CommandBufferUsageFlags.OneTimeSubmitBit };
-        Check(vk.BeginCommandBuffer(_clear, &begin), "beginning the clear buffer");
-        foreach (var bind in binds) vk.CmdFillBuffer(_clear, _handle, bind.ResourceOffset, bind.Size, 0);
+        Check(vk.BeginCommandBuffer(bind.Clear, &begin), "beginning the clear buffer");
+        foreach (var block in cleared) vk.CmdFillBuffer(bind.Clear, _handle, block.ResourceOffset, block.Size, 0);
         var barrier = new MemoryBarrier { SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.TransferWriteBit,
             DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit };
-        vk.CmdPipelineBarrier(_clear, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
-        Check(vk.EndCommandBuffer(_clear), "ending the clear buffer");
+        vk.CmdPipelineBarrier(bind.Clear, PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        Check(vk.EndCommandBuffer(bind.Clear), "ending the clear buffer");
     }
 
     // A buffer that lives in the arena holds one reference; the cache holds the first.
@@ -319,12 +334,17 @@ internal sealed unsafe class SparseGuestArena
     {
         if (_incompleteSubmission)
             lock (_scheduler.QueueGate) _device.Vk.QueueWaitIdle(_device.SparseQueue);
-        try { WaitPrevious(); } catch (Exception) { /* device lost: still release what can be released */ }
         var vk = _device.Vk;
-        if (_fence.Handle != 0) vk.DestroyFence(_device.Device, _fence, null);
-        if (_prior.Handle != 0) vk.DestroySemaphore(_device.Device, _prior, null);
-        if (_boundSemaphore.Handle != 0) vk.DestroySemaphore(_device.Device, _boundSemaphore, null);
-        if (_clearPool.Handle != 0) vk.DestroyCommandPool(_device.Device, _clearPool, null);
+        foreach (var bind in _binds)
+        {
+            try { Wait(bind); } catch (Exception) { /* device lost: still release what can be released */ }
+            if (bind.Fence.Handle != 0) vk.DestroyFence(_device.Device, bind.Fence, null);
+            if (bind.Prior.Handle != 0) vk.DestroySemaphore(_device.Device, bind.Prior, null);
+            if (bind.Bound.Handle != 0) vk.DestroySemaphore(_device.Device, bind.Bound, null);
+            if (bind.ClearPool.Handle != 0) vk.DestroyCommandPool(_device.Device, bind.ClearPool, null);
+        }
+
+        _binds.Clear();
         _device.InvalidateDescriptorResources();
         if (_handle.Handle != 0) vk.DestroyBuffer(_device.Device, _handle, null);
         _handle = default;

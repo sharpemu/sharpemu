@@ -5,6 +5,7 @@ using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
@@ -340,6 +341,57 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
             Assert.False(grown.IsArenaBacked);
             Assert.Equal(2 * (size + 0x10000) + 0x4000, grown.RangeSize);
         });
+        harness.Shutdown();
+    }
+
+    // A load grows an arena many times within one submission. The queue orders the binds; none waits for the GPU.
+    [Fact]
+    public unsafe void BindingMoreOfTheArenaDoesNotWaitForTheGpu()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        var pattern = Pattern(Region);
+        harness.Write(address, pattern);
+        harness.Worker.Run(() => Assert.True(cache.ObtainBuffer(address, Large, isWritten: true).Buffer.IsArenaBacked));
+        harness.Finish();
+
+        var gate = _vulkan!.CreateTimelineSemaphore();
+        try
+        {
+            // Holds everything the queue gets from here on.
+            var hold = new SemaphoreSubmitInfo
+            {
+                SType = StructureType.SemaphoreSubmitInfo, Semaphore = new(gate), Value = 1, StageMask = PipelineStageFlags2.AllCommandsBit,
+            };
+            var submit = new SubmitInfo2 { SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold };
+            lock (harness.Scheduler.QueueGate)
+                Assert.Equal(Result.Success, _vulkan.Vk.QueueSubmit2(_vulkan.DeviceInfo.SparseQueue, 1, &submit, default));
+            var grown = Task.Run(() => harness.Worker.Run(() =>
+            {
+                for (var begin = 4 * Mib; begin + Large <= Region; begin += 4 * Mib) cache.ObtainBuffer(address + begin, Large, isWritten: true);
+            }));
+            var finished = grown.Wait(TimeSpan.FromSeconds(10));
+            var signal = new SemaphoreSignalInfo { SType = StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+            Assert.Equal(Result.Success, _vulkan.Vk.SignalSemaphore(_vulkan.Device, &signal));
+            grown.Wait();
+            Assert.True(finished);
+            harness.Finish();
+        }
+        finally
+        {
+            _vulkan.DestroySemaphore(gate);
+        }
+
+        foreach (var probe in new[] { 0UL, 4 * Mib, 8 * Mib })
+        {
+            var owner = harness.Worker.Run(() => Owner(cache, address + probe));
+            Assert.True(owner.IsArenaBacked);
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(owner, owner.Offset(address + probe), 4096));
+        }
+
         harness.Shutdown();
     }
 }
