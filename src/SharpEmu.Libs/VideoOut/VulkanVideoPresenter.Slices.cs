@@ -2037,12 +2037,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // As CommandThread.RecordHullsAhead does for the draws that the render thread records.
+        // As CommandThread.RecordHullsAhead does for the draws that the render thread records. A draw that has to make the bindless heap ends the batch.
         private void RecordHullsAhead(RenderSlice slice, int index)
         {
             var first = slice.Items[index];
-            for (var next = index; next < slice.Items.Count && slice.Items[next] is var item && item.OrderPoint == first.OrderPoint && item.GuestSyncs == first.GuestSyncs &&
-                _workerRecorder!.TryAddHull(AgcExports.CommandStreamTranslation.TessellationOf(item.Work)); next++)
+            for (var next = index; next < slice.Items.Count && slice.Items[next] is { Work: { } work } item && item.OrderPoint == first.OrderPoint &&
+                item.GuestSyncs == first.GuestSyncs && (_presenter.HasBindlessHeap || !AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work)) &&
+                _workerRecorder!.TryAddHull(AgcExports.CommandStreamTranslation.TessellationOf(work)); next++)
             {
             }
 

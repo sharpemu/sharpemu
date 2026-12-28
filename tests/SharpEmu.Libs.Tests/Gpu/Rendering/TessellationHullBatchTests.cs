@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
@@ -12,6 +13,7 @@ using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.VideoOut;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Rendering.RenderExecutorFixtures;
 
@@ -238,6 +240,56 @@ public sealed class TessellationHullBatchTests : IDisposable
         var hulls = _host.PreparedStages!.Where(static stage => stage.Program?.Stage == ShaderStageKind.Compute).ToList();
         Assert.Equal(3, hulls.Count);
         Assert.All(hulls, static hull => Assert.Equal((17ul * ControlPoints * 2 + 3) & ~3ul, hull.TessellationBuffers!.Indices.Size));
+    }
+
+    // The hulls that a worker records ahead meet the conditions of the draw in front of them: no heap that only the render thread can make, and no
+    // order point or wait in between.
+    [Theory]
+    [InlineData("nothing", 3)]
+    [InlineData("missing heap", 2)]
+    [InlineData("heap", 3)]
+    [InlineData("order point", 2)]
+    [InlineData("wait", 2)]
+    public void AWorkerRecordsOnlyTheHullsAheadThatItCanRecordNow(string third, int hulls)
+    {
+        const BindingFlags Members = PresenterUnderTest.InstanceMembers;
+        var draws = Resolve(1024, 4, 4, 4);
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        if (third is "heap") PresenterUnderTest.PresenterType.GetField("_heapSet", Members)!.SetValue(presenter, new Silk.NET.Vulkan.DescriptorSet(1));
+        if (third is "heap" or "missing heap")
+        {
+            var programs = draws[2].State.Programs;
+            var hull = programs.Tessellation!.Hull.Input.Stage;
+            var reader = new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Hash = 0x78, TessellationFactorBuffer = 0, Buffers = hull.Program!.Buffers,
+                Bindings = new BindingLayout { UsesBindlessHeap = true },
+            };
+            draws[2].State.Programs = new GraphicsPrograms(programs.VertexInput, programs.PixelInput)
+            {
+                Vertex = programs.Vertex, Pixel = programs.Pixel,
+                Tessellation = programs.Tessellation with { Hull = ComputeProgram(hull with { Program = reader }) },
+            };
+        }
+
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        PresenterUnderTest.RecordingHostType.GetField("_presenter", Members)!.SetValue(host, presenter);
+        PresenterUnderTest.RecordingHostType.GetField("_workerRecorder", Members)!.SetValue(host, _recorder);
+        var ahead = PresenterUnderTest.RecordingHostType.GetMethod("RecordHullsAhead", Members)!;
+        var slice = Activator.CreateInstance(ahead.GetParameters()[0].ParameterType, nonPublic: true)!;
+        var items = (System.Collections.IList)slice.GetType().GetField("Items")!.GetValue(slice)!;
+        var itemType = items.GetType().GetGenericArguments()[0];
+        for (var index = 0; index < draws.Length; index++)
+        {
+            var item = Activator.CreateInstance(itemType, nonPublic: true)!;
+            itemType.GetField("Work")!.SetValue(item, DrawWork(draws[index]));
+            if (index == 2 && third is "order point") itemType.GetField("OrderPoint")!.SetValue(item, 1L);
+            if (index == 2 && third is "wait") itemType.GetField("GuestSyncs")!.SetValue(item, 1L);
+            items.Add(item);
+        }
+
+        ahead.Invoke(host, [slice, 0]);
+        Assert.Equal(hulls, Steps().Count(static step => step == "dispatch"));
     }
 
     // A wait met by a label of the CPU posts no item: the commands behind it read what the CPU wrote before the label. A wait met by another queue
