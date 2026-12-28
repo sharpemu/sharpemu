@@ -109,10 +109,13 @@ public sealed class NewProgramsTests : IDisposable
         Assert.All(threads, static name => Assert.StartsWith("SharpEmu resolve worker", name));
         Assert.Equal(ResolvedDrawKind.Draw, first.Record!.Kind);
         Assert.False(stream.Knows);
+        // The worker also lets the host start the vertex part of the draw's pipeline.
+        Assert.Equal(first.Record.State.Programs.Vertex.Module, Assert.Single(guest.Host.ResolvedVertexPrograms).Module);
 
         stream.Draw(6);
         Assert.True(stream.Knows);
         Assert.IsType<AgcExports.DeferredDraw>(stream.Works[2]);
+        Assert.Single(guest.Host.ResolvedVertexPrograms);
         foreach (var work in stream.Works.ToArray()) stream.Translation.RunDeferred(work);
         Assert.Equal(["draw 3 1 0 0", "draw 4 1 0 0", "draw 6 1 0 0"], stream.Host.Calls.Where(static call => call.StartsWith("draw ", StringComparison.Ordinal)));
     }

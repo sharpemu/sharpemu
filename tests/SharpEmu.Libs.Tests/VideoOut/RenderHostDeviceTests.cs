@@ -1393,6 +1393,60 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AVertexProgramsPart_CompilesWhenItsFirstDrawIsResolved_AndTheDrawLinksIt(bool culled)
+    {
+        if (!Ready() || !_vulkan.SupportsGraphicsPipelineLibrary)
+        {
+            return;
+        }
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.SetField("_graphicsPipelineLibraries", true);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var target = harness.MapBacked(0x10000, ReadWrite);
+        var vertices = harness.MapBacked(0x10000, ReadWrite);
+        var words = RegisterWords.Color(target, Size, Size);
+        harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices);
+        var banks = Banks(words);
+        banks.Context.RasterMode = banks.Context.RasterMode with { CullBack = culled, CullFront = culled };
+        var sink = new SliceDrawSink();
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(provider.CreateModules);
+            presenter.Run(() => new RenderExecutor(presenter.RenderHost, provider, sink).DrawAuto(1, banks, Draw()));
+            var parts = presenter.GetField<Dictionary<string, Pipeline>>("_graphicsLibraries");
+            Assert.Empty(parts);
+            for (var repeat = 0; repeat < 2; repeat++)
+            {
+                ShaderPipelineCache.StartVertexPart((IShaderPipelineHost)presenter.Instance, sink.Draw);
+                presenter.InvokeMethod("WaitForEarlyPixelLibraries");
+            }
+
+            var vertexPart = Assert.Single(parts.Values);
+            presenter.Run(() => new RenderExecutor(presenter.RenderHost, provider).DrawAuto(1, banks, Draw()));
+            presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
+            harness.Finish();
+
+            // The draw added the vertex input, pixel and output parts and linked the vertex part compiled before it.
+            Assert.Equal(4, parts.Count);
+            Assert.Contains(vertexPart, parts.Values);
+            var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
+            Assert.All(Enumerable.Range(0, (int)(Size * Size)), index => Assert.Equal(culled ? 0u : Red, BitConverter.ToUInt32(pixels, index * 4)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        harness.Shutdown();
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
     [InlineData(false, true)]

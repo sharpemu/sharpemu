@@ -2150,14 +2150,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         var depthState = withDepth ? depth.Target.State : default;
-        // A patch list without tessellation stages carries legacy rectangles, which are never
-        // culled. Tessellated patches rasterize as ordinary triangles and keep the guest's culling.
-        var rectangleList = topology == PrimitiveTopology.PatchList && vertexInput.Tessellation is null;
-        var mode = context.RasterMode;
-        parameters.NegativeOneToOne = !context.Clip.DirectXClipSpace;
-        parameters.DepthClipEnable = context.Clip.IsZClipEnabled;
-        parameters.ProvokingVertexLast = mode.ProvokingVertexLast;
-        parameters.Topology = topology;
+        FillRasterization(context, topology, vertexInput.Tessellation is not null, parameters);
         parameters.PrimitiveRestartEnable = primitiveRestartEnabled;
         parameters.Samples = samples;
         // Mixed attachments: the pixel program runs per pixel into the smaller color attachments.
@@ -2169,12 +2162,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.StencilTestEnable = depthState.StencilTestEnabled;
         parameters.StencilFront = withDepth ? depthState.FrontOperations : StencilOperations.Default;
         parameters.StencilBack = withDepth ? depthState.BackOperations : StencilOperations.Default;
-        parameters.CullBack = !rectangleList && mode.CullBack;
-        parameters.CullFront = !rectangleList && mode.CullFront;
-        parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
-        parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
-        parameters.OverRasterize = mode.OverRasterize && parameters.PolygonMode == PolygonMode.Fill &&
-            topology is not (PrimitiveTopology.PointList or PrimitiveTopology.LineList or PrimitiveTopology.LineStrip);
         for (var index = 0; index < colors.Length; index++)
         {
             var slot = colors[index].Slot;
@@ -2196,6 +2183,38 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         FillVertexInputState(vertexInput, vertexState);
         return (vertexStage, pixelStage);
     }
+
+    // The state a pipeline's vertex part takes besides its program: it comes from the registers, not from the draw's targets.
+    private static void FillRasterization(ContextRegisters context, PrimitiveTopology topology, bool tessellated, PipelineStaticParameters parameters)
+    {
+        // A patch list without tessellation stages carries legacy rectangles, which are never
+        // culled. Tessellated patches rasterize as ordinary triangles and keep the guest's culling.
+        var rectangleList = topology == PrimitiveTopology.PatchList && !tessellated;
+        var mode = context.RasterMode;
+        parameters.NegativeOneToOne = !context.Clip.DirectXClipSpace;
+        parameters.DepthClipEnable = context.Clip.IsZClipEnabled;
+        parameters.ProvokingVertexLast = mode.ProvokingVertexLast;
+        parameters.Topology = topology;
+        parameters.CullBack = !rectangleList && mode.CullBack;
+        parameters.CullFront = !rectangleList && mode.CullFront;
+        parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
+        parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
+        parameters.OverRasterize = mode.OverRasterize && parameters.PolygonMode == PolygonMode.Fill &&
+            topology is not (PrimitiveTopology.PointList or PrimitiveTopology.LineList or PrimitiveTopology.LineStrip);
+    }
+
+    // Lets the host compile the vertex part of a resolved draw's pipeline before the draw is recorded, beside the parts of the
+    // other draws a scene brings. Rectangles and tessellated patches build theirs with the pipeline.
+    internal static void StartVertexPart(IShaderPipelineHost host, ResolvedDraw record)
+    {
+        var programs = record.State.Programs;
+        if (record.Topology == PrimitiveTopology.PatchList || programs.VertexInput.Stage.Program is not { } program) return;
+        var parameters = new PipelineStaticParameters();
+        FillRasterization(record.Context, record.Topology, tessellated: false, parameters);
+        host.VertexProgramResolved(program, programs.Vertex.Module, parameters);
+    }
+
+    internal void StartVertexPart(ResolvedDraw record) => StartVertexPart(_host, record);
 
     internal static GraphicsPipelineKey KeyOf(GraphicsPipelineDescription description) => new()
     {

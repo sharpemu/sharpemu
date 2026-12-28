@@ -486,7 +486,11 @@ public static partial class AgcExports
 
             CompleteDirect(ref work.Candidate, sink.Draw, executor);
             if (work.NewPair is { Learned: false } pair && sink.Draw is { Kind: ResolvedDrawKind.Draw } record)
+            {
                 pair.Learn(WritesOf(record, registrations));
+                _pipelines!.StartVertexPart(record);
+            }
+
             return sink.Draw;
         }
 

@@ -96,6 +96,12 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
 
     public void VertexProgramRecorded(ulong module, ulong prewarmIdentity) => RecordedVertexPrograms.Add((module, prewarmIdentity));
 
+    // The programs the host could start a vertex part for, with its rasterization state.
+    public System.Collections.Concurrent.ConcurrentQueue<(ulong Module, PipelineStaticParameters Parameters)> ResolvedVertexPrograms { get; } = new();
+
+    public void VertexProgramResolved(ShaderProgramInfo program, ulong module, PipelineStaticParameters parameters) =>
+        ResolvedVertexPrograms.Enqueue((module, parameters));
+
     public RenderHostLimits Limits => new(16384, 16384, 16384, 16384);
 
     public bool TryResolveColorOutput(uint dataFormat, uint numberType, uint componentSwap, out Gen5PixelOutputKind outputKind, out Gen5ColorComponentMapping componentMapping)
