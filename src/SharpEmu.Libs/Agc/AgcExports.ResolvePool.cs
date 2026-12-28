@@ -470,8 +470,7 @@ public static partial class AgcExports
         {
             sink.Sequence = work.Sequence;
             sink.Draw = null;
-            // The programs a resolve finds depend on the shader registrations it began with.
-            var registrations = work.NewPair is null ? 0 : ShaderHeaderRegistry.Registrations;
+            var registrations = RegistrationsFor(work);
             if (work.Indexed)
             {
                 if (work.IndirectOffsets is { } offsets)
@@ -485,13 +484,18 @@ public static partial class AgcExports
             }
 
             CompleteDirect(ref work.Candidate, sink.Draw, executor);
-            if (work.NewPair is { Learned: false } pair && sink.Draw is { Kind: ResolvedDrawKind.Draw } record)
-            {
-                pair.Learn(WritesOf(record, registrations));
-                _pipelines!.StartVertexPart(record);
-            }
-
+            if (LearnNewPair(work, sink.Draw, registrations)) _pipelines!.StartVertexPart(sink.Draw!);
             return sink.Draw;
+        }
+
+        // The programs a resolve finds depend on the shader registrations it began with.
+        private static long RegistrationsFor(DeferredDraw work) => work.NewPair is null ? 0 : ShaderHeaderRegistry.Registrations;
+
+        private static bool LearnNewPair(DeferredDraw work, ResolvedDraw? resolved, long registrations)
+        {
+            if (work.NewPair is not { Learned: false } pair || resolved is not { Kind: ResolvedDrawKind.Draw }) return false;
+            pair.Learn(WritesOf(resolved, registrations));
+            return true;
         }
 
         // On a render worker recording a slice: the worker's result when it still holds, otherwise the
@@ -647,6 +651,7 @@ public static partial class AgcExports
             var executor = _joinExecutor ??= new RenderExecutor(_host.RenderHost!, _pipelines!, sink, _executor!.PendingWrites, _pool);
             sink.Sequence = deferred.Sequence;
             sink.Draw = null;
+            var registrations = RegistrationsFor(deferred);
             if (deferred.Indexed)
             {
                 var args = next ?? deferred.IndexedArguments;
@@ -662,6 +667,8 @@ public static partial class AgcExports
 
             if (RenderPhaseProfile.Enabled) Interlocked.Add(ref _deferredSerialTicks, Stopwatch.GetTimestamp() - started);
             CompleteDirect(ref deferred.Candidate, sink.Draw, executor);
+            // The workers may be refused every draw of a pair, when the GPU writes what its draws read.
+            LearnNewPair(deferred, sink.Draw, registrations);
             return sink.Draw ?? throw _host.Fatal("The serial resolve of a deferred draw produced no draw.");
         }
 

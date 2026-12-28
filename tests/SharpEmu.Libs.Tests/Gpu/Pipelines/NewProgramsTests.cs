@@ -120,6 +120,29 @@ public sealed class NewProgramsTests : IDisposable
         Assert.Equal(["draw 3 1 0 0", "draw 4 1 0 0", "draw 6 1 0 0"], stream.Host.Calls.Where(static call => call.StartsWith("draw ", StringComparison.Ordinal)));
     }
 
+    // The workers can be refused every draw of a pair (bytes the GPU still owns): the resolve in order tells about it then, else its
+    // draws would stay unknown, and a run of them could never be grouped.
+    [Fact]
+    public void AResolveInOrderTellsAboutAPairTheWorkersWereRefused()
+    {
+        var stream = Environment.CurrentManagedThreadId;
+        var guest = Guest(stores: false, _ =>
+            Environment.CurrentManagedThreadId == stream ? [] : throw new SerialResolveRequiredException("gpu owned read"));
+        using var translation = new Stream(guest);
+        translation.Draw(3);
+        var first = Assert.IsType<AgcExports.DeferredDraw>(Assert.Single(translation.Works));
+        Assert.True(first.Done.Wait(Patience));
+        Assert.Equal("gpu owned read", first.SerialReason);
+        translation.Translation.RunDeferred(first);
+
+        translation.Draw(4);
+        Assert.True(translation.Knows);
+        var second = Assert.IsType<AgcExports.DeferredDraw>(translation.Works[1]);
+        Assert.True(second.Done.Wait(Patience));
+        translation.Translation.RunDeferred(second);
+        Assert.Equal(["draw 3 1 0 0", "draw 4 1 0 0"], translation.Host.Calls.Where(static call => call.StartsWith("draw ", StringComparison.Ordinal)));
+    }
+
     // What a draw stores must be known before the commands behind it are read, so the command stream resolves it itself.
     [Fact]
     public void TheFirstDrawOfAPairThatStoresResolvesInTheStream()
