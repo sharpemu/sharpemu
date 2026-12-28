@@ -59,6 +59,56 @@ public sealed class Gen5DataShareAtomicStageTests
         Assert.Contains(CompiledMeshOpcodes(program), IsAtomic);
     }
 
+    [Theory]
+    [InlineData("DsAppend", SpirvOp.AtomicIAdd, 0u, 1u, 64u, 0)]
+    [InlineData("DsConsume", SpirvOp.AtomicISub, 0u, 5u, 64u, 1)]
+    [InlineData("DsAppend", SpirvOp.AtomicIAdd, 4u, 8u, 32u, 3)]
+    [InlineData("DsAppend", SpirvOp.AtomicIAdd, 16u, 20u, 64u, 9)]
+    [InlineData("DsConsume", SpirvOp.AtomicISub, 60u, 0u, 64u, 15)]
+    [InlineData("DsConsume", SpirvOp.AtomicISub, 60u, 4u, 64u, -1)]
+    public void LocalCounterAddsM0AndTheByteOffsetWithinTheGroupAllocation(
+        string opcode, SpirvOp atomic, uint m0, uint offset, uint waveSize, int expectedWord)
+    {
+        var program = Program(
+            MoveScalar(0, 124, m0),
+            DataShare(8, opcode, false, [Gen5Operand.Scalar(124)], [1], offset0: offset),
+            EndProgram(16));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = 128, ThreadCountX = 128, WaveSize = waveSize, LocalDataShareDwords = 16,
+            HostComputeSubgroup32 = true, HostWave64Supported = false,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        // An atomic can still appear in a block whose only incoming branch is constant false.
+        var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(shader.Spirv);
+        var constants = new Dictionary<uint, uint>();
+        var indices = new Dictionary<uint, uint>();
+        var guards = new Dictionary<uint, uint>();
+        uint block = 0, falseId = 0;
+        var updates = 0;
+        for (var i = 5; i < words.Length; i += (int)(words[i] >> 16))
+        {
+            switch ((SpirvOp)(words[i] & 0xffff))
+            {
+                case SpirvOp.ConstantFalse: falseId = words[i + 2]; break;
+                case SpirvOp.Constant: constants[words[i + 2]] = words[i + 3]; break;
+                case SpirvOp.AccessChain: indices[words[i + 2]] = words[i + 4]; break;
+                case SpirvOp.BranchConditional: guards[words[i + 2]] = words[i + 1]; break;
+                case SpirvOp.Label: block = words[i + 1]; break;
+                case SpirvOp.AtomicIAdd or SpirvOp.AtomicISub:
+                    Assert.Equal(atomic, (SpirvOp)(words[i] & 0xffff));
+                    Assert.Equal(expectedWord < 0, guards[block] == falseId);
+                    if (expectedWord >= 0)
+                        Assert.Equal((uint)expectedWord, constants[indices[words[i + 3]]]);
+                    updates++;
+                    break;
+            }
+        }
+        Assert.Equal(1, updates);
+    }
+
     // The GDS is shared by every wave of every stage, so its float min and max stay atomic in a pixel shader.
     [Theory]
     [InlineData("DsMinF32")]

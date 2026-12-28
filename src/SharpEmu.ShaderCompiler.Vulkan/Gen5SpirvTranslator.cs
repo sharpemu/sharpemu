@@ -3730,21 +3730,10 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            var offset = control.SingleOffsetBytes;
-            var m0 = GetRawSource(instruction, 0);
-            var baseAddress = ShiftRightLogical(m0, UInt(16));
-            var sizeBytes = BitwiseAnd(m0, UInt(0xFFFF));
-            var inBounds = _module.AddInstruction(
-                SpirvOp.ULessThan,
-                _boolType,
-                UInt(offset + 3),
-                sizeBytes);
-            var index = LdsIndex(baseAddress, offset);
-            var ldsInRange = LdsInRange(index);
-            if (ldsInRange != 0)
-            {
-                inBounds = LogicalAnd(inBounds, ldsInRange);
-            }
+            // For LDS, M0 supplies a byte address within the group, including zero.
+            var address = BitwiseAnd(GetRawSource(instruction, 0), UInt(0xFFFF));
+            var index = LdsIndex(address, control.SingleOffsetBytes);
+            var inBounds = LdsInRange(index, 1, _ldsGuestDwords == 0 ? _ldsDwordCount : _ldsGuestDwords);
             var destination = instruction.Destinations[0].Value;
             if (_pairedLanes)
             {
