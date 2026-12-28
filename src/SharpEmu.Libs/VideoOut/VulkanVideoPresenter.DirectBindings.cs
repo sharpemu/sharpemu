@@ -139,9 +139,31 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        // The heaps made ready since the draws last used an image anew, and the state they were made ready in.
+        private readonly List<BindlessHeapDescriptor> _directHeaps = [];
+        private (ulong Uses, ulong Tick, (long, long) Heap) _directHeapState;
+
+        private bool HoldsDirectHeaps(DirectRecipe recipe, uint* words) =>
+            _directHeapState == (_directImageUses, _scheduler.CurrentTick, _presenter.HeapState) &&
+            HoldsDirectHeaps(recipe.Vertex, words) && (recipe.Pixel is not { } pixel || HoldsDirectHeaps(pixel, words));
+
+        private bool HoldsDirectHeaps(DirectRecipeStage stage, uint* words)
+        {
+            for (var index = 0; index < stage.Layout.HeapViewCount; index++)
+                if (!_directHeaps.Contains(stage.Source.HeapOf(index, words + stage.WordOffset))) return false;
+            return true;
+        }
+
         // Runs before the targets are acquired: a record that names one of them leaves its image ready to be read.
         private void PrepareDirectHeap(DirectRecipe recipe, uint* words, bool opening)
         {
+            var state = (_directImageUses, _scheduler.CurrentTick, _presenter.HeapState);
+            if (_directHeapState != state)
+            {
+                _directHeapState = state;
+                _directHeaps.Clear();
+            }
+
             if (!opening)
             {
                 foreach (ref readonly var target in recipe.Remembered.AsSpan(recipe.TextureCount))
@@ -161,7 +183,12 @@ internal static unsafe partial class VulkanVideoPresenter
         private void WriteDirectHeaps(DirectRecipeStage stage, uint* words)
         {
             Span<uint> scratch = stackalloc uint[(int)HeapView.DwordCount];
-            for (var index = 0; index < stage.Layout.HeapViewCount; index++) _presenter.WriteHeapViews([stage.Source.HeapOf(index, words + stage.WordOffset)], scratch);
+            for (var index = 0; index < stage.Layout.HeapViewCount; index++)
+            {
+                var heap = stage.Source.HeapOf(index, words + stage.WordOffset);
+                _presenter.WriteHeapViews([heap], scratch);
+                if (!_directHeaps.Contains(heap)) _directHeaps.Add(heap);
+            }
         }
 
         private void CompleteDirectPublications(ulong address, ulong bytes)

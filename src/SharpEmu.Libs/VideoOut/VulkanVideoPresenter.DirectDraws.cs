@@ -1143,7 +1143,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!TryBeginDirectData(recipe, in draw)) return -1;
             var opening = FindDirectTargets(recipe, draw.Variant);
             var tick = _scheduler.CurrentTick;
-            if (recipe.Entry.UsesBindlessHeap)
+            if (recipe.Entry.UsesBindlessHeap && (opening || !HoldsDirectHeaps(recipe, words)))
             {
                 PrepareDirectHeap(recipe, words, opening);
                 // Filling an image of the heap ends the pass.

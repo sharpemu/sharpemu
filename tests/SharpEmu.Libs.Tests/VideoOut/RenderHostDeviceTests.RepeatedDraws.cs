@@ -432,9 +432,10 @@ public sealed unsafe partial class RenderHostDeviceTests
     // A record of the image table begins to name the draw's own target. The record finds the image before the target is acquired, so the image stays an
     // attachment for the pass and for the barrier of the next reader.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void ADrawKeepsATargetThatItsImageTableNames(bool general)
+    [InlineData(true, 1)]
+    [InlineData(false, 1)]
+    [InlineData(false, 5)]
+    public void ADrawKeepsATargetThatItsImageTableNames(bool general, int count)
     {
         using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || !vulkan.SupportsDynamicRendering) return;
@@ -454,6 +455,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             draws.Submit(() => draws.Record(draw));
         }
 
+        int[] together = [.. Enumerable.Range(0, count).Select(_ => draws.Again(draw, (uint)table, (uint)(table >> 32) | 32u << 16, 2, 0, (uint)record, (uint)(record >> 32), 4, 0))];
         draws.Write(table + 32, RegisterWords.Texture(target.BaseAddress, GuestPixelFormat.Bits8_8_8_8UNorm, Size, Size));
         draws.Presenter.Run(() => draws.Presenter.InvokeMethod("NoteHeapMemoryChanged"));
         var image = TargetImage(draws.Presenter, target);
@@ -461,7 +463,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         var access = AccessFlags.None;
         draws.Submit(() =>
         {
-            draws.Record(draw, general);
+            if (count == 1) draws.Record(draw, general);
+            else draws.RecordTogether(together[0], together[^1] + 1);
             access = image.Backing.State.Access;
         });
         Assert.NotNull(image.HeapChanged);

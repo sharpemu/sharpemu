@@ -569,6 +569,10 @@ internal static unsafe partial class VulkanVideoPresenter
         // commands before it would upload a texture again at every write of the guest that fills it.
         private readonly HashSet<CachedImage> _heapGuestWrittenImages = new(ReferenceEqualityComparer.Instance);
         private long _heapGuestWritesEpoch;
+        private long _heapImageChanges;
+
+        // While it stays the same within a submission, a heap prepared for one draw is ready for the next one too.
+        internal (long Memory, long Images) HeapState => (_heapMemoryEpoch, Volatile.Read(ref _heapImageChanges));
         // The image arrays share their elements (a record has one element in each), and so do the two sampler arrays.
         private readonly BindlessHeapViewTable _heapImageViews = new(BindlessHeap.CallRecordFirstIndex);
         private readonly BindlessHeapViewTable _heapSamplerViews = new(BindlessHeap.CallRecordFirstIndex);
@@ -762,6 +766,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 lock (_heapChangedImages)
                 {
                     (guestWrite ? _heapGuestWrittenImages : _heapChangedImages).Add(image);
+                    if (!guestWrite) _heapImageChanges++;
                 }
             };
             if (_imageCache is { } images)
