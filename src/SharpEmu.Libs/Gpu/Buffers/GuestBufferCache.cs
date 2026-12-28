@@ -4472,6 +4472,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    internal void ForEachBufferOver(ulong address, ulong size, Action<GpuBuffer, ulong, ulong> visit)
+    {
+        var end = address + size;
+        for (var index = _registry.FindFirstOverlappingIndex(address); index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
+        {
+            var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+            var (first, last) = (Math.Max(buffer.RangeBegin, address), Math.Min(buffer.RangeEnd, end));
+            if (first < last) visit(buffer, first, last - first);
+        }
+    }
+
     // Bytes that guest memory takes later go into the buffers over the range.
     internal void OverlayBuffers(ulong address, ReadOnlySpan<byte> bytes)
     {

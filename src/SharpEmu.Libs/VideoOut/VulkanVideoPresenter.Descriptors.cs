@@ -2537,8 +2537,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    // A held command write or a pending dump lands before the shader reads the range.
-                    CompleteOverlappingPublications(range.Base, size, includeLabels: false);
+                    // Behind the segment that ends in front of it, everything has its place.
+                    if (_worker && _presenter.LandsWithinSegment(range.Base, size, _segmentFirstSequence, _itemSequence))
+                        throw new SerialRequiredException("addressed publication", resumable: true, beginsSegment: _segment is not { Count: 0, Draws: 0 });
                     // Stream buffers do not populate the device-address page table.
                     _ = FindBuffer(range.Base, size);
                     if (_worker)
@@ -2547,7 +2548,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                     else
                     {
-                        _bufferCache.SynchronizeBuffersInRange(range.Base, size);
+                        _presenter.SynchronizeAddressedRange(range.Base, size);
                     }
                 }
             }

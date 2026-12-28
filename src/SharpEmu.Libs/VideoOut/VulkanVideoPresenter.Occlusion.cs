@@ -41,6 +41,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
             _guestPublications.HasOverlap(address, size, includeLabels);
 
+        internal bool LandsWithinSegment(ulong address, ulong size, long first, long item) => _guestPublications.LandsWithin(address, size, first, item);
+
         internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
         {
             if (OnCommandThread)
@@ -191,26 +193,57 @@ internal static unsafe partial class VulkanVideoPresenter
         // A GPU read after a dump gets the GPU-computed value in stream order; guest memory gets it later.
         private void OverlayPendingDumps(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
         {
-            var dumps = _guestPublications.DumpsOver(address, size);
-            if (dumps.Length == 0 || _occlusionQueries is not { HasGpuResults: true } queries) return;
+            foreach (var dump in _guestPublications.DumpsOver(address, size))
+                if (dump.GpuSlot >= 0) OverlayDump(dump, target, targetOffset, address, size);
+        }
+
+        private void OverlayDump(PendingGuestPublications.Entry dump, GpuBuffer target, ulong targetOffset, ulong address, ulong size)
+        {
+            if (_occlusionQueries is not { HasGpuResults: true } queries) return;
             Span<BufferCopy> regions = stackalloc BufferCopy[24];
-            foreach (var dump in dumps)
+            queries.EnsureDumpWritten((ulong)dump.GpuSlot);
+            var count = 0;
+            for (var block = 0; block < 24; block++)
             {
-                if (dump.GpuSlot < 0) continue;
-                queries.EnsureDumpWritten((ulong)dump.GpuSlot);
-                var count = 0;
-                for (var block = 0; block < 24; block++)
-                {
-                    if ((dump.DumpMask & (1u << block)) == 0) continue;
-                    var blockAddress = dump.Address + (ulong)block * dump.DumpStride;
-                    var first = Math.Max(blockAddress, address);
-                    var end = Math.Min(blockAddress + sizeof(ulong), address + size);
-                    if (first >= end) continue;
-                    var source = (block == 0 ? (ulong)dump.GpuSlot : VulkanOcclusionQueries.ReadySlotOffset) + (first - blockAddress);
-                    regions[count++] = new BufferCopy(source, targetOffset + (first - address), end - first);
-                }
-                if (count != 0) RecordDumpOverlay(queries.DumpValues, target, regions[..count]);
+                if ((dump.DumpMask & (1u << block)) == 0) continue;
+                var blockAddress = dump.Address + (ulong)block * dump.DumpStride;
+                var first = Math.Max(blockAddress, address);
+                var end = Math.Min(blockAddress + sizeof(ulong), address + size);
+                if (first >= end) continue;
+                var source = (block == 0 ? (ulong)dump.GpuSlot : VulkanOcclusionQueries.ReadySlotOffset) + (first - blockAddress);
+                regions[count++] = new BufferCopy(source, targetOffset + (first - address), end - first);
             }
+            if (count != 0) RecordDumpOverlay(queries.DumpValues, target, regions[..count]);
+        }
+
+        // Before a program reads the range by address: its buffers take what the CPU wrote, and what still has to land in guest memory there. A range is large,
+        // mostly the 16 MiB around a pointer, so a wait for everything on its way into it would hold the stream for bytes no one reads.
+        internal void SynchronizeAddressedRange(ulong address, ulong size)
+        {
+            // An upload can wait for the card. What lands meanwhile has to be uploaded too.
+            long landed;
+            do
+            {
+                landed = _guestPublications.Landed;
+                var landings = _guestPublications.LandingsOver(address, size, out var tick);
+                if (tick != 0) CompleteOverlappingPublications(address, size, includeLabels: false);
+                // A store that is being noted has the newest epoch already.
+                var epoch = _bufferCache.CpuDirtyEpoch - 1;
+                _bufferCache.SynchronizeBuffersInRange(address, size);
+                var older = false;
+                foreach (var landing in landings)
+                {
+                    var region = _bufferCache.RegionStamp(landing.Address, landing.Size);
+                    var held = landing.OverlaidAt.Region == region && !_bufferCache.HistoryTracker.CpuDirtiedSince(landing.Address, landing.Size, landing.OverlaidAt.DirtyEpoch);
+                    // One that comes again can cover what a newer one wrote.
+                    if (held && !older) continue;
+                    older = true;
+                    var (first, end) = (Math.Max(address, landing.Address), Math.Min(address + size, landing.End));
+                    if (landing.Payload is { } bytes) _bufferCache.OverlayBuffers(first, bytes.AsSpan((int)(first - landing.Address), (int)(end - first)));
+                    else if (landing.GpuSlot >= 0) _bufferCache.ForEachBufferOver(first, end - first, (buffer, start, length) => OverlayDump(landing, buffer, buffer.Offset(start), start, length));
+                    landing.OverlaidAt = first == landing.Address && end == landing.End ? (epoch, region) : (-1, -1);
+                }
+            } while (landed != _guestPublications.Landed);
         }
 
         private (long Writes, long Uploads) _overlaidWrites;

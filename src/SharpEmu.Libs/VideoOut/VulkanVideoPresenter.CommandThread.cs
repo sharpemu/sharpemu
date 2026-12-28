@@ -1045,6 +1045,7 @@ internal static partial class VulkanVideoPresenter
 
             // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
             item.Sequence = _enqueued + 1;
+            if (item.Dump is { } dump) Volatile.Write(ref dump.Sequence, item.Sequence);
             if (item.Work is not { IsDispatch: true }) _orderedThrough = item.Sequence;
             else if (_presenter._translation?.IndirectArguments is { } window && window.Generation != _dispatchGeneration)
             {
