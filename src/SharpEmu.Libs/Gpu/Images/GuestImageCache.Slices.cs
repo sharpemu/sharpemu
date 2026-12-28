@@ -51,7 +51,11 @@ internal struct SliceImageValidationProof
         uses != 0 && _count == uses && ReferenceEquals(_cache, cache) && _epoch == cache.StateEpoch;
 }
 
-public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null);
+public readonly record struct ImageSliceUse(ResourceSlotIdentifier Image, CachedImage Expected, ImageRequest Request, DepthTargetUse? Depth = null)
+{
+    // A field, so that reading the large request does not copy it.
+    public readonly ImageRequest Request = Request;
+}
 
 // Lookups and view acquisitions that only read the cache, for recording threads that run ahead of
 // the stream order; the mutations they skip are applied in stream order by ApplyUse.
@@ -708,8 +712,8 @@ public sealed partial class GuestImageCache
         if (!ReferenceEquals(image, use.Expected) || image is null || !image.Description.Metadata.SameAs(recorded))
             return false;
 
-        var request = use.Request;
-        var metadata = request.Description.Metadata;
+        ref readonly var request = ref use.Request;
+        ref readonly var metadata = ref request.Description.Metadata;
         if (metadata.NativeColorClear) return true; // The existing native join checks re-run settlement.
         if (recorded.NativeColorClear) return false;
         if (HasExplicitKeys(request.Description)) return ExplicitLookupIsNoop(image, request);
@@ -1059,7 +1063,7 @@ public sealed partial class GuestImageCache
             // Clear keys a host fill wrote change DCC and native CMask metadata, whose clears are read from them; an HTile use
             // is changed by its own events alone, as on main.
             if (metadataGeneration == _metadataGeneration) continue;
-            var request = use.Request;
+            ref readonly var request = ref use.Request;
             var requestChanged = request.Description.HasMetadata && !MetadataUnchangedSince(metadataGeneration,
                 request.Description.Metadata.Range.Address, MetadataKeyRangeSize(request.Description), ReadsKeyBytes(request.Description.Metadata.Kind));
             var imageChanged = image.Description.HasMetadata && ReadsImageMetadata(request, image) && !MetadataUnchangedSince(metadataGeneration,

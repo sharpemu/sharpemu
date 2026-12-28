@@ -353,7 +353,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void AddImage(in ImageSliceUse use) => AddImageUse(use.Image, use.Expected, use.Request, use.Depth);
 
-        public void AddImageUse(ResourceSlotIdentifier image, CachedImage expected, ImageRequest request, DepthTargetUse? depth = null)
+        public void AddImageUse(ResourceSlotIdentifier image, CachedImage expected, in ImageRequest request, DepthTargetUse? depth = null)
         {
             var key = (image, request.Role, request.View);
             _imageIndex ??= new();
@@ -511,7 +511,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return true;
             }
 
-            foreach (var use in Images)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images))
             {
                 var data = use.Request.Description.Data;
                 if (use.Request.Role is ImageRole.ColorTarget or ImageRole.DepthTarget or ImageRole.StorageImage &&
@@ -2924,7 +2924,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool HasNonDepthUse(ResourceSlotIdentifier image)
         {
-            foreach (var use in Requests.Images)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Requests.Images))
             {
                 if (use.Image == image && use.Request.Role != ImageRole.DepthTarget)
                 {
