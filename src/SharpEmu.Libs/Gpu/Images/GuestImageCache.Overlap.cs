@@ -723,22 +723,34 @@ public sealed partial class GuestImageCache
 
     // An HTile record belongs to the surface, not to the image that stands for it: a clear the guest wrote into the HTile and
     // no bind has consumed yet must reach the depth image that takes over, or the next pass tests against the depth before it.
-    // The words a read still has to generate come from that image too, which holds the same depth.
+    // The words a read still has to generate come from that image too, which holds the same depth. While there are such words, a color
+    // image takes the record as well (a title samples its depth as R32 or writes it from a compute shader) and hands it to the next
+    // depth image: without it, a read would find the words of an older frame.
     private void MoveHtileRegistration(CachedImage source, ResourceSlotIdentifier replacementIdentifier)
     {
         var replacement = _slots[replacementIdentifier];
-        var address = source.Description.Metadata.Range.Address;
-        if (!source.Description.IsDepth || !replacement.Description.IsDepth ||
-            (replacement.Description.HasMetadata && replacement.Description.Metadata.Range.Address != address) ||
-            source.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile } registration ||
+        if (source.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile } registration ||
+            (!replacement.Description.IsDepth && registration.StaleMask == 0))
+        {
+            return;
+        }
+
+        var metadata = source.Description.IsDepth ? source.Description.Metadata : registration.DepthDescription;
+        var address = metadata.Range.Address;
+        if ((replacement.Description.HasMetadata && replacement.Description.Metadata.Range.Address != address) ||
             !_surfaceMetadata.TryGetValue(address, out var registered) || !ReferenceEquals(registered, registration))
         {
             return;
         }
 
-        if (!replacement.Description.HasMetadata)
+        if (!replacement.Description.IsDepth)
         {
-            replacement.Description.Metadata = source.Description.Metadata;
+            // Metadata in the description of a color image would stand for its DCC.
+            registration.DepthDescription = metadata;
+        }
+        else if (!replacement.Description.HasMetadata)
+        {
+            replacement.Description.Metadata = metadata;
             replacement.Description.Metadata.StencilCompressed &= replacement.Description.HasStencil;
         }
 

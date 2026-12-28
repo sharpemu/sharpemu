@@ -216,6 +216,130 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // Another host image takes over the memory and the contents of a depth, as when a title samples it as R32 or stores to it.
+    private static ResourceSlotIdentifier MoveToColor(PresenterUnderTest presenter, ulong address, ResourceSlotIdentifier depth, Format format = Format.R32Sfloat)
+    {
+        var color = LinearRequest(address, Width * Height * 4, format, format == Format.R32Uint ? GuestPixelFormat.Bits32UInt : GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(Width, Height, 1), 1, 4, 1);
+        color.Role = ImageRole.StorageImage;
+        var moved = presenter.Harness.Images.FindImage(ref color, exactFormat: true);
+        Assert.NotEqual(depth, moved);
+        return moved;
+    }
+
+    // The words still lag behind the depth, whichever image holds it when they are read, also after it was bound as a depth target
+    // again without a write: Ghost of Yotei's depth fix-up reads and rewrites the HTile while the depth is an R32 image, its sun
+    // shadow passes build their tile lists from the result.
+    [Theory]
+    [InlineData(false, Format.R32Sfloat)]
+    [InlineData(false, Format.R32Uint)]
+    [InlineData(true, Format.R32Sfloat)]
+    public void ARead_AfterTheWrittenDepthMovedToAColorImage_PublishesWordsFromTheDepth(bool boundAgain, Format format)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var moved = MoveToColor(presenter, address, attachment.Image, format);
+            Assert.True(images.OverlapsRegisteredHtile(htile, HtileBytes));
+            if (boundAgain)
+            {
+                attachment = Bind(presenter, depth, address, htile, writes: false);
+                Assert.NotEqual(moved, attachment.Image);
+                Assert.False(presenter.RenderHost.AcquireDepthAttachment(in attachment).MetadataClear);
+            }
+
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(ExpectedWord(0, 0, clear: true, 1f), Word(words, 0, 0));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), Word(words, 3, 0));
+        Assert.Equal(ExpectedWord(0.75f, 0.75f, clear: false, 1f), Word(words, 1, 1));
+        Assert.Equal(Stale, Word(words, 8, 0));
+        presenter.Harness.Shutdown();
+    }
+
+    // Words that hold stencil results cannot come from a color image of the depth: they wait for a depth image.
+    [Fact]
+    public void ARead_WhileAColorImageHoldsTheDepth_LeavesStencilWordsStale()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.Description.Stencil = new GuestSpan(address + 0x8000, Width * Height);
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        depth.Description.Metadata.StencilCompressed = true;
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            _ = MoveToColor(presenter, address, attachment.Image);
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            attachment = Bind(presenter, depth, address, htile, writes: false);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // The guest clears the HTile while a color image holds the depth: the next depth bind loads the clear.
+    [Fact]
+    public void AClear_OfTheHtileWhileAColorImageHoldsTheDepth_ReachesTheNextDepthBind()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            _ = MoveToColor(presenter, address, attachment.Image);
+            Assert.True(images.ClearMetadata(htile));
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+            attachment = Bind(presenter, depth, address, htile, writes: false);
+            Assert.True(presenter.RenderHost.AcquireDepthAttachment(in attachment).MetadataClear);
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // The record ends with the last image that held the depth: nothing at the address is HTile any more.
+    [Fact]
+    public void TheHtileOfAMovedDepth_IsForgottenWithTheImageThatHoldsIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var moved = MoveToColor(presenter, address, attachment.Image);
+            Assert.True(images.IsMetadata(htile));
+            images.GetImage(moved).ClearGpuModified();
+            images.DeleteImageForTest(moved);
+            Assert.False(images.IsMetadata(htile));
+            Assert.False(images.OverlapsRegisteredHtile(htile, HtileBytes));
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     // A bind that writes nothing leaves the words to the guest: no read generates any.
     [Fact]
     public void ARead_OfTheHtileOfADepthTargetBoundWithoutWrites_LeavesTheGuestsWords()

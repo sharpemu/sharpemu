@@ -200,6 +200,12 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
+                // Words that hold stencil need the stencil plane, which a color image of the depth lacks: they wait for the next depth image.
+                if (metadata.DepthDescription.StencilCompressed && _slots.TryGet(metadata.StaleImage) is { Description.IsDepth: false })
+                {
+                    continue;
+                }
+
                 // The bits clear before the buffer is obtained, so nothing that obtains it generates them again.
                 metadata.ClearStale(slices);
                 (work ??= []).Add(new StaleHtile(htileAddress, metadata.StaleImage, slices, metadata.StaleSliceSize, metadata.StaleRangeSize,
@@ -229,9 +235,9 @@ public sealed partial class GuestImageCache
 
     private static HtileDepthEncoding? DepthEncoding(Format format) => format switch
     {
-        Format.D16Unorm or Format.D16UnormS8Uint => HtileDepthEncoding.Unorm16,
+        Format.D16Unorm or Format.D16UnormS8Uint or Format.R16Unorm => HtileDepthEncoding.Unorm16,
         Format.D24UnormS8Uint => HtileDepthEncoding.Unorm24,
-        Format.D32Sfloat or Format.D32SfloatS8Uint => HtileDepthEncoding.Float32,
+        Format.D32Sfloat or Format.D32SfloatS8Uint or Format.R32Sfloat or Format.R32Uint => HtileDepthEncoding.Float32,
         _ => null,
     };
 
@@ -255,7 +261,7 @@ public sealed partial class GuestImageCache
         var (buffer, bufferOffset) = _bufferCache.ObtainBufferForGpuSurfaceState(sliceAddress, entry.SliceSize);
         using var held = _lock.Hold();
         if (_slots.TryGet(entry.Image) is not { Registered: true } image || !image.Backing.Exists || image.DepthOwner.IsValid ||
-            !image.Description.IsDepth || image.Backing.Samples != 1 || slice >= image.Backing.Layers ||
+            image.Backing.ImageType != ImageType.Type2D || image.Backing.Samples != 1 || slice >= image.Backing.Layers ||
             DepthEncoding(image.Backing.Format) is not { } encoding)
         {
             return;

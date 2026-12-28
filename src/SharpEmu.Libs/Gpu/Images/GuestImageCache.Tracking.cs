@@ -128,15 +128,15 @@ public sealed partial class GuestImageCache
         }
 
         _scheduledReadbacks.Remove(imageIdentifier);
-        if (image.Description.HasMetadata &&
-            _surfaceMetadata.TryGetValue(image.Description.Metadata.Range.Address, out var registeredMetadata) &&
+        // A color image that took over a depth holds its HTile record without describing it (MoveHtileRegistration).
+        var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : image.MetadataRegistration?.DepthDescription.Range ?? default;
+        if (_surfaceMetadata.TryGetValue(metadata.Address, out var registeredMetadata) &&
             ReferenceEquals(registeredMetadata, image.MetadataRegistration))
         {
-            RecordMetadataEvent("remove-image-metadata", image.Description.Metadata.Range.Address,
-                image.Description.Metadata.Range.Size);
-            _surfaceMetadata.Remove(image.Description.Metadata.Range.Address);
-            NoteMetadataChange(image.Description.Metadata.Range.Address);
-            RefreshHtileRanges(image.Description.Metadata.Range.Address);
+            RecordMetadataEvent("remove-image-metadata", metadata.Address, metadata.Size);
+            _surfaceMetadata.Remove(metadata.Address);
+            NoteMetadataChange(metadata.Address);
+            RefreshHtileRanges(metadata.Address);
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its

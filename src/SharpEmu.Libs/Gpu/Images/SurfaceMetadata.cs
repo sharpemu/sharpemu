@@ -98,4 +98,6 @@ public sealed class SurfaceMetadata
     public ulong StaleRangeSize;
     public float StaleDepthClear;
     public byte StaleStencilClear;
+    // HTile: how the depth image described it, while a color image of the same memory holds the depth (GuestImageCache.MoveHtileRegistration).
+    internal MetadataDescription DepthDescription;
 }

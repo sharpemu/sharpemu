@@ -1204,11 +1204,13 @@ public sealed unsafe class GpuTiler : IDisposable
         var binding = BindStorage(target, target.Size);
         var info = binding.Info;
         arguments.DestinationBase = binding.Base;
-        var view = ImageViewDescription.Default with { Format = source.Backing.Format, BaseLayer = arguments.Depth };
+        // A color image can hold the depth, with its bits in R32_UINT too (GuestImageCache.MoveHtileRegistration): the shaders read floats.
+        var format = source.Backing.Format == Format.R32Uint ? Format.R32Sfloat : source.Backing.Format;
+        var view = ImageViewDescription.Default with { Format = format, BaseLayer = arguments.Depth };
         DescriptorImageInfo Plane(ImageAspectFlags aspect) =>
             new(default, source.GetOrCreateView(view with { Aspect = aspect }), ImageLayout.General);
         Span<DescriptorImageInfo> planes = stackalloc DescriptorImageInfo[stencil ? 2 : 1];
-        planes[0] = Plane(ImageAspectFlags.DepthBit);
+        planes[0] = Plane(ViewFormatRules.FullAspects(source.Backing.Format) & ~ImageAspectFlags.StencilBit);
         if (stencil) planes[1] = Plane(ImageAspectFlags.StencilBit);
 
         var vk = _device.Vk;
