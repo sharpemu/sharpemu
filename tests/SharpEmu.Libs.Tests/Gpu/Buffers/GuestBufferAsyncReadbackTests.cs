@@ -111,6 +111,50 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
+    // Every slot a burst used keeps the staging of its largest copy, and the copies after it take only the first slots.
+    [Fact]
+    public void ABurstOfReadbacksGivesItsHostMemoryBack()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var readback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 4, 0x11223344);
+            var writer = harness.Scheduler.Flush();
+
+            void Read(int copies)
+            {
+                var tickets = new List<VulkanAsyncReadback.Ticket>();
+                for (var index = 0; index < copies; index++)
+                {
+                    Assert.True(readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], writer, out var ticket));
+                    tickets.Add(ticket!);
+                }
+
+                foreach (var ticket in tickets)
+                {
+                    var word = 0u;
+                    readback.Wait(ticket);
+                    readback.Complete(ticket, (_, bytes) => word = BitConverter.ToUInt32(bytes));
+                    Assert.Equal(0x11223344u, word);
+                }
+            }
+
+            var before = _vulkan.DeviceInfo.LiveAllocations;
+            Read(6);
+            Assert.Equal(before + 6, _vulkan.DeviceInfo.LiveAllocations);
+            readback.TrimIdleStaging(Environment.TickCount64);
+            Assert.Equal(before + 6, _vulkan.DeviceInfo.LiveAllocations);
+            readback.TrimIdleStaging(Environment.TickCount64 + VulkanAsyncReadback.StagingIdleMilliseconds);
+            Assert.Equal(before, _vulkan.DeviceInfo.LiveAllocations);
+            Read(2);
+        });
+        harness.Shutdown();
+    }
+
     // The driver can hold a submit for a while. The thread that begins a readback goes on, and the copy still sees what was written before it.
     [Fact]
     public void AReadbackDoesNotHoldItsThreadForTheSubmit()
