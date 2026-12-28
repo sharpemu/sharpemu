@@ -1359,7 +1359,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The samplers of such a table: no frame scan reads them.
         private void ResolveRepeatedHeapSamplers(BindlessHeapViewTable.Region region)
         {
-            if (region.Heap.PointeeOffset is null || region.View.Records <= EagerHeapRecords || HoldsEveryHeapRecord(region))
+            if (region.Heap.PointeeOffset is null || region.View.Records <= EagerHeapRecords || HoldsEveryHeapRecord(region) || region.Scattered == (region.Heap, _heapMemoryEpoch))
             {
                 return;
             }
@@ -1376,6 +1376,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             ResolveRepeatedHeapRecords(region, descriptors, size);
+            if (!HoldsEveryHeapRecord(region)) region.Scattered = (region.Heap, _heapMemoryEpoch);
         }
 
         // A longer table whose pointers lead to few descriptors (one record per object, all naming the frame's depth

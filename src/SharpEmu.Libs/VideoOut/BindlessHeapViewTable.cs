@@ -33,6 +33,8 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         // only when either grows.
         public uint ResolvedRecords;
         public uint ResolvedSlots;
+        // The table and the epoch of guest memory in which its samplers were too many to resolve whole.
+        public (BindlessHeapDescriptor Heap, long Epoch) Scattered;
         // Set by Acquire: a command not yet completed read the run before this use, so its elements must not change
         // (Fork gives the view another run instead).
         public bool ReadByPending;
