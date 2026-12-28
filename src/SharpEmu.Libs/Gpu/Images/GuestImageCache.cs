@@ -796,7 +796,16 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return null;
         }
 
-        if (!record.DepthOwner.IsValid || _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+        // A split plane has its own R8 backing. An older, larger attachment can still
+        // cover the same address while the depth bytes are bound as a storage image.
+        if (!record.DepthOwner.IsValid)
+        {
+            return record.HoldsSplitStencil && record.SafeToDownload && !record.RawWriteAfterGpuWrite &&
+                record.Description.Resources == wanted.Resources && wanted.Samples <= 1 &&
+                SameExtent(record.Backing.Extent, wanted.Extent) ? record : null;
+        }
+
+        if (_slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
             return null;
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&

@@ -713,7 +713,9 @@ public sealed partial class GuestImageCache
             Console.Error.WriteLine($"[GPU][WARN] An unequal-sample depth overlap copy is not supported: cachedSamples={cached.Backing.Samples} replacementSamples={replacement.Backing.Samples}.");
         }
 
-        if (cachedInfo.HasStencil && !requested.HasStencil && requested.IsDepth)
+        // A storage image of the depth bytes also splits off the stencil aspect.
+        // CopyWholeImage transfers only depth when the replacement has no stencil.
+        if (cachedInfo.HasStencil && !requested.HasStencil)
             PreserveStencilBeforeDepthSplit(cachedImageIdentifier, cached);
 
         MoveHtileRegistration(cached, replacementImageIdentifier);

@@ -324,6 +324,7 @@ public sealed partial class GuestImageCache
 
             depth.CopyStencilStorage(proxy, _bufferCache.GetUtilityBuffer(GpuBufferUsage.DeviceLocal), writeBack: false);
             proxy.DetachDepth();
+            proxy.HoldsSplitStencil = true;
             TakeGpuOwnership(proxy);
             // Older GPU-written images over the plane must not publish over what the proxy now holds.
             MarkOlderOverlappingImagesOverwritten(release.Proxy, proxy);
