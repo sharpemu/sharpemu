@@ -242,6 +242,51 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // The card refuses the memory for a moved-out target that is used again: one try, then it is used where it is, by recording
+    // workers too, and the migration of images in system memory tries again later.
+    [Fact]
+    public void AMovedOutTargetTheCardHasNoRoomForIsUsedFromSystemMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var request = AsColorTarget(Color32(harness.MapBacked(0x10000, ReadWrite)));
+        var target = harness.Find(ref request);
+        ClearColor(harness, target, 0x12345678);
+        var image = harness.Image(target);
+        harness.Finish();
+        harness.Worker.Run(() =>
+        {
+            harness.Images.ResetRecency([target], 100);
+            harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 100);
+        });
+        harness.Finish();
+        Assert.True(image.Backing.InSystemMemory);
+
+        var tries = 0;
+        try
+        {
+            _vulkan.DeviceInfo.SimulateExhaustedMemoryType = _ => ++tries > 0;
+            Assert.Equal(target, harness.Find(ref request));
+            var first = tries;
+            Assert.True(first > 0);
+            Assert.Equal(target, harness.Find(ref request));
+            Assert.Equal(first, tries);
+        }
+        finally
+        {
+            _vulkan.DeviceInfo.SimulateExhaustedMemoryType = null;
+        }
+
+        Assert.True(image.Backing.InSystemMemory);
+        Assert.Equal(1, harness.Images.SystemMemoryImageCount);
+        var worker = request;
+        Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void BudgetRetirementStopsAtTheTargetAndPreservesOwners()
     {

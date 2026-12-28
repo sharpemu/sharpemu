@@ -179,9 +179,12 @@ public sealed partial class GuestImageCache
     private void BringBackMovedOutTarget(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
         if (image is { MovedOutIdle: true, Backing.InSystemMemory: true, Parked: false, Binding.IsBound: false, Binding.IsTarget: false } &&
-            _scheduler.Active && !_scheduler.Current.IsInvalid && CanMoveBacking(image))
+            _scheduler.Active && !_scheduler.Current.IsInvalid && CanMoveBacking(image) &&
+            MoveToDeviceMemory(imageIdentifier, image) == MigrationOutcome.Blocked)
         {
-            _ = MoveToDeviceMemory(imageIdentifier, image);
+            // The card has no room: the uses run on system memory, without a new try each, until the migration finds some.
+            image.MovedOutIdle = false;
+            _nextMigrationTick = _collectionTick + MigrationRetryFrames;
         }
     }
 
