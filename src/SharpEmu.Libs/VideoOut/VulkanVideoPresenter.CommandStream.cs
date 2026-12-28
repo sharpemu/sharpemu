@@ -1505,6 +1505,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             using var completionScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandEndOfPipe);
             EnsureBatchedGuestCommands();
+            if (write.Kind == EndOfPipeWriteKind.InterruptOnly)
+            {
+                // The guest reads what the pass wrote as soon as it sees the interrupt, as behind a deferred label (RecordDeferredSignal).
+                _imageCache?.FlushScheduledReadbacks();
+                EnsureBatchedGuestCommands();
+            }
+
             var buffer = _scheduler.Current;
             switch (write.Kind)
             {

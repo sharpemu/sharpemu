@@ -193,4 +193,28 @@ public sealed class LandingBatchTests(HeadlessVulkanFixture fixture) : IClassFix
         }));
         Assert.Equal([0x3F000000u, 0x3F000000u, 7u], interrupt ? interrupted : Seen());
     });
+
+    // The same for an interrupt without a label, which nothing holds back while its queue has no publication.
+    [Fact]
+    public void LinearDepthReadAfterAnInterruptWithoutALabelSeesTheGpuWrite() => Run((presenter, memory) =>
+    {
+        var harness = presenter.Harness;
+        uint[] interrupted = [];
+        var sink = new Sink(() => interrupted = MemoryMarshal.Cast<byte, uint>(harness.ReadBacking(memory, 8)).ToArray());
+        presenter.SetField("_endOfPipe", new EndOfPipe(sink, sink));
+        harness.Images.SetLinearReadback(true);
+        var request = ImageCacheTestSupport.AsStorage(ImageCacheTestSupport.Color32(memory, 2));
+        var image = harness.Acquire(ref request);
+        Assert.True(harness.Images.IsReadbackScheduled(image));
+        presenter.Run(() =>
+        {
+            Assert.True(harness.Images.TryClearImageFromBuffer(memory, 8, 0x3F000000));
+            var host = (ICommandStreamHost)presenter.Instance;
+            var write = new EndOfPipeWrite(EndOfPipeWriteKind.InterruptOnly, 1);
+            Assert.False(host.TryDeferEndOfPipe(0, in write));
+            host.RecordEndOfPipe(in write);
+        });
+        harness.Finish();
+        Assert.Equal([0x3F000000u, 0x3F000000u], interrupted);
+    });
 }
