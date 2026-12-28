@@ -4,6 +4,7 @@
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -179,6 +180,9 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         // The draws from their recipes one after another, as a batch that has no strand.
         public void RecordTogether(int first, int end) => Assert.Equal(end - first, Presenter.InvokeMethod("RecordDirect", _batch, first, end, _recorder));
+
+        // How often a persistent buffer was asked for by its range.
+        public long Obtained => (long)typeof(GuestBufferCache).GetField("_obtainMemoClock", PresenterUnderTest.InstanceMembers)!.GetValue(Harness.Cache)!;
 
         // The draws recorded apart from their pass, as one strand and not in a slice behind other work, and then run in it. Returns the pieces of the strand.
         public int RecordStrand(params int[] indices)
@@ -657,14 +661,46 @@ public sealed unsafe partial class RenderHostDeviceTests
         long found = 0;
         draws.Submit(() =>
         {
-            found = draws.Harness.Cache.ObtainMemoHits;
+            found = draws.Obtained;
             draws.RecordTogether(before[0], before[^1] + 1);
-            found = draws.Harness.Cache.ObtainMemoHits - found;
+            found = draws.Obtained - found;
         });
         Assert.Equal((Red, Red), draws.Halves(target));
         Assert.InRange(found, 0, 2);
 
         draws.Submit(() => draws.RecordTogether(before[0], after[^1] + 1));
+        Assert.Equal((0u, 0u), draws.Halves(target));
+    }
+
+    // Draws name other parts of a page each time. While nothing wrote the page, its buffer is taken without a request to the cache.
+    [Fact]
+    public void RepeatedDrawsTakeACleanBufferAsItIs()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready()) return;
+        using var draws = new RepeatedDraws(_vulkan!, false, ExportRed(0));
+        const int count = 16;
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        // The page tables of the images count by the megabyte.
+        for (var gap = 0; gap < 32; gap++) draws.Map();
+        var page = draws.Map([.. Enumerable.Repeat(0x3F800000u, count)]);
+        uint[] Dword(int index) => [(uint)page + (uint)index * sizeof(uint), (uint)(page >> 32), 4, 0];
+        var first = draws.Add(Banks(target), Dword(0));
+        draws.Submit(() => draws.Harness.Cache.ObtainBuffer(page, count * sizeof(uint), isWritten: false, allowStream: false));
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => draws.Record(first));
+
+        int[] others = [.. Enumerable.Range(1, count - 1).Select(index => draws.Again(first, Dword(index)))];
+        long found = 0;
+        draws.Submit(() =>
+        {
+            found = draws.Obtained;
+            draws.RecordTogether(others[0], others[^1] + 1);
+            found = draws.Obtained - found;
+        });
+        Assert.Equal((Red, Red), draws.Halves(target));
+        Assert.Equal(0, found);
+
+        draws.Write(page + (count - 1) * sizeof(uint), 0u);
+        draws.Submit(() => draws.RecordTogether(others[0], others[^1] + 1));
         Assert.Equal((0u, 0u), draws.Halves(target));
     }
 

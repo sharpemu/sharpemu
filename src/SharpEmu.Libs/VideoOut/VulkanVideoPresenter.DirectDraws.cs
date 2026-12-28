@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -1607,6 +1608,17 @@ internal static unsafe partial class VulkanVideoPresenter
             entry->Held = formatted ? HeldFormattedUnderImages : HeldUnderImages;
         }
 
+        // The buffer that holds the range with nothing to upload, publish or complete first. Registered buffers never overlap, so ObtainBuffer would return
+        // the same one as it is.
+        private bool TryFindCleanBuffer(ulong address, ulong size, [NotNullWhen(true)] out GpuBuffer? buffer, out DirectProof proof)
+        {
+            proof = default;
+            buffer = _presenter.HasOverlappingPublications(address, size, includeLabels: true) ? null : _bufferCache.FindRegistered(address, size);
+            if (buffer is null || !TryHoldDirectRange(buffer, address, size, out proof)) return false;
+            _bufferCache.TouchHeldBuffer(proof.Owner);
+            return true;
+        }
+
         private bool DirectImagesOver(ulong address, ulong size) => _imageCache.MayHaveImageBytes(address, size) || _imageCache.OverlapsRegisteredHtile(address, size);
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1662,16 +1674,28 @@ internal static unsafe partial class VulkanVideoPresenter
                 size = MappedPrefix(address, size);
             }
 
-            _directSlow = true;
-            _directCommandValid = false;
-            if (!_directUploads)
+            GpuBuffer buffer;
+            ulong offset;
+            var clean = false;
+            if (!DirectImagesOver(address, size) && TryFindCleanBuffer(address, size, out var found, out proof))
             {
-                _directUploads = true;
-                _bufferCache.BeginUploadBatch();
+                clean = true;
+                (buffer, offset) = (found, found.Offset(address));
+            }
+            else
+            {
+                _directSlow = true;
+                _directCommandValid = false;
+                if (!_directUploads)
+                {
+                    _directUploads = true;
+                    _bufferCache.BeginUploadBatch();
+                }
+
+                PublishImagesUnderAccess(formatted, written: false, address, size);
+                (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false, isTexelBuffer: formatted, default, stage.Program.Hash);
             }
 
-            PublishImagesUnderAccess(formatted, written: false, address, size);
-            var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false, isTexelBuffer: formatted, default, stage.Program.Hash);
             _directViews[slot] = DirectViewOf(buffer, offset, size);
             var exact = buffer.DeviceAddress + offset;
             var bias = (uint)(exact % sizeof(uint));
@@ -1682,13 +1706,13 @@ internal static unsafe partial class VulkanVideoPresenter
             entry->Record = record;
             entry->Address = address;
             entry->Size = size;
-            if (DirectImagesOver(address, size))
+            if (!clean && DirectImagesOver(address, size))
             {
                 HoldUnderImages(entry, out proof, formatted);
                 return true;
             }
 
-            if (TryHoldDirectRange(buffer, address, size, out proof))
+            if (clean || TryHoldDirectRange(buffer, address, size, out proof))
             {
                 entry->Held = 1;
                 entry->Epoch = _directBufferEpoch;
@@ -1741,12 +1765,18 @@ internal static unsafe partial class VulkanVideoPresenter
             if (HoldsDirectIndices(ref block, address, size)) return (block.Buffer!, block.Buffer!.Offset(address));
             ref var exact = ref _directIndices[(address >> 1) * 0x9E37_79B9_7F4A_7C15ul >> (64 - DirectIndexBits)];
             if (HoldsDirectIndices(ref exact, address, size)) return (exact.Buffer!, exact.Buffer!.Offset(address));
-            _directSlow = true;
-            _directCommandValid = false;
-            var (found, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false);
-            if (found is GpuRingBuffer) return (found, offset);
+            var clean = TryFindCleanBuffer(address, size, out var found, out var proof);
+            var offset = clean ? found!.Offset(address) : 0;
+            if (!clean)
+            {
+                _directSlow = true;
+                _directCommandValid = false;
+                (found, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false);
+                if (found is GpuRingBuffer) return (found, offset);
+            }
+
             var region = address & ~((1ul << DirectRangeShift) - 1);
-            var begin = Math.Max(found.RangeBegin, region);
+            var begin = Math.Max(found!.RangeBegin, region);
             var end = Math.Min(found.RangeEnd, region + (1ul << DirectRangeShift));
             // Of two buffers in one block the larger keeps its entry: replacing it on every turn would obtain both again each time.
             if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
@@ -1754,7 +1784,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 block = new DirectRange { Begin = begin, End = end, Epoch = _directBufferEpoch, Buffer = found, Proof = blockProof };
             }
-            else if (TryHoldDirectRange(found, address, size, out var proof))
+            else if (clean || TryHoldDirectRange(found, address, size, out proof))
             {
                 exact = new DirectRange { Begin = address, End = address + size, Epoch = _directBufferEpoch, Buffer = found, Proof = proof };
             }
