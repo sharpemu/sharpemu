@@ -1162,28 +1162,37 @@ internal static unsafe partial class VulkanVideoPresenter
             scan.Rewritten++;
 
             var slots = region.Slots;
-            for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
+            // The table of a frame can be rewritten whole at its address, too, with one T# in all of its records.
+            var batch = BeginHeapBatch();
+            try
             {
-                var before = last.Slice(record * size, size);
-                var now = next.Slice(record * size, size);
-                if (rescan)
+                for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
                 {
-                    ChangedHeapRecords.Increment();
-                }
-
-                var words = MemoryMarshal.Cast<byte, uint>(now);
-                var index = view.First + (uint)record;
-                for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
-                {
-                    var slot = BitOperations.TrailingZeroCount(remaining);
-                    if (_heapEntries.TryGetValue((slot, index), out var entry))
+                    var before = last.Slice(record * size, size);
+                    var now = next.Slice(record * size, size);
+                    if (rescan)
                     {
-                        RevalidateHeapEntry(entry, words);
+                        ChangedHeapRecords.Increment();
                     }
-                }
 
-                now.CopyTo(before);
-                ResolveWrittenRecord(region, (uint)record, words);
+                    var words = MemoryMarshal.Cast<byte, uint>(now);
+                    var index = view.First + (uint)record;
+                    for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
+                    {
+                        var slot = BitOperations.TrailingZeroCount(remaining);
+                        if (_heapEntries.TryGetValue((slot, index), out var entry))
+                        {
+                            RevalidateHeapEntry(entry, words);
+                        }
+                    }
+
+                    now.CopyTo(before);
+                    ResolveWrittenRecord(region, (uint)record, words);
+                }
+            }
+            finally
+            {
+                EndHeapBatch(batch);
             }
 
             return unknown;
