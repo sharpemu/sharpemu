@@ -1709,7 +1709,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var region = address & ~((1ul << DirectRangeShift) - 1);
             var begin = Math.Max(found.RangeBegin, region);
             var end = Math.Min(found.RangeEnd, region + (1ul << DirectRangeShift));
-            if (address >= begin && address + size <= end && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
+            // Of two buffers in one block the larger keeps its entry: replacing it on every turn would obtain both again each time.
+            if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
                 TryHoldDirectRange(found, begin, end - begin, out var blockProof))
             {
                 block = new DirectRange { Begin = begin, End = end, Epoch = _directBufferEpoch, Buffer = found, Proof = blockProof };
