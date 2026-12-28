@@ -121,6 +121,10 @@ internal sealed class ResolvedDraw
     public ulong TessellationIndexAddress;
     public uint TessellationIndexSize;
     public int TessellationVertexOffset;
+    // Set by RenderRecorder.RecordHullBatch: the batch that already holds the draw's hull dispatch, and its slots of the rings.
+    public long HullBatch;
+    public RenderRecorder.HullSlots HullSlots;
+    public bool EndsHullBatch;
     public ContextRegisters Context = null!;
     public ulong ContextStamp;
     public ulong DynamicStamp;
@@ -224,6 +228,9 @@ internal sealed class ResolvedDraw
         TessellationIndexAddress = 0;
         TessellationIndexSize = 0;
         TessellationVertexOffset = 0;
+        HullBatch = 0;
+        HullSlots = default;
+        EndsHullBatch = false;
         Context = null!;
         ContextStamp = 0;
         DynamicStamp = 0;

@@ -16,20 +16,48 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 
 internal sealed partial class RenderRecorder
 {
-    private void RecordTessellation(ResolvedDraw record, ref DrawState state)
+    // Consecutive tessellated draws whose hull dispatches were recorded together, in front of the first draw. Each took its
+    // own slots of the guest's rings, so no hull waits for the draw in front of it. A draw whose record does not carry the
+    // current batch records its own hull into the first slots, which ends the batch.
+    private long _hullBatch;
+    private long _hullBatches;
+    // A draw of a batch was recorded without the barrier that lets the next hull reuse its slots.
+    private bool _hullSlotsInUse;
+
+    private readonly struct HullLayout
     {
-        var draw = record.Draw;
-        var count = draw.Count;
-        var instances = draw.InstanceCount;
-        var indexAddress = record.TessellationIndexAddress;
-        var indexSize = record.TessellationIndexSize;
-        var vertexOffset = record.TessellationVertexOffset;
-        var tessellation = state.Programs.Tessellation ?? throw _host.Fatal("The draw has no prepared tessellation programs.");
-        var hull = tessellation.Hull;
-        var input = hull.Input;
+        public required TessellationDrawPrograms Programs { get; init; }
+        public required uint Patches { get; init; }
+        public required uint TotalPatches { get; init; }
+        public required uint PatchesPerGroup { get; init; }
+        public required uint GroupsPerBatch { get; init; }
+        public required uint PatchFactorBytes { get; init; }
+        public required ulong FactorAddress { get; init; }
+        public required ulong FactorSize { get; init; }
+        public required uint OffchipBuffers { get; init; }
+        public required uint OffchipSlotBytes { get; init; }
+        public required ulong LocalDataAddress { get; init; }
+        public required ulong LocalDataSize { get; init; }
+        public required uint LocalDataSlotBytes { get; init; }
+
+        public uint GroupFactorBytes => PatchesPerGroup * PatchFactorBytes;
+
+        public uint Groups(uint patches) => (patches + PatchesPerGroup - 1) / PatchesPerGroup;
+    }
+
+    // The first slot of a draw in each ring. The off-chip ring has slots of one size; a group of another draw may use more
+    // or fewer bytes of the other two, so those count in bytes.
+    internal readonly record struct HullSlots(uint Offchip, ulong Factors, ulong LocalData);
+
+    // Null for a draw without patches.
+    private HullLayout? LayOutHull(ResolvedDraw record, GraphicsPrograms programs)
+    {
+        ref readonly var draw = ref record.Draw;
+        var tessellation = programs.Tessellation ?? throw _host.Fatal("The draw has no prepared tessellation programs.");
+        var input = tessellation.Hull.Input;
         var layout = tessellation.HullConfiguration;
-        var patches = count / layout.InputControlPoints;
-        if (patches == 0) { _host.ResetBindings(); return; }
+        var patches = draw.Count / layout.InputControlPoints;
+        if (patches == 0) return null;
         var factorIndex = input.Stage.Program!.TessellationFactorBuffer;
         if (factorIndex < 0 || factorIndex >= input.Stage.Resources.Buffers.Length)
             throw _host.Fatal("The tessellation factor buffer is missing from the hull resources.");
@@ -56,82 +84,215 @@ internal sealed partial class RenderRecorder
             var ringSlots = (uint)Math.Min(ringBytes / localDataSlotBytes, uint.MaxValue);
             offchipBuffers = offchipBuffers == 0 ? ringSlots : Math.Min(offchipBuffers, ringSlots);
         }
-        var groupsPerBatch = offchipBuffers == 0 ? 1u : (uint)Math.Clamp(Math.Min(offchipBuffers, factorSize / groupFactorBytes), 1, uint.MaxValue);
-        var batchCapacity = groupsPerBatch * layout.PatchesPerGroup;
-        var originalHullStage = input.Stage;
-        var originalDomainStage = state.Programs.VertexInput.Stage;
-        var pipeline = _pipelines.CreateComputePipeline(input, hull.Program);
         // Patches are numbered across all instances, so instances share batches; each shader
         // thread splits its patch number into an instance and a patch within it.
-        var totalPatches = (ulong)instances * patches;
+        var totalPatches = (ulong)draw.InstanceCount * patches;
         if (totalPatches > uint.MaxValue)
             throw _host.Fatal("The tessellated draw has more patches than one batch numbering covers.");
-        if (RenderPhaseProfile.Enabled)
+        return new HullLayout
         {
-            TessellationProfile.RecordDraw(instances, patches, (long)((totalPatches + batchCapacity - 1) / batchCapacity), groupsPerBatch == 1);
+            Programs = tessellation,
+            Patches = patches,
+            TotalPatches = (uint)totalPatches,
+            PatchesPerGroup = layout.PatchesPerGroup,
+            GroupsPerBatch = offchipBuffers == 0 ? 1u : (uint)Math.Clamp(Math.Min(offchipBuffers, factorSize / groupFactorBytes), 1, uint.MaxValue),
+            PatchFactorBytes = patchFactorBytes,
+            FactorAddress = descriptor.Address,
+            FactorSize = factorSize,
+            OffchipBuffers = offchipBuffers,
+            OffchipSlotBytes = offchipSlotBytes,
+            LocalDataAddress = ringAddress,
+            LocalDataSize = ringBytes,
+            LocalDataSlotBytes = localDataSlotBytes,
+        };
+    }
+
+    // Records the hulls of the first draws whose slots fit into the rings together, each to run before all of the draws.
+    // The caller passes draws with nothing between them in the stream: the guest left their hulls unordered against the
+    // draws in front of them. Fewer than two leave everything to RecordTessellation.
+    internal int RecordHullBatch(ReadOnlySpan<ResolvedDraw> draws)
+    {
+        if (draws.Length < 2 || !_host.IsRecording) return 0;
+        var fitting = 0;
+        HullSlots next = default;
+        HullLayout first = default;
+        foreach (var draw in draws)
+        {
+            if (LayOutHull(draw, draw.State.Programs) is not { } layout || layout.OffchipBuffers == 0) break;
+            if (fitting == 0) first = layout;
+            // One ring for all of them: ranges of different rings could overlap.
+            if (layout.FactorAddress != first.FactorAddress || layout.LocalDataAddress != first.LocalDataAddress) break;
+            var groups = layout.Groups(layout.TotalPatches);
+            var slots = next with
+            {
+                LocalData = layout.LocalDataSlotBytes == 0 ? next.LocalData
+                    : (next.LocalData + layout.LocalDataSlotBytes - 1) / layout.LocalDataSlotBytes * layout.LocalDataSlotBytes,
+            };
+            next = new HullSlots(slots.Offchip + groups, slots.Factors + (ulong)groups * layout.GroupFactorBytes,
+                slots.LocalData + (ulong)groups * layout.LocalDataSlotBytes);
+            if (groups > layout.OffchipBuffers || next.Offchip > layout.OffchipBuffers || next.Factors > layout.FactorSize ||
+                next.LocalData > layout.LocalDataSize)
+                break;
+            draw.HullSlots = slots;
+            fitting++;
         }
 
-        Span<GuestSpan> ranges = stackalloc GuestSpan[3];
+        if (fitting < 2) return 0;
+        _host.RunPendingOperations();
+        ReleaseHullSlots();
+        _hullBatch = ++_hullBatches;
+        for (var index = 0; index < fitting; index++)
+        {
+            var draw = draws[index];
+            var layout = LayOutHull(draw, draw.State.Programs)!.Value;
+            var (data, buffers) = HullData(draw, in layout, 0, layout.TotalPatches, draw.HullSlots);
+            DispatchHull(in layout, data, buffers, layout.Groups(layout.TotalPatches));
+            // The images a hull sampled are no bindings of the draws behind the batch, which may render to them.
+            _host.ResetBindings();
+            draw.HullBatch = _hullBatch;
+            draw.EndsHullBatch = index == fitting - 1;
+        }
+
+        _host.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+        if (RenderPhaseProfile.Enabled) TessellationProfile.RecordHullBatch(fitting);
+        return fitting;
+    }
+
+    private void ReleaseHullSlots()
+    {
+        if (!_hullSlotsInUse) return;
+        _hullSlotsInUse = false;
+        _host.EndRendering();
+        _host.ShaderWriteHazardBarrier();
+    }
+
+    private void RecordTessellation(ResolvedDraw record, ref DrawState state)
+    {
+        if (LayOutHull(record, state.Programs) is not { } layout) { _host.ResetBindings(); return; }
+        if (RenderPhaseProfile.Enabled)
+        {
+            var batchCapacity = (ulong)layout.GroupsPerBatch * layout.PatchesPerGroup;
+            TessellationProfile.RecordDraw(record.Draw.InstanceCount, layout.Patches,
+                (long)((layout.TotalPatches + batchCapacity - 1) / batchCapacity), layout.GroupsPerBatch == 1);
+        }
+
         try
         {
-            for (uint firstPatch = 0; firstPatch < (uint)totalPatches;)
+            if (record.HullBatch != 0 && record.HullBatch == _hullBatch)
             {
-                var batchPatches = Math.Min(batchCapacity, (uint)totalPatches - firstPatch);
-                var groups = (batchPatches + layout.PatchesPerGroup - 1) / layout.PatchesPerGroup;
-                var data = new uint[Gen5TessellationData.DwordCount];
-                data[Gen5TessellationData.FirstPatch] = firstPatch;
-                data[Gen5TessellationData.PatchCount] = batchPatches;
-                data[Gen5TessellationData.VertexOffset] = unchecked((uint)vertexOffset);
-                data[Gen5TessellationData.PatchesPerInstance] = patches;
-                data[Gen5TessellationData.IndexSize] = indexSize;
-                data[Gen5TessellationData.FactorBytes] = batchPatches * patchFactorBytes;
-                data[Gen5TessellationData.GroupPatches] = offchipBuffers == 0 ? 0 : layout.PatchesPerGroup;
-                data[Gen5TessellationData.OffchipSlotBytes] = offchipSlotBytes;
-                data[Gen5TessellationData.FactorGroupBytes] = groupFactorBytes;
-                data[Gen5TessellationData.MinimumLevel] = record.Context.ShaderInterface.MinTessellationLevel;
-                data[Gen5TessellationData.MaximumLevel] = record.Context.ShaderInterface.MaxTessellationLevel;
-                data[Gen5TessellationData.LocalDataSlotBytes] = localDataSlotBytes;
-                GuestSpan indices = default;
-                if (indexSize != 0)
+                var (data, buffers) = HullData(record, in layout, 0, layout.TotalPatches, record.HullSlots);
+                DrawPatches(record, ref state, in layout, data, buffers, layout.TotalPatches);
+                _hullSlotsInUse = true;
+                if (record.EndsHullBatch)
                 {
-                    if (indexAddress == 0) throw _host.Fatal("The tessellation indexed draw has no index buffer.");
-                    var bias = (uint)(indexAddress & 3);
-                    indices = new(indexAddress - bias, ((ulong)count * indexSize + bias + 3) & ~3ul);
-                    data[Gen5TessellationData.IndexByteOffset] = bias;
+                    _hullBatch = 0;
+                    ReleaseHullSlots();
                 }
-                var buffers = new TessellationBufferRanges(new(descriptor.Address, factorSize), indices,
-                    new(ringAddress, (ulong)groups * localDataSlotBytes));
-                using (_host.BeginPreparation())
-                {
-                    _host.EndRendering();
-                    input.Stage = originalHullStage with { TessellationData = data, TessellationBuffers = buffers };
-                    var bindings = PrepareBindings(input.Stage);
-                    ranges[0] = buffers.Factors;
-                    var rangeCount = 1;
-                    if (indices.Size != 0) ranges[rangeCount++] = indices;
-                    if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
-                    _host.PrepareBufferAllocations(ranges[..rangeCount]);
-                    if (input.Stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
-                    _host.BindResources(bindings);
-                    _host.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
-                    _host.BindPipeline(PipelineBindPoint.Compute, pipeline);
-                    _host.Dispatch(groups, 1, 1);
-                    _host.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
-                }
-                state.Programs.VertexInput.Stage = originalDomainStage with { TessellationData = data, TessellationBuffers = buffers };
-                record.Draw = draw with { Count = batchPatches * layout.InputControlPoints, InstanceCount = 1 };
-                RecordDrawCommands(record, ref state, inPlace: false, out _);
-                _host.EndRendering();
+
+                return;
+            }
+
+            _hullBatch = 0;
+            ReleaseHullSlots();
+            for (uint firstPatch = 0; firstPatch < layout.TotalPatches;)
+            {
+                var batchPatches = (uint)Math.Min((ulong)layout.GroupsPerBatch * layout.PatchesPerGroup, layout.TotalPatches - firstPatch);
+                var (data, buffers) = HullData(record, in layout, firstPatch, batchPatches, default);
+                DispatchHull(in layout, data, buffers, layout.Groups(batchPatches));
+                _host.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+                DrawPatches(record, ref state, in layout, data, buffers, batchPatches);
                 // The next batch reuses relative patch IDs in the guest rings.
-                _host.ShaderWriteHazardBarrier();
+                _hullSlotsInUse = true;
+                ReleaseHullSlots();
                 firstPatch += batchPatches;
             }
         }
         finally
         {
-            input.Stage = originalHullStage;
-            state.Programs.VertexInput.Stage = originalDomainStage;
             _host.ResetBindings();
+        }
+    }
+
+    private (uint[] Data, TessellationBufferRanges Buffers) HullData(ResolvedDraw record, in HullLayout layout, uint firstPatch, uint patches, HullSlots slots)
+    {
+        var data = new uint[Gen5TessellationData.DwordCount];
+        data[Gen5TessellationData.FirstPatch] = firstPatch;
+        data[Gen5TessellationData.PatchCount] = patches;
+        data[Gen5TessellationData.VertexOffset] = unchecked((uint)record.TessellationVertexOffset);
+        data[Gen5TessellationData.PatchesPerInstance] = layout.Patches;
+        data[Gen5TessellationData.IndexSize] = record.TessellationIndexSize;
+        data[Gen5TessellationData.FactorBytes] = patches * layout.PatchFactorBytes;
+        data[Gen5TessellationData.OffchipOffset] = slots.Offchip * layout.OffchipSlotBytes;
+        data[Gen5TessellationData.FactorOffset] = (uint)slots.Factors;
+        data[Gen5TessellationData.GroupPatches] = layout.OffchipBuffers == 0 ? 0 : layout.PatchesPerGroup;
+        data[Gen5TessellationData.OffchipSlotBytes] = layout.OffchipSlotBytes;
+        data[Gen5TessellationData.FactorGroupBytes] = layout.GroupFactorBytes;
+        data[Gen5TessellationData.MinimumLevel] = record.Context.ShaderInterface.MinTessellationLevel;
+        data[Gen5TessellationData.MaximumLevel] = record.Context.ShaderInterface.MaxTessellationLevel;
+        data[Gen5TessellationData.LocalDataSlotBytes] = layout.LocalDataSlotBytes;
+        GuestSpan indices = default;
+        if (record.TessellationIndexSize != 0)
+        {
+            var indexAddress = record.TessellationIndexAddress;
+            if (indexAddress == 0) throw _host.Fatal("The tessellation indexed draw has no index buffer.");
+            var bias = (uint)(indexAddress & 3);
+            indices = new(indexAddress - bias, ((ulong)record.Draw.Count * record.TessellationIndexSize + bias + 3) & ~3ul);
+            data[Gen5TessellationData.IndexByteOffset] = bias;
+        }
+
+        // The native control stage reads the factors from the start of its range, the hull from its descriptor (FactorOffset).
+        return (data, new(new(layout.FactorAddress + slots.Factors, layout.FactorSize - slots.Factors), indices,
+            new(layout.LocalDataAddress + slots.LocalData, (ulong)layout.Groups(patches) * layout.LocalDataSlotBytes)));
+    }
+
+    private void DispatchHull(in HullLayout layout, uint[] data, TessellationBufferRanges buffers, uint groups)
+    {
+        var hull = layout.Programs.Hull;
+        var input = hull.Input;
+        var originalStage = input.Stage;
+        var pipeline = _pipelines.CreateComputePipeline(input, hull.Program);
+        Span<GuestSpan> ranges = stackalloc GuestSpan[3];
+        try
+        {
+            using (_host.BeginPreparation())
+            {
+                _host.EndRendering();
+                input.Stage = originalStage with { TessellationData = data, TessellationBuffers = buffers };
+                var bindings = PrepareBindings(input.Stage);
+                ranges[0] = buffers.Factors;
+                var rangeCount = 1;
+                if (buffers.Indices.Size != 0) ranges[rangeCount++] = buffers.Indices;
+                if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
+                _host.PrepareBufferAllocations(ranges[..rangeCount]);
+                if (input.Stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
+                _host.BindResources(bindings);
+                _host.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
+                _host.BindPipeline(PipelineBindPoint.Compute, pipeline);
+                _host.Dispatch(groups, 1, 1);
+            }
+        }
+        finally
+        {
+            input.Stage = originalStage;
+        }
+    }
+
+    private void DrawPatches(ResolvedDraw record, ref DrawState state, in HullLayout layout, uint[] data, TessellationBufferRanges buffers, uint patches)
+    {
+        var draw = record.Draw;
+        var domain = state.Programs.VertexInput;
+        var originalStage = domain.Stage;
+        try
+        {
+            domain.Stage = originalStage with { TessellationData = data, TessellationBuffers = buffers };
+            record.Draw = draw with { Count = patches * layout.Programs.HullConfiguration.InputControlPoints, InstanceCount = 1 };
+            RecordDrawCommands(record, ref state, inPlace: false, out _);
+        }
+        finally
+        {
+            domain.Stage = originalStage;
+            // The hull of the next part reads all indices of the draw.
+            record.Draw = draw;
         }
     }
 }

@@ -444,6 +444,31 @@ public static partial class AgcExports
             dispatch.ConstantFill is null && dispatch.BoundedFill is null && dispatch.BoundedCopy is null && dispatch.ImageClear is null &&
             StageReadsHeap(program.Input.Stage);
 
+        // The stream resolves tessellated draws itself: only ordinary draws are learned as ones a worker may resolve (LearnDrawWrites).
+        internal static bool IsTessellation(DeferredWork? work) => work is ResolvedDrawWork { Record.Kind: ResolvedDrawKind.Tessellation };
+
+        private List<ResolvedDraw>? _hullBatch;
+
+        // Collects the draws of one hull batch: false ends it. The items come from the stream with nothing between them.
+        internal bool TryAddHull(DeferredWork? work)
+        {
+            if (!IsTessellation(work) || ((ResolvedDrawWork)work!).Record is not { HullBatch: 0 } record || _hullBatch?.Count == MaximumHullBatch)
+            {
+                return false;
+            }
+
+            (_hullBatch ??= new()).Add(record);
+            return true;
+        }
+
+        private const int MaximumHullBatch = 64;
+
+        internal void RecordHullBatch()
+        {
+            if (_hullBatch!.Count > 1) _recorder!.RecordHullBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hullBatch));
+            _hullBatch.Clear();
+        }
+
         internal long? KnownFrontendImageVersion => _pipelines?.KnownFrontendImageVersion;
 
         // At the stream position of a slice segment: whether a worker-resolved draw or dispatch it recorded still holds.

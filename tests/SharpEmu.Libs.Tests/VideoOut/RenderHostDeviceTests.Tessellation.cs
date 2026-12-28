@@ -67,6 +67,77 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
     }
 
+    private sealed class DrawSink : IResolvedCommandSink
+    {
+        private long _sequence;
+        public List<ResolvedDraw> Draws { get; } = [];
+        public long NextSequence() => ++_sequence;
+        public void Record(ResolvedDraw record) => Draws.Add(record);
+        public void Record(ResolvedDispatch record) => throw new InvalidOperationException();
+    }
+
+    // Two draws whose hulls run before both: each native draw consumes the factors its own hull wrote, the first a culled
+    // patch, the second a visible one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Tessellation_ConsecutiveDrawsConsumeTheFactorsOfTheirOwnHulls(bool together)
+    {
+        if (!Ready() || !_vulkan!.SupportsTessellation) return;
+        using var fatal = new SharpEmu.Libs.Tests.Gpu.Scheduling.FatalScope();
+        TessellationOffchip.Configure(0xFF);
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        _vulkan!.Vk.GetPhysicalDeviceProperties(_vulkan.Physical, out var properties);
+        presenter.SetField("_minStorageBufferOffsetAlignment", properties.Limits.MinStorageBufferOffsetAlignment);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var ring = harness.MapBacked(0x10000, ReadWrite);
+        ColorTargetWords[] targets = [RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size), RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size)];
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var sink = new DrawSink();
+            RenderRecorder? recorder = null;
+            for (var index = 0; index < targets.Length; index++)
+            {
+                var provider = new TessellationProgramProvider((IShaderPipelineHost)presenter.Instance, 0, ring, index, false, 0, 48, ids: 5ul * (ulong)index);
+                recorder ??= new RenderRecorder(presenter.RenderHost, provider, strictDrawResources: true);
+                var banks = Banks(targets[index]);
+                banks.UserConfig.PrimitiveType = 4;
+                banks.Context.ShaderStages = 1u | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 25);
+                banks.Context.ShaderInterface.MinTessellationLevel = BitConverter.SingleToUInt32Bits(1);
+                banks.Context.ShaderInterface.MaxTessellationLevel = BitConverter.SingleToUInt32Bits(9);
+                banks.Context.ShaderInterface.TessellationFactorParameter = 2u | (0u << 2) | (3u << 5);
+                banks.Context.ShaderInterface.LocalHullConfiguration = 1u | (4u << 8) | (4u << 14);
+                presenter.Run(() => new RenderExecutor(presenter.RenderHost, provider, sink).DrawAuto(1, banks,
+                    new(0, 0, 4, 1, 0, 0, DrawOffsetSource.Packet)));
+            }
+
+            presenter.Run(() =>
+            {
+                if (together) Assert.Equal(2, recorder!.RecordHullBatch([.. sink.Draws]));
+                foreach (var draw in sink.Draws) recorder!.Record(draw);
+                presenter.InvokeMethod("FlushBatchedGuestCommands");
+            });
+            harness.Finish();
+            Assert.Equal(0u, Pixel(harness.ReadImageBytes(TargetImage(presenter, targets[0])), Size / 2, Size / 2));
+            Assert.Equal(Red, Pixel(harness.ReadImageBytes(TargetImage(presenter, targets[1])), Size / 2, Size / 2));
+
+            // Alone, the second hull overwrites the first one's factors; together, it writes one patch further.
+            var host = (IShaderPipelineHost)presenter.Instance;
+            uint Factor(ulong address) => presenter.Run(() => host.TryReadGuestWord(address, out var word) ? word : uint.MaxValue);
+            Assert.Equal(together ? 0u : BitConverter.SingleToUInt32Bits(1), Factor(ring));
+            Assert.Equal(together ? BitConverter.SingleToUInt32Bits(1) : 0u, Factor(ring + 24));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+            TessellationOffchip.Reset();
+        }
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void TessellationOffchip_DecodesTheBufferCountAndGranularity()
     {
@@ -185,7 +256,7 @@ public sealed unsafe partial class RenderHostDeviceTests
 
     private sealed class TessellationProgramProvider(IShaderPipelineHost host, ulong factorAddress, ulong guestFactors, float firstOuter,
         bool useAbsolutePatchId, uint factorSourceRegister, uint factorRingBytes, bool pixelReadsShaderData = false,
-        Action? clearReplacement = null) : IShaderPipelineProvider
+        Action? clearReplacement = null, ulong ids = 0) : IShaderPipelineProvider
     {
         private ShaderProgram _vertex, _control, _domain, _pixel;
         private ShaderProgramInfo _domainInfo = null!;
@@ -224,11 +295,11 @@ public sealed unsafe partial class RenderHostDeviceTests
                 { Tessellation = new(Gen5TessellationDomain.Quads, Gen5TessellationSpacing.Equal, false, false) };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 _domainInfo = new() { Stage = ShaderStageKind.TessellationEvaluation, Hash = Hash, Resources = resources, Bindings = layout };
-                _vertex = new(1, host.CreateShaderModule(new VulkanCompiledGuestShader(SpirvFixedShaders.CreateFullscreenVertex(0)), ShaderStage.Vertex, 1, 1));
-                _control = new(2, host.CreateShaderModule(new VulkanCompiledGuestShader(Gen5TessellationBridge.CompileControl(layout, Gen5TessellationDomain.Quads).Spirv), ShaderStage.TessellationEvaluation, 2, 2));
-                _domain = new(3, host.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.TessellationEvaluation, Hash, 3));
-                _pixel = new(4, host.CreateShaderModule(new VulkanCompiledGuestShader(pixelReadsShaderData
-                    ? CreateShaderDataFragment() : SpirvFixedShaders.CreateSolidFragment(1, 0, 0, 1)), ShaderStage.Pixel, 4, 4));
+                _vertex = new(ids + 1, host.CreateShaderModule(new VulkanCompiledGuestShader(SpirvFixedShaders.CreateFullscreenVertex(0)), ShaderStage.Vertex, 1, ids + 1));
+                _control = new(ids + 2, host.CreateShaderModule(new VulkanCompiledGuestShader(Gen5TessellationBridge.CompileControl(layout, Gen5TessellationDomain.Quads).Spirv), ShaderStage.TessellationEvaluation, 2, ids + 2));
+                _domain = new(ids + 3, host.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.TessellationEvaluation, Hash, ids + 3));
+                _pixel = new(ids + 4, host.CreateShaderModule(new VulkanCompiledGuestShader(pixelReadsShaderData
+                    ? CreateShaderDataFragment() : SpirvFixedShaders.CreateSolidFragment(1, 0, 0, 1)), ShaderStage.Pixel, 4, ids + 4));
                 if (guestFactors != 0) _hull = CreateHull();
             }
             var data = new uint[Gen5TessellationData.DwordCount];
@@ -335,7 +406,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, WaveSize = 64,
                 Stage = new(info, new ResourceSnapshot { UserData = data, Buffers = [[(uint)guestFactors, (uint)(guestFactors >> 32), factorRingBytes, 0]] }),
             };
-            return new() { Input = input, Program = new(5, host.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, 5)) };
+            return new() { Input = input, Program = new(ids + 5, host.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, ids + 5)) };
         }
 
         public PipelineHandle CreateGraphicsPipeline(ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth,

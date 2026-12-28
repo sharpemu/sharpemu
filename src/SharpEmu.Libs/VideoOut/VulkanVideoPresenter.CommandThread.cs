@@ -1264,6 +1264,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     _unitHead++;
                     var item = unit.Item!;
+                    RecordHullsAhead(item);
                     var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                     Execute(item);
                     CompleteItem(item);
@@ -1341,7 +1342,9 @@ internal static partial class VulkanVideoPresenter
                     batch = (Gpu.Direct.DirectBatch)item.Work!;
                 }
                 else _draining[_drainIndex++] = null!;
-                if (slicing && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
+                // Only the render thread obtains the ring addresses of a tessellated draw, and it records the hulls of a run of them together.
+                var tessellation = AgcExports.CommandStreamTranslation.IsTessellation(item.Work);
+                if (slicing && !tessellation && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
@@ -1950,6 +1953,21 @@ internal static partial class VulkanVideoPresenter
         {
             if (RenderPhaseProfile.Enabled)
                 Diagnostics.ItemCostTally.Note(item.Work?.CostKind ?? Diagnostics.ItemCostTally.Other, stage, Stopwatch.GetTimestamp() - started);
+        }
+
+        // Records the hulls of the tessellated draws that start at the item together, before the first of the draws. A draw behind an order point or a
+        // wait of the guest must read what was written before it, so either ends the batch.
+        private void RecordHullsAhead(Item first)
+        {
+            var translation = _presenter._translation;
+            if (translation is null || !translation.TryAddHull(first.Work)) return;
+            for (var next = _unitHead; next < _units.Count && _units[next] is { Slice: null, Item: { } item } && item.OrderPoint == first.OrderPoint &&
+                item.GuestSyncs == first.GuestSyncs && translation.TryAddHull(item.Work); next++)
+            {
+            }
+
+            ObserveOrderPoint(first.OrderPoint);
+            translation.RecordHullBatch();
         }
 
         private void RunInline(Item item, Action betweenItems)

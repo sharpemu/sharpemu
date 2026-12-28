@@ -14,6 +14,15 @@ internal static class TessellationProfile
     private static long _batches;
     private static long _singleGroupBatches;
     private static long _maxBatchesPerDraw;
+    private static long _hullBatches;
+    private static long _batchedHulls;
+
+    // Hulls of consecutive draws that were recorded together.
+    public static void RecordHullBatch(int hulls)
+    {
+        _hullBatches++;
+        _batchedHulls += hulls;
+    }
 
     public static void RecordDraw(uint instances, uint patches, long batches, bool oneGroupPerBatch)
     {
@@ -37,8 +46,8 @@ internal static class TessellationProfile
         }
 
         var report = string.Create(System.Globalization.CultureInfo.InvariantCulture,
-            $"[PERF][TESSELLATION] draws={_draws} instances={_instances} patches={_patches} batches={_batches} batches_per_draw={(double)_batches / _draws:F1} max_batches_per_draw={_maxBatchesPerDraw} single_group_batches={_singleGroupBatches} offchip_buffers={TessellationOffchip.Configuration.Buffers}");
-        _draws = _instances = _patches = _batches = _singleGroupBatches = _maxBatchesPerDraw = 0;
+            $"[PERF][TESSELLATION] draws={_draws} instances={_instances} patches={_patches} batches={_batches} batches_per_draw={(double)_batches / _draws:F1} max_batches_per_draw={_maxBatchesPerDraw} single_group_batches={_singleGroupBatches} offchip_buffers={TessellationOffchip.Configuration.Buffers} hulls_together={_batchedHulls}/{_hullBatches}");
+        _draws = _instances = _patches = _batches = _singleGroupBatches = _maxBatchesPerDraw = _hullBatches = _batchedHulls = 0;
         return report;
     }
 }

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -346,6 +347,11 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public Func<ShaderStageResources, Exception?>? PreparationFailure { get; set; }
 
+    // Kept only for a test that asks: other tests count allocations.
+    public List<ShaderStageResources>? PreparedStages { get; init; }
+
+    public void PrepareBufferAllocations(ReadOnlySpan<GuestSpan> ranges) => Calls.Add($"prepare_buffer_allocations {ranges.Length}");
+
     public IPreparedBindings PrepareBindings(ShaderStageResources stage)
     {
         Assert.NotEqual(0, PreparationDepth);
@@ -360,6 +366,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
         var id = _nextBindings++;
         Calls.Add($"prepare_bindings {stage.Program?.Stage} -> {id}");
+        PreparedStages?.Add(stage);
         return new RecordedBindings(stage, id);
     }
 
