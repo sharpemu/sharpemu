@@ -753,15 +753,17 @@ public sealed partial class GuestImageCacheTests
     }
 
     // A depth without stencil over the same memory splits the depth. A proxy with its own R8 image keeps the plane on
-    // the release of the depth, and only there: no second image of the plane is made. Without one, the split keeps it.
+    // the release of the depth, and only there: no second image of the plane is made. Without one, or when the HTile holds
+    // stencil (which the release does not copy), the split keeps it.
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public void StencilRelease_DepthSplitKeepsItsGpuWrittenPlaneOnce(bool nativeProxy)
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [InlineData(true, true)]
+    public void StencilRelease_DepthSplitKeepsItsGpuWrittenPlaneOnce(bool nativeProxy, bool compressed)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
-        var address = harness.MapBacked(0x10000, ReadWrite);
+        var address = harness.MapBacked(0x20000, ReadWrite);
         var depthAddress = address + 0xc000;
         var aAddress = address + 0xd000;
         harness.Write(depthAddress, Bytes(0.75f, 0.5f, 0.25f, 1f));
@@ -773,6 +775,13 @@ public sealed partial class GuestImageCacheTests
         }
 
         var depth = PlaneDepth(depthAddress, aAddress);
+        if (compressed)
+        {
+            depth.Description.Metadata.Range = new GuestSpan(address + 0x10000, 0x1000);
+            depth.Description.Metadata.Kind = MetadataKind.Htile;
+            depth.Description.Metadata.StencilCompressed = true;
+        }
+
         var depthId = harness.Acquire(ref depth);
         ClearStencilPlane(harness, depthId, 0x66);
         var proxyId = harness.ProxyAt(aAddress, 4);
@@ -782,7 +791,7 @@ public sealed partial class GuestImageCacheTests
             GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32Sfloat);
         harness.Acquire(ref plain, exactFormat: true);
         Assert.False(harness.Images.Contains(depthId));
-        if (nativeProxy)
+        if (nativeProxy && !compressed)
         {
             var reader = LinearRequest(aAddress, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
                 GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
