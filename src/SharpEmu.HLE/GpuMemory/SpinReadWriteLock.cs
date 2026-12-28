@@ -71,13 +71,18 @@ public sealed class SpinReadWriteLock
             return;
         }
 
-        Interlocked.Increment(ref _writersWaiting);
-        for (var turns = 0; Volatile.Read(ref _state) != 0 || Interlocked.CompareExchange(ref _state, Writer, 0) != 0;)
+        // Only a writer that has to wait holds new readers back.
+        if (Interlocked.CompareExchange(ref _state, Writer, 0) != 0)
         {
-            RegionLock.WaitTurn(ref turns);
+            Interlocked.Increment(ref _writersWaiting);
+            for (var turns = 0; Volatile.Read(ref _state) != 0 || Interlocked.CompareExchange(ref _state, Writer, 0) != 0;)
+            {
+                RegionLock.WaitTurn(ref turns);
+            }
+
+            Interlocked.Decrement(ref _writersWaiting);
         }
 
-        Interlocked.Decrement(ref _writersWaiting);
         Volatile.Write(ref _owner, thread);
     }
 
