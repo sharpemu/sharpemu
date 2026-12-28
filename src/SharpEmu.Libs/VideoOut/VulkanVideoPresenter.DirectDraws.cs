@@ -76,6 +76,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Workers inherit formats and sample counts. Only the primary command buffer supplies views.
+        // Recipes that follow one another share a scope, so it does not change once it is made.
         private sealed class DirectScope
         {
             internal int Id;
@@ -137,6 +138,8 @@ internal static unsafe partial class VulkanVideoPresenter
             internal RenderingState Rendering;
             internal DynamicDrawState DynamicState;
             internal int Targets;
+            // RenderRecorder.TargetNames: they stay when the cache makes the images of the targets anew.
+            internal DirectKey[] TargetNames = [];
             internal int Dynamic;
             internal long ImageEpoch;
             internal ulong VertexHandle;
@@ -153,6 +156,15 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 foreach (var image in images)
                     if (Array.IndexOf(Images, image) >= 0) return true;
+                return false;
+            }
+
+            // Whether a texture of the draw is this target or lies in its memory.
+            internal bool ReadsTarget(CachedImage target)
+            {
+                var data = target.Description.Data;
+                foreach (var image in Images)
+                    if (ReferenceEquals(image, target) || (image.Description.Data.Size != 0 && image.Overlaps(data.Address, data.Size))) return true;
                 return false;
             }
 
@@ -344,6 +356,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _directUploads;
         private long _directTargetsScope = -1;
         private int _directTargets;
+        // The last recipe whose targets were those of an open scope.
+        private DirectRecipe? _directTargetsRecipe;
         // What the draws of the open scope do to its depth target. It was acquired for that much.
         private DepthTargetUse _scopeDepthUse;
         private DirectVariant? _directCapture;
@@ -732,6 +746,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            recipe.TargetNames = RenderRecorder.TargetNames(variant.Template, in recipe.Rendering);
             recipe.DynamicState = _lastDynamicState;
             recipe.Dynamic = DirectId(_directDynamicIds, recipe.DynamicState);
             if (recipe.Mesh is not null || recipe.ReadsAddresses || recipe.Entry.UsesBindlessHeap || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
@@ -815,8 +830,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_renderingActive || !_scopeDepthUse.Covers(recipe.DepthUse)) return false;
             var open = OpenDirectTargets();
-            if (open != recipe.CurrentTargets && !(_presenter._supportsUnusedAttachments &&
-                CoversTargets(_directCoverage, open, in _renderingState, recipe.CurrentTargets, in recipe.CurrentRendering))) return false;
+            if (open == recipe.CurrentTargets) _directTargetsRecipe = recipe;
+            else if (!(_presenter._supportsUnusedAttachments &&
+                CoversTargets(_directCoverage, open, in _renderingState, recipe.CurrentTargets, in recipe.CurrentRendering)) &&
+                !(_directTargetsRecipe is { } acquired && acquired.CurrentTargets == open && TryFollowDirectTargets(recipe, acquired))) return false;
             if (recipe.ColorMetadata is { } template && !DirectColorsSettled(template)) return false;
             ref readonly var depth = ref recipe.Depth;
             if (depth.Target.Target is not { HasHtile: true } target) return true;
@@ -860,6 +877,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return covers;
         }
 
+        // CoversTargets by the names of the targets, which hold while the render thread moves the recipes to new images.
+        private bool CoversTargetNames(DirectRecipe scope, DirectRecipe recipe) => scope.TargetNames.AsSpan().StartsWith(recipe.TargetNames.AsSpan()) &&
+            (scope.TargetNames.Length == recipe.TargetNames.Length || (_presenter._supportsUnusedAttachments && !recipe.Samples(scope.ColorImages)));
+
         private static bool SameTargets(in RenderingState left, in RenderingState right, bool fewer = false)
         {
             if (left.Width != right.Width || left.Height != right.Height || left.Layers != right.Layers || (fewer ? left.ColorAttachmentCount <= right.ColorAttachmentCount : left.ColorAttachmentCount != right.ColorAttachmentCount) ||
@@ -896,43 +917,69 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if ((recipe.DepthImage is not null) != _hasBoundDepth || (_hasBoundDepth &&
-                (_boundDepth.Target.State.DepthClearEnabled || _boundDepth.Target.State.StencilClearEnabled ||
-                    _boundDepth.MetadataClear || _boundDepth.StencilMetadataClear ||
-                    recipe.DepthWritten != _boundDepth.LoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format)))) return false;
+                (_boundDepth.Target.State.DepthClearEnabled || _boundDepth.Target.State.StencilClearEnabled || recipe.DepthUse != DepthUseOf(in _boundDepth)))) return false;
 
             // Target lookup was fresh. Check the textures against their previous generation.
             var textures = recipe.Remembered.AsSpan(0, recipe.TextureCount);
             var generation = _imageCache.LookupGeneration;
             if (recipe.Generation != generation && !_imageCache.TryTouchRememberedSet(textures, ref recipe.Generation)) return false;
-            var index = recipe.TextureCount;
-            var colors = 0;
+            var targets = new List<GuestImageCache.RememberedTexture>();
+            var colors = new List<CachedImage>();
             var depthImage = _hasBoundDepth ? Image(_boundDepth.Image) : null;
             foreach (var id in _trackedImageBindings)
             {
                 if (!_imageCache.TryGetImage(id, out var target) || !target.Binding.IsTarget) continue;
+                if (recipe.ReadsTarget(target)) return false;
                 var data = target.Description.Data;
-                foreach (var image in recipe.Images)
-                    if (ReferenceEquals(image, target) || (image.Description.Data.Size != 0 && image.Overlaps(data.Address, data.Size))) return false;
-                if (index == recipe.Remembered.Length) return false;
-                recipe.Remembered[index++] = new GuestImageCache.RememberedTexture(id, true, data.Address, data.End);
-                if (ReferenceEquals(target, depthImage)) continue;
-                if (colors == recipe.ColorImages.Length) return false;
-                recipe.ColorImages[colors++] = target;
+                targets.Add(new GuestImageCache.RememberedTexture(id, true, data.Address, data.End));
+                if (!ReferenceEquals(target, depthImage)) colors.Add(target);
             }
-            if (index != recipe.Remembered.Length) return false;
 
             if (_hasBoundDepth)
             {
+                // The pass of this draw loads the clear that waited in the metadata, as with the former image.
                 recipe.Depth = _boundDepth;
-                recipe.DepthImage = depthImage;
-                recipe.Written = SoleWrittenImage(recipe, recipe.DepthImage);
+                recipe.Depth.MetadataClear = recipe.Depth.StencilMetadataClear = false;
             }
-            recipe.Generation = generation;
-            recipe.ImageEpoch = -1;
-            var scope = recipe.Replacement ??= new DirectScope();
-            scope.Id = DirectId(_directTargetIds, WithoutClears(in next, keepWords: false));
-            scope.Rendering = WithoutClears(in next, keepWords: true);
+
+            TakeDirectTargets(recipe, CollectionsMarshal.AsSpan(targets), [.. colors], depthImage,
+                new DirectScope { Id = DirectId(_directTargetIds, WithoutClears(in next, keepWords: false)), Rendering = WithoutClears(in next, keepWords: true) });
             return true;
+        }
+
+        // The recipe of an earlier draw has the images of the open scope or of the piece. One that names the same targets, or its depth target and the first of
+        // its colors, takes them over without another acquisition. Its own Depth stays: only a draw that samples its depth target needs the image there.
+        private bool TryFollowDirectTargets(DirectRecipe recipe, DirectRecipe acquired)
+        {
+            if (recipe.SampledDepth != 0 || !CoversTargetNames(acquired, recipe)) return false;
+            var targets = acquired.Remembered.AsSpan(acquired.TextureCount);
+            foreach (ref readonly var target in targets)
+                if (!_imageCache.TryGetImage(target.Image, out var image) || recipe.ReadsTarget(image)) return false;
+            var generation = acquired.Generation;
+            if (!_imageCache.TryTouchRememberedSet(targets, ref generation) ||
+                !_imageCache.TryTouchRememberedSet(recipe.Remembered.AsSpan(0, recipe.TextureCount), ref recipe.Generation)) return false;
+            var scope = acquired.Replacement ??= new DirectScope { Id = acquired.Targets, Rendering = acquired.Rendering };
+            if (scope.Rendering.ColorAttachmentCount != recipe.Rendering.ColorAttachmentCount)
+            {
+                var rendering = scope.Rendering;
+                rendering.ColorAttachmentCount = recipe.Rendering.ColorAttachmentCount;
+                scope = new DirectScope { Id = DirectId(_directTargetIds, WithoutClears(in rendering, keepWords: false)), Rendering = rendering };
+            }
+
+            TakeDirectTargets(recipe, targets, acquired.ColorImages, acquired.DepthImage, scope);
+            return true;
+        }
+
+        private void TakeDirectTargets(DirectRecipe recipe, ReadOnlySpan<GuestImageCache.RememberedTexture> targets, CachedImage[] colors, CachedImage? depth, DirectScope scope)
+        {
+            if (recipe.Remembered.Length == recipe.TextureCount + targets.Length) targets.CopyTo(recipe.Remembered.AsSpan(recipe.TextureCount));
+            else recipe.Remembered = [.. recipe.Remembered.AsSpan(0, recipe.TextureCount), .. targets];
+            recipe.ColorImages = colors;
+            recipe.DepthImage = depth;
+            recipe.Written = SoleWrittenImage(recipe, depth);
+            recipe.Generation = _imageCache.LookupGeneration;
+            recipe.ImageEpoch = -1;
+            recipe.Replacement = scope;
         }
 
         // Whether a pass has to be opened for the draw. Its targets are bound then, and TryAcquireDirectTargets is due.
@@ -1174,6 +1221,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 SetDynamicState(in recipe.DynamicState);
+                if (OpenDirectTargets() == recipe.CurrentTargets) _directTargetsRecipe = recipe;
                 _directCommandValid = false;
                 RefreshDirectEpochs();
                 NoteDirectImages(recipe);

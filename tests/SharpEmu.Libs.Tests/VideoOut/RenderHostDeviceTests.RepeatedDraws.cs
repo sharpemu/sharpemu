@@ -142,6 +142,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             return _batch.Count - 1;
         }
 
+        public object Recipe(int index) => _batch.Draws[index].Variant.Recipe!;
+
         private void Evaluate(DirectStage stage, uint[] user, uint* words, DirectVertexInput? vertices = null)
         {
             fixed (ulong* scratch = new ulong[ushort.MaxValue + 1])

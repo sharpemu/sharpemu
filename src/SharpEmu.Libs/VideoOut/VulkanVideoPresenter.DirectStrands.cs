@@ -302,7 +302,11 @@ internal static unsafe partial class VulkanVideoPresenter
             var opening = FindDirectTargets(leading, lead);
             if (opening && !TryAcquireDirectTargets(leading, lead)) return MissStrand(StrandMiss.Targets);
             foreach (ref readonly var used in recipes)
-                if (!CoversTargets(leading, Unsafe.As<DirectRecipe>(used.Recipe))) return MissSplice(StrandMiss.Targets, lead, opening);
+            {
+                var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                if (!CoversTargets(leading, recipe) && !TryFollowDirectTargets(recipe, leading)) return MissSplice(StrandMiss.Targets, lead, opening);
+            }
+
             var apart = opening && (uint)(piece.Lead - piece.First) >= (uint)piece.Draws;
             var validated = false;
             var passes = 0;
@@ -380,6 +384,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 _directTargetsScope = _renderingScopesBegun;
                 _directTargets = leading.CurrentTargets;
+                _directTargetsRecipe = leading;
                 RefreshDirectEpochs();
                 foreach (ref readonly var used in recipes) NoteDirectImages(Unsafe.As<DirectRecipe>(used.Recipe));
             }
@@ -485,7 +490,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
             private readonly DirectRecipe?[] _recipes = new DirectRecipe?[DirectStrand.Draws];
             private readonly int[] _leads = new int[DirectStrand.Draws];
-            private readonly Dictionary<long, bool> _coverage = new();
             private int _firstDraw;
 
             private RecordedStrand _record = null!;
@@ -642,7 +646,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             private bool Covers(DirectRecipe scope, DirectRecipe recipe) =>
                 scope.DepthUse.Covers(recipe.DepthUse) && HoldsClears(scope, recipe) && (scope.Targets == recipe.Targets ||
-                    (_host._presenter._supportsUnusedAttachments && CoversTargets(_coverage, scope.Targets, in scope.Rendering, recipe.Targets, in recipe.Rendering) && !recipe.Samples(scope.ColorImages)));
+                    // The images of the targets can be new since either recipe was made. One that samples its depth target does not follow to them.
+                    ((scope.SampledDepth | recipe.SampledDepth) == 0 && _host.CoversTargetNames(scope, recipe)));
 
             private static bool HoldsClears(DirectRecipe scope, DirectRecipe recipe)
             {
