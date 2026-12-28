@@ -731,9 +731,11 @@ internal static unsafe partial class VulkanVideoPresenter
             // One that uses stencil without loading its clear has to find the plane as it was.
             private static bool HoldsDepthClears(in DepthAttachmentState scope, in DepthAttachmentState recipe)
             {
-                var (held, used) = (scope.Target.Target, recipe.Target.Target);
+                ref readonly var held = ref scope.Target.Target;
+                ref readonly var used = ref recipe.Target.Target;
                 if (!held.HasHtile || !used.HasHtile) return held.HasHtile == used.HasHtile;
-                var (clears, loads) = (scope.Target.State, recipe.Target.State);
+                ref readonly var clears = ref scope.Target.State;
+                ref readonly var loads = ref recipe.Target.State;
                 if (held.HtileAddress != used.HtileAddress || held.Request.View.BaseLayer != used.Request.View.BaseLayer ||
                     held.Request.View.LayerCount != used.Request.View.LayerCount ||
                     BitConverter.SingleToUInt32Bits(clears.DepthClearValue) != BitConverter.SingleToUInt32Bits(loads.DepthClearValue)) return false;

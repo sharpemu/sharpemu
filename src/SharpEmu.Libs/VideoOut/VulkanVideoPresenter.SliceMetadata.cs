@@ -18,7 +18,7 @@ internal static partial class VulkanVideoPresenter
 
     private static string? PendingColorTargetDccClear(GuestImageCache cache, in ImageRequest request)
     {
-        var description = request.Description;
+        ref readonly var description = ref request.Description;
         if (description.Metadata.Kind != MetadataKind.Dcc || description.Metadata.Range.Size != 0) return null;
         var address = description.Metadata.Range.Address;
         var sliceSize = description.DccSliceSize;

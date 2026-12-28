@@ -627,7 +627,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public static NativeClearKey KeyOf(ResourceSlotIdentifier image, in ImageRequest request)
         {
-            var description = request.Description;
+            ref readonly var description = ref request.Description;
             var view = request.View;
             var layers = description.IsVolume && view.Type == ImageViewType.Type3D ? description.Extent.Depth : view.LayerCount;
             return new NativeClearKey(image, description.Metadata.Range.Address, description.Metadata.ColorMetadataBaseLayer, view.BaseLayer, layers);
@@ -2804,7 +2804,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private DepthAttachmentAcquisition AcquireDepthAttachmentForSlice(in DepthAttachmentState depth)
         {
-            var resolution = depth.Target.Target;
+            ref readonly var resolution = ref depth.Target.Target;
             if (_imageCache.IsStaleForSlice(depth.Image))
             {
                 throw Serial("stale depth target");

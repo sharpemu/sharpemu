@@ -9,7 +9,7 @@ using Silk.NET.Vulkan;
 namespace SharpEmu.Libs.Gpu.Images;
 
 // A resolved depth target: the request plus the planes, sizes and clear enables of the attachment.
-public readonly record struct DepthTargetResolution(
+public record struct DepthTargetResolution(
     ImageRequest Request,
     Format Format,
     uint Width,
@@ -26,7 +26,10 @@ public readonly record struct DepthTargetResolution(
     bool DepthClearEnabled,
     bool StencilClearEnabled,
     bool DepthWriteDisabled,
-    bool StencilWriteDisabled);
+    bool StencilWriteDisabled)
+{
+    public ImageRequest Request = Request;
+}
 
 public static partial class ImageRequestBuilders
 {

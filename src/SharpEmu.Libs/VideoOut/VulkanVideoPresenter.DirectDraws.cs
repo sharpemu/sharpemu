@@ -860,7 +860,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 !(_directTargetsRecipe is { } acquired && acquired.CurrentTargets == open && TryFollowDirectTargets(recipe, acquired))) return false;
             if (recipe.ColorMetadata is { } template && !DirectColorsSettled(template)) return false;
             ref readonly var depth = ref recipe.Depth;
-            if (depth.Target.Target is not { HasHtile: true } target) return true;
+            ref readonly var target = ref depth.Target.Target;
+            if (!target.HasHtile) return true;
             var view = target.Request.View;
             var pending = _imageCache.PendingHtileClears(target.HtileAddress, view.BaseLayer, view.LayerCount);
             return (LoadsHtileStencil(in depth) ? pending : pending & ImageAspectFlags.DepthBit) == 0;

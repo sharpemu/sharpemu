@@ -41,9 +41,9 @@ public sealed unsafe partial class GuestImageCache
     [SkipLocalsInit]
     internal void ApplyNativeColorClear(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
-        var description = request.Description;
+        ref readonly var description = ref request.Description;
+        if (!description.Metadata.NativeColorClear) return;
         var metadata = description.Metadata;
-        if (!metadata.NativeColorClear) return;
         var metadataKind = metadata.Kind == MetadataKind.Cmask ? SurfaceMetadataKind.CMask : SurfaceMetadataKind.Dcc;
         var view = request.View;
         var layers = description.TransferLayers;
@@ -177,8 +177,8 @@ public sealed unsafe partial class GuestImageCache
     [SkipLocalsInit]
     internal NativeColorClearPrediction PredictNativeColorClear(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
-        var description = request.Description;
-        var metadata = description.Metadata;
+        ref readonly var description = ref request.Description;
+        ref readonly var metadata = ref description.Metadata;
         if (!metadata.NativeColorClear) return NativeColorClearPrediction.Settled;
         var metadataKind = metadata.Kind == MetadataKind.Cmask ? SurfaceMetadataKind.CMask : SurfaceMetadataKind.Dcc;
         var view = request.View;

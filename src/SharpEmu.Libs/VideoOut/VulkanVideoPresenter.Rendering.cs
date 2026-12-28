@@ -707,7 +707,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return AcquireDepthAttachmentForSlice(in depth);
             }
 
-            var resolution = depth.Target.Target;
+            ref readonly var resolution = ref depth.Target.Target;
             if (IsStaleImage(depth.Image, out _))
             {
                 throw SubmissionScheduler.Fatal($"The depth target changed after render-state discovery: address=0x{resolution.DepthAddress:X16}.");
@@ -756,7 +756,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Whether the bind reads stencil through an HTile that holds it (DB_STENCIL_INFO.TILE_STENCIL_DISABLE 0).
         private static bool LoadsHtileStencil(in DepthAttachmentState depth) =>
-            depth.Target.Target is { HasHtile: true, Request.Description.Metadata.StencilCompressed: true } && DepthUseOf(in depth).UsesStencil;
+            depth.Target.Target.HasHtile && depth.Target.Target.Request.Description.Metadata.StencilCompressed && DepthUseOf(in depth).UsesStencil;
 
         // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
         // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
@@ -772,7 +772,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // the stream order, so a worker never consults the live state.
         internal static bool HtileMarkOf(in DepthAttachmentState depth, bool writes, out SliceHtileMark mark)
         {
-            var resolution = depth.Target.Target;
+            ref readonly var resolution = ref depth.Target.Target;
             if (!resolution.HasHtile || !writes || !HtileIsMaintained(in resolution))
             {
                 mark = default;
