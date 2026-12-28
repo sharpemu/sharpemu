@@ -381,7 +381,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal ulong UnpublishedWriterTick => HasUnpublishedWrites ? _writerTick : 0;
 
     // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
-    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
+    // Neither may it empty the kept stores: that runs completed work, and the buffers it merges can be those of what is submitted with this one.
+    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0 && !_keptListFilling;
 
     // At the end of a submission.
     internal void CountKeptStores()

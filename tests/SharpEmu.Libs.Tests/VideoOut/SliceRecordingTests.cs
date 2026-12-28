@@ -1082,6 +1082,53 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The join waits for a label over a binding of the segment. That runs what else has completed: a fault scan gives the pages next to the binding a
+    // buffer, which takes in the one the segment was recorded with. What the segment writes belongs in the new one.
+    [Fact]
+    public void ASegmentWhoseBufferIsMergedDuringItsJoinDoesNotWriteToTheOldOne()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow, page = GuestBufferCache.CachingPageSize;
+        var mapped = harness.MapBacked(2 * window, ImageCacheTestSupport.ReadWrite);
+        var address = (mapped + window - 1) & ~(window - 1);
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_scheduler", harness.Scheduler);
+        SetHostField(host, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
+        var (joined, merged) = presenter.Run(() =>
+        {
+            var old = cache.ObtainBuffer(address, 2 * page, isWritten: false, allowStream: false).Buffer;
+            var fault = (address + 8 * page) / page;
+            cache.FaultBuffer.Fill(fault / 32 * 4, 4, 1u << (int)(fault % 32));
+            cache.ProcessFaultBuffer();
+            var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+            var label = pending.AddAfterPending(0, address + 0x100, 4, 7, requireCompletion: true)!;
+            pending.Register(label, harness.Scheduler.QueueMemoryPublication(() => pending.Publish(label, static () => { }), harness.Scheduler.CurrentTick));
+            harness.Scheduler.Flush();
+
+            var (slice, segment) = NewSegment(presenter, cache.RefreshSnapshot().Serial, new BufferSliceUse(address, 0x200, Written: true, Texel: false, InvalidateImages: false, old));
+            var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+            harness.Scheduler.BeginRecording(worker);
+            _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), old.Handle, old.Offset(address), 0x40, 0xCAFEF00D);
+            harness.Scheduler.EndRecording(worker);
+            SliceType.GetField("Host")!.SetValue(slice, host);
+            SegmentType.GetField("Count")!.SetValue(segment, 1);
+            SegmentType.GetField("Buffer")!.SetValue(segment, worker);
+            var submitted = (bool)presenter.InvokeMethod("JoinSegment", slice, segment)!;
+            Assert.False(cache.ReportsRunLater);
+            var current = cache.ObtainBuffer(address, 2 * page, isWritten: false, allowStream: false).Buffer;
+            return (submitted, ReferenceEquals(old, current) ? null : current);
+        });
+
+        Assert.NotNull(merged);
+        // Refused, its items are recorded again with the new buffer.
+        if (joined) Assert.Equal(0xCAFEF00D, BitConverter.ToUInt32(harness.ReadBack(merged, merged.Offset(address), 4)));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ABoundedWriteLeavesTheWorkerOnlyWhenAnImageMayLieUnderItsBinding()
     {

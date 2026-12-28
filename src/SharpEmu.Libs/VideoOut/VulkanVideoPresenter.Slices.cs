@@ -44,7 +44,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter _slicesSerial = new();
     private static readonly ThreadCounter _slicesInvalid = new();
     private static readonly string[] SegmentRefusalNames =
-        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata", "dcc_descriptions", "heap_views"];
+        ["mapping", "word_copies", "frontend", "images", "buffers", "native_uses", "deferred", "depth_clears", "native_entries", "stores", "pending_metadata", "dcc_descriptions", "heap_views", "merged_in_join"];
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
@@ -1182,8 +1182,21 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 if (segment.Requests.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter(RecordingHost.StoresFirst(segment.Requests.NewWriters));
+                var owners = _bufferCache.OwnerGeneration;
                 RecordSlicePrologue(segment.Requests);
                 if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
+                // The prologue can wait for a label, which runs what else has completed, or give an image its source: both can merge a buffer the segment
+                // was recorded with. The old one is copied and retired in front of the segment, so what that writes would be lost.
+                if (_bufferCache.OwnerGeneration != owners && !_bufferCache.ValidateSliceBuffers(segment.Requests.Buffers))
+                {
+                    _bufferCache.ReportsRunLater = false;
+                    _slicesInvalid.Increment();
+                    _invalidByOrigin[slice.Origin].Increment();
+                    _invalidItems.Add(segment.Count);
+                    _scheduler.DiscardRecording(segment.Buffer!);
+                    return RefuseSegment(13);
+                }
+
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);
