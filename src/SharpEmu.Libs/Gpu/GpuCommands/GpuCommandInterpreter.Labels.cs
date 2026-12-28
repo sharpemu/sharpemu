@@ -302,9 +302,17 @@ public sealed partial class GpuCommandInterpreter
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
         var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
-        // Nobody's look (-1): as a read of this queue, its later stores would land no earlier than its own label of the frame before.
-        var before = Queues is null ? null : LabelWait.Peek(_host, -1, write.Destination, is64Bit);
-        Queues?.NoteStreamStore(write.Destination, write.Value, is64Bit);
+        ulong? before = null;
+        if (Queues is { } queues)
+        {
+            // While the host has not decided about a flip this queue posted, a look tells nothing. The release waits for that decision
+            // in any case (TryDeferEndOfPipe), so wait before the look.
+            _ = _host.HasPendingPublications(QueueId);
+            // Nobody's look (-1): as a read of this queue, its later stores would land no earlier than its own label of the frame before.
+            before = LabelWait.Peek(_host, -1, write.Destination, is64Bit);
+            queues.NoteStreamStore(write.Destination, write.Value, is64Bit);
+        }
+
         if (_host.TryDeferEndOfPipe(QueueId, in completion))
         {
             Queues?.NoteRelease(write.Destination, before, is64Bit);

@@ -435,6 +435,27 @@ public sealed class ReleaseOrderTests
         Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
     }
 
+    // The graphics queue posted a flip that the host has not decided about yet, which hides every label from a look. The first release
+    // waits for the decision and then sees that its label had the value before.
+    [Fact]
+    public void AReleaseBehindAPostedFlipKnowsWhatItsLabelHeldBefore()
+    {
+        var (host, queue) = NewQueue();
+        host.WriteDword(Label, 1);
+        host.PeeksWaits = false;
+        host.PendingPublications = queueId =>
+        {
+            if (queueId == 0) host.PeeksWaits = true;
+            return false;
+        };
+        EnqueuePausingGraphics(host, queue);
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Wait32(3, Label, 1), Instances(7));
+
+        Assert.Equal(1u, InstancesBeforeTheSecondRelease(host, queue).Item1);
+        RunUntilNothingCanRun(queue);
+        Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
+    }
+
     [Theory]
     [InlineData(false, 1u)]
     [InlineData(true, 6u)]
