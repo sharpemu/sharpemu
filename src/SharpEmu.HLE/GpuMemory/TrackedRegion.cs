@@ -231,7 +231,7 @@ public sealed class TrackedRegion
     public void MarkCpuWrite(ulong address, ulong size) => BeginCpuWrite(address, size).Finish();
 
     // The host takes microseconds to open the page of a store. Finish does it, without the lock of the region.
-    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size, bool goesOn = false)
+    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size, bool goesOn = false, bool storeFollows = false)
     {
         var (start, storeEnd) = GetPageRange(address, size);
         var opensOne = storeEnd - start == 1 && !_writable.Get(start);
@@ -266,6 +266,12 @@ public sealed class TrackedRegion
         }
 
         if (_gpuDirty.AnyInRange(start, end)) PageGuard.OnFatal("Cannot mark GPU-dirty pages as CPU-dirty.");
+        if (storeFollows && _owner?.BeforeCpuStore is { } beforeStore)
+        {
+            for (var page = start; page < end; page++)
+                if (!_cpuDirty.Get(page)) beforeStore(BaseAddress + (ulong)page * PageBytes);
+        }
+
         _protectedWhileDirty.UnsetRange(start, end);
         _cpuDirty.SetRange(start, end);
         var opening = UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, opensOne ? (start, end) : default);

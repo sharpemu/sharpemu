@@ -99,7 +99,7 @@ public sealed class GuestGpuMemory : IDisposable
         bool handled;
         if (kind == FaultKind.Write)
         {
-            handled = (buffers?.MarkCpuWrite(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
+            handled = (buffers?.MarkCpuStore(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
         }
         else
         {
@@ -368,7 +368,7 @@ public sealed class GuestGpuMemory : IDisposable
         }
         else
         {
-            _ = MarkCpuWrite(address, size);
+            _ = MarkCpuWrite(address, size, storeFollows: true);
         }
     }
 
@@ -402,7 +402,9 @@ public sealed class GuestGpuMemory : IDisposable
     }
 
 
-    public bool MarkCpuWrite(ulong address, ulong size)
+    public bool MarkCpuWrite(ulong address, ulong size) => MarkCpuWrite(address, size, storeFollows: false);
+
+    private bool MarkCpuWrite(ulong address, ulong size, bool storeFollows)
     {
         if (!CoversWrites(address, size))
         {
@@ -414,7 +416,7 @@ public sealed class GuestGpuMemory : IDisposable
             Interlocked.Increment(ref _lazyCoveredWrites);
         }
 
-        _ = Buffers?.MarkCpuWrite(address, size);
+        _ = storeFollows ? Buffers?.MarkCpuStore(address, size) : Buffers?.MarkCpuWrite(address, size);
         _ = Images?.MarkCpuWrite(address, size);
         return true;
     }
@@ -459,9 +461,10 @@ public sealed class GuestGpuMemory : IDisposable
             return;
         }
 
-        if (Buffers is { } buffers && buffers.MayHoldGpuData(address, size))
+        if (Buffers is { } buffers)
         {
-            _ = buffers.MarkCpuWrite(address, size);
+            if (buffers.MayHoldGpuData(address, size)) _ = buffers.MarkCpuStore(address, size);
+            else buffers.PrepareCpuStore(address, size);
         }
 
         _ = Images?.MarkCpuWrite(address, size);

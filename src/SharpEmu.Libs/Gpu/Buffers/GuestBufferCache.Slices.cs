@@ -179,7 +179,7 @@ public sealed unsafe partial class GuestBufferCache
         _tracker.MayHaveCpuDirtyPages(guestAddress, size) &&
         !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
         (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
-        !_storeDiff.AnyTracked(guestAddress, size);
+        !_storeDiff.AnyTracked(guestAddress, size) && !(_faults.HasUnpublishedWrites && _storeDiff.AnyKept(guestAddress, size));
 
     public bool MayHaveImageBytes(ulong guestAddress, ulong size) => RequireImageCache().MayHaveImageBytes(guestAddress, size);
 
@@ -228,7 +228,7 @@ public sealed unsafe partial class GuestBufferCache
     internal bool TryLandRecordedStore(ulong address, ReadOnlySpan<byte> data)
     {
         var size = (ulong)data.Length;
-        if (_storeDiff.AnyTracked(address, size))
+        if (_storeDiff.AnyTracked(address, size) || _storeDiff.AnyKept(address, size))
         {
             return false;
         }

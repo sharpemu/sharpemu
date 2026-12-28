@@ -126,7 +126,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _storedPageCopies = new(() => new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, StoredPageCopiesBytes));
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
-        _tracker = new GuestPageTracker(pages);
+        _tracker = new GuestPageTracker(pages) { BeforeCpuStore = KeepBeforeCpuStore };
         _managedWrites = pages.ManagedWrites;
         _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, 512 * MiB);
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
@@ -270,12 +270,33 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     internal GpuCommands.IndirectArgumentWrites IndirectArgumentWrites { get; } = new();
 
+    bool IGuestBufferStore.MarkCpuWrite(ulong address, ulong size) => MarkCpuWrite(address, size, storeFollows: false);
+
+    bool IGuestBufferStore.MarkCpuStore(ulong address, ulong size) => MarkCpuWrite(address, size, storeFollows: true);
+
+    // The first store of the CPU to a page since its upload. A shader may store to the page before the next upload and no report tell of it by then: with
+    // the bytes from before the store that upload sends what the CPU changed, not the page.
+    private void KeepBeforeCpuStore(ulong page)
+    {
+        if (_storeDiff.ExpectsStores(page)) _storeDiff.KeepBeforeStore(page, _backing);
+    }
+
+    // The emulator writes through a view of its own and marks the pages behind that.
+    void IGuestBufferStore.PrepareCpuStore(ulong address, ulong size)
+    {
+        for (var page = address & ~(StoreDiffUploads.PageBytes - 1UL); page < address + size; page += StoreDiffUploads.PageBytes)
+        {
+            if (_storeDiff.ExpectsStores(page) && !_tracker.MayHaveCpuDirtyPages(page, StoreDiffUploads.PageBytes) &&
+                !_tracker.MayHaveGpuDirtyPages(page, StoreDiffUploads.PageBytes)) _storeDiff.KeepBeforeStore(page, _backing);
+        }
+    }
+
     // A CPU write fault: true when the range is tracked and any GPU data reached guest memory.
-    bool IGuestBufferStore.MarkCpuWrite(ulong address, ulong size)
+    private bool MarkCpuWrite(ulong address, ulong size, bool storeFollows)
     {
         IndirectArgumentWrites.Invalidate(address, size);
-        var tracked = _tracker.InvalidateRegion(address, size, out var needsGpuFlush);
-        if (needsGpuFlush && !_relay.IsGpuQueueThread && TryTakeUnstored(address, size)) _tracker.InvalidateRegion(address, size, out needsGpuFlush);
+        var tracked = _tracker.InvalidateRegion(address, size, out var needsGpuFlush, storeFollows);
+        if (needsGpuFlush && !_relay.IsGpuQueueThread && TryTakeUnstored(address, size)) _tracker.InvalidateRegion(address, size, out needsGpuFlush, storeFollows);
         var completed = !needsGpuFlush || ReadMemoryOrAwaitShutdown(address, size, isWrite: true,
             GuestMemoryProfile.ReadbackSource.CpuWriteInvalidation);
         if (GuestGpuMemoryHook.Traces(address, size))
@@ -2279,6 +2300,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
                 // The buffers' copies are collected as the sweep visits them and staged when it ends.
                 _sweepActive = true;
+                _sweepKeptBefore = _storeDiff.Kept;
                 _inDeviceAddressSweep = true;
                 try
                 {
@@ -2528,6 +2550,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly List<BufferCopy> _sweepCopies = [];
     private ParallelGuestCopy.Piece[] _sweepPieces = [];
     private bool _sweepActive;
+    private long _sweepKeptBefore;
 
     // A sweep that stages fewer bytes copies them on the render thread alone.
     internal const ulong ParallelSweepCopyBytes = 2 * 1024 * 1024;
@@ -2752,7 +2775,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 FlushClearedRuns();
                 _clearedRunsBuffer = buffer;
                 _clearedRunsStarted = BufferUploadProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                _clearedRuns.Begin(this, buffer, start, finish - start, defer: _sweepActive);
+                _clearedRuns.Begin(this, buffer, start, finish - start, defer: _sweepActive, _sweepKeptBefore);
             }
 
             _clearedRuns.Extend(finish);
@@ -3829,7 +3852,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         if (isWrite)
         {
-            _tracker.MarkCpuDirtyPages(guestAddress, size);
+            _tracker.MarkCpuDirtyPages(guestAddress, size, storeFollows: true);
         }
 
         RecordReadback(windowBegin, windowEnd, isWrite, copies, readbackStarted, source);
@@ -3971,7 +3994,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             if (pending.IsWrite)
             {
-                _tracker.MarkCpuDirtyPages(pending.GuestAddress, pending.Size);
+                _tracker.MarkCpuDirtyPages(pending.GuestAddress, pending.Size, storeFollows: true);
             }
 
             RecordReadback(pending.WindowBegin, pending.WindowEnd, pending.IsWrite, copies, pending.Started, pending.Source);
@@ -5192,7 +5215,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _uploadCollector ??= collector;
         }
 
-        collector.Begin(this, buffer, guestAddress, size, defer: _sweepActive && !isWritten && !isTexelBuffer);
+        collector.Begin(this, buffer, guestAddress, size, defer: _sweepActive && !isWritten && !isTexelBuffer, _storeDiff.Kept);
         try
         {
             return SynchronizeBufferCore(collector, buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages, startedAt);
@@ -5212,6 +5235,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         private ulong _guestAddress;
         private ulong _size;
         private bool _defer;
+        private long _keptBefore;
         public readonly List<BufferCopy> Copies = new();
         public ulong TotalSize;
         public GpuBuffer? Source;
@@ -5230,7 +5254,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Upload = () =>
             {
                 // The tracker cleared the pages' dirty state already; this only narrows the bytes of reported pages.
-                _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize);
+                _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize, _keptBefore);
                 _cache.StoreDiffAppliedForTest?.Invoke();
                 if (_defer)
                     _cache.DeferSweepUpload(_buffer, _guestAddress, _size, Copies, TotalSize);
@@ -5239,9 +5263,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             };
         }
 
-        public void Begin(GuestBufferCache cache, GpuBuffer buffer, ulong guestAddress, ulong size, bool defer)
+        // keptBefore: StoreDiffUploads.Kept from before the tracker cleared a page of the upload.
+        public void Begin(GuestBufferCache cache, GpuBuffer buffer, ulong guestAddress, ulong size, bool defer, long keptBefore)
         {
             InUse = true;
+            _keptBefore = keptBefore;
             _cache = cache;
             _buffer = buffer;
             _guestAddress = guestAddress;
