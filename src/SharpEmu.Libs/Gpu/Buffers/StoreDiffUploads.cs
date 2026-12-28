@@ -33,8 +33,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         public byte[]? Sent;
         // Set where a write of the emulator replaced the byte since the last upload.
         public byte[]? Replaced;
-        // Which of the kept pages it is (KeepBeforeStore), 0 once an upload has used it.
-        public long Kept;
+        // The CPU has stored to the page since the tracker took it for an upload, and the page stays open for it.
+        public bool IsStored;
     }
 
     // Where a shader has stored through an address it soon stores to pages that no report has named, so what the CPU changes there is known from its
@@ -43,12 +43,11 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private readonly long[] _expected = new long[TrackerLayout.SpaceBytes / ExpectedBlockBytes / 64];
     // Pages of these blocks whose buffer holds other bytes than guest memory, so the next upload has to be whole.
     private readonly HashSet<ulong> _differs = [];
+    // Pages taken for an upload without a shadow: one they get before it has run lacks what the CPU stored in front of it.
+    private readonly HashSet<ulong> _takenBare = [];
     private readonly Stack<Shadow> _spare = new();
     private const int MaxSpare = 4096;
-    private long _kept;
     private long _exhausted;
-
-    internal long Kept => Volatile.Read(ref _kept);
 
     internal bool ExpectsStores(ulong address) => address < TrackerLayout.SpaceBytes &&
         (Volatile.Read(ref _expected[address / ExpectedBlockBytes / 64]) >> (int)(address / ExpectedBlockBytes % 64) & 1) != 0;
@@ -60,6 +59,9 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         // In front of the bit: whoever sees it finds the pages inside the range.
         _trackedMin = Math.Min(_trackedMin, block);
         _trackedMax = Math.Max(_trackedMax, block + ExpectedBlockBytes - PageBytes);
+        // One of them may be on its way up (NoteTaken).
+        for (var other = block; other < block + ExpectedBlockBytes; other += PageBytes)
+            if (!_shadows.ContainsKey(other)) _takenBare.Add(other);
         Interlocked.Or(ref _expected[block / ExpectedBlockBytes / 64], 1L << (int)(block / ExpectedBlockBytes % 64));
     }
 
@@ -68,7 +70,13 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     {
         lock (_lock)
         {
-            if (!ExpectsStores(page) || _shadows.ContainsKey(page) || _differs.Contains(page)) return;
+            if (!ExpectsStores(page) || _differs.Contains(page)) return;
+            if (_shadows.TryGetValue(page, out var known))
+            {
+                known.IsStored = true;
+                return;
+            }
+
             if (_shadows.Count >= MaxShadows)
             {
                 if (_exhausted++ == 0) Console.Error.WriteLine($"[GPU][WARN] No room to keep the bytes of more than {MaxShadows} pages: an upload can replace shader stores nobody has reported.");
@@ -81,12 +89,30 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 if (!backing.TryResolveBackingAlias(page, PageBytes, out var bytes) || bytes == 0) return;
                 var shadow = _spare.TryPop(out var spare) ? spare : new Shadow();
                 new ReadOnlySpan<byte>((void*)bytes, PageBytes).CopyTo(shadow.Bytes);
-                shadow.Kept = Interlocked.Increment(ref _kept);
+                shadow.IsStored = true;
                 _shadows.Add(page, shadow);
             }
             finally
             {
                 backing.ExitBackingAliasAccess(lease);
+            }
+        }
+    }
+
+    internal void NoteTaken(ulong address, ulong size)
+    {
+        if (IsUntracked(address, size)) return;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+            {
+                if (!ExpectsStores(page)) continue;
+                if (!_shadows.TryGetValue(page, out var shadow)) _takenBare.Add(page);
+                else
+                {
+                    shadow.IsStored = false;
+                    _takenBare.Remove(page);
+                }
             }
         }
     }
@@ -184,8 +210,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Rewrites the copies of one upload: a tracked page that has a shadow keeps only the runs the CPU changed, a
     // tracked page without one stays whole and gets its shadow. Source offsets are repacked and totalSize follows.
     // The tracker has already cleared the pages' dirty state, so only the choice of bytes changes here.
-    // keptBefore: Kept from before that.
-    public void Apply(ulong bufferAddress, List<BufferCopy> copies, ref ulong totalSize, long keptBefore)
+    public void Apply(ulong bufferAddress, List<BufferCopy> copies, ref ulong totalSize)
     {
         if (Volatile.Read(ref _trackedCount) == 0 || copies.Count == 0)
             return;
@@ -207,7 +232,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 {
                     var page = cursor & ~PageMask;
                     var pieceEnd = Math.Min(end, page + PageBytes);
-                    if (!ExpectsStores(page) || !DiffPage(page, cursor, pieceEnd, keptBefore))
+                    if (!ExpectsStores(page) || !DiffPage(page, cursor, pieceEnd))
                     {
                         // Untracked, or tracked but uploaded whole (no shadow yet, partial piece, cap): as before.
                         Extend(ref passStart, ref passEnd, cursor, pieceEnd);
@@ -273,7 +298,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
 
     // True when the page's runs are in _runs and only they should upload; false when the whole piece uploads (partial
     // piece, unreadable page, no shadow yet, cap reached).
-    private bool DiffPage(ulong page, ulong pieceStart, ulong pieceEnd, long keptBefore)
+    private bool DiffPage(ulong page, ulong pieceStart, ulong pieceEnd)
     {
         if (pieceStart != page || pieceEnd != page + PageBytes)
         {
@@ -283,6 +308,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
 
         _differs.Remove(page);
+        var takenBare = _takenBare.Remove(page);
         if (!_shadows.TryGetValue(page, out var shadow) && !_tracked.Contains(page))
             return false;
 
@@ -304,16 +330,12 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             return false;
         }
 
-        // Kept while this upload was under way: a store before that had none.
-        if (shadow.Kept > keptBefore)
+        if (takenBare)
         {
             _snapshot.CopyTo(shadow.Bytes, 0);
-            shadow.Kept = 0;
             ReturnReplaced(shadow);
             return false;
         }
-
-        shadow.Kept = 0;
 
         ComputeRuns(shadow.Bytes, _snapshot, _runs);
         if (shadow.Replaced is { } replaced)
@@ -426,7 +448,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 }
             }
 
-            // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again.
+            // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
             foreach (var copy in regions)
             {
                 var address = bufferAddress + copy.DstOffset;
@@ -440,7 +462,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
 
     private void ReleaseKept(ulong page)
     {
-        if (_tracked.Contains(page) || !_shadows.Remove(page, out var shadow)) return;
+        if (_tracked.Contains(page) || !_shadows.TryGetValue(page, out var shadow) || shadow.IsStored) return;
+        _shadows.Remove(page);
         ReturnReplaced(shadow);
         if (_spare.Count < MaxSpare) _spare.Push(shadow);
     }

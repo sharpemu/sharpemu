@@ -126,7 +126,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _storedPageCopies = new(() => new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, StoredPageCopiesBytes));
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
-        _tracker = new GuestPageTracker(pages) { BeforeCpuStore = KeepBeforeCpuStore };
+        _tracker = new GuestPageTracker(pages) { BeforeCpuStore = KeepBeforeCpuStore, TakenForUpload = _storeDiff.NoteTaken };
         _managedWrites = pages.ManagedWrites;
         _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, 512 * MiB);
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
@@ -2391,7 +2391,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
                 // The buffers' copies are collected as the sweep visits them and staged when it ends.
                 _sweepActive = true;
-                _sweepKeptBefore = _storeDiff.Kept;
                 _inDeviceAddressSweep = true;
                 try
                 {
@@ -2641,7 +2640,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly List<BufferCopy> _sweepCopies = [];
     private ParallelGuestCopy.Piece[] _sweepPieces = [];
     private bool _sweepActive;
-    private long _sweepKeptBefore;
 
     // A sweep that stages fewer bytes copies them on the render thread alone.
     internal const ulong ParallelSweepCopyBytes = 2 * 1024 * 1024;
@@ -2866,7 +2864,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 FlushClearedRuns();
                 _clearedRunsBuffer = buffer;
                 _clearedRunsStarted = BufferUploadProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                _clearedRuns.Begin(this, buffer, start, finish - start, defer: _sweepActive, _sweepKeptBefore);
+                _clearedRuns.Begin(this, buffer, start, finish - start, defer: _sweepActive);
             }
 
             _clearedRuns.Extend(finish);
@@ -5306,7 +5304,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _uploadCollector ??= collector;
         }
 
-        collector.Begin(this, buffer, guestAddress, size, defer: _sweepActive && !isWritten && !isTexelBuffer, _storeDiff.Kept);
+        collector.Begin(this, buffer, guestAddress, size, defer: _sweepActive && !isWritten && !isTexelBuffer);
         try
         {
             return SynchronizeBufferCore(collector, buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages, startedAt);
@@ -5326,7 +5324,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         private ulong _guestAddress;
         private ulong _size;
         private bool _defer;
-        private long _keptBefore;
         public readonly List<BufferCopy> Copies = new();
         public ulong TotalSize;
         public GpuBuffer? Source;
@@ -5345,7 +5342,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Upload = () =>
             {
                 // The tracker cleared the pages' dirty state already; this only narrows the bytes of reported pages.
-                _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize, _keptBefore);
+                _cache._storeDiff.Apply(_buffer.CpuAddress, Copies, ref TotalSize);
                 _cache.StoreDiffAppliedForTest?.Invoke();
                 if (_defer)
                     _cache.DeferSweepUpload(_buffer, _guestAddress, _size, Copies, TotalSize);
@@ -5354,11 +5351,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             };
         }
 
-        // keptBefore: StoreDiffUploads.Kept from before the tracker cleared a page of the upload.
-        public void Begin(GuestBufferCache cache, GpuBuffer buffer, ulong guestAddress, ulong size, bool defer, long keptBefore)
+        public void Begin(GuestBufferCache cache, GpuBuffer buffer, ulong guestAddress, ulong size, bool defer)
         {
             InUse = true;
-            _keptBefore = keptBefore;
             _cache = cache;
             _buffer = buffer;
             _guestAddress = guestAddress;

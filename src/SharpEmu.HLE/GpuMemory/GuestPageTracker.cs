@@ -171,6 +171,9 @@ public sealed partial class GuestPageTracker
     internal volatile bool PrearmTracking;
     // Called with each clean page that a store of the CPU, not landed yet, is about to turn dirty. The region is locked, the page still closed.
     internal Action<ulong>? BeforeCpuStore { get; set; }
+
+    // The range is clean now and goes up: the CPU's next store there calls BeforeCpuStore again. The region is locked.
+    internal Action<ulong, ulong>? TakenForUpload { get; init; }
     // A program that stores through addresses is with the GPU, or its own sweep comes next, and nobody has told where it stored. Then a store of the
     // guest opens its own pages only.
     internal volatile bool HasUnreportedStores;

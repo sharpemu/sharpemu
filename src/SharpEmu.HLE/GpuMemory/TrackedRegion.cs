@@ -404,6 +404,7 @@ public sealed class TrackedRegion
             cleared.Add((this, BaseAddress + (ulong)runStart * PageBytes, (ulong)(runEnd - runStart) * PageBytes));
             _cpuDirty.UnsetRange(runStart, runEnd);
             _recentCpuUploads.SetRange(runStart, runEnd);
+            _owner?.TakenForUpload?.Invoke(BaseAddress + (ulong)runStart * PageBytes, (ulong)(runEnd - runStart) * PageBytes);
         }
 
         UpdateCpuProtection();
@@ -433,6 +434,7 @@ public sealed class TrackedRegion
         {
             _cpuDirty.UnsetRange(runStart, runEnd);
             _recentCpuUploads.SetRange(runStart, runEnd);
+            _owner?.TakenForUpload?.Invoke(BaseAddress + (ulong)runStart * PageBytes, (ulong)(runEnd - runStart) * PageBytes);
         }
 
         UpdateCpuProtection(ProtectionCause.SweepReprotect, ProtectionCause.CpuWriteRelease);

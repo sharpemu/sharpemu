@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -191,6 +192,88 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    private static bool OnGuestThread(Func<bool> run)
+    {
+        var result = false;
+        var thread = new Thread(() => result = run());
+        thread.Start();
+        thread.Join();
+        return result;
+    }
+
+    // The CPU stores to the page again while its upload is under way, and goes on behind it: the page is open, and no fault tells of that.
+    [Fact]
+    public void AStoreDuringAnUploadKeepsThePageForTheNextOne()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (flags, beside) = (address + 9 * page, address + 9 * page + 0x2C0);
+        harness.Write(flags, [.. Enumerable.Repeat((byte)0x80, 0x2C0)]);
+        (GpuBuffer Buffer, ulong Offset) Obtain() => harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        var (buffer, offset) = Obtain();
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, page));
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, beside));
+        harness.Write(beside, [1]);
+        harness.Cache.StoreDiffAppliedForTest = () =>
+        {
+            harness.Cache.StoreDiffAppliedForTest = null;
+            Assert.True(OnGuestThread(() => harness.Gpu.TryResolveFault(FaultKind.Write, beside + 0x40)));
+            harness.Write(beside + 0x40, [2]);
+        };
+        _ = Obtain();
+        Assert.Null(harness.Cache.StoreDiffAppliedForTest);
+
+        harness.Worker.Run(() => harness.StoreUnnoticed(buffer, offset + flags - address, 0));
+        Assert.Equal(HostPageProtection.ReadWrite, harness.Protection(flags));
+        harness.Write(beside + 0x80, [3]);
+        _ = Obtain();
+        Assert.Equal([0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80], harness.ReadBack(buffer, offset + flags - address, 8));
+        for (byte store = 0; store < 3; store++)
+            Assert.Equal([(byte)(store + 1)], harness.ReadBack(buffer, offset + beside + store * 0x40UL - address, 1));
+        harness.Shutdown();
+    }
+
+    // The CPU's first store to a page comes while the sweep that takes it uploads another one.
+    [Fact]
+    public void AStoreDuringASweepNarrowsTheUploadOfThatSweep()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes, block = TrackerLayout.BlockBytes;
+        var mapped = harness.MapBacked(3 * block, ReadWrite);
+        var first = (mapped + block - 1) & ~(block - 1);
+        var (flags, beside) = (first + block + 9 * page, first + block + 9 * page + 0x2C0);
+        harness.Write(flags, [.. Enumerable.Repeat((byte)0x80, 0x2C0)]);
+        GuestSpan[] spans = [new GuestSpan(first, 0x10000), new GuestSpan(first + block, 0x10000)];
+        var (buffer, offset) = harness.Worker.Run(() =>
+        {
+            _ = harness.Cache.ObtainBuffer(first, 0x10000, isWritten: false, allowStream: false);
+            var bound = harness.Cache.ObtainBuffer(first + block, 0x10000, isWritten: false, allowStream: false);
+            harness.Cache.PrepareBda(spans);
+            harness.Cache.NoteDeviceAddressWrites(first, page);
+            harness.Cache.NoteDeviceAddressWrites(first + block, page);
+            return bound;
+        });
+        harness.Worker.Run(() => harness.StoreUnnoticed(buffer, offset + 9 * page, 0));
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, first + 9 * page));
+        harness.Write(first + 9 * page, [1]);
+        var swept = false;
+        harness.Cache.StoreDiffAppliedForTest = () =>
+        {
+            harness.Cache.StoreDiffAppliedForTest = null;
+            swept = harness.Protection(flags) == HostPageProtection.ReadOnly && OnGuestThread(() => harness.Gpu.TryResolveFault(FaultKind.Write, beside));
+            harness.Write(beside, [2]);
+        };
+        harness.Worker.Run(() => harness.Cache.PrepareBda(spans));
+        Assert.True(swept);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(first + block, 0x10000, isWritten: false, allowStream: false));
+        Assert.Equal([0, 0, 0, 0, 0x80, 0x80, 0x80, 0x80], harness.ReadBack(buffer, offset + 9 * page, 8));
+        Assert.Equal([2], harness.ReadBack(buffer, offset + 9 * page + 0x2C0, 1));
+        harness.Shutdown();
+    }
+
     // The same page read through a small binding while the CPU has it: guest memory does not have the flags.
     [Fact]
     public void ASmallReadBehindAStoreNobodyReportedBindsTheStoredBytes()
@@ -221,11 +304,11 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         var address = harness.MapBacked(0x10000, ReadWrite);
         var page = address + size;
         var uploads = new StoreDiffUploads(harness.Memory);
-        List<Silk.NET.Vulkan.BufferCopy> Send(long keptBefore)
+        List<Silk.NET.Vulkan.BufferCopy> Send()
         {
             var total = (ulong)size;
             List<Silk.NET.Vulkan.BufferCopy> copies = [new(0, 0, size)];
-            uploads.Apply(page, copies, ref total, keptBefore);
+            uploads.Apply(page, copies, ref total);
             return copies;
         }
 
@@ -238,24 +321,40 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         // Kept, stored to, uploaded: the store alone.
         uploads.KeepBeforeStore(page, harness.Memory);
         harness.Write(page + 8, [1]);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 8, 1)], Send(uploads.Kept));
+        uploads.NoteTaken(page, size);
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 8, 1)], Send());
         uploads.DropShadows(page, size);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send(uploads.Kept));
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send());
 
         // The CPU stores again behind the moment the upload took the page.
-        var before = uploads.Kept;
+        uploads.NoteTaken(page, size);
         uploads.KeepBeforeStore(page, harness.Memory);
         harness.Write(page + 16, [1]);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send(before));
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send());
+        harness.Write(page + 17, [1]);
+        uploads.NoteTaken(page, size);
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 17, 1)], Send());
 
         // The buffer took bytes guest memory never had: nothing is kept until a whole upload.
         uploads.DropShadows(page, size);
         uploads.KeepBeforeStore(page, harness.Memory);
         Assert.False(uploads.AnyKept(page, size));
         harness.Write(page + 24, [1]);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send(uploads.Kept));
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send());
         uploads.KeepBeforeStore(page, harness.Memory);
         Assert.True(uploads.AnyKept(page, size));
+
+        // Taken for an upload before any report named its block, and stored to behind that: what the upload brings is not in what was kept.
+        var other = page + size;
+        var fresh = new StoreDiffUploads(harness.Memory);
+        fresh.NoteTaken(other, size);
+        fresh.Track(address, size);
+        fresh.KeepBeforeStore(other, harness.Memory);
+        harness.Write(other + 8, [2]);
+        var bytes = (ulong)size;
+        List<Silk.NET.Vulkan.BufferCopy> whole = [new(0, 0, size)];
+        fresh.Apply(other, whole, ref bytes);
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], whole);
         harness.Shutdown();
     }
 
@@ -673,7 +772,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         {
             harness.Write(address, bytes);
             var total = (ulong)size;
-            uploads.Apply(address, [new Silk.NET.Vulkan.BufferCopy(0, 0, size)], ref total, uploads.Kept);
+            uploads.Apply(address, [new Silk.NET.Vulkan.BufferCopy(0, 0, size)], ref total);
         }
 
         var sent = Tracked();
@@ -694,7 +793,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal([.. Filled(3, 4), .. new byte[size - 4]], harness.Read(address, size));
         var total = (ulong)size;
         List<Silk.NET.Vulkan.BufferCopy> copies = [new(0, 0, size)];
-        queued.Apply(address, copies, ref total, queued.Kept);
+        queued.Apply(address, copies, ref total);
         Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 4, 4)], copies);
 
         using var start = new Barrier(2);
