@@ -282,7 +282,12 @@ internal sealed partial class ShaderProgramCache
         [(EmptyPixel.Hash, EmptyPixel.CodeSize, 0)] = new(0, [new(0, Gen5ShaderEncoding.Sopp, "SEndpgm", [0xBF81_0000], [], [], null)]),
     };
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), ShaderCodeCapture> _codeCaptures = new();
-    private readonly object _gate = new();
+    // One program is planned and translated by one thread at a time, under the gate its hash selects, and its entry, plan and
+    // permutations change there. Other programs go on: a scene brings hundreds at once, a few milliseconds of work each.
+    private readonly object[] _programGates = [.. Enumerable.Range(0, 64).Select(static _ => new object())];
+
+    private object GateOf(ulong hash) => _programGates[hash % (uint)_programGates.Length];
+
     [ThreadStatic]
     private static List<uint>? _threadStaticState;
     // Draws that re-bind unchanged resources reuse the last materialization; every thread that
@@ -385,8 +390,8 @@ internal sealed partial class ShaderProgramCache
     // caller links every callee its tables name.
     private readonly Dictionary<ProgramKey, ShaderCalleeTiers> _calleeTiers = new(ProgramKeyComparer.Instance);
 
-    // The linked programs and the call-linking state above belong to the thread holding this lock. It is taken before _gate
-    // and never inside it: a link, a pipeline poll and a fallback's recursion happen under it, a permutation compile does not.
+    // The linked programs and the call-linking state above belong to the thread holding this lock. It is taken before a program's
+    // gate and never inside it: a link, a pipeline poll and a fallback's recursion happen under it, a permutation compile does not.
     private readonly object _callGate = new();
 
     private bool CalleeTiering => _host.CallMarksSupported;
@@ -405,7 +410,7 @@ internal sealed partial class ShaderProgramCache
     // A linked compute program's translation takes up to a second or two, and its module then compiles for minutes while
     // its dispatches are skipped. With DeferLinking the translation runs on a worker too, one at a time per program like
     // its link, so the command stream does not stop for it.
-    private readonly Dictionary<ulong, PendingTranslation> _pendingTranslations = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, PendingTranslation> _pendingTranslations = new();
 
     private sealed record DeferredTranslation(SpecializedResourceInfo Resources, BindingLayout Layout, ShaderCompileRequest Request,
         bool Translated, IGuestCompiledShader? Compiled, string Error);
@@ -811,9 +816,9 @@ internal sealed partial class ShaderProgramCache
     }
 
     // The wait cannot deadlock, because the work it waits for never waits for this thread:
-    // - Locks: this thread holds none of this cache's locks while it waits. A pending resolve leaves _callGate and _gate as
-    //   its exception unwinds; the link is read under _callGate and the translation under _gate (the locks that guard
-    //   them), and both are waited on outside the locks.
+    // - Locks: this thread holds none of this cache's locks while it waits. A pending resolve leaves _callGate and its
+    //   program's gate as its exception unwinds; the link is read under _callGate and the translation without a lock, and
+    //   both are waited on outside the locks.
     // - The worker runs on the thread pool and uses only what was captured before it started. A link takes the caller,
     //   its callee library and the library's code, which this thread read before the link started. A translation takes
     //   the plan, the specialization and the compile request, generates SPIR-V and uses the translation disk cache, which
@@ -833,14 +838,8 @@ internal sealed partial class ShaderProgramCache
                 work = link.Link;
         }
 
-        if (work is null)
-        {
-            lock (_gate)
-            {
-                if (_pendingTranslations.TryGetValue(source.Hash, out var translation))
-                    work = translation.Translation;
-            }
-        }
+        if (work is null && _pendingTranslations.TryGetValue(source.Hash, out var translation))
+            work = translation.Translation;
 
         var bound = Timeout.InfiniteTimeSpan;
         if (work is null && SmallModuleCompile is { } compileOf)
@@ -899,7 +898,7 @@ internal sealed partial class ShaderProgramCache
             // for a pipeline compile.
             using var clockHold = _speculative ? default : GuestClockHold.Scope.Begin();
             using var stall = _speculative ? default : HostCompileStall.Shared.Begin();
-            lock (_gate)
+            lock (GateOf(source.Hash))
             {
                 entry = FindEntry(source, options, out key);
                 sourceWasCached = entry is not null;
@@ -1447,7 +1446,7 @@ internal sealed partial class ShaderProgramCache
     private void MakeDeviceWords(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options)
     {
         if (!entry.Plan.CanUseDeviceWords || options.TessellationHull is not null) return;
-        lock (_gate)
+        lock (GateOf(source.Hash))
         {
             if (entry.DeviceWords is not null) return;
             var heapRecords = entry.Plan.PreferredHeapRecords;
@@ -1469,13 +1468,13 @@ internal sealed partial class ShaderProgramCache
         }
     }
 
-    // The permutation another thread added meanwhile, else one compiled under _gate; a deferred translation of a compute
+    // The permutation another thread added meanwhile, else one compiled under the program's gate; a deferred translation of a compute
     // program with shader calls leaves the program pending until its worker is done.
     private ProgramPermutation? MakePermutation(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry,
         ShaderResourcePlan materializedPlan, ResourceSpecialization specialization, uint pushDataCursor, ProgramKey? key, bool sourceWasCached,
         ResourceSnapshot snapshot, bool hasShaderCalls, bool deferLinking)
     {
-        lock (_gate)
+        lock (GateOf(source.Hash))
         {
             // The specialization belongs to the snapshot's plan. Rematerialize it before compiling against the new plan.
             if (!ReferenceEquals(materializedPlan, entry.Plan))
@@ -2118,7 +2117,7 @@ internal sealed partial class ShaderProgramCache
             return false;
         }
 
-        lock (_gate)
+        lock (GateOf(source.Hash))
         {
             if (entry.Plan.PreferredHeapRecords)
             {
@@ -2384,7 +2383,7 @@ internal sealed partial class ShaderProgramCache
                 throw new ShaderProgramPendingException();
             }
 
-            _pendingTranslations.Remove(source.Hash);
+            _pendingTranslations.TryRemove(source.Hash, out _);
             if (ReferenceEquals(pending.Entry, entry) && ReferenceEquals(pending.Plan, plan) && pending.Specialization.Equals(specialization) &&
                 pending.PushDataCursor == pushDataCursor)
             {
