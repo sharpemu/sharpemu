@@ -239,6 +239,81 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
+    // Threads that fault on one window before the first download lands share it, whether they read or write.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void FaultsOnOneWindowShareItsDownload(bool isWrite)
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        var vulkan = _vulkan;
+        using var harness = new CacheHarness(vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, vulkan, eagerReadbacks: false);
+        const int faults = 4;
+        const ulong stride = 0x4000;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: true);
+            buffer.Fill(offset, 0x10000, 0x11223344);
+            harness.Scheduler.Finish();
+        });
+
+        var gate = vulkan.CreateTimelineSemaphore();
+        using var release = new ManualResetEventSlim();
+        try
+        {
+            // The first download cannot finish before every thread has asked.
+            var hold = new SemaphoreSubmitInfo
+            {
+                SType = StructureType.SemaphoreSubmitInfo, Semaphore = new(gate), Value = 1, StageMask = PipelineStageFlags2.AllCommandsBit,
+            };
+            var submit = new SubmitInfo2 { SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold };
+            Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
+            var before = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
+            var blocked = Task.Run(() => harness.Worker.Run(() => release.Wait()));
+            var threads = new Thread[faults];
+            var results = new bool[faults];
+            for (var index = 0; index < faults; index++)
+            {
+                var slot = index;
+                threads[index] = new Thread(() =>
+                {
+                    var target = address + (ulong)slot * stride;
+                    results[slot] = isWrite ? harness.Store.MarkCpuStore(target, 8) : harness.Cache.DownloadToCpu(target, 8);
+                });
+                threads[index].Start();
+            }
+
+            Thread.Sleep(200);
+            release.Set();
+            blocked.Wait();
+            Thread.Sleep(200);
+            var signal = new SemaphoreSignalInfo { SType = StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+            Assert.Equal(Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+            foreach (var thread in threads) thread.Join();
+
+            Assert.All(results, Assert.True);
+            Assert.Equal(1, Interlocked.Read(ref GuestBufferCache.ReadbacksStarted) - before);
+            for (var index = 0; index < faults; index++)
+            {
+                var target = address + (ulong)index * stride;
+                Assert.False(harness.Cache.HasGpuDirtyBytes(target, 8));
+                Assert.Equal(isWrite, harness.Cache.HasCpuDirtyPages(target, 8));
+                Assert.Equal(0x11223344u, BitConverter.ToUInt32(harness.Read(target, 4)));
+            }
+        }
+        finally
+        {
+            release.Set();
+            Detach(harness);
+            vulkan.DestroySemaphore(gate);
+        }
+
+        harness.Shutdown();
+    }
+
     // An async readback waits only for the buffer's last recorded writer, and work recorded after it
     // can still reach the buffer. Collection must keep the buffer alive until that work completes:
     // destroying it at once let a later copy write into freed memory (ErrorDeviceLost, a write fault).

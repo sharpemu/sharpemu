@@ -3221,12 +3221,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Behind a resource read come clean reads of other pages. So it wants the whole window, as a readback brings it.
         if (!isWrite && !_relay.IsGpuQueueThread && TryTakeUnstored(guestAddress, size) &&
             (source != GuestMemoryProfile.ReadbackSource.ShaderResourceRead ||
-             LandingRanges(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes, _scheduler.CompletedTick, new GuestSpan(guestAddress, size)).Count == 0)) return true;
+             LandingRanges(guestAddress & ~(ReadbackWindowBytes - 1), ReadbackWindowBytes, _scheduler.CompletedTick, [new GuestSpan(guestAddress, size)]).Count == 0)) return true;
         Pipelines.ShaderProgramCache.NoteGpuWait();
         if (!_relay.IsGpuQueueThread && AsyncReadback is { } readback && GuestReadsAwaitOffQueue)
         {
-            var guestFault = !isWrite && source == GuestMemoryProfile.ReadbackSource.StoreDownload;
-            if (guestFault && TryJoinFaultTransfer(guestAddress, size, readback) is { } result) return result;
+            var guestFault = source == (isWrite ? GuestMemoryProfile.ReadbackSource.CpuWriteInvalidation : GuestMemoryProfile.ReadbackSource.StoreDownload);
+            if (guestFault && FindSharedTransfer(guestAddress, size, readback) is { } running &&
+                TryJoinFaultTransfer(running, guestAddress, size, isWrite, readback) is { } result) return result;
 
             var slotWaits = 0;
             for (var attempt = 0; ; attempt++)
@@ -3235,6 +3236,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 var markHot = attempt == 0 && slotWaits == 0;
                 var waitForSlot = slotWaits < MaxReadbackSlotWaits;
                 PendingDownload? pending = null;
+                PendingDownload? joined = null;
                 var slotsBusy = false;
                 var beginPosted = System.Diagnostics.Stopwatch.GetTimestamp();
                 var beginStarted = 0L;
@@ -3244,6 +3246,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 if (!_relay.TryRunOnGpuQueue(() =>
                     {
                         beginStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                        // Threads that fault on one window together all get here: the first one's transfer serves the rest.
+                        // A read-ahead is taken below, where it can land at once.
+                        if (guestFault && allowPending && FindSharedTransfer(guestAddress, size, readback) is { } started &&
+                            started.FaultState != FaultReadbackState.Unowned)
+                        {
+                            joined = started;
+                            return;
+                        }
+
                         pending = BeginReadMemoryOnGpu(guestAddress, size, isWrite, source, allowPending, markHot, waitForSlot, out slotsBusy);
                         if (guestFault && pending is not null)
                         {
@@ -3270,6 +3281,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 var beginReturned = System.Diagnostics.Stopwatch.GetTimestamp();
                 RelayHopBegin.Increment();
                 RelayHopBeginTicks.Add(beginReturned - beginPosted);
+
+                if (joined is not null)
+                {
+                    if (TryJoinFaultTransfer(joined, guestAddress, size, isWrite, readback) is { } landed) return landed;
+                    continue;
+                }
 
                 if (slotsBusy)
                 {
@@ -3872,6 +3889,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public ulong HotKey { get; init; }
         public required GuestMemoryProfile.ReadbackSource Source { get; init; }
         public required long Started { get; init; }
+        // What other threads of the guest wait for in it (TryJoinFaultTransfer), under its own lock.
+        public List<GuestSpan> Joined { get; } = [];
     }
 
     private PendingDownload? BeginReadMemoryOnGpu(ulong guestAddress, ulong size, bool isWrite, GuestMemoryProfile.ReadbackSource source,
@@ -4033,10 +4052,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // The parts of each piece that are still GPU-owned.
             var owned = new List<GuestSpan>[copies.Count];
             var published = 0;
+            GuestSpan[] asked;
+            lock (pending.Joined) asked = consumed ? [new GuestSpan(pending.GuestAddress, pending.Size), .. pending.Joined] : [.. pending.Joined];
             for (var index = 0; index < copies.Count; index++)
             {
                 owned[index] = IsPieceCurrent(pending, index)
-                    ? LandingRanges(copies[index].Address, copies[index].Size, pending.Ticket.WaitTick, consumed ? new GuestSpan(pending.GuestAddress, pending.Size) : default)
+                    ? LandingRanges(copies[index].Address, copies[index].Size, pending.Ticket.WaitTick, asked)
                     : [];
                 if (owned[index].Count != 0)
                 {
@@ -4138,7 +4159,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool MayLackStore(ulong tick, ulong address, ulong size) => _faults.UnpublishedWriterTick > tick && _storeDiff.AnyTracked(address, size);
 
     // The bytes of the GPU in a range that guest memory may take from such a copy. A page that can lack a store stays with the GPU unless it is asked for.
-    private List<GuestSpan> LandingRanges(ulong address, ulong size, ulong tick, GuestSpan asked)
+    private List<GuestSpan> LandingRanges(ulong address, ulong size, ulong tick, GuestSpan[] asked)
     {
         List<GuestSpan> ranges;
         _gpuModifiedGate.EnterReadLock();
@@ -4156,7 +4177,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         foreach (var range in ranges) landing.Add(range.Address, range.Size);
         _storeDiff.VisitTracked(address, size, page =>
         {
-            if (page >= asked.End || asked.Address >= page + StoreDiffUploads.PageBytes) landing.Remove(page, StoreDiffUploads.PageBytes);
+            if (!Array.Exists(asked, span => page < span.End && span.Address < page + StoreDiffUploads.PageBytes)) landing.Remove(page, StoreDiffUploads.PageBytes);
         });
         return landing.GetOverlappingRanges(address, size);
     }
