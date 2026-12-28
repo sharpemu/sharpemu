@@ -259,6 +259,10 @@ internal static unsafe partial class VulkanVideoPresenter
         private const int DirectCaptures = 256;
         private const int DirectArgumentRecords = 64;
 
+        // DirectBuffer.Held of a range with images over it, by how its shader reads it (HoldsUnderImages).
+        private const uint HeldUnderImages = 2;
+        private const uint HeldFormattedUnderImages = 3;
+
         [StructLayout(LayoutKind.Sequential, Size = 64)]
         private struct DirectBuffer
         {
@@ -339,6 +343,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private long _directEpochSerial = 2;
         private long _directBufferEpoch = 1;
         private long _directTransientEpoch = 2;
+        // Changes with every direct group, target acquisition and image validation.
+        private ulong _directImageUses;
         private long _directImageEpoch = 1;
         private long _depthAspectWrites;
         private long _stencilAspectWrites;
@@ -1001,6 +1007,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool TryAcquireDirectTargets(DirectRecipe recipe, DirectVariant variant)
         {
+            _directImageUses++;
             _directRecorder!.AcquireDirectTargets(out _directRendering);
             RefreshDirectEpochs();
             if (SameTargets(in _directRendering, in recipe.CurrentRendering) || TryChangeDirectTargets(recipe)) return true;
@@ -1048,6 +1055,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var start = index;
             var records = 0;
             var preparation = (RenderPreparation)BeginPreparation();
+            _directImageUses++;
             try
             {
                 _directBound = null;
@@ -1396,6 +1404,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool ValidateDirectImages(DirectRecipe recipe, DirectVariant variant, bool opening)
         {
             _directCommandValid = false;
+            _directImageUses++;
             if (recipe.PreparedTextures.Length != 0) EnsureBatchedGuestCommands();
             foreach (var words in recipe.PreparedTextures)
             {
@@ -1580,13 +1589,39 @@ internal static unsafe partial class VulkanVideoPresenter
             return !_bufferCache.MayHaveCpuDirtyPages(address, size);
         }
 
+        // Images over a range publish into its buffer before a read. Nothing is left to publish while no image was written,
+        // acquired, transitioned or looked up anew, so such a range is resolved once for the draws between two of those.
+        private bool HoldsUnderImages(in DirectProof proof) =>
+            proof.Stamp == _directImageEpoch && proof.Spans == _directTransientEpoch && proof.Tick == _directImageUses &&
+            proof.CpuEpoch == CachedImage.CurrentGpuWriteSequence;
+
+        private void HoldUnderImages(DirectBuffer* entry, out DirectProof proof, bool formatted)
+        {
+            proof = new DirectProof
+            {
+                Stamp = _directImageEpoch,
+                Spans = _directTransientEpoch,
+                Tick = _directImageUses,
+                CpuEpoch = CachedImage.CurrentGpuWriteSequence,
+            };
+            entry->Held = formatted ? HeldFormattedUnderImages : HeldUnderImages;
+        }
+
         private bool DirectImagesOver(ulong address, ulong size) => _imageCache.MayHaveImageBytes(address, size) || _imageCache.OverlapsRegisteredHtile(address, size);
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TryResolveDirectBuffer(DirectBuffer* entry, int slot, Vector128<uint> key, uint* words, DirectRecipeStage stage, int index, out Vector128<uint> record)
         {
             ref var proof = ref _directProofs[slot];
-            if (entry->Held != 0 && entry->Key == key &&
+            if (entry->Held >= HeldUnderImages)
+            {
+                if (entry->Key == key && HoldsUnderImages(in proof) && entry->Held == (stage.Formatted[index] ? HeldFormattedUnderImages : HeldUnderImages))
+                {
+                    record = entry->Record;
+                    return true;
+                }
+            }
+            else if (entry->Held != 0 && entry->Key == key &&
                 (entry->Size == 0 || (!DirectImagesOver(entry->Address, entry->Size) && DirectRangeHeld(ref proof, entry->Address, entry->Size))))
             {
                 entry->Epoch = _directBufferEpoch;
@@ -1647,7 +1682,11 @@ internal static unsafe partial class VulkanVideoPresenter
             entry->Record = record;
             entry->Address = address;
             entry->Size = size;
-            if (DirectImagesOver(address, size)) return true;
+            if (DirectImagesOver(address, size))
+            {
+                HoldUnderImages(entry, out proof, formatted);
+                return true;
+            }
 
             if (TryHoldDirectRange(buffer, address, size, out proof))
             {

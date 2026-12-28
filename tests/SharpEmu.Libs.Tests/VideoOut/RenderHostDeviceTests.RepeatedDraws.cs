@@ -177,6 +177,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.True(general || draw.Variant.Recipe is not null);
         }
 
+        // The draws from their recipes one after another, as a batch that has no strand.
+        public void RecordTogether(int first, int end) => Assert.Equal(end - first, Presenter.InvokeMethod("RecordDirect", _batch, first, end, _recorder));
+
         // The draws recorded apart from their pass, as one strand and not in a slice behind other work, and then run in it. Returns the pieces of the strand.
         public int RecordStrand(params int[] indices)
         {
@@ -630,6 +633,39 @@ public sealed unsafe partial class RenderHostDeviceTests
         draws.Submit(() => draws.Record(wipe, general: true));
         draws.Submit(() => Assert.Equal(1, draws.RecordStrand([.. Enumerable.Repeat(right, DirectStrand.MinimumDraws)])));
         Assert.Equal((0xFF000000, Red), draws.Halves(target));
+    }
+
+    // Draws read the memory of a target as a buffer. Those behind one another find the buffer once, and again after a draw into the target.
+    [Fact]
+    public void RepeatedDrawsFindABufferUnderAnImageOnceBetweenItsUses()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready()) return;
+        using var draws = new RepeatedDraws(_vulkan!, false, ExportRed(0));
+        uint[] Dword(ulong address) => [(uint)address, (uint)(address >> 32), 4, 0];
+        var source = RegisterWords.Color(draws.Map(), Size, Size, layout: ChannelLayout.Bits32, type: ChannelType.Float);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var (one, zero) = (draws.One, Dword(draws.Map(0u)));
+        var (fill, wipe, read) = (draws.Add(Banks(source), one), draws.Add(Banks(source), zero), draws.Add(Banks(target), Dword(source.BaseAddress)));
+        for (var pass = 0; pass < 3; pass++) draws.Submit(() => Array.ForEach([wipe, fill, read], draw => draws.Record(draw)));
+        Assert.Equal((Red, Red), draws.Halves(target));
+
+        const int count = 16;
+        int[] Reads() => [.. Enumerable.Range(0, count).Select(_ => draws.Again(read, Dword(source.BaseAddress)))];
+        var before = Reads();
+        var between = draws.Again(wipe, zero);
+        var after = Reads();
+        long found = 0;
+        draws.Submit(() =>
+        {
+            found = draws.Harness.Cache.ObtainMemoHits;
+            draws.RecordTogether(before[0], before[^1] + 1);
+            found = draws.Harness.Cache.ObtainMemoHits - found;
+        });
+        Assert.Equal((Red, Red), draws.Halves(target));
+        Assert.InRange(found, 0, 2);
+
+        draws.Submit(() => draws.RecordTogether(before[0], after[^1] + 1));
+        Assert.Equal((0u, 0u), draws.Halves(target));
     }
 
     // User data that does not fit into the push constants lies in a buffer. Each draw of a strand binds its own.
