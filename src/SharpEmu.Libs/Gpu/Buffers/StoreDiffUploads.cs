@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
@@ -18,8 +19,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     internal const int PageBytes = 4096;
     internal const int MaxShadows = 32768;
 
-    // Changed runs closer than this merge into one copy, which bounds the copy count of a page.
-    internal const int MergeGapBytes = 64;
+    // What a page adds to the copies of an upload at most (ComputeRuns).
+    internal const int MaxRuns = 16;
 
     private const ulong PageMask = PageBytes - 1;
     private const byte Set = byte.MaxValue;
@@ -545,7 +546,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // The 8-byte-aligned runs where current differs from shadow; runs whose gap is under MergeGapBytes join.
+    // The runs of changed dwords, cut to the first and the last byte that differ: right beside them, and between two of them, the buffer may hold what a
+    // shader stored and nobody has reported. A page with more than MaxRuns of them joins those with the smallest gaps.
     internal static void ComputeRuns(ReadOnlySpan<byte> shadow, ReadOnlySpan<byte> current, List<(int Offset, int Length)> runs)
     {
         runs.Clear();
@@ -553,32 +555,47 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             return;
 
         const int Chunk = 64;
-        var runStart = -1;
-        var runEnd = 0;
+        var start = -1;
+        var last = 0;
+        var lastChange = 0u;
         for (var chunk = 0; chunk < current.Length; chunk += Chunk)
         {
-            if (shadow.Slice(chunk, Chunk).SequenceEqual(current.Slice(chunk, Chunk)))
+            var before = MemoryMarshal.Cast<byte, uint>(shadow.Slice(chunk, Chunk));
+            var after = MemoryMarshal.Cast<byte, uint>(current.Slice(chunk, Chunk));
+            if (before.SequenceEqual(after))
                 continue;
 
-            for (var offset = chunk; offset < chunk + Chunk; offset += 8)
+            for (var index = 0; index < after.Length; index++)
             {
-                if (MemoryMarshal.Read<ulong>(shadow[offset..]) == MemoryMarshal.Read<ulong>(current[offset..]))
+                var change = before[index] ^ after[index];
+                if (change == 0)
                     continue;
 
-                if (runStart >= 0 && offset - runEnd < MergeGapBytes)
+                var offset = chunk + index * sizeof(uint);
+                if (start < 0 || offset != last + sizeof(uint))
                 {
-                    runEnd = offset + 8;
-                    continue;
+                    if (start >= 0) runs.Add((start, End() - start));
+                    start = offset + BitOperations.TrailingZeroCount(change) / 8;
                 }
 
-                if (runStart >= 0)
-                    runs.Add((runStart, runEnd - runStart));
-                runStart = offset;
-                runEnd = offset + 8;
+                (last, lastChange) = (offset, change);
             }
         }
 
-        if (runStart >= 0)
-            runs.Add((runStart, runEnd - runStart));
+        runs.Add((start, End() - start));
+        for (var gap = 2 * sizeof(uint); runs.Count > MaxRuns; gap *= 2)
+        {
+            var kept = 0;
+            for (var index = 1; index < runs.Count; index++)
+            {
+                var (offset, length) = runs[index];
+                if (offset - (runs[kept].Offset + runs[kept].Length) < gap) runs[kept] = (runs[kept].Offset, offset + length - runs[kept].Offset);
+                else runs[++kept] = (offset, length);
+            }
+
+            runs.RemoveRange(kept + 1, runs.Count - kept - 1);
+        }
+
+        int End() => last + sizeof(uint) - BitOperations.LeadingZeroCount(lastChange) / 8;
     }
 }

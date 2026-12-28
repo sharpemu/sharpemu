@@ -32,34 +32,47 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Empty(Runs(new byte[4096], new byte[4096]));
 
     [Fact]
-    public void OneChangedDwordIsOneAlignedRun()
+    public void ARunEndsAtTheBytesThatDiffer()
     {
         var current = new byte[4096];
-        current[0x105] = 7;
-        Assert.Equal(new (int Offset, int Length)[] { (0x100, 8) }, Runs(new byte[4096], current));
+        foreach (var at in new[] { 0, 0x105, 0x106, 0x10A, 0x112, 4095 }) current[at] = 7;
+        Assert.Equal(new (int Offset, int Length)[] { (0, 1), (0x105, 6), (0x112, 1), (4095, 1) }, Runs(new byte[4096], current));
     }
 
+    // Every eighth dword changes in the first half, and a few that lie farther apart do in the second.
     [Fact]
-    public void ChangesUnderTheGapMerge_AndFartherOnesStaySeparate()
-    {
-        var near = new byte[4096];
-        near[0x100] = 1;
-        near[0x128] = 1;
-        Assert.Equal(new (int Offset, int Length)[] { (0x100, 0x30) }, Runs(new byte[4096], near));
-
-        var far = new byte[4096];
-        far[0x100] = 1;
-        far[0x100 + 200] = 1;
-        Assert.Equal(new (int Offset, int Length)[] { (0x100, 8), (0x100 + 200 & ~7, 8) }, Runs(new byte[4096], far));
-    }
-
-    [Fact]
-    public void ChangesAtTheFirstAndLastBytesAreRuns()
+    public void APageWithManyRunsJoinsTheNearOnes()
     {
         var current = new byte[4096];
-        current[0] = 1;
-        current[4095] = 1;
-        Assert.Equal(new (int Offset, int Length)[] { (0, 8), (4088, 8) }, Runs(new byte[4096], current));
+        for (var at = 0; at < 0x800; at += 32) current[at] = 1;
+        for (var at = 0x900; at < 0x1000; at += 0x100) current[at] = 1;
+        Assert.Equal([(0, 0x7E1), .. Enumerable.Range(9, 7).Select(static at => (at * 0x100, 1))], Runs(new byte[4096], current));
+    }
+
+    // What the CPU changes may end right beside a flag that a shader stored, or lie on both sides of it.
+    [Theory]
+    [InlineData(4, 4)]
+    [InlineData(1, 1)]
+    [InlineData(20, 40)]
+    public void AnUploadLeavesAnUnreportedStoreBetweenTheChangesOfTheCpu(int before, int behind)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var flags = address + 9 * page + 0x100;
+        harness.Write(address + 9 * page, [.. Enumerable.Repeat((byte)0x80, (int)page)]);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, page));
+        harness.Worker.Run(() => harness.StoreUnnoticed(buffer, offset + flags - address, 0));
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, flags));
+        harness.Write(flags - (ulong)before, [1]);
+        harness.Write(flags + 3 + (ulong)behind, [2]);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        Assert.Equal(new byte[4], harness.ReadBack(buffer, offset + flags - address, 4));
+        Assert.Equal([1], harness.ReadBack(buffer, offset + flags - (ulong)before - address, 1));
+        Assert.Equal([2], harness.ReadBack(buffer, offset + flags + 3 + (ulong)behind - address, 1));
+        harness.Shutdown();
     }
 
     // A page reported as stored keeps the shader's bytes through a later upload: only the dword the CPU changed
@@ -206,7 +219,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         // Kept, stored to, uploaded: the store alone.
         uploads.KeepBeforeStore(page, harness.Memory);
         harness.Write(page + 8, [1]);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 8, 8)], Send(uploads.Kept));
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 8, 1)], Send(uploads.Kept));
         uploads.DropShadows(page, size);
         Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, size)], Send(uploads.Kept));
 
@@ -663,7 +676,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         var total = (ulong)size;
         List<Silk.NET.Vulkan.BufferCopy> copies = [new(0, 0, size)];
         queued.Apply(address, copies, ref total, queued.Kept);
-        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 0, 8)], copies);
+        Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 4, 4)], copies);
 
         using var start = new Barrier(2);
         for (var round = 0; round < 500; round++)
