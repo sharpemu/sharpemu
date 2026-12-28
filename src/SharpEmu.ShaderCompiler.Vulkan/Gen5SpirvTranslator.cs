@@ -5575,9 +5575,38 @@ public static partial class Gen5SpirvTranslator
             var componentCount = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();
             if (load) words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
+            ReturnAlignedHalfFloats(words, byteAddress, size, descriptorWord3, componentCount);
             var values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, componentCount, 4);
             _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
             _module.EndFunction();
+        }
+
+        // A dword-aligned 16_16_16_16_FLOAT element read in component order needs none of the general decode: its halves are the
+        // first two dwords, or zero when one of them lies past the buffer. The decoder returns them before it, with the same
+        // results. RTX 3080, a Ghost of Yotei denoiser pass with 128 such reads (cs E10E9CB1B1D29914): 2.6 -> 1.6 ms.
+        private void ReturnAlignedHalfFloats(uint[] words, uint byteAddress, uint size, uint descriptorWord3, uint componentCount)
+        {
+            const uint halfFloats = 71u << 12 | 0xFAC; // 16_16_16_16_FLOAT, XYZW
+            // The selectors of destinations the read does not have do not matter.
+            var used = BitwiseOr(UInt(0x7F000), ISubU(ShiftLeftLogical(UInt(1),
+                _module.AddInstruction(SpirvOp.IMul, _uintType, componentCount, UInt(3))), UInt(1)));
+            var plain = LogicalAnd(Equal(BitwiseAnd(byteAddress, UInt(3)), 0),
+                Equal(BitwiseAnd(BitwiseXor(descriptorWord3, UInt(halfFloats)), used), 0));
+            var plainLabel = _module.AllocateId();
+            var generalLabel = _module.AllocateId();
+            _module.AddStatement(SpirvOp.SelectionMerge, generalLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, plain, plainLabel, generalLabel);
+            _module.AddLabel(plainLabel);
+            var inside = IsDeviceBufferElementInRange(size, byteAddress, ISubU(ShiftLeftLogical(componentCount, UInt(1)), UInt(1)));
+            var values = new uint[4];
+            for (var destination = 0; destination < values.Length; destination++)
+            {
+                values[destination] = SelectU(inside, Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeExtract, _floatType,
+                    Ext(62, _vec2Type, words[destination / 2]), (uint)destination & 1)), UInt(0));
+            }
+
+            _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
+            _module.AddLabel(generalLabel);
         }
 
         private readonly Dictionary<(int Binding, uint Components), (uint Function, int Sites)> _boundFormatLoads = [];

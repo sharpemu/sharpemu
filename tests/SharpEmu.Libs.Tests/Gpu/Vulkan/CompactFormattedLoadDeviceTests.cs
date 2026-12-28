@@ -80,6 +80,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                         var expected = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(516));
                         Assert.Equal((expected, expected), (a.Result[10], b.Result[10]));
                     }
+                    if (format == 71 && select == selects[0] && dataBase == GuestBase + 512) AssertHalfFloats(page, b.Result, records);
                     dispatches++;
                     for (var index = 0; index < a.Result.Length; index++)
                     {
@@ -120,6 +121,25 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         Assert.True(live > 0 && faulted > 0, "the cases read data and record faults");
         Assert.Equal(0, mismatches);
         Assert.Equal(0, onlyDefault);
+    }
+
+    // X, XYZW and XY of 16_16_16_16_FLOAT in component order, whose dword-aligned elements skip the general decode (every
+    // fourth lane): each component is its half widened, and a read past num_records is zero.
+    private static void AssertHalfFloats(byte[] page, uint[] result, uint records)
+    {
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            foreach (var (register, count) in new[] { (10, 1), (11, 4), (20, 2) })
+            {
+                for (var component = 0; component < count; component++)
+                {
+                    var half = BinaryPrimitives.ReadHalfLittleEndian(page.AsSpan(512 + 7 * lane + 2 * component));
+                    var expected = 7 * lane + 2 * count <= records ? (float)half : 0f;
+                    var actual = BitConverter.UInt32BitsToSingle(result[lane * (LaneBytes / 4) + register - 8 + component]);
+                    Assert.True(expected.Equals(actual), $"lane {lane} v{register + component}: {expected:R}, not {actual:R}");
+                }
+            }
+        }
     }
 
     // In the default lowering a formatted read through a run-time V# reads its element's dwords once: the code looks the
