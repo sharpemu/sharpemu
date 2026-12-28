@@ -1339,8 +1339,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         foreach (var other in FindImagesInRange(plane.Address, 1, pageOverlap: false))
         {
             // Reads of the plane resolve to this record from now on (TakeNewerStencilPlaneRecord), remembered ones too.
-            if (_slots[other] is { DepthOwner.IsValid: true } image && image.GpuWriteSequence > record.GpuWriteSequence &&
-                image.Description.Data.Address == plane.Address)
+            var image = _slots[other];
+            if (image.GpuWriteSequence > record.GpuWriteSequence && image.Description.Data.Address == plane.Address)
             {
                 InvalidateLookups(plane.Address, plane.Address + plane.Size);
                 break;

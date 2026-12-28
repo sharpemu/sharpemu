@@ -1080,6 +1080,37 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Images.TryFindImageForSlice(ref slice, false, out var foundForSlice));
         Assert.Equal(found, foundForSlice);
         Assert.Equal(Filled(0x22), ReadPlane(harness, plane));
+
+        // The larger depth is drawn again: a binding that remembers the image with the replaced depth's plane looks it up anew.
+        var generation = harness.Images.LookupGeneration;
+        Assert.Equal(largeId, harness.Acquire(ref large));
+        ClearStencilPlane(harness, largeId, 0x33);
+        Assert.False(harness.Images.TryTouchRemembered(found, ref generation, plane, plane + 4));
+        serial = View();
+        Assert.Equal(largeId, harness.Image(harness.Images.FindImage(ref serial, false)).DepthOwner);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // Two images lie over the plane, and a depth takes one of them as its record. A binding that remembers the other one looks the
+    // plane up anew.
+    [Fact]
+    public void ARememberedImageOfAPlane_IsLookedUpAnewWhenADepthTakesThePlaneThroughAnother()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var plane = address + 0xd000;
+        var view = LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        var first = harness.Acquire(ref view);
+        var second = harness.Worker.Run(() => harness.Images.InsertImageForTest(view.Description));
+        var (firstGeneration, secondGeneration) = (harness.Images.LookupGeneration, harness.Images.LookupGeneration);
+
+        var depth = PlaneDepth(address + 0xb000, plane);
+        var depthId = harness.Acquire(ref depth);
+        Assert.False(harness.Images.TryTouchRemembered(first, ref firstGeneration, plane, plane + 4));
+        Assert.False(harness.Images.TryTouchRemembered(second, ref secondGeneration, plane, plane + 4));
+        Assert.Equal(depthId, harness.Image(harness.Find(ref view)).DepthOwner);
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }

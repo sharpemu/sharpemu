@@ -1313,6 +1313,12 @@ public sealed partial class GuestImageCache
         }
 
         record.HoldsSplitStencil = false;
+        if (record.DepthOwner != depthImageIdentifier)
+        {
+            // Reads of the plane go to the depth from now on, also those that found another image over the same memory before.
+            InvalidateLookups(stencil.Address, stencil.End);
+        }
+
         AssociateStencilProxy(association, record, depthImageIdentifier);
         BumpStateEpoch();
         return association;
