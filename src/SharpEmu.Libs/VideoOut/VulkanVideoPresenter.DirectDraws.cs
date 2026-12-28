@@ -131,7 +131,8 @@ internal static unsafe partial class VulkanVideoPresenter
             internal ImageAspectFlags SampledDepth;
             internal long DepthWrites;
             internal CachedImage? DepthImage;
-            internal ImageAspectFlags DepthWritten;
+            internal DepthTargetUse DepthUse;
+            internal ImageAspectFlags DepthWritten => DepthUse.Writes;
             internal DepthAttachmentState Depth;
             internal RenderingState Rendering;
             internal DynamicDrawState DynamicState;
@@ -343,7 +344,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _directUploads;
         private long _directTargetsScope = -1;
         private int _directTargets;
-        private ImageAspectFlags _scopeDepthWrites;
+        // What the draws of the open scope do to its depth target. It was acquired for that much.
+        private DepthTargetUse _scopeDepthUse;
         private DirectVariant? _directCapture;
         private DirectVariant? _directCaptured;
         private DirectRecipe? _directCapturing;
@@ -666,7 +668,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 recipe.Depth = _boundDepth;
                 recipe.Depth.MetadataClear = recipe.Depth.StencilMetadataClear = false;
                 recipe.DepthImage = depthImage;
-                recipe.DepthWritten = recipe.Depth.LoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format);
+                recipe.DepthUse = DepthUseOf(in recipe.Depth);
                 recipe.Plain &= (recipe.SampledDepth & recipe.DepthWritten) == 0;
             }
 
@@ -811,7 +813,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool DirectTargetsOpen(DirectRecipe recipe)
         {
-            if (!_renderingActive || (recipe.DepthWritten & ~_scopeDepthWrites) != 0) return false;
+            if (!_renderingActive || !_scopeDepthUse.Covers(recipe.DepthUse)) return false;
             var open = OpenDirectTargets();
             if (open != recipe.CurrentTargets && !(_presenter._supportsUnusedAttachments &&
                 CoversTargets(_directCoverage, open, in _renderingState, recipe.CurrentTargets, in recipe.CurrentRendering))) return false;
@@ -1166,9 +1168,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    var depthWrites = recipe.SampledDepth != 0 ? recipe.DepthWritten : _scopeDepthWrites | recipe.DepthWritten;
+                    var depthUse = recipe.SampledDepth != 0 ? recipe.DepthUse : _scopeDepthUse.With(recipe.DepthUse);
                     BeginRendering(in recipe.CurrentRendering);
-                    _scopeDepthWrites = depthWrites;
+                    _scopeDepthUse = depthUse;
                 }
 
                 SetDynamicState(in recipe.DynamicState);

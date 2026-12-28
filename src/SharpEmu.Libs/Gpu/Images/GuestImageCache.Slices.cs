@@ -20,6 +20,11 @@ public readonly record struct DepthTargetUse(ImageAspectFlags Writes, bool Stenc
     public bool WritesStencil => (Writes & ImageAspectFlags.StencilBit) != 0;
 
     public bool UsesStencil => StencilTested || WritesStencil;
+
+    // Whether a target acquired for this use serves the other one too.
+    public bool Covers(DepthTargetUse other) => (other.Writes & ~Writes) == 0 && (UsesStencil || !other.UsesStencil);
+
+    public DepthTargetUse With(DepthTargetUse other) => new(Writes | other.Writes, StencilTested || other.StencilTested);
 }
 
 // Recorded as each distinct image use enters the worker's journal. The slot's generation identifies its

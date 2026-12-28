@@ -1695,7 +1695,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 NoteDepthClearArea(segment.Requests, in state);
             }
 
-            var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
+            var depthUse = _hasBoundDepth
+                ? new DepthTargetUse(_boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format), _boundDepthLoadState.StencilTestEnabled)
+                : default;
             // A recipe inherits the draw's attachments even when the open scope has more.
             if (_directCapturing is { } recipe)
             {
@@ -1705,7 +1707,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_renderingActive && (_renderingState == state || HoldsFewerTargets(in state)))
             {
-                _scopeDepthWrites |= depthWrites;
+                _scopeDepthUse = _scopeDepthUse.With(depthUse);
                 _renderingWritesMemory |= _nextDrawWritesMemory;
                 _nextDrawWritesMemory = false;
                 KeepCommittedTextureSets();
@@ -1821,7 +1823,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
-            _scopeDepthWrites = depthWrites;
+            _scopeDepthUse = depthUse;
             _mixedScope = mixed;
             KeepCommittedTextureSets();
         }
