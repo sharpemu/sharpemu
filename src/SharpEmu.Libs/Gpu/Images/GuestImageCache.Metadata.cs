@@ -1013,23 +1013,34 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Hold();
-        if (!_surfaceMetadata.TryGetValue(address, out var found))
+        var firstSlice = 0u;
+        // A compute fill may have recorded a speculative DCC key at the slice address.
+        // Only a live surface at that address takes precedence over the containing HTile.
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.Kind == SurfaceMetadataKind.PendingDcc)
         {
-            if (word is { } inside && !HtileReadsAsClear(inside) && MayOverlapMetadata(address, size)) EndSampledHtileClears(address, size);
-            return false;
+            if (word is not { } inside || size == 0 || !MayOverlapMetadata(address, size))
+                return false;
+            if (FindHtileSliceFill(address, size) is not { } fill)
+            {
+                if (!HtileReadsAsClear(inside)) EndSampledHtileClears(address, size);
+                return false;
+            }
+
+            (address, found, firstSlice) = fill;
         }
         RecordMetadataEvent("clear-request", address);
-        if (found.Invalidated || found.NativeColorClear || found.Kind is SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc)
+        if (found.NativeColorClear || found.Kind == SurfaceMetadataKind.Dcc)
             return false;
 
         var clear = found.Kind != SurfaceMetadataKind.HTile || word is null || HtileReadsAsClear(word.Value);
         var slices = found.StaleSliceSize != 0 ? size / found.StaleSliceSize : size >= found.RangeSize ? found.SliceCount : 0;
-        var covered = SliceBits(0, (uint)Math.Min(slices, 32));
+        var covered = SliceBits(firstSlice, (uint)Math.Min(slices, 32));
         // A clear shorter than a slice of the last bind belongs to a smaller surface and covers all of it.
-        if (!clear || (found.Kind == SurfaceMetadataKind.HTile && slices != 0 && slices < found.SliceCount))
+        if (!clear || firstSlice != 0 || (found.Kind == SurfaceMetadataKind.HTile && slices != 0 && slices < found.SliceCount))
         {
             if (slices == 0) return false;
-            for (uint slice = 0; slice < Math.Min(slices, found.SliceCount); slice++)
+            var end = firstSlice + (uint)Math.Min(slices, found.SliceCount - firstSlice);
+            for (var slice = firstSlice; slice < end; slice++)
                 found.SetSliceClear(slice, clear);
             found.ClearStale(covered);
             found.StencilClearMask = (word & HtileStencilField) == 0 ? found.StencilClearMask | covered : found.StencilClearMask & ~covered;
@@ -1057,6 +1068,28 @@ public sealed partial class GuestImageCache
         found.MaskedDepthClear = false;
         NoteMetadataChange(address, clearOnly: true);
         return clear;
+    }
+
+    // The guest can fill a complete layer through its own address while the depth target binds the array's HTile base.
+    private (ulong Address, SurfaceMetadata Metadata, uint FirstSlice)? FindHtileSliceFill(ulong address, ulong size)
+    {
+        for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
+        {
+            var start = _surfaceMetadata.GetKeyAtIndex(index);
+            if (start >= address) break;
+            var metadata = _surfaceMetadata.GetValueAtIndex(index);
+            if (metadata is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false, StartsImage: true, StaleSliceSize: > 0 and var sliceSize })
+                continue;
+
+            var offset = address - start;
+            var first = offset / sliceSize;
+            if (offset < metadata.RangeSize && size <= metadata.RangeSize - offset &&
+                first < metadata.SliceCount && offset % sliceSize == 0 && size % sliceSize == 0 &&
+                size / sliceSize <= metadata.SliceCount - first)
+                return (start, metadata, (uint)first);
+        }
+
+        return null;
     }
 
     // A dispatch zeroed the ZMask of every dword of these bytes in place (AGC's masked fill; Ghost of Yotei clears the HTile

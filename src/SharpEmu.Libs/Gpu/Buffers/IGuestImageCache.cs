@@ -17,6 +17,8 @@ public interface IGuestImageCache
 
     bool OverlapsDccMetadata(ulong address, ulong size);
 
+    bool OverlapsRegisteredHtile(ulong address, ulong size) => false;
+
     // DCC clear keys reached guest memory over the range in stream order (GuestImageCache.NoteMetadataBytesWritten).
     void NoteMetadataBytesWritten(ulong address, ulong size) { }
 

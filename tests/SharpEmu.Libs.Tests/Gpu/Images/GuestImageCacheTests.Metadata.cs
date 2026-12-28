@@ -1269,6 +1269,30 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void PendingDccFill_ReportsOnlyTheCoveredHtileLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        const ulong sliceSize = 0x4000;
+        const uint word = 0xfffffff0;
+        var depth = HtileDepth(address, metadata, 3);
+        depth.Description.Metadata.Range = new GuestSpan(metadata, 3 * sliceSize);
+        depth.Description.HtileClearMask = 0;
+        harness.Acquire(ref depth);
+
+        var second = metadata + sliceSize;
+        Assert.False(harness.Images.TryAbsorbDccFill(second, sliceSize, word));
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(second, sliceSize, word));
+
+        Assert.False(harness.Images.IsMetadataCleared(metadata, 0));
+        Assert.True(harness.Images.IsMetadataCleared(metadata, 1));
+        Assert.False(harness.Images.IsMetadataCleared(metadata, 2));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void ConsumedClears_ChecksTheUpperLayerOfADepthArray()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

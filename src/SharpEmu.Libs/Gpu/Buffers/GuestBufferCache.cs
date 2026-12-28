@@ -1515,6 +1515,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             FillBuffer(guestAddress, size, value, false, publishFill: true);
         }
+        else if (images.OverlapsRegisteredHtile(guestAddress, size))
+        {
+            // A pending DCC candidate can be a layer of a depth array. The fallback above
+            // already reports the write through FillBufferCore.
+            _ = images.ClearMetadata(guestAddress, value, size);
+        }
     }
 
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
