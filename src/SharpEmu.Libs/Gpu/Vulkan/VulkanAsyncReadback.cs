@@ -372,6 +372,12 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         return false;
     }
 
+    // Whether TryBegin finds a slot now.
+    internal bool HasFreeSlot
+    {
+        get { lock (_gate) return !_disposed && Array.Exists(_slots, static slot => slot.Index != 0 && !slot.Busy); }
+    }
+
     public void WaitForFreeSlot(int timeoutMilliseconds)
     {
         lock (_gate)

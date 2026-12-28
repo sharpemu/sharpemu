@@ -832,7 +832,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void StartShaderByteMerges()
     {
-        if (AsyncReadback is not { } readback || _waitingMerges.Count == 0 || _shaderMerges.Count >= MaxShaderMerges) return;
+        if (AsyncReadback is not { } readback || _waitingMerges.Count == 0 || _shaderMerges.Count >= MaxShaderMerges || !readback.HasFreeSlot) return;
         const ulong pageBytes = StoreDiffUploads.PageBytes;
         var submitted = _scheduler.Timeline.LastSubmittedTick;
         var pages = new List<ShaderByteMerge>();

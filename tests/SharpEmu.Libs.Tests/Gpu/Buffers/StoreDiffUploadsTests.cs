@@ -731,6 +731,51 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         StopReadbacks(harness);
     }
 
+    // Reported pages whose merge finds every readback slot taken: the submissions until one is free do no work for them, and then all of them land.
+    [Fact]
+    public void PagesWaitingForAMergeCostNothingWithoutASlotAndThenLand()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var readback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = readback;
+        const int pages = 64;
+        const ulong page = TrackerLayout.PageBytes, bytes = pages * page;
+        var address = harness.MapBacked(bytes, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            (GpuBuffer Buffer, ulong Offset) Obtain() => harness.Cache.ObtainBuffer(address, bytes, isWritten: false, allowStream: false);
+            var (buffer, offset) = Obtain();
+            harness.Cache.NoteDeviceAddressWrites(address, page);
+            for (var index = 1UL; index < pages; index++)
+            {
+                Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, address + index * page + 0x800));
+                harness.Write(address + index * page + 0x800, [9]);
+                harness.StoreUnnoticed(buffer, offset + index * page + 0x100, 0xEEEEEEEE);
+            }
+
+            harness.Scheduler.Finish();
+            var taken = new List<VulkanAsyncReadback.Ticket>();
+            while (readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], harness.Scheduler.Timeline.LastSubmittedTick, out var ticket)) taken.Add(ticket!);
+            harness.Cache.NoteDeviceAddressWrites(address + page, bytes - page);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            for (var submission = 0; submission < 50; submission++) harness.Cache.OnBatchSubmitted();
+            Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1 << 20);
+            foreach (var ticket in taken)
+            {
+                readback.Wait(ticket);
+                readback.Complete(ticket, null);
+            }
+
+            harness.Cache.OnBatchSubmitted();
+        });
+        LandMerges(harness);
+        for (var index = 1UL; index < pages; index++)
+            Assert.Equal(0xEEEEEEEE, BitConverter.ToUInt32(harness.ReadBacking(address + index * page + 0x100, 4)));
+        StopReadbacks(harness);
+        harness.Shutdown();
+    }
+
     private static void LandMerges(CacheHarness harness)
     {
         for (var attempt = 0; attempt < 500 && harness.Cache.PendingShaderMerges != 0; attempt++)
