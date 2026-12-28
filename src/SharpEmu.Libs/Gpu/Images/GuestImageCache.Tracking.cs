@@ -130,8 +130,11 @@ public sealed partial class GuestImageCache
         _scheduledReadbacks.Remove(imageIdentifier);
         // A color image that took over a depth holds its HTile record without describing it (MoveHtileRegistration).
         var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : image.MetadataRegistration?.DepthDescription.Range ?? default;
+        // A depth made beside this image at the same address shares the record, which stays with the one bound last.
         if (_surfaceMetadata.TryGetValue(metadata.Address, out var registeredMetadata) &&
-            ReferenceEquals(registeredMetadata, image.MetadataRegistration))
+            ReferenceEquals(registeredMetadata, image.MetadataRegistration) &&
+            !(registeredMetadata.StaleImage != imageIdentifier && _slots.TryGet(registeredMetadata.StaleImage) is { Registered: true } heir &&
+                ReferenceEquals(heir.MetadataRegistration, registeredMetadata)))
         {
             RecordMetadataEvent("remove-image-metadata", metadata.Address, metadata.Size);
             _surfaceMetadata.Remove(metadata.Address);

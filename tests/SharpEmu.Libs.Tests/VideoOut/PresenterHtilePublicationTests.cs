@@ -344,6 +344,33 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // A depth made beside that color image shares the record. The color image goes first, and a clear of the words that no bind has
+    // loaded yet still reaches the depth.
+    [Fact]
+    public void TheHtileOfAMovedDepth_StaysWithTheDepthMadeBesideTheColorImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var moved = MoveToColor(presenter, address, attachment.Image);
+            images.GetImage(moved).ClearGpuModified();
+            attachment.Image = images.InsertImageForTest(depth.Description);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(images.ClearMetadata(htile));
+            images.DeleteImageForTest(moved);
+            Assert.True(images.IsMetadata(htile));
+            Assert.True(presenter.RenderHost.AcquireDepthAttachment(in attachment).MetadataClear);
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     // A bind that writes nothing leaves the words to the guest: no read generates any.
     [Fact]
     public void ARead_OfTheHtileOfADepthTargetBoundWithoutWrites_LeavesTheGuestsWords()
