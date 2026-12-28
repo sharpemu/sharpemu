@@ -5261,18 +5261,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Only a large range goes to the arena. A small one that overlaps an arena buffer already merged to its size; one that
         // does not stays a standalone buffer, which can be host-mapped and whose memory is freed on eviction.
         // The arena may be the mapping's or the one over a partly mapped span that holds the mapping (see SparseSpans).
+        var pieced = end - begin >= PiecedRangeSize && (begin + CachingPageSize <= mappingBegin || end >= mappingEnd + CachingPageSize);
+        var large = pieced || end - begin >= ArenaBufferSize;
         if (FindArena(begin, end) is { } existing)
         {
-            return end - begin >= ArenaBufferSize ? existing : null;
+            return large ? existing : null;
         }
 
-        if (end - begin < ArenaBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
+        if (!large || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
             OverlapsArena(mappingBegin, mappingEnd))
         {
             return null;
         }
 
-        var span = ArenaSpan(begin, end, mappingBegin, mappingEnd);
+        var span = pieced ? PiecedSpan(begin, end) : ArenaSpan(begin, end, mappingBegin, mappingEnd);
         var created = SparseGuestArena.TryCreate(_device, _scheduler, span.Begin, span.End);
         if (created is null || !created.Contains(begin, end) || OverlapsArena(created.Base, created.Base + created.Size))
         {
@@ -5299,6 +5301,27 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _arenas.Remove(begin);
             arena.Release();
         }
+    }
+
+    // A range of this size that runs across guest mappings goes to an arena too. Growth ends with the mapping (see
+    // BufferMergeRange), so a heap the title maps in small pieces would be made anew, copied and freed for every piece.
+    internal ulong PiecedRangeSize { get; set; } = 16 * MiB;
+
+    private const ulong PiecedArenaReach = 1UL << 30;
+
+    internal Func<ulong, ulong, ulong, GuestSpan> JoinRegions { get; set; } = KernelMemoryCompatExports.JoinTouchingRegions;
+
+    private (ulong Begin, ulong End) PiecedSpan(ulong begin, ulong end)
+    {
+        var joined = JoinRegions(begin, end, PiecedArenaReach);
+        var (first, last) = (joined.Address, joined.Address + joined.Size);
+        foreach (var arena in _arenas.Values)
+        {
+            if (arena.Base + arena.Size <= begin) first = Math.Max(first, arena.Base + arena.Size);
+            if (arena.Base >= end) last = Math.Min(last, arena.Base);
+        }
+
+        return (first, last);
     }
 
     private const ulong LargeBufferTraceSize = 1UL << 30;
