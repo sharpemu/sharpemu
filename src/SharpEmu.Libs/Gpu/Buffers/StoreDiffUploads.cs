@@ -46,6 +46,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private readonly Stack<Shadow> _spare = new();
     private const int MaxSpare = 4096;
     private long _kept;
+    private long _exhausted;
 
     internal long Kept => Volatile.Read(ref _kept);
 
@@ -67,8 +68,14 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     {
         lock (_lock)
         {
-            if (!ExpectsStores(page) || _shadows.Count >= MaxShadows || _shadows.ContainsKey(page) || _differs.Contains(page) ||
-                !backing.TryEnterBackingAliasAccess(out var lease)) return;
+            if (!ExpectsStores(page) || _shadows.ContainsKey(page) || _differs.Contains(page)) return;
+            if (_shadows.Count >= MaxShadows)
+            {
+                if (_exhausted++ == 0) Console.Error.WriteLine($"[GPU][WARN] No room to keep the bytes of more than {MaxShadows} pages: an upload can replace shader stores nobody has reported.");
+                return;
+            }
+
+            if (!backing.TryEnterBackingAliasAccess(out var lease)) return;
             try
             {
                 if (!backing.TryResolveBackingAlias(page, PageBytes, out var bytes) || bytes == 0) return;
@@ -319,6 +326,8 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         _snapshot.CopyTo(shadow.Bytes, 0);
         foreach (var (offset, length) in _runs)
             shadow.Sent?.AsSpan(offset, length).Fill(Set);
+        // No copy brings it to StageFromShadows.
+        if (_runs.Count == 0) ReleaseKept(page);
         return true;
     }
 
@@ -423,12 +432,17 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 var address = bufferAddress + copy.DstOffset;
                 for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
                 {
-                    if (!ExpectsStores(page) || _tracked.Contains(page) || !_shadows.Remove(page, out var shadow)) continue;
-                    ReturnReplaced(shadow);
-                    if (_spare.Count < MaxSpare) _spare.Push(shadow);
+                    if (ExpectsStores(page)) ReleaseKept(page);
                 }
             }
         }
+    }
+
+    private void ReleaseKept(ulong page)
+    {
+        if (_tracked.Contains(page) || !_shadows.Remove(page, out var shadow)) return;
+        ReturnReplaced(shadow);
+        if (_spare.Count < MaxSpare) _spare.Push(shadow);
     }
 
     // The buffer holds none of the shadows' bytes any more, so the next upload of each page must be whole: its owner retired and

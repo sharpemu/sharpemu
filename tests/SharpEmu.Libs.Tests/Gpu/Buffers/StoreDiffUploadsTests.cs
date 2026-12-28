@@ -172,6 +172,25 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The CPU writes the bytes that are there already: the upload sends nothing, and what was kept of the page goes with it.
+    [Fact]
+    public void AnUploadThatSendsNothingGivesBackWhatWasKept()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        void Obtain() => harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        Obtain();
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, page));
+        var before = harness.Cache.ShadowPages;
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, address + 9 * page));
+        Assert.Equal(before + 1, harness.Cache.ShadowPages);
+        Obtain();
+        Assert.Equal(before, harness.Cache.ShadowPages);
+        harness.Shutdown();
+    }
+
     // The same page read through a small binding while the CPU has it: guest memory does not have the flags.
     [Fact]
     public void ASmallReadBehindAStoreNobodyReportedBindsTheStoredBytes()
