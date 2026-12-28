@@ -192,16 +192,16 @@ public sealed class Gen5SpirvAtomicTranslationTests
     }
 
     [Fact]
-    public void GlcBufferLoads_AreVolatileReadsOfCoherentBuffers()
+    public void GlcBufferLoads_AreVolatileReads()
     {
-        // BUFFER_LOAD_DWORD v1 glc against the V# in s[0:3], with no atomic in the program. A load past the wave's cache
-        // polls a word other thread groups write (a look-back over earlier groups' status words): the host must read it
-        // each time and see their stores, or the loop waiting for the word never ends.
+        // BUFFER_LOAD_DWORD v1 glc and BUFFER_STORE_DWORD v1 against the V# in s[0:3]. The load must read the word each time it
+        // runs. It decides no branch, so nothing orders a read after another thread group's store, and the guest buffers stay
+        // non-coherent (Gen5SpirvMemoryOrderTests covers the polls, whose buffers are coherent).
         var spirv = CompileComputeSpirv(
-            [0xE0304000, 0x80000100],
+            [0xE0304000, 0x80000100, 0xE0700004, 0x80000100],
             BufferDescriptorRegisters());
 
-        Assert.True(HasDecoration(spirv, CoherentDecoration));
+        Assert.False(HasDecoration(spirv, CoherentDecoration));
         Assert.True(HasVolatileLoad(spirv));
     }
 

@@ -64,8 +64,13 @@ public static class CompactMemoryAccessPolicy
     public static int CountDeviceAddressDwords(ShaderResourcePlan plan)
     {
         ArgumentNullException.ThrowIfNull(plan);
+        return CountDeviceAddressDwords(plan.Memory.Entries);
+    }
+
+    public static int CountDeviceAddressDwords(IEnumerable<MemoryAccessInfo> entries)
+    {
         var count = 0;
-        foreach (var memory in plan.Memory.Entries)
+        foreach (var memory in entries)
         {
             if (memory.PlanningOnly)
             {

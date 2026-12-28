@@ -112,10 +112,8 @@ public static partial class Gen5SpirvTranslator
         private bool _guestLaneFromSubgroup;
         private readonly bool _hasIndirectControlFlow;
         private readonly Dictionary<uint, Dictionary<uint, uint>> _savedLaneValues = new();
-        private readonly bool _usesBufferAtomics;
-        // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
-        private readonly bool _usesGlcBufferLoads;
-        private bool CoherentBuffers => _usesBufferAtomics || _usesGlcBufferLoads;
+        // The program reads buffer words its other thread groups write while it runs: its guest buffers are Coherent.
+        private readonly bool _coherentBuffers;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -8902,6 +8900,27 @@ public static partial class Gen5SpirvTranslator
             var words = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, logical);
             var slot = (uint)resource.SwizzleSlot;
             var map = LoadShaderDataDwordAtEntry(_request.Bindings.StorageImageSwizzlesDword + slot / 2);
+            if (_storeTexelScratch == 0)
+            {
+                _storeTexelScratch = _module.AddGlobalVariable(
+                    _module.TypePointer(SpirvStorageClass.Private, _uvec4Type), SpirvStorageClass.Private);
+                _module.AddName(_storeTexelScratch, "storeTexel");
+                _interfaces.Add(_storeTexelScratch);
+            }
+
+            // A zero map stores the words as they are, which most images do: the branch is on shader data, so it costs a store
+            // nothing, while the picks below cost Ghost of Yotei's full-screen passes 7 to 20 % of their time.
+            Store(_storeTexelScratch, words);
+            EmitConditional(IsNotZero(_module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map, UInt(slot % 2 * 16), UInt(16))), () =>
+                Store(_storeTexelScratch, MappedStoreTexel(resource, words, map, slot)));
+            var texel = Load(_uvec4Type, _storeTexelScratch);
+            return resource.ComponentKind == ImageComponentKind.Uint ? texel : Bitcast(resource.VectorType, texel);
+        }
+
+        private uint _storeTexelScratch;
+
+        private uint MappedStoreTexel(SpirvImageResource resource, uint words, uint map, uint slot)
+        {
             var physical = new uint[4];
             for (var channel = 0u; channel < 4; channel++)
             {
@@ -8927,8 +8946,7 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            var texel = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);
-            return resource.ComponentKind == ImageComponentKind.Uint ? texel : Bitcast(resource.VectorType, texel);
+            return _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);
         }
 
         private uint LoadImageStoreComponent(
@@ -10305,7 +10323,7 @@ public static partial class Gen5SpirvTranslator
         // NVIDIA's driver can take a word of a bound buffer from before the program's own store to it, as in a loop that adds to
         // what it stored one round before.
         private bool LoadsAnew(int binding) => _glcLoad ||
-            !CoherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
+            !_coherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
 
         private uint LoadBufferWord(int binding, uint dwordAddress)
         {
@@ -10360,7 +10378,7 @@ public static partial class Gen5SpirvTranslator
                     IsTablePairInRange(binding, dwordAddress, address),
                     () =>
                     {
-                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 2u, 8u);
+                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 3u, 8u);
                         StoreV(register, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 0));
                         StoreV(register + 1, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 1));
                     },
