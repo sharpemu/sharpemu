@@ -222,6 +222,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // A copy's readback holds the marks and flag, then the request words, which the descriptors between them do not need.
         private static ulong ReadbackBytes => MarkBytes + RequestBytes;
 
+        private sealed class HeapRequest(in ImageRequest value)
+        {
+            public readonly ImageRequest Value = value;
+        }
+
         // One record the shaders marked: the words it was resolved from and what set 1 holds for it.
         private sealed class HeapEntry
         {
@@ -234,7 +239,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public uint[] Words = [];
             public CachedImage? Image;
             public ResourceSlotIdentifier ImageIdentifier;
-            public ImageRequest Request;
+            // Shared by the elements that resolved alike, so handing it on copies no request. Never changed once set.
+            public HeapRequest? Request;
             public bool Resolved;
             // A supported record may still be waiting for its texture to be mapped.
             public ImageNumericClass NumericClass;
@@ -1896,6 +1902,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // own resolution would: the lookup source made is what this one would find. It shares source's descriptor of the view.
         private void ResolveHeapEntryLike(HeapEntry entry, HeapEntry source)
         {
+            var keepsClass = entry.Resolved && entry.NumericClass == source.NumericClass;
             var previous = DetachHeapEntry(entry);
             var image = source.Image!;
             entry.Image = image;
@@ -1905,7 +1912,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.NumericClass = source.NumericClass;
             AddImageEntry(_heapEntriesByImage[image], entry);
             HeapResolved.Increment();
-            ShareHeapImage(entry, source);
+            ShareHeapImage(entry, source, keepsClass);
             entry.BackingGeneration = source.BackingGeneration;
             SettleHeapImage(previous);
         }
@@ -1919,6 +1926,18 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             public readonly Dictionary<RebindKey, HeapEntry> ResolvedBy = new();
             public ulong Generation;
+            // The image element the last lookup found or made: a run of elements with one T# takes it without hashing.
+            public HeapEntry? Last;
+            public bool LastR128;
+            public bool LastScanOnly;
+
+            public void Clear()
+            {
+                ResolvedBy.Clear();
+                Last = null;
+            }
+
+            public void Keep(HeapEntry source, bool r128, bool scanOnly) => (Last, LastR128, LastScanOnly) = (source, r128, scanOnly);
         }
 
         // The lookups of the batch in progress (BeginHeapBatch).
@@ -1932,7 +1951,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, IsScanOnly(entry), entry.Words);
+            var r128 = entry.Region is { Heap.R128: true };
+            var scanOnly = IsScanOnly(entry);
+            if (lookups.Last is { } last && last.Slot == entry.Slot && lookups.LastR128 == r128 && lookups.LastScanOnly == scanOnly &&
+                IsStillResolved(lookups, last, entry))
+            {
+                ResolveHeapEntryLike(entry, last);
+                return;
+            }
+
+            var key = new RebindKey(entry.Slot, r128, scanOnly, entry.Words);
             if (entry.Slot >= BindlessHeap.ImageKinds.Length)
             {
                 if (lookups.ResolvedBy.TryGetValue(key, out var held) && held.NativeHandle != 0 && held.Words.AsSpan().SequenceEqual(entry.Words))
@@ -1948,10 +1976,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            if (lookups.Generation == _imageCache.LookupGeneration && lookups.ResolvedBy.TryGetValue(key, out var source) &&
-                source is { Resolved: true, Image: { } image } && source.BackingGeneration == image.BackingGeneration &&
-                source.Words.AsSpan().SequenceEqual(entry.Words))
+            if (lookups.ResolvedBy.TryGetValue(key, out var source) && IsStillResolved(lookups, source, entry))
             {
+                lookups.Keep(source, r128, scanOnly);
                 ResolveHeapEntryLike(entry, source);
                 return;
             }
@@ -1959,15 +1986,21 @@ internal static unsafe partial class VulkanVideoPresenter
             ResolveHeapEntry(entry);
             if (lookups.Generation != _imageCache.LookupGeneration)
             {
-                lookups.ResolvedBy.Clear();
+                lookups.Clear();
                 lookups.Generation = _imageCache.LookupGeneration;
             }
 
             if (entry.Resolved && entry.Image is not null)
             {
                 lookups.ResolvedBy[key] = entry;
+                lookups.Keep(entry, r128, scanOnly);
             }
         }
+
+        private bool IsStillResolved(HeapLookups lookups, HeapEntry source, HeapEntry entry) =>
+            lookups.Generation == _imageCache.LookupGeneration && !ReferenceEquals(source, entry) &&
+            source is { Resolved: true, Image: { } image } && source.BackingGeneration == image.BackingGeneration &&
+            source.Words.AsSpan().SequenceEqual(entry.Words);
 
         // Until the matching EndHeapBatch, elements that repeat a T# share its lookup and the new indices are published
         // together. A batch inside another one is part of it.
@@ -1978,7 +2011,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            _heapIndexWords ??= new SortedDictionary<uint, uint>();
+            _heapIndexWords ??= [];
             _heapIndexBatching = true;
             _heapLookups = new HeapLookups { Generation = _imageCache.LookupGeneration };
             return true;
@@ -2120,7 +2153,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_imageCache.HoldsMappedTexels(request.Description))
             {
                 // A call record can name the texture before the guest maps its backing.
-                entry.Request = request;
+                entry.Request = new HeapRequest(in request);
                 var valid = ImageDescription.IsValidRange(request.Description.Data);
                 (valid ? HeapUnbacked : HeapInvalid).Increment();
                 return default;
@@ -2180,7 +2213,7 @@ internal static unsafe partial class VulkanVideoPresenter
             image.Transition(AccessFlags.ShaderReadBit, null, BeginBatchedGuestCommands());
             entry.Image = image;
             entry.ImageIdentifier = identifier;
-            entry.Request = resolution.Request;
+            entry.Request = new HeapRequest(resolution.Request);
             entry.Resolved = true;
             if (!_heapEntriesByImage.TryGetValue(image, out var entries))
             {
@@ -2224,7 +2257,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             entry.Image = null;
             entry.ImageIdentifier = default;
-            entry.Request = default;
+            entry.Request = null;
             entry.Resolved = false;
             return image;
         }
@@ -2333,11 +2366,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Gives the element the view source holds (same array, so same binding) in source's descriptor, which it shares
         // instead of writing its own.
-        private void ShareHeapImage(HeapEntry entry, HeapEntry source)
+        private void ShareHeapImage(HeapEntry entry, HeapEntry source, bool keepsClass)
         {
             var info = new DescriptorImageInfo { ImageView = new ImageView(source.NativeHandle), ImageLayout = ImageLayout.General };
             WriteHeapDescriptor(entry, source.NativeHandle, info, DescriptorType.SampledImage, _imageDescriptors, source.Descriptor);
-            WriteHeapElementClass(entry.Index);
+            if (!keepsClass) WriteHeapElementClass(entry.Index);
         }
 
         // Called for each write the queue records into the descriptor rows (tests count them).
@@ -2346,10 +2379,10 @@ internal static unsafe partial class VulkanVideoPresenter
         // The new indices of the elements one refresh writes again, by row word: the queue gets them together, one write per run
         // of adjacent words, instead of one fill and two barriers per element. No command that reads set 1 is recorded before
         // they are published, so the order against draws is the one the fills had.
-        private SortedDictionary<uint, uint>? _heapIndexWords;
+        private List<(uint Word, int Order, uint Descriptor)>? _heapIndexWords;
         private bool _heapIndexBatching;
 
-        private void PublishHeapIndexBatch(SortedDictionary<uint, uint> batch)
+        private void PublishHeapIndexBatch(List<(uint Word, int Order, uint Descriptor)> batch)
         {
             if (batch.Count == 0)
             {
@@ -2357,10 +2390,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _ = BeginBatchedGuestCommands();
+            // By word, then in the order written: the last write of a word stands.
+            batch.Sort();
             var run = new List<uint>(batch.Count);
             var first = 0u;
-            foreach (var (word, descriptor) in batch)
+            for (var index = 0; index < batch.Count; index++)
             {
+                var (word, _, descriptor) = batch[index];
+                if (index + 1 < batch.Count && batch[index + 1].Word == word)
+                {
+                    continue;
+                }
+
                 if (run.Count != 0 && word != first + (uint)run.Count)
                 {
                     HeapIndexPublishForTest?.Invoke();
@@ -2425,7 +2466,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var word = BindlessHeap.DescriptorRow(entry.Slot) + entry.Index;
             if (_heapIndexBatching)
             {
-                _heapIndexWords![word] = descriptor;
+                _heapIndexWords!.Add((word, _heapIndexWords.Count, descriptor));
             }
             else
             {
@@ -2572,7 +2613,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     // An element that named a view of a retired backing takes a view of the new backing in the descriptor
                     // the exchange reserved; the write of the last such element releases the retired backing.
                     // Results of this image's elements only: an earlier one may name an image that itself waits here.
-                    _heapLookups!.ResolvedBy.Clear();
+                    _heapLookups!.Clear();
                     foreach (var entry in held.ToArray())
                     {
                         if (unmarkedOnly && !IsScanOnly(entry)) continue;
@@ -2586,7 +2627,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     foreach (var entry in entries.ToArray())
                     {
-                        if (GuestImageCache.ReadsNewerKeptAlias(image, entry.Request.View.Format))
+                        if (GuestImageCache.ReadsNewerKeptAlias(image, entry.Request!.Value.View.Format))
                         {
                             ResolveHeapEntry(entry);
                         }
@@ -2608,7 +2649,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (image.IsCpuDirty)
                 {
-                    _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request);
+                    _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request!.Value);
                 }
 
                 image.Transition(AccessFlags.ShaderReadBit, null, BeginBatchedGuestCommands());
