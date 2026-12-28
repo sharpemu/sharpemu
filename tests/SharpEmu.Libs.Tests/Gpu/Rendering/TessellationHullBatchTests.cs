@@ -10,6 +10,7 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.VideoOut;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Rendering.RenderExecutorFixtures;
@@ -158,6 +159,74 @@ public sealed class TessellationHullBatchTests : IDisposable
 
         Assert.Equal(["dispatch", "reset_bindings", "dispatch", "reset_bindings"], _host.Calls.Select(static call => call.Split(' ')[0])
             .Where(static call => call is "dispatch" or "reset_bindings"));
+    }
+
+    // A worker can give a draw up behind its hull, and the render thread then records it from the start.
+    [Fact]
+    public void AnotherRecordingOfADrawRunsItsHullAgain()
+    {
+        var draws = Resolve(1024, 4, 4);
+        var worker = new RenderRecorder(_host, _pipelines, strictDrawResources: true);
+        Assert.Equal(2, _recorder.RecordHullBatch(Resolve(1024, 4, 4)));
+        Assert.Equal(2, worker.RecordHullBatch(draws));
+        _host.Calls.Clear();
+        _recorder.Record(draws[0]);
+        Assert.Equal(["dispatch", "write_barrier", "draw", "write_hazard_barrier"], Steps());
+
+        // The hulls stay in the command buffer in front of the segment.
+        _host.Calls.Clear();
+        worker.BeginRecording();
+        worker.Record(draws[1]);
+        Assert.Equal(["dispatch", "write_barrier", "draw", "write_hazard_barrier"], Steps());
+    }
+
+    // Two workers can record draws that share their programs at once.
+    [Fact]
+    public void RecordingADrawLeavesItsProgramsAsTheyWere()
+    {
+        var draws = Resolve(1024, 4, 9);
+        Assert.Same(draws[0].State.Programs, draws[1].State.Programs);
+        var programs = draws[0].State.Programs;
+        _host.PreparationFailure = stage =>
+        {
+            Assert.Null(programs.VertexInput.Stage.TessellationData);
+            Assert.Null(programs.Tessellation!.Hull.Input.Stage.TessellationData);
+            return null;
+        };
+        Assert.Equal(2, _recorder.RecordHullBatch(draws));
+        foreach (var draw in draws) _recorder.Record(draw);
+        Assert.Equal([4u, 9u], Slots(ShaderStageKind.Vertex).Select(static slot => slot.Patches));
+    }
+
+    // The draw is handed over when its turn comes. Those in front of it keep their hulls, and none of them waits for more.
+    [Fact]
+    public void AHullTheWorkerCannotRecordEndsTheBatchInFrontOfIt()
+    {
+        var draws = Resolve(1024, 4, 4, 4);
+        var hulls = 0;
+        _host.PreparationFailure = stage => stage.Program?.Stage == ShaderStageKind.Compute && ++hulls == 3 ? new SerialRequiredException("buffer lookup", resumable: true) : null;
+        Assert.Equal(2, _recorder.RecordHullBatch(draws));
+        foreach (var draw in draws.AsSpan(0, 2)) _recorder.Record(draw);
+        Assert.Equal(["dispatch", "dispatch", "write_barrier", "draw", "draw", "write_hazard_barrier"], Steps());
+
+        hulls = 2;
+        Assert.Throws<SerialRequiredException>(() => _recorder.Record(draws[2]));
+    }
+
+    // A counter would count the patches of a hull twice that runs again.
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public void AHullThatCountsRunsOnlyWithItsDraw(bool counts, bool joins)
+    {
+        var draw = Assert.Single(Resolve(1024, 4));
+        var hull = draw.State.Programs.Tessellation!.Hull.Input;
+        hull.Stage = Stage(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0x77, TessellationFactorBuffer = 0,
+            Buffers = [new BufferResourceInfo(false, true, false, false, false, 4), new BufferResourceInfo(true, true, counts, false, false, 4)],
+        }, buffers: [BufferDescriptor(VertexBase, 4, 1024), BufferDescriptor(VertexBase, 4, 1024)]);
+        Assert.Equal(joins, _recorder.TryAddHull(draw));
     }
 
     [Fact]

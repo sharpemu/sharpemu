@@ -16,7 +16,11 @@ internal sealed partial class RenderRecorder
     private DispatchChain? _dispatchChain;
     private DispatchChain Chain => _dispatchChain ??= _host.DispatchChain ?? new();
 
-    public void BeginRecording() => _dispatchChain?.BeginRecording();
+    public void BeginRecording()
+    {
+        _dispatchChain?.BeginRecording();
+        (_hullBatch, _hullSlotsInUse) = (0, false);
+    }
 
     public void Record(ResolvedDispatch record)
     {

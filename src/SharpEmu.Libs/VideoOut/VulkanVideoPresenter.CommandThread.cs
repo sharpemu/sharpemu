@@ -1342,9 +1342,7 @@ internal static partial class VulkanVideoPresenter
                     batch = (Gpu.Direct.DirectBatch)item.Work!;
                 }
                 else _draining[_drainIndex++] = null!;
-                // Only the render thread obtains the ring addresses of a tessellated draw, and it records the hulls of a run of them together.
-                var tessellation = AgcExports.CommandStreamTranslation.IsTessellation(item.Work);
-                if (slicing && !tessellation && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
+                if (slicing && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
@@ -1967,7 +1965,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             ObserveOrderPoint(first.OrderPoint);
-            translation.RecordHullBatch();
+            translation.RecordHullRun();
         }
 
         private void RunInline(Item item, Action betweenItems)

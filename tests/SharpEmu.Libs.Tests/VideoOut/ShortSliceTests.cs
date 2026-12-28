@@ -133,10 +133,9 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         }
     }
 
-    // The render thread alone obtains the ring addresses of tessellated draws: a run of them ends the slice in front of it, and the draws behind it go to
-    // a worker while it is recorded.
+    // A run of tessellated draws goes to the workers with the draws around it.
     [Fact]
-    public void ARunOfTessellatedDrawsStaysOutOfTheSlicesAroundIt()
+    public void ARunOfTessellatedDrawsIsCutWithTheDrawsAroundIt()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
@@ -146,7 +145,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.Add(Gpu.Rendering.TessellationHullBatchTests.DrawWork(new ResolvedDraw { Kind = ResolvedDrawKind.Tessellation }));
         for (var index = 0; index < 32; index++) cutter.Add(20 + index);
 
-        Assert.Equal([10, 32], cutter.Cut().Select(static slice => slice.Count));
+        cutter.Call(static () => { });
+        Assert.Equal([32, 20], cutter.Cut().Select(static slice => slice.Count));
     }
 
     // The workers get a batch of draws that cannot be strands behind other work, once the command thread has closed it and the render thread has a recipe for each draw.

@@ -221,13 +221,16 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var heap = new ShaderProgramInfo { Bindings = new BindingLayout { UsesBindlessHeap = true } };
         var plain = new ShaderProgramInfo { Bindings = new BindingLayout() };
         AgcExports.DeferredWork Draw(ShaderProgramInfo vertex, ShaderProgramInfo pixel, bool pixelActive = true,
-            ResolvedDrawKind kind = ResolvedDrawKind.Draw)
+            ResolvedDrawKind kind = ResolvedDrawKind.Draw, ShaderProgramInfo? hull = null)
         {
             var record = new ResolvedDraw { Kind = kind };
             record.State.PixelActive = pixelActive;
             record.State.Programs = new GraphicsPrograms(
                 new VertexInputInfo { Stage = new ShaderStageResources(vertex, new ResourceSnapshot()) },
-                new PixelInputInfo { Stage = new ShaderStageResources(pixel, new ResourceSnapshot()) });
+                new PixelInputInfo { Stage = new ShaderStageResources(pixel, new ResourceSnapshot()) })
+            {
+                Tessellation = hull is null ? null : new(default, default, new ComputeProgram { Input = new() { Stage = new(hull, new ResourceSnapshot()) } }),
+            };
             return (AgcExports.DeferredWork)Activator.CreateInstance(resolvedWork, record)!;
         }
 
@@ -237,6 +240,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain)));
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, heap, pixelActive: false)));
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, heap, kind: ResolvedDrawKind.Skipped)));
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, plain, kind: ResolvedDrawKind.Tessellation, hull: plain)));
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain, kind: ResolvedDrawKind.Tessellation, hull: heap)));
+        Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain, kind: ResolvedDrawKind.Tessellation, hull: plain)));
 
         var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
         var items = (IList)SliceType.GetField("Items")!.GetValue(slice)!;
@@ -1024,7 +1030,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             var pubs = presenter.GetField<PendingGuestPublications>("_guestPublications");
             Assert.False(cache.PrefersStreamCopy(address, size, false));
             PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferRangeForSlice", PresenterUnderTest.InstanceMembers)!
-                .Invoke(host, [address, size, false, false, false, false]);
+                .Invoke(host, [address, size, false, false, false, false, true]);
             var uses = (List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!;
             Assert.Same(buffer, Assert.Single(uses).Buffer);
             Assert.Equal(-1L, (long)epoch.GetValue(requests)!);

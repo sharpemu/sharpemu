@@ -1906,7 +1906,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         var isStore = slice.Items[index].Kind == CommandThread.Kind.Write;
                         var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index]) : null
                             : !CanRecordDeferred(work, slice) ? "unresolved draw"
-                            : !_presenter.HasBindlessHeap && AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap" : null;
+                            : !_presenter.HasBindlessHeap && AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap"
+                            : AgcExports.CommandStreamTranslation.TessellationOf(work) is { } tessellated && !RenderRecorder.HullRunsAgain(tessellated) ? "hull counts" : null;
                         if (reason is not null)
                         {
                             if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _serialReasons.GetOrAdd(reason, static _ => new StrongBox<long>()).Value);
@@ -1956,6 +1957,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         }
                         else
                         {
+                            RecordHullsAhead(slice, index);
                             _presenter._translation.RunDeferred(work, _workerRecorder!);
                         }
 
@@ -2033,6 +2035,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 slice.DescriptorPools = _sliceDescriptors!.TakePools();
                 _segment = null;
             }
+        }
+
+        // As CommandThread.RecordHullsAhead does for the draws that the render thread records.
+        private void RecordHullsAhead(RenderSlice slice, int index)
+        {
+            var first = slice.Items[index];
+            for (var next = index; next < slice.Items.Count && slice.Items[next] is var item && item.OrderPoint == first.OrderPoint && item.GuestSyncs == first.GuestSyncs &&
+                _workerRecorder!.TryAddHull(AgcExports.CommandStreamTranslation.TessellationOf(item.Work)); next++)
+            {
+            }
+
+            _workerRecorder!.RecordHullRun();
         }
 
         private readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
@@ -2394,7 +2408,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainBufferRangeForSlice(ulong address, ulong size, bool isWritten, bool isTexelBuffer,
-            bool invalidateImages = false, bool reportsPages = false)
+            bool invalidateImages = false, bool reportsPages = false, bool mayCopy = true)
         {
             if (address == 0 || size == 0)
             {
@@ -2438,7 +2452,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var storedPages = _bufferCache.TrackedPages;
             // The render thread publishes GPU ownership before releasing its pending mark.
             // Observe the mark first so a release cannot hide the write from both checks.
-            if (!isWritten && !imageBytes && _presenter._translation.PendingWrites is { } pending &&
+            if (mayCopy && !isWritten && !imageBytes && _presenter._translation.PendingWrites is { } pending &&
                 !pending.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer))
             {
                 var thread = _presenter._commandThread!;

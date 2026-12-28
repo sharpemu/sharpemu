@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -11,6 +12,7 @@ using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -128,6 +130,97 @@ public sealed unsafe partial class RenderHostDeviceTests
             uint Factor(ulong address) => presenter.Run(() => host.TryReadGuestWord(address, out var word) ? word : uint.MaxValue);
             Assert.Equal(together ? 0u : BitConverter.SingleToUInt32Bits(1), Factor(ring));
             Assert.Equal(together ? BitConverter.SingleToUInt32Bits(1) : 0u, Factor(ring + 24));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+            TessellationOffchip.Reset();
+        }
+
+        harness.Shutdown();
+    }
+
+    // A worker records a run of draws with their hulls together, once the buffers behind the pointers exist. The render thread records those that need a
+    // new buffer, and those whose hull counts: their hull may not run a second time.
+    [Theory]
+    [InlineData(true, false, 0)]
+    [InlineData(false, false, 3)]
+    [InlineData(true, true, 3)]
+    public void Tessellation_AWorkerRecordsARunOfDraws(bool resident, bool counts, int expectedInline)
+    {
+        if (!Ready() || !_vulkan!.SupportsTessellation) return;
+        using var fatal = new SharpEmu.Libs.Tests.Gpu.Scheduling.FatalScope();
+        TessellationOffchip.Configure(0xFF);
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        _vulkan!.Vk.GetPhysicalDeviceProperties(_vulkan.Physical, out var properties);
+        presenter.SetField("_minStorageBufferOffsetAlignment", properties.Limits.MinStorageBufferOffsetAlignment);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var ring = harness.MapBacked(0x10000, ReadWrite);
+        var indices = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(indices, Bytes((ushort)0, (ushort)1, (ushort)2, (ushort)3));
+        float[] levels = [1, 0, 1];
+        var targets = Array.ConvertAll(levels, _ => RegisterWords.Color(harness.MapBacked(0x10000, ReadWrite), Size, Size));
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            void Draw(int index, float level, ulong ids, IResolvedCommandSink? sink)
+            {
+                var provider = new TessellationProgramProvider((IShaderPipelineHost)presenter.Instance, 0, ring, level, false, 0, 72, ids: ids, hullCounts: counts);
+                var executor = sink is null ? new RenderExecutor(presenter.RenderHost, provider) : new RenderExecutor(presenter.RenderHost, provider, sink);
+                var banks = Banks(targets[index]);
+                banks.UserConfig.PrimitiveType = 4;
+                banks.Context.ShaderStages = 1u | (1u << 2) | (1u << 3) | (1u << 8) | (1u << 13) | (1u << 25);
+                banks.Context.ShaderInterface.MinTessellationLevel = BitConverter.SingleToUInt32Bits(1);
+                banks.Context.ShaderInterface.MaxTessellationLevel = BitConverter.SingleToUInt32Bits(9);
+                banks.Context.ShaderInterface.TessellationFactorParameter = 2u | (0u << 2) | (3u << 5);
+                banks.Context.ShaderInterface.LocalHullConfiguration = 1u | (4u << 8) | (4u << 14);
+                executor.DrawIndexed(1, banks, new(0, 0, 4, indices, (uint)GuestIndexType.Index16, 1, 0, 0, DrawOffsetSource.Packet));
+            }
+
+            var inline = 0;
+            presenter.Run(() =>
+            {
+                // Culled patches make the images and buffers and leave the targets empty.
+                if (resident)
+                {
+                    for (var index = 0; index < levels.Length; index++) Draw(index, 0, 100 + 5ul * (ulong)index, null);
+                    // A plain read of the ring would take a copy of what the CPU wrote, in front of the hull.
+                    Assert.True(harness.Cache.DownloadToCpu(ring, 72));
+                    Assert.True(harness.Store.MarkCpuWrite(ring, 72));
+                    Assert.True(harness.Cache.PrefersStreamCopy(ring, 72, false));
+                }
+
+                var sink = new DrawSink();
+                for (var index = 0; index < levels.Length; index++) Draw(index, levels[index], 5ul * (ulong)index, sink);
+                using var cutter = new ShortSliceTests.Cutter(presenter, record: work =>
+                {
+                    inline++;
+                    translation.RunDeferred(work);
+                });
+                cutter.BindToPresenter();
+                cutter.Call(static () => { });
+                foreach (var draw in sink.Draws) cutter.Add(TessellationHullBatchTests.DrawWork(draw));
+                cutter.Call(static () => { });
+                try
+                {
+                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(30)));
+                    Assert.Equal(levels.Length + 2, cutter.Run());
+                    harness.Scheduler.Finish();
+                }
+                finally { presenter.SetField("_commandThread", null!); }
+            });
+
+            Assert.Equal(expectedInline, inline);
+            for (var index = 0; index < levels.Length; index++)
+                Assert.Equal(levels[index] == 0 ? 0 : Red, Pixel(harness.ReadImageBytes(TargetImage(presenter, targets[index])), Size / 2, Size / 2));
+            var pipelineHost = (IShaderPipelineHost)presenter.Instance;
+            uint Factor(ulong address) => presenter.Run(() => pipelineHost.TryReadGuestWord(address, out var word) ? word : uint.MaxValue);
+            // Together, the third hull writes behind the other two.
+            Assert.Equal(expectedInline == 0 ? BitConverter.SingleToUInt32Bits(1) : 0, Factor(ring + 48));
         }
         finally
         {
@@ -256,7 +349,7 @@ public sealed unsafe partial class RenderHostDeviceTests
 
     private sealed class TessellationProgramProvider(IShaderPipelineHost host, ulong factorAddress, ulong guestFactors, float firstOuter,
         bool useAbsolutePatchId, uint factorSourceRegister, uint factorRingBytes, bool pixelReadsShaderData = false,
-        Action? clearReplacement = null, ulong ids = 0) : IShaderPipelineProvider
+        Action? clearReplacement = null, ulong ids = 0, bool hullCounts = false) : IShaderPipelineProvider
     {
         private ShaderProgram _vertex, _control, _domain, _pixel;
         private ShaderProgramInfo _domainInfo = null!;
@@ -396,7 +489,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 Stage = ShaderStageKind.Compute, Hash = Hash, UserDataBase = 8, UserDataCount = 20,
                 Bindings = layout, Resources = resources, TessellationFactorBuffer = (int)Gen5TessellationLowering.FindFactorBuffer(plan, 0),
-                Buffers = [new(false, true, false, false, false, 24)],
+                Buffers = [new(false, true, hullCounts, false, false, 24)],
             };
             var data = new uint[20];
             data[12] = BitConverter.SingleToUInt32Bits(firstOuter);

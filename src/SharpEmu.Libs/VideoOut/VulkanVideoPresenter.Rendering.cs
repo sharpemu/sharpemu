@@ -910,7 +910,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong ObtainBufferDeviceAddress(ulong address, ulong size, bool isWritten)
         {
             if (_worker)
-                throw Serial("tessellation device addresses");
+            {
+                // Never a copy: a shader of the draw can write the range behind the pointer that another one reads.
+                var (sliceBuffer, sliceOffset, _) = ObtainBufferRangeForSlice(address, size, isWritten, isTexelBuffer: false, mayCopy: false);
+                return checked(sliceBuffer.DeviceAddress + sliceOffset);
+            }
+
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
             if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size, false));
             return checked(buffer.DeviceAddress + offset);
@@ -918,8 +923,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void PrepareBufferAllocations(ReadOnlySpan<SharpEmu.HLE.GpuMemory.GuestSpan> ranges)
         {
-            if (_worker)
-                throw Serial("tessellation device addresses");
+            // A worker allocates nothing: it finds each range in a buffer that exists, or hands the draw over in front of its hull.
+            if (_worker) return;
             _bufferCache.PrepareBufferAllocations(ranges);
         }
 

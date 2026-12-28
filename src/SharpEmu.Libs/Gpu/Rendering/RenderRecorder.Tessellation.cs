@@ -20,7 +20,9 @@ internal sealed partial class RenderRecorder
     // own slots of the guest's rings, so no hull waits for the draw in front of it. A draw whose record does not carry the
     // current batch records its own hull into the first slots, which ends the batch.
     private long _hullBatch;
-    private long _hullBatches;
+    private static long _hullBatches;
+    private const int MaximumHullBatch = 64;
+    private readonly List<ResolvedDraw> _hullRun = [];
     // A draw of a batch was recorded without the barrier that lets the next hull reuse its slots.
     private bool _hullSlotsInUse;
 
@@ -107,6 +109,39 @@ internal sealed partial class RenderRecorder
         };
     }
 
+    // Collects the draws of one hull batch: false ends it. Nothing lies between them in the stream.
+    internal bool TryAddHull(ResolvedDraw? draw)
+    {
+        if (draw is not { Kind: ResolvedDrawKind.Tessellation } || (draw.HullBatch != 0 && draw.HullBatch == _hullBatch) || _hullRun.Count == MaximumHullBatch ||
+            !HullRunsAgain(draw))
+        {
+            return false;
+        }
+
+        _hullRun.Add(draw);
+        return true;
+    }
+
+    internal void RecordHullRun()
+    {
+        try
+        {
+            if (_hullRun.Count > 1) RecordHullBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hullRun));
+        }
+        finally
+        {
+            _hullRun.Clear();
+        }
+    }
+
+    // Whether a second run of the draw's hull leaves what the first one left. The hull runs twice when a batch ends in front of the draw, and when a worker
+    // hands the draw over to the render thread behind the hull.
+    internal static bool HullRunsAgain(ResolvedDraw draw) =>
+        draw.State.Programs?.Tessellation?.Hull.Input.Stage.Program is not { } hull ||
+        (!hull.CountsThroughDeviceAddresses && !Array.Exists(hull.Buffers, static buffer => buffer.Atomic) &&
+            !Array.Exists(hull.Images, static image => image.Written) &&
+            hull.Bindings?.Find(SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is null);
+
     // Records the hulls of the first draws whose slots fit into the rings together, each to run before all of the draws.
     // The caller passes draws with nothing between them in the stream: the guest left their hulls unordered against the
     // draws in front of them. Fewer than two leave everything to RecordTessellation.
@@ -140,13 +175,26 @@ internal sealed partial class RenderRecorder
         if (fitting < 2) return 0;
         _host.RunPendingOperations();
         ReleaseHullSlots();
-        _hullBatch = ++_hullBatches;
+        // The render thread and the workers can both record one draw, so no two batches share a number.
+        _hullBatch = Interlocked.Increment(ref _hullBatches);
         for (var index = 0; index < fitting; index++)
         {
             var draw = draws[index];
             var layout = LayOutHull(draw, draw.State.Programs)!.Value;
             var (data, buffers) = HullData(draw, in layout, 0, layout.TotalPatches, draw.HullSlots);
-            DispatchHull(in layout, data, buffers, layout.Groups(layout.TotalPatches));
+            try
+            {
+                DispatchHull(in layout, data, buffers, layout.Groups(layout.TotalPatches));
+            }
+            catch (SerialRequiredException) when (index != 0)
+            {
+                // The worker still records the draws in front of the one it has to hand over.
+                _host.ResetBindings();
+                draws[index - 1].EndsHullBatch = true;
+                fitting = index;
+                break;
+            }
+
             // The images a hull sampled are no bindings of the draws behind the batch, which may render to them.
             _host.ResetBindings();
             draw.HullBatch = _hullBatch;
@@ -248,50 +296,40 @@ internal sealed partial class RenderRecorder
     private void DispatchHull(in HullLayout layout, uint[] data, TessellationBufferRanges buffers, uint groups)
     {
         var hull = layout.Programs.Hull;
-        var input = hull.Input;
-        var originalStage = input.Stage;
-        var pipeline = _pipelines.CreateComputePipeline(input, hull.Program);
+        var pipeline = _pipelines.CreateComputePipeline(hull.Input, hull.Program);
         Span<GuestSpan> ranges = stackalloc GuestSpan[3];
-        try
+        using (_host.BeginPreparation())
         {
-            using (_host.BeginPreparation())
-            {
-                _host.EndRendering();
-                input.Stage = originalStage with { TessellationData = data, TessellationBuffers = buffers };
-                var bindings = PrepareBindings(input.Stage);
-                ranges[0] = buffers.Factors;
-                var rangeCount = 1;
-                if (buffers.Indices.Size != 0) ranges[rangeCount++] = buffers.Indices;
-                if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
-                _host.PrepareBufferAllocations(ranges[..rangeCount]);
-                if (input.Stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
-                _host.BindResources(bindings);
-                _host.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
-                _host.BindPipeline(PipelineBindPoint.Compute, pipeline);
-                _host.Dispatch(groups, 1, 1);
-            }
-        }
-        finally
-        {
-            input.Stage = originalStage;
+            _host.EndRendering();
+            // Draws of two workers can share the programs: what belongs to this draw goes on a copy of the stage.
+            var stage = hull.Input.Stage with { TessellationData = data, TessellationBuffers = buffers };
+            var bindings = PrepareBindings(stage);
+            ranges[0] = buffers.Factors;
+            var rangeCount = 1;
+            if (buffers.Indices.Size != 0) ranges[rangeCount++] = buffers.Indices;
+            if (buffers.LocalData.Size != 0) ranges[rangeCount++] = buffers.LocalData;
+            _host.PrepareBufferAllocations(ranges[..rangeCount]);
+            if (stage.Program!.UsesDeviceAddresses) _host.PrepareDeviceAddresses();
+            _host.BindResources(bindings);
+            _host.CommitBindings(PipelineBindPoint.Compute, pipeline, [bindings]);
+            _host.BindPipeline(PipelineBindPoint.Compute, pipeline);
+            _host.Dispatch(groups, 1, 1);
         }
     }
 
     private void DrawPatches(ResolvedDraw record, ref DrawState state, in HullLayout layout, uint[] data, TessellationBufferRanges buffers, uint patches)
     {
         var draw = record.Draw;
-        var domain = state.Programs.VertexInput;
-        var originalStage = domain.Stage;
+        var programs = state.Programs;
         try
         {
-            domain.Stage = originalStage with { TessellationData = data, TessellationBuffers = buffers };
             record.Draw = draw with { Count = patches * layout.Programs.HullConfiguration.InputControlPoints, InstanceCount = 1 };
-            RecordDrawCommands(record, ref state, inPlace: false, out _);
+            RecordDrawCommands(record, ref state, inPlace: false, out _,
+                programs.VertexInput.CopyWithStage(programs.VertexInput.Stage with { TessellationData = data, TessellationBuffers = buffers }));
         }
         finally
         {
-            domain.Stage = originalStage;
-            // The hull of the next part reads all indices of the draw.
+            // The hull of the next part reads all indices of the draw, and so does the render thread when it records the draw again.
             record.Draw = draw;
         }
     }

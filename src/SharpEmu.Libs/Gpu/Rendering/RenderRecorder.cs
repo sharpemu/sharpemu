@@ -657,14 +657,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
     private static readonly HashSet<string> _multisampleDrawsLogged = new();
 
-    private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
+    private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun, VertexInputInfo? domain = null)
     {
         issuedRun = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         ref readonly var draw = ref record.Draw;
         var context = record.Context;
-        var vertexInput = state.Programs.VertexInput;
+        var vertexInput = domain ?? state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var meshInput = state.Programs.MeshInput;
         var topology = record.Topology;

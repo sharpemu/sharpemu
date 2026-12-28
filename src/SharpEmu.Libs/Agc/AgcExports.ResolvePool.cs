@@ -436,8 +436,9 @@ public static partial class AgcExports
         private static bool StageReadsHeap(in ShaderStageResources stage) => stage.Program?.Bindings?.UsesBindlessHeap == true;
 
         private static bool DrawReadsHeap(ResolvedDraw draw) =>
-            draw.Kind == ResolvedDrawKind.Draw && draw.State.Programs is { Available: true } programs &&
-            (StageReadsHeap(programs.VertexInput.Stage) || (draw.State.PixelActive && StageReadsHeap(programs.PixelInput.Stage)));
+            draw.Kind is ResolvedDrawKind.Draw or ResolvedDrawKind.Tessellation && draw.State.Programs is { Available: true } programs &&
+            (StageReadsHeap(programs.VertexInput.Stage) || (draw.State.PixelActive && StageReadsHeap(programs.PixelInput.Stage)) ||
+                (programs.Tessellation is { } tessellation && StageReadsHeap(tessellation.Hull.Input.Stage)));
 
         private static bool DispatchReadsHeap(ResolvedDispatch dispatch) =>
             !dispatch.Skipped && dispatch.Program is { Available: true, Consumed: false } program && dispatch.MetadataClear is null &&
@@ -445,29 +446,12 @@ public static partial class AgcExports
             StageReadsHeap(program.Input.Stage);
 
         // The stream resolves tessellated draws itself: only ordinary draws are learned as ones a worker may resolve (LearnDrawWrites).
-        internal static bool IsTessellation(DeferredWork? work) => work is ResolvedDrawWork { Record.Kind: ResolvedDrawKind.Tessellation };
+        internal static ResolvedDraw? TessellationOf(DeferredWork? work) =>
+            work is ResolvedDrawWork { Record: { Kind: ResolvedDrawKind.Tessellation } record } ? record : null;
 
-        private List<ResolvedDraw>? _hullBatch;
+        internal bool TryAddHull(DeferredWork? work) => TessellationOf(work) is { } draw && _recorder!.TryAddHull(draw);
 
-        // Collects the draws of one hull batch: false ends it. The items come from the stream with nothing between them.
-        internal bool TryAddHull(DeferredWork? work)
-        {
-            if (!IsTessellation(work) || ((ResolvedDrawWork)work!).Record is not { HullBatch: 0 } record || _hullBatch?.Count == MaximumHullBatch)
-            {
-                return false;
-            }
-
-            (_hullBatch ??= new()).Add(record);
-            return true;
-        }
-
-        private const int MaximumHullBatch = 64;
-
-        internal void RecordHullBatch()
-        {
-            if (_hullBatch!.Count > 1) _recorder!.RecordHullBatch(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_hullBatch));
-            _hullBatch.Clear();
-        }
+        internal void RecordHullRun() => _recorder!.RecordHullRun();
 
         internal long? KnownFrontendImageVersion => _pipelines?.KnownFrontendImageVersion;
 
