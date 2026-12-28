@@ -385,7 +385,8 @@ public static partial class AgcExports
                 spinner.SpinOnce(sleep1Threshold: -1);
             }
 
-            deferred.Done.Wait();
+            // The worker may be translating the draw's programs, and those of the draws in front of it.
+            if (!deferred.Done.IsSet) HostWindowPump.Wait(deferred.Done);
         }
 
         internal sealed class SliceResolver

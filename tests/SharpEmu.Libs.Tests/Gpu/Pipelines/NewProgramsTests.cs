@@ -9,6 +9,7 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
@@ -118,6 +119,32 @@ public sealed class NewProgramsTests : IDisposable
         Assert.Single(guest.Host.ResolvedVertexPrograms);
         foreach (var work in stream.Works.ToArray()) stream.Translation.RunDeferred(work);
         Assert.Equal(["draw 3 1 0 0", "draw 4 1 0 0", "draw 6 1 0 0"], stream.Host.Calls.Where(static call => call.StartsWith("draw ", StringComparison.Ordinal)));
+    }
+
+    // The window's thread records the command stream: while a draw of it waits for a worker's translation the window still reads
+    // its messages, as it did while the command stream translated and the thread had nothing to record.
+    [Fact]
+    public void TheWindowKeepsPumpingWhileADrawWaitsForItsPrograms()
+    {
+        using var release = new ManualResetEventSlim();
+        var guest = Guest(stores: false, _ =>
+        {
+            release.Wait(Patience);
+            return [];
+        });
+        using var stream = new Stream(guest);
+        stream.Draw(3);
+        var pumped = false;
+        using (HostWindowPump.Register(() =>
+               {
+                   pumped = true;
+                   release.Set();
+               }, TimeSpan.FromMilliseconds(1)))
+        {
+            stream.Translation.RunDeferred(stream.Works[0]);
+        }
+
+        Assert.True(pumped);
     }
 
     // The workers can be refused every draw of a pair (bytes the GPU still owns): the resolve in order tells about it then, else its
