@@ -47,16 +47,13 @@ public sealed class AgcPacketWritesTests
     private static Emitted PushMarker(bool atOnce, byte[] name, ulong nameAddress, int memorySize = MemorySize, ulong failedWrite = 0)
     {
         var memory = new CountingMemory(memorySize);
-        WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
         WriteUInt64(memory, CommandBufferAddress + 0x18, RoomyCursorDown);
         Assert.True(memory.TryWrite(nameAddress, name));
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        AgcMarkerPacketTests.AppendEventBeforeMarker(ctx, CommandBufferAddress, PacketAddress);
+        ctx[CpuRegister.Rsi] = nameAddress;
         memory.FailedWriteAddress = failedWrite;
         memory.ResetCounts();
-        var ctx = new CpuContext(memory, Generation.Gen5)
-        {
-            [CpuRegister.Rdi] = CommandBufferAddress,
-            [CpuRegister.Rsi] = nameAddress,
-        };
         var result = With(atOnce, () => AgcExports.DcbPushMarker(ctx));
         var (reads, writes, copies) = (memory.ReadCalls, memory.WriteCalls, memory.CopyCalls);
         memory.FailedWriteAddress = 0;
@@ -230,6 +227,13 @@ public sealed class AgcPacketWritesTests
             [CpuRegister.Rdx] = ValuesAddress,
             [CpuRegister.Rcx] = 3,
         };
+
+        if (marker)
+        {
+            AgcMarkerPacketTests.AppendEventBeforeMarker(ctx, CommandBufferAddress, PacketAddress);
+            ctx[CpuRegister.Rsi] = ValuesAddress;
+            ctx[CpuRegister.Rdx] = ValuesAddress;
+        }
 
         memory.Arm();
         var result = With(atOnce, () => marker

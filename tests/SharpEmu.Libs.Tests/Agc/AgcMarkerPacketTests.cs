@@ -11,6 +11,17 @@ namespace SharpEmu.Libs.Tests.Agc;
 
 public sealed class AgcMarkerPacketTests
 {
+    internal static void AppendEventBeforeMarker(CpuContext context, ulong commandBufferAddress, ulong packetAddress)
+    {
+        var eventAddress = packetAddress - 2 * sizeof(uint);
+        Assert.True(context.TryWriteUInt64(commandBufferAddress + 0x10, eventAddress));
+        context[CpuRegister.Rdi] = commandBufferAddress;
+        context[CpuRegister.Rsi] = 0x16;
+        context[CpuRegister.Rdx] = 0;
+        AgcExports.DcbEventWrite(context);
+        Assert.Equal(eventAddress, context[CpuRegister.Rax]);
+    }
+
     [Theory]
     [InlineData("")]
     [InlineData("Draw")]
@@ -23,10 +34,9 @@ public sealed class AgcMarkerPacketTests
         const ulong markerAddress = baseAddress + 0x500;
         var memory = new FakeCpuMemory(baseAddress, 0x1000);
         var context = new CpuContext(memory, Generation.Gen5);
-        Assert.True(context.TryWriteUInt64(commandBufferAddress + 0x10, packetAddress));
         Assert.True(context.TryWriteUInt64(commandBufferAddress + 0x18, packetAddress + 0x100));
         Assert.True(memory.TryWrite(markerAddress, Encoding.ASCII.GetBytes(marker + "\0")));
-        context[CpuRegister.Rdi] = commandBufferAddress;
+        AppendEventBeforeMarker(context, commandBufferAddress, packetAddress);
         context[CpuRegister.Rsi] = markerAddress;
         context[CpuRegister.Rdx] = 0x123456;
 

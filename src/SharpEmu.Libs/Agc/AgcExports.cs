@@ -508,9 +508,9 @@ public static partial class AgcExports
     private const int CommandBufferLockStripes = 64;
     private static readonly object[] _commandBufferLocks = Enumerable.Range(0, CommandBufferLockStripes).Select(static _ => new object()).ToArray();
 
-    // Inline guest stores do not take the lock. The last ordinary packet writer of each buffer is remembered, so a
-    // diagnostic marker from another guest thread is skipped (null packet pointer) instead of reserving space inside that
-    // writer's unpublished inline packet. An ordinary export takes the buffer over, which allows a handoff between threads.
+    // Inline guest stores and native builders bypass the lock and writer table. A missing entry can mean a packet
+    // is already being written at the cursor. Only an ordinary HLE reservation can establish or transfer ownership.
+    // Skip diagnostic markers (null packet pointer) unless the caller is the last known writer.
     // Writers are scoped to the guest memory, and guest thread handles survive migration between host threads.
     private static readonly ConditionalWeakTable<object, ConcurrentDictionary<ulong, CommandBufferWriter>> _commandBufferWriters = new();
 
@@ -533,17 +533,10 @@ public static partial class AgcExports
         lock (gate)
         {
             var writers = _commandBufferWriters.GetValue(CanonicalMemory(ctx.Memory), static _ => new());
-            if (isMarker && writers.TryGetValue(commandBufferAddress, out var writer) && !writer.Matches(ctx))
+            if (isMarker && (!writers.TryGetValue(commandBufferAddress, out var writer) || !writer.Matches(ctx)))
             {
                 commandAddress = 0;
                 return false;
-            }
-
-            // A first marker establishes a writer too; an ordinary export takes ownership.
-            if (!writers.TryGetValue(commandBufferAddress, out writer) || !writer.Matches(ctx) ||
-                writer.ThreadHandle != GuestThreadExecution.CurrentGuestThreadHandle)
-            {
-                writers[commandBufferAddress] = new(GuestThreadExecution.CurrentGuestThreadHandle, ctx);
             }
 
             return TryPrepareCommandDwordsLocked(ctx, commandBufferAddress, sizeDwords, advanceCursor, gate, writers, isMarker,
@@ -636,7 +629,7 @@ public static partial class AgcExports
             }
 
             // The callback ran with the lock released: an ordinary export may have taken the buffer over meanwhile.
-            if (isMarker && writers.TryGetValue(commandBufferAddress, out var currentWriter) && !currentWriter.Matches(ctx))
+            if (isMarker && (!writers.TryGetValue(commandBufferAddress, out var currentWriter) || !currentWriter.Matches(ctx)))
             {
                 return false;
             }
@@ -659,6 +652,15 @@ public static partial class AgcExports
         if (advanceCursor && !ctx.TryWriteUInt64(commandBufferAddress + CommandBufferCursorUpOffset, nextCursor))
         {
             return false;
+        }
+
+        // A room check or failed reservation cannot establish ownership. Check after the callback,
+        // since another writer may have appended while the gate was released.
+        if (advanceCursor && !isMarker &&
+            (!writers.TryGetValue(commandBufferAddress, out var writer) || !writer.Matches(ctx) ||
+             writer.ThreadHandle != GuestThreadExecution.CurrentGuestThreadHandle))
+        {
+            writers[commandBufferAddress] = new(GuestThreadExecution.CurrentGuestThreadHandle, ctx);
         }
 
         commandAddress = cursorUp;
