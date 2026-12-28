@@ -1421,14 +1421,14 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     // A scene brings gigabytes of textures at once, and the render thread waits for every copy: the sweep's copying threads share
-    // a large one.
-    private bool ReadImageBytes(ulong guestAddress, Span<byte> destination)
-    {
-        if (destination.Length < ParallelImageCopyBytes)
-        {
-            return ResidentImageBacking.TryRead(_backing, guestAddress, destination);
-        }
+    // a large one. A sparse source is read whole: its read fills the gaps under one lock and splits a large range itself.
+    private bool ReadImageBytes(ulong guestAddress, Span<byte> destination) =>
+        destination.Length >= ParallelImageCopyBytes && _backing.IsBackedRange(guestAddress, (ulong)destination.Length) &&
+            ShareImageCopy(guestAddress, destination) ||
+        ResidentImageBacking.TryRead(_backing, guestAddress, destination);
 
+    private bool ShareImageCopy(ulong guestAddress, Span<byte> destination)
+    {
         var size = (ulong)destination.Length;
         var pieces = (int)((size + SweepPieceBytes - 1) / SweepPieceBytes);
         if (_sweepPieces.Length < pieces)
@@ -1440,12 +1440,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _sweepPieces[count++] = new ParallelGuestCopy.Piece(guestAddress + done, (nint)(staged + done),
                     (int)Math.Min(SweepPieceBytes, size - done));
 
-            return _sweepCopy.Run(_sweepPieces, count, parallel: true, _readImage ??= (address, bytes) => ResidentImageBacking.TryRead(_backing, address, bytes));
+            return _sweepCopy.Run(_sweepPieces, count, parallel: true, _readBacking ??= _backing.TryReadBacking);
         }
     }
 
     internal const int ParallelImageCopyBytes = 1024 * 1024;
-    private ParallelGuestCopy.Reader? _readImage;
+    private ParallelGuestCopy.Reader? _readBacking;
 
     // A GPU-side write into guest memory waits out overlapping reserved managed CPU writes (GuestWriteReservations); entered
     // before the tracker, image and backing locks and held through the write's publication.
