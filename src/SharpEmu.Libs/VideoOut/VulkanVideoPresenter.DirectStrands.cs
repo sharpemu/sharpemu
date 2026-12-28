@@ -328,6 +328,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (piece.ReadsHeap && StoresToHeap(recipe)) return MissSplice(StrandMiss.Heaps, lead, opening);
             }
 
+            if (_directSlow) RefreshDirectEpochs();
             var apart = opening && (uint)(piece.Lead - piece.First) >= (uint)piece.Draws;
             var validated = false;
             var passes = 0;
@@ -374,6 +375,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     NoteDirectImages(recipe);
                 }
 
+                // Images made ready leave the buffers proven unless something was written, submitted or looked up anew for them.
+                settled |= _directTransientEpoch == epoch && HoldsStrandImages(recipes);
                 if (settled) break;
             }
 
@@ -437,6 +440,18 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = 0; index < recipe.Images.Length; index++)
                 if (recipe.ImageStores[index] && recipe.Images[index].HeapChanged is not null) return true;
             return false;
+        }
+
+        // Making the images of one recipe ready can change those of a recipe before it.
+        private bool HoldsStrandImages(ReadOnlySpan<StrandRecipe> recipes)
+        {
+            foreach (ref readonly var used in recipes)
+            {
+                var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                if (!DirectImagesHold(recipe) && !DirectImagesReady(recipe)) return false;
+            }
+
+            return true;
         }
 
         private bool KeepsStrandSets(ReadOnlySpan<StrandRecipe> recipes)
