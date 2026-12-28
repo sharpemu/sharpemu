@@ -568,6 +568,36 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A stream store beside the image lands on both copies of its page. The buffer's bytes under the image are as old as before,
+    // so the image's readback still takes them under its own.
+    [Fact]
+    public void ScheduledReadback_IsNotHeldByAStoreBesideTheImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0x6000;
+        harness.Images.SetLinearReadback(true);
+        var request = AsStorage(Color32(imageAddress, 2));
+        var imageIdentifier = harness.Acquire(ref request);
+        harness.MarkGpuWritten(imageIdentifier);
+        harness.Worker.Run(() => harness.Cache.FillBuffer(imageAddress, 24, 0x0badf00du, false));
+        harness.Finish();
+
+        request = AsStorage(Color32(imageAddress, 2));
+        Assert.Equal(imageIdentifier, harness.Acquire(ref request));
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
+        Assert.True(harness.Worker.Run(() => harness.Cache.TryWriteOverGpuBytes(imageAddress + 0x40, Bytes(7u))));
+        harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+        harness.Finish();
+
+        Assert.False(harness.Images.IsReadbackScheduled(imageIdentifier));
+        Assert.Equal(Bytes(0x13579bdfu, 0x13579bdfu), harness.ReadBacking(imageAddress, 8));
+        Assert.Equal(7u, harness.ReadUInt32(imageAddress + 0x40));
+        harness.Images.SetLinearReadback(false);
+        harness.Shutdown();
+    }
+
     // A raw binding's write in a submission after the image's is newer than the image: the readback waits, and the guest
     // keeps the buffer's bytes as they are published.
     [Fact]

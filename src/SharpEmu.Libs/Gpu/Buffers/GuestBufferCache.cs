@@ -4662,7 +4662,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         for (var index = 0; index < spans.Count; index++)
         {
-            if (owners[index].LastGpuWriteTickIn(owners[index].Offset(spans[index].Address), spans[index].Size) >= tick)
+            if (owners[index].LastGpuOnlyWriteTickIn(owners[index].Offset(spans[index].Address), spans[index].Size) >= tick)
             {
                 return false;
             }

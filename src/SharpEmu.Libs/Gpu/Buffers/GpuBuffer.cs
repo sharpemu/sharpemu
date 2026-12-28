@@ -508,9 +508,12 @@ public unsafe class GpuBuffer : IDisposable
 
     public ulong LastGpuWriteTickIn(ulong offset, ulong size) => _writeTicks.MaxTick(offset, size);
 
+    // Without the writes whose bytes guest memory holds too.
+    internal ulong LastGpuOnlyWriteTickIn(ulong offset, ulong size) => (_readbackTicks ?? _writeTicks).MaxTick(offset, size);
+
     // The tick a readback of GPU-owned bytes waits for.
     internal ulong LastReadbackWriteTickIn(ulong offset, ulong size) =>
-        Math.Max((_readbackTicks ?? _writeTicks).MaxTick(offset, size), _heldReadbackTicks?.MaxTick(offset, size) ?? 0);
+        Math.Max(LastGpuOnlyWriteTickIn(offset, size), _heldReadbackTicks?.MaxTick(offset, size) ?? 0);
 
     // Readbacks of these pages wait for the tick as well.
     internal void HoldReadbacks(ulong offset, ulong size, ulong tick) => (_heldReadbackTicks ??= new()).Assign(offset, size, tick);
