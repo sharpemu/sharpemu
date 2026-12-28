@@ -201,6 +201,8 @@ public sealed partial class GuestImageCacheTests
         ClearColor(harness, used, 0x9ABCDEF0);
         var image = harness.Image(idle);   // looking it up again would count as a use
         harness.Finish();
+        var worker = idleRequest;
+        Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
 
         harness.Worker.Run(() =>
         {
@@ -217,6 +219,9 @@ public sealed partial class GuestImageCacheTests
         Assert.True(image.Backing.InSystemMemory);
 
         Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        // A recording worker cannot move it and leaves its use to the render thread.
+        worker = idleRequest;
+        Assert.False(harness.Images.TryFindImageForSlice(ref worker, false, out _));
         // The lookup itself brings it back: the pass that uses it must not run on system memory.
         Assert.Equal(idle, harness.Find(ref idleRequest));
         Assert.False(image.Backing.InSystemMemory);

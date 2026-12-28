@@ -828,7 +828,7 @@ public sealed partial class GuestImageCache
                (lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
     }
 
-    // How many frames it takes to touch each image of a heap view once. The cache lets go of nothing that was used in the last 16 frames.
+    // How many frames it takes to touch each image of a heap view once. Collection and the budget leave the images of the heap alone.
     internal const ulong HeapTouchTurns = 8;
 
     // A title can place a color target and a depth target in the same memory and draw to both every frame. While the other
