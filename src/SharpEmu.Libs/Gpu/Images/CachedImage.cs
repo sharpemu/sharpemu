@@ -211,9 +211,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         vk.GetImageMemoryRequirements(device.Device, Backing.Handle, out var requirements);
+        // The allocation belongs to this image alone. Unless it says so, vkBindImageMemory can wait for the card with a depth image.
+        var dedicated = new MemoryDedicatedAllocateInfo { SType = StructureType.MemoryDedicatedAllocateInfo, Image = Backing.Handle };
         var allocateInfo = new MemoryAllocateInfo
         {
             SType = StructureType.MemoryAllocateInfo,
+            PNext = &dedicated,
             AllocationSize = requirements.Size,
         };
         var allocated = Result.ErrorOutOfDeviceMemory;
