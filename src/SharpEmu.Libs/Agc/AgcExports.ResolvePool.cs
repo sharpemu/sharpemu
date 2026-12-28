@@ -54,6 +54,8 @@ public static partial class AgcExports
         public Gpu.Direct.DirectCandidate? Candidate;
         // The sequence of the deferred draw right before this one when no register was written between them, or 0.
         public long RepeatOf;
+        // Set for a draw of programs no resolve has told anything about yet; its resolve does.
+        public NewDrawPair? NewPair;
         public string? SerialReason;
         public Exception? Failure;
         public readonly ResolveReadLog Reads = new();
@@ -113,6 +115,7 @@ public static partial class AgcExports
             PredictedFrom = null;
             Candidate = null;
             RepeatOf = 0;
+            NewPair = null;
             SerialReason = null;
             Failure = null;
             IndirectOffsets = null;
@@ -121,6 +124,35 @@ public static partial class AgcExports
                 Banks.ReleaseSnapshotReferences();
             Reads.ClearForPool();
             Done.Reset();
+        }
+    }
+
+    // What a resolve told about a pair of programs under one shader registration: whether they store to guest memory, whether
+    // draws of them can be grouped, and whether they read it by address.
+    internal readonly record struct DrawPairWrites(bool Writes, long Registrations, bool Group, bool DeviceAddressReader);
+
+    // A pair no resolve has told anything about since the last shader registration. StoresNothing comes from its code alone.
+    internal sealed class NewDrawPair(long registrations, bool pixelActive, bool storesNothing)
+    {
+        private readonly object _gate = new();
+        private volatile bool _learned;
+
+        public long Registrations => registrations;
+        public bool PixelActive => pixelActive;
+        public bool StoresNothing => storesNothing;
+
+        // Writes holds from the moment this is true.
+        public bool Learned => _learned;
+        public DrawPairWrites Writes { get; private set; }
+
+        public void Learn(DrawPairWrites writes)
+        {
+            lock (_gate)
+            {
+                if (_learned) return;
+                Writes = writes;
+                _learned = true;
+            }
         }
     }
 
@@ -175,12 +207,15 @@ public static partial class AgcExports
         // Only the producer admits retired shells to the reusable snapshot set.
         private int _ownedSnapshotSlots;
 
-        private readonly Dictionary<(ulong Vertex, ulong Pixel), (bool Writes, long Registrations, bool Group, bool DeviceAddressReader)> _drawWrites = new();
+        private readonly Dictionary<(ulong Vertex, ulong Pixel), DrawPairWrites> _drawWrites = new();
         private (ulong Vertex, ulong Pixel) _learningKey;
 
         private (ulong Vertex, ulong Pixel) _lastWritesKey;
-        private (bool Writes, long Registrations, bool Group, bool DeviceAddressReader) _lastWrites;
+        private DrawPairWrites _lastWrites;
         private bool _lastWritesKnown;
+
+        // The pairs drawn since the last shader registration that are in no _drawWrites entry of it yet.
+        private readonly Dictionary<(ulong Vertex, ulong Pixel), NewDrawPair> _newPairs = new();
 
         private static readonly bool DeferDeviceAddressReaders = Environment.GetEnvironmentVariable("SHARPEMU_DEFER_DEVICE_ADDRESS_READERS") != "0";
 
@@ -216,23 +251,55 @@ public static partial class AgcExports
             return false;
         }
 
+        // A scene brings hundreds of programs at once. Planning and translating one takes milliseconds, so the draws of a new pair
+        // go to the resolve workers too when the code of its programs alone shows that they store nothing: this thread reads on
+        // and meets the next new pair meanwhile. The first resolve tells what this thread keeps about the pair.
+        private NewDrawPair? NewPairWithoutStores(RegisterBanks banks)
+        {
+            if (!DeferDeviceAddressReaders) return null;
+            var key = (banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address);
+            var registrations = ShaderHeaderRegistry.Registrations;
+            var pixelActive = _executor!.ProgramTargets(banks).PixelActive;
+            if (!_newPairs.TryGetValue(key, out var pair) || pair.Registrations != registrations || pair.PixelActive != pixelActive)
+            {
+                pair = new NewDrawPair(registrations, pixelActive, _pipelines!.CodeStoresNothing(banks, pixelActive));
+                _newPairs[key] = pair;
+            }
+            else if (pair.Learned)
+            {
+                _newPairs.Remove(key);
+                _drawWrites[key] = pair.Writes;
+                _lastWritesKnown = false;
+                return pair.Writes.Writes ? null : pair;
+            }
+
+            return pair.StoresNothing ? pair : null;
+        }
+
+        private static DrawPairWrites WritesOf(ResolvedDraw record, long registrations)
+        {
+            var writes = DeferDeviceAddressReaders ? record.WritesGuestMemory : record.WritesMemory;
+            return new(writes, registrations,
+                !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
+                (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)),
+                !writes && record.WritesMemory);
+        }
+
         private void LearnDrawWrites(ResolvedDraw record)
         {
             if (record.Kind == ResolvedDrawKind.Draw && _learningKey != default)
             {
                 _lastWritesKnown = false;
-                var writes = DeferDeviceAddressReaders ? record.WritesGuestMemory : record.WritesMemory;
-                _drawWrites[_learningKey] = (writes, ShaderHeaderRegistry.Registrations,
-                    !record.WritesMemory && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
-                    (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program)),
-                    !writes && record.WritesMemory);
-                if (writes && _learningBanks is { } banks && _currentQueueId == 0)
+                var learned = WritesOf(record, ShaderHeaderRegistry.Registrations);
+                _drawWrites[_learningKey] = learned;
+                if (learned.Writes && _learningBanks is { } banks && _currentQueueId == 0)
                     HeldWriters.Learn(_learningKey, HeldWriterInputs(banks, record.State.StartInstanceUserData, record.State.BaseVertexUserData), record);
             }
         }
 
         private void DeferDraw(ResolvePool pool, ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments,
-            uint[]? offsets = null, PendingMark[]? predicted = null, HeldWriterTemplates.Template? template = null, Gpu.Direct.DirectCandidate? candidate = null)
+            uint[]? offsets = null, PendingMark[]? predicted = null, HeldWriterTemplates.Template? template = null, Gpu.Direct.DirectCandidate? candidate = null,
+            NewDrawPair? newPair = null)
         {
             var work = _spareDeferred.TryDequeue(out var spare) ? spare : new DeferredDraw();
             work.CaptureBanks(banks, ref _ownedSnapshotSlots);
@@ -242,6 +309,7 @@ public static partial class AgcExports
             work.AutoArguments = autoArguments;
             work.IndirectOffsets = offsets;
             work.Candidate = candidate;
+            work.NewPair = newPair;
             work.Sequence = Sink!.EnqueueDeferred(work, isDraw: true);
             if (predicted is not null)
             {
@@ -259,7 +327,9 @@ public static partial class AgcExports
                 route = _repeatRoute;
             }
 
-            if (predicted is null) work.Offer();
+            // A render worker may take a queued draw, but it cannot translate programs: a draw it gives back too late is resolved
+            // on the render thread. Draws whose programs may still be missing stay with the resolve workers.
+            if (predicted is null && newPair is not { Learned: false }) work.Offer();
             route = pool.Dispatch(work, route);
             _repeatPrevious = repeatable;
             if (repeatable)
@@ -400,6 +470,8 @@ public static partial class AgcExports
         {
             sink.Sequence = work.Sequence;
             sink.Draw = null;
+            // The programs a resolve finds depend on the shader registrations it began with.
+            var registrations = work.NewPair is null ? 0 : ShaderHeaderRegistry.Registrations;
             if (work.Indexed)
             {
                 if (work.IndirectOffsets is { } offsets)
@@ -413,6 +485,8 @@ public static partial class AgcExports
             }
 
             CompleteDirect(ref work.Candidate, sink.Draw, executor);
+            if (work.NewPair is { Learned: false } pair && sink.Draw is { Kind: ResolvedDrawKind.Draw } record)
+                pair.Learn(WritesOf(record, registrations));
             return sink.Draw;
         }
 

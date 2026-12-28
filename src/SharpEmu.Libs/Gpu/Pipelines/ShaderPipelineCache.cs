@@ -196,6 +196,27 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         FormattableString.Invariant($"stream_cleaned={Interlocked.Exchange(ref Buffers.GuestBufferCache.StreamCleaned, 0)} stream_uses={Interlocked.Exchange(ref Buffers.GuestBufferCache.StreamUses, 0)} ") +
         Buffers.GuestBufferCache.TakeObtainMemoReport();
 
+    // Whether the code of a draw's programs alone shows that neither stores to guest memory, without a plan of either. False too
+    // where only their resolve can tell: a tessellated draw, a shader the guest did not register, a call into another one.
+    internal bool CodeStoresNothing(RegisterBanks banks, bool pixelActive) =>
+        !IsMergedTessellationMask(banks.Context.ShaderStages) &&
+        CodeStoresNothing(banks.Shader.Vertex.ExportAddress, ShaderStage.Vertex, "vertex") &&
+        (!pixelActive || CodeStoresNothing(banks.Shader.Pixel.Address, ShaderStage.Pixel, "pixel"));
+
+    private bool CodeStoresNothing(ulong codeAddress, ShaderStage stage, string label)
+    {
+        if (codeAddress == 0 || !_registry.IsRegistered(codeAddress)) return false;
+        var header = _registry.RequireEntry(codeAddress, label);
+        var program = _programs.Decode(new ShaderSource(header.Shader, IdentityOf(header, codeAddress, label), [], 0, stage));
+        return !(bool)CodeStores.GetValue(program, static program => program.Instructions.Any(MayStore));
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, object> CodeStores = new();
+
+    private static bool MayStore(Gen5ShaderInstruction instruction) =>
+        instruction.Opcode.Contains("Store", StringComparison.Ordinal) || instruction.Opcode.Contains("Atomic", StringComparison.Ordinal) ||
+        instruction.Opcode == "SSwappcB64" || instruction.Control is Gen5DataShareControl { Gds: true };
+
     private uint[]? InputSemantics(ShaderHeaderEntry header)
     {
         if (!header.InputSemanticsRead)
