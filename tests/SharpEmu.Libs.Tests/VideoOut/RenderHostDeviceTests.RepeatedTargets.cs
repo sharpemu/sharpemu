@@ -35,7 +35,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             if (image.Description.HasStencil) Invoke("PreserveStencilBeforeDepthSplit", identifier, image);
             image.MetadataRegistration = null;
             image.DiscardBackingOnRetirement();
-            Invoke("ReleaseImage", identifier);
+            Invoke("ReleaseImage", identifier, false);
 
             void Invoke(string name, params object[] arguments) => typeof(GuestImageCache).GetMethod(name, PresenterUnderTest.InstanceMembers)!.Invoke(images, arguments);
         }
