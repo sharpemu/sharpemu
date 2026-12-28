@@ -153,6 +153,9 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return TryReadGuest(address, destination);
     }
 
+    public bool TryPeekGuest(ulong address, Span<byte> destination) =>
+        !HasGpuWrittenCommandData(address, (ulong)destination.Length) && GuestMemory.TryRead(address, destination);
+
     // Reads of a command buffer that name the rest of it (TryReadCommandSpan), in order.
     public List<(ulong Address, int Length, ulong Span, bool Operand)> CommandSpanReads { get; } = new();
 

@@ -89,21 +89,27 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
-        Queues?.NoteMetWait(new LabelWait(compareFunction, address, reference, mask, is64Bit));
-        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
-        // stream stored it itself.
-        if (!deferred && Queues?.HoldsStreamStore(address, value, is64Bit, _host.NewestGuestOrderPoint) != true)
-        {
-            _host.NoteGuestOrderPoint(GuestClock.Step());
-        }
-
-        _host.NoteGuestSync();
+        var wait = new LabelWait(compareFunction, address, reference, mask, is64Bit);
+        Queues?.NoteMetWait(in wait);
+        OrderBehindLabel(in wait, deferred, value);
         // Met by the label bytes in guest memory, not a deferred label or this queue's own write.
         if (!deferred && Landings is { } landings && _execution is { } execution &&
             landings.Admit(QueueId, address, is64Bit ? 8 : 4, compareFunction, reference, mask, value, CompletedGpuTick) is { } landing)
         {
             ResumeSoftWait(new SoftWait(execution, execution.Depth, _packetAddress, landing, System.Diagnostics.Stopwatch.GetTimestamp()));
         }
+    }
+
+    // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
+    // stream stored it itself.
+    private void OrderBehindLabel(in LabelWait wait, bool deferred, ulong value)
+    {
+        if (!deferred && Queues?.HoldsStreamStore(wait.Address, value, wait.Is64Bit, _host.NewestGuestOrderPoint) != true)
+        {
+            _host.NoteGuestOrderPoint(GuestClock.Step());
+        }
+
+        _host.NoteGuestSync();
     }
 
     // The wait that stopped the last slice of this queue.
@@ -370,7 +376,15 @@ public sealed partial class GpuCommandInterpreter
                 $"address=0x{address:X16} count={executeCount} remaining={packet.Remaining}.");
         }
 
-        if (ReadDword(address) != 0) return payloadDwords;
+        // What is done whatever the predicate says needs no predicate.
+        var settled = 0u;
+        if (!_host.TryPeekGuest(address, stackalloc byte[sizeof(uint)]))
+        {
+            settled = SettleConditionalBlock(packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount);
+            if (settled == executeCount) return payloadDwords + executeCount;
+        }
+
+        if (ReadDword(address) != 0) return payloadDwords + settled;
         TraceSkippedPackets("conditional-execute", packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount, (uint)address);
         return payloadDwords + executeCount;
     }

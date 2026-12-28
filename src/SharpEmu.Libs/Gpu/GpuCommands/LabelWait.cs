@@ -71,7 +71,7 @@ internal readonly record struct LabelWait(uint Function, ulong Address, ulong Re
 
     // The packet forms of GpuCommandInterpreter.WaitRegisterMemoryPacket (bit 4 of the control: memory, not a register) and
     // WrappedWaitPacket.
-    private static LabelWait? Parse(uint header, ReadOnlySpan<uint> body) => (PacketHeader.Opcode(header), PacketHeader.CustomCode(header)) switch
+    internal static LabelWait? Parse(uint header, ReadOnlySpan<uint> body) => (PacketHeader.Opcode(header), PacketHeader.CustomCode(header)) switch
     {
         _ when PacketHeader.IsPredicated(header) => null,
         (PacketOpcode.WaitRegisterMemory, 0) when body.Length == 6 && (body[0] & 0x10u) != 0 =>

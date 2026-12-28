@@ -248,6 +248,78 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.Contains("conditional-execute packet is not supported", runner.RunExpectingFatal(StreamRunner.Packet(PacketOpcode.ConditionalExecute, 1, 0, 0, 0)).Message);
     }
 
+    private const ulong Predicate = Data + 0x100;
+
+    private static uint[] Conditional(params uint[][] block) => StreamRunner.Concat(
+    [
+        StreamRunner.Packet(PacketOpcode.ConditionalExecute, StreamRunner.Low(Predicate), StreamRunner.High(Predicate), 0,
+            (uint)block.Sum(static packet => packet.Length)),
+        .. block,
+    ]);
+
+    // A block that waits for another queue between two markers, as the graphics library writes it.
+    private static uint[] WaitBlock(ulong label, uint reference) => StreamRunner.Concat(
+        StreamRunner.CustomPacket(Nop, PacketCustomCode.PushMarker, 0x74696157, 0),
+        StreamRunner.CustomPacket(Nop, PacketCustomCode.WaitMemory32, StreamRunner.Low(label), StreamRunner.High(label), uint.MaxValue, reference, 0x113, 0),
+        StreamRunner.Packet(Nop, 0, 0, 0, 0, 0, 0),
+        StreamRunner.CustomPacket(Nop, PacketCustomCode.PopMarker, 0));
+
+    private static StreamRunner RunnerWithGpuWrittenPredicate(uint predicate)
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteDword(Predicate, predicate);
+        runner.Host.GpuWrittenCommandData = static (address, size) => address < Predicate + 4 && Predicate < address + size;
+        return runner;
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void ConditionalExecute_ABlockOfWaitsMemoryMeetsNeedsNoPredicate(uint predicate)
+    {
+        var runner = RunnerWithGpuWrittenPredicate(predicate);
+        runner.Host.WriteDword(Label, 1);
+        runner.Host.WriteDword(Label + 8, 0x541);
+
+        Assert.Equal(SubmissionProgress.Complete,
+            runner.Run(Conditional(WaitBlock(Label, 1), WaitBlock(Label + 8, 0x541)), CreateInstanceCountPacket(2)));
+
+        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+        Assert.DoesNotContain(Predicate, runner.Host.OperandReads);
+        // The queue is ordered as after the waits themselves.
+        Assert.Equal((2, 2), (runner.Host.OrderPoints, runner.Host.GuestSyncs));
+    }
+
+    [Theory]
+    [InlineData(0u, SubmissionProgress.Complete)]
+    [InlineData(1u, SubmissionProgress.Blocked)]
+    public void ConditionalExecute_AnUnmetWaitNeedsThePredicate(uint predicate, SubmissionProgress progress)
+    {
+        var runner = RunnerWithGpuWrittenPredicate(predicate);
+        runner.Host.WriteDword(Label, 1);
+
+        Assert.Equal(progress, runner.Run(Conditional(WaitBlock(Label, 1), WaitBlock(Label + 8, 1)), CreateInstanceCountPacket(2)));
+        Assert.Contains(Predicate, runner.Host.OperandReads);
+
+        runner.Host.WriteDword(Label + 8, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run());
+        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+    }
+
+    [Theory]
+    [InlineData(0u, 1u)]
+    [InlineData(1u, 7u)]
+    public void ConditionalExecute_ABlockWithWorkNeedsThePredicate(uint predicate, uint count)
+    {
+        var runner = RunnerWithGpuWrittenPredicate(predicate);
+        runner.Host.WriteDword(Label, 1);
+
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(Conditional(WaitBlock(Label, 1), CreateInstanceCountPacket(7))));
+
+        Assert.Equal(count, runner.Interpreter.InstanceCount);
+        Assert.Contains(Predicate, runner.Host.OperandReads);
+    }
+
     [Fact]
     public void SetPredication_BothLayoutsAndTheWaitFlag()
     {

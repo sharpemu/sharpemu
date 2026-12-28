@@ -1098,6 +1098,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);
 
+        public bool TryPeekGuest(ulong address, Span<byte> destination) => TryPeekResidentGuestBytes(address, destination);
+
         public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination)
         {
             if (!OnCommandThread || _pendingFlipDecision is not null ||
