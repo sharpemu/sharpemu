@@ -2484,10 +2484,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // The new indices of the elements one refresh writes again, by row word: the queue gets them together, one write per run
         // of adjacent words, instead of one fill and two barriers per element. No command that reads set 1 is recorded before
         // they are published, so the order against draws is the one the fills had.
-        private List<(uint Word, int Order, uint Descriptor)>? _heapIndexWords;
+        private List<(uint Word, uint Descriptor)>? _heapIndexWords;
+        private ulong[]? _heapIndexOrder;
         private bool _heapIndexBatching;
 
-        private void PublishHeapIndexBatch(List<(uint Word, int Order, uint Descriptor)> batch)
+        private void PublishHeapIndexBatch(List<(uint Word, uint Descriptor)> batch)
         {
             if (batch.Count == 0)
             {
@@ -2495,14 +2496,23 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _ = BeginBatchedGuestCommands();
-            // By word, then in the order written: the last write of a word stands.
-            batch.Sort();
+            // By word, then in the order written: the last write of a word stands. The records of one array come in order already.
+            if (_heapIndexOrder is null || _heapIndexOrder.Length < batch.Count) _heapIndexOrder = new ulong[BitOperations.RoundUpToPowerOf2((uint)batch.Count)];
+            var order = _heapIndexOrder.AsSpan(0, batch.Count);
+            var ordered = true;
+            for (var index = 0; index < order.Length; index++)
+            {
+                order[index] = (ulong)batch[index].Word << 32 | (uint)index;
+                ordered &= index == 0 || order[index] > order[index - 1];
+            }
+
+            if (!ordered) order.Sort();
             var run = new List<uint>(batch.Count);
             var first = 0u;
-            for (var index = 0; index < batch.Count; index++)
+            for (var index = 0; index < order.Length; index++)
             {
-                var (word, _, descriptor) = batch[index];
-                if (index + 1 < batch.Count && batch[index + 1].Word == word)
+                var (word, descriptor) = batch[(int)(uint)order[index]];
+                if (index + 1 < order.Length && (uint)(order[index + 1] >> 32) == word)
                 {
                     continue;
                 }
@@ -2571,7 +2581,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var word = BindlessHeap.DescriptorRow(entry.Slot) + entry.Index;
             if (_heapIndexBatching)
             {
-                _heapIndexWords!.Add((word, _heapIndexWords.Count, descriptor));
+                _heapIndexWords!.Add((word, descriptor));
             }
             else
             {
