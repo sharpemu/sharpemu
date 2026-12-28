@@ -650,6 +650,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 internal sealed class FakePipelineProvider : IShaderPipelineProvider
 {
     public bool RetryGraphics { get; set; }
+    public Action? ReadsForGraphics { get; set; }
     public GraphicsPrograms Graphics { get; set; } = RenderExecutorFixtures.Programs();
 
     public bool MeshShadersSupported { get; set; }
@@ -690,6 +691,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         bool depthBound)
     {
         if (RetryGraphics) throw new SerialResolveRequiredException("pending input");
+        ReadsForGraphics?.Invoke();
         Calls.Add($"get_graphics_programs pixelActive={pixelActive}");
         ExportMappings.Add(targetExportMapping.ToArray());
         return Graphics;

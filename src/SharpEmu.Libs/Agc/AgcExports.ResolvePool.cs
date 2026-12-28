@@ -357,10 +357,42 @@ public static partial class AgcExports
                         draw.Reads.Clear();
                         draw.SerialReason = null;
                         released = draw.TryRelease();
-                        if (!released) draw.SerialReason = reason;
+                        if (!released)
+                        {
+                            // The pool has passed the draw by. It resolves some that this stricter resolve refuses, such as one with a table pointer to
+                            // memory that is not there, which no part of the shader that runs reads. Bytes the GPU owns stop both.
+                            if (draw.Reads.Blocked.Size == 0) owner.ResolveAhead(_executor!, _sink, draw);
+                            else draw.SerialReason = reason;
+                            if (draw.Failure is { } failure) (draw.SerialReason, draw.Failure) = (failure.Message, null);
+                        }
                     }
                     if (!released) draw.Done.Set();
                 }
+            }
+        }
+
+        private void ResolveAhead(RenderExecutor executor, CapturingSink sink, DeferredDraw work)
+        {
+            work.FrontendImageVersion = _pipelines!.FrontendImageVersion;
+            var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
+            _host.BeginWorkerResolve(work.Sequence, work.Reads);
+            try
+            {
+                work.Record = CaptureDraw(executor, sink, work);
+            }
+            catch (SerialResolveRequiredException serial)
+            {
+                work.SerialReason = serial.Message;
+            }
+            catch (Exception exception)
+            {
+                work.Failure = exception;
+            }
+            finally
+            {
+                _host.EndWorkerResolve();
+                if (RenderPhaseProfile.Enabled)
+                    Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
             }
         }
 
@@ -677,7 +709,7 @@ public static partial class AgcExports
 
                 // Kept programs and program keys depend on the shader registrations a resolve began with.
                 var registrations = ShaderHeaderRegistry.Registrations;
-                ResolveInFull(worker, work);
+                _owner.ResolveAhead(worker.Executor, worker.Sink, work);
                 if (work.PredictedMarks is not null)
                 {
                     worker.TemplateSequence = -1;
@@ -738,32 +770,6 @@ public static partial class AgcExports
 
                 work.Reads.Clear();
                 return false;
-            }
-
-            private void ResolveInFull(Worker worker, DeferredDraw work)
-            {
-                var host = _owner._host;
-                work.FrontendImageVersion = _owner._pipelines!.FrontendImageVersion;
-                var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
-                host.BeginWorkerResolve(work.Sequence, work.Reads);
-                try
-                {
-                    work.Record = _owner.CaptureDraw(worker.Executor, worker.Sink, work);
-                }
-                catch (SerialResolveRequiredException serial)
-                {
-                    work.SerialReason = serial.Message;
-                }
-                catch (Exception exception)
-                {
-                    work.Failure = exception;
-                }
-                finally
-                {
-                    host.EndWorkerResolve();
-                    if (RenderPhaseProfile.Enabled)
-                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Resolve, Stopwatch.GetTimestamp() - started);
-                }
             }
 
             public void Dispose()
