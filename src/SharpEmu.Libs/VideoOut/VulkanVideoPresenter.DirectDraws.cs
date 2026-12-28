@@ -1809,7 +1809,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.CmdBindVertexBuffers(command, 0, (uint)count, buffers, offsets);
         }
 
-        private (GpuBuffer Buffer, ulong Offset) ObtainDirectIndices(ulong address, ulong size)
+        private (GpuBuffer Buffer, ulong Offset) ObtainDirectIndices(ulong address, ulong size, bool allowStream = true)
         {
             ref var block = ref _directBlocks[(address >> DirectRangeShift) & ((1 << DirectBlockBits) - 1)];
             if (HoldsDirectIndices(ref block, address, size)) return (block.Buffer!, block.Buffer!.Offset(address));
@@ -1821,7 +1821,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _directSlow = true;
                 _directCommandValid = false;
-                (found, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false);
+                (found, offset) = _bufferCache.ObtainBuffer(address, size, isWritten: false, allowStream: allowStream);
                 if (found is GpuRingBuffer) return (found, offset);
             }
 

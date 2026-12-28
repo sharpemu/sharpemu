@@ -519,7 +519,7 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = piece.FirstIndices; index < piece.EndIndices; index++)
             {
                 ref var used = ref strand.Indices[index];
-                if (!ReferenceEquals(ObtainDirectIndices(used.Begin, used.End - used.Begin).Buffer, used.Buffer)) return false;
+                if (!ReferenceEquals(ObtainDirectIndices(used.Begin, used.End - used.Begin, allowStream: false).Buffer, used.Buffer)) return false;
             }
 
             return true;

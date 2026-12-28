@@ -762,6 +762,24 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal((0xFF000000, Red), draws.Halves(target));
     }
 
+    // The CPU writes the corners behind the worker that has bound their buffer. The strand runs with that buffer, which has the new corners by then.
+    [Fact]
+    public void AStrandKeepsAVertexBufferTheCpuWritesBeforeItRuns()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || !_vulkan!.SupportsSecondaryScopes) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
+        float[] Side(float x) => [x, -1, 0.5f, 1, x, 1, 0.5f, 1, -0.2f * x, 0, 0.5f, 1];
+        var corners = draws.Fetch(Side(-1));
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var draw = draws.Add(Banks(target), RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1));
+        draws.Submit(() => draws.Harness.Cache.ObtainBuffer(corners, 48, isWritten: false, allowStream: false));
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => draws.Record(draw));
+        Assert.Equal((Red, 0u), draws.Halves(target));
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand([.. Enumerable.Repeat(draw, DirectStrand.MinimumDraws)],
+            () => draws.Write(corners, MemoryMarshal.Cast<float, uint>(Side(1)).ToArray()), DirectStrand.MinimumDraws)));
+        Assert.Equal((Red, Red), draws.Halves(target));
+    }
+
     // Draws read the memory of a target as a buffer. Those behind one another find the buffer once, and again after a draw into the target.
     [Fact]
     public void RepeatedDrawsFindABufferUnderAnImageOnceBetweenItsUses()
