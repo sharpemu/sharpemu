@@ -89,7 +89,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             Harness.Store.MarkCpuWrite(address, (ulong)words.Length * sizeof(uint));
         }
 
-        public int Add(RegisterBanks banks, params uint[] user) => Add(banks, user, new DirectDraw { Count = VertexCount, Instances = 1 });
+        public int Add(RegisterBanks banks, params uint[] user) => Add(banks, user, new DirectDraw { Count = VertexCount, Instances = 1, ObjectId = banks.UserConfig.ObjectId });
 
         // An indexed draw for each of the records at these offsets from the arguments.
         public int AddIndirect(RegisterBanks banks, uint[] user, ulong indices, ulong arguments, uint[] offsets) =>
@@ -97,7 +97,7 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         private int Add(RegisterBanks banks, uint[] user, DirectDraw draw)
         {
-            _provider.Use(user, banks.Context.RenderTargetMask > 0xF ? 2 : 1);
+            _provider.Use(user, banks.Context.RenderTargetMask > 0xF ? 2 : 1, ObjectIdOutput.SlotFor(banks.Context) != ObjectIdOutput.NoSlot);
             Presenter.Run(() =>
             {
                 if (draw.Arguments == 0) _executor.DrawAuto(1, banks, Draw());
@@ -140,6 +140,14 @@ public sealed unsafe partial class RenderHostDeviceTests
             _batch.Used += state.WordCount;
             Assert.True(_batch.TryPublish());
             return _batch.Count - 1;
+        }
+
+        // The same draw with another object id.
+        public int AgainAs(int index, uint objectId, uint[] user)
+        {
+            var again = Again(index, user);
+            _batch.Draws[again].ObjectId = objectId;
+            return again;
         }
 
         public object Recipe(int index) => _batch.Draws[index].Variant.Recipe!;
@@ -245,7 +253,8 @@ public sealed unsafe partial class RenderHostDeviceTests
             public void Fetch(ulong tables, uint[] descriptor) =>
                 (VertexUser, _descriptor) = ([(uint)tables, (uint)(tables >> 32), (uint)tables + 16, (uint)(tables >> 32)], descriptor);
 
-            public void Use(uint[] user, int targets)
+            // The hardware writes the object id to the last target.
+            public void Use(uint[] user, int targets, bool objectId)
             {
                 var attributes = _descriptor is null ? [] : VertexInputResolver.ApplySemantics([4u << 16], new VertexTableWords { AttributeCount = 1, BufferCount = 1, Words = [0, .. _descriptor] });
                 var buffers = VertexInputResolver.MergeBuffers(attributes, 0);
@@ -253,15 +262,15 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     VertexInput = new VertexInputInfo
                     {
-                        Stage = Stage(ShaderStage.Vertex, [], VertexUser, 1, out var vertex), FetchEmbedded = _descriptor is not null, FetchBufferRegister = 2,
+                        Stage = Stage(ShaderStage.Vertex, [], VertexUser, 1, false, out var vertex), FetchEmbedded = _descriptor is not null, FetchBufferRegister = 2,
                         Attributes = [.. attributes], Buffers = buffers,
                     },
-                    PixelInput = new PixelInputInfo { Stage = Stage(ShaderStage.Pixel, pixel, user, targets, out var fragment) },
+                    PixelInput = new PixelInputInfo { Stage = Stage(ShaderStage.Pixel, pixel, user, targets, objectId, out var fragment) },
                     Vertex = vertex, Pixel = fragment,
                 };
             }
 
-            private ShaderStageResources Stage(ShaderStage stage, Gen5ShaderInstruction[] instructions, uint[] user, int targets, out ShaderProgram program)
+            private ShaderStageResources Stage(ShaderStage stage, Gen5ShaderInstruction[] instructions, uint[] user, int targets, bool objectId, out ShaderProgram program)
             {
                 var known = _stages.TryGetValue((stage, targets), out var entry);
                 var decoded = Program([.. instructions.Append(EndProgram(0)).Select(static (instruction, index) => instruction with { Pc = (uint)index * 8 })]);
@@ -277,11 +286,13 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     var resources = ResourceMaterializer.ApplyTo(plan, specialization);
                     var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(decoded, 0, (uint)user.Length, plan.Graph.ExcludedUserDataRegisters),
-                        false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), 0);
+                        false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), 0, usesObjectId: objectId);
                     var spirv = _descriptor is null ? SpirvFixedShaders.CreateFullscreenVertex(0) : CreateInputVertex();
                     if (stage == ShaderStage.Pixel)
                     {
-                        var request = new ShaderCompileRequest(plan, resources, layout) { PixelOutputs = [.. Enumerable.Range(0, targets).Select(static index => new Gen5PixelOutputBinding((uint)index, (uint)index, Gen5PixelOutputKind.Float))] };
+                        var outputs = Enumerable.Range(0, targets).Select(static index => new Gen5PixelOutputBinding((uint)index, (uint)index, Gen5PixelOutputKind.Float)).ToArray();
+                        if (objectId) outputs[^1] = outputs[^1] with { Kind = Gen5PixelOutputKind.Uint, ExportTarget = ContextRegisters.ColorTargetCount + (uint)targets - 1, ObjectId = Gen5PixelObjectId.ObjectId };
+                        var request = new ShaderCompileRequest(plan, resources, layout) { PixelOutputs = outputs };
                         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var compiled, out var error), error);
                         spirv = compiled.Spirv;
                     }
@@ -650,6 +661,47 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal((0xFF000000, Red), draws.Halves(target));
         draws.Submit(() => Assert.Equal(1, draws.RecordStrand(rightRed, left, rightRed, left, rightRed, left, right, leftRed)));
         Assert.Equal((Red, 0xFF000000), draws.Halves(target));
+    }
+
+    // The hardware writes the object id of a draw to a target of its own (ObjectIdOutput). Each draw brings another one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ARepeatedDrawWritesItsOwnObjectId(bool strand)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || (strand && !_vulkan!.SupportsSecondaryScopes)) return;
+        using var draws = new RepeatedDraws(_vulkan!, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
+        var red = RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var ids = RegisterWords.Color(draws.Map(), Size, Size, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        int Add(bool right)
+        {
+            var banks = HalfBanks(target, right);
+            banks.Context.ColorTargets[1] = ids;
+            banks.Context.RenderTargetMask = 0xFF;
+            banks.Context.ShaderInterface.DrawPayloadControl = 1;
+            banks.UserConfig.ObjectId = right ? 6u : 5u;
+            return draws.Add(banks, red);
+        }
+
+        var (left, right) = (Add(false), Add(true));
+        for (var pass = 0; pass < 2; pass++)
+        {
+            draws.Submit(() =>
+            {
+                draws.Record(left);
+                draws.Record(right);
+            });
+        }
+
+        Assert.Equal(((Red, Red), (5u, 6u)), (draws.Halves(target), draws.Halves(ids)));
+        int[] order = [.. Enumerable.Range(0, 8).Select(index => draws.AgainAs(index % 2 == 0 ? left : right, 0x1234560u + (uint)index, red))];
+        draws.Submit(() =>
+        {
+            if (strand) Assert.Equal(1, draws.RecordStrand(order));
+            else Array.ForEach(order, draw => draws.Record(draw));
+        });
+        Assert.Equal((0x1234566u, 0x1234567u), draws.Halves(ids));
     }
 
     // The first draw that uses a plane of a depth target loads the clear that waits for it, with its own value. A later draw with more color targets leads the

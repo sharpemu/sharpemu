@@ -1308,6 +1308,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Fewer groups than instances: each group takes several of them.
                 _directArguments[5] = _directArguments[4] != draw.Instances ? draw.Instances : 0;
             }
+            _directObjectId = draw.ObjectId;
             if (recipe.HasPush)
                 fixed (uint* template = recipe.Push) Unsafe.CopyBlock(_directPush, template, PushData.ByteSize);
             return true;

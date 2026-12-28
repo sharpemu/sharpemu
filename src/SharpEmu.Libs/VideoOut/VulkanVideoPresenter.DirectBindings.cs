@@ -20,6 +20,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly record struct DirectView(BufferView View, uint Adjustment);
         private BufferBinding _directMesh;
         private ulong _directParameters;
+        private uint _directObjectId;
         private DirectView[] _directViews = [];
 
         private static int DirectSlot(uint* descriptor) =>
@@ -48,6 +49,7 @@ internal static unsafe partial class VulkanVideoPresenter
             else if (data == null) return null;
             else stage.Data.CopyTo(new Span<uint>(data, stage.Data.Length));
             foreach (var (target, source) in stage.UserData) data[target] = words[source];
+            if (stage.Layout.UsesObjectId) data[stage.Layout.ObjectIdDword] = _directObjectId;
             if (stage.Layout.UsesMeshDrawParameters)
             {
                 var parameters = data + stage.Layout.MeshDrawParametersDword;
