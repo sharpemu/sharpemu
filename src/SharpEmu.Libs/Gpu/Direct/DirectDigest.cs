@@ -185,13 +185,12 @@ internal unsafe ref struct DirectDigest
         Put(ref at, vertex.ExportAddress);
         Put(ref at, vertex.LocalAddress);
         Put(ref at, vertex.HullAddress);
-        Put(ref at, vertex.HullUserDataAddress);
         Put(ref at, vertex.HullResource1);
         Put(ref at, vertex.HullResource2);
         Put(ref at, vertex.GeometryAddress);
-        // A previous mesh draw can leave a different GeometryUserDataAddress each frame.
-        // ShaderPipelineCache.SourceOf uses it only for fused mesh programs, which
-        // DirectDraws.Refuses excludes from this cache.
+        // A previous mesh or tessellated draw can leave a different GeometryUserDataAddress or HullUserDataAddress
+        // each frame. ShaderPipelineCache uses them only for fused mesh and hull programs, which
+        // DirectDraws.Refuses excludes from this cache. Nothing reads those of the pixel stage.
         Put(ref at, vertex.GeometryResource1);
         Put(ref at, vertex.GeometryResource2);
         Put(ref at, vertex.ExportResource1);
@@ -201,8 +200,6 @@ internal unsafe ref struct DirectDigest
         Put(ref at, vertex.LegacyVertexResource2);
         var pixel = shader.Pixel;
         Put(ref at, pixel.Address);
-        Put(ref at, pixel.UserDataAddress);
-        Put(ref at, pixel.AuxiliaryTableAddress);
         Put(ref at, pixel.Resource1);
         Put(ref at, pixel.Resource2);
         return Finish(bytes, at);

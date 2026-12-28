@@ -169,6 +169,21 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 1));
     }
 
+    // A tessellated draw leaves its table's address behind, a new one each frame, for the draws after it.
+    [Fact]
+    public void DirectProgramsIgnoreTablePointersThatNoDirectDrawReads()
+    {
+        var shader = new ShaderProgramRegisters();
+        shader.Vertex.ExportAddress = 0x1000;
+        var key = DirectDigest.OfPrograms(shader, 1);
+        shader.Vertex.HullUserDataAddress = 0x2000;
+        shader.Pixel.UserDataAddress = 0x3000;
+        shader.Pixel.AuxiliaryTableAddress = 0x4000;
+        Assert.Equal(key, DirectDigest.OfPrograms(shader, 1));
+        shader.Vertex.HullAddress = 0x5000;
+        Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 1));
+    }
+
     [Fact]
     public void TheWrittenRegistersOfAStageThatDeclaresNoneSeparateItsDraws()
     {
