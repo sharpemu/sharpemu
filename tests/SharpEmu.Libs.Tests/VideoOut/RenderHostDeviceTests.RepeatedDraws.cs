@@ -521,6 +521,12 @@ public sealed unsafe partial class RenderHostDeviceTests
             draws.Submit(() => Assert.Equal(1, draws.RecordStrand(order)));
             Assert.Equal(seen, draws.Halves(target));
         }
+
+        // The guest goes on with tables at other addresses.
+        var (next, last) = (draws.Map(black), draws.Map(red));
+        order = [.. Enumerable.Range(0, 8).Select(index => index % 2 == 0 ? draws.Again(left, TableUser(next, record)) : draws.Again(right, TableUser(last, record)))];
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand(order)));
+        Assert.Equal((0xFF000000u, Red), draws.Halves(target));
     }
 
     // One draw stores to an image and a later one reads it through its table. That takes a barrier, which a piece of a strand cannot hold.

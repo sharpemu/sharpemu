@@ -2193,7 +2193,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (ref readonly var heap in heaps)
             {
-                var view = _presenter.ViewOfHeap(heap) ?? throw Serial("heap view", resumable: true);
+                var view = _presenter.ReserveHeapView(heap) ?? throw Serial("heap view", resumable: true);
                 (words[0], words[1]) = (view.Word0, view.Word1);
                 words = words[(int)HeapView.DwordCount..];
                 if (!Requests.Heaps.Contains((heap, view))) Requests.Heaps.Add((heap, view));

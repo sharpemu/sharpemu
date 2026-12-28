@@ -62,6 +62,68 @@ public sealed class BindlessHeapViewTableTests
         Assert.Equal(new HeapView(200, 440, 64, 49), records.View);
     }
 
+    // A table that the guest writes at another address each frame. An item recorded ahead of its turn names the run that the heap takes over then.
+    [Fact]
+    public void AHeapWithoutARunReservesTheOneItTakesOver()
+    {
+        var table = new BindlessHeapViewTable(1000);
+        var run = table.Acquire(Table(0x1000, 49), tick: 1, completedTick: 0, Unreleased, out _)!;
+        Assert.Null(table.Reserve(Table(0x2000, 49), completedTick: 0));
+
+        var reserved = table.Reserve(Table(0x2000, 49), completedTick: 1);
+        Assert.Equal(new HeapView(0, 440, 0, 49), reserved);
+        Assert.Equal(reserved, table.Reserve(Table(0x2000, 49), completedTick: 1));
+        Assert.Equal(run.View, table.ViewOf(Table(0x1000, 49)));
+        Assert.Null(table.ViewOf(Table(0x2000, 49)));
+
+        Assert.Same(run, table.Acquire(Table(0x2000, 49), tick: 3, completedTick: 1, Unreleased, out var moved));
+        Assert.True(moved);
+        Assert.Equal(reserved, table.ViewOf(Table(0x2000, 49)));
+        Assert.Null(table.ViewOf(Table(0x1000, 49)));
+    }
+
+    [Fact]
+    public void AReservedRunThatItsFormerHeapReadsAgainIsNotTaken()
+    {
+        var table = new BindlessHeapViewTable(1000);
+        var run = table.Acquire(Table(0x1000, 49), tick: 1, completedTick: 0, Unreleased, out _)!;
+        var reserved = table.Reserve(Table(0x2000, 49), completedTick: 1);
+        Assert.Same(run, table.Acquire(Table(0x1000, 49), tick: 3, completedTick: 1, Unreleased, out var moved));
+        Assert.False(moved);
+
+        var other = table.Acquire(Table(0x2000, 49), tick: 3, completedTick: 1, Unreleased, out _)!;
+        Assert.NotSame(run, other);
+        Assert.NotEqual(reserved, other.View);
+    }
+
+    [Fact]
+    public void ReservedRunsGoToOneHeapEach()
+    {
+        var table = new BindlessHeapViewTable(1000);
+        for (var address = 0x1000ul; address <= 0x3000; address += 0x1000) table.Acquire(Table(address, 49), tick: address >> 12, completedTick: 0, Unreleased, out _);
+        var (one, two) = (table.Reserve(Table(0x8000, 49), completedTick: 4), table.Reserve(Table(0x9000, 49), completedTick: 4));
+        Assert.NotEqual(one, two);
+
+        // A heap whose turn comes first takes the run that nobody waits for.
+        var free = table.Acquire(Table(0xA000, 49), tick: 6, completedTick: 4, Unreleased, out _)!;
+        Assert.Equal(98u, free.View.First);
+        Assert.Null(table.Reserve(Table(0xB000, 49), completedTick: 4));
+        Assert.Equal(two, table.Acquire(Table(0x9000, 49), tick: 6, completedTick: 4, Unreleased, out _)!.View);
+        Assert.Equal(one, table.Acquire(Table(0x8000, 49), tick: 6, completedTick: 4, Unreleased, out _)!.View);
+    }
+
+    // The heap can be of a frame that did not draw with it in the end.
+    [Fact]
+    public void AnOldReservationIsGivenUp()
+    {
+        var table = new BindlessHeapViewTable(1000);
+        table.Acquire(Table(0x1000, 49), tick: 1, completedTick: 0, Unreleased, out _);
+        Assert.NotNull(table.Reserve(Table(0x2000, 49), completedTick: 1));
+        Assert.Null(table.Reserve(Table(0x3000, 49), completedTick: 2));
+        Assert.NotNull(table.Reserve(Table(0x3000, 49), completedTick: 5000));
+        Assert.Null(table.Reserve(Table(0x2000, 49), completedTick: 5000));
+    }
+
     [Fact]
     public void AViewReadAgainKeepsItsElements()
     {

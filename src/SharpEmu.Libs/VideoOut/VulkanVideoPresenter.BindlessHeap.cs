@@ -1510,6 +1510,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal HeapView? ViewOfHeap(in BindlessHeapDescriptor heap) => ViewsOf(heap).ViewOf(heap);
 
+        // For a worker, whose items run later.
+        internal HeapView? ReserveHeapView(in BindlessHeapDescriptor heap) => ViewsOf(heap).Reserve(heap, _scheduler.CompletedTick);
+
         // Before a segment joins: the heap as the items of the segment need it. They hold only where the elements of their
         // views are, since a shader reads a descriptor when it runs. False when that has changed, or when the heap has taken in an image
         // the segment writes without a barrier for it.

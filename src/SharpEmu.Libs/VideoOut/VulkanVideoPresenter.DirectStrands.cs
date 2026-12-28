@@ -829,7 +829,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _heapViews.Clear();
                 foreach (ref readonly var heap in heaps)
                 {
-                    if (_host._presenter.ViewOfHeap(heap) is not { } view) return false;
+                    if (_host._presenter.ReserveHeapView(heap) is not { } view) return false;
                     _heapViews.Add(view);
                 }
 
