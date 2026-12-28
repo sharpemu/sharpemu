@@ -2,10 +2,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -106,15 +108,50 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var heap = stage.Source.HeapOf(index, words);
                 if (_presenter.ViewOfHeap(heap) is not { } view) return MissDirect(DirectMiss.Table);
-                var target = data + stage.Layout.HeapViewsDword + index * HeapView.DwordCount;
-                (target[0], target[1]) = (view.Word0, view.Word1);
+                WriteHeapView(stage, index, view, data);
             }
             return true;
         }
 
-        // The ranges of this draw go the way that those of any other draw go.
+        private static void WriteHeapView(DirectRecipeStage stage, int index, HeapView view, uint* data)
+        {
+            var target = data + stage.Layout.HeapViewsDword + index * HeapView.DwordCount;
+            (target[0], target[1]) = (view.Word0, view.Word1);
+        }
+
+        // The ranges of device addresses made ready since the draws last saw other memory or used an image anew.
+        private readonly HashSet<DirectKey> _directAddresses = [];
+        private (ulong Uses, long Epoch, long Writes) _directAddressState;
+
+        // What the ranges of the draw depend on, and which of their pages its programs can read.
+        private static DirectKey AddressKeyOf(DirectRecipe recipe, uint* words)
+        {
+            var digest = new DirectDigest(new DirectKey(recipe.Vertex.Source.Hash, recipe.Pixel?.Source.Hash ?? 0));
+            Add(recipe.Vertex, words, ref digest);
+            if (recipe.Pixel is { } pixel) Add(pixel, words, ref digest);
+            return digest.Key;
+
+            static void Add(DirectRecipeStage stage, uint* words, ref DirectDigest digest)
+            {
+                if (!stage.Program.UsesDeviceAddresses) return;
+                digest.Add((byte*)(words + stage.WordOffset + stage.Source.Table.RangeOffset), stage.Source.RangeCount * 2 * sizeof(uint));
+                if (stage.Program.DeviceAddressReadsBounded) return;
+                digest.Add((byte*)(words + stage.FlattenedSource), stage.Source.Table.TableWords * sizeof(uint));
+                foreach (var (target, source) in stage.UserData) digest.Add((ulong)target, words[source]);
+            }
+        }
+
+        // The ranges of this draw go the way that those of any other draw go. Those of an earlier draw of the group are ready.
         private void PrepareDirectAddresses(DirectRecipe recipe, GraphicsPrograms programs, uint* words)
         {
+            var state = (_directImageUses, _directTransientEpoch, CachedImage.CurrentGpuWriteSequence);
+            if (_directAddressState != state)
+            {
+                _directAddressState = state;
+                _directAddresses.Clear();
+            }
+
+            if (!_directAddresses.Add(AddressKeyOf(recipe, words))) return;
             var stages = RequirePreparation().Stages;
             AddAddressReader(recipe.Vertex, words, programs.VertexInput.Stage);
             if (recipe.Pixel is { } pixel) AddAddressReader(pixel, words, programs.PixelInput.Stage);
@@ -142,20 +179,31 @@ internal static unsafe partial class VulkanVideoPresenter
         // The heaps made ready since the draws last used an image anew, and the state they were made ready in.
         private readonly List<BindlessHeapDescriptor> _directHeaps = [];
         private (ulong Uses, ulong Tick, (long, long) Heap) _directHeapState;
+        private readonly List<BindlessHeapDescriptor> _drawHeaps = [];
 
-        private bool HoldsDirectHeaps(DirectRecipe recipe, uint* words) =>
-            _directHeapState == (_directImageUses, _scheduler.CurrentTick, _presenter.HeapState) &&
-            HoldsDirectHeaps(recipe.Vertex, words) && (recipe.Pixel is not { } pixel || HoldsDirectHeaps(pixel, words));
-
-        private bool HoldsDirectHeaps(DirectRecipeStage stage, uint* words)
+        private ReadOnlySpan<BindlessHeapDescriptor> FindDrawHeaps(DirectRecipe recipe, uint* words)
         {
-            for (var index = 0; index < stage.Layout.HeapViewCount; index++)
-                if (!_directHeaps.Contains(stage.Source.HeapOf(index, words + stage.WordOffset))) return false;
+            _drawHeaps.Clear();
+            AddDrawHeaps(recipe.Vertex, words);
+            if (recipe.Pixel is { } pixel) AddDrawHeaps(pixel, words);
+            return CollectionsMarshal.AsSpan(_drawHeaps);
+        }
+
+        private void AddDrawHeaps(DirectRecipeStage stage, uint* words)
+        {
+            for (var index = 0; index < stage.Layout.HeapViewCount; index++) _drawHeaps.Add(stage.Source.HeapOf(index, words + stage.WordOffset));
+        }
+
+        private bool HoldsDirectHeaps(ReadOnlySpan<BindlessHeapDescriptor> heaps)
+        {
+            if (_directHeapState != (_directImageUses, _scheduler.CurrentTick, _presenter.HeapState)) return false;
+            foreach (ref readonly var heap in heaps)
+                if (!_directHeaps.Contains(heap)) return false;
             return true;
         }
 
         // Runs before the targets are acquired: a record that names one of them leaves its image ready to be read.
-        private void PrepareDirectHeap(DirectRecipe recipe, uint* words, bool opening)
+        private void PrepareDirectHeap(DirectRecipe recipe, ReadOnlySpan<BindlessHeapDescriptor> heaps, bool opening)
         {
             var state = (_directImageUses, _scheduler.CurrentTick, _presenter.HeapState);
             if (_directHeapState != state)
@@ -175,20 +223,14 @@ internal static unsafe partial class VulkanVideoPresenter
             _presenter.PrepareBindlessHeap(preparation);
             _directSlow = true;
             _directCommandValid = false;
-            WriteDirectHeaps(recipe.Vertex, words);
-            if (recipe.Pixel is { } pixel) WriteDirectHeaps(pixel, words);
-            if (!opening) ResetBindings();
-        }
-
-        private void WriteDirectHeaps(DirectRecipeStage stage, uint* words)
-        {
             Span<uint> scratch = stackalloc uint[(int)HeapView.DwordCount];
-            for (var index = 0; index < stage.Layout.HeapViewCount; index++)
+            foreach (ref readonly var heap in heaps)
             {
-                var heap = stage.Source.HeapOf(index, words + stage.WordOffset);
                 _presenter.WriteHeapViews([heap], scratch);
                 if (!_directHeaps.Contains(heap)) _directHeaps.Add(heap);
             }
+
+            if (!opening) ResetBindings();
         }
 
         private void CompleteDirectPublications(ulong address, ulong bytes)

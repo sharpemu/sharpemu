@@ -727,11 +727,15 @@ internal static unsafe partial class VulkanVideoPresenter
             return depthImage is not null && !ReferenceEquals(depthImage, written) && depthImage.Overlaps(data.Address, data.Size) ? null : written;
         }
 
+        // The buffer is bound anew for each draw, or lives as long as the buffer cache.
+        private static bool IsLasting(DescriptorBindingKind kind) => kind is DescriptorBindingKind.ShaderData or DescriptorBindingKind.DeviceAddressPageTable or
+            DescriptorBindingKind.FaultBuffer or DescriptorBindingKind.DeviceAddressFallback;
+
         private int DirectSetId(PipelineLayout layout, ReadOnlySpan<WriteDescriptorSet> writes, TextureResource[] textures, out bool imagesOnly)
         {
             imagesOnly = true;
             foreach (ref readonly var write in writes)
-                imagesOnly &= write.PBufferInfo == null || write.DstBinding % (uint)DescriptorBindingKind.Count == (uint)DescriptorBindingKind.ShaderData;
+                imagesOnly &= write.PBufferInfo == null || IsLasting((DescriptorBindingKind)(write.DstBinding % (uint)DescriptorBindingKind.Count));
             var digest = new DirectDigest(new DirectKey(layout.Handle, (ulong)writes.Length));
             var key = DescriptorWriter.DescriptorKey(writes, ref _descriptorKeyScratch);
             fixed (ulong* words = key) digest.Add((byte*)words, key.Length * sizeof(ulong));
@@ -756,7 +760,7 @@ internal static unsafe partial class VulkanVideoPresenter
             recipe.TargetNames = RenderRecorder.TargetNames(variant.Template, in recipe.Rendering);
             recipe.DynamicState = _lastDynamicState;
             recipe.Dynamic = DirectId(_directDynamicIds, recipe.DynamicState);
-            if (recipe.Mesh is not null || recipe.ReadsAddresses || recipe.Entry.UsesBindlessHeap || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
+            if (recipe.Mesh is not null || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
             else if ((recipe.SampledDepth & recipe.DepthWritten) != 0) recipe.Unstrandable = StrandHole.Depth;
             else if (recipe.Rendering.ColorSamples != 0) recipe.Unstrandable = StrandHole.Samples;
             else if (recipe.Entry.UsesPushDescriptors && recipe.VertexWrites != 0 && !recipe.VertexImagesOnly) recipe.Unstrandable = StrandHole.PushSet;
@@ -1143,9 +1147,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!TryBeginDirectData(recipe, in draw)) return -1;
             var opening = FindDirectTargets(recipe, draw.Variant);
             var tick = _scheduler.CurrentTick;
-            if (recipe.Entry.UsesBindlessHeap && (opening || !HoldsDirectHeaps(recipe, words)))
+            if (recipe.Entry.UsesBindlessHeap && FindDrawHeaps(recipe, words) is var heaps && (opening || !HoldsDirectHeaps(heaps)))
             {
-                PrepareDirectHeap(recipe, words, opening);
+                PrepareDirectHeap(recipe, heaps, opening);
                 // Filling an image of the heap ends the pass.
                 opening = opening || FindDirectTargets(recipe, draw.Variant);
             }

@@ -1531,19 +1531,24 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // After all of them, because two views can take one run by turns when the table is full.
-            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => ViewOfHeap(use.Heap) is { } view &&
-                view.Records >= use.View.Records && view with { Records = use.View.Records } == use.View);
+            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => HoldsHeapView(use.Heap, use.View));
         }
 
         // The submission that holds a segment reads the heap, maybe a later one than the join looked at it for.
         private void NoteSliceHeapUse(SliceRequests requests)
         {
-            foreach (var (heap, _) in requests.Heaps)
-            {
-                _heapLastBoundTick = _scheduler.CurrentTick;
-                ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
-            }
+            foreach (var (heap, _) in requests.Heaps) NoteHeapUse(heap);
         }
+
+        internal void NoteHeapUse(in BindlessHeapDescriptor heap)
+        {
+            _heapLastBoundTick = _scheduler.CurrentTick;
+            ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
+        }
+
+        // Whether the elements that an item recorded ahead of its turn names are still those of the heap. It can have grown since.
+        internal bool HoldsHeapView(in BindlessHeapDescriptor heap, HeapView recorded) =>
+            ViewOfHeap(heap) is { } view && view.Records >= recorded.Records && view with { Records = recorded.Records } == recorded;
 
         public void BindBindlessHeap(CommandBuffer command, PipelineBindPoint bindPoint, PipelineLayout layout)
         {

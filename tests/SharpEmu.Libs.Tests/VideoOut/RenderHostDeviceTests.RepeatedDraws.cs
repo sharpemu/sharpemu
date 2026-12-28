@@ -120,11 +120,13 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
 
         // From now on a buffer with these corners belongs to the draws, four floats for each. To be called before the first draw.
-        public void Fetch(params float[] corners)
+        public ulong Fetch(params float[] corners)
         {
             const uint format32x4Float = 77;
-            var descriptor = PipelineTestGuest.BufferDescriptor(Map(MemoryMarshal.Cast<float, uint>(corners).ToArray()), 16, (uint)corners.Length / 4, format32x4Float);
+            var address = Map(MemoryMarshal.Cast<float, uint>(corners).ToArray());
+            var descriptor = PipelineTestGuest.BufferDescriptor(address, 16, (uint)corners.Length / 4, format32x4Float);
             _provider.Fetch(Map([0, 0, 0, 0, .. descriptor]), descriptor);
+            return address;
         }
 
         // The draw gets the targets of another one, as when a title goes on with its next buffer.
@@ -185,7 +187,9 @@ public sealed unsafe partial class RenderHostDeviceTests
         public long Obtained => (long)typeof(GuestBufferCache).GetField("_obtainMemoClock", PresenterUnderTest.InstanceMembers)!.GetValue(Harness.Cache)!;
 
         // The draws recorded apart from their pass, as one strand and not in a slice behind other work, and then run in it. Returns the pieces of the strand.
-        public int RecordStrand(params int[] indices)
+        public int RecordStrand(params int[] indices) => RecordStrand(indices, static () => { }, indices.Length);
+
+        public int RecordStrand(int[] indices, Action beforeRun, int spliced)
         {
             Harness.Cache.RefreshSnapshot();
             var batch = new DirectBatch(small: true);
@@ -206,9 +210,11 @@ public sealed unsafe partial class RenderHostDeviceTests
             var strand = Assert.IsType<DirectStrand>(batch.Strands[0]);
             Assert.True(SpinWait.SpinUntil(() => strand.Record is not null, TimeSpan.FromSeconds(10)));
             var pieces = (int)strand.Record!.GetType().GetField("PieceCount", PresenterUnderTest.InstanceMembers)!.GetValue(strand.Record)!;
-            DirectDrawTally.Spliced.Take();
+            beforeRun();
+            _ = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TakeDirectReport();
             _commands.Run();
-            Assert.Equal(indices.Length, DirectDrawTally.Spliced.Take());
+            var report = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.TakeDirectReport();
+            Assert.True(report.Contains($" spliced={spliced} ", StringComparison.Ordinal), $"Expected {spliced} spliced draws,{report[report.IndexOf(" misses=", StringComparison.Ordinal)..]}");
             Presenter.InvokeMethod("ReleaseDirectStrands", batch);
             return pieces;
         }
@@ -293,7 +299,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     var resources = ResourceMaterializer.ApplyTo(plan, specialization);
                     var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(decoded, 0, (uint)user.Length, plan.Graph.ExcludedUserDataRegisters),
-                        false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), 0, usesObjectId: objectId);
+                        false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), 0, usesObjectId: objectId, tableBlock: heap);
                     var spirv = _descriptor is null ? SpirvFixedShaders.CreateFullscreenVertex(0) : CreateInputVertex();
                     if (stage == ShaderStage.Pixel)
                     {
@@ -310,7 +316,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                         UserDataCount = (uint)user.Length, WaveSize = 64, UsesDeviceAddresses = resources.Info.UsesDeviceAddresses,
                         DeviceAddressReadsBounded = plan.DeviceAddressReadsBounded, DeviceAddressReadsWindowed = plan.DeviceAddressReadsWindowed,
                         DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes,
-                        Images = heap ? [] : [.. resources.Info.Images.Select(static image => new ImageResourceInfo(Libs.Gpu.Rendering.ImageResourceClass.Sampled, image.Written))],
+                        Images = [.. resources.Info.Images.Select(static image =>
+                            new ImageResourceInfo(image.Written ? Libs.Gpu.Rendering.ImageResourceClass.Storage : Libs.Gpu.Rendering.ImageResourceClass.Sampled, image.Written))],
                         Buffers = [.. resources.Info.Buffers.Select(static buffer => new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent))],
                     });
                     _stages.Add((stage, targets), entry);
@@ -429,33 +436,44 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal(0xFF0000BFu, draws.Halves(target).Left);
     }
 
-    // A record of the image table begins to name the draw's own target. The record finds the image before the target is acquired, so the image stays an
-    // attachment for the pass and for the barrier of the next reader.
-    [Theory]
-    [InlineData(true, 1)]
-    [InlineData(false, 1)]
-    [InlineData(false, 5)]
-    public void ADrawKeepsATargetThatItsImageTableNames(bool general, int count)
+    // The image of the record that the first buffer names, from a table of images in the user data.
+    private static Gen5ShaderInstruction[] ExportTableRecord() => [BufferAccess(0, "BufferLoadDword", 4, vectorData: 7, vectorAddress: 20), ReadFirstLane(0, 106, 7),
+        Sop2(0, "SLshlB32", 106, Gen5Operand.Scalar(106), Operand(5)), ScalarBufferLoad(0, 0, destination: 16, count: 8, dynamicOffsetRegister: 106), Image(0, "ImageLoad", 16, dmask: 1),
+        MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0)];
+
+    private static uint[] TableUser(ulong table, ulong record) => [(uint)table, (uint)(table >> 32) | 32u << 16, 2, 0, (uint)record, (uint)(record >> 32), 4, 0];
+
+    // The record can be empty until the feedback of the first draw arrives.
+    private static void RecordUntilRed(RepeatedDraws draws, int draw, ColorTargetWords target)
     {
-        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
-        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || !vulkan.SupportsDynamicRendering) return;
-        using var draws = new RepeatedDraws(vulkan, true, BufferAccess(0, "BufferLoadDword", 4, vectorData: 7, vectorAddress: 20), ReadFirstLane(0, 106, 7),
-            Sop2(0, "SLshlB32", 106, Gen5Operand.Scalar(106), Operand(5)), ScalarBufferLoad(0, 0, destination: 16, count: 8, dynamicOffsetRegister: 106), Image(0, "ImageLoad", 16, dmask: 1),
-            MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
-        var record = draws.Map(0u);
-        var table = draws.Map(RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1));
-        var target = RegisterWords.Color(draws.Map(), Size, Size);
-        var draw = draws.Add(Banks(target), (uint)table, (uint)(table >> 32) | 32u << 16, 2, 0, (uint)record, (uint)(record >> 32), 4, 0);
         draws.Submit(() => draws.Record(draw));
-        // The record can be empty until the feedback of the first draw arrives.
         for (var attempt = 0; draws.Halves(target).Left != Red; attempt++)
         {
             Assert.True(attempt < 50);
             Thread.Sleep(25);
             draws.Submit(() => draws.Record(draw));
         }
+    }
 
-        int[] together = [.. Enumerable.Range(0, count).Select(_ => draws.Again(draw, (uint)table, (uint)(table >> 32) | 32u << 16, 2, 0, (uint)record, (uint)(record >> 32), 4, 0))];
+    // A record of the image table begins to name the draw's own target. The record finds the image before the target is acquired, so the image stays an
+    // attachment for the pass and for the barrier of the next reader.
+    [Theory]
+    [InlineData(true, 1, false)]
+    [InlineData(false, 1, false)]
+    [InlineData(false, 5, false)]
+    [InlineData(false, 8, true)]
+    public void ADrawKeepsATargetThatItsImageTableNames(bool general, int count, bool strand)
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || !vulkan.SupportsDynamicRendering || (strand && !vulkan.SupportsSecondaryScopes)) return;
+        using var draws = new RepeatedDraws(vulkan, true, ExportTableRecord());
+        var record = draws.Map(0u);
+        var table = draws.Map(RegisterWords.Texture(draws.Map(0x3F800000), GuestPixelFormat.Bits32Float, 1, 1));
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var draw = draws.Add(Banks(target), TableUser(table, record));
+        RecordUntilRed(draws, draw, target);
+
+        int[] together = [.. Enumerable.Range(0, count).Select(_ => draws.Again(draw, TableUser(table, record)))];
         draws.Write(table + 32, RegisterWords.Texture(target.BaseAddress, GuestPixelFormat.Bits8_8_8_8UNorm, Size, Size));
         draws.Presenter.Run(() => draws.Presenter.InvokeMethod("NoteHeapMemoryChanged"));
         var image = TargetImage(draws.Presenter, target);
@@ -463,13 +481,109 @@ public sealed unsafe partial class RenderHostDeviceTests
         var access = AccessFlags.None;
         draws.Submit(() =>
         {
-            if (count == 1) draws.Record(draw, general);
+            if (strand) Assert.Equal(1, draws.RecordStrand(together));
+            else if (count == 1) draws.Record(draw, general);
             else draws.RecordTogether(together[0], together[^1] + 1);
             access = image.Backing.State.Access;
         });
         Assert.NotNull(image.HeapChanged);
         Assert.Same(image, TargetImage(draws.Presenter, target));
         Assert.True((access & AccessFlags.ColorAttachmentWriteBit) != 0, $"access={access}");
+    }
+
+    // Draws of a strand read the records of their tables as they are when the strand runs.
+    [Fact]
+    public void AStrandReadsTheImageTablesOfItsDraws()
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || vulkan is not { SupportsDynamicRendering: true, SupportsSecondaryScopes: true }) return;
+        using var draws = new RepeatedDraws(vulkan, true, ExportTableRecord());
+        uint[] Texel(float value) => RegisterWords.Texture(draws.Map(BitConverter.SingleToUInt32Bits(value)), GuestPixelFormat.Bits32Float, 1, 1);
+        var (red, black) = (Texel(1), Texel(0));
+        var record = draws.Map(0u);
+        var (one, two) = (draws.Map(red), draws.Map(red));
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var (left, right) = (draws.Add(HalfBanks(target, right: false), TableUser(one, record)), draws.Add(HalfBanks(target, right: true), TableUser(two, record)));
+        RecordUntilRed(draws, left, target);
+        for (var attempt = 0; attempt < 2 || draws.Halves(target).Right != Red; attempt++)
+        {
+            Assert.True(attempt < 50);
+            Thread.Sleep(25);
+            draws.Submit(() => Array.ForEach([left, right], draw => draws.Record(draw)));
+        }
+
+        int[] order = [left, right, left, right, left, right, left, right];
+        foreach (var (first, second, seen) in new[] { (red, black, (Red, 0xFF000000u)), (black, red, (0xFF000000u, Red)), (red, red, (Red, Red)) })
+        {
+            draws.Write(one, first);
+            draws.Write(two, second);
+            draws.Presenter.Run(() => draws.Presenter.InvokeMethod("NoteHeapMemoryChanged"));
+            draws.Submit(() => Assert.Equal(1, draws.RecordStrand(order)));
+            Assert.Equal(seen, draws.Halves(target));
+        }
+    }
+
+    // One draw stores to an image and a later one reads it through its table. That takes a barrier, which a piece of a strand cannot hold.
+    [Fact]
+    public void AStrandDoesNotReadAnImageOfItsTablesThatItStoresTo()
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || vulkan is not { SupportsDynamicRendering: true, SupportsSecondaryScopes: true }) return;
+        var pixel = ExportTableRecord();
+        using var draws = new RepeatedDraws(vulkan, true, [.. pixel[..5], Image(0, "ImageStore", 8, dmask: 1), .. pixel[5..]]);
+        uint[] Texel(ulong address) => RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 1, 1);
+        var (stored, other) = (Texel(draws.Map(0u)), Texel(draws.Map(0u)));
+        var record = draws.Map(0u);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var store = draws.Add(HalfBanks(target, right: false), [.. TableUser(draws.Map(Texel(draws.Map(0x3F800000))), record), .. stored]);
+        var read = draws.Add(HalfBanks(target, right: true), [.. TableUser(draws.Map(stored), record), .. other]);
+        for (var attempt = 0; attempt < 2 || draws.Halves(target) != (Red, Red); attempt++)
+        {
+            Assert.True(attempt < 50);
+            Thread.Sleep(25);
+            draws.Submit(() => Array.ForEach([store, read], draw => draws.Record(draw)));
+        }
+
+        draws.Submit(() => Assert.Equal(1, draws.RecordStrand([store, store, store, store, read, read, read, read], static () => { }, spliced: 0)));
+        Assert.Equal((Red, Red), draws.Halves(target));
+    }
+
+    // Draws that read guest memory by its address find what was there when they run.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RepeatedDrawsReadGuestMemoryByAddress(bool strand)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || (strand && !_vulkan!.SupportsSecondaryScopes)) return;
+        using var draws = new RepeatedDraws(_vulkan!, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 20, 0), GlobalMemory(0, "GlobalLoadDword", 8, 20, 5, 5),
+            Vop2(0, "VAddF32", 4, Gen5Operand.Vector(5), Gen5Operand.Vector(4)), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
+        var black = RegisterWords.Texture(draws.Map(0u), GuestPixelFormat.Bits32Float, 1, 1);
+        var (one, two) = (draws.Map(0x3F800000), draws.Map(0u));
+        uint[] User(ulong address) => [.. black, (uint)address, (uint)(address >> 32)];
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var (left, right) = (draws.Add(HalfBanks(target, right: false), User(one)), draws.Add(HalfBanks(target, right: true), User(two)));
+        for (var pass = 0; pass < 3; pass++)
+        {
+            draws.Submit(() =>
+            {
+                draws.Record(left);
+                draws.Record(right);
+            });
+        }
+
+        Assert.Equal((Red, 0xFF000000), draws.Halves(target));
+        int[] order = [.. Enumerable.Range(0, 8).Select(index => index % 2 == 0 ? draws.Again(left, User(one)) : draws.Again(right, User(two)))];
+        foreach (var (first, second, seen) in new[] { (0u, 0x3F800000u, (0xFF000000u, Red)), (0x3F800000u, 0u, (Red, 0xFF000000u)) })
+        {
+            draws.Write(one, first);
+            draws.Write(two, second);
+            draws.Submit(() =>
+            {
+                if (strand) Assert.Equal(1, draws.RecordStrand(order));
+                else draws.RecordTogether(order[0], order[^1] + 1);
+            });
+            Assert.Equal(seen, draws.Halves(target));
+        }
     }
 
     // The count passes of a piece all run before its draws. It has only one: the slots of a second can come round to those of the first.
