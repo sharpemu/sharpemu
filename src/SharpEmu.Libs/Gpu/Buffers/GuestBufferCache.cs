@@ -1300,6 +1300,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 throw SubmissionScheduler.Fatal("The GPU-dirty image source has no device buffer.");
             }
 
+            if (!RepeatsImageSource(guestAddress, size, Environment.TickCount64))
+            {
+                return StageImageOverBuffers(guestAddress, size, notResident);
+            }
+
             owner = _registry.GetBuffer(FindBuffer(guestAddress, size));
         }
 
@@ -1311,24 +1316,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return (owner, owner.Offset(guestAddress));
         }
 
-        if (hasDirtyBufferSource && owner == null)
-        {
-            throw SubmissionScheduler.Fatal("Cannot find the device buffer that owns the GPU-dirty image source.");
-        }
-
-        var staging = _stageCapacity.Request(size);
-        if (!staging.TryMap(size, out var stageOffset, 16))
-        {
-            throw SubmissionScheduler.Fatal(
-                $"Cannot reserve image staging space: address=0x{guestAddress:X16} size=0x{size:X16} capacity=0x{staging.Size:X16} tick={_scheduler.CurrentTick}.");
-        }
-        if (!ReadImageSource(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size), notResident))
-        {
-            throw SubmissionScheduler.Fatal(
-                $"Could not read the mapped guest image backing: address=0x{guestAddress:X16} size=0x{size:X16} range_backed={_backing.IsBackedRange(guestAddress, size)} first_byte_backed={_backing.IsBackedRange(guestAddress, 1)} last_byte_backed={_backing.IsBackedRange(guestAddress + size - 1, 1)} tick={_scheduler.CurrentTick}.");
-        }
-
-        staging.Commit();
+        var (staging, stageOffset) = StageImageSource(guestAddress, size, notResident);
         hasDirtyBufferSource = _gpuModifiedRanges.Overlaps(guestAddress, size);
         owner = FindOwner(guestAddress, size);
         if (hasDirtyBufferSource && owner == null)
@@ -1352,6 +1340,79 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         return (owner, owner.Offset(guestAddress));
+    }
+
+    // The source of an image whose range no single buffer covers: guest memory, and over it the bytes of the buffers that
+    // hold parts of it, as a buffer merged over the whole image would have them. That buffer would stay, a second copy of
+    // the image in device memory, joined with every buffer it touches.
+    private (GpuBuffer Buffer, ulong Offset) StageImageOverBuffers(ulong guestAddress, ulong size, IReadOnlyList<GuestSpan>? notResident)
+    {
+        var parts = new List<(GpuBuffer Buffer, ulong Begin, ulong Size)>();
+        foreach (var (heldBegin, heldEnd) in HeldRanges(size, notResident))
+        {
+            var end = guestAddress + heldEnd;
+            for (var index = _registry.FindFirstOverlappingIndex(guestAddress + heldBegin);
+                 index < _registry.RegisteredCount && _registry.GetRegisteredAddress(index) < end; index++)
+            {
+                var buffer = _registry.GetBuffer(_registry.GetRegisteredIdentifier(index));
+                var begin = Math.Max(buffer.RangeBegin, guestAddress + heldBegin);
+                if (begin < buffer.RangeEnd) parts.Add((buffer, begin, Math.Min(buffer.RangeEnd, end) - begin));
+            }
+        }
+
+        // Before the staging of the image: these uploads take ring space of their own.
+        var covered = 0UL;
+        foreach (var (buffer, begin, bytes) in parts)
+        {
+            TouchBuffer(buffer);
+            _ = SynchronizeBuffer(buffer, begin, bytes, false, false);
+            covered += bytes;
+        }
+
+        var (staging, stageOffset) = StageImageSource(guestAddress, size, notResident, readsGuest: covered != size);
+        foreach (var (buffer, begin, bytes) in parts)
+        {
+            staging.CopyFrom(_scheduler.Current, buffer, buffer.Offset(begin), stageOffset + (begin - guestAddress), bytes);
+        }
+
+        return (staging, stageOffset);
+    }
+
+    private const int ImageSourceUsesBeforeBuffer = 3;
+    private readonly Dictionary<(ulong Address, ulong Size), (long Since, int Uses)> _imageSources = [];
+
+    // Whether the title keeps making the range an image over buffer bytes, as a transient heap does every frame. Staging
+    // would read its guest memory every time, so such a range gets its buffer.
+    internal bool RepeatsImageSource(ulong guestAddress, ulong size, long now)
+    {
+        if (!_imageSources.TryGetValue((guestAddress, size), out var source) || now - source.Since > 1000)
+        {
+            if (_imageSources.Count >= 1024) _imageSources.Clear();
+            source = (now, 0);
+        }
+
+        source.Uses++;
+        _imageSources[(guestAddress, size)] = source;
+        return source.Uses >= ImageSourceUsesBeforeBuffer;
+    }
+
+    private (GpuBuffer Buffer, ulong Offset) StageImageSource(ulong guestAddress, ulong size, IReadOnlyList<GuestSpan>? notResident,
+        bool readsGuest = true)
+    {
+        var staging = _stageCapacity.Request(size);
+        if (!staging.TryMap(size, out var stageOffset, 16))
+        {
+            throw SubmissionScheduler.Fatal(
+                $"Cannot reserve image staging space: address=0x{guestAddress:X16} size=0x{size:X16} capacity=0x{staging.Size:X16} tick={_scheduler.CurrentTick}.");
+        }
+        if (readsGuest && !ReadImageSource(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size), notResident))
+        {
+            throw SubmissionScheduler.Fatal(
+                $"Could not read the mapped guest image backing: address=0x{guestAddress:X16} size=0x{size:X16} range_backed={_backing.IsBackedRange(guestAddress, size)} first_byte_backed={_backing.IsBackedRange(guestAddress, 1)} last_byte_backed={_backing.IsBackedRange(guestAddress + size - 1, 1)} tick={_scheduler.CurrentTick}.");
+        }
+
+        staging.Commit();
+        return (staging, stageOffset);
     }
 
     private bool HeldRangesBacked(ulong guestAddress, ulong size, IReadOnlyList<GuestSpan>? notResident)

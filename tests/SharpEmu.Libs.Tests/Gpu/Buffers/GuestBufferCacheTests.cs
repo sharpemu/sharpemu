@@ -151,6 +151,61 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A buffer merged over the image would mirror it in device memory for good and join every buffer around it.
+    [Fact]
+    public void AnImageOverPartsOfBuffersNeedsNoBufferOfItsOwn()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        const ulong size = 0x40000;
+        var address = harness.MapBacked(size, ReadWrite);
+        var expected = Pattern((int)size, 5);
+        harness.Write(address, expected);
+        harness.Worker.Run(() =>
+        {
+            // Two neighbours whose GPU bytes form one range, and one the CPU writes after its upload.
+            var (first, firstOffset) = cache.ObtainBuffer(address, Page, isWritten: true);
+            first.Fill(firstOffset, Page, 0x11111111);
+            var (second, secondOffset) = cache.ObtainBuffer(address + Page, Page, isWritten: true);
+            Assert.NotSame(first, second);
+            second.Fill(secondOffset, Page, 0x22222222);
+            Assert.False(cache.ObtainBuffer(address + 0x20000, Page, isWritten: false, allowStream: false).Buffer.IsInBounds(address, 1));
+        });
+        Array.Fill(expected, (byte)0x11, 0, (int)Page);
+        Array.Fill(expected, (byte)0x22, (int)Page, (int)Page);
+        Array.Fill(expected, (byte)0x33, 0x20000, 16);
+        Assert.True(harness.Store.MarkCpuStore(address + 0x20000, 16));
+        harness.Write(address + 0x20000, expected[0x20000..0x20010]);
+
+        var registered = cache.TotalUsedMemory;
+        var source = harness.Worker.Run(() => cache.ObtainBufferForImage(address, size));
+        Assert.Equal(registered, cache.TotalUsedMemory);
+        Assert.Equal(expected, harness.ReadBack(source.Buffer, source.Offset, size));
+        // An image the two neighbours cover between them.
+        source = harness.Worker.Run(() => cache.ObtainBufferForImage(address, 2 * Page));
+        Assert.Equal(registered, cache.TotalUsedMemory);
+        Assert.Equal(expected[..(int)(2 * Page)], harness.ReadBack(source.Buffer, source.Offset, 2 * Page));
+        // The buffers still own what the GPU wrote.
+        Assert.True(cache.HasGpuDirtyBytes(address, 2 * Page));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeThatKeepsBecomingAnImageGetsItsBuffer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 0));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 400));
+        Assert.True(cache.RepeatsImageSource(0x10000, 0x40000, 800));
+        // Three uses spread over a load are not a pattern.
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 5000));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 9000));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 13000));
+    }
+
     [Fact]
     public void ImageUploadFailureIdentifiesAHoleBetweenBackedEndpoints()
     {
