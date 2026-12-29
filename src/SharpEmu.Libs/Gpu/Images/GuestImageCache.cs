@@ -161,6 +161,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             _scheduler.Finish();
         }
 
+        OpenAllReads();
+
         Dispose();
     }
 
@@ -1386,6 +1388,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         if (supersedesReadbacks)
         {
             _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+            CloseReads(image);
         }
 
         if (newest)

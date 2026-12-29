@@ -731,6 +731,8 @@ public sealed unsafe partial class CachedImage : IDisposable
 
     public void ClearGpuModified() => _gpuModified = false;
 
+    internal GuestImageCache.ReadGuard? ReadGuard { get; set; }
+
     private ulong _readbackUntilFrame;
 
     internal bool HasReadbackWindow { get; private set; }

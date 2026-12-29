@@ -128,6 +128,7 @@ public sealed partial class GuestImageCache
         }
 
         _scheduledReadbacks.Remove(imageIdentifier);
+        DropReads(image);
         // A color image that took over a depth holds its HTile record without describing it (MoveHtileRegistration).
         var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : image.MetadataRegistration?.DepthDescription.Range ?? default;
         // A depth made beside this image at the same address shares the record, which stays with the one bound last.
@@ -592,11 +593,12 @@ public sealed partial class GuestImageCache
         // Readbacks still to land keep the stored pages. An evicted image owns no pages, so they hear of the
         // store before the owner checks, and outside the image lock.
         _readbackLandings.NoteGuestStore(address, size);
+        var opened = OpenReadsForStore(address, size);
 
         // Skip the lock only when neither image pages, metadata nor recorded DCC keys can cover the write.
         if (!MayOwnPages(address, size) && !MayOverlapMetadata(address, size) && !MayHoldDccKeyFills(address, size))
         {
-            return false;
+            return opened;
         }
 
         using var held = _lock.Hold();
@@ -604,10 +606,10 @@ public sealed partial class GuestImageCache
         {
             // Metadata can occupy a page with no image data owner.
             InvalidateMetadataForCpuWrite(address, size);
-            return false;
+            return opened;
         }
 
-        return InvalidateAliases(address, size);
+        return InvalidateAliases(address, size) || opened;
     }
 
     internal bool IgnoresCpuWrites(ulong address, ulong size) =>

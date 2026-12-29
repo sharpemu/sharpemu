@@ -172,6 +172,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         set => _tracker.DefersGpuWriteProtection = value;
     }
 
+    internal IGpuQueueRelay Relay => _relay;
+
     public void ApplyPendingGpuProtections() => _tracker.ApplyPendingGpuProtections();
 
     public GpuBuffer GdsBuffer => _gds;

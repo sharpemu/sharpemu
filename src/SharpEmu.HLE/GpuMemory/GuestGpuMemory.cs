@@ -115,7 +115,7 @@ public sealed class GuestGpuMemory : IDisposable
         }
         else
         {
-            handled = buffers?.DownloadToCpu(address, faultSize) ?? false;
+            handled = (images?.LandForCpuRead(address, faultSize) ?? false) | (buffers?.DownloadToCpu(address, faultSize) ?? false);
         }
 
         if (!handled && kind == FaultKind.Write && TryRetryReleasedWrite(address, faultSize))
@@ -154,6 +154,8 @@ public sealed class GuestGpuMemory : IDisposable
         if (!fill && (Overlaps(destination, argument, size) || !Covers(argument, size) ||
             !GuestPermitsThroughout(argument, size, GuestPageProtection.Read) || Buffers?.MayHoldGpuData(argument, size) == true))
             return false;
+        // The copy reads past the read watches.
+        if (!fill) _ = Images?.LandForCpuRead(argument, size);
         if (!backing.TryResolveBackingAlias(destination, size, out _) ||
             (!fill && !backing.TryResolveBackingAlias(argument, size, out _))) return false;
 

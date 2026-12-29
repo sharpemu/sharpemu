@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -396,6 +397,152 @@ public sealed partial class GuestImageCacheTests
             harness.Worker.Run(() => harness.Images.RunGarbageCollector());
             return written;
         }
+    }
+
+    // The guest sees a label as soon as the GPU work in front of it is recorded. A read of an image that work wrote gets the new
+    // bytes, with the readback still to be queued and also with the readback window closed.
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    public void LinearReadback_AGuestReadBehindAGpuWriteWaitsForItsBytes(int earlierFrames)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        for (var frame = 0; frame < earlierFrames; frame++)
+        {
+            Write(0x2468ace0u);
+            harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            harness.Finish();
+            harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+        }
+
+        var image = Write(0x55aa55aau);
+        Assert.Equal(earlierFrames == 0, harness.Images.IsReadbackScheduled(image));
+        Assert.NotEqual(0x55aa55aau, harness.ReadUInt32(address));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address + 0x3000));
+
+        Assert.True(harness.ReadFault(address + 0x3000));
+
+        Assert.Equal(0x55aa55aau, harness.ReadUInt32(address));
+        Assert.Equal(0x55aa55aau, harness.ReadUInt32(address + 0x3000));
+        Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(address));
+        // The image is one the guest reads: its next write is read back without a wait.
+        Assert.True(harness.Images.IsReadbackScheduled(Write(0x66bb66bbu)));
+        harness.Shutdown();
+
+        ResourceSlotIdentifier Write(uint value)
+        {
+            var written = harness.Acquire(ref request);
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, value)));
+            return written;
+        }
+    }
+
+    // Guest threads that read while the GPU goes on writing: none sees bytes from before the last write it has heard of.
+    [Fact]
+    public void LinearReadback_GuestThreadsNeverReadBytesOlderThanTheWriteTheyWereToldOf()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        var (told, older, stop) = (0u, 0, false);
+        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        {
+            while (!Volatile.Read(ref stop))
+            {
+                var expected = Volatile.Read(ref told);
+                while (harness.Protection(address) == HostPageProtection.NoAccess) harness.ReadFault(address);
+                if (harness.ReadUInt32(address) < expected) Interlocked.Increment(ref older);
+            }
+        })).ToArray();
+
+        for (var frame = 1u; frame <= 200; frame++)
+        {
+            harness.Acquire(ref request);
+            Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, frame)));
+            Volatile.Write(ref told, frame);
+            if (frame % 3 == 0) harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+            if (frame % 5 == 0) harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+        }
+
+        Volatile.Write(ref stop, true);
+        Assert.True(Task.WaitAll(readers, TimeSpan.FromSeconds(30)));
+        Assert.Equal(0, older);
+        harness.Shutdown();
+    }
+
+    // A pyramid the GPU wrote as color and then samples as depth: the depth image that takes its place holds the bytes the guest waits for.
+    [Fact]
+    public void LinearReadback_AGuestReadWaitsForTheBytesOfAReplacedImage()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var color = LinearRequest(address, 0x100, Format.R32Sfloat, GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(64, 1, 1), 1, 4, 1);
+        var storage = AsStorage(color);
+        harness.Images.SetLinearReadback(true);
+        var image = harness.Acquire(ref storage);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, 0x100, 0x3f000000u)));
+
+        var depth = AsDepthTarget(color, Format.D32Sfloat);
+        Assert.NotEqual(image, harness.Find(ref depth));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
+        Assert.True(harness.ReadFault(address));
+
+        Assert.Equal(0x3f000000u, harness.ReadUInt32(address));
+        Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(address));
+        harness.Shutdown();
+    }
+
+    // Other data on the first page of an image: the guest gets to it without a wait, and the image's other pages stay closed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinearReadback_DataBesideAnImageIsReachedWithoutItsReadback(bool store)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var imageAddress = address + 0xc00;
+        var request = AsStorage(Color32(imageAddress, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, request.Description.Data.Size, 0x55aa55aau)));
+
+        Assert.True(store ? harness.WriteFault(address + 0x100) : harness.ReadFault(address + 0x100));
+
+        Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(address));
+        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address + 0x1000));
+        Assert.NotEqual(0x55aa55aau, harness.ReadUInt32(address + 0x1000));
+        Assert.True(harness.ReadFault(address + 0x1000));
+        Assert.Equal(0x55aa55aau, harness.ReadUInt32(address + 0x1000));
+        harness.Shutdown();
+    }
+
+    // The pages of an image that is gone are open again, also under a buffer that blocks the reads of the same page.
+    [Fact]
+    public void LinearReadback_AnUnmappedImageLeavesNoReadWatch()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        harness.Acquire(ref request);
+        harness.Gpu.Pages.AddWatch(address, 0x1000, blockReads: true);
+        Assert.Contains("read_watch=2", harness.Gpu.Pages.DescribeWatchers(address));
+
+        harness.Gpu.Unregister(address, 0x10000);
+
+        Assert.Contains("read_watch=1 write_watch=0", harness.Gpu.Pages.DescribeWatchers(address));
+        harness.Gpu.Pages.RemoveWatch(address, 0x1000, blockReads: true);
+        Assert.Contains("read_watch=0", harness.Gpu.Pages.DescribeWatchers(address + 0x3000));
+        harness.Shutdown();
     }
 
     // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a guest store lands beside it on

@@ -217,4 +217,26 @@ public sealed class LandingBatchTests(HeadlessVulkanFixture fixture) : IClassFix
         harness.Finish();
         Assert.Equal([0x3F000000u, 0x3F000000u], interrupted);
     });
+
+    // A label nothing holds back is stored once the pass in front of it is recorded. The guest that reads behind it waits for the bytes.
+    [Fact]
+    public void LinearDepthReadBehindALabelStoredAtOnceSeesTheGpuWrite() => Run((presenter, memory) =>
+    {
+        var harness = presenter.Harness;
+        var label = memory + 0x4000;
+        harness.Images.SetLinearReadback(true);
+        var request = ImageCacheTestSupport.AsStorage(ImageCacheTestSupport.Color32(memory, 2));
+        harness.Acquire(ref request);
+        presenter.Run(() =>
+        {
+            Assert.True(harness.Images.TryClearImageFromBuffer(memory, 8, 0x3F000000));
+            var host = (ICommandStreamHost)presenter.Instance;
+            Assert.False(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 7)));
+            Assert.True(host.Memory.TryWrite(label, BitConverter.GetBytes(7u)));
+        });
+        Assert.Equal(7u, BitConverter.ToUInt32(harness.ReadBacking(label, 4)));
+        Assert.NotEqual(0x3F000000u, BitConverter.ToUInt32(harness.ReadBacking(memory, 4)));
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Read, memory));
+        Assert.Equal([0x3F000000u, 0x3F000000u], MemoryMarshal.Cast<byte, uint>(harness.ReadBacking(memory, 8)).ToArray());
+    });
 }

@@ -383,6 +383,7 @@ public sealed partial class GuestImageCache
     private void InheritGpuWrite(CachedImage destination, CachedImage source, string by, bool supersedesReadbacks = true)
     {
         MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks, by: by);
+        if (!supersedesReadbacks) HandOverReads(source, destination);
         destination.GpuWriteTick = source.GpuWriteTick;
         if (source.RawWriteAfterGpuWrite)
         {
