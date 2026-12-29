@@ -7,7 +7,9 @@ using System.Reflection;
 using SharpEmu.GnmMode;
 using SharpEmu.GnmMode.Libraries.VideoOut;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.Libs.Tests.Kernel;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
 
@@ -105,5 +107,88 @@ public sealed class GnmVideoOutResolutionTests : IDisposable
         var bytes = new byte[0x30];
         Assert.True(_memory.TryRead(Status, bytes));
         Assert.Equal(marker, bytes);
+    }
+
+    [Fact]
+    public void BufferGroupsShareTheShadowForTheSameUnalignedScanout()
+    {
+        const ulong mib = 1UL << 20;
+        using var memory = new BackedKernelMemory();
+        KernelMemoryCompatExports.ConfigureTitleMemory(memory.Memory, new TitleMemoryBudget(64 * mib, 16 * mib, 0, 32 * mib));
+        var context = new CpuContext(memory.Memory, Generation.Gen4);
+        const ulong source = 0x2_0000_8000;
+        const uint width = 64, height = 64;
+        var addresses = memory.Output;
+        var attribute = addresses + 0x100;
+        Assert.True(context.TryWriteUInt64(addresses, source));
+        Assert.True(context.TryWriteUInt32(attribute, 0x80000000));
+        Assert.True(context.TryWriteUInt32(attribute + 12, width));
+        Assert.True(context.TryWriteUInt32(attribute + 16, height));
+        Assert.True(context.TryWriteUInt32(attribute + 20, width));
+        context[CpuRegister.Rdi] = (uint)_handle;
+        context[CpuRegister.Rdx] = addresses;
+        context[CpuRegister.Rcx] = 1;
+        context[CpuRegister.R8] = attribute;
+
+        try
+        {
+            Assert.Equal(0, GnmVideoOutExports.RegisterBuffers(context));
+            Assert.True(VideoOutExports.TryGetDisplayBufferInfo(_handle, 0, out var first));
+            Assert.NotEqual(source, first.Address);
+            Assert.Equal(0UL, first.Address & 0xFFFF);
+
+            context[CpuRegister.Rsi] = 2;
+            Assert.Equal(1, GnmVideoOutExports.RegisterBuffers(context));
+            Assert.True(VideoOutExports.TryGetDisplayBufferInfo(_handle, 2, out var second));
+            Assert.Equal(first.Address, second.Address);
+            Assert.True(GnmVideoOutExports.TryGetDisplayTarget(source, width, height, out _, out var target, out _));
+            Assert.Equal(first.Address, target);
+        }
+        finally
+        {
+            GnmVideoOutExports.ResetDisplayTargets();
+        }
+    }
+
+    [Fact]
+    public void DeviceCapabilityWritesAnEightByteHdrMask()
+    {
+        var query = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "kGVLc3htQE8");
+        Assert.True(_context.TryWriteUInt64(Status, ulong.MaxValue));
+        Assert.True(_context.TryWriteUInt64(Status + 8, ulong.MaxValue));
+        _context[CpuRegister.Rdi] = (uint)_handle;
+        _context[CpuRegister.Rsi] = Status;
+
+        Assert.Equal(0, query.Function(_context));
+        Assert.True(_context.TryReadUInt64(Status, out var capability));
+        Assert.Equal(HostVideoHost.IsHdrOutputSupported ? 0x80UL : 0, capability);
+        Assert.True(_context.TryReadUInt64(Status + 8, out var next));
+        Assert.Equal(ulong.MaxValue, next);
+    }
+
+    [Fact]
+    public void DefaultOutputModeUsesThePs4LayoutAndCanBeApplied()
+    {
+        var exports = GnmExportRegistry.CreateExports();
+        var initialize = Assert.Single(exports, export => export.Nid == "pjkDsgxli6c");
+        var configure = Assert.Single(exports, export => export.Nid == "N1bEoJ4SRw4");
+        _context[CpuRegister.Rdi] = Status;
+        _context[CpuRegister.Rsi] = 0x20;
+        Assert.Equal(0, initialize.Function(_context));
+        Span<byte> mode = stackalloc byte[0x20];
+        Assert.True(_memory.TryRead(Status, mode));
+        Assert.Equal(0x20u, BinaryPrimitives.ReadUInt32LittleEndian(mode));
+        Assert.False(mode[4..].ContainsAnyExcept((byte)0xFF));
+
+        _context[CpuRegister.Rdi] = (uint)_handle;
+        _context[CpuRegister.Rsi] = 0;
+        _context[CpuRegister.Rdx] = Status;
+        _context[CpuRegister.R8] = 0x20;
+        _context[CpuRegister.R9] = 0x10;
+        Assert.Equal(0, configure.Function(_context));
+
+        mode[6] = 0x20;
+        Assert.True(_memory.TryWrite(Status, mode));
+        Assert.Equal(unchecked((int)0x80290016), configure.Function(_context));
     }
 }

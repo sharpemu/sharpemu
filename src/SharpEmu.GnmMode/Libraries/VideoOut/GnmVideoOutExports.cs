@@ -16,10 +16,19 @@ public static class GnmVideoOutExports
 {
     private const ulong Gen4FlipStatusSize = 0x40;
     private const ulong SharedFlipStatusSize = 0x80;
+    private const int OutputModeSize = 0x20;
+    private const int InvalidValue = unchecked((int)0x80290001);
+    private const int InvalidAddress = unchecked((int)0x80290002);
+    private const int UnsupportedOutputMode = unchecked((int)0x80290016);
+    private const int UnavailableOutputMode = unchecked((int)0x80290019);
+    private const int InvalidOption = unchecked((int)0x8029001A);
+    private const byte ColorimetryBt2020Pq = 12;
+    private const byte Any = byte.MaxValue;
+    private const ulong CapabilityBt2020Pq = 0x80;
     private const ulong SyntheticAttributeAddress = 0x00007FFFFFF00000;
     private const ulong SyntheticBuffersAddress = SyntheticAttributeAddress + 0x1000;
     private const ulong SyntheticPointerAddress = SyntheticAttributeAddress + 0x2000;
-    private readonly record struct DisplayTarget(ulong Source, ulong Address, uint Width, uint Height);
+    private readonly record struct DisplayTarget(ulong Source, ulong Address, uint Width, uint Height, ulong BackingSize);
     private static readonly ConcurrentDictionary<ulong, DisplayTarget> _displayTargets = new();
     private static readonly Dictionary<(int Handle, int Index), ulong> _registeredSources = new();
     private static readonly object _registrationGate = new();
@@ -33,6 +42,65 @@ public static class GnmVideoOutExports
             Console.Error.WriteLine($"[GNMMODE][{(result == 0 ? "TIMING" : "WARN")}] sceVideoOutSetFlipRate handle={handle} " +
                 $"rate={rate} expected_hz={(rate is >= 0 and <= 2 ? 60 / (rate + 1) : 0)} result=0x{result:X8}.");
         return result;
+    }
+
+    public static int GetDeviceCapabilityInfo(CpuContext context)
+    {
+        var query = new CpuContext(context.Memory, context.TargetGeneration);
+        query[CpuRegister.Rdi] = context[CpuRegister.Rdi];
+        query[CpuRegister.Rsi] = 1; // default host output
+        var result = VideoOutExports.VideoOutIsOutputSupported(query);
+        if (result < 0)
+            return context.SetReturn(result);
+        var address = context[CpuRegister.Rsi];
+        return context.SetReturn(address != 0 &&
+            context.TryWriteUInt64(address, HostVideoHost.IsHdrOutputSupported ? CapabilityBt2020Pq : 0)
+            ? 0 : InvalidAddress);
+    }
+
+    public static int ModeSetAny(CpuContext context)
+    {
+        var address = context[CpuRegister.Rdi];
+        if ((uint)context[CpuRegister.Rsi] != OutputModeSize)
+            return context.SetReturn(InvalidValue);
+        Span<byte> mode = stackalloc byte[OutputModeSize];
+        mode.Fill(Any);
+        BinaryPrimitives.WriteUInt32LittleEndian(mode, OutputModeSize);
+        return context.SetReturn(address != 0 && context.Memory.TryWrite(address, mode) ? 0 : InvalidAddress);
+    }
+
+    public static int ConfigureOutputMode(CpuContext context)
+    {
+        if ((uint)context[CpuRegister.Rsi] != 0 || (uint)context[CpuRegister.R8] != OutputModeSize)
+            return context.SetReturn(InvalidValue);
+        if (context[CpuRegister.Rcx] != 0)
+            return context.SetReturn(InvalidOption);
+
+        var address = context[CpuRegister.Rdx];
+        Span<byte> mode = stackalloc byte[OutputModeSize];
+        if (address == 0 || !context.Memory.TryRead(address, mode))
+            return context.SetReturn(InvalidAddress);
+        if (BinaryPrimitives.ReadUInt32LittleEndian(mode) != OutputModeSize)
+            return context.SetReturn(InvalidValue);
+
+        var refreshRate = BinaryPrimitives.ReadUInt64LittleEndian(mode[8..]);
+        var resolution = BinaryPrimitives.ReadUInt64LittleEndian(mode[16..]);
+        // The common presenter selects SDR/PQ from the registered flip buffer's format.
+        if (mode[4] != Any || mode[5] != Any || mode[7] != Any ||
+            mode[6] is not (Any or ColorimetryBt2020Pq) || resolution != ulong.MaxValue ||
+            refreshRate is not (ulong.MaxValue or 3 or 13))
+        {
+            Console.Error.WriteLine($"[GNMMODE][WARN] Unsupported VideoOut output mode: encoding={mode[4]} range={mode[5]} " +
+                $"colorimetry={mode[6]} depth={mode[7]} refresh={refreshRate} resolution=0x{resolution:X}.");
+            return context.SetReturn(UnsupportedOutputMode);
+        }
+        if (mode[6] == ColorimetryBt2020Pq && !HostVideoHost.IsHdrOutputSupported)
+            return context.SetReturn(UnavailableOutputMode);
+
+        var query = new CpuContext(context.Memory, context.TargetGeneration);
+        query[CpuRegister.Rdi] = context[CpuRegister.Rdi];
+        query[CpuRegister.Rsi] = refreshRate == 13 ? 0xFUL : 1;
+        return context.SetReturn(VideoOutExports.VideoOutConfigureOutput(query));
     }
 
     internal static bool TryGetDisplayTarget(ulong address, uint pitch, uint allocatedHeight,
@@ -71,16 +139,22 @@ public static class GnmVideoOutExports
 
     public static int RegisterBuffers(CpuContext context)
     {
+        lock (_registrationGate)
+            return RegisterBuffersLocked(context);
+    }
+
+    private static int RegisterBuffersLocked(CpuContext context)
+    {
         var bufferCount = (int)context[CpuRegister.Rcx];
         var startIndex = (int)context[CpuRegister.Rsi];
         var handle = (int)context[CpuRegister.Rdi];
         var attributeAddress = context[CpuRegister.R8];
         var result = -1;
         uint ps4Width = 0, ps4Height = 0;
-        List<(int Index, ulong Source, ulong Destination)>? registeredTargets = null;
+        List<(int Index, DisplayTarget Target)>? registeredTargets = null;
 
         if (bufferCount is > 0 and <= 16 && startIndex >= 0 && startIndex + bufferCount <= 16 &&
-            UnwrapMemory(context.Memory) is PhysicalVirtualMemory vm &&
+            UnwrapMemory(context.Memory) is PhysicalVirtualMemory &&
             context.TryReadUInt32(attributeAddress, out var ps4Format) &&
             context.TryReadUInt32(attributeAddress + 4, out var ps4Tiling) && ps4Tiling == 0 &&
             context.TryReadUInt32(attributeAddress + 12, out ps4Width) &&
@@ -94,7 +168,7 @@ public static class GnmVideoOutExports
             if (footprint.Size != 0)
             {
                 var addresses = new byte[bufferCount * sizeof(ulong)];
-                registeredTargets = new List<(int, ulong, ulong)>();
+                registeredTargets = new List<(int, DisplayTarget)>(bufferCount);
                 for (var i = 0; i < bufferCount; i++)
                 {
                     if (!context.TryReadUInt64(context[CpuRegister.Rdx] + (ulong)i * 8, out var source))
@@ -104,7 +178,14 @@ public static class GnmVideoOutExports
                     {
                         // PS4's 32 KiB placement is valid for GNM but the common Vulkan
                         // display decoder requires a 64 KiB aligned render-target base.
-                        if (!TryAllocateTrackedShadow(context, (ulong)footprint.Size, out registered))
+                        // The same guest backing can be registered in several buffer groups.
+                        var pending = registeredTargets.Find(entry => entry.Target.Source == source).Target;
+                        if (pending.Address != 0)
+                            registered = pending.Address;
+                        else if (_displayTargets.TryGetValue(source, out var existing) && existing.Source == source &&
+                            existing.Width == ps4Width && existing.Height == ps4Height && existing.BackingSize >= footprint.Size)
+                            registered = existing.Address;
+                        else if (!TryAllocateTrackedShadow(context, footprint.Size, out registered))
                         {
                             Console.Error.WriteLine($"[GNMMODE][ERROR] Could not allocate a tracked VideoOut shadow for buffer 0x{source:X16}.");
                             return context.SetReturn(-1);
@@ -112,11 +193,11 @@ public static class GnmVideoOutExports
                         if (GnmDiagnostics.Log)
                             Console.Error.WriteLine($"[GNMMODE][INFO] VideoOut shadow buffer index={startIndex + i} source=0x{source:X16} aligned=0x{registered:X16}.");
                     }
-                    registeredTargets.Add((startIndex + i, source, registered));
+                    registeredTargets.Add((startIndex + i, new DisplayTarget(source, registered, ps4Width, ps4Height, footprint.Size)));
                     BinaryPrimitives.WriteUInt64LittleEndian(addresses.AsSpan(i * 8), registered);
                 }
 
-                if (registeredTargets.Count == bufferCount && registeredTargets.Any(target => target.Source != target.Destination))
+                if (registeredTargets.Count == bufferCount && registeredTargets.Any(entry => entry.Target.Source != entry.Target.Address))
                 {
                     var proxy = new CpuContext(new SyntheticBuffersMemory(context.Memory, addresses), context.TargetGeneration);
                     proxy[CpuRegister.Rdi] = context[CpuRegister.Rdi];
@@ -130,7 +211,7 @@ public static class GnmVideoOutExports
         }
 
         if (registeredTargets is null || registeredTargets.Count == 0 ||
-            registeredTargets.All(target => target.Source == target.Destination))
+            registeredTargets.All(entry => entry.Target.Source == entry.Target.Address))
             result = VideoOutExports.VideoOutRegisterBuffers(context);
         if (result < 0)
         {
@@ -139,22 +220,16 @@ public static class GnmVideoOutExports
 
         if (registeredTargets is not null && registeredTargets.Count == bufferCount)
         {
-            lock (_registrationGate)
+            for (var i = 0; i < bufferCount; i++)
+                if (_registeredSources.Remove((handle, startIndex + i), out var previous) && !_registeredSources.ContainsValue(previous) &&
+                    _displayTargets.TryRemove(previous, out var old) && old.Address != previous)
+                    _displayTargets.TryRemove(old.Address, out _);
+            foreach (var (index, target) in registeredTargets)
             {
-                for (var i = 0; i < bufferCount; i++)
-                    if (_registeredSources.Remove((handle, startIndex + i), out var previous))
-                    {
-                        if (_displayTargets.TryRemove(previous, out var old) && old.Address != previous)
-                            _displayTargets.TryRemove(old.Address, out _);
-                    }
-                foreach (var (index, source, destination) in registeredTargets)
-                {
-                    _registeredSources[(handle, index)] = source;
-                    var target = new DisplayTarget(source, destination, ps4Width, ps4Height);
-                    _displayTargets[source] = target;
-                    if (destination != source)
-                        _displayTargets[destination] = target;
-                }
+                _registeredSources[(handle, index)] = target.Source;
+                _displayTargets[target.Source] = target;
+                if (target.Address != target.Source)
+                    _displayTargets[target.Address] = target;
             }
             GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
         }
@@ -209,20 +284,13 @@ public static class GnmVideoOutExports
         var length = (size + 0x3FFFUL) & ~0x3FFFUL;
         var pointer = new SyntheticPointerMemory(context.Memory);
         var proxy = new CpuContext(pointer, context.TargetGeneration);
-        proxy[CpuRegister.Rdi] = length;
-        proxy[CpuRegister.Rsi] = 0x10000;
-        proxy[CpuRegister.Rdx] = 0;
-        proxy[CpuRegister.Rcx] = SyntheticPointerAddress;
         address = 0;
-        var allocated = KernelMemoryCompatExports.KernelAllocateMainDirectMemory(proxy);
-        if (allocated != 0)
+        if (!KernelMemoryCompatExports.TryAllocateHostDirectMemory(length, 0x10000, out var offset))
         {
-            Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct allocation failed: result=0x{allocated:X8} size=0x{length:X}.");
+            Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct allocation failed: the host direct memory reserve has no 0x{length:X} bytes left.");
             return false;
         }
 
-        var offset = pointer.Value;
-        pointer.Value = 0;
         proxy[CpuRegister.Rdi] = SyntheticPointerAddress;
         proxy[CpuRegister.Rsi] = length;
         proxy[CpuRegister.Rdx] = 0x33; // CPU and GPU read/write.
@@ -237,9 +305,7 @@ public static class GnmVideoOutExports
         }
 
         Console.Error.WriteLine($"[GNMMODE][ERROR] VideoOut direct mapping failed: result=0x{mapped:X8} offset=0x{offset:X} size=0x{length:X}.");
-        proxy[CpuRegister.Rdi] = offset;
-        proxy[CpuRegister.Rsi] = length;
-        _ = KernelMemoryCompatExports.KernelReleaseDirectMemory(proxy);
+        KernelMemoryCompatExports.ReleaseHostDirectMemory(offset, length);
         return false;
     }
 
