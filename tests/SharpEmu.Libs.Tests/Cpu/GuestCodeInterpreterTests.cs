@@ -66,7 +66,7 @@ public sealed unsafe class GuestCodeInterpreterTests
         ("xor same", All, static a => a.xor(ecx, ecx)),
         ("test", All, static a => a.test(cl, dl)),
         ("not", All, static a => a.not(r9)),
-        ("andn", All, static a => a.andn(rcx, rbx, rdx)),
+        ("andn", C | Z | S | O, static a => a.andn(rcx, rbx, rdx)),
         ("blsr", C | Z | S | O, static a => a.blsr(rcx, rbx)),
         ("blsi", C | Z | S | O, static a => a.blsi(ecx, ebx)),
         ("blsmsk", C | Z | S | O, static a => a.blsmsk(rcx, rbx)),
