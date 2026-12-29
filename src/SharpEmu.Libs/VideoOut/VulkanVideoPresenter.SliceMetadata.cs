@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -17,7 +18,7 @@ internal static partial class VulkanVideoPresenter
 
     private static string? PendingColorTargetDccClear(GuestImageCache cache, in ImageRequest request)
     {
-        var description = request.Description;
+        ref readonly var description = ref request.Description;
         if (description.Metadata.Kind != MetadataKind.Dcc || description.Metadata.Range.Size != 0) return null;
         var address = description.Metadata.Range.Address;
         var sliceSize = description.DccSliceSize;
@@ -207,12 +208,12 @@ internal static partial class VulkanVideoPresenter
                 if (requests.GpuWordCopies is { } copies)
                     foreach (var copy in copies)
                         if (Overlaps(range, copy)) return true;
-                foreach (var image in requests.Images)
+                foreach (ref readonly var image in CollectionsMarshal.AsSpan(requests.Images))
                 {
                     if (image.Request.Role is not (ImageRole.ColorTarget or ImageRole.StorageImage or ImageRole.DepthTarget))
                         continue;
-                    var requested = image.Request.Description;
-                    var cached = image.Expected.Description;
+                    ref readonly var requested = ref image.Request.Description;
+                    ref readonly var cached = ref image.Expected.Description;
                     if (Overlaps(range, requested.Data) || Overlaps(range, requested.Stencil) ||
                         Overlaps(range, cached.Data) || Overlaps(range, cached.Stencil))
                         return true;

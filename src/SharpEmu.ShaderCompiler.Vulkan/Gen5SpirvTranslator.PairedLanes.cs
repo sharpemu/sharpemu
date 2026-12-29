@@ -12,20 +12,51 @@ public static partial class Gen5SpirvTranslator
     // rendezvous counters. Ghost of Yotei 02.002 on an RTX 3080: one-wave kernels ran 23% and 34% faster emulated,
     // 512- and 1024-thread workgroups 17% and 80% slower. A one-group kernel that walks memory serially waits for each
     // access twice when paired (one host subgroup, both halves in turn): Ghost of Yotei's cs B5783DF9, one 64-thread
-    // group searching every triangle of a mesh, spends ~100 ms per frame. Unset (or =small) pairs only workgroups of
-    // more than one wave, =1 pairs every workgroup, =0 none.
-    public static bool PairsWave64Lanes(string? mode, ulong workgroupThreads) => mode switch
+    // group searching every triangle of a mesh, spends ~100 ms per frame. Unset (or =small) pairs workgroups of more than
+    // one wave and one-wave image kernels (ReadsMostlyImages), =1 pairs every workgroup, =0 none.
+    public static bool PairsWave64Lanes(string? mode, ulong workgroupThreads, Gen5ShaderProgram? program = null) => mode switch
     {
         "0" => false,
         "1" => true,
-        _ => workgroupThreads > 64,
+        _ => workgroupThreads > 64 || (program is not null && ReadsMostlyImages(program)),
     };
+
+    // An image kernel runs over a whole target and waits for its texels, not for arithmetic: paired, a host subgroup keeps
+    // twice the texels in flight and the halves exchange their masks without a workgroup barrier. A buffer access costs
+    // twice when paired, so a kernel with more than a few of them stays unpaired. Ghost of Yotei on an RTX 3080, every
+    // one-wave kernel timed both ways: 0.6-0.9 times the emulated time for the kernels chosen here (village 2 ms per frame,
+    // boss fight 1.7 ms), 1.1-1.6 times for the buffer kernels.
+    private static bool ReadsMostlyImages(Gen5ShaderProgram program)
+    {
+        const int maximumBufferAccesses = 18;
+        var images = false;
+        var bufferAccesses = 0;
+        foreach (var instruction in program.Instructions)
+        {
+            images |= instruction.Control is Gen5ImageControl;
+            if (instruction.Control is Gen5BufferMemoryControl or Gen5GlobalMemoryControl && ++bufferAccesses > maximumBufferAccesses)
+            {
+                return false;
+            }
+        }
+
+        return images;
+    }
 
     private sealed partial class CompilationContext
     {
         private const uint PairedHalfLaneCount = 32;
 
         private static readonly string? PairedWave64Mode = Environment.GetEnvironmentVariable("SHARPEMU_WAVE64_PAIRED");
+
+        // The image rule leaves out what the paired lowering runs differently: groups that end inside a wave, whose missing
+        // lanes meet no barrier and answer no lane read, and LDS in device memory.
+        private bool PairsLanes(ShaderCompileRequest request)
+        {
+            var threads = (ulong)_localSizeX * _localSizeY * _localSizeZ;
+            return PairsWave64Lanes(PairedWave64Mode, threads,
+                UsesLdsSpill || EmulatedWave64Lowering.GroupCanBePartial(this, threads) ? null : request.Program);
+        }
 
         private readonly bool _pairedLanes;
         private int _laneHalf;
@@ -452,32 +483,29 @@ public static partial class Gen5SpirvTranslator
 
             // The lanes of a guest wave complete their LDS accesses in order, so a lane may read what another lane
             // of its wave just wrote without a barrier. The invocations of a host subgroup are not in lockstep: as
-            // the emulated lowering does, separate writes from the next reads, reads from the next writes, and end
-            // every block that touched LDS with a barrier. A group of one wave waits for the whole group. LDS atomics are
-            // left unordered against the reads and writes around them, as in the emulated lowering.
-            private int _sharedMemoryPhase;
+            // the emulated lowering does, separate reads, writes and atomics from each other, and end every block that
+            // touched LDS with a barrier. A group of one wave waits for the whole group.
+            private SharedMemoryPhase _sharedMemoryPhase;
 
-            public void BeginBlock() => _sharedMemoryPhase = 0;
+            public void BeginBlock() => _sharedMemoryPhase = SharedMemoryPhase.None;
 
             public void BeforeInstruction(Gen5ShaderInstruction instruction)
             {
                 if (instruction.Opcode == "SBarrier")
                 {
-                    _sharedMemoryPhase = 0;
+                    _sharedMemoryPhase = SharedMemoryPhase.None;
                     return;
                 }
 
-                var phase = instruction.Control is not Gen5DataShareControl { Gds: false } ? 0
-                    : instruction.Opcode.StartsWith("DsRead", StringComparison.Ordinal) ? 1
-                    : instruction.Opcode.StartsWith("DsWrite", StringComparison.Ordinal) ? 2 : 0;
-                if (phase == 0) return;
-                if (_sharedMemoryPhase != 0 && _sharedMemoryPhase != phase) SharedMemoryBarrier();
+                var phase = SharedMemoryPhaseOf(instruction);
+                if (phase == SharedMemoryPhase.None) return;
+                if (_sharedMemoryPhase != SharedMemoryPhase.None && _sharedMemoryPhase != phase) SharedMemoryBarrier();
                 _sharedMemoryPhase = phase;
             }
 
             public void EndBlock()
             {
-                if (_sharedMemoryPhase != 0) SharedMemoryBarrier();
+                if (_sharedMemoryPhase != SharedMemoryPhase.None) SharedMemoryBarrier();
             }
 
             private void SharedMemoryBarrier()

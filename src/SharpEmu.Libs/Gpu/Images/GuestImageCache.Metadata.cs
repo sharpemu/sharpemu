@@ -581,6 +581,9 @@ public sealed partial class GuestImageCache
     private void NoteDccKeyFill(ulong address, ulong size) =>
         _dccKeyFills.Note(address, size, CachedImage.CurrentGpuWriteSequence);
 
+    // Whether a guest store there must reach MarkCpuWrite: it covers surface metadata or lies on a page of clear keys.
+    internal bool HoldsClearKeys(ulong address, ulong size) => MayOverlapMetadata(address, size) || MayHoldDccKeyFills(address, size);
+
     // Read without the lock.
     private bool MayHoldDccKeyFills(ulong address, ulong size) => _dccKeyFills.MayTouchPages(address, size);
 

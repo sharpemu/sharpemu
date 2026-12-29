@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Images;
 
 namespace SharpEmu.Libs.Gpu.Rendering;
 
@@ -38,4 +40,33 @@ internal sealed partial class RenderRecorder
     }
 
     internal void KeepDirectTargets(ResolvedDraw template) => KeepTargets(template, ref _directTargets);
+
+    // The targets a draw writes as its registers name them: its depth target with the shape of the pass, then its colors. Draws of equal names find the
+    // same images, whatever images those are.
+    internal static DirectKey[] TargetNames(ResolvedDraw template, in RenderingState rendering)
+    {
+        var state = DrawState.Create();
+        DrawState.CopyBound(ref state, in template.State);
+        RenderExecutor.DropUnwrittenColorTargets(template.Context, ref state, state.PixelActive ? state.Programs.PixelInput.Stage.Program : null);
+        var names = new DirectKey[state.ColorCount + 1];
+        var depth = new DirectDigest(new DirectKey((ulong)rendering.Width << 32 | rendering.Height, (ulong)rendering.Layers << 32 | rendering.Samples));
+        depth.Add((ulong)rendering.ColorSamples << 32 | rendering.SubstitutedColorSamples, (ulong)rendering.DepthFormat << 32 | (uint)rendering.StencilFormat);
+        if (state.DepthResolved) AddRequest(ref depth, state.Depth.Target.Target.Request);
+        names[0] = depth.Key;
+        for (var index = 0; index < state.ColorCount; index++)
+        {
+            var color = new DirectDigest(new DirectKey(state.Colors[index].Slot, (ulong)rendering.ColorAttachments[index].Format));
+            AddRequest(ref color, state.Colors[index].Resolution.Request);
+            names[index + 1] = color.Key;
+        }
+
+        return names;
+    }
+
+    private static unsafe void AddRequest(ref DirectDigest digest, in ImageRequest request)
+    {
+        digest.Add((ulong)request.Role, 0);
+        fixed (ImageDescription* description = &request.Description) digest.Add((byte*)description, sizeof(ImageDescription));
+        fixed (ImageViewDescription* view = &request.View) digest.Add((byte*)view, sizeof(ImageViewDescription));
+    }
 }

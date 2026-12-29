@@ -17,6 +17,7 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     private const uint RangeBytes = 32;
+    private const uint OutputBytes = 44;
     private static readonly uint[] Offsets = [0, 3, 24, 40, uint.MaxValue];
     private static readonly uint[] Selects =
     [
@@ -34,13 +35,17 @@ public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan)) return;
-        // XYZW, then X (a single selected component), then D16 XY (two halves in one register).
+        // XYZW, then X (a single selected component), D16 XY (two halves in one register), XYZ and XY.
         var program = Program(MoveScalar(0, 126, 1), MoveScalar(4, 127, 0), MoveVectorFromScalar(8, 0, 16),
             BufferAccess(16, "BufferLoadFormatXyzw", 8, dwords: 4, vectorData: 4, offsetEnabled: true),
             BufferAccess(24, "BufferLoadFormatX", 8, vectorData: 8, offsetEnabled: true),
             BufferAccess(32, "BufferLoadFormatD16Xy", 8, vectorData: 9, offsetEnabled: true),
             BufferAccess(40, "BufferStoreDwordx4", 12, dwords: 4, vectorData: 4),
-            BufferAccess(48, "BufferStoreDwordx2", 12, offset: 16, dwords: 2, vectorData: 8), EndProgram(56));
+            BufferAccess(48, "BufferStoreDwordx2", 12, offset: 16, dwords: 2, vectorData: 8),
+            BufferAccess(56, "BufferLoadFormatXyz", 8, dwords: 3, vectorData: 10, offsetEnabled: true),
+            BufferAccess(64, "BufferLoadFormatXy", 8, dwords: 2, vectorData: 13, offsetEnabled: true),
+            BufferAccess(72, "BufferStoreDwordx3", 12, offset: 24, dwords: 3, vectorData: 10),
+            BufferAccess(80, "BufferStoreDwordx2", 12, offset: 36, dwords: 2, vectorData: 13), EndProgram(88));
         using var harness = new ImageTestHarness(vulkan);
         var runtime = Compile(program, null);
         Assert.Equal(0, runtime.Request.Resources.Info.Buffers[0].FormatSlot);
@@ -123,7 +128,7 @@ public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture
     }
 
     private static Dictionary<DescriptorBindingKind, GpuBuffer[]> Buffers(LayoutComputeRunner runner, byte[] input) =>
-        new() { [DescriptorBindingKind.Buffers] = [runner.CreateBuffer(input), runner.CreateBuffer(24)] };
+        new() { [DescriptorBindingKind.Buffers] = [runner.CreateBuffer(input), runner.CreateBuffer(OutputBytes)] };
 
     private static byte[] Run(ImageTestHarness harness, LayoutComputeRunner runner, Dictionary<DescriptorBindingKind, GpuBuffer[]> buffers,
         uint word3, uint offset)
@@ -131,12 +136,12 @@ public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture
         var registers = new uint[256];
         registers[10] = RangeBytes;
         registers[11] = word3;
-        registers[14] = 24;
+        registers[14] = OutputBytes;
         registers[16] = offset;
         var output = buffers[DescriptorBindingKind.Buffers][1];
-        output.Write(0, new byte[24]);
-        uint[][] descriptors = [[0, 0, RangeBytes, word3], [0, 0, 24, 0]];
+        output.Write(0, new byte[OutputBytes]);
+        uint[][] descriptors = [[0, 0, RangeBytes, word3], [0, 0, OutputBytes, 0]];
         harness.Run(() => runner.Dispatch(registers, buffers, 1, bufferDescriptors: descriptors));
-        return runner.ReadBack(output, 0, 24);
+        return runner.ReadBack(output, 0, OutputBytes);
     }
 }

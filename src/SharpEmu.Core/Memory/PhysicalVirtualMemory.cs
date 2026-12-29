@@ -1180,6 +1180,12 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
 
     public bool IsBackedView(ulong address)
     {
+        // Every access fault asks this first; IsBackedRange explains the lock-free yes.
+        if (_backedSpace is { } backed && !_disposed && backed.IsBackedWithoutLock(address, 1))
+        {
+            return true;
+        }
+
         _gate.EnterReadLock();
         try
         {
@@ -1783,10 +1789,17 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
             return false;
         }
 
+        var access = ResolveProtection(protection);
+        // A range of backed views needs no other region. The owner's address locks keep its views and order this change
+        // with a mapping change, as the gate would.
+        if (_backedSpace is { } backed && !_disposed && backed.IsBackedWithoutLock(address, size))
+        {
+            return backed.SetTransientAccess(address, size, access);
+        }
+
         using (GpuMemoryAccessProfile.MeasureAddressSpaceProtectionWait()) _gate.EnterReadLock();
         try
         {
-            var access = ResolveProtection(protection);
             if (_backedSpace is not null && !_backedSpace.SetTransientAccess(address, size, access))
             {
                 return false;

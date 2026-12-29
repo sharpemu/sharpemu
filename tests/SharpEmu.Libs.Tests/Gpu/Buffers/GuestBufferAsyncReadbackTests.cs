@@ -111,6 +111,50 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
+    // Every slot a burst used keeps the staging of its largest copy, and the copies after it take only the first slots.
+    [Fact]
+    public void ABurstOfReadbacksGivesItsHostMemoryBack()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var readback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 4, 0x11223344);
+            var writer = harness.Scheduler.Flush();
+
+            void Read(int copies)
+            {
+                var tickets = new List<VulkanAsyncReadback.Ticket>();
+                for (var index = 0; index < copies; index++)
+                {
+                    Assert.True(readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], writer, out var ticket));
+                    tickets.Add(ticket!);
+                }
+
+                foreach (var ticket in tickets)
+                {
+                    var word = 0u;
+                    readback.Wait(ticket);
+                    readback.Complete(ticket, (_, bytes) => word = BitConverter.ToUInt32(bytes));
+                    Assert.Equal(0x11223344u, word);
+                }
+            }
+
+            var before = _vulkan.DeviceInfo.LiveAllocations;
+            Read(6);
+            Assert.Equal(before + 6, _vulkan.DeviceInfo.LiveAllocations);
+            readback.TrimIdleStaging(Environment.TickCount64);
+            Assert.Equal(before + 6, _vulkan.DeviceInfo.LiveAllocations);
+            readback.TrimIdleStaging(Environment.TickCount64 + VulkanAsyncReadback.StagingIdleMilliseconds);
+            Assert.Equal(before, _vulkan.DeviceInfo.LiveAllocations);
+            Read(2);
+        });
+        harness.Shutdown();
+    }
+
     // The driver can hold a submit for a while. The thread that begins a readback goes on, and the copy still sees what was written before it.
     [Fact]
     public void AReadbackDoesNotHoldItsThreadForTheSubmit()
@@ -236,6 +280,81 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
             Assert.All(bytes, value => Assert.Equal(7, value));
         });
         Detach(harness);
+        harness.Shutdown();
+    }
+
+    // Threads that fault on one window before the first download lands share it, whether they read or write.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void FaultsOnOneWindowShareItsDownload(bool isWrite)
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        var vulkan = _vulkan;
+        using var harness = new CacheHarness(vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, vulkan, eagerReadbacks: false);
+        const int faults = 4;
+        const ulong stride = 0x4000;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: true);
+            buffer.Fill(offset, 0x10000, 0x11223344);
+            harness.Scheduler.Finish();
+        });
+
+        var gate = vulkan.CreateTimelineSemaphore();
+        using var release = new ManualResetEventSlim();
+        try
+        {
+            // The first download cannot finish before every thread has asked.
+            var hold = new SemaphoreSubmitInfo
+            {
+                SType = StructureType.SemaphoreSubmitInfo, Semaphore = new(gate), Value = 1, StageMask = PipelineStageFlags2.AllCommandsBit,
+            };
+            var submit = new SubmitInfo2 { SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold };
+            Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
+            var before = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
+            var blocked = Task.Run(() => harness.Worker.Run(() => release.Wait()));
+            var threads = new Thread[faults];
+            var results = new bool[faults];
+            for (var index = 0; index < faults; index++)
+            {
+                var slot = index;
+                threads[index] = new Thread(() =>
+                {
+                    var target = address + (ulong)slot * stride;
+                    results[slot] = isWrite ? harness.Store.MarkCpuStore(target, 8) : harness.Cache.DownloadToCpu(target, 8);
+                });
+                threads[index].Start();
+            }
+
+            Thread.Sleep(200);
+            release.Set();
+            blocked.Wait();
+            Thread.Sleep(200);
+            var signal = new SemaphoreSignalInfo { SType = StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+            Assert.Equal(Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+            foreach (var thread in threads) thread.Join();
+
+            Assert.All(results, Assert.True);
+            Assert.Equal(1, Interlocked.Read(ref GuestBufferCache.ReadbacksStarted) - before);
+            for (var index = 0; index < faults; index++)
+            {
+                var target = address + (ulong)index * stride;
+                Assert.False(harness.Cache.HasGpuDirtyBytes(target, 8));
+                Assert.Equal(isWrite, harness.Cache.HasCpuDirtyPages(target, 8));
+                Assert.Equal(0x11223344u, BitConverter.ToUInt32(harness.Read(target, 4)));
+            }
+        }
+        finally
+        {
+            release.Set();
+            Detach(harness);
+            vulkan.DestroySemaphore(gate);
+        }
+
         harness.Shutdown();
     }
 

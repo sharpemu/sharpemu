@@ -307,8 +307,9 @@ internal sealed class DispatchChain
                 stage.CallRecordRanges?.Any(static range => range.Written) == true;
         }
 
-        // The heap holds images. Buffer writes that could reach counts still have descriptors.
-        _recordConservative |= program.Bindings is { UsesBindlessHeap: true };
+        // The heap holds sampled images and samplers only (BindlessHeap.ImageClasses): which images the program reads is
+        // unknown, but it writes none of them, and its buffers are in the snapshot below.
+        _recordReadsImages = program.Bindings is { UsesBindlessHeap: true };
 
         var buffers = resources.Buffers;
         for (var index = 0; index < program.Buffers.Length && index < buffers.Length; index++)

@@ -387,22 +387,29 @@ public sealed class DispatchChainTests : IDisposable
         DispatchWithHiddenAccesses(hidden, calleeFirst, wait);
     }
 
+    // The heap holds sampled images only: such a program reads images nobody can name, writes none of them, and its buffers
+    // are in the snapshot like any other program's. Behind a guest wait it takes a barrier for an image the other dispatch
+    // writes, which may be in the heap, and for shared buffers.
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public void BindlessImageAccessesKeepTheBarrierOfAGuestWaitOnly(bool heapFirst, bool wait)
+    [InlineData("nothing", false, 1)]
+    [InlineData("nothing", true, 1)]
+    [InlineData("an image", false, 2)]
+    [InlineData("an image", true, 2)]
+    [InlineData("a buffer", false, 2)]
+    [InlineData("a buffer", true, 2)]
+    public void AHeapReaderBehindAGuestWaitIsOrderedAgainstWhatItMayShare(string shared, bool heapFirst, int barriers)
     {
-        // The heap may read an image written by a previous dispatch, or write an image
-        // the next dispatch reads. Neither image is in the caller's explicit image list.
-        var caller = new ShaderProgramInfo
+        var heap = Stage(new ShaderProgramInfo
         {
-            Stage = ShaderStageKind.Compute,
-            Buffers = [Written],
-            Bindings = new BindingLayout { UsesBindlessHeap = true },
-        };
-        DispatchWithHiddenAccesses(Stage(caller, [BufferDescriptor(BufferB, 4, 16)]), heapFirst, wait);
+            Stage = ShaderStageKind.Compute, Buffers = [Written], Bindings = new BindingLayout { UsesBindlessHeap = true },
+        }, [BufferDescriptor(shared == "a buffer" ? BufferA : BufferB, 4, 16)]);
+        var a16 = BufferDescriptor(BufferA, 4, 16);
+        var other = shared == "an image" ? WithImage(Written, a16, written: true) : Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [a16]);
+        DispatchStage(1, heapFirst ? heap : other);
+        _executor.NoteGuestSync();
+        DispatchStage(2, heapFirst ? other : heap);
+
+        Assert.Equal(barriers, HazardBarriers);
     }
 
     private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst, bool wait)

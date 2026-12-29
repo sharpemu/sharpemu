@@ -181,6 +181,27 @@ public sealed class Gen5WaveLoweringTests
             instruction.Operands[1] == (uint)SpirvExecutionMode.MaximallyReconvergesKhr);
     }
 
+    // A one-wave image kernel is paired (32 invocations for 64 lanes), unless a group can end inside its wave: the lanes
+    // past the end would meet no barrier and answer no lane read.
+    [Theory]
+    [InlineData(ShaderCompileRequest.UnboundedThreadCount, 32u)]
+    [InlineData(41u, 64u)]
+    public void OneWaveImageKernelsArePairedWhenEveryGroupIsFull(uint limit, uint invocations)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            ReadLane(0, 20, 0, 33), Image(8, "ImageLoad", 8),
+            Vop2(16, "VAddU32", 2, Gen5Operand.Scalar(20), Gen5Operand.Vector(4)),
+            BufferAccess(20, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(28)));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = 64, ThreadCountX = limit,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var size = Assert.Single(Parse(shader.Spirv).Instructions, i => i.Op == SpirvOp.ExecutionMode &&
+            i.Operands[1] == (uint)SpirvExecutionMode.LocalSize);
+        Assert.Equal(invocations, size.Operands[2] * size.Operands[3] * size.Operands[4]);
+    }
+
     [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {
@@ -252,6 +273,65 @@ public sealed class Gen5WaveLoweringTests
 
         Assert.Equal(barriers, scopes.Count);
         Assert.All(scopes, scope => Assert.Equal(new[] { execution, 2u, 0x108u }, scope));
+    }
+
+    // A guest wave finishes an LDS atomic in all its lanes before its next LDS instruction, so the atomics stand apart from
+    // the reads and writes around them. The trace has one letter per run of accesses (R, W, A) and one per barrier (B).
+    // The letters of `accesses` are the guest instructions: '/' starts a new block and 'S' is S_BARRIER.
+    [Theory]
+    [InlineData("AAR", "ABRB")]
+    [InlineData("WAR", "WBABRB")]
+    [InlineData("RA", "RBAB")]
+    [InlineData("A/R", "ABRB")]
+    [InlineData("ASR", "ABRB")]
+    [InlineData("AAR", "ABRB", true)]
+    [InlineData("WAR", "WBABRB", true)]
+    [InlineData("A/R", "ABRB", true)]
+    public void SharedMemoryAtomicsAreAPhaseOfTheirOwn(string accesses, string expected, bool paired = false)
+    {
+        var instructions = new List<Gen5ShaderInstruction>();
+        var pc = 0u;
+        foreach (var access in accesses)
+        {
+            instructions.Add(access switch
+            {
+                'R' => DataShare(pc, "DsReadB32", false, [Gen5Operand.Vector(0)], [2u]),
+                'W' => DataShare(pc, "DsWriteB32", false, [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], []),
+                'A' => DataShare(pc, "DsMinU32", false, [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], []),
+                // Every instruction takes 8 bytes here: one word past the branch's own is the next one.
+                '/' => Branch(pc, "SBranch", 1),
+                _ => new Gen5ShaderInstruction(pc, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null),
+            });
+            pc += 8;
+        }
+
+        instructions.Add(EndProgram(pc));
+        var (plan, resources, layout) = Prepare(Program([.. instructions]));
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 64, LocalSizeX = paired ? 128u : 64u, HostComputeSubgroup32 = paired,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var pointerTypes = new HashSet<uint>();
+        var pointers = new HashSet<uint>();
+        var trace = new StringBuilder();
+        foreach (var (op, operands) in Parse(shader.Spirv).Instructions)
+        {
+            if (op == SpirvOp.TypePointer && operands[1] == (uint)SpirvStorageClass.Workgroup) pointerTypes.Add(operands[0]);
+            if (op == SpirvOp.AccessChain && pointerTypes.Contains(operands[0])) pointers.Add(operands[1]);
+            var letter = op switch
+            {
+                SpirvOp.ControlBarrier => 'B',
+                SpirvOp.AtomicUMin when pointers.Contains(operands[2]) => 'A',
+                SpirvOp.Load when pointers.Contains(operands[2]) => 'R',
+                SpirvOp.Store when pointers.Contains(operands[0]) => 'W',
+                _ => ' ',
+            };
+            if (letter != ' ' && (letter == 'B' || trace.Length == 0 || trace[^1] != letter)) trace.Append(letter);
+        }
+
+        Assert.Equal(expected, trace.ToString());
     }
 
     [Fact]

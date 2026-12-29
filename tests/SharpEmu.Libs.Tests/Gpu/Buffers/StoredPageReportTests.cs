@@ -158,14 +158,16 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         public void Expect(uint offset, uint value) => BinaryPrimitives.WriteUInt32LittleEndian(Expected.AsSpan((int)offset), value);
 
         // As a module does that the cache knows nothing of until the scan of its marks (BdaFaultProcessor).
-        public void StoreThroughDeviceAddress(uint offset, uint value) => Harness.Worker.Run(() =>
+        public void StoreThroughDeviceAddress(uint offset, uint value) => Harness.Worker.Run(() => StoreThroughDeviceAddressOnQueue(offset, value));
+
+        public void StoreThroughDeviceAddressOnQueue(uint offset, uint value)
         {
             var marks = Harness.Cache.FaultBuffer;
             var page = Address + offset >> GuestBufferCache.CachingPageBits;
             Harness.StoreUnnoticed(Harness.Cache.ObtainBuffer(Address, Bytes, isWritten: false).Buffer, offset, value);
-            marks.Fill((marks.Size - 128) / 2 + page / 32 * 4, 4, 1u << (int)(page % 32));
+            marks.Fill(GuestBufferCache.CachingPageCount / 8 + page / 32 * 4, 4, 1u << (int)(page % 32));
             Expect(offset, value);
-        });
+        }
 
         public void Pump(bool finish, bool scan = true) => Harness.Worker.Run(() =>
         {
@@ -380,7 +382,7 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         {
             var marks = cache.FaultBuffer;
             var elsewhere = heap.Address + (4ul << 30) >> GuestBufferCache.CachingPageBits;
-            marks.Fill((marks.Size - 128) / 2 + elsewhere / 32 * 4, 0x900, uint.MaxValue);
+            marks.Fill(GuestBufferCache.CachingPageCount / 8 + elsewhere / 32 * 4, 0x900, uint.MaxValue);
             cache.NoteDeviceAddressWriter();
             cache.ProcessPendingFaultBuffer();
             var full = scheduler.CurrentTick;
@@ -441,6 +443,71 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         }
 
         Assert.True(cache.TrySynchronizeCpuRead(heap.Address + 0x3000, 4, source));
+        Assert.Equal(4u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
+    }
+
+    // Threads of the guest that fault on one window share a copy, which is as old as the first fault. One that faults behind a store that has run since
+    // can know of it, though no scan has told of it: it gets a copy of its own.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void AFaultTakesNoSharedCopyFromBeforeAStoreThatHasRun(bool isWrite)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        var vulkan = fixture.Vulkan;
+        using var heap = new Heap(vulkan);
+        var cache = heap.Harness.Cache;
+        cache.EagerReadbacksEnabled = false;
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        foreach (var offset in new[] { 0x3000u, 0x5000u })
+        {
+            // They have one word of marks.
+            heap.StoreThroughDeviceAddress(offset, 3);
+            heap.Pump(finish: true);
+            heap.Pump(finish: true);
+        }
+
+        Assert.True(heap.IsCards(0x3000) && heap.IsCards(0x5000));
+
+        // The first copy is through only once the queue is at the store, so that it cannot land in front of it.
+        var gate = vulkan.CreateTimelineSemaphore();
+        var hold = new Silk.NET.Vulkan.SemaphoreSubmitInfo { SType = Silk.NET.Vulkan.StructureType.SemaphoreSubmitInfo, Semaphore = new(gate), Value = 1, StageMask = Silk.NET.Vulkan.PipelineStageFlags2.AllCommandsBit };
+        var submit = new Silk.NET.Vulkan.SubmitInfo2 { SType = Silk.NET.Vulkan.StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold };
+        Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
+        using ManualResetEventSlim begin = new(), stored = new(), land = new();
+        var begun = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
+        bool first = false, second = false;
+        // The queue takes the first fault, then the store, and lands the copy of the first fault only behind the second one.
+        var front = Task.Run(() => heap.Harness.Worker.Run(() => begin.Wait()));
+        Thread.Sleep(100);
+        var reader = new Thread(() => first = cache.DownloadToCpu(heap.Address + 0x5000, 4));
+        reader.Start();
+        Thread.Sleep(100);
+        var behind = Task.Run(() => heap.Harness.Worker.Run(() =>
+        {
+            var signal = new Silk.NET.Vulkan.SemaphoreSignalInfo { SType = Silk.NET.Vulkan.StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+            Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+            Thread.Sleep(100);
+            heap.StoreThroughDeviceAddressOnQueue(0x3000, 4);
+            heap.Harness.Scheduler.Finish();
+            stored.Set();
+            land.Wait();
+        }));
+        Thread.Sleep(100);
+        begin.Set();
+        stored.Wait();
+        Assert.Equal(begun + 1, Interlocked.Read(ref GuestBufferCache.ReadbacksStarted));
+        var other = new Thread(() => second = isWrite ? heap.Harness.Store.MarkCpuStore(heap.Address + 0x3000, 4) : cache.DownloadToCpu(heap.Address + 0x3000, 4));
+        other.Start();
+        Thread.Sleep(100);
+        land.Set();
+        Task.WaitAll(front, behind);
+        reader.Join();
+        other.Join();
+        vulkan.DestroySemaphore(gate);
+
+        Assert.True(first && second);
         Assert.Equal(4u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
     }
 

@@ -877,8 +877,7 @@ public static partial class AgcExports
 
         var payloadDwords = Math.Max(((uint)marker.Length + 4) / 4, 1);
         var packetDwords = payloadDwords + 1;
-        // A marker from a thread other than the buffer's writer is skipped (null pointer): it must not reserve space inside
-        // that writer's unpublished inline packet.
+        // An unknown or foreign writer may still be filling a packet at the cursor.
         if (!TryAllocateCommandDwords(ctx, commandBufferAddress, packetDwords, out var commandAddress, isMarker: true) ||
             !TryWriteUInt32(ctx, commandAddress, Pm4(packetDwords, ItNop, RPushMarker)))
         {

@@ -1090,6 +1090,7 @@ public sealed unsafe partial class GuestImageCache
         VulkanSynchronization.PipelineBarrier(_device.Vk,new CommandBuffer(_scheduler.Current.Handle), PipelineStageFlags.AllCommandsBit, PipelineStageFlags.HostBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.Download);
         var backing = _backing;
         var landingDecided = LandingDecidedForTest;
+        var (guard, write) = (NoteReadsQueued(image), image.GpuWriteSequence);
         _scheduler.QueuePriorityCompletionAction(() =>
         {
             download.Invalidate(offset, range.Size);
@@ -1102,6 +1103,7 @@ public sealed unsafe partial class GuestImageCache
             // A clean resolve page checks host writes even when the buffer has no GPU write history.
             _bufferCache.HostWrites.Note(range.Address, range.Size);
             _bufferCache.NoteImageBytesLanded(range.Address, range.Size);
+            if (guard is not null) NoteReadsLanded(guard, write);
             if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-published", range.Address, range.Size, "completion-callback=true");
         });
         // Completion actions wait for the priority readback before freeing spill buffers.

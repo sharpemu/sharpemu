@@ -128,15 +128,19 @@ public sealed partial class GuestImageCache
         }
 
         _scheduledReadbacks.Remove(imageIdentifier);
-        if (image.Description.HasMetadata &&
-            _surfaceMetadata.TryGetValue(image.Description.Metadata.Range.Address, out var registeredMetadata) &&
-            ReferenceEquals(registeredMetadata, image.MetadataRegistration))
+        DropReads(image);
+        // A color image that took over a depth holds its HTile record without describing it (MoveHtileRegistration).
+        var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : image.MetadataRegistration?.DepthDescription.Range ?? default;
+        // A depth made beside this image at the same address shares the record, which stays with the one bound last.
+        if (_surfaceMetadata.TryGetValue(metadata.Address, out var registeredMetadata) &&
+            ReferenceEquals(registeredMetadata, image.MetadataRegistration) &&
+            !(registeredMetadata.StaleImage != imageIdentifier && _slots.TryGet(registeredMetadata.StaleImage) is { Registered: true } heir &&
+                ReferenceEquals(heir.MetadataRegistration, registeredMetadata)))
         {
-            RecordMetadataEvent("remove-image-metadata", image.Description.Metadata.Range.Address,
-                image.Description.Metadata.Range.Size);
-            _surfaceMetadata.Remove(image.Description.Metadata.Range.Address);
-            NoteMetadataChange(image.Description.Metadata.Range.Address);
-            RefreshHtileRanges(image.Description.Metadata.Range.Address);
+            RecordMetadataEvent("remove-image-metadata", metadata.Address, metadata.Size);
+            _surfaceMetadata.Remove(metadata.Address);
+            NoteMetadataChange(metadata.Address);
+            RefreshHtileRanges(metadata.Address);
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its
@@ -186,7 +190,7 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier)
+    private void ReleaseImage(ResourceSlotIdentifier imageIdentifier, bool discardBacking = false)
     {
         var image = _slots[imageIdentifier];
         TraceVolumeState("release", image, ImageRequest.Refresh(image.Description, ImageRole.Texture));
@@ -196,7 +200,7 @@ public sealed partial class GuestImageCache
             image.ClearGpuModified();
         }
 
-        DeleteImage(imageIdentifier);
+        DeleteImage(imageIdentifier, discardBacking);
     }
 
     private void ParkOrReleaseImage(ResourceSlotIdentifier imageIdentifier)
@@ -214,6 +218,7 @@ public sealed partial class GuestImageCache
         image.Parked = true;
         BumpStateEpoch();
         image.ParkedTick = _collectionTick;
+        image.ParkedAtMilliseconds = Environment.TickCount64;
         _parked.Add(imageIdentifier);
     }
 
@@ -249,7 +254,14 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    private void ExpireParkedImages(ulong tick)
+    internal void ExpireParkedImagesForTest(ulong tick, long now, bool nearBudget)
+    {
+        using var held = _lock.Hold();
+        _nearBudget = nearBudget;
+        ExpireParkedImages(tick, now);
+    }
+
+    private void ExpireParkedImages(ulong tick, long now)
     {
         for (var index = _parked.Count - 1; index >= 0; index--)
         {
@@ -261,7 +273,9 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (tick - Math.Min(tick, image.ParkedTick) <= ParkedFramesBeforeRemoval && _parked.Count <= ParkedImageLimit)
+            var expired = tick - Math.Min(tick, image.ParkedTick) > ParkedFramesBeforeRemoval ||
+                (_nearBudget && now - image.ParkedAtMilliseconds >= ParkedMillisecondsNearBudget);
+            if (!expired && _parked.Count <= ParkedImageLimit)
             {
                 continue;
             }
@@ -269,7 +283,7 @@ public sealed partial class GuestImageCache
             _parked.RemoveAt(index);
             Interlocked.Increment(ref _parkExpiries);
             image.Parked = false;
-            ReleaseImage(imageIdentifier);
+            ReleaseImage(imageIdentifier, discardBacking: _nearBudget);
         }
     }
 
@@ -288,6 +302,11 @@ public sealed partial class GuestImageCache
         image.TouchResidency();
         if (image.Registered)
         {
+            if (image.MovedOutIdle && _systemMemoryImages.Add(image.RegistrationSlot))
+            {
+                _nextMigrationTick = 0;
+            }
+
             // The first use in a frame keeps the frame of the use before it: an image used in each of the two frames before
             // the current one is a recurring alias (UsedThisFrameForOverlap).
             var lastUse = _recencyQueue.GetLastUseTick(image.RecencyEntryIndex);
@@ -471,6 +490,8 @@ public sealed partial class GuestImageCache
 
     private const ulong CpuReadbackFrames = 1;
     private const ulong SmallReadbackBytes = 256;
+    // Longer than the pause of a bank in a ring of per-frame banks, which writes on.
+    private const ulong ReadbackRestartFrames = 3;
 
     // A thread of the guest reads a linear image as it lies. Of the tiled ones it reads the few texels of a result, such as the light of a captured sky.
     private static bool MayReadOnCpu(CachedImage image)
@@ -487,10 +508,14 @@ public sealed partial class GuestImageCache
             return;
         }
 
-        if (cpuWritten || !image.HasReadbackWindow)
+        // An image the GPU takes up again after a pause starts over like a new one: the guest must not read the bytes
+        // from before the pause.
+        if (cpuWritten || !image.HasReadbackWindow || _collectionTick - image.LastLinearWriteFrame > ReadbackRestartFrames)
         {
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
+
+        image.LastLinearWriteFrame = _collectionTick;
 
         if (image.Description.IsTiled || image.Description.Data.Size <= SmallReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {
@@ -568,11 +593,12 @@ public sealed partial class GuestImageCache
         // Readbacks still to land keep the stored pages. An evicted image owns no pages, so they hear of the
         // store before the owner checks, and outside the image lock.
         _readbackLandings.NoteGuestStore(address, size);
+        var opened = OpenReadsForStore(address, size);
 
         // Skip the lock only when neither image pages, metadata nor recorded DCC keys can cover the write.
         if (!MayOwnPages(address, size) && !MayOverlapMetadata(address, size) && !MayHoldDccKeyFills(address, size))
         {
-            return false;
+            return opened;
         }
 
         using var held = _lock.Hold();
@@ -580,10 +606,10 @@ public sealed partial class GuestImageCache
         {
             // Metadata can occupy a page with no image data owner.
             InvalidateMetadataForCpuWrite(address, size);
-            return false;
+            return opened;
         }
 
-        return InvalidateAliases(address, size);
+        return InvalidateAliases(address, size) || opened;
     }
 
     internal bool IgnoresCpuWrites(ulong address, ulong size) =>
@@ -623,6 +649,43 @@ public sealed partial class GuestImageCache
         InvalidateAliases(address, size);
     }
 
+    // A stream store the GPU thread is about to write into guest memory itself, past the write watches. No image in use holds
+    // its bytes (QueryRegion), but as with any guest store the readbacks still to land keep them, one landing now finishes
+    // first, and an image parked over them reads them again when it is next used.
+    public void NoteStoreIntoBacking(ulong address, ulong size)
+    {
+        _readbackLandings.NoteGuestStore(address, size);
+        if (!MayOwnPages(address, size))
+        {
+            return;
+        }
+
+        using var held = _lock.Hold();
+        if (_parked.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+        {
+            if (_slots.TryGet(imageIdentifier) is { Parked: true } image && image.WatchedOverlaps(address, size))
+            {
+                InvalidateWrittenBytes(imageIdentifier, image, address, size);
+            }
+        }
+    }
+
+    private void InvalidateWrittenBytes(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size)
+    {
+        if (TryInvalidateLayers(image, address, size))
+        {
+            return;
+        }
+
+        image.InvalidateCpuWrite(address, size);
+        UnwatchImage(imageIdentifier);
+    }
+
     // A byte overlap makes an image definitely dirty; a page-only overlap unwatches an edge page
     // or makes the image maybe dirty. Returns whether any image shares a page with the range.
     private bool InvalidateAliases(ulong address, ulong size)
@@ -651,13 +714,7 @@ public sealed partial class GuestImageCache
             covered = true;
             if (owner.WatchedOverlaps(address, size))
             {
-                if (TryInvalidateLayers(owner, address, size))
-                {
-                    continue;
-                }
-
-                owner.InvalidateCpuWrite(address, size);
-                UnwatchImage(imageIdentifier);
+                InvalidateWrittenBytes(imageIdentifier, owner, address, size);
                 continue;
             }
 

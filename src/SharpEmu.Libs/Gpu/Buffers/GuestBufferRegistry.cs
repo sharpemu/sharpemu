@@ -147,7 +147,7 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
             _pageOwners[block] ??= new Entry?[OwnersPerBlock];
         var node = entry.RecencyNode ?? new LinkedListNode<Entry>(entry);
         _registered.Add(entry.Address, entry);
-        RegistrationSerial++;
+        _changedAddresses[RegistrationSerial++ % _changedAddresses.Length] = entry.Address;
         BumpRegionStamps(entry.Address, entry.Size);
         for (var page = firstPage; page < endPage; page++) SetPageOwner(page, entry);
         entry.LastUseTick = tick;
@@ -173,7 +173,7 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
 
         for (var page = firstPage; page < endPage; page++) SetPageOwner(page, null);
         _registered.Remove(entry.Address);
-        RegistrationSerial++;
+        _changedAddresses[RegistrationSerial++ % _changedAddresses.Length] = entry.Address;
         BumpRegionStamps(entry.Address, entry.Size);
         _recency.Remove(entry.RecencyNode!);
         RegisteredBytes -= entry.Size;
@@ -215,6 +215,17 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         if (size == 0 || address >= _addressSpaceSize || size > _addressSpaceSize - address) return false;
         var position = FindFirstOverlappingIndex(address);
         return position < _registered.Count && _registered.Keys[position] < address + size;
+    }
+
+    private readonly ulong[] _changedAddresses = new ulong[32];
+
+    // The addresses at which owners were registered or retired since the serial, or false when they are no longer known.
+    public bool TryGetChangesSince(long serial, List<ulong> addresses)
+    {
+        addresses.Clear();
+        if (serial < 0 || RegistrationSerial - serial > _changedAddresses.Length) return false;
+        for (; serial < RegistrationSerial; serial++) addresses.Add(_changedAddresses[serial % _changedAddresses.Length]);
+        return true;
     }
 
     public ulong GetRegisteredAddress(int index) => _registered.Keys[index];

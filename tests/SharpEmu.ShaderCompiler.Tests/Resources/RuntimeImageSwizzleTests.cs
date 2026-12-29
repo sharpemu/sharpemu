@@ -83,8 +83,26 @@ public sealed class RuntimeImageSwizzleTests
         var shaderData = new uint[layout.ShaderDataDwordCount];
         RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, [Storage(written: true), Storage(written: true)],
             [[0x1000, format << 20, 0, (9u << 28) | 0x9F5, 0, 0, 0, 0], new uint[8]]);
-        var expected = RuntimeImageSwizzle.StoreChannelMap(0x9F5) | (halfFloat ? RuntimeImageSwizzle.HalfFloatStoreBit : 0);
+        // Only the channels the format has are mapped (16_FLOAT has one, 16_16_FLOAT two): a store's others are dropped.
+        Assert.True(Gfx10UnifiedFormat.TryDecode(format, out var dataFormat, out _));
+        var channels = (int)Gfx10UnifiedFormat.ComponentCount(dataFormat);
+        var expected = (RuntimeImageSwizzle.StoreChannelMap(0x9F5) & ((1u << (channels * 3)) - 1)) | (halfFloat ? RuntimeImageSwizzle.HalfFloatStoreBit : 0);
         Assert.Equal(expected, shaderData[layout.StorageImageSwizzlesDword]);
+    }
+
+    // An image that stores its own channels in order has a zero map, which a store takes without picking channels.
+    [Theory]
+    [InlineData(1u, 0x204u)]
+    [InlineData(13u, 0x004u)]
+    [InlineData(29u, 0x02Cu)]
+    [InlineData(56u, 0xFACu)]
+    public void AnImageStoredInItsOwnOrderHasAZeroMap(uint format, uint select)
+    {
+        var layout = new BindingLayout { MemoryOffsetDword = 2, StorageImageSwizzleCount = 1 };
+        var shaderData = new uint[layout.ShaderDataDwordCount];
+        RuntimeImageSwizzle.WriteStoreMaps(shaderData, layout, [Storage(written: true)],
+            [[0x1000, format << 20, 0, (9u << 28) | select, 0, 0, 0, 0]]);
+        Assert.Equal(0u, shaderData[layout.StorageImageSwizzlesDword] & 0xFFF);
     }
 
     [Theory]

@@ -7,6 +7,7 @@ using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -129,6 +130,80 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Same(owner, source.Buffer);
         Assert.Equal(expected, harness.ReadBack(owner, owner.Offset(address), 0x1000));
         harness.Shutdown();
+    }
+
+    // The render thread waits for the bytes of every image a scene brings, so the copying threads help with a large one.
+    [Theory]
+    [InlineData(GuestBufferCache.ParallelImageCopyBytes - 4, false)]
+    [InlineData(3 * GuestBufferCache.ParallelImageCopyBytes + 4, true)]
+    public void ALargeImageSourceIsStagedWithTheCopyWorkers(int size, bool helped)
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || Environment.ProcessorCount == 1) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(4UL * GuestBufferCache.ParallelImageCopyBytes, ReadWrite);
+        var expected = Pattern(size, 41);
+        harness.Write(address, expected);
+        var source = harness.Worker.Run(() => harness.Cache.ObtainBufferForImage(address, (ulong)size));
+        Assert.Equal(expected, harness.ReadBack(source.Buffer, source.Offset, (ulong)size));
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var copy = typeof(GuestBufferCache).GetField("_sweepCopy", hidden)!.GetValue(harness.Cache)!;
+        Assert.Equal(helped, copy.GetType().GetField("_helpers", hidden)!.GetValue(copy) is not null);
+        harness.Shutdown();
+    }
+
+    // A buffer merged over the image would mirror it in device memory for good and join every buffer around it.
+    [Fact]
+    public void AnImageOverPartsOfBuffersNeedsNoBufferOfItsOwn()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        const ulong size = 0x40000;
+        var address = harness.MapBacked(size, ReadWrite);
+        var expected = Pattern((int)size, 5);
+        harness.Write(address, expected);
+        harness.Worker.Run(() =>
+        {
+            // Two neighbours whose GPU bytes form one range, and one the CPU writes after its upload.
+            var (first, firstOffset) = cache.ObtainBuffer(address, Page, isWritten: true);
+            first.Fill(firstOffset, Page, 0x11111111);
+            var (second, secondOffset) = cache.ObtainBuffer(address + Page, Page, isWritten: true);
+            Assert.NotSame(first, second);
+            second.Fill(secondOffset, Page, 0x22222222);
+            Assert.False(cache.ObtainBuffer(address + 0x20000, Page, isWritten: false, allowStream: false).Buffer.IsInBounds(address, 1));
+        });
+        Array.Fill(expected, (byte)0x11, 0, (int)Page);
+        Array.Fill(expected, (byte)0x22, (int)Page, (int)Page);
+        Array.Fill(expected, (byte)0x33, 0x20000, 16);
+        Assert.True(harness.Store.MarkCpuStore(address + 0x20000, 16));
+        harness.Write(address + 0x20000, expected[0x20000..0x20010]);
+
+        var registered = cache.TotalUsedMemory;
+        var source = harness.Worker.Run(() => cache.ObtainBufferForImage(address, size));
+        Assert.Equal(registered, cache.TotalUsedMemory);
+        Assert.Equal(expected, harness.ReadBack(source.Buffer, source.Offset, size));
+        // An image the two neighbours cover between them.
+        source = harness.Worker.Run(() => cache.ObtainBufferForImage(address, 2 * Page));
+        Assert.Equal(registered, cache.TotalUsedMemory);
+        Assert.Equal(expected[..(int)(2 * Page)], harness.ReadBack(source.Buffer, source.Offset, 2 * Page));
+        // The buffers still own what the GPU wrote.
+        Assert.True(cache.HasGpuDirtyBytes(address, 2 * Page));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeThatKeepsBecomingAnImageGetsItsBuffer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 0));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 400));
+        Assert.True(cache.RepeatsImageSource(0x10000, 0x40000, 800));
+        // Three uses spread over a load are not a pattern.
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 5000));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 9000));
+        Assert.False(cache.RepeatsImageSource(0x10000, 0x40000, 13000));
     }
 
     [Fact]
@@ -2105,6 +2180,586 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A shader's stores to a page without a buffer reach guest memory before the page gets one: whole words, single bytes and
+    // the later of two stores to one word. A page the GPU wrote since keeps the newer bytes: the store ran before it had a buffer.
+    [Fact]
+    public void ProcessFaultBuffer_PutsTheStoresToAPageWithoutABufferIntoIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x80, 0x10000).ToArray());
+        var written = address + 0x8000;
+        harness.Worker.Run(() =>
+        {
+            var (target, targetOffset) = harness.Cache.ObtainBuffer(written, 0x1000, isWritten: true);
+            target.Fill(targetOffset, 0x1000, 0xCAFEF00D);
+        });
+        (ulong Address, uint Value, uint Mask)[] stores =
+            [(address, 1, uint.MaxValue), (address + 4, 0x0000AB00, 0x0000FF00), (address, 2, uint.MaxValue), (written, 3, uint.MaxValue)];
+        var list = new uint[4 + 4 * stores.Length];
+        list[0] = (uint)stores.Length;
+        for (var index = 0; index < stores.Length; index++)
+        {
+            list[4 + 4 * index] = (uint)stores[index].Address;
+            list[5 + 4 * index] = (uint)(stores[index].Address >> 32);
+            list[6 + 4 * index] = stores[index].Value;
+            list[7 + 4 * index] = stores[index].Mask;
+        }
+
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(list.AsSpan()).ToArray();
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var offset = staging.Copy(bytes, 4);
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, offset, harness.Cache.KeptStoreOffset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+
+        var (buffer, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false));
+        var page = harness.ReadBack(buffer, start, 12);
+        Assert.Equal(2u, BitConverter.ToUInt32(page, 0));
+        Assert.Equal(0x8080AB80u, BitConverter.ToUInt32(page, 4));
+        Assert.Equal(0x80808080u, BitConverter.ToUInt32(page, 8));
+        var (kept, keptStart) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(written, 0x1000, isWritten: false));
+        var keptPage = harness.ReadBack(kept, keptStart, 8);
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(keptPage, 0));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(keptPage, 4));
+
+        // A scan that brings no more of them empties the list.
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.All(harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4), value => Assert.Equal(0, value));
+        harness.Shutdown();
+    }
+
+    // Between the store and its turn a binding gave the page its buffer. One that only read it lacks the store; the bytes one
+    // wrote are newer than the store.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ApplyKeptStores_ReachesABufferMadeSinceButNotTheBytesWrittenThroughIt(bool isWritten)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x80, 0x10000).ToArray());
+        harness.Worker.Run(() =>
+        {
+            var (target, targetOffset) = harness.Cache.ObtainBuffer(address, 64, isWritten);
+            if (isWritten) target.Fill(targetOffset, 64, 0xCAFEF00D);
+            var (version, ranges) = (harness.Cache.GpuModifiedVersion, harness.Cache.GpuRangeChanges.Ordinal);
+            harness.Cache.ApplyKeptStores([new KeptStore(address + 60, 1, uint.MaxValue), new KeptStore(address + 64, 2, uint.MaxValue)], harness.Scheduler.CurrentTick);
+            // A slice that copied the page before compares its copy again.
+            Assert.NotEqual(version, harness.Cache.GpuModifiedVersion);
+            Assert.True(harness.Cache.GpuRangeChanges.WrittenSince(address + 64, 4, ranges));
+        });
+
+        var (buffer, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false));
+        var page = harness.ReadBack(buffer, start, 0x1000);
+        Assert.Equal(isWritten ? 0xCAFEF00Du : 1u, BitConverter.ToUInt32(page, 60));
+        Assert.Equal(2u, BitConverter.ToUInt32(page, 64));
+        harness.Shutdown();
+    }
+
+    // The readback of a GPU-dirty page brings only the bytes the GPU wrote, so a kept store beside them, also one of a few
+    // bits, goes into guest memory as well as into the buffer. The next CPU write to the page then uploads it again.
+    [Fact]
+    public void ApplyKeptStores_BesideGpuWrittenBytesReachGuestMemoryAndTheBuffer()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x80, 0x10000).ToArray());
+        harness.Worker.Run(() =>
+        {
+            var (target, targetOffset) = harness.Cache.ObtainBuffer(address, 64, isWritten: true);
+            target.Fill(targetOffset, 64, 0xCAFEF00D);
+            harness.Cache.ApplyKeptStores([new KeptStore(address + 256, 2, uint.MaxValue), new KeptStore(address + 260, 5, 0xF)], harness.Scheduler.CurrentTick);
+        });
+        Assert.True(harness.Cache.HasGpuDirtyPages(address, 0x1000));
+
+        byte[] expected = [2, 0, 0, 0, 0x85, 0x80, 0x80, 0x80];
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(address + 256, 8));
+        Assert.Equal(expected, harness.ReadBacking(address + 256, 8));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+        var (buffer, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false));
+        Assert.Equal(expected, harness.ReadBack(buffer, start + 256, 8));
+
+        harness.Write(address + 512, [1]);
+        harness.Store.MarkCpuWriteLanded(address + 512, 1);
+        (buffer, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false));
+        Assert.Equal(expected, harness.ReadBack(buffer, start + 256, 8));
+        harness.Shutdown();
+    }
+
+    // The submission that made the stores has completed. The guest may reuse the memory from here on, so the stores must
+    // already be in it: put there later, they would replace what the guest writes now.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ProcessFaultBuffer_KeptStoresNeverReplaceAGuestWriteAfterTheirSubmission(bool readbackQueue)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        if (readbackQueue) harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        uint[] list = [2, 0, 0, 0, (uint)address, (uint)(address >> 32), 0xEEEEEEEE, uint.MaxValue, (uint)address + 4, (uint)(address >> 32), 0xEEEEEEEE, uint.MaxValue];
+        harness.Worker.Run(() =>
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(list.AsSpan());
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+        });
+
+        harness.Write(address, BitConverter.GetBytes(7u));
+        harness.Worker.Run(() => harness.Scheduler.Finish());
+        Assert.Equal(7u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+        Assert.Equal(0xEEEEEEEE, BitConverter.ToUInt32(harness.ReadBacking(address + 4, 4)));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    private static void PutKept(CacheHarness harness, ulong offset, uint[] words)
+    {
+        var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan());
+        harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset + offset,
+            (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+    }
+
+    // The label of a submission lets the guest use its memory again, and the scan of its stores comes with a later one. They are there before the label.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeptStoresAreInMemoryBeforeTheLabelOfTheirSubmission(bool readbackQueue)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        if (readbackQueue) harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var seen = 0u;
+        harness.Worker.Run(() =>
+        {
+            PutKept(harness, 0, [1, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Scheduler.QueueMemoryPublication(() =>
+            {
+                seen = BitConverter.ToUInt32(harness.ReadBacking(address, 4));
+                harness.Write(address, BitConverter.GetBytes(7u));
+            });
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((5u, 7u), (seen, BitConverter.ToUInt32(harness.ReadBacking(address, 4))));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // What the queue writes on the host behind a store on its way to a page without a buffer is newer, and what it wrote in front of it is older. A copy
+    // that guest memory took over leaves no page of the GPU to tell. A label can land while a later submission has stored to its place already.
+    [Theory]
+    [InlineData("write", true)]
+    [InlineData("fill", true)]
+    [InlineData("mirrored copy", true)]
+    [InlineData("write in front", false)]
+    [InlineData("label of the submission in front", false)]
+    public void KeptStoresLeaveWhatTheQueueWroteBehindThem(string how, bool isNewer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (source, nines) = (address + 2 * Page, Enumerable.Repeat((byte)9, 16).ToArray());
+        harness.Write(source, nines);
+        harness.Worker.Run(() =>
+        {
+            if (how.StartsWith("label"))
+            {
+                harness.Cache.NoteDeviceAddressWriter();
+                harness.Scheduler.QueueMemoryPublication(() => harness.Cache.WriteHostMemory(address, nines));
+                harness.Scheduler.Wait(harness.Scheduler.Flush());
+            }
+
+            if (how == "write in front") harness.Cache.WriteHostMemory(address, nines);
+            uint[] list = [2, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue, (uint)address + 32, (uint)(address >> 32), 6, uint.MaxValue];
+            PutKept(harness, 0, list);
+            harness.Cache.NoteDeviceAddressWriter();
+            if (how.StartsWith("label")) harness.Scheduler.RunCompletedOperations();
+            harness.Scheduler.Flush();
+            switch (how)
+            {
+                case "write": harness.Cache.WriteHostMemory(address, nines); break;
+                case "fill": harness.Cache.FillBuffer(address, 16, 0x09090909, false); break;
+                case "mirrored copy":
+                    var (buffer, offset) = harness.Cache.ObtainBuffer(address, 16, isWritten: true);
+                    buffer.Fill(offset, 16, 0x09090909);
+                    harness.Cache.MirrorDeviceCopy(address, source, 16);
+                    break;
+            }
+
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        byte[] expected = [.. isNewer ? nines[..4] : new byte[] { 5, 0, 0, 0 }, .. nines[4..], .. new byte[16], 6, 0, 0, 0];
+        Assert.Equal(expected, harness.ReadBacking(address, 36));
+        var (bound, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(expected, harness.ReadBack(bound, start, 36));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // Reading a count back takes the whole atom it lies in, and the submissions behind it may still write theirs.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    [InlineData(64)]
+    [InlineData(256)]
+    public void EveryCountOfKeptStoresHasItsOwnNonCoherentAtom(ulong atom)
+    {
+        var stride = BdaFaultProcessor.KeptCountStride(atom);
+        Assert.True(stride >= BdaFaultProcessor.KeptStoreHeaderBytes);
+        Assert.Equal((0UL, 0UL), (stride % atom, stride % sizeof(uint)));
+    }
+
+    // Without a queue for readbacks as well, the stores that programs add behind the count of a scan come with a later one.
+    [Fact]
+    public void EveryStoreAddedSinceTheCountLandsWithoutAReadbackQueue()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var dropped = BdaFaultProcessor.KeptStoresDropped;
+        harness.Worker.Run(() =>
+        {
+            PutKept(harness, 0, [1, 0, 0, 0, (uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Flush();
+            PutKept(harness, 0, [9000, 0, 0, 0]);
+            PutKept(harness, BdaFaultProcessor.KeptStoreHeaderBytes + 8999 * BdaFaultProcessor.KeptStoreBytes, [(uint)address + 4, (uint)(address >> 32), 6, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal([5, 0, 0, 0, 6, 0, 0, 0], harness.ReadBacking(address, 8));
+        Assert.Equal(dropped, BdaFaultProcessor.KeptStoresDropped);
+        harness.Shutdown();
+    }
+
+    // Stores that come over several scans each reach guest memory with their own scan, once, and a scan that brings none
+    // empties the list. What the shaders put into the emptied list is new again.
+    [Fact]
+    public void ProcessFaultBuffer_KeptStoresOfEveryScanLandOnceAndAQuietScanEmptiesTheList()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        uint Word(uint index) => BitConverter.ToUInt32(harness.ReadBacking(address + index * 4, 4));
+
+        // The shaders' list after `count` stores in all; store n puts n + 1 into word n.
+        void Scan(uint count, uint firstWord)
+        {
+            var list = new List<uint> { count, 0, 0, 0 };
+            for (var store = 0u; store < count; store++)
+                list.AddRange([(uint)address + (firstWord + store) * 4, (uint)(address >> 32), firstWord + store + 1, uint.MaxValue]);
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(list.ToArray().AsSpan());
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            EndScan();
+        }
+
+        void EndScan()
+        {
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+        }
+
+        harness.Worker.Run(() =>
+        {
+            Scan(1, 0);
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((1u, 0u), (Word(0), Word(1)));
+        harness.Write(address, BitConverter.GetBytes(7u));
+        harness.Worker.Run(() =>
+        {
+            Scan(3, 0);
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((7u, 2u, 3u), (Word(0), Word(1), Word(2)));
+
+        harness.Write(address + 4, BitConverter.GetBytes(7u));
+        harness.Worker.Run(() =>
+        {
+            EndScan();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal(new byte[4], harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4));
+        harness.Worker.Run(() =>
+        {
+            Scan(2, 8);
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((7u, 7u, 3u), (Word(0), Word(1), Word(2)));
+        Assert.Equal((9u, 10u), (Word(8), Word(9)));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // Scans overlap in slow frames: the first one finds the list half full while the second, with a store of its own, is
+    // still queued. The second store is in memory when its submission completes all the same, so the guest's later write
+    // stays, and the list is emptied before the scan after them. Slow frames can also have every readback slot taken.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ProcessFaultBuffer_ScansQueuedBehindAFillingListLandWithTheirSubmission(bool reported, bool slotsTaken)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const uint half = BdaFaultProcessor.MaxKeptStores / 2;
+        uint Word(uint index) => BitConverter.ToUInt32(harness.ReadBacking(address + index * 4, 4));
+
+        void Put(ulong offset, uint[] words)
+        {
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan());
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset + offset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+        }
+
+        // Store `index` of the list puts value into the word; the count follows it.
+        void Store(uint index, uint word, uint value)
+        {
+            Put(BdaFaultProcessor.KeptStoreHeaderBytes + index * BdaFaultProcessor.KeptStoreBytes,
+                [(uint)address + word * 4, (uint)(address >> 32), value, uint.MaxValue]);
+            Put(0, [index + 1, 0, 0, 0]);
+        }
+
+        void Scan()
+        {
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Flush();
+        }
+
+        harness.Worker.Run(() =>
+        {
+            if (reported)
+            {
+                // The second scan also names the page, which its store must not lose to.
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+                buffer.Fill(offset + 64, 4, 0xCAFEF00D);
+            }
+
+            while (slotsTaken && harness.Cache.AsyncReadback!.TryBegin([new ReadbackPiece(harness.Cache.FaultBuffer, 0, 4)],
+                       harness.Scheduler.Timeline.LastSubmittedTick, out _)) { }
+            Store(half - 1, 0, 1);
+            Scan();
+            Store(half, 1, 2);
+            if (reported)
+            {
+                var page = address >> GuestBufferCache.CachingPageBits;
+                harness.Cache.FaultBuffer.Fill(GuestBufferCache.CachingPageCount / 8 + page / 32 * 4, 4, 1u << (int)(page % 32));
+            }
+
+            Scan();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal((1u, 2u), (Word(0), Word(1)));
+        harness.Write(address + 4, BitConverter.GetBytes(7u));
+        harness.Worker.Run(() => harness.Scheduler.Finish());
+        Assert.Equal((1u, 7u), (Word(0), Word(1)));
+        Assert.Equal(new byte[4], harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // Scans that follow each other without a gap: a filling list is emptied all the same, with the stores no scan has seen.
+    [Fact]
+    public void ProcessFaultBuffer_AFillingListIsEmptiedAlsoWhenScansNeverPause()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const uint half = BdaFaultProcessor.MaxKeptStores / 2;
+        harness.Worker.Run(() =>
+        {
+            void Put(ulong offset, uint[] words)
+            {
+                var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+                var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan());
+                harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset + offset,
+                    (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            }
+
+            void Scan()
+            {
+                harness.Cache.NoteDeviceAddressWriter();
+                harness.Cache.ProcessFaultBuffer();
+            }
+
+            Put(0, [half, 0, 0, 0]);
+            Scan();
+            var first = harness.Scheduler.CurrentTick;
+            harness.Scheduler.Flush();
+            Scan();
+            harness.Scheduler.Flush();
+            harness.Scheduler.Wait(first);
+            harness.Scheduler.RunCompletedOperations();
+
+            Put(BdaFaultProcessor.KeptStoreHeaderBytes + half * BdaFaultProcessor.KeptStoreBytes, [(uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            Put(0, [half + 1, 0, 0, 0]);
+            Scan();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal(5u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+        Assert.Equal(new byte[4], harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // A store kept while the page had no buffer, and a later one of another word through the buffer the page got since. The
+    // write scan names the page, not the bytes, and an upload of the whole page would take the later store along: neither
+    // store may be lost, whether the scan has the later one yet or not.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProcessFaultBuffer_KeptStoresAndLaterStoresToTheirPageBothStay(bool reported)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        uint[] list = [1, 0, 0, 0, (uint)address + 256, (uint)(address >> 32), 2, uint.MaxValue];
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+            buffer.Fill(offset, 8, 0xCAFEF00D);
+            if (reported)
+            {
+                var page = address >> GuestBufferCache.CachingPageBits;
+                harness.Cache.FaultBuffer.Fill(GuestBufferCache.CachingPageCount / 8 + page / 32 * 4, 4, 1u << (int)(page % 32));
+            }
+
+            var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+            var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(list.AsSpan());
+            harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset,
+                (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        var (bound, start) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(harness.ReadBack(bound, start, 4)));
+        Assert.Equal(2u, BitConverter.ToUInt32(harness.ReadBack(bound, start + 256, 4)));
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 0x1000));
+        Assert.Equal(2u, BitConverter.ToUInt32(harness.ReadBacking(address + 256, 4)));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
+    // The shaders count on past a full list. What it holds still lands, the rest is reported lost, and it starts over.
+    [Fact]
+    public void ProcessFaultBuffer_AFullListLandsAndStartsOver()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const uint last = BdaFaultProcessor.MaxKeptStores - 1;
+        var dropped = BdaFaultProcessor.KeptStoresDropped;
+        harness.Worker.Run(() =>
+        {
+            void Put(ulong offset, uint[] words)
+            {
+                var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
+                var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan());
+                harness.Cache.FaultBuffer.CopyFrom(harness.Scheduler.Current, staging, staging.Copy(bytes, 4), harness.Cache.KeptStoreOffset + offset,
+                    (ulong)bytes.Length, Silk.NET.Vulkan.AccessFlags.HostWriteBit);
+            }
+
+            Put(0, [last + 6, 0, 0, 0]);
+            Put(BdaFaultProcessor.KeptStoreHeaderBytes + last * BdaFaultProcessor.KeptStoreBytes, [(uint)address, (uint)(address >> 32), 5, uint.MaxValue]);
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
+        Assert.Equal(5u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+        Assert.Equal(5, BdaFaultProcessor.KeptStoresDropped - dropped);
+        Assert.Equal(new byte[4], harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.Shutdown();
+            harness.Cache.AsyncReadback?.Dispose();
+            harness.Cache.AsyncReadback = null;
+        });
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ProcessFaultBuffer_BringsInTheWindowAroundAFaultedPage()
     {
@@ -2128,6 +2783,47 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(harness.Cache.IsRegionRegistered(windowStart, Page));
         Assert.True(harness.Cache.IsRegionRegistered(windowStart + window - Page, Page));
         Assert.False(harness.Cache.IsRegionRegistered(windowStart + window, Page));
+        harness.Shutdown();
+    }
+
+    // A scan looks at the GiB that mappings and buffers lie in; the bit of an address no mapping covers waits for the scan of
+    // the whole address space, which comes now and then.
+    [Fact]
+    public void AScanOfTheDeviceAddressBitmapsLooksAtMappedMemoryAndNowAndThenAtTheRest()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        const ulong strayWord = (500UL << 30 >> GuestBufferCache.CachingPageBits) / 32 * 4;
+        var writes = GuestBufferCache.CachingPageCount / 8;
+        var page = address >> GuestBufferCache.CachingPageBits;
+        var word = writes + page / 32 * 4;
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(address, 0x8000, false);
+            cache.ProcessFaultBuffer(); // The first scan covers everything.
+            harness.Scheduler.Finish();
+            cache.FaultBuffer.Fill(writes + strayWord, 4, 1);
+            cache.FaultBuffer.Fill(word, 4, 1u << (int)(page % 32));
+            cache.NoteDeviceAddressWriter();
+            cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            Assert.True(cache.HasGpuDirtyPages(address, 4));
+        });
+        Assert.Equal(new byte[4], harness.ReadBack(cache.FaultBuffer, word, 4));
+        Assert.Equal(Bytes(1u), harness.ReadBack(cache.FaultBuffer, writes + strayWord, 4));
+        harness.Worker.Run(() =>
+        {
+            for (var scan = 0; scan < BdaFaultProcessor.WholeScanInterval; scan++)
+            {
+                cache.NoteDeviceAddressWriter();
+                cache.ProcessFaultBuffer();
+                harness.Scheduler.Finish();
+            }
+        });
+        Assert.Equal(new byte[4], harness.ReadBack(cache.FaultBuffer, writes + strayWord, 4));
         harness.Shutdown();
     }
 

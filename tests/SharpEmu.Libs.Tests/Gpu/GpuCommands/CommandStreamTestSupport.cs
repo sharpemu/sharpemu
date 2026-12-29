@@ -153,6 +153,15 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         return TryReadGuest(address, destination);
     }
 
+    // Whether earlier GPU work that is still to run writes these bytes, with a value the stream knows.
+    public Func<ulong, bool>? KnownGpuWrite { get; set; }
+
+    public bool TryPeekGuest(ulong address, Span<byte> destination) =>
+        (KnownGpuWrite?.Invoke(address) == true || !HasGpuWrittenCommandData(address, (ulong)destination.Length)) && GuestMemory.TryRead(address, destination);
+
+    public Func<ulong, Task?>? GuestReadback { get; set; }
+    public Task? BeginGuestReadback(ulong address, ulong size) => GuestReadback?.Invoke(address);
+
     // Reads of a command buffer that name the rest of it (TryReadCommandSpan), in order.
     public List<(ulong Address, int Length, ulong Span, bool Operand)> CommandSpanReads { get; } = new();
 
@@ -167,7 +176,11 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     // Whether a look at a wait tells what it would read.
     public bool PeeksWaits { get; set; } = true;
-    public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) => PeeksWaits && GuestMemory.TryRead(address, destination);
+    // A look at a label that is held back finds it before it is in memory.
+    public delegate bool HeldLabelPeek(int queueId, ulong address, Span<byte> destination);
+    public HeldLabelPeek? PeekedLabel { get; set; }
+    public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) =>
+        PeekedLabel?.Invoke(queueId, address, destination) == true || (PeeksWaits && GuestMemory.TryRead(address, destination));
 
     public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination)
     {

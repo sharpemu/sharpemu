@@ -9,6 +9,8 @@ public sealed unsafe partial class GuestBufferCache
 
     internal long CpuModificationEpoch(ulong guestAddress, ulong size) => _tracker.CpuModificationEpoch(guestAddress, size);
 
+    internal GpuBuffer? FindRegistered(ulong guestAddress, ulong size) => FindOwner(guestAddress, size);
+
     internal void TouchHeldBuffer(ResourceSlotIdentifier identifier)
     {
         if (_registry.TryGetRegisteredBuffer(identifier) is not null) TouchBuffer(identifier);

@@ -7,6 +7,12 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
 
+// One writing of a set. A set that went back and was written again for the same content is another one: a command buffer recorded with the first is not valid.
+internal sealed class KeptDescriptorSet(DescriptorSet set)
+{
+    internal readonly DescriptorSet Set = set;
+}
+
 internal sealed unsafe class KeptDescriptorSets(GpuDeviceInfo device, SubmissionScheduler scheduler) : IDisposable
 {
     private const int SlotBits = 13;
@@ -17,7 +23,7 @@ internal sealed unsafe class KeptDescriptorSets(GpuDeviceInfo device, Submission
         public ulong Layout;
         public long Generation;
         public ulong Tick;
-        public DescriptorSet Set;
+        public KeptDescriptorSet? Set;
     }
 
     private readonly Slot[] _slots = new Slot[1 << SlotBits];
@@ -30,34 +36,41 @@ internal sealed unsafe class KeptDescriptorSets(GpuDeviceInfo device, Submission
 
     internal long Writes;
 
-    internal bool Keeps(int content, bool imagesOnly, ulong set)
+    // A content has two slots to go to and takes the one used less recently, so that two contents of one frame do not replace each other's set on every use.
+    private ref Slot SlotOf(int content)
     {
-        ref var slot = ref _slots[(uint)content * 2654435769u >> (32 - SlotBits)];
-        if (slot.Content != content || slot.Set.Handle != set || slot.Generation != (imagesOnly ? 0 : device.DescriptorGeneration)) return false;
+        var pair = _slots.AsSpan((int)((uint)content * 2654435769u >> (32 - SlotBits)) & ~1, 2);
+        return ref pair[pair[0].Content != content && (pair[1].Content == content || pair[1].Tick < pair[0].Tick) ? 1 : 0];
+    }
+
+    internal bool Keeps(int content, bool imagesOnly, KeptDescriptorSet? set)
+    {
+        ref var slot = ref SlotOf(content);
+        if (slot.Content != content || !ReferenceEquals(slot.Set, set) || slot.Generation != (imagesOnly ? 0 : device.DescriptorGeneration)) return false;
         slot.Tick = scheduler.CurrentTick;
         return true;
     }
 
-    internal DescriptorSet Find(int content, bool imagesOnly, DescriptorSetLayout layout, in DescriptorSetDemand demand, WriteDescriptorSet* writes, int count)
+    internal KeptDescriptorSet Find(int content, bool imagesOnly, DescriptorSetLayout layout, in DescriptorSetDemand demand, WriteDescriptorSet* writes, int count)
     {
-        ref var slot = ref _slots[(uint)content * 2654435769u >> (32 - SlotBits)];
+        ref var slot = ref SlotOf(content);
         var generation = imagesOnly ? 0 : device.DescriptorGeneration;
         var tick = scheduler.CurrentTick;
         if (slot.Content == content && slot.Generation == generation)
         {
             slot.Tick = tick;
-            return slot.Set;
+            return slot.Set!;
         }
 
-        if (slot.Set.Handle != 0) _retired.Enqueue((slot.Layout, slot.Set, slot.Tick));
-        slot.Set = default;
-        slot.Set = Take(layout, in demand);
+        if (slot.Set is { } former) _retired.Enqueue((slot.Layout, former.Set, slot.Tick));
+        slot.Set = null;
+        slot.Set = new KeptDescriptorSet(Take(layout, in demand));
         slot.Layout = layout.Handle;
         slot.Content = content;
         slot.Generation = generation;
         slot.Tick = tick;
         Writes++;
-        DescriptorHeap.WriteSet(device, slot.Set, new Span<WriteDescriptorSet>(writes, count));
+        DescriptorHeap.WriteSet(device, slot.Set.Set, new Span<WriteDescriptorSet>(writes, count));
         return slot.Set;
     }
 

@@ -29,12 +29,16 @@ internal static class HostWindowPump
     public static void Wait(Task task) => Wait(task, Timeout.InfiniteTimeSpan);
 
     // Waits at most bound (Timeout.InfiniteTimeSpan: no bound) and reports whether the task completed.
-    public static bool Wait(Task task, TimeSpan bound)
+    public static bool Wait(Task task, TimeSpan bound) => Wait(slice => Task.WaitAny([task], slice) >= 0, bound);
+
+    public static void Wait(ManualResetEventSlim done) => Wait(done.Wait, Timeout.InfiniteTimeSpan);
+
+    private static bool Wait(Func<TimeSpan, bool> wait, TimeSpan bound)
     {
         var registration = Volatile.Read(ref _current);
         if (registration is null || registration.ThreadId != Environment.CurrentManagedThreadId || _pumping)
         {
-            return Task.WaitAny([task], bound) >= 0;
+            return wait(bound);
         }
 
         var bounded = bound != Timeout.InfiniteTimeSpan;
@@ -50,13 +54,13 @@ internal static class HostWindowPump
                     var left = bound - Stopwatch.GetElapsedTime(started);
                     if (left <= TimeSpan.Zero)
                     {
-                        return task.IsCompleted;
+                        return wait(TimeSpan.Zero);
                     }
 
                     if (left < slice) slice = left;
                 }
 
-                if (Task.WaitAny([task], slice) >= 0)
+                if (wait(slice))
                 {
                     return true;
                 }

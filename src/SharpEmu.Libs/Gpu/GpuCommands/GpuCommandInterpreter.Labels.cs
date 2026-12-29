@@ -45,11 +45,12 @@ public sealed partial class GpuCommandInterpreter
         return yielded;
     }
 
-    // The GPU runs every queue at once, so by the time a release or a flip lands, the compute work handed in before the stream
-    // reached it has run as far as its own waits let it, and the CPU may reuse that work's memory as soon as it sees the label.
-    // The command stream runs one queue at a time and can reach the release first. A release the CPU can observe therefore lets
-    // that work run first, without soft waits, and lands once none of it can. A release of a compute queue waits for what was
-    // admitted before its own submission only, so that no two of them wait for each other.
+    // The GPU runs every queue at once, so by the time a release or a flip lands, the compute work handed in before its submission,
+    // and the lists that submission itself has kicked with a label, have run as far as their own waits let them, and the CPU may
+    // reuse that work's memory as soon as it sees the label. The command stream runs one queue at a time and can reach the release
+    // first. A release the CPU can observe therefore lets that work run first, without soft waits, and lands once none of it can.
+    // Other work handed in later stays behind the release (CommandStreamQueue.HeldByReleaseLocked). A release of a compute queue
+    // waits for what was admitted before its own submission only, so that no two of them wait for each other.
     private bool YieldsToOlderWork()
     {
         if (Queues is not { } queues || _execution is not { } execution)
@@ -59,7 +60,7 @@ public sealed partial class GpuCommandInterpreter
 
         var again = ReferenceEquals(_yieldedExecution, execution) && _yieldedPacket == _packetAddress;
         if (!again) _yieldedBefore = IsComputeQueue ? AdmissionOrdinal : queues.NextAdmissionOrdinal;
-        if (!queues.YieldToOlderWork(QueueId, _yieldedBefore, again, out var blocked))
+        if (!queues.YieldToOlderWork(QueueId, AdmissionOrdinal, _yieldedBefore, again, out var blocked))
         {
             _yieldedExecution = null;
             return false;
@@ -301,9 +302,20 @@ public sealed partial class GpuCommandInterpreter
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
         var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
-        Queues?.NoteStreamStore(write.Destination, write.Value, is64Bit);
+        ulong? before = null;
+        if (Queues is { } queues)
+        {
+            // While the host has not decided about a flip this queue posted, a look tells nothing. The release waits for that decision
+            // in any case (TryDeferEndOfPipe), so wait before the look.
+            _ = _host.HasPendingPublications(QueueId);
+            // Nobody's look (-1): as a read of this queue, its later stores would land no earlier than its own label of the frame before.
+            before = LabelWait.Peek(_host, -1, write.Destination, is64Bit);
+            queues.NoteStreamStore(write.Destination, write.Value, is64Bit);
+        }
+
         if (_host.TryDeferEndOfPipe(QueueId, in completion))
         {
+            Queues?.NoteRelease(write.Destination, before, is64Bit);
             _lastWriteLength = 0;
             // SHARPEMU_END_OF_PIPE_SOFT_WAITS: a deferred label replaces any earlier hint for its address.
             Landings?.Forget(write.Destination);
@@ -321,6 +333,7 @@ public sealed partial class GpuCommandInterpreter
         {
             PostingLabelQueue = previous;
         }
+        Queues?.NoteRelease(write.Destination, before, is64Bit);
         // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the label is visible now; the host names the tick its release completes at.
         if (Landings is { } landings && landings.Publish(QueueId, in write) is { } landing)
         {

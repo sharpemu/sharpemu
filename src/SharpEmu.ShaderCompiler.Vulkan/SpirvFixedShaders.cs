@@ -420,8 +420,14 @@ public static class SpirvFixedShaders
         return module.Build();
     }
 
+    // CreateFaultBufferProcess: the bitmap words one thread looks at, and the pages of a group of 64 threads (1 GiB, see
+    // BdaFaultProcessor.PlanScan).
+    private const uint FaultBufferWordsPerInvocation = 32;
+    public const uint FaultBufferPagesPerGroup = 64 * FaultBufferWordsPerInvocation * 32;
+
     // Read and clear binding 0. Write the count and 64-bit page addresses to binding 1.
-    // Use 64 threads per group, with one thread per 32-page word.
+    // Use 64 threads per group. The bitmap covers the address space and is empty but for a few words, so a thread first looks
+    // at a run of them at once.
     // maxPageFaults: the entries the download area holds, the count in entry 0 included (the write scan lists more pages
     // than the fault scan). Bits that do not fit stay in the bitmap for the next scan.
     public static byte[] CreateFaultBufferProcess(uint maxPageFaults = 1024)
@@ -444,17 +450,25 @@ public static class SpirvFixedShaders
         var bufferPtrType = module.TypePointer(SpirvStorageClass.StorageBuffer, bufferStruct);
         var uintStoragePtr = module.TypePointer(SpirvStorageClass.StorageBuffer, uintType);
 
-        uint MakeBuffer(uint binding, string name)
+        uint MakeBuffer(uint binding, string name, uint type)
         {
-            var variable = module.AddGlobalVariable(bufferPtrType, SpirvStorageClass.StorageBuffer);
+            var variable = module.AddGlobalVariable(type, SpirvStorageClass.StorageBuffer);
             module.AddName(variable, name);
             module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             module.AddDecoration(variable, SpirvDecoration.Binding, binding);
             return variable;
         }
 
-        var faultVar = MakeBuffer(0, "fault_buffer");
-        var downloadVar = MakeBuffer(1, "download_buffer");
+        var vectorType = module.TypeVector(uintType, 4);
+        var vectorArray = module.TypeRuntimeArray(vectorType);
+        module.AddDecoration(vectorArray, SpirvDecoration.ArrayStride, 16);
+        var bitmapStruct = module.TypeStruct(vectorArray);
+        module.AddDecoration(bitmapStruct, SpirvDecoration.Block);
+        module.AddMemberDecoration(bitmapStruct, 0, SpirvDecoration.Offset, 0);
+        var vectorStoragePtr = module.TypePointer(SpirvStorageClass.StorageBuffer, vectorType);
+
+        var faultVar = MakeBuffer(0, "fault_buffer", module.TypePointer(SpirvStorageClass.StorageBuffer, bitmapStruct));
+        var downloadVar = MakeBuffer(1, "download_buffer", bufferPtrType);
         var inputUvec3Ptr = module.TypePointer(SpirvStorageClass.Input, uvec3Type);
         var gidVar = module.AddGlobalVariable(inputUvec3Ptr, SpirvStorageClass.Input);
         module.AddName(gidVar, "gid");
@@ -467,8 +481,44 @@ public static class SpirvFixedShaders
         module.AddName(main, "main");
         module.AddLabel();
         var gid = module.AddInstruction(SpirvOp.Load, uvec3Type, gidVar);
-        var id = module.AddInstruction(SpirvOp.CompositeExtract, uintType, gid, 0);
-        var wordPtr = module.AddInstruction(SpirvOp.AccessChain, uintStoragePtr, faultVar, UInt(0), id);
+        var run = module.AddInstruction(SpirvOp.CompositeExtract, uintType, gid, 0);
+        var firstVector = module.AddInstruction(SpirvOp.IMul, uintType, run, UInt(FaultBufferWordsPerInvocation / 4));
+        uint anyBits = 0;
+        for (uint vector = 0; vector < FaultBufferWordsPerInvocation / 4; vector++)
+        {
+            var bits = module.AddInstruction(SpirvOp.Load, vectorType, module.AddInstruction(SpirvOp.AccessChain, vectorStoragePtr, faultVar, UInt(0),
+                module.AddInstruction(SpirvOp.IAdd, uintType, firstVector, UInt(vector))));
+            anyBits = vector == 0 ? bits : module.AddInstruction(SpirvOp.BitwiseOr, vectorType, anyBits, bits);
+        }
+
+        var runBits = module.AddInstruction(SpirvOp.CompositeExtract, uintType, anyBits, 0);
+        for (uint component = 1; component < 4; component++)
+        {
+            runBits = module.AddInstruction(SpirvOp.BitwiseOr, uintType, runBits, module.AddInstruction(SpirvOp.CompositeExtract, uintType, anyBits, component));
+        }
+
+        var scan = module.AllocateId();
+        var scanHeader = module.AllocateId();
+        var scanBody = module.AllocateId();
+        var scanContinue = module.AllocateId();
+        var scanMerge = module.AllocateId();
+        var runDone = module.AllocateId();
+        var nextInRun = module.AllocateId();
+        var runHasBits = module.AddInstruction(SpirvOp.INotEqual, boolType, runBits, UInt(0));
+        module.AddStatement(SpirvOp.SelectionMerge, runDone, 0);
+        module.AddStatement(SpirvOp.BranchConditional, runHasBits, scan, runDone);
+        module.AddLabel(scan);
+        var firstId = module.AddInstruction(SpirvOp.IMul, uintType, run, UInt(FaultBufferWordsPerInvocation));
+        module.AddStatement(SpirvOp.Branch, scanHeader);
+        module.AddLabel(scanHeader);
+        var inRun = module.AddInstruction(SpirvOp.Phi, uintType, UInt(0), scan, nextInRun, scanContinue);
+        var runLeft = module.AddInstruction(SpirvOp.ULessThan, boolType, inRun, UInt(FaultBufferWordsPerInvocation));
+        module.AddStatement(SpirvOp.LoopMerge, scanMerge, scanContinue, 0);
+        module.AddStatement(SpirvOp.BranchConditional, runLeft, scanBody, scanMerge);
+        module.AddLabel(scanBody);
+        var id = module.AddInstruction(SpirvOp.IAdd, uintType, firstId, inRun);
+        var wordPtr = module.AddInstruction(SpirvOp.AccessChain, uintStoragePtr, faultVar, UInt(0),
+            module.AddInstruction(SpirvOp.ShiftRightLogical, uintType, id, UInt(2)), module.AddInstruction(SpirvOp.BitwiseAnd, uintType, id, UInt(3)));
         var firstWord = module.AddInstruction(SpirvOp.Load, uintType, wordPtr);
         var nonempty = module.AllocateId();
         var done = module.AllocateId();
@@ -531,6 +581,13 @@ public static class SpirvFixedShaders
         module.AddStatement(SpirvOp.Store, wordPtr, UInt(0));
         module.AddStatement(SpirvOp.Branch, done);
         module.AddLabel(done);
+        module.AddStatement(SpirvOp.Branch, scanContinue);
+        module.AddLabel(scanContinue);
+        module.AddStatement(SpirvOp.IAdd, uintType, nextInRun, inRun, UInt(1));
+        module.AddStatement(SpirvOp.Branch, scanHeader);
+        module.AddLabel(scanMerge);
+        module.AddStatement(SpirvOp.Branch, runDone);
+        module.AddLabel(runDone);
         module.AddStatement(SpirvOp.Return);
         module.EndFunction();
 

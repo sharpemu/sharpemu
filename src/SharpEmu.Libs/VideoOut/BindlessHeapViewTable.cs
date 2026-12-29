@@ -33,12 +33,17 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         // only when either grows.
         public uint ResolvedRecords;
         public uint ResolvedSlots;
+        // The table and the epoch of guest memory in which its samplers were too many to resolve whole.
+        public (BindlessHeapDescriptor Heap, long Epoch) Scattered;
         // Set by Acquire: a command not yet completed read the run before this use, so its elements must not change
         // (Fork gives the view another run instead).
         public bool ReadByPending;
         // The program view (BindlessHeapDescriptor.Demand) that last read through the run, whose requests it reports.
         public ulong Demand { get; set; }
         public ulong LastUsedTick;
+        // The heap whose turn the run waits for (Reserve), and the completed tick it began to wait at.
+        public BindlessHeapDescriptor? ReservedFor;
+        public ulong ReservedTick;
         public long LastUsedFrame;
         // Largest valid raw V# count watched for stream writes at this region's current base.
         public uint StreamWriteRecords;
@@ -60,6 +65,11 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // way, and its view at a new address holds them from its first draw.
     private readonly Dictionary<ulong, uint> _requested = [];
 
+    private readonly Dictionary<BindlessHeapDescriptor, Region> _reserved = [];
+
+    // A frame can take hundreds of submissions. A heap whose turn does not come for a few frames gives the run back.
+    private const ulong ReservationTicks = 1024;
+
     // Render workers look views up (ViewOf) while the render thread changes the table.
     private readonly Lock _gate = new();
 
@@ -73,6 +83,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // BindlessHeap.CallRecordFirstIndex) allow.
     public void Request(ulong demand, uint records)
     {
+        using var held = _gate.EnterScope();
         if (demand != 0 && records != 0 && (!_requested.TryGetValue(demand, out var known) || records > known))
         {
             _requested[demand] = records;
@@ -93,11 +104,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         out Region? grownFrom, long frame = 0)
     {
         using var held = _gate.EnterScope();
-        // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
-        var wanted = descriptor.PointeeOffset is null && _requested.TryGetValue(descriptor.Demand, out var requested)
-            ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
-        var records = Math.Min(Math.Max(descriptor.ViewRecords, wanted), capacity);
-        var region = AcquireKey(descriptor, records, tick, completedTick, released, out moved, out grownFrom, frame);
+        var region = AcquireKey(descriptor, RecordsOf(descriptor), tick, completedTick, released, out moved, out grownFrom, frame);
         if (region is not null && descriptor.Demand != 0)
         {
             region.Demand = descriptor.Demand;
@@ -106,13 +113,63 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         return region;
     }
 
-    // The view for an item that is recorded ahead of its turn; null when only its turn can give the heap a run long enough.
+    // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from its next draw on.
+    private uint RecordsOf(in BindlessHeapDescriptor heap)
+    {
+        var wanted = heap.PointeeOffset is null && _requested.TryGetValue(heap.Demand, out var requested) ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
+        return Math.Min(Math.Max(heap.ViewRecords, wanted), capacity);
+    }
+
+    private static BindlessHeapDescriptor HeldHeapOf(in BindlessHeapDescriptor descriptor, in BindlessHeapDescriptor key) =>
+        key.PointeeOffset is null ? key : key with { Records = descriptor.Records };
+
+    // The view for an item that is recorded ahead of its turn, also of a heap that has no run yet, as a table the guest writes at another address each frame.
+    // Such a heap reserves the idle run of its shape that it is to take over. The run holds its former heap until the turn of the first item that reads the
+    // new one, when Acquire moves it. It is lost to the new heap when an item in front of that one reads the former heap again.
+    public HeapView? Reserve(in BindlessHeapDescriptor heap, ulong completedTick)
+    {
+        using var held = _gate.EnterScope();
+        if (ViewOf(heap) is { } known) return known;
+        var key = heap.ViewKey;
+        if (_byHeap.ContainsKey(key)) return null;
+        var records = RecordsOf(heap);
+        if (!_reserved.TryGetValue(key, out var region) || region.Length < records)
+        {
+            var next = HeldHeapOf(heap, key);
+            region = FindShape(next, HeapView.Of(next, 0, records), ulong.MaxValue, completedTick, unreserved: true);
+            if (region is null) return null;
+            Unreserve(region);
+            if (_reserved.Remove(key, out var shorter)) shorter.ReservedFor = null;
+            (region.ReservedFor, region.ReservedTick) = (key, completedTick);
+            _reserved.Add(key, region);
+        }
+
+        return (region.View with { Records = records }).ForAccess(heap);
+    }
+
+    private void Unreserve(Region region)
+    {
+        if (region.ReservedFor is not { } key) return;
+        region.ReservedFor = null;
+        _reserved.Remove(key);
+    }
+
+    // The view of a heap that has its run.
     public HeapView? ViewOf(in BindlessHeapDescriptor heap)
     {
         using var held = _gate.EnterScope();
         return heap.Base == 0 || heap.ViewRecords == 0 ? HeapView.None
             : _byHeap.TryGetValue(heap.ViewKey, out var region) && region.View.Records >= Math.Min(heap.ViewRecords, capacity)
                 ? region.View.ForAccess(heap) : null;
+    }
+
+    // Whether the view that an item recorded ahead of its turn names still serves it: the same elements, up to every record it can read. Those are the
+    // ones its V# names and those its shaders have asked for since (Request). A view that only grew for other draws serves it as before.
+    public bool Holds(in BindlessHeapDescriptor heap, HeapView recorded)
+    {
+        using var held = _gate.EnterScope();
+        return ViewOf(heap) is { } view && view with { Records = recorded.Records } == recorded &&
+            (view.Records == recorded.Records || (view.Records > recorded.Records && recorded.Records >= RecordsOf(heap)));
     }
 
     // A command of this tick reads the heap's run.
@@ -155,9 +212,10 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         moved = false;
         grownFrom = null;
         var key = descriptor.ViewKey;
-        var heap = key.PointeeOffset is null ? key : key with { Records = descriptor.Records };
+        var heap = HeldHeapOf(descriptor, key);
         if (_byHeap.TryGetValue(key, out var region))
         {
+            Unreserve(region);
             if (region.Length >= records || (heap.PointeeOffset is not null && TryExtendPointerRun(region, records)))
             {
                 if (heap.Records > region.Heap.Records)
@@ -189,7 +247,18 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         }
 
         var shape = HeapView.Of(heap, 0, records);
-        if (grownFrom is null && FindShape(heap, shape, tick, completedTick) is { } idle)
+        if (_reserved.TryGetValue(key, out var reserved))
+        {
+            Unreserve(reserved);
+            if (grownFrom is null && reserved.Length >= records && reserved.LastUsedTick <= completedTick && reserved.LastUsedTick < tick)
+            {
+                moved = true;
+                reserved.ReadByPending = false;
+                return Move(reserved, heap, records, tick, frame);
+            }
+        }
+
+        if (grownFrom is null && (FindShape(heap, shape, tick, completedTick, unreserved: true) ?? FindShape(heap, shape, tick, completedTick)) is { } idle)
         {
             moved = true;
             idle.ReadByPending = false;
@@ -327,13 +396,14 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         region != kept && region.LastUsedTick <= completedTick && region.LastUsedTick < tick;
 
     // The least recently used run long enough for a view of this shape last used before tick and at or before completedTick.
-    private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick, bool sharingPending = false)
+    private Region? FindShape(in BindlessHeapDescriptor heap, HeapView shape, ulong tick, ulong completedTick, bool sharingPending = false, bool unreserved = false)
     {
         Region? found = null;
         foreach (var candidate in _regions)
         {
             if (SameShape(candidate, heap, shape) && candidate.Length >= shape.Records && ComparableCounts(candidate.Length, shape.Records) &&
                 candidate.LastUsedTick <= completedTick && candidate.LastUsedTick < tick &&
+                (!unreserved || candidate.ReservedFor is null || completedTick > candidate.ReservedTick + ReservationTicks) &&
                 // The same pointer table can have incompatible bounds at its partial tail. Keep both live runs intact.
                 (!sharingPending || heap.PointeeOffset is null || candidate.Heap.Base != heap.Base) &&
                 (found is null || candidate.LastUsedTick < found.LastUsedTick))
@@ -411,6 +481,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     private Region Move(Region region, in BindlessHeapDescriptor heap, uint records, ulong tick, long frame)
     {
         Unkey(region);
+        Unreserve(region);
         region.View = region.View with { Records = Math.Min(records, region.Length) };
         region.Heap = heap;
         region.LastUsedTick = tick;
@@ -462,6 +533,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     private void Release(Region region, Action<Region> released)
     {
         released(region);
+        Unreserve(region);
         _regions.Remove(region);
         Unkey(region);
     }

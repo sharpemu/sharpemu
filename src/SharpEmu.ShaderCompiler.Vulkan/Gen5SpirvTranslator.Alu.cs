@@ -2279,7 +2279,6 @@ public static partial class Gen5SpirvTranslator
 
         // Half selection applies to registers and literals. Inline constants stay f32.
         // Apply absolute value before negation for mixed-precision instructions.
-        // Without f32 NaN preservation a direct conversion can change which NaN survives the fused operation.
         private uint EmitFmaMixOperand(
             Gen5ShaderInstruction instruction,
             Gen5Vop3pControl control,
@@ -2293,14 +2292,7 @@ public static partial class Gen5SpirvTranslator
 
             uint value;
             var raw = readAsHalf ? GetRawSource(instruction, index) : 0;
-            if (readAsHalf && _request.NativeFloat16Conversions &&
-                (instruction.Opcode != "VFmaMixF32" || _request.ShaderSignedZeroInfNanPreserveFloat32Supported) &&
-                !_module.TryGetConstantValue(raw, out _))
-            {
-                value = _module.AddInstruction(SpirvOp.FConvert, _floatType, _module.AddInstruction(SpirvOp.CompositeExtract,
-                    HalfType(), Bitcast(_half2Type, raw), ((control.OpSelMask >> index) & 1) != 0 ? 1u : 0u));
-            }
-            else if (readAsHalf)
+            if (readAsHalf)
             {
                 value = Bitcast(_floatType, EmitHalfToFloat(raw, ((control.OpSelMask >> index) & 1) != 0));
             }
@@ -2620,25 +2612,13 @@ public static partial class Gen5SpirvTranslator
         {
             type = type == 0 ? _floatType : type;
             boolType = boolType == 0 ? _boolType : boolType;
-            var compare = _module.AddInstruction(
-                isMax ? SpirvOp.FOrdGreaterThan : SpirvOp.FOrdLessThan,
-                boolType,
-                left,
-                right);
-            var numeric = _module.AddInstruction(
-                SpirvOp.Select, type, compare, left, right);
             // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
             var tiedBits = isMax
                 ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
                 : BitwiseOr(Bitcast(_uintType, left), Bitcast(_uintType, right));
-            numeric = _module.AddInstruction(SpirvOp.Select, type,
+            var numeric = NanIgnoringMinMax(isMax ? 40u : 37u, left, right, type);
+            return _module.AddInstruction(SpirvOp.Select, type,
                 _module.AddInstruction(SpirvOp.FOrdEqual, boolType, left, right), Bitcast(type, tiedBits), numeric);
-            var leftNan = _module.AddInstruction(SpirvOp.IsNan, boolType, left);
-            var rightNan = _module.AddInstruction(SpirvOp.IsNan, boolType, right);
-            var withRight = _module.AddInstruction(
-                SpirvOp.Select, type, rightNan, left, numeric);
-            return _module.AddInstruction(
-                SpirvOp.Select, type, leftNan, right, withRight);
         }
 
         private uint ReadModifiedHalfBits(Gen5ShaderInstruction instruction, int sourceIndex)
@@ -2833,30 +2813,23 @@ public static partial class Gen5SpirvTranslator
             return _halfType;
         }
 
-        // EmitHalfToFloat with NativeFloat16Conversions. OpFConvert widens; a NaN keeps its payload as the integer sequence
-        // keeps it, which the device need not do: the half at the top of a word, shifted right arithmetically by 3, has the
-        // sign, exponent and mantissa of the f32 NaN in place, and 0x70000000 fills the rest of its exponent.
+        // The native f16 forms leave a NaN as the device makes it (16-bit SignedZeroInfNanPreserve keeps it a NaN). Its payload
+        // is no guest contract: the integer sequences' 0x7E00 is the emulator's own choice, not the guest GPU's quieted input.
+
+        // EmitHalfToFloat with NativeFloat16Conversions.
         private uint EmitNativeHalfToFloat(uint bits, bool high)
         {
             var half = _module.AddInstruction(SpirvOp.CompositeExtract, HalfType(), Bitcast(_half2Type, bits), high ? 1u : 0u);
-            var top = high ? BitwiseAnd(bits, UInt(0xFFFF_0000)) : ShiftLeftLogical(bits, UInt(16));
-            var nan = BitwiseOr(_module.AddInstruction(SpirvOp.ShiftRightArithmetic, _uintType, top, UInt(3)), UInt(0x7000_0000));
-            return Bitcast(_uintType, _module.AddInstruction(SpirvOp.Select, _floatType,
-                _module.AddInstruction(SpirvOp.IsNan, _boolType, half),
-                Bitcast(_floatType, nan),
-                _module.AddInstruction(SpirvOp.FConvert, _floatType, half)));
+            return Bitcast(_uintType, _module.AddInstruction(SpirvOp.FConvert, _floatType, half));
         }
 
         // EmitFloatToHalf with NativeFloat16Conversions. OpFConvert rounds to nearest even, makes f16 denormals and overflows
-        // to infinity; a NaN becomes 0x7E00 with its sign, as in the integer sequence.
+        // to infinity.
         private uint EmitNativeFloatToHalf(uint bits)
         {
             var half = HalfType();
-            var value = Bitcast(_floatType, bits);
-            var narrowed = _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type,
-                _module.AddInstruction(SpirvOp.FConvert, half, value), _module.Constant(half, 0));
-            var nan = SelectU(UCmp(SpirvOp.UGreaterThan, bits, UInt(0x7FFF_FFFF)), UInt(0xFE00), UInt(0x7E00));
-            return SelectU(IsNan(value), nan, Bitcast(_uintType, narrowed));
+            return Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type,
+                _module.AddInstruction(SpirvOp.FConvert, half, Bitcast(_floatType, bits)), _module.Constant(half, 0)));
         }
 
         private uint _packHalves;
@@ -2967,26 +2940,20 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A native f16 result as the low half of a word for EmitHalfResult. The clamp is EmitClampToUnitInterval's; without
-        // it a NaN becomes 0x7E00 with its sign, as the narrowing makes it.
+        // A native f16 result as the low half of a word for EmitHalfResult. The clamp is EmitClampToUnitInterval's.
         private uint EmitNativeHalfResult(Gen5ShaderInstruction instruction, uint destination, uint value)
         {
-            var clamp = instruction.Control is Gen5Vop3Control { Clamp: true };
-            if (clamp)
+            if (instruction.Control is Gen5Vop3Control { Clamp: true })
             {
                 value = ClampHalvesToUnitInterval(value, _halfType, _boolType, HalfConstant(0), HalfConstant(0x3C00));
             }
 
-            var bits = Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0)));
-            return EmitHalfResult(instruction, destination, clamp ? bits : SelectU(
-                _module.AddInstruction(SpirvOp.IsNan, _boolType, value),
-                BitwiseOr(BitwiseAnd(bits, UInt(0x8000)), UInt(0x7E00)),
-                bits));
+            return EmitHalfResult(instruction, destination,
+                Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0))));
         }
 
         // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 Fma of the pairs
-        // where the device has shaderFmaFloat16 (FusedHalfMultiplyAdd). A NaN lane becomes 0x7E00 with its sign, as the
-        // narrowing of the lane makes it.
+        // where the device has shaderFmaFloat16 (FusedHalfMultiplyAdd).
         private bool TryEmitNativePackedF16(Gen5ShaderInstruction instruction, Gen5Vop3pControl control, out uint result)
         {
             result = 0;
@@ -3027,10 +2994,7 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.FmaKhr, type, left, right, addend);
         }
 
-        // The bits of a native f16 pair result: clamped as EmitClampToUnitInterval does, or with each NaN lane made 0x7E00 with
-        // its sign. The NaN lanes are found on the bits: a half's magnitude plus 0x3FF carries into its top bit exactly when it
-        // is above infinity's 0x7C00, and that bit minus itself shifted to the half's bottom covers the 15 bits below the sign.
-        // NVIDIA compiles this to fewer instructions than a vector OpIsNan and two selects.
+        // The bits of a native f16 pair result: clamped as EmitClampToUnitInterval does.
         private uint NativeHalfPairResult(uint value, bool clamp)
         {
             var bool2 = _module.TypeVector(_boolType, 2);
@@ -3040,10 +3004,7 @@ public static partial class Gen5SpirvTranslator
                     Bitcast(_half2Type, UInt(0)), Bitcast(_half2Type, UInt(0x3C00_3C00))));
             }
 
-            var bits = Bitcast(_uintType, value);
-            var nan = BitwiseAnd(IAdd(BitwiseAnd(bits, UInt(0x7FFF_7FFF)), UInt(0x03FF_03FF)), UInt(0x8000_8000));
-            var lanes = _module.AddInstruction(SpirvOp.ISub, _uintType, nan, ShiftRightLogical(nan, UInt(15)));
-            return BitwiseXor(bits, BitwiseAnd(BitwiseXor(bits, UInt(0x7E00_7E00)), lanes));
+            return Bitcast(_uintType, value);
         }
 
         // A packed source as an f16 pair: op_sel and op_sel_hi pick the half of each lane and neg_lo and neg_hi flip its sign,
@@ -5825,15 +5786,23 @@ public static partial class Gen5SpirvTranslator
         private uint NanIgnoringMinMax(uint operation, uint left, uint right, uint type = 0)
         {
             type = type == 0 ? _floatType : type;
+            if (KeepsNan(type)) return Ext(NumberMinMax(operation), type, left, right);
             var result = Ext(operation, type, left, right);
-            result = _module.AddInstruction(SpirvOp.Select, type, IsNan(right, type), left, result);
-            return _module.AddInstruction(SpirvOp.Select, type, IsNan(left, type), right, result);
+            result = _module.AddInstruction(SpirvOp.Select, type, IsNanBits(right), left, result);
+            return _module.AddInstruction(SpirvOp.Select, type, IsNanBits(left), right, result);
         }
+
+        // NMin (79) and NMax (80) return the other operand when one is NaN, as the guest does; FMin (37) and FMax (40) leave
+        // that undefined.
+        private static uint NumberMinMax(uint operation) => operation == 37 ? 79u : 80u;
+
+        private bool KeepsNan(uint type) =>
+            _request.ShaderSignedZeroInfNanPreserveFloat32Supported || (type != 0 && (type == _halfType || type == _half2Type));
 
         // A module that declares SignedZeroInfNanPreserve keeps OpIsNan exact; without it a driver may assume no NaN, and
         // the test reads the bits. A native f16 value is under the 16-bit float controls.
         private uint IsNan(uint value, uint type = 0) =>
-            _request.ShaderSignedZeroInfNanPreserveFloat32Supported || (type != 0 && type == _halfType)
+            KeepsNan(type)
                 ? _module.AddInstruction(SpirvOp.IsNan, _boolType, value)
                 : IsNanBits(value);
 
@@ -6682,19 +6651,19 @@ public static partial class Gen5SpirvTranslator
         // spacing, so each exponent below the normal range drops one more single-precision mantissa bit.
         private uint TruncateFloat32ForPack(uint value)
         {
+            // A normal half keeps the float's top ten fraction bits. Below 2^-14 the half counts steps of 2^-24, which the
+            // float product and Trunc give exactly; that path passes NaN on too, so one unsigned compare picks both. A finite
+            // value beyond the half range becomes its largest one. Every f32 pattern converts as before (exhaustive check);
+            // Ghost of Yotei's upscaler, 46 conversions a pixel, runs 13 % faster than with the integer shifts this replaces.
             var bits = Bitcast(_uintType, value);
             var magnitude = BitwiseAnd(bits, UInt(0x7FFF_FFFF));
-            var exponent = ShiftRightLogical(magnitude, UInt(23));
-            var clamped = Ext(44, _uintType, exponent, UInt(103), UInt(113)); // UClamp
-            var discarded = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(126), clamped);
-            var raw = BitwiseAnd(bits, ShiftLeftLogical(UInt(uint.MaxValue), discarded));
-            raw = SelectU(UCmp(SpirvOp.ULessThan, exponent, UInt(103)), BitwiseAnd(bits, UInt(0x8000_0000)), raw);
-            var overflow = LogicalAnd(
-                UCmp(SpirvOp.UGreaterThanEqual, magnitude, UInt(0x4780_0000)),
-                UCmp(SpirvOp.ULessThan, magnitude, UInt(0x7F80_0000)));
+            var steps = Ext(3, _floatType, _module.AddInstruction(SpirvOp.FMul, _floatType, value, Float(16777216f)));
+            var small = Bitcast(_uintType, _module.AddInstruction(SpirvOp.FMul, _floatType, steps, Float(5.9604644775390625e-8f)));
+            var smallOrNan = UCmp(SpirvOp.UGreaterThan, ISubU(magnitude, UInt(0x3880_0000)), UInt(0x4700_0000));
+            var truncated = SelectU(smallOrNan, small, BitwiseAnd(bits, UInt(0xFFFF_E000)));
+            var overflow = UCmp(SpirvOp.ULessThan, ISubU(magnitude, UInt(0x4780_0000)), UInt(0x3800_0000));
             var largest = BitwiseOr(BitwiseAnd(bits, UInt(0x8000_0000)), UInt(0x477F_E000));
-            var nan = UCmp(SpirvOp.UGreaterThan, magnitude, UInt(0x7F80_0000));
-            return Bitcast(_floatType, SelectU(nan, bits, SelectU(overflow, largest, raw)));
+            return Bitcast(_floatType, SelectU(overflow, largest, truncated));
         }
 
         private uint Ext(uint operation, uint resultType, params uint[] operands)

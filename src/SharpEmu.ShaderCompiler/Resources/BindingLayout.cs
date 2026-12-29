@@ -412,7 +412,23 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // Where the elements of each heap view of the program are for the draw (HeapView), two dwords each.
     public uint HeapViewCount { get; init; }
     public IReadOnlyList<uint> UserDataRegisters { get; init; } = [];
-    public IReadOnlyList<DescriptorBinding> Descriptors { get; init; } = [];
+    public IReadOnlyList<DescriptorBinding> Descriptors
+    {
+        get;
+        init
+        {
+            field = value;
+            (_lowKinds, _highKinds) = (0, 0);
+            foreach (var binding in value)
+            {
+                ref var kinds = ref (uint)binding.Kind < 64 ? ref _lowKinds : ref _highKinds;
+                kinds |= 1UL << (int)((uint)binding.Kind & 63);
+            }
+        }
+    } = [];
+
+    // The kinds Descriptors holds, one bit each: most of the kinds a stage is asked for are absent.
+    private readonly ulong _lowKinds, _highKinds;
 
     // Out-of-range loads read up to five consecutive zero words from the aligned header.
     public const int TableFlattenedLengthDword = 7;
@@ -456,7 +472,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public uint CompareSamplersDword => StorageImageSwizzlesDword + (StorageImageSwizzleCount + 1) / 2;
     public uint CompareImagesDword => CompareSamplersDword + (CompareSamplerCount + 7) / 8;
     public uint BufferFormatsDword => CompareImagesDword + (CompareImageCount + 31) / 32;
-    public uint HeapViewsDword => BufferFormatsDword + BufferFormatCount;
+    public uint HeapViewsDword => _heapViewsDword != 0 ? _heapViewsDword - 1 : (_heapViewsDword = BufferFormatsDword + BufferFormatCount + 1) - 1;
+
+    // One more than HeapViewsDword once it was asked for: every bound stage of every draw asks several times, and it sums the
+    // whole layout.
+    private uint _heapViewsDword;
 
     // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output.
     public uint ObjectIdDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
@@ -506,6 +526,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     // Called for every bound stage of every draw: an indexed loop allocates no closure or enumerator.
     public DescriptorBinding? Find(DescriptorBindingKind kind)
     {
+        if ((((uint)kind < 64 ? _lowKinds : _highKinds) & (1UL << (int)((uint)kind & 63))) == 0)
+        {
+            return null;
+        }
+
         var descriptors = Descriptors;
         for (var index = 0; index < descriptors.Count; index++)
         {

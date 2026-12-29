@@ -45,6 +45,18 @@ public sealed class GuestGpuMemory : IDisposable
 
     public long SpanVersion => Interlocked.Read(ref _spanVersion);
 
+    private const int MappedGroupBits = 30;
+    private readonly bool[] _mappedGroups = new bool[TrackerLayout.SpaceBytes >> MappedGroupBits];
+
+    // Whether a span or a lazy range has been registered in the address's GiB, mapped or not by now.
+    public bool HeldMapping(ulong address) => Volatile.Read(ref _mappedGroups[address >> MappedGroupBits]);
+
+    private void NoteMappedGroups(ulong address, ulong size)
+    {
+        for (var group = address >> MappedGroupBits; group <= (address + size - 1) >> MappedGroupBits; group++)
+            Volatile.Write(ref _mappedGroups[group], true);
+    }
+
     public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
@@ -99,11 +111,13 @@ public sealed class GuestGpuMemory : IDisposable
         bool handled;
         if (kind == FaultKind.Write)
         {
-            handled = (buffers?.MarkCpuWrite(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
+            // The page opens for reads, too, and the store may leave some of the bytes an image has on it: they land first.
+            _ = images?.LandForCpuRead(address, faultSize);
+            handled = (buffers?.MarkCpuStore(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
         }
         else
         {
-            handled = buffers?.DownloadToCpu(address, faultSize) ?? false;
+            handled = (images?.LandForCpuRead(address, faultSize) ?? false) | (buffers?.DownloadToCpu(address, faultSize) ?? false);
         }
 
         if (!handled && kind == FaultKind.Write && TryRetryReleasedWrite(address, faultSize))
@@ -142,6 +156,8 @@ public sealed class GuestGpuMemory : IDisposable
         if (!fill && (Overlaps(destination, argument, size) || !Covers(argument, size) ||
             !GuestPermitsThroughout(argument, size, GuestPageProtection.Read) || Buffers?.MayHoldGpuData(argument, size) == true))
             return false;
+        // The copy reads past the read watches.
+        if (!fill) _ = Images?.LandForCpuRead(argument, size);
         if (!backing.TryResolveBackingAlias(destination, size, out _) ||
             (!fill && !backing.TryResolveBackingAlias(argument, size, out _))) return false;
 
@@ -368,7 +384,7 @@ public sealed class GuestGpuMemory : IDisposable
         }
         else
         {
-            _ = MarkCpuWrite(address, size);
+            _ = MarkCpuWrite(address, size, storeFollows: true);
         }
     }
 
@@ -402,7 +418,9 @@ public sealed class GuestGpuMemory : IDisposable
     }
 
 
-    public bool MarkCpuWrite(ulong address, ulong size)
+    public bool MarkCpuWrite(ulong address, ulong size) => MarkCpuWrite(address, size, storeFollows: false);
+
+    private bool MarkCpuWrite(ulong address, ulong size, bool storeFollows)
     {
         if (!CoversWrites(address, size))
         {
@@ -414,7 +432,7 @@ public sealed class GuestGpuMemory : IDisposable
             Interlocked.Increment(ref _lazyCoveredWrites);
         }
 
-        _ = Buffers?.MarkCpuWrite(address, size);
+        _ = storeFollows ? Buffers?.MarkCpuStore(address, size) : Buffers?.MarkCpuWrite(address, size);
         _ = Images?.MarkCpuWrite(address, size);
         return true;
     }
@@ -459,9 +477,10 @@ public sealed class GuestGpuMemory : IDisposable
             return;
         }
 
-        if (Buffers is { } buffers && buffers.MayHoldGpuData(address, size))
+        if (Buffers is { } buffers)
         {
-            _ = buffers.MarkCpuWrite(address, size);
+            if (buffers.MayHoldGpuData(address, size)) _ = buffers.MarkCpuStore(address, size);
+            else buffers.PrepareCpuStore(address, size);
         }
 
         _ = Images?.MarkCpuWrite(address, size);
@@ -519,6 +538,7 @@ public sealed class GuestGpuMemory : IDisposable
         try
         {
             _lazySpans.Add(address, size);
+            NoteMappedGroups(address, size);
             Volatile.Write(ref _lazySnapshot, _lazySpans.Snapshot());
         }
         finally
@@ -599,6 +619,7 @@ public sealed class GuestGpuMemory : IDisposable
             try
             {
                 _spans.Add(address, size);
+                NoteMappedGroups(address, size);
                 Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
                 Interlocked.Increment(ref _spanVersion);
             }

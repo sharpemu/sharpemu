@@ -247,6 +247,12 @@ internal interface IShaderPipelineHost
     {
     }
 
+    // The first draw of a vertex or mesh program is resolved; the host can start compiling what depends on the program and on
+    // the rasterization state in these parameters (ShaderPipelineCache.FillRasterization) alone.
+    void VertexProgramResolved(ShaderProgramInfo program, ulong module, PipelineStaticParameters parameters)
+    {
+    }
+
     // A vertex or mesh program was recorded for the prewarm under prewarmIdentity (ShaderPrewarmList.Identity); the host
     // records the states it compiles the program's pre-rasterization libraries with.
     void VertexProgramRecorded(ulong module, ulong prewarmIdentity)

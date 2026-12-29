@@ -14,6 +14,8 @@ public sealed partial class GuestImageCache
     private const ulong MigrationDelayFrames = 4;
     private const ulong MigrationRetryFrames = 30;
     private const int MaxDeviceMemoryReports = 24;
+    private const ulong IdleTargetFrames = 30;
+    private const ulong IdleTargetBytesPerFrame = 256 * MiB;
 
     private enum MigrationOutcome
     {
@@ -35,6 +37,8 @@ public sealed partial class GuestImageCache
     private ulong _budgetUsage;
     private ulong _budget;
     private ulong _migratedSinceBudget;
+    private ulong _idleTargetShortfall;
+    private ulong _movedOutBytes;
 
     public int SystemMemoryImageCount => _systemMemoryImages.Count;
 
@@ -43,6 +47,7 @@ public sealed partial class GuestImageCache
 
     private void ManageDeviceMemory(ulong tick)
     {
+        MoveIdleTargetsOut(tick);
         var exhaustions = _device.DeviceLocalExhaustions;
         if (exhaustions != _observedExhaustions)
         {
@@ -140,63 +145,151 @@ public sealed partial class GuestImageCache
                 return MigrationOutcome.Progress;
             }
 
-            if (free != long.MaxValue && free - (long)size < MigrationHeadroomBytes)
+            // A moved-out target is in use again: it comes back even near the budget, which then moves an unused one.
+            if (!image.MovedOutIdle && free != long.MaxValue && free - (long)size < MigrationHeadroomBytes)
             {
                 waiting = true;
                 continue;
             }
 
-            // Descriptor set 1 can name views of the old backing in elements no draw rebinds. The heap writes them again with
-            // views of the new backing before its next use and frees the old backing once none names it
-            // (CachedImage.DeferredBackingRelease), after the GPU work that read it. The descriptors that rewrite takes are
-            // reserved first: while the heap has no room for them the image stays where it is.
-            var heap = image.HeapChanged is not null ? HeapBackingMoves : null;
-            if (heap is not null && !heap.TryReserveRewrite(image))
+            switch (MoveToDeviceMemory(imageIdentifier, image))
             {
-                waiting = true;
-                continue;
+                case MigrationOutcome.Waiting:
+                    waiting = true;
+                    continue;
+                case MigrationOutcome.Blocked:
+                    return MigrationOutcome.Blocked;
             }
 
-            var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, _backingPool, deviceLocalOnly: true);
-            if (!replacement.Backing.Exists)
-            {
-                replacement.Dispose();
-                heap?.CancelRewrite(image);
-                return MigrationOutcome.Blocked;
-            }
-
-            replacement.CopyFrom(image);
-            image.ExchangeBacking(replacement);
-            if (image.Binding.IsBound || image.Binding.IsTarget)
-            {
-                image.Binding.NeedsRebind = true;
-                BumpStateEpoch();
-            }
-
-            InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-            if (image.HeapChanged is not null)
-            {
-                image.DeferredBackingRelease += () => RetireAfterCurrentTick(replacement);
-            }
-            else
-            {
-                RetireAfterCurrentTick(replacement);
-            }
-
-            _systemMemoryImages.Remove(imageIdentifier);
             moved += size;
             if (free != long.MaxValue)
             {
                 free -= (long)size;
             }
-
-            _migratedImages++;
-            _migratedBytes += size;
         }
 
         return _systemMemoryImages.Count == 0 ? MigrationOutcome.Done
             : waiting && moved == 0 ? MigrationOutcome.Waiting
             : MigrationOutcome.Progress;
+    }
+
+    // A pass that writes or samples an image in system memory runs at the speed of the bus: the first frames of a world load,
+    // whose full-screen passes use targets that were idle on the loading screen, ran past the operating system's GPU time limit.
+    // So the lookup of a moved-out target brings it back before the use; at the end of the frame would be too late.
+    private void BringBackMovedOutTarget(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        if (image is { MovedOutIdle: true, Backing.InSystemMemory: true, Parked: false, Binding.IsBound: false, Binding.IsTarget: false } &&
+            _scheduler.Active && !_scheduler.Current.IsInvalid && CanMoveBacking(image) &&
+            MoveToDeviceMemory(imageIdentifier, image) == MigrationOutcome.Blocked)
+        {
+            // The card has no room: the uses run on system memory, without a new try each, until the migration finds some.
+            image.MovedOutIdle = false;
+            _nextMigrationTick = _collectionTick + MigrationRetryFrames;
+        }
+    }
+
+    // Done, Waiting while the heap cannot take the new views, or Blocked without device-local memory for it.
+    private MigrationOutcome MoveToDeviceMemory(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        var size = image.Backing.AllocationSize;
+        // Descriptor set 1 can name views of the old backing in elements no draw rebinds. The heap writes them again with
+        // views of the new backing before its next use and frees the old backing once none names it
+        // (CachedImage.DeferredBackingRelease), after the GPU work that read it. The descriptors that rewrite takes are
+        // reserved first: while the heap has no room for them the image stays where it is.
+        var heap = image.HeapChanged is not null ? HeapBackingMoves : null;
+        if (heap is not null && !heap.TryReserveRewrite(image))
+        {
+            return MigrationOutcome.Waiting;
+        }
+
+        var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, _backingPool, deviceLocalOnly: true);
+        if (!replacement.Backing.Exists)
+        {
+            replacement.Dispose();
+            heap?.CancelRewrite(image);
+            return MigrationOutcome.Blocked;
+        }
+
+        replacement.CopyFrom(image);
+        image.ExchangeBacking(replacement);
+        if (image.Binding.IsBound || image.Binding.IsTarget)
+        {
+            image.Binding.NeedsRebind = true;
+            BumpStateEpoch();
+        }
+
+        InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+        if (image.HeapChanged is not null)
+        {
+            image.DeferredBackingRelease += () => RetireAfterCurrentTick(replacement);
+        }
+        else
+        {
+            RetireAfterCurrentTick(replacement);
+        }
+
+        image.MovedOutIdle = false;
+        _systemMemoryImages.Remove(imageIdentifier);
+        _migratedImages++;
+        _migratedBytes += size;
+        return MigrationOutcome.Done;
+    }
+
+    // Near the budget Windows moves memory to system memory by itself, often textures the frame reads, and brings it back late.
+    // Render targets the title stopped using cannot be deleted (only the GPU has their contents), so they make room instead.
+    private void MoveIdleTargetsOut(ulong tick)
+    {
+        var shortfall = Math.Min(_idleTargetShortfall, IdleTargetBytesPerFrame);
+        if (shortfall == 0 || tick < IdleTargetFrames || !_scheduler.Active || _scheduler.Current.IsInvalid)
+        {
+            return;
+        }
+
+        var moved = 0UL;
+        _recencyQueue.ForEachItemAtOrBeforeTick(tick - IdleTargetFrames, imageIdentifier =>
+        {
+            var image = _slots.TryGet(imageIdentifier);
+            if (image is not { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } || image.Backing.InSystemMemory ||
+                image.Binding.IsBound || image.Binding.IsTarget || image.Uses.VideoOut || !CanMoveBacking(image))
+            {
+                return false;
+            }
+
+            moved += MoveOut(image);
+            return moved >= shortfall;
+        });
+
+        _idleTargetShortfall -= Math.Min(_idleTargetShortfall, moved == 0 ? _idleTargetShortfall : moved);
+        if (moved != 0)
+        {
+            _movedOutBytes += moved;
+            ReportDeviceMemory($"Unused render targets moved to system memory: bytes={moved} total={_movedOutBytes}" + DescribeDeviceMemory());
+        }
+    }
+
+    // Returns the device-local bytes that are free once the GPU has copied the contents.
+    private ulong MoveOut(CachedImage image)
+    {
+        var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, systemMemoryOnly: true);
+        if (!replacement.Backing.Exists)
+        {
+            replacement.Dispose();
+            return 0;
+        }
+
+        var size = image.Backing.AllocationSize;
+        replacement.CopyFrom(image);
+        image.ExchangeBacking(replacement);
+        image.MovedOutIdle = true;
+        InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+        // A sample of the budget counts them as on their way until the GPU is done with them (ShouldScanImages).
+        Interlocked.Add(ref _pendingBudgetBytes, (long)size);
+        _scheduler.QueueCompletionAction(() =>
+        {
+            replacement.Dispose();
+            Interlocked.Add(ref _pendingBudgetBytes, -(long)size);
+        });
+        return size;
     }
 
     // Moves the image to a new device-local backing as the budget moves an image placed in system memory.
@@ -206,6 +299,19 @@ public sealed partial class GuestImageCache
         _slots[imageIdentifier].Backing.InSystemMemory = true;
         _systemMemoryImages.Add(imageIdentifier);
         _ = MigrateSystemMemoryImages(long.MaxValue);
+    }
+
+    internal void MoveIdleTargetsOutForTest(ulong shortfall, ulong tick)
+    {
+        using var held = _lock.Hold();
+        _idleTargetShortfall = shortfall;
+        MoveIdleTargetsOut(tick);
+    }
+
+    internal void ManageDeviceMemoryForTest(ulong tick)
+    {
+        using var held = _lock.Hold();
+        ManageDeviceMemory(tick);
     }
 
     private static bool CanMoveBacking(CachedImage image) =>

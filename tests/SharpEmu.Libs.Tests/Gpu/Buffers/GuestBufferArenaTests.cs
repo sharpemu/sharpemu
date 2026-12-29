@@ -182,6 +182,47 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A game that streams large buffers through one mapping after another would otherwise keep the memory of them all.
+    [Fact]
+    public void AnArenaGivesItsMemoryBackBehindItsLastRange()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        var pattern = Pattern(Region);
+        harness.Write(address, pattern);
+        var bound = SparseGuestArena.BoundBytes;
+        cache.SetCollectionThresholds(1, ulong.MaxValue);
+        void Collect(int ticks) => harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < ticks; tick++)
+            {
+                cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+        });
+
+        var first = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
+        Assert.True(first.IsArenaBacked);
+        Assert.Equal(bound + (long)Large, SparseGuestArena.BoundBytes);
+
+        // A copy of another queue still reads the range when it retires.
+        first.RetainForeignRead();
+        Collect(170);
+        Assert.False(cache.IsRegionRegistered(address, 0x1000));
+        Assert.Equal(bound + (long)Large, SparseGuestArena.BoundBytes);
+        first.ReleaseForeignRead();
+        Collect(1);
+        Assert.Equal(bound, SparseGuestArena.BoundBytes);
+
+        var again = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
+        Assert.True(again.IsArenaBacked);
+        Assert.Equal(pattern[..4096], harness.ReadBack(again, again.Offset(address), 4096));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void LargeRangesAcrossNeighbouringMappingsShareOneArena()
     {
@@ -263,6 +304,125 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
             cache.ObtainBuffer(address + Mib, Chunk, isWritten: true);
             Assert.False(Owner(cache, address + Mib).IsArenaBacked);
         });
+        harness.Shutdown();
+    }
+
+    // A buffer merged from many small ones has a stream score past the threshold, so its next merge takes the stream
+    // expansion. At the edge of the mapping that must not push the range out of the arena.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStreamExpansionAtTheMappingEdgeStaysInTheArena(bool atTheEnd)
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        harness.Write(address, Pattern(Region));
+
+        harness.Worker.Run(() =>
+        {
+            // The same requests, mirrored when they start from the end of the mapping.
+            GpuBuffer Obtain(ulong begin, ulong size) => cache.ObtainBuffer(
+                address + (atTheEnd ? Region - begin - size : begin), size, isWritten: true).Buffer;
+            for (var index = 0UL; index < 20; index++) Obtain(index * 0x10000, 0x4000);
+            var merged = Obtain(0, Large);
+            Assert.True(merged.IsArenaBacked);
+            Assert.True(merged.StreamScore > 16);
+            // Runs past the end of the merged buffer.
+            var next = Obtain(merged.RangeSize - 0x4000, 0x8000);
+            Assert.True(next.IsArenaBacked, $"standalone buffer of 0x{next.Size:X} bytes at 0x{next.CpuAddress:X}");
+            Assert.Equal(merged.Handle.Handle, next.Handle.Handle);
+        });
+        harness.Shutdown();
+    }
+
+    // In the arena growth copies nothing and is bounded. A standalone buffer doubles: a bounded step would copy all of it
+    // once per step.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void OnlyABufferInTheArenaGrowsByTheBoundedStep(bool arenas)
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!, backingBytes: 96 * Mib);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        cache.SparseArenasEnabled = arenas;
+        const ulong size = 36 * Mib;
+        var address = harness.MapBacked(80 * Mib, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            cache.ObtainBuffer(address, size, isWritten: true);
+            var grown = cache.ObtainBuffer(address + size - 0x4000, 0x8000, isWritten: true).Buffer;
+            Assert.Equal(arenas, grown.IsArenaBacked);
+            Assert.Equal(size + 0x4000 + (arenas ? BufferMergeRange.GrowthLimit : size), grown.RangeSize);
+        });
+        harness.Shutdown();
+    }
+
+    // The arena can still refuse the merged range. The range is then resolved again as a standalone buffer's.
+    [Fact]
+    public void ABufferTheArenaRefusesDoubles()
+    {
+        if (!Ready()) return;
+        const ulong mapping = 80 * Mib, size = 36 * Mib;
+        using var harness = new CacheHarness(_vulkan!, backingBytes: 2 * mapping);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var second = harness.MapBackedNeighbours(mapping, 2) + mapping;
+        harness.Worker.Run(() =>
+        {
+            Assert.True(cache.ObtainBuffer(second - mapping, Large, isWritten: true).Buffer.IsArenaBacked);
+            // Starts in the first mapping, whose arena ends before it does; the second mapping cannot get its own then.
+            Assert.False(cache.ObtainBuffer(second - 0x10000, size + 0x10000, isWritten: true).Buffer.IsArenaBacked);
+            var grown = cache.ObtainBuffer(second + size - 0x4000, 0x8000, isWritten: true).Buffer;
+            Assert.False(grown.IsArenaBacked);
+            Assert.Equal(2 * (size + 0x10000) + 0x4000, grown.RangeSize);
+        });
+        harness.Shutdown();
+    }
+
+    // A load grows an arena many times within one submission. The queue orders the binds; none waits for the GPU.
+    [Fact]
+    public void BindingMoreOfTheArenaDoesNotWaitForTheGpu()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        var pattern = Pattern(Region);
+        harness.Write(address, pattern);
+        harness.Worker.Run(() => Assert.True(cache.ObtainBuffer(address, Large, isWritten: true).Buffer.IsArenaBacked));
+        harness.Finish();
+
+        var work = harness.Worker.Run(() => new GpuBuffer(_vulkan!.DeviceInfo, harness.Scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, 64 * Mib));
+        var stillBusy = harness.Worker.Run(() =>
+        {
+            // Work that keeps the queue busy far longer than the binds below take.
+            var busy = 0UL;
+            for (var submission = 0; submission < 8; submission++)
+            {
+                for (var fill = 0u; fill < 128; fill++) work.Fill(0, work.Size, fill);
+                busy = harness.Scheduler.Flush();
+            }
+
+            for (var begin = 4 * Mib; begin + Large <= Region; begin += 4 * Mib) cache.ObtainBuffer(address + begin, Large, isWritten: true);
+            return !harness.Scheduler.IsTickComplete(busy);
+        });
+        Assert.True(stillBusy);
+        harness.Finish();
+        work.Dispose();
+
+        foreach (var probe in new[] { 0UL, 4 * Mib, 8 * Mib })
+        {
+            var owner = harness.Worker.Run(() => Owner(cache, address + probe));
+            Assert.True(owner.IsArenaBacked);
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(owner, owner.Offset(address + probe), 4096));
+        }
+
         harness.Shutdown();
     }
 }

@@ -243,6 +243,39 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
         Assert.Equal(0, ticketReads.Count);
     }
 
+    // A render worker that claims a draw refuses a read that a resolve worker reports to the shader's resources. The resolve worker takes the draw back
+    // while it is still queued there; once it has passed the draw by, the render worker resolves it the same way, and the render thread has no part in it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawTheResolveWorkerPassedByIsStillResolvedAheadOfTheStream(bool passedBy)
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (first, granule, _) = presenter.Harness.MapBackedSandwich();
+        var reader = (IShaderPipelineHost)presenter.Instance;
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        const BindingFlags hidden = BindingFlags.Instance | BindingFlags.NonPublic;
+        var resolver = new AgcExports.CommandStreamTranslation.SliceResolver();
+        var sink = (IResolvedCommandSink)typeof(AgcExports.CommandStreamTranslation.SliceResolver).GetField("_sink", hidden)!.GetValue(resolver)!;
+        var pipelines = new FakePipelineProvider { ReadsForGraphics = () => Assert.False(reader.TryReadGuestWord(first + granule, out _)) };
+        typeof(AgcExports.CommandStreamTranslation.SliceResolver).GetField("_executor", hidden)!.SetValue(resolver,
+            new RenderExecutor(new RecordingRenderHost(), pipelines, sink, new PendingGpuWrites(), new RecordPool()));
+        var draw = new AgcExports.DeferredDraw { Sequence = 5, Banks = RenderExecutorFixtures.Banks(), AutoArguments = RenderExecutorFixtures.Auto(3) };
+        draw.Offer();
+        Assert.True(draw.TryClaim());
+        if (passedBy) Assert.Equal(AgcExports.DeferredDraw.QueueAction.Skip, draw.Dequeue());
+
+        resolver.Resolve(translation, draw);
+
+        Assert.Null(draw.SerialReason);
+        Assert.Equal((passedBy, passedBy), (draw.Done.IsSet, draw.Record is not null));
+        if (!passedBy) Assert.Equal(AgcExports.DeferredDraw.QueueAction.Resolve, draw.Dequeue());
+    }
+
     // A remembered page serves later reads without the per-run publication check, so a page with a publication pending
     // anywhere on it is not remembered: a later read of the published range still sends the draw to the stream.
     [Fact]

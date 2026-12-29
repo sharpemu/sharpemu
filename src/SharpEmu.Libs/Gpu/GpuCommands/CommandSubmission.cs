@@ -162,6 +162,16 @@ public sealed class CommandSubmission
 
     internal ulong AdmissionOrdinal { get; set; }
 
+    // CommandStreamQueue.RunAhead.cs: the first label a compute list waits for, once read, the newest graphics submission it follows by a
+    // wait, and the one whose releases it may pass (0 when there is none).
+    internal LabelWait? FirstWait { get; set; }
+
+    internal bool FirstWaitRead { get; set; }
+
+    internal ulong FollowedOrdinal { get; set; }
+
+    internal ulong PassedOrdinal { get; set; }
+
     // When the guest made it (GuestClock).
     internal long MadeAt { get; set; }
 

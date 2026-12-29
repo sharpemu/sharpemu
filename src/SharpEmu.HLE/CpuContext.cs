@@ -20,6 +20,8 @@ public sealed class CpuContext(ICpuMemory memory, Generation generation)
 
     public Generation TargetGeneration { get; } = generation;
 
+    internal (ulong Base, ulong Size) GuestStack { get; init; }
+
     public ulong Rip { get; set; }
 
     /// <summary>

@@ -192,17 +192,33 @@ public sealed class Gen5SpirvAtomicTranslationTests
     }
 
     [Fact]
-    public void GlcBufferLoads_AreVolatileReadsOfCoherentBuffers()
+    public void GlcBufferLoads_AreVolatileReads()
     {
-        // BUFFER_LOAD_DWORD v1 glc against the V# in s[0:3], with no atomic in the program. A load past the wave's cache
-        // polls a word other thread groups write (a look-back over earlier groups' status words): the host must read it
-        // each time and see their stores, or the loop waiting for the word never ends.
+        // BUFFER_LOAD_DWORD v1 glc and BUFFER_STORE_DWORD v1 against the V# in s[0:3]. The load must read the word each time it
+        // runs. It decides no branch, so nothing orders a read after another thread group's store, and the guest buffers stay
+        // non-coherent (Gen5SpirvMemoryOrderTests covers the polls, whose buffers are coherent).
         var spirv = CompileComputeSpirv(
-            [0xE0304000, 0x80000100],
+            [0xE0304000, 0x80000100, 0xE0700004, 0x80000100],
             BufferDescriptorRegisters());
 
-        Assert.True(HasDecoration(spirv, CoherentDecoration));
+        Assert.False(HasDecoration(spirv, CoherentDecoration));
         Assert.True(HasVolatileLoad(spirv));
+    }
+
+    // DS_ADD_RTN_U32, DS_CMPST_RTN_B32, DS_APPEND and DS_ADD_U32 on the LDS in front of the same load. The value the first three
+    // return can be a lock or a ticket, behind which the load reads what the lane before stored; DS_ADD_U32 returns none.
+    [Theory]
+    [InlineData(0xD8800000u, 0x03000201u, true)]
+    [InlineData(0xD8C00000u, 0x03040201u, true)]
+    [InlineData(0xD8F80000u, 0x03000000u, true)]
+    [InlineData(0xD8000000u, 0x00000201u, false)]
+    public void GlcBufferLoadsBehindAReturningDataShareAtomic_ReadCoherentBuffers(uint word0, uint word1, bool coherent)
+    {
+        var spirv = CompileComputeSpirv(
+            [word0, word1, 0xE0304000, 0x80000100, 0xE0700004, 0x80000100],
+            BufferDescriptorRegisters());
+
+        Assert.Equal(coherent, HasDecoration(spirv, CoherentDecoration));
     }
 
     [Fact]

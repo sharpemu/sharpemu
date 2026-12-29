@@ -112,10 +112,8 @@ public static partial class Gen5SpirvTranslator
         private bool _guestLaneFromSubgroup;
         private readonly bool _hasIndirectControlFlow;
         private readonly Dictionary<uint, Dictionary<uint, uint>> _savedLaneValues = new();
-        private readonly bool _usesBufferAtomics;
-        // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
-        private readonly bool _usesGlcBufferLoads;
-        private bool CoherentBuffers => _usesBufferAtomics || _usesGlcBufferLoads;
+        // The program reads buffer words its other thread groups write while it runs: its guest buffers are Coherent.
+        private readonly bool _coherentBuffers;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -609,6 +607,7 @@ public static partial class Gen5SpirvTranslator
                 EmitMaskedStoreFunctions();
                 // Last: any function above may store through a device address.
                 EmitDeviceWriteMarkFunction();
+                EmitKeepMissingStoreFunction();
 
                 var model = _stage switch
                 {
@@ -1831,8 +1830,6 @@ public static partial class Gen5SpirvTranslator
                 component);
             StoreS(register.Value, value);
         }
-
-        private enum SharedMemoryPhase { None, Read, Write }
 
         private IReadOnlyList<ShaderBlock>? _dispatcherStartBlocks;
         private int _dispatcherStart;
@@ -5280,8 +5277,8 @@ public static partial class Gen5SpirvTranslator
 
             if (instruction.Opcode.StartsWith("BufferLoadDword", StringComparison.Ordinal))
             {
-                // The shared compact helpers emit ordinary loads. A GLC access must stay at the guest instruction.
-                if (_compactMemoryAccess && !control.Glc)
+                // The range helpers emit ordinary loads. A GLC access must stay at the guest instruction.
+                if ((_compactMemoryAccess || control.DwordCount > 1 && !_request.TraceDeviceAddressFaults) && !control.Glc)
                 {
                     var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, (int)control.DwordCount);
                     for (uint index = 0; index < control.DwordCount; index++)
@@ -5578,9 +5575,38 @@ public static partial class Gen5SpirvTranslator
             var componentCount = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();
             if (load) words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
+            ReturnAlignedHalfFloats(words, byteAddress, size, descriptorWord3, componentCount);
             var values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, componentCount, 4);
             _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
             _module.EndFunction();
+        }
+
+        // A dword-aligned 16_16_16_16_FLOAT element read in component order needs none of the general decode: its halves are the
+        // first two dwords, or zero when one of them lies past the buffer. The decoder returns them before it, with the same
+        // results. RTX 3080, a Ghost of Yotei denoiser pass with 128 such reads (cs E10E9CB1B1D29914): 2.6 -> 1.6 ms.
+        private void ReturnAlignedHalfFloats(uint[] words, uint byteAddress, uint size, uint descriptorWord3, uint componentCount)
+        {
+            const uint halfFloats = 71u << 12 | 0xFAC; // 16_16_16_16_FLOAT, XYZW
+            // The selectors of destinations the read does not have do not matter.
+            var used = BitwiseOr(UInt(0x7F000), ISubU(ShiftLeftLogical(UInt(1),
+                _module.AddInstruction(SpirvOp.IMul, _uintType, componentCount, UInt(3))), UInt(1)));
+            var plain = LogicalAnd(Equal(BitwiseAnd(byteAddress, UInt(3)), 0),
+                Equal(BitwiseAnd(BitwiseXor(descriptorWord3, UInt(halfFloats)), used), 0));
+            var plainLabel = _module.AllocateId();
+            var generalLabel = _module.AllocateId();
+            _module.AddStatement(SpirvOp.SelectionMerge, generalLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, plain, plainLabel, generalLabel);
+            _module.AddLabel(plainLabel);
+            var inside = IsDeviceBufferElementInRange(size, byteAddress, ISubU(ShiftLeftLogical(componentCount, UInt(1)), UInt(1)));
+            var values = new uint[4];
+            for (var destination = 0; destination < values.Length; destination++)
+            {
+                values[destination] = SelectU(inside, Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeExtract, _floatType,
+                    Ext(62, _vec2Type, words[destination / 2]), (uint)destination & 1)), UInt(0));
+            }
+
+            _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
+            _module.AddLabel(generalLabel);
         }
 
         private readonly Dictionary<(int Binding, uint Components), (uint Function, int Sites)> _boundFormatLoads = [];
@@ -5621,15 +5647,39 @@ public static partial class Gen5SpirvTranslator
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
                 _module.AddLabel();
-                var words = EmitBoundFormatLoadBody(binding, address, word3, components);
-                var result = components == 1
-                    ? words[0]
-                    : _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type,
-                        [.. words, .. Enumerable.Repeat(UInt(0), 4 - words.Length)]);
-                _module.AddStatement(SpirvOp.ReturnValue, result);
+                foreach (var known in CommonVertexFormats(components))
+                {
+                    // The format and the selectors of the components the load has.
+                    var mask = 0x7F000u | ((1u << (int)(3 * components)) - 1);
+                    var knownLabel = _module.AllocateId();
+                    var otherLabel = _module.AllocateId();
+                    var isKnown = Equal(BitwiseAnd(word3, UInt(mask)), known & mask);
+                    _module.AddStatement(SpirvOp.SelectionMerge, otherLabel, 0);
+                    _module.AddStatement(SpirvOp.BranchConditional, isKnown, knownLabel, otherLabel);
+                    _module.AddLabel(knownLabel);
+                    ReturnBoundFormatLoad(EmitBoundFormatLoadBody(binding, address, UInt(known), components));
+                    _module.AddLabel(otherLabel);
+                }
+
+                ReturnBoundFormatLoad(EmitBoundFormatLoadBody(binding, address, word3, components));
                 _module.EndFunction();
             }
+
+            void ReturnBoundFormatLoad(uint[] words) => _module.AddStatement(SpirvOp.ReturnValue, words.Length == 1
+                ? words[0]
+                : _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, [.. words, .. Enumerable.Repeat(UInt(0), 4 - words.Length)]));
         }
+
+        // Word 3 (DATA_FORMAT and DST_SEL) of the vertex formats a run-time decode tests for before the general decode: a known
+        // format decodes in a few instructions, the general one in several hundred. RTX 3080, the Ghost of Yotei cloth solver
+        // (cs C2A548AAAE05D492): -22 % GPU time.
+        private static uint[] CommonVertexFormats(uint components) => components switch
+        {
+            2 => [0x0E22C],          // 8_8_UNORM
+            3 => [0x4A3AC],          // 32_32_32_FLOAT
+            4 => [0x46FAC, 0x38FAC], // 16_16_16_16_SINT, 8_8_8_8_UNORM
+            _ => [],
+        };
 
         private uint[] EmitBoundFormatLoadBody(
             int bindingIndex,
@@ -7009,6 +7059,38 @@ public static partial class Gen5SpirvTranslator
                 ? LoadImageIntegerAddress(image, (int)ImageCoordinateComponentCount(resource))
                 : UInt(0);
 
+        // The comparison of a texel with the data under which a MIN or MAX without a returned value changes the texel, or
+        // null when the atomic has to run. Lanes that hit one texel wait for each other, so an atomic that changes nothing
+        // is worth a load. While only this operation works on the image its texels move one way, and a load that misses
+        // the newest value still proves the atomic idle.
+        private SpirvOp? TexelReplacedWhen(Gen5ShaderInstruction instruction, Gen5ImageControl image, SpirvImageResource resource, SpirvOp op)
+        {
+            var info = _request.Resources.Info;
+            if (image.Glc || !_request.Memory.TryGetIndex(instruction.Pc, 0, out var index) ||
+                _request.Memory[index].Resource != (uint)resource.ResourceIndex ||
+                info.Images[resource.ResourceIndex].IndirectRoot != DescriptorConstants.NoIndex ||
+                _request.Memory.Entries.Any(access => access.Kind == MemoryResourceKind.Image && access.Opcode != instruction.Opcode &&
+                    access.Resource < (uint)info.Images.Count && MayBeSameImage((int)access.Resource)))
+            {
+                return null;
+            }
+
+            // One T# is a resource of its own per class, dimension and mip mode, and a table may select any image.
+            bool MayBeSameImage(int other) =>
+                info.Images[other].Source == info.Images[resource.ResourceIndex].Source ||
+                info.Images[other].IndirectRoot != DescriptorConstants.NoIndex ||
+                info.GetCanonicalImageBinding((uint)other) == info.GetCanonicalImageBinding((uint)resource.ResourceIndex);
+
+            return op switch
+            {
+                SpirvOp.AtomicUMax => SpirvOp.ULessThan,
+                SpirvOp.AtomicUMin => SpirvOp.UGreaterThan,
+                SpirvOp.AtomicSMax => SpirvOp.SLessThan,
+                SpirvOp.AtomicSMin => SpirvOp.SGreaterThan,
+                _ => null,
+            };
+        }
+
         // One image operation over a resolved image object; its results are register writes.
         private bool EmitImageOperation(
             Gen5ShaderInstruction instruction,
@@ -7284,6 +7366,37 @@ public static partial class Gen5SpirvTranslator
                     image,
                     0,
                     coordinateComponentCount);
+                uint LoadData(uint register) => signed
+                    ? Bitcast(_intType, LoadV(register))
+                    : LoadV(register);
+                if (TexelReplacedWhen(instruction, image, resource, atomicOp) is { } replaced)
+                {
+                    EmitExecConditional(() =>
+                    {
+                        var data = LoadData(image.VectorData);
+                        var pointer = _module.AddInstruction(
+                            SpirvOp.ImageTexelPointer,
+                            _module.TypePointer(SpirvStorageClass.Image, resource.ComponentType),
+                            resource.Variable,
+                            coordinates,
+                            UInt(0));
+                        // Atomic too: an ordinary read would race with the atomics of the other lanes.
+                        var texel = _module.AddInstruction(SpirvOp.AtomicLoad, resource.ComponentType, pointer, UInt(1), UInt(0));
+                        EmitConditional(_module.AddInstruction(replaced, _boolType, texel, data), () =>
+                            EmitAtomic(
+                                atomicOp,
+                                resource.ComponentType,
+                                pointer,
+                                scope: 1,
+                                // Nothing else in the program works on the image, so no access can depend on an order here.
+                                semantics: 0,
+                                value: () => data,
+                                comparator: () => data));
+                    });
+
+                    return true;
+                }
+
                 EmitExecConditional(() =>
                 {
                     var pointer = _module.AddInstruction(
@@ -7292,9 +7405,6 @@ public static partial class Gen5SpirvTranslator
                         resource.Variable,
                         coordinates,
                         UInt(0));
-                    uint LoadData(uint register) => signed
-                        ? Bitcast(_intType, LoadV(register))
-                        : LoadV(register);
                     var original = EmitAtomic(
                         atomicOp,
                         resource.ComponentType,
@@ -8901,6 +9011,27 @@ public static partial class Gen5SpirvTranslator
             var words = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, logical);
             var slot = (uint)resource.SwizzleSlot;
             var map = LoadShaderDataDwordAtEntry(_request.Bindings.StorageImageSwizzlesDword + slot / 2);
+            if (_storeTexelScratch == 0)
+            {
+                _storeTexelScratch = _module.AddGlobalVariable(
+                    _module.TypePointer(SpirvStorageClass.Private, _uvec4Type), SpirvStorageClass.Private);
+                _module.AddName(_storeTexelScratch, "storeTexel");
+                _interfaces.Add(_storeTexelScratch);
+            }
+
+            // A zero map stores the words as they are, which most images do: the branch is on shader data, so it costs a store
+            // nothing, while the picks below cost Ghost of Yotei's full-screen passes 7 to 20 % of their time.
+            Store(_storeTexelScratch, words);
+            EmitConditional(IsNotZero(_module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map, UInt(slot % 2 * 16), UInt(16))), () =>
+                Store(_storeTexelScratch, MappedStoreTexel(resource, words, map, slot)));
+            var texel = Load(_uvec4Type, _storeTexelScratch);
+            return resource.ComponentKind == ImageComponentKind.Uint ? texel : Bitcast(resource.VectorType, texel);
+        }
+
+        private uint _storeTexelScratch;
+
+        private uint MappedStoreTexel(SpirvImageResource resource, uint words, uint map, uint slot)
+        {
             var physical = new uint[4];
             for (var channel = 0u; channel < 4; channel++)
             {
@@ -8926,8 +9057,7 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            var texel = _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);
-            return resource.ComponentKind == ImageComponentKind.Uint ? texel : Bitcast(resource.VectorType, texel);
+            return _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);
         }
 
         private uint LoadImageStoreComponent(
@@ -10304,7 +10434,7 @@ public static partial class Gen5SpirvTranslator
         // NVIDIA's driver can take a word of a bound buffer from before the program's own store to it, as in a loop that adds to
         // what it stored one round before.
         private bool LoadsAnew(int binding) => _glcLoad ||
-            !CoherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
+            !_coherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
 
         private uint LoadBufferWord(int binding, uint dwordAddress)
         {
@@ -10359,7 +10489,7 @@ public static partial class Gen5SpirvTranslator
                     IsTablePairInRange(binding, dwordAddress, address),
                     () =>
                     {
-                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 2u, 8u);
+                        var pair = _module.AddInstruction(SpirvOp.Load, _uvec2Type, TablePairPointer(address), 3u, 8u);
                         StoreV(register, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 0));
                         StoreV(register + 1, _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, pair, 1));
                     },

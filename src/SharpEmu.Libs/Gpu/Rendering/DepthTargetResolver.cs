@@ -101,7 +101,12 @@ public readonly record struct DepthStencilState(
     }
 }
 
-public readonly record struct DepthTargetState(DepthTargetResolution Target, DepthStencilState State);
+// Fields, so that reading a part of the target does not copy it.
+public record struct DepthTargetState(DepthTargetResolution Target, DepthStencilState State)
+{
+    public DepthTargetResolution Target = Target;
+    public DepthStencilState State = State;
+}
 
 // Resolves the depth target of a draw: the image request through the request builder, then the pipeline state.
 public static class DepthTargetResolver

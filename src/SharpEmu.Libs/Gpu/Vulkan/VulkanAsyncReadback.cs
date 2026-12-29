@@ -222,6 +222,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         public readonly CommandBuffer Command = command;
         public GpuBuffer? Staging;
         public bool Busy;
+        public long LastUse;
     }
 
     private readonly record struct SourceRead(ulong Begin, ulong End, ulong Value);
@@ -370,6 +371,12 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         }
 
         return false;
+    }
+
+    // Whether TryBegin finds a slot now.
+    internal bool HasFreeSlot
+    {
+        get { lock (_gate) return !_disposed && Array.Exists(_slots, static slot => slot.Index != 0 && !slot.Busy); }
     }
 
     public void WaitForFreeSlot(int timeoutMilliseconds)
@@ -708,8 +715,26 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     public delegate void ReadbackConsumer(int index, ReadOnlySpan<byte> bytes);
 
+    // A slot keeps the staging of the largest copy it ever made. A burst fills all the slots, the copies after it take the
+    // first free ones, and the rest would hold host memory for good.
+    internal void TrimIdleStaging(long now)
+    {
+        lock (_gate)
+        {
+            foreach (var slot in _slots)
+            {
+                if (slot.Busy || slot.Staging is null || now - slot.LastUse < StagingIdleMilliseconds) continue;
+                slot.Staging.Dispose();
+                slot.Staging = null;
+            }
+        }
+    }
+
+    internal const long StagingIdleMilliseconds = 10_000;
+
     private GpuBuffer EnsureStaging(Slot slot, ulong size)
     {
+        slot.LastUse = Environment.TickCount64;
         if (slot.Staging is { } existing && existing.Size >= size)
         {
             return existing;

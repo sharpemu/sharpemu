@@ -614,6 +614,49 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         }
     }
 
+    // Only the lower half has active lanes for the atomic, and loads of its own come first. Then every lane reads the word.
+    // The atomic stands in a block that an empty EXEC skips, as a compiler places it, or in one block with the read.
+    [Theory]
+    [InlineData("DsMinU32", true)]
+    [InlineData("DsMaxU32", true)]
+    [InlineData("DsMinF32", true)]
+    [InlineData("DsMaxF32", true)]
+    [InlineData("DsMinU32", false)]
+    [InlineData("DsMaxF32", false)]
+    public void ASharedMemoryAtomicOfOneHalf_IsReadByTheOther(string opcode, bool skippable)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VAndB32", 7, Operand(31), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VLshlrevB32", 7, Operand(2), Gen5Operand.Vector(7)));
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(2), Gen5Operand.Vector(2)));
+        // Positive floats order as their bits do, so the integer and the float forms give the same words.
+        Add(Vop2(0, "VAddU32", 3, Operand(1), Gen5Operand.Vector(2)));
+        Add(Vop1(0, "VCvtF32U32", 3, Gen5Operand.Vector(3)));
+        Add(MoveVector(0, 9, opcode.StartsWith("DsMin", StringComparison.Ordinal) ? 0x7F7FFFFFu : 0u));
+        Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(7), Gen5Operand.Vector(9)], []));
+        Add(Vopc(0, "VCmpxGtU32", Operand(32), 2));
+        var branch = Add(Branch(0, skippable ? "SCbranchExecz" : "SBranch", 0));
+        // The buffer holds zeros. Each load waits for the address of the one before.
+        var atomicBlock = Add(BufferAccess(0, "BufferLoadDword", 4, vectorData: 8, offsetEnabled: true, vectorAddress: 6));
+        for (var load = 0; load < 7; load++)
+        {
+            Add(Vop2(0, "VAddU32", 6, Gen5Operand.Vector(8), Gen5Operand.Vector(6)));
+            Add(BufferAccess(0, "BufferLoadDword", 4, vectorData: 8, offsetEnabled: true, vectorAddress: 6));
+        }
+        Add(Vop2(0, "VAddU32", 3, Gen5Operand.Vector(8), Gen5Operand.Vector(3)));
+        Add(DataShare(0, opcode, false, [Gen5Operand.Vector(7), Gen5Operand.Vector(3)], []));
+        var after = Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Point(branch, skippable ? after : atomicBlock);
+        Add(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(7)], [4]));
+
+        var lanes = Run(localDataShareDwords: 64);
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(BitConverter.SingleToUInt32Bits((lane & 31) + 1), lanes[lane]);
+        }
+    }
+
     [Fact]
     public void AnExecLoop_RunsEveryLaneItsOwnCount()
     {

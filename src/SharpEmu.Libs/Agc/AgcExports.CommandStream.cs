@@ -486,8 +486,11 @@ public static partial class AgcExports
 
             PendingMark[]? predicted = null;
             HeldWriterTemplates.Template? template = null;
+            NewDrawPair? newPair = null;
             if (_resolvePool is { } pool && Producing && _executor.DrawHasTargets(banks) &&
                 (DrawKnownNotToWrite(banks, out var writer) ||
+                 // An automatic draw with its counts in guest memory can resolve into two records.
+                 !writer && (indexed || autoArguments.IndirectArgumentsAddress == 0) && (newPair = NewPairWithoutStores(banks)) is not null ||
                  writer && indexed && _currentQueueId == 0 && indexedArguments.Opcode == PacketOpcode.DrawIndexOffset2 &&
                  IndirectArguments is not null && indexedArguments.IndexCount != 0 && indexedArguments.InstanceCount != 0 &&
                  indexedArguments.IndirectArgumentsAddress == 0 && state.CurrentIndexSnapshot is null && state.CurrentVertexSnapshot is null &&
@@ -499,7 +502,8 @@ public static partial class AgcExports
                 if (predicted is not null)
                     foreach (var mark in predicted) IndirectArguments!.BeforeShaderWrite(mark.Address, mark.Size);
                 var deferStarted = DcbParseProfile.Begin();
-                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template, candidate: candidate);
+                DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template, candidate: candidate,
+                    newPair: newPair);
                 DcbParseProfile.RecordDraw(deferStarted);
                 state.CurrentIndexSnapshot = null;
                 state.CurrentVertexSnapshot = null;

@@ -71,17 +71,26 @@ public static class EmbeddedVertexFetchDetector
 
     private sealed class TrackingState
     {
-        public ScalarInfo[] Scalars = new ScalarInfo[ScalarRegisterCount];
-        public ValueType[] Vectors = new ValueType[VectorRegisterCount];
-        public Dictionary<(uint Register, uint Lane), ScalarInfo> Lanes = [];
+        public ScalarInfo[] Scalars;
+        public ValueType[] Vectors;
+        public Dictionary<(uint Register, uint Lane), ScalarInfo> Lanes;
         public int VertexOffset = -1;
         public int InstanceOffset = -1;
 
-        public TrackingState Copy() => new()
+        public TrackingState() : this(new ScalarInfo[ScalarRegisterCount], new ValueType[VectorRegisterCount], [])
         {
-            Scalars = (ScalarInfo[])Scalars.Clone(),
-            Vectors = (ValueType[])Vectors.Clone(),
-            Lanes = new(Lanes),
+        }
+
+        // A copy allocates only its own arrays (an object initializer would first allocate the constructor's).
+        private TrackingState(ScalarInfo[] scalars, ValueType[] vectors, Dictionary<(uint Register, uint Lane), ScalarInfo> lanes)
+        {
+            Scalars = scalars;
+            Vectors = vectors;
+            Lanes = lanes;
+        }
+
+        public TrackingState Copy() => new((ScalarInfo[])Scalars.Clone(), (ValueType[])Vectors.Clone(), new(Lanes))
+        {
             VertexOffset = VertexOffset,
             InstanceOffset = InstanceOffset,
         };
@@ -523,9 +532,13 @@ public static class EmbeddedVertexFetchDetector
 
     private static void ClearLanes(Dictionary<(uint Register, uint Lane), ScalarInfo> lanes, uint register)
     {
-        foreach (var key in lanes.Keys.Where(key => key.Register == register).ToArray())
+        // Removing while enumerating is allowed for Dictionary; most calls find no lanes at all.
+        foreach (var key in lanes.Keys)
         {
-            lanes.Remove(key);
+            if (key.Register == register)
+            {
+                lanes.Remove(key);
+            }
         }
     }
 }

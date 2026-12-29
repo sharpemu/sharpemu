@@ -64,6 +64,23 @@ public sealed class WriteTickMap
         }
     }
 
+    public WriteTickMap Clone()
+    {
+        var copy = new WriteTickMap { _chunks = new Chunk?[_chunks.Length], _count = _count, _floor = _floor };
+        for (var index = 0; index < _chunks.Length; index++)
+        {
+            if (_chunks[index] is { } chunk)
+            {
+                copy._chunks[index] = new Chunk
+                {
+                    UniformTick = chunk.UniformTick, MaxTick = chunk.MaxTick, Granules = (ulong[]?)chunk.Granules?.Clone(),
+                };
+            }
+        }
+
+        return copy;
+    }
+
     public ulong MaxTick(ulong begin, ulong size)
     {
         var tick = _floor;

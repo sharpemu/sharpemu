@@ -8,6 +8,9 @@ public interface IGuestImageStore
     // Returns true when recovery completes, even if a later operation adds a new watch.
     bool MarkCpuWrite(ulong address, ulong size);
 
+    // A guest read of a page that a GPU-written image holds. Returns true once the image's bytes are in guest memory.
+    bool LandForCpuRead(ulong address, ulong size) => false;
+
     // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
     bool IsRangeUncached(ulong address, ulong size) => false;
 

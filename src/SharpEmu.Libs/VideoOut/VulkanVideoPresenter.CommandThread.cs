@@ -1264,6 +1264,7 @@ internal static partial class VulkanVideoPresenter
                 {
                     _unitHead++;
                     var item = unit.Item!;
+                    RecordHullsAhead(item);
                     var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
                     Execute(item);
                     CompleteItem(item);
@@ -1553,28 +1554,6 @@ internal static partial class VulkanVideoPresenter
         {
             if (segment.Count == 0) return;
             var translation = _presenter._translation;
-            if (Volatile.Read(ref _waitingForSequence) != long.MaxValue)
-            {
-                var landed = 0;
-                for (var i = segment.First; i < end; i++)
-                {
-                    var item = slice.Items[i];
-                    if (item.Work is not { } work)
-                    {
-                        RunAttached(item, segment, ref landed);
-                        CompleteItem(item);
-                        continue;
-                    }
-
-                    translation.ReleaseJoined(AgcExports.CommandStreamTranslation.ReleaseSequence(work));
-                    translation.RecycleJoined(work);
-                    CompleteItem(item);
-                    if (RenderPhaseProfile.Enabled)
-                        Diagnostics.ItemCostTally.Note(work.CostKind, Diagnostics.ItemCostTally.Joined, 0);
-                }
-                return;
-            }
-
             // When a store lands, the writes in front of it have run and those behind it still count as pending: a read that comes now waits for them
             // instead of laying the store over their bytes.
             if (segment.Attached != 0)
@@ -1590,6 +1569,8 @@ internal static partial class VulkanVideoPresenter
                     }
 
                     translation.ReleaseJoined(release);
+                    // A producer that waits for one of the items in front goes on while this one runs.
+                    if (i != segment.First && Volatile.Read(ref _waitingForSequence) != long.MaxValue) CompleteItem(slice.Items[i - 1]);
                     RunAttached(slice.Items[i], segment, ref landed);
                 }
             }
@@ -1952,6 +1933,21 @@ internal static partial class VulkanVideoPresenter
                 Diagnostics.ItemCostTally.Note(item.Work?.CostKind ?? Diagnostics.ItemCostTally.Other, stage, Stopwatch.GetTimestamp() - started);
         }
 
+        // Records the hulls of the tessellated draws that start at the item together, before the first of the draws. A draw behind an order point or a
+        // wait of the guest must read what was written before it, so either ends the batch.
+        private void RecordHullsAhead(Item first)
+        {
+            var translation = _presenter._translation;
+            if (translation is null || !translation.TryAddHull(first.Work)) return;
+            for (var next = _unitHead; next < _units.Count && _units[next] is { Slice: null, Item: { } item } && item.OrderPoint == first.OrderPoint &&
+                item.GuestSyncs == first.GuestSyncs && translation.TryAddHull(item.Work); next++)
+            {
+            }
+
+            ObserveOrderPoint(first.OrderPoint);
+            translation.RecordHullRun();
+        }
+
         private void RunInline(Item item, Action betweenItems)
         {
             var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -2103,7 +2099,8 @@ internal static partial class VulkanVideoPresenter
                 {
                     var data = item.Data.AsSpan(0, item.Length);
                     var disjoint = _memory is IGuestBackedSpace { SupportsDisjointPageOffsetAccess: true };
-                    var overGpu = item.Kernel || item.Joined;
+                    // A kernel store and a store of a segment were checked for metadata when they were posted and joined.
+                    var overGpu = item.Kernel || item.Joined || _presenter.LandsOverGpuBytes(item.Address, (ulong)item.Length);
                     if (item.RecordedOnGpu && _presenter._bufferCache.TryLandRecordedStore(item.Address, data))
                     {
                         RetireStoreLocked(item, true);

@@ -11,6 +11,9 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
+[StructLayout(LayoutKind.Sequential)]
+internal readonly record struct KeptStore(ulong Address, uint Value, uint Mask);
+
 // Turns the GPU fault bitmap into buffers: a compute pass lists faulted pages per area.
 public sealed unsafe class BdaFaultProcessor : IDisposable
 {
@@ -24,8 +27,20 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private const ulong PageWriteAreaSize = MaxPageWrites * sizeof(ulong);
     public static long DeviceAddressWritePages;
 
-    // The trace records after the fault and write bitmaps, in words: [16..23] the first device-address fault, [24..31] the
-    // first unlinked call; [0..15] are unused. Shaders address them, and the write bitmap before them, from the buffer's end.
+    // Between the write bitmap and the trace records: the stores of shaders to pages no buffer covered (see the translator's
+    // KeepMissingStore). Four counter words, then address, value and mask per store.
+    // A scene change can make close to two million of them before the pages get their buffers.
+    internal const uint MaxKeptStores = 1 << 21;
+    internal const ulong KeptStoreHeaderBytes = 16;
+    internal const ulong KeptStoreBytes = 16;
+    private const ulong KeptStoreAreaSize = KeptStoreHeaderBytes + MaxKeptStores * KeptStoreBytes;
+    public static long KeptStores;
+    public static long KeptStoresDropped;
+    internal ulong KeptStoreOffset => 2 * _faultBufferSize;
+
+    // The trace records after the fault and write bitmaps and the kept stores, in words: [16..23] the first device-address fault, [24..31] the
+    // first unlinked call; [0..15] are unused. Shaders address them, and the write bitmap before them, from the buffer's end
+    // and the page table's length.
     private const ulong TraceRecordBytes = 128;
     private static long _reportedFaults;
     private static long _unlinkedCalls;
@@ -47,8 +62,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private readonly DescriptorSet[] _writeSets = new DescriptorSet[MaxPendingFaults];
     private readonly Pipeline _writePipeline;
     private bool _bitmapInitialized;
-    private ulong TraceOffset => 2 * _faultBufferSize;
-    private readonly GpuBuffer? _traceDownloadBuffer;
+    private ulong TraceOffset => KeptStoreOffset + KeptStoreAreaSize;
+    private readonly GpuBuffer _traceDownloadBuffer;
     private readonly ulong[] _faultAreas = new ulong[MaxPendingFaults];
     private readonly DescriptorSet[] _sets = new DescriptorSet[MaxPendingFaults];
     private readonly DescriptorSetLayout _layout;
@@ -66,6 +81,63 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     private bool _retryFaultScan;
     private bool _writeListOverflowed;
     public bool ScanPending => _writeScansInFlight != 0;
+    // The stores of the list that are in guest memory already, and how often the list was emptied. A scan recorded before the
+    // newest emptying counted stores the emptying took along.
+    private uint _keptStoresApplied;
+    private int _keptListEmptied;
+    // Half the list is used: it is emptied before the next scan.
+    private bool _keptListFilling;
+    // The count of the list behind each submission with a program that stores through addresses. The scan comes with a later submission, but once this
+    // one has ended the guest may use the memory for something else.
+    private const int MaxKeptCounts = 1024;
+    private readonly GpuBuffer _keptCountBuffer;
+    // Reading a count back takes the whole atom it lies in, while the submissions behind it still write theirs.
+    private readonly ulong _keptCountStride;
+    internal static ulong KeptCountStride(ulong nonCoherentAtomSize) => Math.Max(KeptStoreHeaderBytes, nonCoherentAtomSize);
+    private readonly Queue<(ulong Tick, int Slot, int List)> _keptCounts = new();
+    private int _nextKeptCount;
+    private bool _landsKeptStores;
+    private ulong _landedKeptTick;
+    // The last submission whose stores are not in guest memory yet, or 0.
+    internal ulong KeptStoresOnTheWay => _writerTick > _landedKeptTick ? _writerTick : 0;
+
+    private void NoteLanded(ulong tick)
+    {
+        _landedKeptTick = Math.Max(_landedKeptTick, tick);
+        _cache.ForgetWrittenBehindStores(tick);
+    }
+
+    // A scan looks at the GiB of the address space that hold or held a GPU mapping or a buffer: every address a shader may use
+    // lies there. The bits of stray addresses elsewhere wait for the next whole scan.
+    internal const int WholeScanInterval = 64;
+    private const ulong ScanGroupBytes = 1UL << 30;
+    private readonly bool[] _bufferGroups;
+    private readonly List<(uint First, uint Count)> _scanRuns = [];
+    private int _scansUntilWhole;
+
+    internal void NoteBuffer(ulong address, ulong size)
+    {
+        for (var group = address / ScanGroupBytes; group <= (address + size - 1) / ScanGroupBytes; group++) _bufferGroups[group] = true;
+    }
+
+    // The runs of bitmap groups the next scan looks at.
+    internal List<(uint First, uint Count)> PlanScan()
+    {
+        var memory = _cache.GpuMemory;
+        var whole = memory is null || _scansUntilWhole == 0;
+        _scansUntilWhole = whole ? WholeScanInterval - 1 : _scansUntilWhole - 1;
+        _scanRuns.Clear();
+        for (var group = 0u; group < _bufferGroups.Length; group++)
+        {
+            if (!whole && !_bufferGroups[group] && !memory!.HeldMapping(group * ScanGroupBytes)) continue;
+            if (_scanRuns.Count != 0 && _scanRuns[^1] is var run && run.First + run.Count == group)
+                _scanRuns[^1] = (run.First, run.Count + 1);
+            else
+                _scanRuns.Add((group, 1));
+        }
+
+        return _scanRuns;
+    }
 
     public BdaFaultProcessor(GpuDeviceInfo device, SubmissionScheduler scheduler, GuestBufferCache cache, int pageBits, ulong pageCount)
     {
@@ -75,9 +147,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _pageSize = 1UL << pageBits;
         _pageCount = pageCount;
         _faultBufferSize = pageCount / 8;
+        _bufferGroups = new bool[(pageCount << pageBits) / ScanGroupBytes];
         _faultBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
-            2 * _faultBufferSize + TraceRecordBytes);
+            2 * _faultBufferSize + KeptStoreAreaSize + TraceRecordBytes);
         _traceDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * 256);
+        _keptCountStride = KeptCountStride(device.NonCoherentAtomSize);
+        _keptCountBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxKeptCounts * _keptCountStride);
         _downloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageFaultAreaSize);
         _writeDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageWriteAreaSize);
 
@@ -131,6 +206,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             var pipelineInfo = new ComputePipelineCreateInfo
             {
                 SType = StructureType.ComputePipelineCreateInfo,
+                Flags = PipelineCreateFlags.CreateDispatchBaseBit,
                 Layout = _pipelineLayout,
                 Stage = new PipelineShaderStageCreateInfo
                 {
@@ -244,6 +320,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             var pipelineInfo = new ComputePipelineCreateInfo
             {
                 SType = StructureType.ComputePipelineCreateInfo,
+                Flags = PipelineCreateFlags.CreateDispatchBaseBit,
                 Layout = _pipelineLayout,
                 Stage = new PipelineShaderStageCreateInfo
                 {
@@ -308,7 +385,44 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal ulong UnpublishedWriterTick => HasUnpublishedWrites ? _writerTick : 0;
 
     // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
-    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
+    // Neither may it empty the kept stores: that runs completed work, and the buffers it merges can be those of what is submitted with this one.
+    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0 && !_keptListFilling;
+
+    // At the end of a submission.
+    internal void CountKeptStores()
+    {
+        var tick = _scheduler.CurrentTick;
+        if (!_writeScanRequested || _writerTick != tick || _keptCounts.Count == MaxKeptCounts) return;
+        var slot = _nextKeptCount;
+        _nextKeptCount = (slot + 1) % MaxKeptCounts;
+        _keptCountBuffer.CopyFrom(_scheduler.Current, FaultBuffer, KeptStoreOffset, (ulong)slot * _keptCountStride, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
+        _keptCounts.Enqueue((tick, slot, _keptListEmptied));
+        _scheduler.QueueCompletionAction(() => LandKeptStores(tick), releases: false);
+    }
+
+    // Puts the stores of the completed submissions into guest memory, in front of the first label or signal that tells the guest of their end.
+    internal void LandKeptStores(ulong completed)
+    {
+        if (_landsKeptStores) return;
+        _landsKeptStores = true;
+        try
+        {
+            while (_keptCounts.TryPeek(out var count) && count.Tick <= completed)
+            {
+                _keptCounts.Dequeue();
+                // Of a list that was emptied since, the copy in front of that has the stores.
+                if (count.List != _keptListEmptied) continue;
+                var offset = (ulong)count.Slot * _keptCountStride;
+                _keptCountBuffer.Invalidate(offset, KeptStoreHeaderBytes);
+                ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick, count.Tick);
+                NoteLanded(count.Tick);
+            }
+        }
+        finally
+        {
+            _landsKeptStores = false;
+        }
+    }
 
     public void ProcessFaultBuffer()
     {
@@ -322,6 +436,15 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 _retryFaultScan = true;
                 return;
             }
+        }
+
+        // The list is emptied once no scan is in flight, since those still take their stores from it, and scans can follow
+        // each other without a gap: wait for them here. That is once per half a list, at a scene change.
+        if (_keptListFilling && LastRecordedScanTick < _scheduler.CurrentTick)
+        {
+            _scheduler.Wait(_scheduler.CurrentTick - 1);
+            _scheduler.RunCompletedOperations();
+            if (_keptListFilling && !ScanPending) EmptyKeptStores(_keptStoresApplied);
         }
 
         _retryFaultScan = false;
@@ -338,77 +461,59 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         }
 
         _ = FaultBuffer;
-        var preBarrier = new BufferMemoryBarrier2
-        {
-            SType = StructureType.BufferMemoryBarrier2,
-            SrcAccessMask = AccessFlags2.ShaderWriteBit,
-            // The scan reads and clears the words; the next markers read and modify them.
-            DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit,
-            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            Buffer = _faultBuffer.Handle,
-            Offset = 0,
-            Size = scanWrites ? 2 * _faultBufferSize : _faultBufferSize,
-        };
+        // Only the count of the kept stores: there are none in almost every scan, and the list is read once there are.
+        var traceOffset = _currentArea * 256UL;
+        var keptOffset = traceOffset + TraceRecordBytes;
+        var before = stackalloc BufferMemoryBarrier2[3];
+        // The scan reads and clears the words; the next markers read and modify them.
+        before[0] = ScanBarrier(_faultBuffer, 0, scanWrites ? 2 * _faultBufferSize : _faultBufferSize,
+            AccessFlags2.ShaderWriteBit, AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit);
+        before[1] = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, AccessFlags2.ShaderWriteBit,
+            AccessFlags2.TransferReadBit | AccessFlags2.TransferWriteBit);
+        before[2] = ScanBarrier(_faultBuffer, KeptStoreOffset, KeptStoreHeaderBytes, AccessFlags2.ShaderWriteBit | AccessFlags2.TransferWriteBit,
+            AccessFlags2.TransferReadBit);
 
         _scheduler.EndRendering();
         var vk = _device.Vk;
         var command = new CommandBuffer(_scheduler.Current.Handle);
+        _scheduler.Current.NoteMappedMemoryWrite();
+        _faultBuffer.NoteGpuWrite(TraceOffset, TraceRecordBytes, PipelineStageFlags.TransferBit);
+        _traceDownloadBuffer.NoteGpuWrite(traceOffset, 256, PipelineStageFlags.TransferBit);
         VulkanSynchronization.PipelineBarrier(vk,
-            command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.ComputeShaderBit, DependencyFlags.ByRegionBit,
-            0, null, 1, &preBarrier, 0, null);
+            command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+            0, null, scanWrites ? 3u : 2u, before, 0, null);
+        var runs = PlanScan();
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
-        }
-        var set = _sets[_currentArea];
-        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-        {
-            vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &set, 0, null);
+            RecordScan(command, _pipeline, _sets[_currentArea], runs);
+            if (scanWrites) RecordScan(command, _writePipeline, _writeSets[_currentArea], runs);
+            var copies = stackalloc BufferCopy[2];
+            copies[0] = new BufferCopy(TraceOffset, traceOffset, TraceRecordBytes);
+            copies[1] = new BufferCopy(KeptStoreOffset, keptOffset, KeptStoreHeaderBytes);
+            vk.CmdCopyBuffer(command, _faultBuffer.Handle, _traceDownloadBuffer.Handle, scanWrites ? 2u : 1u, copies);
         }
         NativeBindingEpoch.Advance();
-        var threads = _pageCount / 32;
+        var clear = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, 0, AccessFlags2.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.TransferBit, PipelineStageFlags.TransferBit, 0, 0, null, 1, &clear, 0, null);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
+            vk.CmdFillBuffer(command, _faultBuffer.Handle, TraceOffset, TraceRecordBytes, 0);
         }
-        if (scanWrites)
-        {
-            var writeSet = _writeSets[_currentArea];
-            using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-            {
-                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _writePipeline);
-                vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &writeSet, 0, null);
-                vk.CmdDispatch(command, (uint)((threads + 63) / 64), 1, 1);
-            }
-        }
-        // The next shaders see the cleared bitmaps and the host sees the completed lists after the tick.
-        var postBarriers = stackalloc BufferMemoryBarrier2[3];
-        postBarriers[0] = preBarrier;
-        postBarriers[1] = new BufferMemoryBarrier2
-        {
-            SType = StructureType.BufferMemoryBarrier2,
-            SrcAccessMask = AccessFlags2.ShaderWriteBit,
-            DstAccessMask = AccessFlags2.HostReadBit,
-            SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
-            Buffer = _downloadBuffer.Handle,
-            Offset = offset,
-            Size = PageFaultAreaSize,
-        };
-        if (scanWrites)
-        {
-            postBarriers[2] = postBarriers[1];
-            postBarriers[2].Buffer = _writeDownloadBuffer.Handle;
-            postBarriers[2].Offset = writeOffset;
-            postBarriers[2].Size = PageWriteAreaSize;
-        }
+        // The next shaders see the cleared bitmaps and records and the host sees the completed lists after the tick.
+        var after = stackalloc BufferMemoryBarrier2[5];
+        after[0] = before[0];
+        after[1] = ScanBarrier(_faultBuffer, TraceOffset, TraceRecordBytes, AccessFlags2.TransferWriteBit, AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit);
+        after[2] = ScanBarrier(_downloadBuffer, offset, PageFaultAreaSize, AccessFlags2.ShaderWriteBit, AccessFlags2.HostReadBit);
+        after[3] = ScanBarrier(_traceDownloadBuffer, traceOffset, 256, AccessFlags2.TransferWriteBit, AccessFlags2.HostReadBit);
+        if (scanWrites) after[4] = ScanBarrier(_writeDownloadBuffer, writeOffset, PageWriteAreaSize, AccessFlags2.ShaderWriteBit, AccessFlags2.HostReadBit);
         VulkanSynchronization.PipelineBarrier(vk,
-            command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, 0,
-            0, null, scanWrites ? 3u : 2u, postBarriers, 0, null);
+            command, PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, 0,
+            0, null, scanWrites ? 5u : 4u, after, 0, null);
 
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
+        var keptList = _keptListEmptied;
+        var writer = _writerTick;
         if (scanWrites)
         {
             LastRecordedScanTick = scanTick;
@@ -417,33 +522,44 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             _scannedWriterTicks.Enqueue(_firstWriterTick);
             _firstWriterTick = ulong.MaxValue;
         }
-        if (_traceDownloadBuffer is not null)
-        {
-            _traceDownloadBuffer.CopyFrom(_scheduler.Current, _faultBuffer, TraceOffset, area * 256UL, TraceRecordBytes,
-                destinationAfter: AccessFlags.HostReadBit);
-            _faultBuffer.Fill(TraceOffset, TraceRecordBytes, 0);
-        }
         _scheduler.QueueCompletionAction(() =>
         {
-            if (_traceDownloadBuffer is not null)
+            uint keptStores = 0;
+            var inMemory = true;
+            var quiet = false;
+            _traceDownloadBuffer.Invalidate(area * 256UL, TraceRecordBytes);
+            var record = MemoryMarshal.Cast<byte, uint>(_traceDownloadBuffer.Mapped.Slice((int)area * 256, (int)TraceRecordBytes));
+            if (record[24] == 2)
             {
-                _traceDownloadBuffer.Invalidate(area * 256UL, TraceRecordBytes);
-                var record = MemoryMarshal.Cast<byte, uint>(_traceDownloadBuffer.Mapped.Slice((int)area * 256, (int)TraceRecordBytes));
-                if (record[24] == 2)
-                {
-                    var message = $"The shader called an unlinked function: hash=0x{((ulong)record[26] << 32 | record[25]):X16} pc=0x{record[27]:X} target=0x{((ulong)record[29] << 32 | record[28]):X16}.";
-                    if (StrictCompute) throw SubmissionScheduler.Fatal(message);
-                    // The wave that found no record ended at the call; like any other compute failure outside strict mode
-                    // the dispatch's result can be incomplete.
-                    var unlinked = Interlocked.Increment(ref _unlinkedCalls);
-                    if (unlinked <= 16 || (unlinked & (unlinked - 1)) == 0)
-                        Console.Error.WriteLine($"[GPU][WARN][UNLINKED_CALL] {message} count={unlinked}. The waves that made the call were ended; images can be incorrect. SHARPEMU_STRICT_COMPUTE=0 is set.");
-                }
-                if (record[16] != 0)
-                    Console.Error.WriteLine($"[GPU][DEVICE_ADDRESS_FAULT] scan_tick={scanTick} hash=0x{((ulong)record[18] << 32 | record[17]):X16} pc=0x{record[19]:X} address=0x{((ulong)record[21] << 32 | record[20]):X16} stage={record[22]}");
+                var message = $"The shader called an unlinked function: hash=0x{((ulong)record[26] << 32 | record[25]):X16} pc=0x{record[27]:X} target=0x{((ulong)record[29] << 32 | record[28]):X16}.";
+                if (StrictCompute) throw SubmissionScheduler.Fatal(message);
+                // The wave that found no record ended at the call; like any other compute failure outside strict mode
+                // the dispatch's result can be incomplete.
+                var unlinked = Interlocked.Increment(ref _unlinkedCalls);
+                if (unlinked <= 16 || (unlinked & (unlinked - 1)) == 0)
+                    Console.Error.WriteLine($"[GPU][WARN][UNLINKED_CALL] {message} count={unlinked}. The waves that made the call were ended; images can be incorrect. SHARPEMU_STRICT_COMPUTE=0 is set.");
             }
+            if (record[16] != 0)
+                Console.Error.WriteLine($"[GPU][DEVICE_ADDRESS_FAULT] scan_tick={scanTick} hash=0x{((ulong)record[18] << 32 | record[17]):X16} pc=0x{record[19]:X} address=0x{((ulong)record[21] << 32 | record[20]):X16} stage={record[22]}");
             if (scanWrites)
             {
+                // Before the reports: a report names a page, and the kept stores beside the reported ones would then count as
+                // older than bytes the GPU wrote.
+                _traceDownloadBuffer.Invalidate(keptOffset, KeptStoreHeaderBytes);
+                keptStores = MemoryMarshal.Read<uint>(_traceDownloadBuffer.Mapped[(int)keptOffset..]);
+                if (keptList == _keptListEmptied)
+                {
+                    var applied = _keptStoresApplied;
+                    ApplyCompletedKeptStores(keptStores, scanTick, writer);
+                    NoteLanded(writer);
+                    quiet = keptStores != 0 && applied == _keptStoresApplied;
+                    _keptListFilling = keptStores >= MaxKeptStores / 2;
+                }
+                else
+                {
+                    inMemory = keptStores == 0;
+                }
+
                 _writeDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
                 var pages = MemoryMarshal.Cast<byte, ulong>(_writeDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
                 _writeListOverflowed = pages[0] >= MaxPageWrites;
@@ -463,14 +579,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 _cache.NoteStoresReported();
             }
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
-            _faultRanges.Clear();
             _faultWindows.Clear();
             var faults = MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize));
             var count = Math.Min((uint)faults[0], MaxPageFaults - 1);
             for (var index = 1; index <= count; index++)
             {
                 var range = _cache.DeviceAddressFaultRange(faults[index], _pageSize);
-                _faultRanges.Add(range.Address, range.Size);
                 _faultWindows.Add(range);
                 GuestGpuMemoryHook.SelectDeviceFaultTracePage(faults[index]);
                 if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Traces(faults[index], _pageSize))
@@ -488,38 +602,207 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 }
             }
 
-            _faultRanges.ForEach((start, size) =>
+            // The kept stores go into guest memory before their pages get buffers, whose first upload then carries them.
+            if (inMemory)
             {
-                if (size > uint.MaxValue)
-                {
-                    throw SubmissionScheduler.Fatal("The fault range exceeds the buffer.");
-                }
+                MapFaultedPages(_faultWindows, scanTick);
+                // A scan still in flight takes its stores from the list. A quiet one waits for the writers no scan has seen
+                // as well, whose stores may not fit the copy.
+                if (_keptListFilling && !ScanPending && _keptCounts.Count == 0 || quiet && !HasUnpublishedWrites) EmptyKeptStores(keptStores);
+            }
+            else
+            {
+                // The copy that emptied the list has these stores; it completes first.
+                var windows = _faultWindows.ToArray();
+                _scheduler.QueueCompletionAction(() => MapFaultedPages(windows, scanTick), releases: false);
+            }
 
-                // Adjacent fault ranges of two mappings join into a range one read cannot cover; each keeps its own buffer.
-                if (_cache.CanReadGuest(start, size))
-                {
-                    _ = _cache.FindBuffer(start, size);
-                }
-                else
-                {
-                    foreach (var window in _faultWindows)
-                    {
-                        if (window.Address >= start && window.End <= start + size)
-                        {
-                            _ = _cache.FindBuffer(window.Address, window.Size);
-                        }
-                    }
-                }
-
-                if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Traces(start, size))
-                    SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Trace(start, size,
-                        $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
-            });
             _faultAreas[area] = 0;
         }, releases: false);
 
         _faultAreas[_currentArea++] = _scheduler.CurrentTick;
         _currentArea %= MaxPendingFaults;
+    }
+
+    private void RecordScan(CommandBuffer command, Pipeline pipeline, DescriptorSet set, List<(uint First, uint Count)> runs)
+    {
+        var vk = _device.Vk;
+        vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
+        vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _pipelineLayout, 0, 1, &set, 0, null);
+        foreach (var (first, count) in runs) vk.CmdDispatchBase(command, first, 0, 0, count, 1, 1);
+    }
+
+    private static BufferMemoryBarrier2 ScanBarrier(GpuBuffer buffer, ulong offset, ulong size, AccessFlags2 source, AccessFlags2 destination) => new()
+    {
+        SType = StructureType.BufferMemoryBarrier2,
+        SrcAccessMask = source,
+        DstAccessMask = destination,
+        SrcQueueFamilyIndex = Vk.QueueFamilyIgnored,
+        DstQueueFamilyIndex = Vk.QueueFamilyIgnored,
+        Buffer = buffer.Handle,
+        Offset = offset,
+        Size = size,
+    };
+
+    private void MapFaultedPages(IReadOnlyList<GuestSpan> windows, ulong scanTick)
+    {
+        _faultRanges.Clear();
+        foreach (var window in windows)
+            _faultRanges.Add(window.Address, window.Size);
+        _faultRanges.ForEach((start, size) =>
+        {
+            if (size > uint.MaxValue)
+            {
+                throw SubmissionScheduler.Fatal("The fault range exceeds the buffer.");
+            }
+
+            // Adjacent fault ranges of two mappings join into a range one read cannot cover; each keeps its own buffer.
+            if (_cache.CanReadGuest(start, size))
+            {
+                _ = _cache.FindBuffer(start, size);
+            }
+            else
+            {
+                foreach (var window in windows)
+                {
+                    if (window.Address >= start && window.End <= start + size)
+                    {
+                        _ = _cache.FindBuffer(window.Address, window.Size);
+                    }
+                }
+            }
+
+            if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Traces(start, size))
+                SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Trace(start, size,
+                    $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
+        });
+    }
+
+    // The guest may reuse memory once the submission that stored to it has completed, and it writes a page without a buffer
+    // unseen. So the stores of a completed scan go into guest memory at once: they stay as they are in the list until it is
+    // emptied, and the readback queue reads them past the frames still queued.
+    // writer: the last submission that made any of them.
+    private void ApplyCompletedKeptStores(uint reported, ulong scanTick, ulong writer)
+    {
+        const uint piece = 65536;
+        var end = Math.Min(reported, MaxKeptStores);
+        while (_keptStoresApplied < end)
+        {
+            var count = Math.Min(end - _keptStoresApplied, piece);
+            var offset = KeptStoreOffset + KeptStoreHeaderBytes + _keptStoresApplied * KeptStoreBytes;
+            ReadbackPiece[] pieces = [new ReadbackPiece(_faultBuffer, offset, count * KeptStoreBytes)];
+            // Outside the queue's lock: the stores wait for writes the guest is making through the emulator.
+            if (_cache.AsyncReadback is not { } readback)
+            {
+                var stores = new byte[count * KeptStoreBytes];
+                ReadOnMainQueue(offset, stores);
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
+            }
+            else if (readback.TryBegin(pieces, scanTick, out var ticket))
+            {
+                var stores = new byte[count * KeptStoreBytes];
+                readback.Wait(ticket!);
+                readback.Complete(ticket!, (_, bytes) => bytes.CopyTo(stores));
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
+            }
+            else
+            {
+                // Every slot is taken, as slow frames can have it: the synchronous one is free on this thread.
+                var stores = new byte[count * KeptStoreBytes];
+                readback.Read(pieces, scanTick, (_, bytes) => bytes.CopyTo(stores));
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
+            }
+
+            Interlocked.Add(ref KeptStores, count);
+            _keptStoresApplied += count;
+        }
+    }
+
+    // For a device without a queue for readbacks. The copy waits behind all that is queued, but only where shaders have kept stores. It is a
+    // submission without a tick: the scheduler can be in the middle of one of its own here.
+    private IGpuCommandBufferSource? _storeCommands;
+    private nint _storeCommand;
+    private Silk.NET.Vulkan.Semaphore _storeTimeline;
+    private ulong _storeCopies;
+
+    private void ReadOnMainQueue(ulong offset, Span<byte> stores)
+    {
+        var vk = _device.Vk;
+        var queue = _scheduler.RecordingDevice;
+        if (_storeCommands is null)
+        {
+            var typeInfo = new SemaphoreTypeCreateInfo { SType = StructureType.SemaphoreTypeCreateInfo, SemaphoreType = SemaphoreType.Timeline };
+            var semaphoreInfo = new SemaphoreCreateInfo { SType = StructureType.SemaphoreCreateInfo, PNext = &typeInfo };
+            RequireSuccess(vk.CreateSemaphore(_device.Device, &semaphoreInfo, null, out _storeTimeline), "Kept-store semaphore creation");
+            _storeCommands = queue.CreateBufferSource();
+            _storeCommand = _storeCommands.AllocateBuffers(1)[0];
+        }
+
+        var size = (ulong)stores.Length;
+        using var download = new GpuBuffer(_device, _scheduler, GpuBufferUsage.Download, 0, BufferUsageFlags.TransferDstBit, size);
+        _storeCommands.BeginBuffer(_storeCommand);
+        var command = new CommandBuffer(_storeCommand);
+        var before = ScanBarrier(_faultBuffer, offset, size, AccessFlags2.ShaderWriteBit | AccessFlags2.TransferWriteBit, AccessFlags2.TransferReadBit);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, 0, 0, null, 1, &before, 0, null);
+        var copy = new BufferCopy(offset, 0, size);
+        vk.CmdCopyBuffer(command, _faultBuffer.Handle, download.Handle, 1, &copy);
+        _storeCommands.EndBuffer(_storeCommand, hostRead: true);
+
+        var value = ++_storeCopies;
+        var bundle = new SubmitBundle();
+        bundle.AddSignal(_storeTimeline.Handle, value);
+        lock (queue.QueueGate)
+        {
+            if (!queue.TrySubmit([_storeCommand], bundle, out var failure))
+                throw SubmissionScheduler.Fatal($"The kept-store copy was not submitted: {failure}.");
+        }
+
+        var timeline = _storeTimeline;
+        var waitInfo = new SemaphoreWaitInfo { SType = StructureType.SemaphoreWaitInfo, SemaphoreCount = 1, PSemaphores = &timeline, PValues = &value };
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GpuCompletionWait))
+            RequireSuccess(vk.WaitSemaphores(_device.Device, &waitInfo, ulong.MaxValue), "The wait for the kept-store copy");
+        download.ReadMapped(0, size).CopyTo(stores);
+    }
+
+    // Empties the list. The copy before that takes the stores not in guest memory yet and puts them there.
+    private void EmptyKeptStores(uint reported)
+    {
+        var first = _keptStoresApplied;
+        // Programs may have added any number since the count was read, unless none has run.
+        var stores = (HasUnpublishedWrites ? MaxKeptStores : Math.Min(reported, MaxKeptStores)) - first;
+        var size = KeptStoreHeaderBytes + stores * KeptStoreBytes;
+        var download = new GpuBuffer(_device, _scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, size);
+        download.CopyFrom(_scheduler.Current, _faultBuffer, KeptStoreOffset, 0, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
+        if (stores != 0)
+            download.CopyFrom(_scheduler.Current, _faultBuffer, KeptStoreOffset + KeptStoreHeaderBytes + first * KeptStoreBytes, KeptStoreHeaderBytes,
+                stores * KeptStoreBytes, destinationAfter: AccessFlags.HostReadBit);
+        _faultBuffer.Fill(KeptStoreOffset, KeptStoreHeaderBytes, 0);
+        _keptStoresApplied = 0;
+        _keptListEmptied++;
+        _keptListFilling = false;
+        var writer = _writerTick;
+        _scheduler.QueueCompletionAction(() =>
+        {
+            download.Invalidate(0, size);
+            ApplyKeptStores(MemoryMarshal.Cast<byte, uint>(download.Mapped[..(int)size]), first, (uint)stores, writer);
+            NoteLanded(writer);
+            download.Dispose();
+        }, releases: false);
+    }
+
+    private void ApplyKeptStores(ReadOnlySpan<uint> list, uint first, uint capacity, ulong writer)
+    {
+        var total = list[0];
+        var count = (int)Math.Min(total - Math.Min(first, total), capacity);
+        Interlocked.Add(ref KeptStores, count);
+        if (total > first + capacity)
+        {
+            var lost = total - first - capacity;
+            var dropped = Interlocked.Add(ref KeptStoresDropped, lost);
+            Console.Error.WriteLine($"[GPU][WARN] Shader stores to memory without a buffer exceeded the list: kept={first + capacity} dropped={lost} total_dropped={dropped}");
+        }
+
+        _cache.ApplyKeptStores(MemoryMarshal.Cast<uint, KeptStore>(list.Slice((int)(KeptStoreHeaderBytes / 4), count * 4)), writer);
     }
 
     public void Dispose()
@@ -530,9 +813,16 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         vk.DestroyPipelineLayout(_device.Device, _pipelineLayout, null);
         vk.DestroyDescriptorPool(_device.Device, _pool, null);
         vk.DestroyDescriptorSetLayout(_device.Device, _layout, null);
+        if (_storeCommands is not null)
+        {
+            vk.DestroySemaphore(_device.Device, _storeTimeline, null);
+            _scheduler.RecordingDevice.ReleaseBufferSource(_storeCommands);
+        }
+
         _downloadBuffer.Dispose();
         _writeDownloadBuffer.Dispose();
-        _traceDownloadBuffer?.Dispose();
+        _traceDownloadBuffer.Dispose();
+        _keptCountBuffer.Dispose();
         _faultBuffer.Dispose();
     }
 

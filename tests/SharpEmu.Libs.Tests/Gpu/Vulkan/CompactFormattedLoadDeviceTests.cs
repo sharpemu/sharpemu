@@ -79,7 +79,10 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                     {
                         var expected = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(516));
                         Assert.Equal((expected, expected), (a.Result[10], b.Result[10]));
+                        var start = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(512));
+                        Assert.Equal((0u, start, 0u, start), (a.Result[14], a.Result[15], b.Result[14], b.Result[15]));
                     }
+                    if (format == 71 && select == selects[0] && dataBase == GuestBase + 512) AssertHalfFloats(page, b.Result, records);
                     dispatches++;
                     for (var index = 0; index < a.Result.Length; index++)
                     {
@@ -122,14 +125,35 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         Assert.Equal(0, onlyDefault);
     }
 
-    // In the default lowering a formatted read through a run-time V# reads its element's dwords once: the code looks the
-    // element up in the page table twice (its first dword's page and, when the element crosses a page, its last dword's),
-    // not once for each of two dwords of every component (eight).
+    // X, XYZW and XY of 16_16_16_16_FLOAT in component order, whose dword-aligned elements skip the general decode (every
+    // fourth lane): each component is its half widened, and a read past num_records is zero.
+    private static void AssertHalfFloats(byte[] page, uint[] result, uint records)
+    {
+        for (var lane = 0; lane < Lanes; lane++)
+        {
+            foreach (var (register, count) in new[] { (10, 1), (11, 4), (20, 2) })
+            {
+                for (var component = 0; component < count; component++)
+                {
+                    var half = BinaryPrimitives.ReadHalfLittleEndian(page.AsSpan(512 + 7 * lane + 2 * component));
+                    var expected = 7 * lane + 2 * count <= records ? (float)half : 0f;
+                    var actual = BitConverter.UInt32BitsToSingle(result[lane * (LaneBytes / 4) + register - 8 + component]);
+                    Assert.True(expected.Equals(actual), $"lane {lane} v{register + component}: {expected:R}, not {actual:R}");
+                }
+            }
+        }
+    }
+
+    // In the default lowering a read of several dwords through a run-time V#, formatted or raw, reads its element's dwords
+    // once: the code looks up the page of an element that lies on one page and, for one that crosses a page end, its first
+    // and its last dword's, not one page per dword (four, and eight for the two dwords of every formatted component).
     [Theory]
     [InlineData("BufferLoadFormatXy", 2u)]
     [InlineData("BufferLoadFormatD16X", 1u)]
     [InlineData("BufferLoadFormatXyzw", 4u)]
-    public void DefaultLoweringLooksAFormattedElementUpOncePerPage(string opcode, uint dwords)
+    [InlineData("BufferLoadDwordx2", 2u)]
+    [InlineData("BufferLoadDwordx4", 4u)]
+    public void DefaultLoweringLooksAnElementUpOncePerPage(string opcode, uint dwords)
     {
         static Gen5ShaderProgram Read(string? opcode, uint dwords)
         {
@@ -149,7 +173,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
 
         var lookups = PageTableLookups(Compile(Read(opcode, dwords), compact: false).Spirv) -
             PageTableLookups(Compile(Read(null, 0), compact: false).Spirv);
-        Assert.Equal(2, lookups);
+        Assert.Equal(3, lookups);
     }
 
     // OpAccessChain instructions into the page table block.
@@ -206,7 +230,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             Vop2(24, "VMulU32U24", 5, Operand(7), Gen5Operand.Vector(0)),
         };
         uint pc = 32;
-        // Every stored register starts known: D16 reads keep the other half, and v22/v23 are not read into.
+        // Every stored register starts known: D16 reads keep the other half.
         for (uint register = 8; register < 48; register++, pc += 8)
         {
             instructions.Add(MoveVector(pc, register, HiPreset));
@@ -244,6 +268,13 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         {
             instructions.Add(MoveVectorFromScalar(pc, 31 + register, 32 + register));
         }
+
+        // Two dwords from -4 on: none, then the first of the buffer.
+        instructions.Add(MoveScalar(pc, 50, 0xFFFF_FFFCu));
+        instructions.Add(ScalarBufferLoad(pc + 8, 20, 48, count: 2, dynamicOffsetRegister: 50));
+        instructions.Add(MoveVectorFromScalar(pc + 16, 22, 48));
+        instructions.Add(MoveVectorFromScalar(pc + 20, 23, 49));
+        pc += 24;
 
         instructions.Add(Vop2(pc, "VLshlrevB32", 6, Operand(8), Gen5Operand.Vector(0)));
         pc += 4;

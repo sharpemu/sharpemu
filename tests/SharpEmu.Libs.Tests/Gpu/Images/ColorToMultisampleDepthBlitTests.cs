@@ -227,6 +227,97 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         harness.AssertNoValidationMessages();
     }
 
+    // The depth plane of a depth-stencil image goes out to a color image and comes back bit for bit, and its stencil plane stays.
+    [Fact]
+    public void DepthPlaneCopies_MoveTheDepthBitsAndKeepTheStencil()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, sampleRateShading: true)) return;
+        const uint width = 67, height = 35;
+        using var harness = new ImageTestHarness(_vulkan);
+        using var planes = new DepthPlaneCopies(harness.Device, harness.Scheduler, harness.Blit);
+        var depthInfo = DepthTarget(width, height, 1);
+        depthInfo.PixelFormat = Format.D32SfloatS8Uint;
+        var colorInfo = DepthTarget(width, height, 1);
+        colorInfo.PixelFormat = Format.R32Sfloat;
+        var depth = harness.CreateImage(depthInfo);
+        var color = harness.CreateImage(colorInfo);
+        var depthCopies = ImageTestHarness.WholeImageCopies(depthInfo, 0);
+        var stencilCopies = ImageTestHarness.WholeImageCopies(depthInfo, 0);
+        stencilCopies[0].ImageSubresource.AspectMask = ImageAspectFlags.StencilBit;
+        var first = DepthValues(3);
+        var second = DepthValues(4);
+        var stencil = ImageTestHarness.Pattern((int)(width * height), 5);
+        harness.UploadImage(depth, first, depthCopies);
+        harness.UploadImage(depth, stencil, stencilCopies);
+        // A device need not sample the format or store to R32F; such images keep the driver's copy.
+        if ((depth.Backing.Usage & ImageUsageFlags.SampledBit) == 0 || (color.Backing.Usage & ImageUsageFlags.StorageBit) == 0)
+        {
+            Assert.False(harness.Run(() => planes.TryCopy(depth, color)));
+            return;
+        }
+
+        Assert.True(harness.Run(() => planes.TryCopy(depth, color)));
+        Assert.Equal(first, harness.ReadImage(color, ImageTestHarness.WholeImageCopies(colorInfo, 0), (ulong)first.Length));
+
+        harness.UploadImage(color, second, ImageTestHarness.WholeImageCopies(colorInfo, 0));
+        Assert.True(harness.Run(() => planes.TryCopy(color, depth)));
+        Assert.Equal(second, harness.ReadImage(depth, depthCopies, (ulong)second.Length));
+        Assert.Equal(stencil, harness.ReadImage(depth, stencilCopies, (ulong)stencil.Length));
+
+        // As on a device that cannot sample the format: the images are created without the usage.
+        depth.Backing.Usage &= ~ImageUsageFlags.SampledBit;
+        Assert.False(harness.Run(() => planes.TryCopy(depth, color)));
+        harness.AssertNoValidationMessages();
+
+        static byte[] DepthValues(int seed)
+        {
+            var random = new System.Random(seed);
+            var values = new float[width * height];
+            for (var index = 0; index < values.Length; index++)
+            {
+                values[index] = (index % 8) switch { 0 => 0f, 1 => 1f, 2 => MathF.BitDecrement(1f), 3 => 1e-30f, _ => (float)random.NextDouble() };
+            }
+
+            return MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
+        }
+    }
+
+    // A copy of both planes moves both, and one of a single plane leaves the other plane of the destination as it is.
+    [Theory]
+    [InlineData(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit)]
+    [InlineData(ImageAspectFlags.DepthBit)]
+    [InlineData(ImageAspectFlags.StencilBit)]
+    public void CopyDepthStencilFrom_MovesTheRequestedPlanes(ImageAspectFlags aspects)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        const uint width = 67, height = 35;
+        using var harness = new ImageTestHarness(_vulkan);
+        var description = DepthTarget(width, height, 1);
+        description.PixelFormat = Format.D32SfloatS8Uint;
+        var depthCopies = ImageTestHarness.WholeImageCopies(description, 0);
+        var stencilCopies = ImageTestHarness.WholeImageCopies(description, 0);
+        stencilCopies[0].ImageSubresource.AspectMask = ImageAspectFlags.StencilBit;
+        var images = new CachedImage[2];
+        var depths = new byte[2][];
+        var stencils = new byte[2][];
+        for (var index = 0; index < 2; index++)
+        {
+            var values = new float[width * height];
+            var random = new System.Random(index + 1);
+            for (var texel = 0; texel < values.Length; texel++) values[texel] = (float)random.NextDouble();
+            images[index] = harness.CreateImage(description);
+            depths[index] = MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
+            stencils[index] = ImageTestHarness.Pattern((int)(width * height), (uint)index + 7);
+            harness.UploadImage(images[index], depths[index], depthCopies);
+            harness.UploadImage(images[index], stencils[index], stencilCopies);
+        }
+
+        harness.Run(() => images[1].CopyDepthStencilFrom(images[0], new SubresourceRange(0, 1, 0, 1), images[0].Backing.Extent, aspects));
+        Assert.Equal(depths[(aspects & ImageAspectFlags.DepthBit) != 0 ? 0 : 1], harness.ReadImage(images[1], depthCopies, (ulong)depths[0].Length));
+        Assert.Equal(stencils[(aspects & ImageAspectFlags.StencilBit) != 0 ? 0 : 1], harness.ReadImage(images[1], stencilCopies, (ulong)stencils[0].Length));
+        harness.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void Reinterpret_KeepsPerCallResourcesApartWithinOneTick()
     {

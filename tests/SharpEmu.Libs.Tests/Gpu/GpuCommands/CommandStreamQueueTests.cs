@@ -302,6 +302,48 @@ public sealed class CommandStreamQueueTests
     }
 
     [Fact]
+    public void AnOlderSubmissionOfAHigherQueueStartsBeforeAYoungerOne()
+    {
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, Graphics, 1, CreateInstanceCountPacket(1));
+        EnqueueCompute(host, queue, 0x28, Compute, 2, CreateInstanceCountPacket(1));
+        EnqueueCompute(host, queue, 0x20, Compute + 0x100, 3, CreateInstanceCountPacket(1));
+
+        for (var slice = 0; slice < 3; slice++)
+        {
+            Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        }
+
+        var order = host.Calls.Where(call => call.StartsWith("begin", StringComparison.Ordinal)).Select(call => call.Split(' ')[^1]);
+        Assert.Equal(["1", "2", "3"], order);
+    }
+
+    // A stall lets the CPU submit a frame boundary, the next frame's graphics and the compute list behind it before the
+    // command stream reaches any of them. The list overwrites what the graphics submission reads at its start.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AYoungerSubmissionDoesNotStartBeforeTheGraphicsBehindAMarker(bool flip, bool markerRan)
+    {
+        var (host, queue) = NewQueue();
+        Enqueue(host, queue, Graphics, 1, CreateInstanceCountPacket(1));
+        if (flip) Assert.True(queue.TryEnqueueFlipPreparation(1, 2, 77));
+        else Assert.Equal(IdleOutcome.Completed, queue.Done());
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        if (markerRan) Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Enqueue(host, queue, Graphics + 0x100, 2, CreateInstanceCountPacket(1));
+        EnqueueCompute(host, queue, 0x33, Compute, 3, CreateInstanceCountPacket(1));
+
+        var slices = 0;
+        while (queue.ProcessOne() != SliceResult.NoWork) Assert.True(++slices < 16, "the queue did not settle");
+
+        var order = host.Calls.Where(call => call.StartsWith("begin", StringComparison.Ordinal)).Select(call => call.Split(' ')[^1]);
+        Assert.Equal(["1", "2", "3"], order);
+    }
+
+    [Fact]
     public void ControlBarrier_RunsBetweenTheAcceptedSliceAndLaterAdmissions()
     {
         var (host, queue) = NewQueue();

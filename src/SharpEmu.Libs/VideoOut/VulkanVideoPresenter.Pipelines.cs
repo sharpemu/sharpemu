@@ -1398,6 +1398,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // The set is pushed when its descriptors fit the device limit, else it comes from the heap.
         private PhysicalDeviceLimits _shaderDescriptorLimits;
 
+        private bool FitsPushDescriptors(List<DescriptorSetLayoutBinding> bindings) =>
+            bindings.Sum(static binding => (long)binding.DescriptorCount) <= _maxPushDescriptors;
+
         private DescriptorSetLayout CreateDescriptorSetLayout(List<DescriptorSetLayoutBinding> bindings, out bool usesPushDescriptors, out DescriptorSetDemand demand) =>
             CreateDescriptorSetLayout(bindings, allowPush: true, out usesPushDescriptors, out demand);
 
@@ -1405,15 +1408,13 @@ internal static unsafe partial class VulkanVideoPresenter
             out DescriptorSetDemand demand)
         {
             ShaderDescriptorLimits.Validate(bindings, _shaderDescriptorLimits);
-            var descriptorCount = 0u;
             demand = default;
             foreach (var binding in bindings)
             {
-                descriptorCount += binding.DescriptorCount;
                 demand = demand.Add(DescriptorSetDemand.Of(binding.DescriptorType, binding.DescriptorCount));
             }
 
-            usesPushDescriptors = allowPush && descriptorCount <= _maxPushDescriptors;
+            usesPushDescriptors = allowPush && FitsPushDescriptors(bindings);
             var bindingArray = bindings.ToArray();
             fixed (DescriptorSetLayoutBinding* bindingPointer = bindingArray)
             {
@@ -1846,6 +1847,29 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private PolygonMode PolygonModeOf(PipelineStaticParameters parameters)
+        {
+            var polygonMode = parameters.PolygonMode;
+            if (polygonMode == PolygonMode.Fill || _supportsFillModeNonSolid)
+            {
+                return polygonMode;
+            }
+
+            if (Interlocked.Exchange(ref _warnedFillModeNonSolid, 1) == 0)
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][WARN] The device lacks fillModeNonSolid; draws with the {polygonMode} polygon mode rasterize filled.");
+            }
+
+            return PolygonMode.Fill;
+        }
+
+        private static CullModeFlags CullModeOf(PipelineStaticParameters parameters) =>
+            (parameters.CullBack ? CullModeFlags.BackBit : 0) | (parameters.CullFront ? CullModeFlags.FrontBit : 0);
+
+        private static FrontFace FrontFaceOf(PipelineStaticParameters parameters) =>
+            parameters.FrontFaceClockwise ? FrontFace.Clockwise : FrontFace.CounterClockwise;
+
         // One graphics pipeline for dynamic rendering: the attachment formats travel in the create info.
         // With worker (a compile TryCreateGraphicsPipeline started), this runs on a compiler thread: the pipeline cache comes
         // from the source the command stream resolved, and the command stream reports and names the pipeline when it takes it.
@@ -1986,32 +2010,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A caller asking for plain fill takes the guest's polygon mode; rectangle fill stays as asked.
                 if (polygonMode == PolygonMode.Fill)
                 {
-                    polygonMode = parameters.PolygonMode;
-                    if (polygonMode != PolygonMode.Fill && !_supportsFillModeNonSolid)
-                    {
-                        if (Interlocked.Exchange(ref _warnedFillModeNonSolid, 1) == 0)
-                        {
-                            Console.Error.WriteLine(
-                                $"[GPU][WARN] The device lacks fillModeNonSolid; draws with the {polygonMode} polygon mode rasterize filled.");
-                        }
-
-                        polygonMode = PolygonMode.Fill;
-                    }
+                    polygonMode = PolygonModeOf(parameters);
                 }
 
                 var colorFormats = new Format[colorCount];
                 Array.Copy(rendering.ColorFormats, colorFormats, colorCount);
-                var cullMode = CullModeFlags.None;
-                if (parameters.CullBack)
-                {
-                    cullMode |= CullModeFlags.BackBit;
-                }
-
-                if (parameters.CullFront)
-                {
-                    cullMode |= CullModeFlags.FrontBit;
-                }
-
                 fixed (VertexInputBindingDescription* bindingPointer = vertexBindings)
                 fixed (VertexInputAttributeDescription* attributePointer = vertexAttributes)
                 fixed (PipelineColorBlendAttachmentState* blendPointer = blends)
@@ -2067,8 +2070,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         PNext = _supportsDepthClipEnable ? &depthClip : depthClip.PNext,
                         DepthClampEnable = _supportsGuestDepthClamp,
                         PolygonMode = polygonMode,
-                        CullMode = cullMode,
-                        FrontFace = parameters.FrontFaceClockwise ? FrontFace.Clockwise : FrontFace.CounterClockwise,
+                        CullMode = CullModeOf(parameters),
+                        FrontFace = FrontFaceOf(parameters),
                         LineWidth = 1,
                     };
                     var multisample = new PipelineMultisampleStateCreateInfo

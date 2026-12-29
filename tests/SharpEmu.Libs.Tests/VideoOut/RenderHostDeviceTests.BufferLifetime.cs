@@ -55,6 +55,9 @@ public sealed unsafe partial class RenderHostDeviceTests
             var texture = ImageRequestBuilders.Texture(sampled,
                 new ShaderImageShape(false, false, false, false, TextureNumericClass.Float)).Request;
             Assert.True(texture.Description.Data.Size > original.Size);
+            // The image is made for the third time within a second, so its source becomes a buffer that replaces the owner.
+            for (var use = 0; use < 2; use++)
+                Assert.False(harness.Cache.RepeatsImageSource(address, texture.Description.Data.Size, Environment.TickCount64));
             using var preparation = presenter.RenderHost.BeginPreparation();
             var prepared = presenter.RenderHost.PrepareBindings(new ShaderStageResources(program, snapshot));
             presenter.RenderHost.BindResources(prepared);

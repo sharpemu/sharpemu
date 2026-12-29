@@ -111,6 +111,17 @@ internal static unsafe partial class VulkanVideoPresenter
         // _submitTimeline field, which the presenter thread also writes.
         internal ulong FlushBatchedGuestCommands() => FlushGuestBatch(deferSubmit: false);
 
+        private void FlushDueGuestBatch()
+        {
+            // The guest can wait for such a publication and submit nothing more, so its tick needs a batch of its own.
+            if (!_batchOpen && _scheduler.PublicationAwaitsNextSubmission) EnsureBatchedGuestCommands();
+            if (!BatchShouldFlush) return;
+            using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.Flush))
+            {
+                FlushBatchedGuestCommands();
+            }
+        }
+
         internal void SubmitBurst()
         {
             if (!_scheduler.SubmitWorkerAvailable) return;

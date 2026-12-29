@@ -8,7 +8,7 @@ using Silk.NET.Vulkan;
 namespace SharpEmu.Libs.Gpu.Images;
 
 // A resolved color target: the request plus what the draw needs to attach and clear it.
-public readonly record struct ColorTargetResolution(
+public record struct ColorTargetResolution(
     ImageRequest Request,
     ulong BaseAddress,
     ulong BackingSize,
@@ -21,8 +21,10 @@ public readonly record struct ColorTargetResolution(
     bool MetadataFixedClearSupported,
     ClearColorValue ColorClearValue)
 {
+    // A field: a property copies the whole request, over 600 bytes, for each read of a part of it.
+    public ImageRequest Request = Request;
     internal PackedColorTarget? Proxy { get; init; }
-    public Format AttachmentFormat => Proxy?.AttachmentFormat ?? Request.View.Format;
+    public readonly Format AttachmentFormat => Proxy?.AttachmentFormat ?? Request.View.Format;
 }
 
 // One layer window of a target view; the whole image has LastLayer + 1 layers.

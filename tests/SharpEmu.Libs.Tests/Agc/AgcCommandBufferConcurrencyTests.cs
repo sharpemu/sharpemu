@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
@@ -66,6 +67,97 @@ public sealed class AgcCommandBufferConcurrencyTests
         Assert.Equal(PacketsPerThread, counts[0x16]);
         Assert.Equal(PacketsPerThread, counts[0x17]);
         Assert.Equal(PacketAddress + (ulong)capacity, ReadUInt64(memory, CommandBufferAddress + 0x10));
+    }
+
+    [Fact]
+    public void StackLocalList_FirstMarkerHasSameSizeDuringMeasurementAndRecording()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        var ctx = new CpuContext(memory, Generation.Gen5) { GuestStack = (BaseAddress, 0x1000) };
+        ctx[CpuRegister.Rsp] = BaseAddress + 0x80;
+        Assert.True(memory.TryWrite(MarkerStringAddress, Encoding.ASCII.GetBytes("Draw\0")));
+
+        ulong Record(ulong capacity)
+        {
+            WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+            WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + capacity);
+            ctx[CpuRegister.Rdi] = CommandBufferAddress;
+            ctx[CpuRegister.Rsi] = MarkerStringAddress;
+            AgcExports.DcbPushMarker(ctx);
+            Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+            ctx[CpuRegister.Rsi] = 0x16;
+            ctx[CpuRegister.Rdx] = 0;
+            AgcExports.DcbEventWrite(ctx);
+            Assert.Equal(PacketAddress + 12, ctx[CpuRegister.Rax]);
+            return ReadUInt64(memory, CommandBufferAddress + 0x10) - PacketAddress;
+        }
+
+        var measured = Record(0x400);
+        Assert.Equal(20ul, measured);
+        Assert.Equal(measured, Record(measured));
+    }
+
+    [Theory]
+    [InlineData(0x104, 0x1000)]
+    [InlineData(0x80, 0x130)]
+    public void UnknownWriter_MarkerRequiresEntireDescriptorOnActiveStack(int rspOffset, int stackSize)
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        var ctx = new CpuContext(memory, Generation.Gen5) { GuestStack = (BaseAddress, (ulong)stackSize) };
+        ctx[CpuRegister.Rsp] = BaseAddress + (ulong)rspOffset;
+        ctx[CpuRegister.Rdi] = CommandBufferAddress;
+        WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + 0x400);
+        AgcExports.DcbPopMarker(ctx);
+        Assert.Equal(0ul, ctx[CpuRegister.Rax]);
+        Assert.Equal(PacketAddress, ReadUInt64(memory, CommandBufferAddress + 0x10));
+    }
+
+    [Fact]
+    public void PopMarker_CannotClaimBufferDuringUnpublishedWriteData()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + 0x400);
+
+        // A native builder writes the packet before publishing its cursor, without entering HLE.
+        uint[] packet = [0xC0041054, 0x01000202, 0xC0, 0x20, 0xE3, 0];
+        Assert.True(memory.TryWrite(PacketAddress, MemoryMarshal.AsBytes(packet.AsSpan())));
+
+        var marker = new CpuContext(memory, Generation.Gen5);
+        marker[CpuRegister.Rdi] = CommandBufferAddress;
+        AgcExports.DcbPopMarker(marker);
+
+        Assert.Equal(0ul, marker[CpuRegister.Rax]);
+        Assert.Equal(PacketAddress, ReadUInt64(memory, CommandBufferAddress + 0x10));
+        for (var index = 0; index < packet.Length; index++)
+        {
+            Assert.Equal(packet[index], ReadUInt32(memory, PacketAddress + (ulong)index * sizeof(uint)));
+        }
+
+        // Even after publication, the first marker cannot establish ownership.
+        var next = PacketAddress + (ulong)packet.Length * sizeof(uint);
+        WriteUInt64(memory, CommandBufferAddress + 0x10, next);
+        AgcExports.AcbPopMarker(marker);
+        Assert.Equal(0ul, marker[CpuRegister.Rax]);
+        Assert.Equal(next, ReadUInt64(memory, CommandBufferAddress + 0x10));
+    }
+
+    [Fact]
+    public void FailedReservation_DoesNotAuthorizeTheNextMarker()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + PacketBytes);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        ctx[CpuRegister.Rdi] = CommandBufferAddress;
+        ctx[CpuRegister.Rsi] = 0x38; // Four dwords, with room for only two.
+        AgcExports.DcbEventWrite(ctx);
+        Assert.Equal(0ul, ctx[CpuRegister.Rax]);
+
+        AgcExports.DcbPopMarker(ctx);
+        Assert.Equal(0ul, ctx[CpuRegister.Rax]);
+        Assert.Equal(PacketAddress, ReadUInt64(memory, CommandBufferAddress + 0x10));
     }
 
     [Fact]

@@ -12,15 +12,20 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
 {
     internal readonly record struct Piece(ulong Address, nint Destination, int Length);
 
+    internal delegate bool Reader(ulong address, Span<byte> destination);
+
     // One run. A helper that wakes after it ended finds every piece taken and never reads them.
-    private sealed class Job(Piece[] pieces, int count)
+    private sealed class Job(Piece[] pieces, int count, Reader read)
     {
+        public readonly Reader Read = read;
         public readonly Piece[] Pieces = pieces;
         public readonly int Count = count;
         public int Next;
         public int Done;
         public volatile bool Failed;
     }
+
+    private readonly Reader _readGuest = guest.TryRead;
 
     // Wakes the helpers for a job and the caller when a helper completes the last piece.
     private readonly object _gate = new();
@@ -30,10 +35,11 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     private bool _stopping;
 
     // Copies the first count pieces, with the helpers when parallel is set. False when a read failed:
-    // the caller stages those bytes again where the failure is reported.
-    public bool Run(Piece[] pieces, int count, bool parallel)
+    // the caller stages those bytes again where the failure is reported. read replaces the plain read of guest memory; the
+    // helpers call it too.
+    public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null)
     {
-        var job = new Job(pieces, count);
+        var job = new Job(pieces, count, read ?? _readGuest);
         if (parallel && helperCount > 0 && count > 1)
         {
             lock (_gate)
@@ -89,7 +95,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             var piece = job.Pieces[index];
             try
             {
-                if (!guest.TryRead(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length)))
+                if (!job.Read(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length)))
                 {
                     job.Failed = true;
                 }

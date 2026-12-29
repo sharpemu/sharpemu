@@ -236,7 +236,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             try
                             {
-                                if (CommandsRecorded) depth.CopyFrom(storage);
+                                if (CommandsRecorded) owner._imageCache.CopyImage(storage, depth);
                             }
                             finally
                             {
@@ -652,13 +652,13 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // A load clears every layer of its view. Layers that differ in their pending clears get them here, those with the same planes together.
-        private bool ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
+        private ImageAspectFlags ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
             ImageAspectFlags planes, bool onlyMixed)
         {
             Span<ImageAspectFlags> layers = stackalloc ImageAspectFlags[(int)view.LayerCount];
             var pending = _imageCache.PendingHtileClears(htile, view.BaseLayer, view.LayerCount, layers) & planes;
             foreach (ref var layer in layers) layer &= planes;
-            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return false;
+            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return 0;
 
             EndRendering();
             var command = BeginBatchedGuestCommands();
@@ -697,7 +697,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            return true;
+            return pending;
         }
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
@@ -707,7 +707,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return AcquireDepthAttachmentForSlice(in depth);
             }
 
-            var resolution = depth.Target.Target;
+            ref readonly var resolution = ref depth.Target.Target;
             if (IsStaleImage(depth.Image, out _))
             {
                 throw SubmissionScheduler.Fatal($"The depth target changed after render-state discovery: address=0x{resolution.DepthAddress:X16}.");
@@ -723,10 +723,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var layers = resolution.Request.View.LayerCount;
             // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
             var loadsStencil = LoadsHtileStencil(in depth);
-            var mixedClear = resolution.HasHtile && layers > 1 && ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
+            var mixedClear = resolution.HasHtile && layers > 1 ? ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
                 resolution.Request.View, new Extent2D(resolution.Width, resolution.Height),
                 new ClearDepthStencilValue(depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue),
-                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true);
+                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true) : 0;
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
             if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
@@ -734,9 +734,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var stencilClear = loadsStencil && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
-            if ((mixedClear || metadataClear || stencilClear) && !writes)
+            var writesPlane = (stencilClear || (mixedClear & ImageAspectFlags.StencilBit) != 0) && !use.WritesStencil;
+            if (((mixedClear != 0 || metadataClear || stencilClear) && !writes) || writesPlane)
             {
-                _imageCache.MarkDepthTargetCleared(depth.Image);
+                _imageCache.MarkDepthTargetCleared(depth.Image, writesPlane);
             }
 
             if (resolution.HasHtile)
@@ -756,7 +757,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Whether the bind reads stencil through an HTile that holds it (DB_STENCIL_INFO.TILE_STENCIL_DISABLE 0).
         private static bool LoadsHtileStencil(in DepthAttachmentState depth) =>
-            depth.Target.Target is { HasHtile: true, Request.Description.Metadata.StencilCompressed: true } && DepthUseOf(in depth).UsesStencil;
+            depth.Target.Target.HasHtile && depth.Target.Target.Request.Description.Metadata.StencilCompressed && DepthUseOf(in depth).UsesStencil;
 
         // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
         // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
@@ -772,7 +773,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // the stream order, so a worker never consults the live state.
         internal static bool HtileMarkOf(in DepthAttachmentState depth, bool writes, out SliceHtileMark mark)
         {
-            var resolution = depth.Target.Target;
+            ref readonly var resolution = ref depth.Target.Target;
             if (!resolution.HasHtile || !writes || !HtileIsMaintained(in resolution))
             {
                 mark = default;
@@ -812,9 +813,9 @@ internal static unsafe partial class VulkanVideoPresenter
         private readonly StagePreparationMemo?[] _keptTextureSets = new StagePreparationMemo?[2];
         private readonly StagePreparationMemo?[] _committedTextureSets = new StagePreparationMemo?[2];
         private DrawScopeToken _keptTextureScope;
-        private static long _texturesKept;
+        private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _texturesKept = new();
 
-        internal static long TakeTexturesKept() => Interlocked.Exchange(ref _texturesKept, 0);
+        internal static long TakeTexturesKept() => _texturesKept.Take();
 
         private static int TextureSetSlot(ShaderProgramInfo program) => program.Stage switch
         {
@@ -910,7 +911,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong ObtainBufferDeviceAddress(ulong address, ulong size, bool isWritten)
         {
             if (_worker)
-                throw Serial("tessellation device addresses");
+            {
+                // Never a copy: a shader of the draw can write the range behind the pointer that another one reads.
+                var (sliceBuffer, sliceOffset, _) = ObtainBufferRangeForSlice(address, size, isWritten, isTexelBuffer: false, mayCopy: false);
+                return checked(sliceBuffer.DeviceAddress + sliceOffset);
+            }
+
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
             if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size, false));
             return checked(buffer.DeviceAddress + offset);
@@ -918,8 +924,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void PrepareBufferAllocations(ReadOnlySpan<SharpEmu.HLE.GpuMemory.GuestSpan> ranges)
         {
-            if (_worker)
-                throw Serial("tessellation device addresses");
+            // A worker allocates nothing: it finds each range in a buffer that exists, or hands the draw over in front of its hull.
+            if (_worker) return;
             _bufferCache.PrepareBufferAllocations(ranges);
         }
 
@@ -1029,6 +1035,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 FlushBatchedGuestCommands();
             }
 
+            // A replaced image keeps its memory until its batch completes. A load can replace more than the card holds in one batch.
+            if (_imageCache.HoldsManyDestroyedImages && _presenter._batchDrawCount != 0 && !_scheduler.InsideTickCallback)
+            {
+                EndRendering();
+                FlushBatchedGuestCommands();
+                _presenter.ReclaimDestroyedImages();
+                _imageCache.NoteUnreclaimedImages();
+            }
+
             EnsureGuestSubmissionCapacity();
             EnsureBatchedGuestCommands();
             _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(_bufferCache.GetTransferRing(GpuBufferUsage.Stream, 0).RetainUpcomingAllocations());
@@ -1041,9 +1056,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private RenderPreparation RequirePreparation() =>
             _preparation ?? throw SubmissionScheduler.Fatal("The resource preparation is not open.");
 
+        private RenderPipelineEntry? _lastPipelineEntry;
+
+        // A draw asks for its pipeline when it binds it and again when it commits its bindings; an id is never used twice.
         private RenderPipelineEntry RequirePipelineEntry(in PipelineHandle pipeline) =>
-            _presenter._pipelineEntries.TryGetValue(pipeline.Pipeline, out var entry)
-                ? entry
+            _lastPipelineEntry is { } last && last.Id == pipeline.Pipeline
+                ? last
+                : _presenter._pipelineEntries.TryGetValue(pipeline.Pipeline, out var entry)
+                ? _lastPipelineEntry = entry
                 : throw SubmissionScheduler.Fatal($"The pipeline handle is unknown: pipeline={pipeline.Pipeline} layout={pipeline.Layout}.");
 
         // Vulkan cannot sample a stencil aspect while the same aspect is attached for writes.
@@ -1695,7 +1715,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 NoteDepthClearArea(segment.Requests, in state);
             }
 
-            var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
+            var depthUse = _hasBoundDepth
+                ? new DepthTargetUse(_boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format), _boundDepthLoadState.StencilTestEnabled)
+                : default;
             // A recipe inherits the draw's attachments even when the open scope has more.
             if (_directCapturing is { } recipe)
             {
@@ -1705,7 +1727,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_renderingActive && (_renderingState == state || HoldsFewerTargets(in state)))
             {
-                _scopeDepthWrites |= depthWrites;
+                _scopeDepthUse = _scopeDepthUse.With(depthUse);
                 _renderingWritesMemory |= _nextDrawWritesMemory;
                 _nextDrawWritesMemory = false;
                 KeepCommittedTextureSets();
@@ -1821,7 +1843,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderingActive = true;
             _renderingState = state;
-            _scopeDepthWrites = depthWrites;
+            _scopeDepthUse = depthUse;
             _mixedScope = mixed;
             KeepCommittedTextureSets();
         }

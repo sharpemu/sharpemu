@@ -132,6 +132,67 @@ public static partial class Gen5SpirvTranslator
             _module.EndFunction();
         }
 
+        private uint _keepMissingStoreFunction;
+
+        // A store to a page no buffer covers yet: the page is mapped only after the dispatch, so the store is kept in the list
+        // between the write bitmap and the trace records (four counter words, then address, value and mask per store), and
+        // BdaFaultProcessor puts it into guest memory before the page gets its buffer.
+        private void KeepMissingStore(uint address64, uint value, uint mask)
+        {
+            if (_faultBuffer == 0)
+            {
+                return;
+            }
+
+            if (_keepMissingStoreFunction == 0)
+            {
+                _keepMissingStoreFunction = _module.AllocateId();
+            }
+
+            _module.AddInstruction(SpirvOp.FunctionCall, _voidType, _keepMissingStoreFunction, address64, value, mask);
+        }
+
+        // After every function that may call it.
+        private void EmitKeepMissingStoreFunction()
+        {
+            if (_keepMissingStoreFunction == 0)
+            {
+                return;
+            }
+
+            var functionType = _module.TypeFunction(_voidType, _ulongType, _uintType, _uintType);
+            _module.BeginFunction(_voidType, functionType, HelperFunctionControl, _keepMissingStoreFunction);
+            _module.AddName(_keepMissingStoreFunction, "keepMissingStore");
+            var address = _module.AddFunctionParameter(_ulongType);
+            var value = _module.AddFunctionParameter(_uintType);
+            var mask = _module.AddFunctionParameter(_uintType);
+            _module.AddLabel();
+            var masked = And64(address, ULong(DeviceAddressMask));
+            var page = Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(DeviceAddressPageBits)));
+            var tableLength = Narrow(DevicePageCount());
+            var list = ShiftLeftLogical(FaultBitmapWords(), UInt(1));
+            var end = _module.AddInstruction(SpirvOp.ISub, _uintType, _module.AddInstruction(SpirvOp.ArrayLength, _uintType, _faultBuffer, 0), UInt(32));
+            // The null page and addresses past the table are no guest memory.
+            var guest = LogicalAnd(_module.AddInstruction(SpirvOp.INotEqual, _boolType, page, UInt(0)),
+                _module.AddInstruction(SpirvOp.ULessThan, _boolType, page, tableLength));
+            EmitConditional(LogicalAnd(guest, _module.AddInstruction(SpirvOp.ULessThan, _boolType, IAdd(list, UInt(4)), end)), () =>
+            {
+                var index = _module.AddInstruction(SpirvOp.AtomicIAdd, _uintType, BlockWordPointer(_faultBuffer, list), UInt(1), UInt(0), UInt(1));
+                var capacity = ShiftRightLogical(_module.AddInstruction(SpirvOp.ISub, _uintType, end, IAdd(list, UInt(4))), UInt(2));
+                EmitConditional(_module.AddInstruction(SpirvOp.ULessThan, _boolType, index, capacity), () =>
+                {
+                    var record = IAdd(IAdd(list, UInt(4)), ShiftLeftLogical(index, UInt(2)));
+                    uint[] words = [Narrow(masked), Narrow(_module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(32))), value, mask];
+                    for (var word = 0; word < words.Length; word++)
+                    {
+                        Store(BlockWordPointer(_faultBuffer, IAdd(record, UInt((uint)word))), words[word]);
+                    }
+                });
+            });
+            _module.AddStatement(SpirvOp.Return);
+            _module.EndFunction();
+        }
+
         // After every function that may call it.
         private void EmitDeviceDwordFunction()
         {

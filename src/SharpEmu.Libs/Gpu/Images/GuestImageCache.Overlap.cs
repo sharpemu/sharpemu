@@ -209,7 +209,7 @@ public sealed partial class GuestImageCache
                 ? ViewFormatRules.CopiesBetweenDepthAndColor(source.Backing.Format, destination.Backing.Format)
                 : ViewFormatRules.CopiesBetweenDepthAndColor(destination.Backing.Format, source.Backing.Format))))
         {
-            destination.CopyFrom(source);
+            CopyImage(source, destination);
         }
         else if (!CopyDepth16(destination, source))
         {
@@ -335,8 +335,9 @@ public sealed partial class GuestImageCache
     }
 
     // The newest GPU-written other size of this surface that the GPU wrote after the image, when its shared rectangle can
-    // be copied. Sizes share their start address, so only the images over the first byte are candidates.
-    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier)
+    // be copied. Sizes share their start address, so only the images over the first byte are candidates. With refreshed, the
+    // one an image would take that no longer waits for its refresh.
+    private ResourceSlotIdentifier FindNewerResizedSibling(ResourceSlotIdentifier imageIdentifier, bool refreshed = false)
     {
         var image = _slots[imageIdentifier];
         if (image.Description.IsDepth || ImageDescription.IsEmptyRange(image.Description.Data) ||
@@ -368,7 +369,7 @@ public sealed partial class GuestImageCache
         var source = _slots[newest];
         // Newer guest bytes reach the image through its own refresh; copying the sibling
         // would paint stale GPU contents over them.
-        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || image.IsBufferModified ||
+        if (source.Backing.Format != image.Backing.Format || source.IsBufferModified || source.IsCpuDirty || (image.IsBufferModified && !refreshed) ||
             Math.Min(source.Description.Extent.Width, image.Description.Extent.Width) == 0 ||
             Math.Min(source.Description.Extent.Height, image.Description.Extent.Height) == 0)
         {
@@ -382,6 +383,7 @@ public sealed partial class GuestImageCache
     private void InheritGpuWrite(CachedImage destination, CachedImage source, string by, bool supersedesReadbacks = true)
     {
         MarkImageGpuWrite(destination, supersedesReadbacks: supersedesReadbacks, by: by);
+        if (!supersedesReadbacks) HandOverReads(source, destination);
         destination.GpuWriteTick = source.GpuWriteTick;
         if (source.RawWriteAfterGpuWrite)
         {
@@ -608,8 +610,17 @@ public sealed partial class GuestImageCache
         description.Data = default;
         description.Metadata = default;
         var storage = new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure);
-        storage.CopyFrom(depth);
+        CopyImage(depth, storage);
         return storage;
+    }
+
+    // Copies the levels both images have; the stencil plane is never copied and stays as it is.
+    internal void CopyImage(CachedImage source, CachedImage destination)
+    {
+        if (!_depthPlanes.TryCopy(source, destination))
+        {
+            destination.CopyFrom(source);
+        }
     }
 
     private ResourceSlotIdentifier ResolveDepthOverlap(in ImageDescription requested, ImageRole role, ResourceSlotIdentifier cachedImageIdentifier, bool exactFormat)
@@ -713,9 +724,7 @@ public sealed partial class GuestImageCache
             Console.Error.WriteLine($"[GPU][WARN] An unequal-sample depth overlap copy is not supported: cachedSamples={cached.Backing.Samples} replacementSamples={replacement.Backing.Samples}.");
         }
 
-        // A storage image of the depth bytes also splits off the stencil aspect.
-        // CopyWholeImage transfers only depth when the replacement has no stencil.
-        if (cachedInfo.HasStencil && !requested.HasStencil)
+        if (cachedInfo.IsDepth && cachedInfo.HasStencil && !requested.HasStencil)
             PreserveStencilBeforeDepthSplit(cachedImageIdentifier, cached);
 
         MoveHtileRegistration(cached, replacementImageIdentifier);
@@ -725,22 +734,34 @@ public sealed partial class GuestImageCache
 
     // An HTile record belongs to the surface, not to the image that stands for it: a clear the guest wrote into the HTile and
     // no bind has consumed yet must reach the depth image that takes over, or the next pass tests against the depth before it.
-    // The words a read still has to generate come from that image too, which holds the same depth.
+    // The words a read still has to generate come from that image too, which holds the same depth. While there are such words, a color
+    // image takes the record as well (a title samples its depth as R32 or writes it from a compute shader) and hands it to the next
+    // depth image: without it, a read would find the words of an older frame.
     private void MoveHtileRegistration(CachedImage source, ResourceSlotIdentifier replacementIdentifier)
     {
         var replacement = _slots[replacementIdentifier];
-        var address = source.Description.Metadata.Range.Address;
-        if (!source.Description.IsDepth || !replacement.Description.IsDepth ||
-            (replacement.Description.HasMetadata && replacement.Description.Metadata.Range.Address != address) ||
-            source.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile } registration ||
+        if (source.MetadataRegistration is not { Kind: SurfaceMetadataKind.HTile } registration ||
+            (!replacement.Description.IsDepth && registration.StaleMask == 0))
+        {
+            return;
+        }
+
+        var metadata = source.Description.IsDepth ? source.Description.Metadata : registration.DepthDescription;
+        var address = metadata.Range.Address;
+        if ((replacement.Description.HasMetadata && replacement.Description.Metadata.Range.Address != address) ||
             !_surfaceMetadata.TryGetValue(address, out var registered) || !ReferenceEquals(registered, registration))
         {
             return;
         }
 
-        if (!replacement.Description.HasMetadata)
+        if (!replacement.Description.IsDepth)
         {
-            replacement.Description.Metadata = source.Description.Metadata;
+            // Metadata in the description of a color image would stand for its DCC.
+            registration.DepthDescription = metadata;
+        }
+        else if (!replacement.Description.HasMetadata)
+        {
+            replacement.Description.Metadata = metadata;
             replacement.Description.Metadata.StencilCompressed &= replacement.Description.HasStencil;
         }
 
@@ -758,8 +779,9 @@ public sealed partial class GuestImageCache
             var plane = _slots[id];
             if (plane.DepthOwner != depthId || plane.Description.Data != range || !plane.IsGpuModified ||
                 plane.IsDefinitelyCpuDirty || plane.IsBufferModified || plane.RawWriteAfterGpuWrite) continue;
-            // The release of the depth copies the plane into this proxy's own image (KeepStencilPlanesInProxies).
-            if (ProxyHoldsStencilNatively(plane, depth)) continue;
+            // The release of the depth copies the plane into this proxy's own image (KeepStencilPlanesInProxies), but not the
+            // stencil of a depth whose HTile holds stencil (NeedsStencilDownload).
+            if (ProxyHoldsStencilNatively(plane, depth) && !depth.Description.Metadata.StencilCompressed) continue;
 
             var info = StencilPlaneDescription(plane, depth);
             info.PixelFormat = Format.R8Uint;
@@ -771,7 +793,9 @@ public sealed partial class GuestImageCache
             retained.HoldsSplitStencil = true;
             depth.CopyStencilStorage(retained, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, range.Size), writeBack: false);
             WatchImage(retainedId);
-            TakeGpuOwnership(retained);
+            TakeGpuOwnership(retained, advanceOrder: false);
+            // Another depth may have written the memory since: the copy is as old as the plane.
+            retained.TakeWriteOrder(plane);
             break;
         }
     }
@@ -818,7 +842,7 @@ public sealed partial class GuestImageCache
                (lastUse + 1 == _collectionTick && cached.PreviousUseTick != ulong.MaxValue && cached.PreviousUseTick + 2 == _collectionTick);
     }
 
-    // How many frames it takes to touch each image of a heap view once. The cache lets go of nothing that was used in the last 16 frames.
+    // How many frames it takes to touch each image of a heap view once. Collection and the budget leave the images of the heap alone.
     internal const ulong HeapTouchTurns = 8;
 
     // A title can place a color target and a depth target in the same memory and draw to both every frame. While the other
@@ -1303,6 +1327,12 @@ public sealed partial class GuestImageCache
         }
 
         record.HoldsSplitStencil = false;
+        if (record.DepthOwner != depthImageIdentifier)
+        {
+            // Reads of the plane go to the depth from now on, also those that found another image over the same memory before.
+            InvalidateLookups(stencil.Address, stencil.End);
+        }
+
         AssociateStencilProxy(association, record, depthImageIdentifier);
         BumpStateEpoch();
         return association;

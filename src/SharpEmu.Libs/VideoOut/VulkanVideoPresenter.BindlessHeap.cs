@@ -82,7 +82,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
     private static ulong ReadHeapPointee(SharpEmu.HLE.ICpuMemory memory, BindlessHeapDescriptor heap, HeapView view, uint record)
     {
-        // The shader loads the pointer through the table's V#: each dword past its range reads zero.
         Span<uint> pointer = stackalloc uint[2];
         pointer.Clear();
         var offset = (ulong)record * view.Stride + view.FieldOffset;
@@ -94,7 +93,15 @@ internal static unsafe partial class VulkanVideoPresenter
             return 0;
         }
 
-        return memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? heap.PointeeAddress(pointer) : UnreadableHeapPointer;
+        return memory.TryRead(address, MemoryMarshal.AsBytes(pointer[..dwords])) ? HeapPointeeOf(heap, view, record, pointer) : UnreadableHeapPointer;
+    }
+
+    // Where the record's pointer leads, from the words at its field. The shader loads the pointer through the table's V#: each
+    // dword past its range reads zero.
+    private static ulong HeapPointeeOf(BindlessHeapDescriptor heap, HeapView view, uint record, ReadOnlySpan<uint> field)
+    {
+        var dwords = heap.PointerDwordsInRange((ulong)record * view.Stride + view.FieldOffset);
+        return dwords == 0 ? 0 : heap.PointeeAddress([field[0], dwords == 1 ? 0 : field[1]]);
     }
 
     private static int ReadHeapDescriptorAt(SharpEmu.HLE.ICpuMemory memory, ulong address, uint bytes, Span<uint> words)
@@ -222,6 +229,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // A copy's readback holds the marks and flag, then the request words, which the descriptors between them do not need.
         private static ulong ReadbackBytes => MarkBytes + RequestBytes;
 
+        private sealed class HeapRequest(in ImageRequest value)
+        {
+            public readonly ImageRequest Value = value;
+        }
+
         // One record the shaders marked: the words it was resolved from and what set 1 holds for it.
         private sealed class HeapEntry
         {
@@ -234,7 +246,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public uint[] Words = [];
             public CachedImage? Image;
             public ResourceSlotIdentifier ImageIdentifier;
-            public ImageRequest Request;
+            // Shared by the elements that resolved alike, so handing it on copies no request. Never changed once set.
+            public HeapRequest? Request;
             public bool Resolved;
             // A supported record may still be waiting for its texture to be mapped.
             public ImageNumericClass NumericClass;
@@ -244,7 +257,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public int BackingGeneration;
             // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
             public bool RewriteReserved;
-            // Where it is in its image's elements (_heapEntriesByImage), so it leaves them without a search or a shift.
+            // Its image's elements (_heapEntriesByImage) and where it is in them, so it leaves them without a search or a shift.
+            public List<HeapEntry>? ImageEntries;
             public int ImagePosition;
         }
 
@@ -402,15 +416,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (_commandThread is not null) _bufferCache.NoteOwnStore(address, size);
-            // A batch can retire several overlapping regions. Rebuild their union once, before its next query.
-            if (_heapSpansDirty)
-            {
-                _heapSpansDirty = false;
-                AddLiveHeapSpans(_heapImageViews);
-                AddLiveHeapSpans(_heapSamplerViews);
-            }
-
-            if (_heapSpans?.Overlaps(address, size) == true)
+            if (OverlapsHeapRecords(address, size))
             {
                 _heapTableStores++;
                 NoteHeapMemoryChanged();
@@ -426,6 +432,26 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 _heapMemoryEpoch++;
             }
+        }
+
+        private bool OverlapsHeapRecords(ulong address, ulong size)
+        {
+            if (_heapSpans?.Overlaps(address, size) != true)
+            {
+                return false;
+            }
+
+            // The union may still hold runs that were released or moved. Rebuild it only when a write lands on it.
+            if (_heapSpansDirty)
+            {
+                _heapSpansDirty = false;
+                _heapSpans.Clear();
+                AddLiveHeapSpans(_heapImageViews);
+                AddLiveHeapSpans(_heapSamplerViews);
+                return _heapSpans.Overlaps(address, size);
+            }
+
+            return true;
         }
 
         // The guest's tables with what the stream has written: guest memory takes held-back writes later.
@@ -475,11 +501,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void InvalidateHeapSpans()
-        {
-            _heapSpans?.Clear();
-            _heapSpansDirty = true;
-        }
+        private void InvalidateHeapSpans() => _heapSpansDirty = true;
 
         private void AddLiveHeapSpans(BindlessHeapViewTable views)
         {
@@ -511,8 +533,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return 0;
             }
 
-            // While the union awaits a rebuild, only the live region needs the count.
-            if (_heapSpansDirty) return heap.Records;
             var spans = _heapSpans ??= new SharpEmu.HLE.GpuMemory.SpanSet();
             if (!spans.Contains(start, bytes))
             {
@@ -562,6 +582,10 @@ internal static unsafe partial class VulkanVideoPresenter
         // commands before it would upload a texture again at every write of the guest that fills it.
         private readonly HashSet<CachedImage> _heapGuestWrittenImages = new(ReferenceEqualityComparer.Instance);
         private long _heapGuestWritesEpoch;
+        private long _heapImageChanges;
+
+        // While it stays the same within a submission, a heap prepared for one draw is ready for the next one too.
+        internal (long Memory, long Images) HeapState => (_heapMemoryEpoch, Volatile.Read(ref _heapImageChanges));
         // The image arrays share their elements (a record has one element in each), and so do the two sampler arrays.
         private readonly BindlessHeapViewTable _heapImageViews = new(BindlessHeap.CallRecordFirstIndex);
         private readonly BindlessHeapViewTable _heapSamplerViews = new(BindlessHeap.CallRecordFirstIndex);
@@ -755,6 +779,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 lock (_heapChangedImages)
                 {
                     (guestWrite ? _heapGuestWrittenImages : _heapChangedImages).Add(image);
+                    if (!guestWrite) _heapImageChanges++;
                 }
             };
             if (_imageCache is { } images)
@@ -981,6 +1006,8 @@ internal static unsafe partial class VulkanVideoPresenter
                             KeepHeapImages(entries, _imageCache.CollectionTick);
                         }
                     }
+
+                    if (heap.Sampler) ResolveRepeatedHeapSamplers(region);
                 }
             }
         }
@@ -1060,12 +1087,24 @@ internal static unsafe partial class VulkanVideoPresenter
                     _heapPointeeSpansDirty = true;
                 }
 
+                var pointers = ReadOnlySpan<byte>.Empty;
+                int runStart = 0, runEnd = 0;
+                var lastAddress = 0ul;
                 for (var record = 0; record < records; record++)
                 {
+                    if (!reusePointers && record == runEnd)
+                    {
+                        runStart = record;
+                        pointers = ReadHeapRecordRun(view.DescriptorAddress(heap, 0), view.Stride, (int)BindlessHeapDescriptor.PointerBytes,
+                            record, records, out runEnd);
+                    }
+
                     var address = scan.Pointees[record];
                     if (!reusePointers || address == UnreadableHeapPointer)
                     {
-                        var current = ReadHeapPointee(HeapMemory, heap, view, (uint)record);
+                        var current = pointers.IsEmpty
+                            ? ReadHeapPointee(HeapMemory, heap, view, (uint)record)
+                            : HeapPointeeOf(heap, view, (uint)record, MemoryMarshal.Cast<byte, uint>(pointers.Slice((record - runStart) * (int)view.Stride, (int)BindlessHeapDescriptor.PointerBytes)));
                         if (address != current)
                         {
                             address = scan.Pointees[record] = current;
@@ -1075,6 +1114,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     // Watch the address even when its T# is currently unreadable or invalid.
                     var words = next.Slice(record * size, size);
+                    if (record != 0 && address == lastAddress)
+                    {
+                        // One record per object often names the same T# as the record before it.
+                        next.Slice((record - 1) * size, size).CopyTo(words);
+                        continue;
+                    }
+
+                    lastAddress = address;
                     if (ReadHeapDescriptorAt(HeapMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
@@ -1092,14 +1139,31 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
+                var run = ReadOnlySpan<byte>.Empty;
+                int runStart = 0, runEnd = 0;
                 for (var record = 0; record < records; record++)
                 {
+                    if (record == runEnd)
+                    {
+                        runStart = record;
+                        run = ReadHeapRecordRun(view.DescriptorAddress(heap, 0), view.Stride, size, record, records, out runEnd);
+                    }
+
                     var words = next.Slice(record * size, size);
-                    if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
+                    if (!run.IsEmpty)
+                    {
+                        run.Slice((record - runStart) * (int)view.Stride, size).CopyTo(words);
+                    }
+                    else if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
                     }
                 }
+            }
+
+            if (heap.PointeeOffset is not null && records > EagerHeapRecords)
+            {
+                ResolveRepeatedHeapRecords(region, next, size);
             }
 
             // The records are where they were (same heap address, stride and field) unless the view is new or moved to
@@ -1113,7 +1177,8 @@ internal static unsafe partial class VulkanVideoPresenter
             if (scan.Words.Length == 0 || scan.Heap.Base != heap.Base || scan.View.Stride != view.Stride ||
                 scan.View.FieldOffset != view.FieldOffset || scan.Heap.DescriptorBytes != heap.DescriptorBytes)
             {
-                scan.Words = records > 1 ? next.ToArray() : new byte[bytes];
+                if (records > 1) (scan.Words, scan.Scratch) = (scan.Scratch, scan.Words);
+                else scan.Words = new byte[bytes];
                 unknown = true;
             }
             else if (scan.Words.Length != bytes)
@@ -1132,7 +1197,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // The guest's bytes only: a record a transfer or a shader left on the GPU compares as it was before.
-            if (_bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
+            if (RenderPhaseProfile.Enabled && _bufferCache.MayHaveGpuDirtyPages(start, reach) && _bufferCache.HasGpuDirtyBytes(start, reach))
             {
                 HeapGpuDirtyScans.Increment();
             }
@@ -1148,31 +1213,56 @@ internal static unsafe partial class VulkanVideoPresenter
             scan.Rewritten++;
 
             var slots = region.Slots;
-            for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
+            // The table of a frame can be rewritten whole at its address, too, with one T# in all of its records.
+            var batch = BeginHeapBatch();
+            try
             {
-                var before = last.Slice(record * size, size);
-                var now = next.Slice(record * size, size);
-                if (rescan)
+                for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
                 {
-                    ChangedHeapRecords.Increment();
-                }
-
-                var words = MemoryMarshal.Cast<byte, uint>(now);
-                var index = view.First + (uint)record;
-                for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
-                {
-                    var slot = BitOperations.TrailingZeroCount(remaining);
-                    if (_heapEntries.TryGetValue((slot, index), out var entry))
+                    var before = last.Slice(record * size, size);
+                    var now = next.Slice(record * size, size);
+                    if (rescan)
                     {
-                        RevalidateHeapEntry(entry, words);
+                        ChangedHeapRecords.Increment();
                     }
-                }
 
-                now.CopyTo(before);
-                ResolveWrittenRecord(region, (uint)record, words);
+                    var words = MemoryMarshal.Cast<byte, uint>(now);
+                    var index = view.First + (uint)record;
+                    for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
+                    {
+                        var slot = BitOperations.TrailingZeroCount(remaining);
+                        if (_heapEntries.TryGetValue((slot, index), out var entry))
+                        {
+                            RevalidateHeapEntry(entry, words);
+                        }
+                    }
+
+                    now.CopyTo(before);
+                    ResolveWrittenRecord(region, (uint)record, words);
+                }
+            }
+            finally
+            {
+                EndHeapBatch(batch);
             }
 
             return unknown;
+        }
+
+        // The bytes of the records [record, end) of a view whose record 0 is at first, from one guest read; empty when they
+        // are read one by one: records too far apart, or a run that cannot be read whole.
+        private ReadOnlySpan<byte> ReadHeapRecordRun(ulong first, uint stride, int size, int record, int records, out int end)
+        {
+            end = records;
+            // A pointer is read dword by dword from an aligned address (ReadHeapPointee).
+            if (!HeapBulkReadsActive || stride - (uint)size > HeapRunGapBytes || ((first | stride) & 3) != 0)
+            {
+                return default;
+            }
+
+            end = Math.Min(records, record + ((int)HeapRunMaxBytes - size) / (int)stride + 1);
+            var run = (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(0, (end - 1 - record) * (int)stride + size);
+            return HeapMemory.TryRead(first + (ulong)record * stride, run) ? run : default;
         }
 
         private void ResolveWrittenRecord(BindlessHeapViewTable.Region region, uint record, ReadOnlySpan<uint> words)
@@ -1295,25 +1385,85 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
+            var batch = BeginHeapBatch();
+            try
             {
-                var slot = BitOperations.TrailingZeroCount(remaining);
-                for (var record = 0u; record < records; record++)
+                for (var remaining = slots; remaining != 0; remaining &= remaining - 1)
                 {
-                    var index = region.View.First + record;
-                    if (_heapEntries.ContainsKey((slot, index)))
+                    var slot = BitOperations.TrailingZeroCount(remaining);
+                    for (var record = 0u; record < records; record++)
                     {
-                        continue;
-                    }
+                        var index = region.View.First + record;
+                        if (_heapEntries.ContainsKey((slot, index)))
+                        {
+                            continue;
+                        }
 
-                    _heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
-                    AddHeapEntry(slot, index, region);
+                        _heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] |= 1u << (int)(index & 31);
+                        AddHeapEntry(slot, index, region);
+                    }
                 }
+            }
+            finally
+            {
+                EndHeapBatch(batch);
             }
 
             // The cached prefix must be complete in every resolved slot, including any added by this access.
             region.ResolvedRecords = newSlots ? records : Math.Max(region.ResolvedRecords, records);
             region.ResolvedSlots = slots;
+        }
+
+        // Whether every record of the view has an entry in each array the shaders read it through (none before a first mark).
+        private static bool HoldsEveryHeapRecord(BindlessHeapViewTable.Region region) =>
+            region.Slots == 0 || ((region.Slots & ~region.ResolvedSlots) == 0 && region.View.Records <= region.ResolvedRecords);
+
+        // The samplers of such a table: no frame scan reads them.
+        private void ResolveRepeatedHeapSamplers(BindlessHeapViewTable.Region region)
+        {
+            if (region.Heap.PointeeOffset is null || region.View.Records <= EagerHeapRecords || HoldsEveryHeapRecord(region) || region.Scattered == (region.Heap, _heapMemoryEpoch))
+            {
+                return;
+            }
+
+            var size = (int)region.Heap.DescriptorBytes;
+            var descriptors = new byte[region.View.Records * size];
+            for (var record = 0; record < region.View.Records; record++)
+            {
+                var words = MemoryMarshal.Cast<byte, uint>(descriptors.AsSpan(record * size, size));
+                if (ReadHeapDescriptor(HeapMemory, region, (uint)record, words) == 0)
+                {
+                    words.Clear();
+                }
+            }
+
+            ResolveRepeatedHeapRecords(region, descriptors, size);
+            if (!HoldsEveryHeapRecord(region)) region.Scattered = (region.Heap, _heapMemoryEpoch);
+        }
+
+        // A longer table whose pointers lead to few descriptors (one record per object, all naming the frame's depth
+        // pyramid) needs no more images than a small view, so it is resolved whole too. The guest builds such a table anew
+        // each frame, in another run: a record no shader had marked in that run read null for its first frame there.
+        private void ResolveRepeatedHeapRecords(BindlessHeapViewTable.Region region, ReadOnlySpan<byte> descriptors, int size)
+        {
+            var records = region.View.Records;
+            if (HoldsEveryHeapRecord(region))
+            {
+                return;
+            }
+
+            var distinct = new HashSet<(UInt128, UInt128)>();
+            for (var offset = 0; offset < descriptors.Length; offset += size)
+            {
+                var words = descriptors.Slice(offset, size);
+                distinct.Add((MemoryMarshal.Read<UInt128>(words), size == 32 ? MemoryMarshal.Read<UInt128>(words[16..]) : default));
+                if (distinct.Count > EagerHeapRecords)
+                {
+                    return;
+                }
+            }
+
+            ResolveEagerHeapRecords(region, records);
         }
 
         // A heap that grew past its run takes a larger one: the records its shaders read through the old run get their
@@ -1365,7 +1515,7 @@ internal static unsafe partial class VulkanVideoPresenter
             entries.Records = null;
             if (words is null) entries.Added.Add((entry, _heapMemoryEpoch));
             entry.Words = words ?? ReadHeapRecord(entry);
-            ResolveHeapEntry(entry);
+            ResolveHeapEntryOnce(entry);
         }
 
         // A view gives its elements up: they read null again, and a later view that takes them starts unmarked.
@@ -1423,6 +1573,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal HeapView? ViewOfHeap(in BindlessHeapDescriptor heap) => ViewsOf(heap).ViewOf(heap);
 
+        // For a worker, whose items run later.
+        internal HeapView? ReserveHeapView(in BindlessHeapDescriptor heap) => ViewsOf(heap).Reserve(heap, _scheduler.CompletedTick);
+
         // Before a segment joins: the heap as the items of the segment need it. They hold only where the elements of their
         // views are, since a shader reads a descriptor when it runs. False when that has changed, or when the heap has taken in an image
         // the segment writes without a barrier for it.
@@ -1444,19 +1597,23 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // After all of them, because two views can take one run by turns when the table is full.
-            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => ViewOfHeap(use.Heap) is { } view &&
-                view.Records >= use.View.Records && view with { Records = use.View.Records } == use.View);
+            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => HoldsHeapView(use.Heap, use.View));
         }
 
         // The submission that holds a segment reads the heap, maybe a later one than the join looked at it for.
         private void NoteSliceHeapUse(SliceRequests requests)
         {
-            foreach (var (heap, _) in requests.Heaps)
-            {
-                _heapLastBoundTick = _scheduler.CurrentTick;
-                ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
-            }
+            foreach (var (heap, _) in requests.Heaps) NoteHeapUse(heap);
         }
+
+        internal void NoteHeapUse(in BindlessHeapDescriptor heap)
+        {
+            _heapLastBoundTick = _scheduler.CurrentTick;
+            ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
+        }
+
+        // Whether the elements that an item recorded ahead of its turn names are still those of the heap, and all that it can read.
+        internal bool HoldsHeapView(in BindlessHeapDescriptor heap, HeapView recorded) => ViewsOf(heap).Holds(heap, recorded);
 
         public void BindBindlessHeap(CommandBuffer command, PipelineBindPoint bindPoint, PipelineLayout layout)
         {
@@ -1688,7 +1845,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            ResolveHeapEntry(entry);
+            ResolveHeapEntryOnce(entry);
             return true;
         }
 
@@ -1714,17 +1871,38 @@ internal static unsafe partial class VulkanVideoPresenter
             var order = entries.Snapshot ??= [.. entries.Order];
             var records = entries.Records ??= Array.ConvertAll(order, entry => entry.Index - region.View.First);
             Span<uint> scratch = stackalloc uint[8];
-            // The records of a pointer view hold where each descriptor is, so each is read on its own.
-            if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
+            var batch = BeginHeapBatch();
+            try
             {
-                var visitor = new HeapRunVisitor(this, order, region);
-                VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
-                return;
-            }
+                // The records of a pointer view hold where each descriptor is, so each is read on its own.
+                if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
+                {
+                    var visitor = new HeapRunVisitor(this, order, region);
+                    VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+                    return;
+                }
 
-            foreach (var entry in order)
+                // The entries of one record, one per array that holds it, follow each other and compare one read of it, unless
+                // one of them resolved.
+                var count = 0;
+                var read = uint.MaxValue;
+                foreach (var entry in order)
+                {
+                    if (entry.Index != read)
+                    {
+                        count = ReadHeapRecord(entry, scratch);
+                        read = entry.Index;
+                    }
+
+                    if (RevalidateHeapEntry(entry, scratch[..count]))
+                    {
+                        read = uint.MaxValue;
+                    }
+                }
+            }
+            finally
             {
-                RevalidateHeapEntry(entry, scratch[..ReadHeapRecord(entry, scratch)]);
+                EndHeapBatch(batch);
             }
         }
 
@@ -1822,6 +2000,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // own resolution would: the lookup source made is what this one would find. It shares source's descriptor of the view.
         private void ResolveHeapEntryLike(HeapEntry entry, HeapEntry source)
         {
+            var keepsClass = entry.Resolved && entry.NumericClass == source.NumericClass;
+            var left = entry.ImageEntries;
             var previous = DetachHeapEntry(entry);
             var image = source.Image!;
             entry.Image = image;
@@ -1829,11 +2009,133 @@ internal static unsafe partial class VulkanVideoPresenter
             entry.Request = source.Request;
             entry.Resolved = true;
             entry.NumericClass = source.NumericClass;
-            AddImageEntry(_heapEntriesByImage[image], entry);
+            AddImageEntry(source.ImageEntries!, entry);
             HeapResolved.Increment();
-            ShareHeapImage(entry, source);
+            ShareHeapImage(entry, source, keepsClass);
             entry.BackingGeneration = source.BackingGeneration;
-            SettleHeapImage(previous);
+            if (left is { Count: 0 } || previous?.DeferredBackingRelease is not null)
+            {
+                SettleHeapImage(previous);
+            }
+        }
+
+        // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
+        // it makes) is what the others would find, so they take its image and view and share its descriptor.
+        // A table's elements often repeat a few T#s (a depth/R32 pair: ~1.5k elements, one T#).
+        // A lookup that creates, replaces or removes an image can change what an earlier T# finds, so the
+        // results kept before it are dropped.
+        private sealed class HeapLookups
+        {
+            public readonly Dictionary<RebindKey, HeapEntry> ResolvedBy = new();
+            public ulong Generation;
+            // The image element the last lookup found or made: a run of elements with one T# takes it without hashing.
+            public HeapEntry? Last;
+            public bool LastR128;
+            public bool LastScanOnly;
+
+            public void Clear()
+            {
+                ResolvedBy.Clear();
+                Last = null;
+            }
+
+            public void Keep(HeapEntry source, bool r128, bool scanOnly) => (Last, LastR128, LastScanOnly) = (source, r128, scanOnly);
+        }
+
+        // The lookups of the batch in progress (BeginHeapBatch).
+        private HeapLookups? _heapLookups;
+
+        private void ResolveHeapEntryOnce(HeapEntry entry)
+        {
+            if (_heapLookups is not { } lookups)
+            {
+                ResolveHeapEntry(entry);
+                return;
+            }
+
+            var r128 = entry.Region is { Heap.R128: true };
+            var scanOnly = IsScanOnly(entry);
+            if (lookups.Last is { } last && last.Slot == entry.Slot && lookups.LastR128 == r128 && lookups.LastScanOnly == scanOnly &&
+                IsStillResolved(lookups, last, entry))
+            {
+                ResolveHeapEntryLike(entry, last);
+                return;
+            }
+
+            var key = new RebindKey(entry.Slot, r128, scanOnly, entry.Words);
+            if (entry.Slot >= BindlessHeap.ImageKinds.Length)
+            {
+                if (lookups.ResolvedBy.TryGetValue(key, out var held) && held.NativeHandle != 0 && held.Words.AsSpan().SequenceEqual(entry.Words))
+                {
+                    var info = new DescriptorImageInfo { Sampler = new Sampler(held.NativeHandle) };
+                    WriteHeapDescriptor(entry, held.NativeHandle, info, DescriptorType.Sampler, _samplerDescriptors, held.Descriptor);
+                    entry.Resolved = true;
+                    return;
+                }
+
+                ResolveHeapEntry(entry);
+                lookups.ResolvedBy[key] = entry;
+                return;
+            }
+
+            if (lookups.ResolvedBy.TryGetValue(key, out var source) && IsStillResolved(lookups, source, entry))
+            {
+                lookups.Keep(source, r128, scanOnly);
+                ResolveHeapEntryLike(entry, source);
+                return;
+            }
+
+            ResolveHeapEntry(entry);
+            if (lookups.Generation != _imageCache.LookupGeneration)
+            {
+                lookups.Clear();
+                lookups.Generation = _imageCache.LookupGeneration;
+            }
+
+            if (entry.Resolved && entry.Image is not null)
+            {
+                lookups.ResolvedBy[key] = entry;
+                lookups.Keep(entry, r128, scanOnly);
+            }
+        }
+
+        private bool IsStillResolved(HeapLookups lookups, HeapEntry source, HeapEntry entry) =>
+            lookups.Generation == _imageCache.LookupGeneration && !ReferenceEquals(source, entry) &&
+            source is { Resolved: true, Image: { } image } && source.BackingGeneration == image.BackingGeneration &&
+            source.Words.AsSpan().SequenceEqual(entry.Words);
+
+        // Until the matching EndHeapBatch, elements that repeat a T# share its lookup and the new indices are published
+        // together. A batch inside another one is part of it.
+        private bool BeginHeapBatch()
+        {
+            if (_heapIndexBatching)
+            {
+                return false;
+            }
+
+            _heapIndexWords ??= [];
+            _heapIndexBatching = true;
+            _heapLookups = new HeapLookups { Generation = _imageCache.LookupGeneration };
+            return true;
+        }
+
+        private void EndHeapBatch(bool began)
+        {
+            if (!began)
+            {
+                return;
+            }
+
+            _heapIndexBatching = false;
+            _heapLookups = null;
+            try
+            {
+                PublishHeapIndexBatch(_heapIndexWords!);
+            }
+            finally
+            {
+                _heapIndexWords!.Clear();
+            }
         }
 
         // Called before each heap element's image lookup (tests count lookups).
@@ -1953,7 +2255,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_imageCache.HoldsMappedTexels(request.Description))
             {
                 // A call record can name the texture before the guest maps its backing.
-                entry.Request = request;
+                entry.Request = new HeapRequest(in request);
                 var valid = ImageDescription.IsValidRange(request.Description.Data);
                 (valid ? HeapUnbacked : HeapInvalid).Increment();
                 return default;
@@ -2013,7 +2315,7 @@ internal static unsafe partial class VulkanVideoPresenter
             image.Transition(AccessFlags.ShaderReadBit, null, BeginBatchedGuestCommands());
             entry.Image = image;
             entry.ImageIdentifier = identifier;
-            entry.Request = resolution.Request;
+            entry.Request = new HeapRequest(resolution.Request);
             entry.Resolved = true;
             if (!_heapEntriesByImage.TryGetValue(image, out var entries))
             {
@@ -2028,6 +2330,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static void AddImageEntry(List<HeapEntry> entries, HeapEntry entry)
         {
+            entry.ImageEntries = entries;
             entry.ImagePosition = entries.Count;
             entries.Add(entry);
         }
@@ -2037,7 +2340,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private CachedImage? DetachHeapEntry(HeapEntry entry)
         {
             var image = entry.Image;
-            if (image is not null && _heapEntriesByImage.TryGetValue(image, out var entries))
+            if (entry.ImageEntries is { } entries)
             {
                 // The image's last element takes the place of this one.
                 var position = entry.ImagePosition;
@@ -2056,8 +2359,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             entry.Image = null;
+            entry.ImageEntries = null;
             entry.ImageIdentifier = default;
-            entry.Request = default;
+            entry.Request = null;
             entry.Resolved = false;
             return image;
         }
@@ -2166,11 +2470,11 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Gives the element the view source holds (same array, so same binding) in source's descriptor, which it shares
         // instead of writing its own.
-        private void ShareHeapImage(HeapEntry entry, HeapEntry source)
+        private void ShareHeapImage(HeapEntry entry, HeapEntry source, bool keepsClass)
         {
             var info = new DescriptorImageInfo { ImageView = new ImageView(source.NativeHandle), ImageLayout = ImageLayout.General };
             WriteHeapDescriptor(entry, source.NativeHandle, info, DescriptorType.SampledImage, _imageDescriptors, source.Descriptor);
-            WriteHeapElementClass(entry.Index);
+            if (!keepsClass) WriteHeapElementClass(entry.Index);
         }
 
         // Called for each write the queue records into the descriptor rows (tests count them).
@@ -2179,10 +2483,11 @@ internal static unsafe partial class VulkanVideoPresenter
         // The new indices of the elements one refresh writes again, by row word: the queue gets them together, one write per run
         // of adjacent words, instead of one fill and two barriers per element. No command that reads set 1 is recorded before
         // they are published, so the order against draws is the one the fills had.
-        private SortedDictionary<uint, uint>? _heapIndexWords;
+        private List<(uint Word, uint Descriptor)>? _heapIndexWords;
+        private ulong[]? _heapIndexOrder;
         private bool _heapIndexBatching;
 
-        private void PublishHeapIndexBatch(SortedDictionary<uint, uint> batch)
+        private void PublishHeapIndexBatch(List<(uint Word, uint Descriptor)> batch)
         {
             if (batch.Count == 0)
             {
@@ -2190,10 +2495,27 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _ = BeginBatchedGuestCommands();
+            // By word, then in the order written: the last write of a word stands. The records of one array come in order already.
+            if (_heapIndexOrder is null || _heapIndexOrder.Length < batch.Count) _heapIndexOrder = new ulong[BitOperations.RoundUpToPowerOf2((uint)batch.Count)];
+            var order = _heapIndexOrder.AsSpan(0, batch.Count);
+            var ordered = true;
+            for (var index = 0; index < order.Length; index++)
+            {
+                order[index] = (ulong)batch[index].Word << 32 | (uint)index;
+                ordered &= index == 0 || order[index] > order[index - 1];
+            }
+
+            if (!ordered) order.Sort();
             var run = new List<uint>(batch.Count);
             var first = 0u;
-            foreach (var (word, descriptor) in batch)
+            for (var index = 0; index < order.Length; index++)
             {
+                var (word, descriptor) = batch[(int)(uint)order[index]];
+                if (index + 1 < order.Length && (uint)(order[index + 1] >> 32) == word)
+                {
+                    continue;
+                }
+
                 if (run.Count != 0 && word != first + (uint)run.Count)
                 {
                     HeapIndexPublishForTest?.Invoke();
@@ -2258,7 +2580,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var word = BindlessHeap.DescriptorRow(entry.Slot) + entry.Index;
             if (_heapIndexBatching)
             {
-                _heapIndexWords![word] = descriptor;
+                _heapIndexWords!.Add((word, descriptor));
             }
             else
             {
@@ -2283,7 +2605,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var code = 0u;
             for (var slot = 0; slot < BindlessHeap.ImageKinds.Length && code == 0; slot++)
             {
-                if (_heapEntries.TryGetValue((slot, index), out var entry) && entry.Resolved)
+                // Every element is marked (_heapMarked), and the classes that hold no integer view have the float code.
+                if (BindlessHeap.HoldsIntegers(slot) &&
+                    (_heapMarked[slot * (int)BindlessHeap.FeedbackWordsPerArray + (int)(index >> 5)] & (1u << (int)(index & 31))) != 0 &&
+                    _heapEntries.TryGetValue((slot, index), out var entry) && entry.Resolved)
                 {
                     code = BindlessHeap.ClassCode(entry.NumericClass);
                 }
@@ -2328,34 +2653,6 @@ internal static unsafe partial class VulkanVideoPresenter
         // is uploaded again, and each goes back to the general layout. A target of the draw being prepared waits.
         private void RefreshChangedHeapImages()
         {
-            if (_heapIndexBatching)
-            {
-                RefreshChangedHeapImagesInBatch();
-                return;
-            }
-
-            var words = _heapIndexWords ??= new SortedDictionary<uint, uint>();
-            _heapIndexBatching = true;
-            try
-            {
-                RefreshChangedHeapImagesInBatch();
-            }
-            finally
-            {
-                _heapIndexBatching = false;
-                try
-                {
-                    PublishHeapIndexBatch(words);
-                }
-                finally
-                {
-                    words.Clear();
-                }
-            }
-        }
-
-        private void RefreshChangedHeapImagesInBatch()
-        {
             CachedImage[] changed;
             lock (_heapChangedImages)
             {
@@ -2375,6 +2672,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 _heapChangedImages.Clear();
             }
 
+            var batch = BeginHeapBatch();
+            try
+            {
+                RefreshHeapImages(changed);
+            }
+            finally
+            {
+                EndHeapBatch(batch);
+            }
+        }
+
+        private void RefreshHeapImages(CachedImage[] changed)
+        {
             List<CachedImage>? waiting = null;
             foreach (var image in changed)
             {
@@ -2419,36 +2729,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     // An element that named a view of a retired backing takes a view of the new backing in the descriptor
                     // the exchange reserved; the write of the last such element releases the retired backing.
-                    // Elements that hold one T# in one array resolve alike: the first one's lookup (with the replacement or copy
-                    // it makes) is what the others would find, so they take its image and view and write their own descriptor.
-                    // A replaced image's elements often repeat a few T#s (a depth/R32 pair: ~1.5k elements, one T#).
-                    // A lookup that creates, replaces or removes an image can change what an earlier T# finds, so the
-                    // results kept before it are dropped.
-                    var resolvedBy = new Dictionary<RebindKey, HeapEntry>();
-                    var lookupGeneration = _imageCache.LookupGeneration;
+                    // Results of this image's elements only: an earlier one may name an image that itself waits here.
+                    _heapLookups!.Clear();
                     foreach (var entry in held.ToArray())
                     {
-                        var unmarked = IsScanOnly(entry);
-                        if (unmarkedOnly && !unmarked) continue;
-                        var key = new RebindKey(entry.Slot, entry.Region is { Heap.R128: true }, unmarked, entry.Words);
-                        if (lookupGeneration == _imageCache.LookupGeneration && resolvedBy.TryGetValue(key, out var source) &&
-                            source.BackingGeneration == source.Image!.BackingGeneration)
-                        {
-                            ResolveHeapEntryLike(entry, source);
-                            continue;
-                        }
-
-                        ResolveHeapEntry(entry);
-                        if (lookupGeneration != _imageCache.LookupGeneration)
-                        {
-                            resolvedBy.Clear();
-                            lookupGeneration = _imageCache.LookupGeneration;
-                        }
-
-                        if (entry.Resolved && entry.Image is not null && entry.Slot < BindlessHeap.ImageKinds.Length)
-                        {
-                            resolvedBy[key] = entry;
-                        }
+                        if (unmarkedOnly && !IsScanOnly(entry)) continue;
+                        ResolveHeapEntryOnce(entry);
                     }
                 }
 
@@ -2458,7 +2744,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     foreach (var entry in entries.ToArray())
                     {
-                        if (GuestImageCache.ReadsNewerKeptAlias(image, entry.Request.View.Format))
+                        if (GuestImageCache.ReadsNewerKeptAlias(image, entry.Request!.Value.View.Format))
                         {
                             ResolveHeapEntry(entry);
                         }
@@ -2480,7 +2766,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (image.IsCpuDirty)
                 {
-                    _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request);
+                    _ = _imageCache.AcquireTextureView(first.ImageIdentifier, first.Request!.Value);
                 }
 
                 image.Transition(AccessFlags.ShaderReadBit, null, BeginBatchedGuestCommands());

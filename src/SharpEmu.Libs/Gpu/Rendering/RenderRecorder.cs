@@ -206,6 +206,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         var format = current.Target.Format;
         return SameDepthTarget(current.Target, kept.Target) &&
             current.State.AttachmentWriteAspects(format) == kept.State.AttachmentWriteAspects(format) &&
+            // Only an acquisition for a stencil test brought the stencil plane into the image (GuestImageCache.AcquireDepthTargetCore).
+            (kept.State.StencilTestEnabled || !current.State.StencilTestEnabled) &&
             current.State.DepthClearEnabled == kept.State.DepthClearEnabled &&
             current.State.DepthClearValue.Equals(kept.State.DepthClearValue) &&
             current.State.StencilClearEnabled == kept.State.StencilClearEnabled &&
@@ -655,14 +657,14 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     }
     private static readonly HashSet<string> _multisampleDrawsLogged = new();
 
-    private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun)
+    private void RecordDrawCommands(ResolvedDraw record, ref DrawState state, bool inPlace, out bool issuedRun, VertexInputInfo? domain = null)
     {
         issuedRun = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawResourcePreparation);
         var submitId = record.SubmitId;
         ref readonly var draw = ref record.Draw;
         var context = record.Context;
-        var vertexInput = state.Programs.VertexInput;
+        var vertexInput = domain ?? state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
         var meshInput = state.Programs.MeshInput;
         var topology = record.Topology;

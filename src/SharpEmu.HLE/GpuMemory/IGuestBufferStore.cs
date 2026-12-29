@@ -8,6 +8,14 @@ public interface IGuestBufferStore
     // Returns true when recovery completes, even if a later operation adds a new watch.
     bool MarkCpuWrite(ulong address, ulong size);
 
+    // As MarkCpuWrite, in front of a store that has not landed: guest memory still holds the bytes the store will replace.
+    bool MarkCpuStore(ulong address, ulong size) => MarkCpuWrite(address, size);
+
+    // In front of a store that marks its pages only once it has landed (NoteEmulatorWrite).
+    void PrepareCpuStore(ulong address, ulong size)
+    {
+    }
+
     // Called on the GPU queue before changing a mapping. Unknown stores retain the lifetime barrier.
     bool IsRangeUncached(ulong address, ulong size) => false;
 

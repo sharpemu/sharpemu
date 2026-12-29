@@ -221,13 +221,16 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var heap = new ShaderProgramInfo { Bindings = new BindingLayout { UsesBindlessHeap = true } };
         var plain = new ShaderProgramInfo { Bindings = new BindingLayout() };
         AgcExports.DeferredWork Draw(ShaderProgramInfo vertex, ShaderProgramInfo pixel, bool pixelActive = true,
-            ResolvedDrawKind kind = ResolvedDrawKind.Draw)
+            ResolvedDrawKind kind = ResolvedDrawKind.Draw, ShaderProgramInfo? hull = null)
         {
             var record = new ResolvedDraw { Kind = kind };
             record.State.PixelActive = pixelActive;
             record.State.Programs = new GraphicsPrograms(
                 new VertexInputInfo { Stage = new ShaderStageResources(vertex, new ResourceSnapshot()) },
-                new PixelInputInfo { Stage = new ShaderStageResources(pixel, new ResourceSnapshot()) });
+                new PixelInputInfo { Stage = new ShaderStageResources(pixel, new ResourceSnapshot()) })
+            {
+                Tessellation = hull is null ? null : new(default, default, new ComputeProgram { Input = new() { Stage = new(hull, new ResourceSnapshot()) } }),
+            };
             return (AgcExports.DeferredWork)Activator.CreateInstance(resolvedWork, record)!;
         }
 
@@ -237,6 +240,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain)));
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, heap, pixelActive: false)));
         Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, heap, kind: ResolvedDrawKind.Skipped)));
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(heap, plain, kind: ResolvedDrawKind.Tessellation, hull: plain)));
+        Assert.True(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain, kind: ResolvedDrawKind.Tessellation, hull: heap)));
+        Assert.False(AgcExports.CommandStreamTranslation.ReadsBindlessHeap(Draw(plain, plain, kind: ResolvedDrawKind.Tessellation, hull: plain)));
 
         var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
         var items = (IList)SliceType.GetField("Items")!.GetValue(slice)!;
@@ -611,6 +617,39 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(["parked", "direct"], ran);
     }
 
+    // An unjoined slice submits its own work, and nothing is recorded after it: the completion action it parked takes the tick
+    // being recorded, and the publication behind it, which the guest waits for, is ready but not at the head of the queue.
+    [Fact]
+    public void APublicationBehindAnActionOfAnUnusedTickIsPublishedWithoutMoreGuestWork()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var scheduler = presenter.Harness.Scheduler;
+        var ran = new List<string>();
+        presenter.Run(() =>
+        {
+            var generation = scheduler.BeginSliceCut();
+            presenter.InvokeMethod("EnsureBatchedGuestCommands");
+            scheduler.QueueCompletionAction(() => ran.Add("action"));
+            var submitted = (ulong)presenter.InvokeMethod("FlushBatchedGuestCommands")!;
+            scheduler.NoteSliceJoined(generation);
+            scheduler.QueueMemoryPublication(() => ran.Add("publication"), submitted);
+            scheduler.Timeline.Wait(submitted);
+            scheduler.RunCompletedOperations();
+            Assert.Empty(ran);
+
+            presenter.InvokeMethod("FlushDueGuestBatch");
+            scheduler.Timeline.Wait(scheduler.CurrentTick - 1);
+            scheduler.RunCompletedOperations();
+            Assert.Equal(["action", "publication"], ran);
+
+            var tick = scheduler.CurrentTick;
+            presenter.InvokeMethod("FlushDueGuestBatch");
+            Assert.Equal(tick, scheduler.CurrentTick);
+        });
+        presenter.Harness.Shutdown();
+    }
+
     [Fact]
     public void JoinSkipsBufferValidationOnlyWhileTheRegistrationsMatchTheSegmentSnapshot()
     {
@@ -638,6 +677,48 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             _ = harness.Cache.FindBuffer(address, 2 * page + 4);
             Assert.False(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 1, skipped.Total);
+        });
+        harness.Shutdown();
+    }
+
+    // A view built from the last one and the owners that came or went since is the one built from all of them.
+    [Fact]
+    public void BufferSnapshotAfterChangesIsTheOneBuiltFromEveryOwner()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        const int pages = 128;
+        var page = GuestBufferCache.CachingPageSize;
+        var address = harness.MapBacked(pages * page, ImageCacheTestSupport.ReadWrite);
+        var current = typeof(GuestBufferCache).GetField("_snapshot", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        var random = new System.Random(5);
+        presenter.Run(() =>
+        {
+            for (var step = 0; step < 60; step++)
+            {
+                // Up to 40 new owners, past what the registry remembers; a wider request merges the owners it covers.
+                for (var made = random.Next(step % 10 == 9 ? 40 : 4); made > 0; made--)
+                {
+                    var first = random.Next(pages);
+                    var size = (ulong)(random.Next(5) == 0 ? Math.Min(pages - first, 6) : 1) * page;
+                    _ = harness.Cache.FindBuffer(address + (ulong)first * page, size);
+                }
+
+                var changed = harness.Cache.RefreshSnapshot();
+                current.SetValue(harness.Cache, BufferSnapshot.Empty);
+                var whole = harness.Cache.RefreshSnapshot();
+                Assert.Equal(whole.Count, changed.Count);
+                for (var index = 0; index < pages; index++)
+                {
+                    var at = address + (ulong)index * page;
+                    Assert.Equal(whole.TryFind(at, page, out var buffer, out var identifier), changed.TryFind(at, page, out var found, out var foundIdentifier));
+                    Assert.Same(buffer, found);
+                    Assert.Equal(identifier, foundIdentifier);
+                }
+
+                current.SetValue(harness.Cache, changed);
+            }
         });
         harness.Shutdown();
     }
@@ -991,13 +1072,72 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             var pubs = presenter.GetField<PendingGuestPublications>("_guestPublications");
             Assert.False(cache.PrefersStreamCopy(address, size, false));
             PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferRangeForSlice", PresenterUnderTest.InstanceMembers)!
-                .Invoke(host, [address, size, false, false, false, false]);
+                .Invoke(host, [address, size, false, false, false, false, true]);
             var uses = (List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!;
             Assert.Same(buffer, Assert.Single(uses).Buffer);
             Assert.Equal(-1L, (long)epoch.GetValue(requests)!);
             Assert.Equal(0, cache.ApplyRecordedBufferUses(uses, snapshot.Serial, (long)epoch.GetValue(requests)!, pubs));
         });
         Assert.Equal(bytes, harness.ReadBack(buffer, buffer.Offset(address), size));
+        harness.Shutdown();
+    }
+
+    // The join waits for a label over a binding of the segment. That runs what else has completed: a fault scan gives the pages next to the binding a
+    // buffer, which takes in the one the segment was recorded with. What the segment writes belongs in the new one, also when it is a store of the
+    // command stream that nothing else of the segment binds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASegmentWhoseBufferIsMergedDuringItsJoinDoesNotWriteToTheOldOne(bool store)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow, page = GuestBufferCache.CachingPageSize;
+        var mapped = harness.MapBacked(2 * window, ImageCacheTestSupport.ReadWrite);
+        var address = (mapped + window - 1) & ~(window - 1);
+        var binding = store ? harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite) : address;
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_scheduler", harness.Scheduler);
+        SetHostField(host, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
+        var (joined, merged) = presenter.Run(() =>
+        {
+            var old = cache.ObtainBuffer(address, 2 * page, isWritten: false, allowStream: false).Buffer;
+            var bound = cache.ObtainBuffer(binding, 2 * page, isWritten: false, allowStream: false).Buffer;
+            var fault = (address + 8 * page) / page;
+            cache.FaultBuffer.Fill(fault / 32 * 4, 4, 1u << (int)(fault % 32));
+            cache.ProcessFaultBuffer();
+            var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+            var label = pending.AddAfterPending(0, binding + 0x100, 4, 7, requireCompletion: true)!;
+            pending.Register(label, harness.Scheduler.QueueMemoryPublication(() => pending.Publish(label, static () => { }), harness.Scheduler.CurrentTick));
+            harness.Scheduler.Flush();
+
+            var (slice, segment) = NewSegment(presenter, cache.RefreshSnapshot().Serial, new BufferSliceUse(binding, 0x200, Written: true, Texel: false, InvalidateImages: false, bound));
+            if (store)
+            {
+                var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+                var stores = (System.Collections.IList)requests.GetType().GetField("Stores")!.GetValue(requests)!;
+                stores.Add(Activator.CreateInstance(stores.GetType().GetGenericArguments()[0], address, 0x40ul, old));
+            }
+
+            var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+            harness.Scheduler.BeginRecording(worker);
+            _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), old.Handle, old.Offset(address), 0x40, 0xCAFEF00D);
+            harness.Scheduler.EndRecording(worker);
+            SliceType.GetField("Host")!.SetValue(slice, host);
+            SegmentType.GetField("Count")!.SetValue(segment, 1);
+            SegmentType.GetField("Buffer")!.SetValue(segment, worker);
+            var submitted = (bool)presenter.InvokeMethod("JoinSegment", slice, segment)!;
+            Assert.False(cache.ReportsRunLater);
+            var current = cache.ObtainBuffer(address, 2 * page, isWritten: false, allowStream: false).Buffer;
+            return (submitted, ReferenceEquals(old, current) ? null : current);
+        });
+
+        Assert.NotNull(merged);
+        // Refused, its items are recorded again with the new buffer.
+        if (joined) Assert.Equal(0xCAFEF00D, BitConverter.ToUInt32(harness.ReadBack(merged, merged.Offset(address), 4)));
         harness.Shutdown();
     }
 

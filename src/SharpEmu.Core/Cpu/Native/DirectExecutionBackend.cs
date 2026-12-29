@@ -4273,6 +4273,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 			var previous = thread.Context;
 			var context = new CpuContext(previous.Memory, previous.TargetGeneration)
 			{
+				GuestStack = (thread.StackBase, thread.StackSize),
 				Rip = entryPoint,
 				Rflags = 0x202,
 				FsBase = previous.FsBase,
@@ -4909,6 +4910,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		var fallbackTlsBase = unchecked((ulong)_tlsBaseAddress);
 		var context = new CpuContext(trackedMemory, callerContext.TargetGeneration)
 		{
+			GuestStack = (callbackStackBase, callbackStackSize),
 			Rip = entryPoint,
 			Rflags = 0x202,
 			FsBase = callerContext.FsBase != 0 ? callerContext.FsBase : fallbackTlsBase,
@@ -5117,6 +5119,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		var fallbackTlsBase = unchecked((ulong)_tlsBaseAddress);
 		var context = new CpuContext(trackedMemory, callerContext.TargetGeneration)
 		{
+			GuestStack = callerContext.GuestStack,
 			Rip = continuation.Rip,
 			Rflags = continuation.Rflags == 0 ? 0x202UL : continuation.Rflags,
 			FsBase = callerContext.FsBase != 0 ? callerContext.FsBase : (continuation.FsBase != 0 ? continuation.FsBase : fallbackTlsBase),
@@ -6006,6 +6009,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		var trackedMemory = new TrackedCpuMemory(virtualMemory);
 		var context = new CpuContext(trackedMemory, creatorContext.TargetGeneration)
 		{
+			GuestStack = (stackBase, stackSize),
 			Rip = request.EntryPoint,
 			Rflags = 0x202,
 			FsBase = tlsBase,

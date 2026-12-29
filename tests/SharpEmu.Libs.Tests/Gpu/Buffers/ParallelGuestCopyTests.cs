@@ -60,6 +60,30 @@ public sealed unsafe class ParallelGuestCopyTests
     }
 
     [Fact]
+    public void HelpersUseTheReaderOfTheRun()
+    {
+        var memory = new PatternMemory();
+        using var copy = new ParallelGuestCopy(memory, helperCount: 3);
+        var threads = new ConcurrentDictionary<int, bool>();
+        var staging = new byte[64 * 256];
+        fixed (byte* destination = staging)
+        {
+            Assert.True(copy.Run(Pieces(destination, 0x1000, 64, 256), 64, parallel: true, (address, bytes) =>
+            {
+                threads[Environment.CurrentManagedThreadId] = true;
+                Thread.Sleep(1);
+                bytes.Fill((byte)(address >> 8));
+                return true;
+            }));
+        }
+
+        for (var index = 0; index < staging.Length; index++)
+            Assert.Equal((byte)((0x1000 + index) >> 8), staging[index]);
+        Assert.True(threads.Count > 1);
+        Assert.Empty(memory.ReadsByThread);
+    }
+
+    [Fact]
     public void ASmallCopyRunsOnTheCallerAlone()
     {
         var memory = new PatternMemory();

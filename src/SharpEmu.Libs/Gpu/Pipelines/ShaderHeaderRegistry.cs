@@ -132,6 +132,9 @@ public sealed class ShaderHeaderRegistry
 
     public static long Registrations => Interlocked.Read(ref _registrations) + Gen5ShaderTranslator.FusedProgramRegistrations;
 
+    // Whether the guest registered a shader at this address: RequireEntry then needs no user data and reads no raw code.
+    internal bool IsRegistered(ulong codeAddress) => _snapshotOf(codeAddress) is not null;
+
     public RegisteredShader Require(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) => RequireEntry(codeAddress, label, userData).Shader;
 
     internal ShaderHeaderEntry RequireEntry(ulong codeAddress, string label, ReadOnlySpan<uint> userData = default, bool allowRawCode = false,

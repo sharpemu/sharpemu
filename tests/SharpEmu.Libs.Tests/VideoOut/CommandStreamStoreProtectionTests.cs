@@ -4,6 +4,7 @@
 using System.Collections;
 using System.Reflection;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -129,6 +130,81 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
 
     private static object NewCommandThread(PresenterUnderTest presenter) =>
         Activator.CreateInstance(CommandThreadType, [presenter.Instance, null, presenter.Harness.Memory, null, null])!;
+
+    // A label often shares its page with buffers shaders write. The store lands on the GPU copy and in guest memory without
+    // waiting for that work, and the bytes around it stay with the GPU.
+    [Fact]
+    public void ACommandStreamStoreBesideGpuWrittenBytesLandsWithoutTheirDownload()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var owner = harness.Worker.Run(() =>
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address + 0x100, 0x100, isWritten: true);
+                buffer.Fill(offset, 0x100, 0x77777777);
+                return buffer;
+            });
+
+            LandStore(presenter, address + 0x80);
+
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x100, 0x100), "the bytes beside the store were downloaded");
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.ReadBacking(address + 0x80, 4));
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.ReadBack(owner, owner.Offset(address + 0x80), 4));
+
+            // Over the GPU's own bytes: the store is newer than the shader's write.
+            LandStore(presenter, address + 0x100);
+            Assert.False(harness.Cache.HasGpuDirtyBytes(address + 0x100, 4));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 0x104, 0xFC));
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.ReadBacking(address + 0x100, 4));
+            Assert.Equal(new byte[] { 1, 0, 0, 0, 0x77 }, harness.ReadBack(owner, owner.Offset(address + 0x100), 5));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        harness.Shutdown();
+    }
+
+    // The clear keys a host fill wrote become the CPU's with a store on their page, which only the ordinary write reports.
+    [Fact]
+    public void ACommandStreamStoreOnAPageOfClearKeysIsReportedToTheImages()
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.ObtainBuffer(address + 0x100, 0x100, isWritten: true);
+                harness.Images.NoteMetadataBytesWritten(address + 0x200, 0x100);
+            });
+            Assert.True(harness.Images.HoldsClearKeys(address + 0x80, 4));
+
+            LandStore(presenter, address + 0x80);
+
+            Assert.False(harness.Images.HoldsClearKeys(address + 0x80, 4));
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.Read(address + 0x80, 4));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        harness.Shutdown();
+    }
 
     private static void LandStore(PresenterUnderTest presenter, ulong label)
     {

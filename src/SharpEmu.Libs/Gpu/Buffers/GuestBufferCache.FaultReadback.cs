@@ -39,24 +39,44 @@ public sealed partial class GuestBufferCache
         _submitExpiry = long.MaxValue;
     }
 
-    private bool? TryJoinFaultTransfer(ulong address, ulong size, VulkanAsyncReadback readback)
+    // Whether the copy of a transfer under way serves another thread of the guest like one that starts now: a thread can know of every store that has run,
+    // and one through an address may not have been told of yet.
+    private bool HoldsEveryStoreSoFar(PendingDownload shared)
     {
-        var shared = FindSharedTransfer(address, size, readback);
-        if (shared is null) return null;
+        var completed = _scheduler.CompletedTick;
+        return completed <= shared.Ticket.WaitTick || _faults.HasPublishedWrites(completed);
+    }
+
+    // Null when the transfer did not make the access possible, and the caller has to start its own.
+    private bool? TryJoinFaultTransfer(PendingDownload shared, ulong address, ulong size, bool isWrite, VulkanAsyncReadback readback)
+    {
+        lock (shared.Joined) shared.Joined.Add(new GuestSpan(address, size));
         readback.Wait(shared.Ticket);
-        if (_tracker.HasRegion(address, size) && !_tracker.HasGpuDirtyPages(address, size)) return true;
+        if (IsReleasedToCpu(address, size, isWrite, out _)) return true;
 
         var tracked = false;
         var landed = false;
         if (!_relay.TryRunOnGpuQueue(() =>
         {
-            LandSharedTransfer(shared, readback, address, size);
-            tracked = _tracker.HasRegion(address, size);
-            landed = tracked && !_tracker.HasGpuDirtyPages(address, size);
+            LandSharedTransfer(shared, readback, address, size, isWrite);
+            landed = IsReleasedToCpu(address, size, isWrite, out tracked);
         })) return AwaitShutdown();
         // A region removed meanwhile leaves the fault to the ordinary path, which retries the access.
         if (!tracked) return null;
         return landed ? true : null;
+    }
+
+    // Whether the GPU owns none of the pages any more. A write takes them for the CPU under the same region locks.
+    private bool IsReleasedToCpu(ulong address, ulong size, bool isWrite, out bool tracked)
+    {
+        if (isWrite)
+        {
+            tracked = _tracker.InvalidateRegion(address, size, out var gpuOwned, storeFollows: true);
+            return tracked && !gpuOwned;
+        }
+
+        tracked = _tracker.HasRegion(address, size);
+        return tracked && !_tracker.HasGpuDirtyPages(address, size);
     }
 
     private void ShareTransfer(PendingDownload pending, VulkanAsyncReadback readback)
@@ -75,7 +95,7 @@ public sealed partial class GuestBufferCache
     private PendingDownload? FindSharedTransfer(ulong address, ulong size, VulkanAsyncReadback readback)
     {
         var firstPage = address & ~(TrackerLayout.PageBytes - 1);
-        // A read fault may be on clean bytes of a page protected for an adjacent writer.
+        // A fault may be on clean bytes of a page protected for an adjacent writer.
         var lastPage = (address + size - 1) & ~(TrackerLayout.PageBytes - 1);
         foreach (ref var slot in _sharedTransfers.AsSpan())
         {
@@ -83,13 +103,13 @@ public sealed partial class GuestBufferCache
             if (hint is null || !ReferenceEquals(hint.SharedQueue, readback) || address < hint.WindowBegin ||
                 address >= hint.WindowEnd || size > hint.WindowEnd - address) continue;
             foreach (var copy in hint.Copies)
-                if (copy.Address < lastPage + TrackerLayout.PageBytes && firstPage < copy.Address + copy.Size)
+                if (copy.Address < lastPage + TrackerLayout.PageBytes && firstPage < copy.Address + copy.Size && HoldsEveryStoreSoFar(hint))
                     return hint;
         }
         return null;
     }
 
-    private void LandSharedTransfer(PendingDownload hint, VulkanAsyncReadback readback, ulong address, ulong size)
+    private void LandSharedTransfer(PendingDownload hint, VulkanAsyncReadback readback, ulong address, ulong size, bool isWrite)
     {
         if (!ReferenceEquals(_sharedTransfers[hint.Ticket.Slot.Index], hint) ||
             !readback.TryAcquireReady(hint.Ticket.Value, out _))
@@ -103,7 +123,7 @@ public sealed partial class GuestBufferCache
             if (index < 0 || MayLackStore(hint.Ticket.WaitTick, address, size)) return;
             _eagerDownloads.RemoveAt(index);
             ForgetTransfer(hint);
-            NoteHotReadback(address, size, guestFault: true);
+            if (!isWrite) NoteHotReadback(address, size, guestFault: true);
             _ = CompleteReadMemoryOnGpu(hint with { GuestAddress = address, Size = size,
                 Source = SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.StoreDownload }, consumed: true);
         }

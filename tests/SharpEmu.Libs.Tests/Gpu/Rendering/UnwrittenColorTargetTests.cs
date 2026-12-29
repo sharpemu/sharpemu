@@ -42,6 +42,33 @@ public sealed class UnwrittenColorTargetTests
     }
 
     [Fact]
+    public void TheNthExportFeedsTheNthEnabledSlot()
+    {
+        var registers = new ContextRegisters().ShaderInterface;
+        for (var exports = 0; exports < 256; exports++)
+        {
+            for (var slots = 0; slots < 256; slots++)
+            {
+                registers.ColorShaderMask = 0;
+                for (var index = 0; index < 8; index++)
+                {
+                    registers.TargetOutputModes[index] = (byte)((exports >> index) & 1);
+                    if (((slots >> index) & 1) != 0) registers.ColorShaderMask |= 1u << (index * 4);
+                }
+
+                var exported = Enumerable.Range(0, 8).Where(index => ((exports >> index) & 1) != 0).ToArray();
+                var enabled = Enumerable.Range(0, 8).Where(index => ((slots >> index) & 1) != 0).ToArray();
+                for (var slot = 0; slot < 8; slot++)
+                {
+                    var expected = exported.Length == 0 || exported.Length != enabled.Length ? slot
+                        : Array.IndexOf(enabled, slot) is var rank and >= 0 ? exported[rank] : -1;
+                    Assert.Equal(expected, SharpEmu.Libs.Gpu.Pipelines.PixelExportRouting.ExportForSlot(registers, (uint)slot));
+                }
+            }
+        }
+    }
+
+    [Fact]
     public void ExportsAndSlotsOfTheSameNumberStillPairUp()
     {
         var context = new ContextRegisters { RenderTargetMask = 0xFFu };

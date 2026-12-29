@@ -19,6 +19,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private const ulong TicksBeforeRemoval = 32;
     private const ulong ParkedFramesBeforeRemoval = 8;
     private const int ParkedImageLimit = 64;
+    // Near the memory budget. A frame of a world load takes seconds, and the images parked in it held a gigabyte.
+    private const long ParkedMillisecondsNearBudget = 1000;
     private readonly List<ResourceSlotIdentifier> _parked = new();
     private const ulong MiB = 1024 * 1024;
 
@@ -27,6 +29,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SpinReadWriteLock _lock = new();
     private readonly PageGuard _pages;
     private readonly ColorToMultisampleDepthBlit _blit;
+    private readonly DepthPlaneCopies _depthPlanes;
     private readonly GpuTiler _tiler;
     private PackedColorConverter? _packedColors;
     internal PackedColorConverter PackedColors => _packedColors ??= new(_device, _scheduler);
@@ -64,6 +67,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _backing = backing;
         _readbackLinearImages = readbackLinearImages;
         _blit = new ColorToMultisampleDepthBlit(device, scheduler);
+        _depthPlanes = new DepthPlaneCopies(device, scheduler, _blit);
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
@@ -157,6 +161,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             _scheduler.Finish();
         }
 
+        OpenAllReads();
+
         Dispose();
     }
 
@@ -177,6 +183,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _packedColors?.Dispose();
         _mixedSamples?.Dispose();
         _tiler.Dispose();
+        _depthPlanes.Dispose();
         _blit.Dispose();
     }
 
@@ -381,12 +388,16 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var held = _lock.Hold();
         if (ReadsStencilPlane(request))
         {
-            var planes = FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false);
-            var plane = SelectStencilPlane(planes, request);
-            if (plane.IsValid)
+            var record = ResourceSlotIdentifier.Invalid;
+            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
             {
-                TouchImage(_slots[plane]);
-                return plane;
+                TakeNewerStencilPlaneRecord(candidate, request, ref record);
+            }
+
+            if (record.IsValid && _slots[record].DepthOwner.IsValid)
+            {
+                TouchImage(_slots[record]);
+                return record;
             }
         }
 
@@ -665,6 +676,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         image.LastAccessTick = _scheduler.CurrentTick;
         TouchImage(image);
+        BringBackMovedOutTarget(result, image);
         if (sameBacking && generation == _lookupGeneration)
         {
             RememberLookup(original, exactFormat, request.View, result);
@@ -763,61 +775,41 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
-    // A resolution change can leave several depth images sharing the stencil base. Prefer the
-    // requested layout, then the most recent GPU write. Smaller views can still use a larger attachment.
-    private ResourceSlotIdentifier SelectStencilPlane(ImageQueryResults candidates, in ImageRequest request)
-    {
-        var best = ResourceSlotIdentifier.Invalid;
-        var bestExact = false;
-        var bestWrite = -1L;
-        for (var index = 0; index < candidates.Count; index++)
-        {
-            var candidate = candidates[index];
-            if (StencilSourceFor(candidate, request) is not { } source) continue;
-
-            var exact = SameExtent(source.Backing.Extent, request.Description.Extent);
-            if (bestExact && !exact) continue;
-            if (exact == bestExact && source.GpuWriteSequence <= bestWrite) continue;
-
-            best = candidate;
-            bestExact = exact;
-            bestWrite = source.GpuWriteSequence;
-        }
-
-        return best;
-    }
-
-    private CachedImage? StencilSourceFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
     {
         ref readonly var wanted = ref request.Description;
-        if (_slots.TryGet(candidate) is not { } record ||
-            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size)
+        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
+            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
         {
-            return null;
+            return false;
         }
-
-        // A split plane has its own R8 backing. An older, larger attachment can still
-        // cover the same address while the depth bytes are bound as a storage image.
-        if (!record.DepthOwner.IsValid)
-        {
-            return record.HoldsSplitStencil && record.SafeToDownload && !record.RawWriteAfterGpuWrite &&
-                record.Description.Resources == wanted.Resources && wanted.Samples <= 1 &&
-                SameExtent(record.Backing.Extent, wanted.Extent) ? record : null;
-        }
-
-        if (_slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
-            return null;
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
-            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height
-            ? depth : null;
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
     }
 
+    // Depths of different sizes over one plane (a title that changes its render size) each have a record of it: the plane
+    // holds what the depth written last left there. When that depth has been replaced, its stencil is in an image without
+    // an owner (KeepStencilPlanesInProxies, PreserveStencilBeforeDepthSplit), which the ordinary lookup finds.
+    private void TakeNewerStencilPlaneRecord(ResourceSlotIdentifier candidate, in ImageRequest request, ref ResourceSlotIdentifier record)
+    {
+        if ((IsStencilPlaneRecordFor(candidate, request) || IsImageOfPlane(_slots.TryGet(candidate), request.Description.Data)) &&
+            (!record.IsValid || _slots[candidate].GpuWriteSequence > _slots[record].GpuWriteSequence))
+        {
+            record = candidate;
+        }
+    }
+
+    private static bool IsImageOfPlane(CachedImage? image, GuestSpan plane) =>
+        image is { Registered: true, DepthOwner.IsValid: false, Backing.Exists: true } && image.Description.Data.Address == plane.Address &&
+        image.Description.Data.Size >= plane.Size;
+
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the
-    // newest GPU write when several do (a copied depth buffer shares its source's plane).
+    // newest GPU write of the plane when several do (a copied depth buffer shares its source's plane).
     public bool TryFindStencilOwner(GuestSpan plane, out ResourceSlotIdentifier owner)
     {
         using var held = _lock.Hold();
@@ -827,11 +819,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             if (image.DepthOwner.IsValid && image.Description.Data.Address == plane.Address &&
                 image.Description.Data.Size >= plane.Size &&
-                _slots.TryGet(image.DepthOwner) is { Registered: true, DepthOwner.IsValid: false } depth &&
-                depth.GpuWriteSequence > bestWrite)
+                _slots.TryGet(image.DepthOwner) is { Registered: true, DepthOwner.IsValid: false } &&
+                image.GpuWriteSequence > bestWrite)
             {
                 best = image.DepthOwner;
-                bestWrite = depth.GpuWriteSequence;
+                bestWrite = image.GpuWriteSequence;
             }
         });
         owner = best;
@@ -858,10 +850,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         if (request.Role == ImageRole.Texture)
         {
+            // Few textures share their memory's start with another image: the others are acquired under the one lock.
+            using (var held = _lock.Hold())
+            {
+                if (_slots.TryGet(imageIdentifier) is not { } texture || !SharesStartWithAnotherImage(texture))
+                {
+                    return AcquireTextureViewLocked(imageIdentifier, in request, out description);
+                }
+            }
+
             HandOverNewerImagesToTexture(imageIdentifier);
         }
 
-        using var held = _lock.Hold();
+        using (var held = _lock.Hold())
+        {
+            return AcquireTextureViewLocked(imageIdentifier, in request, out description);
+        }
+    }
+
+    private ImageView AcquireTextureViewLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageViewDescription description)
+    {
         var image = _slots[imageIdentifier];
         TouchImage(image);
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
@@ -1065,7 +1073,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     // A bind acquired as read-only that loads the clear of its HTile state, which the view's acquisition registered, writes.
-    internal void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier)
+    internal void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, bool stencil)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -1077,6 +1085,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         MarkImageGpuWrite(image, by: "depth");
         // The bind has used up the HTile clears of its layers. Those of the other layers stay pending.
         image.HtileClear.Sequence = image.ContentSequence;
+        if (stencil) TakeStencilOwnership(imageIdentifier, image);
     }
 
     private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
@@ -1159,7 +1168,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             if (use.UsesStencil)
             {
                 RefreshStencilPlane(imageIdentifier, image, request.Description.Metadata.StencilCompressed);
-                TakeStencilOwnership(imageIdentifier, image);
+                TakeStencilOwnership(imageIdentifier, image, use.WritesStencil);
             }
         }
 
@@ -1307,11 +1316,29 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
-    private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth)
+    // A bind that only tests stencil leaves the write order alone: another image that is ahead in it still holds the plane, unless
+    // the guest or a buffer has written the plane since. This record has those bytes (RefreshStencilPlane).
+    private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth, bool writes = true)
     {
-        var association = AssociateStencilRange(depthIdentifier, depth.Description.Stencil);
+        var plane = depth.Description.Stencil;
+        var association = AssociateStencilRange(depthIdentifier, plane);
         WatchImage(association);
-        TakeGpuOwnership(_slots[association]);
+        var record = _slots[association];
+        var (newer, current) = (false, false);
+        foreach (var other in FindImagesInRange(plane.Address, 1, pageOverlap: false))
+        {
+            var image = _slots[other];
+            if (image.GpuWriteSequence > record.GpuWriteSequence && image.Description.Data.Address == plane.Address)
+            {
+                newer = true;
+                current |= !image.IsBufferModified && !image.IsDefinitelyCpuDirty;
+            }
+        }
+
+        writes |= newer && !current;
+        // Reads of the plane resolve to this record from now on (TakeNewerStencilPlaneRecord), remembered ones too.
+        if (writes && newer) InvalidateLookups(plane.Address, plane.Address + plane.Size);
+        TakeGpuOwnership(record, advanceOrder: writes);
     }
 
     private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,
@@ -1330,6 +1357,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         image.GpuWriteTick = _scheduler.CurrentTick;
         if (supersedesReadbacks)
         {
+            // In this order: a readback that lands in between has to find the write in the guard before it leaves out the bytes of it.
+            CloseReads(image);
             _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
         }
 

@@ -84,19 +84,14 @@ public sealed partial class GpuCommandInterpreter
         if (!satisfied)
         {
             if (!deferred) Queues?.ForgetStreamStores(address, is64Bit ? 8UL : 4UL);
-            _unmetWait = (compareFunction, address, reference, mask, is64Bit);
+            UnmetWait = new LabelWait(compareFunction, address, reference, mask, is64Bit);
             Suspend();
             return;
         }
 
-        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
-        // stream stored it itself.
-        if (!deferred && Queues?.HoldsStreamStore(address, value, is64Bit, _host.NewestGuestOrderPoint) != true)
-        {
-            _host.NoteGuestOrderPoint(GuestClock.Step());
-        }
-
-        _host.NoteGuestSync();
+        var wait = new LabelWait(compareFunction, address, reference, mask, is64Bit);
+        Queues?.NoteMetWait(in wait);
+        OrderBehindLabel(in wait, deferred, value);
         // Met by the label bytes in guest memory, not a deferred label or this queue's own write.
         if (!deferred && Landings is { } landings && _execution is { } execution &&
             landings.Admit(QueueId, address, is64Bit ? 8 : 4, compareFunction, reference, mask, value, CompletedGpuTick) is { } landing)
@@ -105,17 +100,23 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
+    // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
+    // stream stored it itself.
+    private void OrderBehindLabel(in LabelWait wait, bool deferred, ulong value)
+    {
+        if (!deferred && Queues?.HoldsStreamStore(wait.Address, value, wait.Is64Bit, _host.NewestGuestOrderPoint) != true)
+        {
+            _host.NoteGuestOrderPoint(GuestClock.Step());
+        }
+
+        _host.NoteGuestSync();
+    }
+
     // The wait that stopped the last slice of this queue.
-    private (uint Function, ulong Address, ulong Reference, ulong Mask, bool Is64Bit)? _unmetWait;
+    internal LabelWait? UnmetWait { get; private set; }
 
     // Whether the label the queue stopped at meets its wait by now. Null when a look cannot tell.
-    internal bool? MeetsWait()
-    {
-        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
-        bytes.Clear();
-        return _unmetWait is { } wait && _host.TryPeekWaitOperand(QueueId, wait.Address, bytes[..(wait.Is64Bit ? sizeof(ulong) : sizeof(uint))]) &&
-            WaitOperation.TryCompare(BitConverter.ToUInt64(bytes), wait.Reference, wait.Mask, wait.Function, out var met) ? met : null;
-    }
+    internal bool? MeetsWait() => UnmetWait?.IsMet(_host, QueueId);
 
     // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the wait of this packet passed, on a label another queue's release wrote, but the
     // work in front of that release has not completed on the GPU. While another queue's head may run, the packet suspends
@@ -375,7 +376,28 @@ public sealed partial class GpuCommandInterpreter
                 $"address=0x{address:X16} count={executeCount} remaining={packet.Remaining}.");
         }
 
-        if (ReadDword(address) != 0) return payloadDwords;
+        // What is done whatever the predicate says needs no predicate.
+        var paused = _conditionalBlock is { } last && last.SubmitId == SubmitId && last.PacketAddress == packet.PacketAddress ? last : default;
+        _conditionalBlock = null;
+        var settled = paused.SettledDwords;
+        if (!_host.TryPeekGuest(address, stackalloc byte[sizeof(uint)]))
+        {
+            settled = SettleConditionalBlock(packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount, settled, out var waits);
+            if (settled == executeCount) return payloadDwords + executeCount;
+
+            // Another queue may meet the wait while the predicate is on its way. Lists of compute queues stay in order without a pause.
+            // At shutdown the thread that has to land the predicate drains the queues itself.
+            if (waits && !IsComputeQueue && Queues?.IsStopping != true &&
+                (paused.Predicate ?? _host.BeginGuestReadback(address, sizeof(uint))) is { IsCompleted: false } predicate)
+            {
+                _conditionalBlock = new ConditionalBlock(SubmitId, packet.PacketAddress, settled, predicate);
+                Queues?.HoldLaterWork(QueueId, AdmissionOrdinal);
+                Suspend();
+                return payloadDwords;
+            }
+        }
+
+        if (ReadDword(address) != 0) return payloadDwords + settled;
         TraceSkippedPackets("conditional-execute", packet.PacketAddress + (payloadDwords + 1) * sizeof(uint), executeCount, (uint)address);
         return payloadDwords + executeCount;
     }

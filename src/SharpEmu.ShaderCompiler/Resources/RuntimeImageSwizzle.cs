@@ -107,7 +107,7 @@ public static class RuntimeImageSwizzle
             if (slot < layout.StorageImageSwizzleCount)
             {
                 var descriptor = index < descriptors.Count ? descriptors[index] : null;
-                var map = StoreChannelMap(DestinationSelect(descriptor)) | (StoresHalfFloats(descriptor) ? HalfFloatStoreBit : 0);
+                var map = StoredChannels(StoreChannelMap(DestinationSelect(descriptor)), descriptor) | (StoresHalfFloats(descriptor) ? HalfFloatStoreBit : 0);
                 shaderData[first + (int)(slot / 2)] |= map << (int)(slot % 2 * 16);
             }
 
@@ -119,6 +119,16 @@ public static class RuntimeImageSwizzle
             throw new InvalidOperationException(
                 $"The store channel maps do not match the layout: images={slot} layout={layout.StorageImageSwizzleCount}.");
         }
+    }
+
+    // A channel the image's format does not have keeps the identity code: whatever a store puts there is dropped, and the map
+    // of an image that stores its own channels in order is then zero, which a store takes as it is.
+    private static uint StoredChannels(uint map, uint[]? words)
+    {
+        var channels = words is { Length: >= 8 } && Gfx10UnifiedFormat.TryDecode(GuestImageFormat.FormatOf(words), out var format, out _)
+            ? Gfx10UnifiedFormat.ComponentCount(format)
+            : 0u;
+        return channels == 0 ? map : map & ((1u << (int)(channels * 3)) - 1);
     }
 
     private static bool TakesMap(ImageResource image) => image.Written && Serves(image);

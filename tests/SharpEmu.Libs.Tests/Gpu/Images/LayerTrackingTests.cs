@@ -300,6 +300,31 @@ public sealed class LayerTrackingTests(HeadlessVulkanFixture fixture) : IClassFi
         }
     }
 
+    // A sparse read holds the kernel's mapping lock and splits a large range itself: cut into pieces for the copying threads, every
+    // piece would wait for that lock and none would be split.
+    [Fact]
+    public void ALargeSparseImageSourceIsReadWhole()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var sparse = new SparseRange(_vulkan, 4 * LayerBytes);
+        var harness = sparse.Harness;
+        var expected = new byte[4 * LayerBytes];
+        Filled(Quarter, LayerBytes).CopyTo(expected, 0);
+        Filled(Half, LayerBytes).CopyTo(expected, (int)(2 * LayerBytes));
+        sparse.Map(0, Filled(Quarter, LayerBytes));
+        sparse.Map(2 * LayerBytes, Filled(Half, LayerBytes));
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var copy = typeof(GuestBufferCache).GetField("_sweepCopy", hidden)!.GetValue(harness.Cache)!;
+        var jobs = copy.GetType().GetField("_jobs", hidden)!;
+        var before = jobs.GetValue(copy);
+
+        var source = harness.Worker.Run(() => harness.Cache.ObtainBufferForImage(sparse.Address, 4 * LayerBytes));
+
+        Assert.Equal(before, jobs.GetValue(copy));
+        Assert.Equal(-1, FirstDifference(expected, harness.ReadBack(source.Buffer, source.Offset, 4 * LayerBytes)));
+        harness.Shutdown();
+    }
+
     private static int FirstDifference(ReadOnlySpan<byte> expected, ReadOnlySpan<byte> actual)
     {
         var common = expected.CommonPrefixLength(actual);

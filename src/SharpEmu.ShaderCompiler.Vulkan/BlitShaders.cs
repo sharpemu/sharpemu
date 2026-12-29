@@ -312,6 +312,48 @@ public static class BlitShaders
         return module.Build();
     }
 
+    // Writes each texel of a depth plane (binding 0) to an R32F storage image of its size (binding 1).
+    public static byte[] CreateDepthToColorCopy()
+    {
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        var voidType = module.TypeVoid();
+        var intType = module.TypeInt(32, signed: true);
+        var uintType = module.TypeInt(32, signed: false);
+        var floatType = module.TypeFloat(32);
+        var vec4Type = module.TypeVector(floatType, 4);
+        var uvec2Type = module.TypeVector(uintType, 2);
+        var uvec3Type = module.TypeVector(uintType, 3);
+        var ivec2Type = module.TypeVector(intType, 2);
+        uint ImageBinding(uint type, uint binding)
+        {
+            var variable = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.UniformConstant, type), SpirvStorageClass.UniformConstant);
+            module.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
+            module.AddDecoration(variable, SpirvDecoration.Binding, binding);
+            return variable;
+        }
+
+        var depthType = module.TypeImage(floatType, SpirvImageDim.Dim2D, depth: false, arrayed: false, multisampled: false, sampled: 1, SpirvImageFormat.Unknown);
+        var colorType = module.TypeImage(floatType, SpirvImageDim.Dim2D, depth: false, arrayed: false, multisampled: false, sampled: 2, SpirvImageFormat.R32f);
+        var depthVar = ImageBinding(depthType, 0);
+        var colorVar = ImageBinding(colorType, 1);
+        var invocationVar = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Input, uvec3Type), SpirvStorageClass.Input);
+        module.AddDecoration(invocationVar, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.GlobalInvocationId);
+
+        var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
+        module.AddLabel();
+        var invocation = module.AddInstruction(SpirvOp.Load, uvec3Type, invocationVar);
+        // A write past the edge of the image does nothing.
+        var pixel = module.AddInstruction(SpirvOp.Bitcast, ivec2Type, module.AddInstruction(SpirvOp.VectorShuffle, uvec2Type, invocation, invocation, 0, 1));
+        var texel = module.AddInstruction(SpirvOp.ImageFetch, vec4Type, module.AddInstruction(SpirvOp.Load, depthType, depthVar), pixel, 0x2, module.Constant(intType, 0));
+        module.AddStatement(SpirvOp.ImageWrite, module.AddInstruction(SpirvOp.Load, colorType, colorVar), pixel, texel);
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddExecutionMode(main, SpirvExecutionMode.LocalSize, 8, 8, 1);
+        module.AddEntryPoint(SpirvExecutionModel.GLCompute, main, "main", [invocationVar, depthVar, colorVar]);
+        return module.Build();
+    }
+
     // Test helper: writes the depth of each sample of texel (0, 0) as raw float bits.
     public static byte[] CreateMultisampleDepthSampleReadback()
     {

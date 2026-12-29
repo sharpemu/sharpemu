@@ -24,7 +24,8 @@ public sealed class PageGuard : IDisposable
 
     internal struct PageCounts
     {
-        private byte _value;
+        // The buffer tracker blocks the reads of a page once, and each image over it once.
+        private ushort _value;
 
         public readonly int WriteWatchCount => _value & 0x7f;
 
@@ -51,12 +52,12 @@ public sealed class PageGuard : IDisposable
             {
                 if (delta == 1)
                 {
-                    if (ReadWatchCount != 0)
+                    if (ReadWatchCount == 0x1ff)
                     {
                         owner.ReportLimit($"Cannot add a read watch. The count is at its limit at 0x{address:X16}.", address);
                     }
 
-                    _value |= 0x80;
+                    _value += 0x80;
                 }
                 else if (delta == -1)
                 {
@@ -65,7 +66,7 @@ public sealed class PageGuard : IDisposable
                         OnFatal($"Cannot remove a read watch. The count is zero at 0x{address:X16}.");
                     }
 
-                    _value &= 0x7f;
+                    _value -= 0x80;
                 }
 
                 return ReadWatchCount;

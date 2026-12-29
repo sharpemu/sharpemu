@@ -476,14 +476,60 @@ public static class TilerShaders
         }
 
         var mask = shaderModule.GetUnsignedConstant(bytes == 1 ? 0xffu : 0xffffu);
-        var loaded = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(source, 2));
-        var sourceShift = shaderModule.Multiply(shaderModule.And(source, shaderModule.GetUnsignedConstant(3)), shaderModule.GetUnsignedConstant(8));
-        var value2 = shaderModule.And(shaderModule.Builder.AddInstruction(SpirvOp.ShiftRightLogical, shaderModule.UintType, loaded, sourceShift), mask);
+        var value2 = LoadNarrowElement(shaderModule, source, bytes);
         var shift = shaderModule.Multiply(shaderModule.And(destination, shaderModule.GetUnsignedConstant(3)), shaderModule.GetUnsignedConstant(8));
         var target = shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2));
         var clearMask = shaderModule.Builder.AddInstruction(SpirvOp.Not, shaderModule.UintType, shaderModule.Builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, mask, shift));
         shaderModule.Builder.AddInstruction(SpirvOp.AtomicAnd, shaderModule.UintType, target, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), clearMask);
         shaderModule.Builder.AddInstruction(SpirvOp.AtomicOr, shaderModule.UintType, target, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), shaderModule.Builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, value2, shift));
+    }
+
+    // The byte or half word at the address, in the low bits.
+    private static uint LoadNarrowElement(ShaderModuleContext shaderModule, uint source, uint bytes)
+    {
+        var loaded = shaderModule.LoadWord(shaderModule.InputBufferVariable, shaderModule.ShiftRight(source, 2));
+        var shift = shaderModule.Multiply(shaderModule.And(source, shaderModule.GetUnsignedConstant(3)), shaderModule.GetUnsignedConstant(8));
+        return shaderModule.And(shaderModule.Builder.AddInstruction(SpirvOp.ShiftRightLogical, shaderModule.UintType, loaded, shift),
+            shaderModule.GetUnsignedConstant(bytes == 1 ? 0xffu : 0xffffu));
+    }
+
+    // Copies elements narrower than a dword to a linear row. The first element of a dword whose elements all belong to the row
+    // stores the whole dword and the others do nothing: neighbors of one dword that each do two atomics on it took four times
+    // as long. A dword that the row shares with other bytes keeps those with the atomics.
+    private static void CopyToLinearRow(ShaderModuleContext shaderModule, Func<uint, uint> sourceOf, uint destination, uint x, uint bytes)
+    {
+        var builder = shaderModule.Builder;
+        var count = 4 / bytes;
+        var slot = shaderModule.ShiftRight(shaderModule.And(destination, shaderModule.GetUnsignedConstant(3)), Log2(bytes));
+        // A dword that begins before the row wraps to a coordinate past its end.
+        var first = builder.AddInstruction(SpirvOp.ISub, shaderModule.UintType, x, slot);
+        var last = shaderModule.Add(first, shaderModule.GetUnsignedConstant(count - 1));
+        var width = shaderModule.LoadArgument(2);
+        var whole = builder.AddInstruction(SpirvOp.LogicalAnd, shaderModule.BooleanType,
+            builder.AddInstruction(SpirvOp.ULessThan, shaderModule.BooleanType, first, width),
+            builder.AddInstruction(SpirvOp.ULessThan, shaderModule.BooleanType, last, width));
+        var wholeLabel = builder.AllocateId();
+        var sharedLabel = builder.AllocateId();
+        var mergeLabel = builder.AllocateId();
+        builder.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
+        builder.AddStatement(SpirvOp.BranchConditional, whole, wholeLabel, sharedLabel);
+
+        builder.AddLabel(wholeLabel);
+        shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, slot, shaderModule.GetUnsignedConstant(0)));
+        var word = LoadNarrowElement(shaderModule, sourceOf(x), bytes);
+        for (uint index = 1; index < count; index++)
+        {
+            var element = LoadNarrowElement(shaderModule, sourceOf(shaderModule.Add(x, shaderModule.GetUnsignedConstant(index))), bytes);
+            word = shaderModule.Or(word, shaderModule.ShiftLeft(element, index * bytes * 8));
+        }
+
+        builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2)), word);
+        builder.AddStatement(SpirvOp.Branch, mergeLabel);
+
+        builder.AddLabel(sharedLabel);
+        CopyElement(shaderModule, sourceOf(x), destination, bytes);
+        builder.AddStatement(SpirvOp.Branch, mergeLabel);
+        builder.AddLabel(mergeLabel);
     }
 
     // Create one module for each block shape, element size and transfer direction.
@@ -514,23 +560,26 @@ public static class TilerShaders
         shaderModule.ReturnWhen(outside);
 
         var tail = builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, shaderModule.LoadArgument(12), shaderModule.GetUnsignedConstant(0));
-        var swizzleX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(px, shaderModule.LoadArgument(10)), px);
         var surfaceY = shaderModule.Add(py, shaderModule.LoadArgument(OriginYArgument));
         var swizzleY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(py, shaderModule.LoadArgument(11)), surfaceY);
-        var blockX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(px, shaderModule.GetUnsignedConstant(extent.Width)));
         var blockY = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(py, shaderModule.GetUnsignedConstant(extent.Height)));
         var blockZ = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(pz, shaderModule.GetUnsignedConstant(extent.Depth)));
-        var blockIndex = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(blockZ, shaderModule.LoadArgument(9)), shaderModule.Multiply(blockY, shaderModule.LoadArgument(8))), blockX);
-        var offset = shaderModule.Xor(
-            BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5))),
-            shaderModule.LoadArgument(13));
-        var tiled = shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)), offset);
-        if (!toTiled)
+
+        uint TiledOffset(uint x)
         {
+            var swizzleX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.Add(x, shaderModule.LoadArgument(10)), x);
+            var blockX = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, tail, shaderModule.GetUnsignedConstant(0), shaderModule.Divide(x, shaderModule.GetUnsignedConstant(extent.Width)));
+            var blockIndex = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(blockZ, shaderModule.LoadArgument(9)), shaderModule.Multiply(blockY, shaderModule.LoadArgument(8))), blockX);
+            var offset = shaderModule.Xor(
+                BlockOffset(shaderModule, shape, elementBytes, swizzleX, swizzleY, shaderModule.Add(pz, shaderModule.LoadArgument(5))),
+                shaderModule.LoadArgument(13));
+            var tiled = shaderModule.Add(shaderModule.Multiply(blockIndex, shaderModule.GetUnsignedConstant(blockBytes)), offset);
+            if (toTiled) return tiled;
             // DCC key 0x10 selects the first element of each 256-byte block relative to the surface.
             var expand = builder.AddInstruction(SpirvOp.INotEqual, shaderModule.BooleanType, shaderModule.LoadArgument(ExpandBlocksArgument), shaderModule.GetUnsignedConstant(0));
-            tiled = builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, expand, shaderModule.And(tiled, shaderModule.GetUnsignedConstant(~0xffu)), tiled);
+            return builder.AddInstruction(SpirvOp.Select, shaderModule.UintType, expand, shaderModule.And(tiled, shaderModule.GetUnsignedConstant(~0xffu)), tiled);
         }
+
         var linear = shaderModule.Add(shaderModule.Add(shaderModule.Multiply(pz, shaderModule.LoadArgument(7)), shaderModule.Multiply(py, shaderModule.LoadArgument(6))), shaderModule.Multiply(px, shaderModule.GetUnsignedConstant(elementBytes)));
         var sourceBase = shaderModule.LoadArgument(0);
         var destinationBase = shaderModule.LoadArgument(1);
@@ -539,7 +588,7 @@ public static class TilerShaders
         {
             var view = shaderModule.Plane(shaderModule.UintType, 5, out plane, SpirvImageFormat.R32ui);
             var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(shaderModule.UintType, 2), px, py);
-            var word = shaderModule.ShiftRight(shaderModule.Add(toTiled ? destinationBase : sourceBase, tiled), 2);
+            var word = shaderModule.ShiftRight(shaderModule.Add(toTiled ? destinationBase : sourceBase, TiledOffset(px)), 2);
             if (toTiled)
             {
                 builder.AddDecoration(plane, SpirvDecoration.NonWritable);
@@ -555,11 +604,14 @@ public static class TilerShaders
         }
         else if (toTiled)
         {
-            CopyElement(shaderModule, shaderModule.Add(sourceBase, linear), shaderModule.Add(destinationBase, tiled), elementBytes);
+            CopyElement(shaderModule, shaderModule.Add(sourceBase, linear), shaderModule.Add(destinationBase, TiledOffset(px)), elementBytes);
         }
         else
         {
-            CopyElement(shaderModule, shaderModule.Add(sourceBase, tiled), shaderModule.Add(destinationBase, linear), elementBytes);
+            uint SourceOf(uint x) => shaderModule.Add(sourceBase, TiledOffset(x));
+            var target = shaderModule.Add(destinationBase, linear);
+            if (elementBytes < 4) CopyToLinearRow(shaderModule, SourceOf, target, px, elementBytes);
+            else CopyElement(shaderModule, SourceOf(px), target, elementBytes);
         }
 
         builder.AddStatement(SpirvOp.Return);

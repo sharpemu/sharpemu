@@ -349,6 +349,7 @@ public sealed partial class GuestImageCache
         request.View = memo.View;
         image.LastAccessTick = _scheduler.CurrentTick;
         TouchImage(image);
+        BringBackMovedOutTarget(memo.Result, image);
         result = memo.Result;
         return true;
     }

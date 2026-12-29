@@ -169,6 +169,11 @@ public sealed partial class GuestPageTracker
     }
 
     internal volatile bool PrearmTracking;
+    // Called with each clean page that a store of the CPU, not landed yet, is about to turn dirty. The region is locked, the page still closed.
+    internal Action<ulong>? BeforeCpuStore { get; set; }
+
+    // The range is clean now and goes up: the CPU's next store there calls BeforeCpuStore again. The region is locked.
+    internal Action<ulong, ulong>? TakenForUpload { get; init; }
     // A program that stores through addresses is with the GPU, or its own sweep comes next, and nobody has told where it stored. Then a store of the
     // guest opens its own pages only.
     internal volatile bool HasUnreportedStores;
@@ -397,7 +402,7 @@ public sealed partial class GuestPageTracker
         return count;
     }
 
-    public void MarkCpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Cpu, enable: true, create: true);
+    public void MarkCpuDirtyPages(ulong vaddr, ulong size, bool storeFollows = false) => Mark(vaddr, size, WriteOrigin.Cpu, enable: true, create: true, storeFollows);
 
     public void MarkGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: true, create: true);
 
@@ -424,6 +429,37 @@ public sealed partial class GuestPageTracker
     }
 
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
+
+    // The same for several ranges: each block takes its lock and changes its protection once per run of ranges in it.
+    public void ClearGpuDirtyPages(List<GuestSpan> ranges)
+    {
+        RejectUploadCallbackReentry();
+        TrackedRegion? open = null;
+        var pages = new PageMask();
+        foreach (var range in ranges)
+        {
+            VisitRegions(range.Address, range.Size, create: false, (region, offset, bytes) =>
+            {
+                if (!ReferenceEquals(region, open))
+                {
+                    Clear();
+                    open = region;
+                }
+
+                pages.SetRange((int)(offset / PageBytes), (int)((offset + bytes + PageBytes - 1) / PageBytes));
+                return false;
+            });
+        }
+
+        Clear();
+
+        void Clear()
+        {
+            if (open is null) return;
+            using (open.Lock.Hold()) open.ClearGpuDirty(in pages);
+            pages = default;
+        }
+    }
 
     // As ClearGpuDirtyPages, but the host opens a page only for a store or in OpenForReads.
     public void GiveBackGpuPages(ulong vaddr, ulong size)
@@ -505,7 +541,7 @@ public sealed partial class GuestPageTracker
     // reports whether any region still holds GPU data the caller must download first
     // (one download of the whole range covers them all). Allocation-free: guest
     // command writes land here once per dword.
-    public bool InvalidateRegion(ulong vaddr, ulong size, out bool needsGpuFlush)
+    public bool InvalidateRegion(ulong vaddr, ulong size, out bool needsGpuFlush, bool storeFollows = false)
     {
         RejectUploadCallbackReentry();
         ValidateRange(vaddr, size);
@@ -531,7 +567,7 @@ public sealed partial class GuestPageTracker
                         }
                         else
                         {
-                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes, goesOn: true);
+                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes, goesOn: true, storeFollows);
                         }
                     }
 
@@ -812,7 +848,7 @@ public sealed partial class GuestPageTracker
         }
     }
 
-    private void Mark(ulong vaddr, ulong size, WriteOrigin side, bool enable, bool create)
+    private void Mark(ulong vaddr, ulong size, WriteOrigin side, bool enable, bool create, bool storeFollows = false)
     {
         RejectUploadCallbackReentry();
         VisitRegions(vaddr, size, create, (region, offset, bytes) =>
@@ -820,7 +856,7 @@ public sealed partial class GuestPageTracker
             using var _ = region.Lock.Hold();
             if (side == WriteOrigin.Cpu && enable)
             {
-                region.MarkCpuWrite(region.BaseAddress + offset, bytes);
+                region.BeginCpuWrite(region.BaseAddress + offset, bytes, storeFollows: storeFollows).Finish();
             }
             else
             {

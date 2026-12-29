@@ -35,6 +35,7 @@ public sealed class StagePreparationRetirementTests
         var hostType = typeof(VulkanVideoPresenter).GetNestedType("RecordingHost", BindingFlags.NonPublic)!;
         var worker = RuntimeHelpers.GetUninitializedObject(hostType);
         Set(worker, "_worker", true);
+        Set(worker, "_contentWords", new uint[16]);
         var scheduler = RuntimeHelpers.GetUninitializedObject(typeof(SubmissionScheduler));
         Set(scheduler, "_timeline", new TickTimeline(null!));
         Set(worker, "_scheduler", scheduler);
@@ -134,6 +135,7 @@ public sealed class StagePreparationRetirementTests
         Set(cache, "_lock", new SpinReadWriteLock());
         Set(cache, "_slots", slots);
         Set(worker, "_worker", true);
+        Set(worker, "_contentWords", new uint[16]);
         Set(worker, "_imageCache", cache);
 
         var image = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));

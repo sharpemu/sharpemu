@@ -198,6 +198,7 @@ public sealed class CpuDispatcher : ICpuDispatcher, IDisposable
         var trackedMemory = new TrackedCpuMemory(_virtualMemory);
         var context = new CpuContext(trackedMemory, generation)
         {
+            GuestStack = (stackBase, StackSize),
             Rip = entryPoint,
             Rflags = 0x202,
             FsBase = tlsBase,

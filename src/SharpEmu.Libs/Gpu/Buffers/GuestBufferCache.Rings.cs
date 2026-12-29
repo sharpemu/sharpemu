@@ -103,6 +103,7 @@ public sealed partial class GuestBufferCache
             _streamCapacity.Review(now);
             _deviceCapacity.Review(now);
             _downloadCapacity.Review(now);
+            AsyncReadback?.TrimIdleStaging(now);
         }
         foreach (var ring in _retiredRings) _scheduler.QueueCompletionAction(ring.Dispose);
         _retiredRings.Clear();

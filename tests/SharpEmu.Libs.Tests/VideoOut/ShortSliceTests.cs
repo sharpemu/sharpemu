@@ -133,6 +133,22 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         }
     }
 
+    // A run of tessellated draws goes to the workers with the draws around it.
+    [Fact]
+    public void ARunOfTessellatedDrawsIsCutWithTheDrawsAroundIt()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        using var cutter = new Cutter(presenter);
+        for (var index = 0; index < 10; index++) cutter.Add(index);
+        for (var index = 0; index < 10; index++)
+            cutter.Add(Gpu.Rendering.TessellationHullBatchTests.DrawWork(new ResolvedDraw { Kind = ResolvedDrawKind.Tessellation }));
+        for (var index = 0; index < 32; index++) cutter.Add(20 + index);
+
+        cutter.Call(static () => { });
+        Assert.Equal([32, 20], cutter.Cut().Select(static slice => slice.Count));
+    }
+
     // The workers get a batch of draws that cannot be strands behind other work, once the command thread has closed it and the render thread has a recipe for each draw.
     [Theory]
     [InlineData(true)]
@@ -365,10 +381,12 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         });
     }
 
+    // Whether or not the command thread waits for the group, its records go back to their pool behind the join.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores(bool held)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void ClaimedShortGroupJoinsBetweenTheTwoGuestStores(bool held, bool waits)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var fatal = new FatalScope();
@@ -404,7 +422,8 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 Assert.Equal(1, presenter.Harness.Read(label, 1)[0]);
                 Assert.True(translation.PendingWrites!.Released < 3);
             });
-            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 3 })!);
+            var first = new ResolvedDraw { Sequence = 3 };
+            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, first)!);
             cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             // This store lands with the group: the writes in front of it are released then, those behind it are still pending.
             if (held)
@@ -419,6 +438,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             cutter.InSlice(() =>
             {
                 Assert.Equal(3, presenter.Harness.Read(label + 8, 1)[0]);
+                if (enabled) Assert.Equal(3, first.Sequence);
                 released = translation.PendingWrites!.Released;
             });
             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(type, new ResolvedDraw { Sequence = 7 })!);
@@ -437,6 +457,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
                 Assert.Equal(0, presenter.Harness.Read(label, 1)[0]);
             }
             else Assert.Empty(slices);
+            if (waits) cutter.WaitThrough(long.MaxValue - 1);
             Assert.Equal(9, cutter.Run());
             Assert.Equal(enabled ? 0 : 3, inline);
             Assert.Equal(2, presenter.Harness.Read(label, 1)[0]);

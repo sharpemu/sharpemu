@@ -25,7 +25,8 @@ namespace SharpEmu.Libs.VideoOut;
 // independent sets may leave out only a set none of the other part's stages can see.
 // Every depth and stencil state is dynamic (BaseDynamicStates), so the pixel stage's part depends on the pixel program
 // alone. It starts compiling on a worker as soon as the program is translated (PixelProgramCreated), usually before the
-// draw that needs it, and the programs a scene brings at once compile side by side instead of one draw after another.
+// draw that needs it, and the programs a scene brings at once compile side by side instead of one draw after another. The
+// vertex part takes a few registers besides its program and starts with the first draw's resolve (VertexProgramResolved).
 // SHARPEMU_GRAPHICS_PIPELINE_LIBRARY=0 keeps whole pipelines with one set; SHARPEMU_EARLY_PIXEL_LIBRARIES=0 compiles each
 // part when a pipeline first needs it.
 internal static unsafe partial class VulkanVideoPresenter
@@ -660,17 +661,65 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var label = $"vs=early ps=0x{program.Hash:X16}";
+            StartEarlyLibrary(key, label, () => CreateEarlyPixelLibrary(module, bindings, label));
+        }
+
+        // The first draw of a vertex or mesh program was resolved: its part takes the draw's rasterization state besides the
+        // program, no attachment formats, so it compiles on a worker while the draw waits to be recorded.
+        public void VertexProgramResolved(ShaderProgramInfo program, ulong module, PipelineStaticParameters parameters)
+        {
+            // The part of a task-launched mesh program holds its task stage too, and is left to the pipeline.
+            if (!_graphicsPipelineLibraries || !_earlyPixelLibraries || program.Bindings is null || program.MeshTask is not null || module == 0 ||
+                (parameters.ProvokingVertexLast && !_supportsLastProvokingVertex))
+            {
+                return;
+            }
+
+            var mesh = program.Stage == ShaderStageKind.Mesh;
+            var bindings = new List<DescriptorSetLayoutBinding>();
+            CollectLayoutBindings(bindings, program, mesh ? ShaderStage.Mesh : ShaderStage.Vertex);
+            var state = new PreRasterizationState((int)PolygonModeOf(parameters), (int)CullModeOf(parameters), (int)FrontFaceOf(parameters),
+                _supportsGuestDepthClamp, false, _supportsDepthClipEnable && parameters.DepthClipEnable,
+                _supportsDepthClipControl && parameters.NegativeOneToOne, parameters.ProvokingVertexLast, parameters.OverRasterize);
+            var states = BaseDynamicStates;
+            string key;
+            fixed (DynamicState* statePointer = states)
+            {
+                var dynamicState = new PipelineDynamicStateCreateInfo
+                {
+                    SType = StructureType.PipelineDynamicStateCreateInfo,
+                    DynamicStateCount = (uint)states.Length,
+                    PDynamicStates = statePointer,
+                };
+                key = PreRasterizationKey(VertexStageInfo(mesh, new ShaderModule(module), null), otherStages: "",
+                    SetSignature(bindings, push: bindings.Count != 0 && FitsPushDescriptors(bindings)), state, &dynamicState);
+            }
+
+            lock (_graphicsLibraryLock)
+            {
+                if (_graphicsLibraries.ContainsKey(key) || _graphicsLibraryCompiles.ContainsKey(key))
+                {
+                    return;
+                }
+            }
+
+            var label = $"vs=0x{program.Hash:X16} ps=early";
+            StartEarlyLibrary(key, label, () => CreateEarlyVertexLibrary(mesh, module, bindings, state, label));
+        }
+
+        private void StartEarlyLibrary(string key, string label, Func<Pipeline> create)
+        {
             var task = Task.Factory.StartNew(
                 () =>
                 {
                     _pixelLibrarySlots.Wait();
                     try
                     {
-                        CompileEarlyPixelLibrary(key, module, bindings, label);
+                        CompileEarlyLibrary(key, create);
                     }
                     catch (Exception exception)
                     {
-                        Console.Error.WriteLine($"[GPU][WARN] Early pixel library failed: {label} {exception.Message}");
+                        Console.Error.WriteLine($"[GPU][WARN] Early pipeline library failed: {label} {exception.Message}");
                     }
                     finally
                     {
@@ -694,8 +743,8 @@ internal static unsafe partial class VulkanVideoPresenter
             MinSampleShading = 1f,
         };
 
-        // The pixel stage part GraphicsLibrary builds for a one-sample pipeline of this program.
-        private void CompileEarlyPixelLibrary(string key, ulong module, List<DescriptorSetLayoutBinding> bindings, string label)
+        // The part GraphicsLibrary builds for a pipeline with this key, unless a thread has built it or builds it now.
+        private void CompileEarlyLibrary(string key, Func<Pipeline> create)
         {
             if (TryTakeGraphicsLibrary(key, out _, out var compile))
             {
@@ -705,7 +754,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var created = default(Pipeline);
             try
             {
-                created = CreateEarlyPixelLibrary(module, bindings, label);
+                created = create();
             }
             finally
             {
@@ -713,7 +762,45 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        // The part itself; the pixel prewarm builds it the same way into the pipeline cache.
+        // As CompilePreRasterizationPart, from the program alone.
+        private Pipeline CreateEarlyVertexLibrary(bool mesh, ulong module, List<DescriptorSetLayoutBinding> bindings, PreRasterizationState state, string label)
+        {
+            DescriptorSetLayout set = default;
+            PipelineLayout layout = default;
+            var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
+            try
+            {
+                if (bindings.Count != 0)
+                {
+                    set = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _);
+                }
+
+                layout = CreateLibraryPipelineLayout(set, default);
+                var created = CreatePreRasterizationLibrary(VertexStageInfo(mesh, new ShaderModule(module), entryPoint), null, state, layout, label);
+                if (created.Handle != 0)
+                {
+                    RecordPreRasterization(module, state);
+                }
+
+                return created;
+            }
+            finally
+            {
+                if (layout.Handle != 0)
+                {
+                    _vk.DestroyPipelineLayout(_device, layout, null);
+                }
+
+                if (set.Handle != 0)
+                {
+                    _vk.DestroyDescriptorSetLayout(_device, set, null);
+                }
+
+                SilkMarshal.Free((nint)entryPoint);
+            }
+        }
+
+        // The pixel stage part for one sample; the pixel prewarm builds it the same way into the pipeline cache.
         private Pipeline CreateEarlyPixelLibrary(ulong module, List<DescriptorSetLayoutBinding> bindings, string label)
         {
             var created = default(Pipeline);
@@ -882,17 +969,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private string PreRasterizationKey(RenderPipelineEntry entry, GraphicsPipelineCreateInfo* info,
             PipelineDynamicStateCreateInfo* dynamicState)
         {
-            var stage = info->PStages[0];
-            var task = TaskKey(info) + TessellationKey(info);
-            var viewport = info->PViewportState;
-            var clipControl = viewport->PNext is null ? "-" : ((bool)((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne).ToString();
-            var raster = info->PRasterizationState;
-            var depthClip = HasRasterizationDepthClip(raster) ? ((bool)((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable).ToString() : "-";
-            return $"pr;{LibraryShaderKey(stage.Module.Handle)};{_heapSetLayout.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{task};{entry.VertexSetSignature};" +
-                $"{clipControl};{(int)raster->PolygonMode};{(int)raster->CullMode};{(int)raster->FrontFace};{depthClip};" +
-                $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};{entry.Description!.StaticParameters.ProvokingVertexLast};{entry.Description.StaticParameters.OverRasterize};" +
-                DynamicKey(dynamicState);
+            return PreRasterizationKey(info->PStages[0], TaskKey(info) + TessellationKey(info), entry.VertexSetSignature,
+                PreRasterizationStateOf(info, entry.Description!.StaticParameters), dynamicState);
         }
+
+        private string PreRasterizationKey(PipelineShaderStageCreateInfo stage, string otherStages, string setSignature,
+            PreRasterizationState state, PipelineDynamicStateCreateInfo* dynamicState) =>
+            $"pr;{LibraryShaderKey(stage.Module.Handle)};{_heapSetLayout.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{otherStages};{setSignature};" +
+            $"{state};" + DynamicKey(dynamicState);
 
         // The pixel stage part depends on the program, its set and the sample state: depth and stencil state are dynamic.
         private string FragmentKey(ulong pixelModule, string pixelSetSignature,

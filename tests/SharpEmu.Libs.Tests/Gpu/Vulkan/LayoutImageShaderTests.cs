@@ -1217,6 +1217,102 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         run.Harness.AssertNoValidationMessages();
     }
 
+    // Thirty-two lanes work on texels (lane & 1, 0), lane L with the data L - 16, once per instruction. An idle MIN or MAX
+    // is recognized by an atomic load when nothing else works on the image; the texels end as the atomics leave them either way.
+    [Theory]
+    [InlineData("ImageAtomicUmax", Format32Uint, 0u, 0xFFFF_FFFEu, 0xFFFF_FFFFu, true)]
+    [InlineData("ImageAtomicUmax", Format32Uint, 0xFFFF_FFFFu, 0xFFFF_FFFFu, 0xFFFF_FFFFu, true)]
+    [InlineData("ImageAtomicUmin", Format32Uint, 0xFFFF_FFFFu, 0u, 1u, true)]
+    [InlineData("ImageAtomicSmax", Format32Sint, 0x8000_0000u, 14u, 15u, true)]
+    [InlineData("ImageAtomicSmin", Format32Sint, 5u, 0xFFFF_FFF0u, 0xFFFF_FFF1u, true)]
+    [InlineData("ImageAtomicAdd", Format32Uint, 100u, 84u, 100u, false)]
+    [InlineData("ImageAtomicUmax:glc", Format32Uint, 0u, 0xFFFF_FFFEu, 0xFFFF_FFFFu, false)]
+    [InlineData("ImageAtomicUmax:ImageAtomicAdd", Format32Uint, 0u, 0xFFFF_FFFEu, 0xFFFF_FFFFu, false)]
+    public void ImageMinMaxAtomicsReadTheTexelFirst(string opcodes, uint format, uint start, uint even, uint odd, bool reads)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var parts = opcodes.Split(':');
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        code.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, format));
+        code.Add(Vop2(pc, "VAndB32", 1, Operand(1), Gen5Operand.Vector(0))); pc += 8;
+        code.Add(MoveVector(pc, 2, 0)); pc += 8;
+        code.Add(Vop2(pc, "VAddU32", 4, Operand(0xFFFF_FFF0), Gen5Operand.Vector(0))); pc += 8;
+        var atomic = Image(pc, parts[0], FirstImageRegister, vectorAddress: 1, dmask: 1);
+        code.Add(atomic with { Control = ((Gen5ImageControl)atomic.Control!) with { Glc = parts.Length > 1 && parts[1] == "glc" } }); pc += 8;
+        if (parts.Length > 1 && parts[1] != "glc")
+        {
+            code.Add(MoveVector(pc, 4, 0)); pc += 8;
+            code.Add(Image(pc, parts[1], FirstImageRegister, vectorAddress: 1, dmask: 1)); pc += 8;
+        }
+
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan!, Program([.. code]), UserData(), 32);
+        var emitted = SpirvOpcodes(run.Request);
+        Assert.Equal(reads, emitted.Contains((ushort)SpirvOp.AtomicLoad));
+        // An ordinary read would race with the atomics of the other lanes.
+        Assert.DoesNotContain((ushort)SpirvOp.ImageRead, emitted);
+
+        var signed = format == Format32Sint;
+        var description = Describe(0, signed ? Format.R32Sint : Format.R32Uint, signed ? GuestPixelFormat.Bits32SInt : GuestPixelFormat.Bits32UInt, 4, 4, 1);
+        // The view a texture request makes: an atomic image is declared R32ui, whatever the T# says.
+        var request = ImageRequestBuilders.Texture(run.Snapshot.Images[0], ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        Assert.Equal(Format.R32Uint, request.View.Format);
+        var target = run.Harness.CreateImage(description);
+        var copies = ImageTestHarness.WholeImageCopies(description, 0);
+        var texels = Enumerable.Repeat(start, (int)(ImageTestHarness.WholeImageBytes(description) / 4)).ToArray();
+        run.Harness.UploadImage(target, MemoryMarshal.AsBytes<uint>(texels), copies);
+        var view = new DescriptorImageInfo
+        {
+            ImageView = target.GetOrCreateView(request.View),
+            ImageLayout = ImageLayout.General,
+        };
+        run.Dispatch(run.BindImages(new Dictionary<int, DescriptorImageInfo[]> { [0] = [view] }), command =>
+            target.Transition(AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit, null, command));
+        texels[0] = even;
+        texels[1] = odd;
+        Assert.Equal(texels, MemoryMarshal.Cast<byte, uint>(run.Harness.ReadImage(target, copies, (ulong)texels.Length * 4)).ToArray());
+        run.Harness.AssertNoValidationMessages();
+    }
+
+    // One T# read, stored or changed by another instruction is one image, also when the two uses are separate resources of
+    // the program: another class (ImageLoad), another mip mode (ImageStoreMip) or an equal descriptor from other registers.
+    [Theory]
+    [InlineData("ImageAtomicUmax", "ImageLoad", false)]
+    [InlineData("ImageStoreMip", "ImageAtomicUmax", false)]
+    [InlineData("ImageAtomicUmax", "ImageAtomicAdd", true)]
+    public void AMaxOfAnImageAnotherInstructionUsesIsAlwaysAnAtomic(string first, string second, bool copy)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var code = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        code.AddRange(ImageWords(ref pc, FirstImageRegister, FirstImageAddress, Format32Uint));
+        code.AddRange(ImageWords(ref pc, SecondImageRegister, FirstImageAddress, Format32Uint));
+        // The last word of the copy is a user data register that holds the same zero.
+        code[^1] = MoveScalarRegister(code[^1].Pc, SecondImageRegister + 7, 40);
+        for (uint register = 1; register < 5; register++, pc += 8) code.Add(MoveVector(pc, register, 0));
+        code.Add(Image(pc, first, FirstImageRegister, vectorAddress: 1, dmask: 1)); pc += 8;
+        code.Add(Image(pc, second, copy ? SecondImageRegister : FirstImageRegister, vectorAddress: 1, dmask: 1)); pc += 8;
+        code.Add(EndProgram(pc));
+        using var run = new Run(vulkan!, Program([.. code]), UserData(), 32);
+        Assert.Equal(2, run.Resources.Info.Images.Count);
+        Assert.DoesNotContain((ushort)SpirvOp.AtomicLoad, SpirvOpcodes(run.Request));
+    }
+
+    private static HashSet<ushort> SpirvOpcodes(ShaderCompileRequest request)
+    {
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var opcodes = new HashSet<ushort>();
+        for (var offset = 20; offset < shader.Spirv.Length; offset += (int)(BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset)) >> 16) * 4)
+        {
+            opcodes.Add((ushort)BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset)));
+        }
+
+        return opcodes;
+    }
+
     [Theory]
     [InlineData(GuestPixelFormat.Bits32_32UInt, Format.R32G32Uint)]
     [InlineData(GuestPixelFormat.Bits32_32SInt, Format.R32G32Sint)]

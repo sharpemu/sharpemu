@@ -390,7 +390,8 @@ public sealed partial class RenderExecutor
                 continue;
             }
 
-            state.Colors[(int)kept++] = target;
+            if (kept != i) state.Colors[(int)kept] = target;
+            kept++;
         }
 
         state.ColorCount = kept;

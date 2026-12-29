@@ -30,15 +30,16 @@ public sealed unsafe partial class GuestBufferCache
 
     private const int ObtainMemoSets = 4096;
 
-    private readonly record struct ObtainMemo(ulong Address, ulong Size, ResourceSlotIdentifier Identifier, ulong Offset, GpuBuffer? Buffer)
+    // 64 bytes with its last use: a served read touches one of them, and a new proof writes the two stamps alone.
+    private record struct ObtainMemo(ulong Address, ulong Size, ResourceSlotIdentifier Identifier, ulong Offset, GpuBuffer? Buffer)
     {
-        public long Serial { get; init; } = -1;
-        public long Epoch { get; init; } = -1;
-        public bool Holds(ulong address, ulong size) => Buffer is not null && Address == address && Size == size;
+        public long Serial = -1;
+        public long Epoch = -1;
+        public long LastUse;
+        public readonly bool Holds(ulong address, ulong size) => Buffer is not null && Address == address && Size == size;
     }
 
     private readonly ObtainMemo[] _obtainMemos = new ObtainMemo[ObtainMemoSets * 2];
-    private readonly long[] _obtainMemoUses = new long[ObtainMemoSets * 2];
     private long _obtainMemoClock;
 
     private static readonly ThreadCounter _obtainMemoServed = new();
@@ -85,7 +86,7 @@ public sealed unsafe partial class GuestBufferCache
             return false;
         }
 
-        _obtainMemoUses[way] = ++_obtainMemoClock;
+        memo.LastUse = ++_obtainMemoClock;
         // Image synchronization and publication callbacks may obtain other ranges in this set.
         kept = (buffer, memo.Offset);
         if (ObtainMemoUse == ObtainMemoMode.Verify)
@@ -119,7 +120,8 @@ public sealed unsafe partial class GuestBufferCache
         if (!ReferenceEquals(_registry.TryGetRegisteredBuffer(memo.Identifier), memo.Buffer) ||
             !memo.Buffer!.IsInBounds(address, size) || _tracker.MayHaveCpuDirtyPages(address, size))
             return false;
-        memo = memo with { Serial = serial, Epoch = epoch };
+        memo.Serial = serial;
+        memo.Epoch = epoch;
         return true;
     }
 
@@ -150,8 +152,7 @@ public sealed unsafe partial class GuestBufferCache
             : _obtainMemos[set + 1].Holds(address, size) ? set + 1
             : _obtainMemos[set].Buffer is null ? set
             : _obtainMemos[set + 1].Buffer is null ? set + 1
-            : _obtainMemoUses[set] <= _obtainMemoUses[set + 1] ? set : set + 1;
-        _obtainMemos[way] = new ObtainMemo(address, size, identifier, offset, buffer);
-        _obtainMemoUses[way] = ++_obtainMemoClock;
+            : _obtainMemos[set].LastUse <= _obtainMemos[set + 1].LastUse ? set : set + 1;
+        _obtainMemos[way] = new ObtainMemo(address, size, identifier, offset, buffer) { LastUse = ++_obtainMemoClock };
     }
 }

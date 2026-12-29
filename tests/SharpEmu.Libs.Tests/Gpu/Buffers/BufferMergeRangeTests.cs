@@ -214,4 +214,73 @@ public sealed class BufferMergeRangeTests
         Assert.True(prepending.IncludeBuffer(103 * PageSize, 108 * PageSize, 0));
         Assert.Equal(99 * PageSize, prepending.Begin);
     }
+
+    private const ulong MiB = 1UL << 20;
+
+    // What growth reserves is allocated in device memory and bound to nothing the guest asked for.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABufferThatGrowsInPlaceGrowsByABoundedStep(bool growsLeft)
+    {
+        const ulong size = 480 * MiB;
+        var range = growsLeft
+            ? new BufferMergeRange(Base - MiB, Base + PageSize) { InPlaceSize = 256 * MiB }
+            : new BufferMergeRange(Base + size - PageSize, Base + size + MiB) { InPlaceSize = 256 * MiB };
+        Assert.Equal(growsLeft, range.IncludeBuffer(Base, Base + size, 0));
+        Assert.Equal(growsLeft ? Base - 33 * MiB : Base, range.Begin);
+        Assert.Equal(growsLeft ? Base + size : Base + size + 33 * MiB, range.End);
+    }
+
+    // A region of 1 GiB filled in chunks of 64 KiB, upwards. A standalone buffer stays allocated until the GPU is done with
+    // the copy out of it, so the sizes of the replaced ones add up: at most to twice the size where growth stops copying.
+    [Theory]
+    [InlineData(ulong.MaxValue, 16, 2048)]
+    [InlineData(256 * MiB, 40, 512)]
+    public void AFillReplacesFewStandaloneBytes(ulong inPlaceSize, int maximumRecreations, ulong maximumReplacedMib)
+    {
+        const ulong chunk = 64 * 1024;
+        var (begin, end, recreations, replaced) = (Base, Base + chunk, 0, 0UL);
+        for (var at = Base; at < Base + 1024 * MiB; at += chunk)
+        {
+            // Each request starts in the bytes before it, as an unaligned chunk does.
+            if (at + chunk <= end) continue;
+            replaced += end - begin < inPlaceSize ? end - begin : 0;
+            var range = new BufferMergeRange(at - PageSize, at + chunk) { InPlaceSize = inPlaceSize };
+            range.IncludeBuffer(begin, end, 0);
+            (begin, end) = (range.Begin, range.End);
+            recreations++;
+        }
+
+        Assert.InRange(recreations, 1, maximumRecreations);
+        Assert.InRange(replaced, 0UL, maximumReplacedMib * MiB);
+    }
+
+    // Every recreation adds one to the stream score, so a long fill reaches the stream expansion. It stays in the
+    // mapping as growth does: a range that leaves it no longer fits the mapping's sparse arena.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFillAcrossTheStreamExpansionStaysInsideTheMapping(bool downwards)
+    {
+        const ulong chunk = 64 * 1024, mapping = 1024 * MiB;
+        var mappingEnd = Base + mapping;
+        var (begin, end, score, expansions) = downwards ? (mappingEnd - chunk, mappingEnd, 0, 0) : (Base, Base + chunk, 0, 0);
+        for (var filled = chunk; filled < mapping; filled += chunk)
+        {
+            var at = downwards ? mappingEnd - filled - chunk : Base + filled;
+            if (at >= begin && at + chunk <= end) continue;
+            var range = downwards
+                ? new BufferMergeRange(at, at + chunk + PageSize, Base, mappingEnd) { InPlaceSize = 256 * MiB }
+                : new BufferMergeRange(at - PageSize, at + chunk, Base, mappingEnd) { InPlaceSize = 256 * MiB };
+            range.IncludeBuffer(begin, end, score);
+            (begin, end) = (range.Begin, range.End);
+            score = range.HasStreamExpansion ? 0 : score + 1;
+            expansions += range.HasStreamExpansion ? 1 : 0;
+            Assert.InRange(begin, Base, mappingEnd);
+            Assert.InRange(end, Base, mappingEnd);
+        }
+
+        Assert.True(expansions > 0);
+    }
 }

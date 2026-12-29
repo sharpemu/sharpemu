@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 
 namespace SharpEmu.Libs.Gpu.Pipelines;
@@ -29,36 +30,28 @@ internal static class PixelExportRouting
             return -1;
         }
 
-        Span<int> exports = stackalloc int[TargetCount];
-        Span<int> slots = stackalloc int[TargetCount];
-        var exportCount = 0;
-        var slotCount = 0;
+        var modes = registers.TargetOutputModes;
+        var colors = registers.ColorShaderMask;
+        var exports = 0u;
+        var slots = 0u;
         for (var index = 0; index < TargetCount; index++)
         {
-            if (index < registers.TargetOutputModes.Length && (registers.TargetOutputModes[index] & 0xF) != 0)
-            {
-                exports[exportCount++] = index;
-            }
-
-            if (((registers.ColorShaderMask >> (index * 4)) & 0xFu) != 0)
-            {
-                slots[slotCount++] = index;
-            }
+            if (index < modes.Length && (modes[index] & 0xF) != 0) exports |= 1u << index;
+            if (((colors >> (index * 4)) & 0xFu) != 0) slots |= 1u << index;
         }
 
-        if (exportCount == 0 || exportCount != slotCount)
+        if (exports == 0 || BitOperations.PopCount(exports) != BitOperations.PopCount(slots))
         {
             return (int)slot;
         }
 
-        for (var index = 0; index < slotCount; index++)
+        if ((slots & (1u << (int)slot)) == 0)
         {
-            if (slots[index] == slot)
-            {
-                return exports[index];
-            }
+            return -1;
         }
 
-        return -1;
+        // The export of the same rank as the slot.
+        for (var below = slots & ((1u << (int)slot) - 1); below != 0; below &= below - 1) exports &= exports - 1;
+        return BitOperations.TrailingZeroCount(exports);
     }
 }

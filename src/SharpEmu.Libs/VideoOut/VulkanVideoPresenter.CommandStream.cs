@@ -1097,6 +1097,35 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryReadGuestWaitOperand(ulong address, Span<byte> destination) =>
             OnCommandThread ? ReadOnCommandThread(address, destination, RenderReadSource.Wait) : TryReadGuestOperand(address, destination);
 
+        public bool TryPeekGuest(ulong address, Span<byte> destination) => TryPeekResidentGuestBytes(address, destination);
+
+        public Task? BeginGuestReadback(ulong address, ulong size)
+        {
+            if (!OnCommandThread || !_bufferCache.WaitsForReadbacksOffQueue)
+            {
+                return null;
+            }
+
+            var landed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            // Behind the queued work, so the writers are recorded. A thread of its own waits for the GPU, as a guest thread does after a
+            // read fault: neither the render thread nor the other queues stand still for it.
+            _commandThread!.Post(() => new Thread(() =>
+            {
+                try
+                {
+                    // A readback that fails leaves the bytes with the GPU; the read behind it then reports why.
+                    _ = _bufferCache.TrySynchronizeCpuRead(address, size,
+                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+                }
+                finally
+                {
+                    landed.SetResult();
+                    _commandStream.NotifyPublicationCompleted();
+                }
+            }) { IsBackground = true, Name = "SharpEmu operand readback" }.Start());
+            return landed.Task;
+        }
+
         public bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination)
         {
             if (!OnCommandThread || _pendingFlipDecision is not null ||
@@ -1504,6 +1533,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             using var completionScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandEndOfPipe);
             EnsureBatchedGuestCommands();
+            if (write.Kind == EndOfPipeWriteKind.InterruptOnly)
+            {
+                // The guest reads what the pass wrote as soon as it sees the interrupt, as behind a deferred label (RecordDeferredSignal).
+                _imageCache?.FlushScheduledReadbacks();
+                EnsureBatchedGuestCommands();
+            }
+
             var buffer = _scheduler.Current;
             switch (write.Kind)
             {

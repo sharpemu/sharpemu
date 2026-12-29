@@ -201,7 +201,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var key = (field.Slot, CallRecordWords.From(field, words));
             if (_callRecordEntries.TryGetValue(key, out var entry))
             {
-                if (!entry.Resolved && _imageCache.HoldsMappedTexels(entry.Request.Description))
+                if (!entry.Resolved && _imageCache.HoldsMappedTexels(entry.Request is { } request ? request.Value.Description : default))
                 {
                     ResolveHeapEntry(entry);
                 }
