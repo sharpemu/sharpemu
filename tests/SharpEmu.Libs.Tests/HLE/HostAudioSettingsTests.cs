@@ -38,6 +38,29 @@ public sealed class HostAudioSettingsTests
     }
 
     [Fact]
+    public void CatalogReturnsNoAlsaDevicesOnNonLinux()
+    {
+        if (OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        Assert.Empty(AudioDeviceCatalog.GetPlaybackDeviceNames("alsa"));
+    }
+
+    [Fact]
+    public void CatalogEnumeratesWinMmDevicesWithoutThrowingOnWindows()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        var names = AudioDeviceCatalog.GetPlaybackDeviceNames("winmm");
+        Assert.All(names, name => Assert.False(string.IsNullOrWhiteSpace(name)));
+    }
+
+    [Fact]
     public void DeviceMatchesExactNameBeforePartialName()
     {
         var names = new[] { "Speakers (USB Audio)", "Speakers (Built-in)" };
@@ -46,6 +69,15 @@ public sealed class HostAudioSettingsTests
         Assert.Equal("Speakers (USB Audio)", HostAudioSettings.MatchDevice(names, "Speakers"));
         Assert.Null(HostAudioSettings.MatchDevice(names, "HDMI"));
         Assert.Null(HostAudioSettings.MatchDevice(names, null));
+    }
+
+    [Fact]
+    public void DeviceMatchingHandlesTruncatedWinMmNames()
+    {
+        var names = new[] { "Speakers (Realtek(R) Aud", "Headphones (USB Audio Dev" };
+
+        Assert.Equal("Speakers (Realtek(R) Aud", HostAudioSettings.MatchDevice(names, "Speakers (Realtek(R) Aud"));
+        Assert.Null(HostAudioSettings.MatchDevice(names, "Speakers (Realtek(R) Audio)"));
     }
 
     [Fact]
