@@ -1302,11 +1302,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
         if (kept is not null && !_registry.HasFrontend)
         {
-            var gpuWaits = ShaderProgramCache.GpuWaits;
-            if (!kept.WaitedForWords && kept.Program is { } previous && kept.Registers is { } previousRegisters && kept.DimensionX == dimensionX && kept.DimensionY == dimensionY && kept.DimensionZ == dimensionZ &&
+            if (kept.Program is { } previous && kept.Registers is { } previousRegisters && kept.DimensionX == dimensionX && kept.DimensionY == dimensionY && kept.DimensionZ == dimensionZ &&
                 SameUserScalars(previousRegisters.UserScalars, compute.UserScalars, compute.UserScalarCount) && _programs.Revalidate(previous.Input.Stage))
             {
-                NoteWordWait(kept, gpuWaits);
                 _computeKept.Increment();
                 return WithPrediction(previous, kept.Kernel, kept.Stores, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
@@ -1320,7 +1318,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                     ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, indirect)
                     : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
                 KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
-                NoteWordWait(kept, gpuWaits);
                 return WithPrediction(rebound, kept.Kernel, kept.Stores, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
         }
@@ -1374,13 +1371,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.DimensionX = dimensionX;
         kept.DimensionY = dimensionY;
         kept.DimensionZ = dimensionZ;
-    }
-
-    // Counts a frame in which the comparison or the rebind of a kept dispatch waited for the GPU to write a word.
-    private void NoteWordWait(KeptComputeProgram kept, int waitsBefore)
-    {
-        kept.WaitedForWords = ShaderProgramCache.GpuWaits != waitsBefore;
-        if (kept.WaitedForWords && kept.Entry is { } entry) _programs.NoteWaitingFrame(entry);
     }
 
     private ComputeProgram RebindComputeProgram(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute, uint dispatchInitiator,
@@ -2402,9 +2392,6 @@ internal sealed class KeptComputeProgram
     // The identity recheck turn came while one of the program's dispatches was deferred: its next dispatch on the command
     // thread resolves it from scratch.
     public bool RecheckDue;
-    // The last dispatch waited for the GPU to write a word. The next one rebinds instead of comparing the kept words: only a
-    // rebind serves the version whose shader reads its words itself.
-    public bool WaitedForWords;
     public ProgramSourceEntry? VerifiedEntry;
     public ShaderSource? VerifiedSource;
     public volatile bool WorkerRefused;

@@ -385,10 +385,6 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     // must start to be ready at its earliest use, first use minus compile time, so a long compile starts that much
     // sooner.
     private const byte ComputeCostKind = 8;
-
-    // In the side file, whose unknown kinds an older build skips: a program whose shader reads its words itself. Kind 9 held
-    // the programs of builds that switched one at its first wait; they choose again.
-    private const byte DeviceWordsKind = 10;
     private const float MinimumComputeCostSeconds = 1;
     // Kinds 7 and 8: a record identity, then seconds.
     private const int ComputeSecondsPayloadBytes = sizeof(ulong) + sizeof(float);
@@ -423,7 +419,6 @@ internal sealed partial class ShaderPrewarmList : IDisposable
     private readonly ConcurrentDictionary<ulong, bool> _linkedCompiles = new();
     // The programs a record says plan their image tables as heap records, by hash, code size and continuation offset.
     private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _heapRecordPrograms = new();
-    private readonly ConcurrentDictionary<(ulong Hash, uint CodeSize, ulong ContinuationAddressOffset), byte> _deviceWordPrograms = new();
     private readonly HashSet<ulong> _computes = [];
     private readonly Dictionary<ulong, float> _computeFirstUses = new();
     private readonly Dictionary<ulong, float> _computeCosts = new();
@@ -732,29 +727,6 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             _heapRecordPrograms[(hash, codeSize, continuationAddressOffset)] = 0;
         }
     }
-
-    // Whether a session's host kept waiting for the GPU to write words of this compute program, so its shader reads its words
-    // itself (ShaderProgramCache.DeviceWords): its records are prewarmed, and its first use is planned, so from the start.
-    public bool UsesDeviceWords(ulong hash, uint codeSize, ulong continuationAddressOffset) =>
-        _deviceWordPrograms.ContainsKey((hash, codeSize, continuationAddressOffset));
-
-    // False when it is recorded already.
-    public bool RecordDeviceWords(ulong hash, uint codeSize, ulong continuationAddressOffset)
-    {
-        if (!_deviceWordPrograms.TryAdd((hash, codeSize, continuationAddressOffset), 0)) return false;
-        var payload = new byte[DeviceWordsPayloadBytes];
-        BitConverter.TryWriteBytes(payload, hash);
-        BitConverter.TryWriteBytes(payload.AsSpan(sizeof(ulong)), continuationAddressOffset);
-        BitConverter.TryWriteBytes(payload.AsSpan(2 * sizeof(ulong)), codeSize);
-        lock (_gate)
-        {
-            if (!_failed) Append(_extension, DeviceWordsKind, payload);
-        }
-
-        return true;
-    }
-
-    private const int DeviceWordsPayloadBytes = 2 * sizeof(ulong) + sizeof(uint);
 
     public void RecordCompute(ShaderCodeCapture code, ComputePrewarmRecord record)
     {
@@ -1131,11 +1103,6 @@ internal sealed partial class ShaderPrewarmList : IDisposable
 
                     return true;
                 }
-
-                case DeviceWordsKind when payload.Length == DeviceWordsPayloadBytes:
-                    _deviceWordPrograms[(BitConverter.ToUInt64(payload, 0), BitConverter.ToUInt32(payload, 2 * sizeof(ulong)),
-                        BitConverter.ToUInt64(payload, sizeof(ulong)))] = 0;
-                    return true;
 
                 default:
                     return TryLoadGraphicsRecord(kind, payload);

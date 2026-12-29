@@ -111,8 +111,6 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
         return true;
     }
 
-    public long GuestFlips { get; set; }
-
     // Told the address of every word in front of its read.
     public Action<ulong>? WordRead { get; set; }
 
@@ -254,9 +252,6 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
 
     public string? Rejection { get; set; }
 
-    // The requests Rejection is for, or null for all.
-    public Func<ShaderCompileRequest, bool>? Rejects { get; set; }
-
     public List<FakeCompiledShader> Shaders { get; } = new();
 
     public int Compilations { get; private set; }
@@ -269,7 +264,7 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
     public bool TryCompileProgram(ShaderCompileRequest request, out IGuestCompiledShader? shader, out string error)
     {
         Requests.Add(request);
-        if (Rejection is { } rejection && Rejects?.Invoke(request) != false)
+        if (Rejection is { } rejection)
         {
             shader = null;
             error = rejection;

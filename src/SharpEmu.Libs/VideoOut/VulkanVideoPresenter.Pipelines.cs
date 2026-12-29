@@ -244,8 +244,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
         SampleCountFlags IShaderPipelineHost.NoAttachmentSampleCounts => _noAttachmentSampleCounts;
 
-        long IShaderPipelineHost.GuestFlips => Volatile.Read(ref _guestFlipVersionSequence);
-
         public bool TryReadGuestWord(ulong address, out uint word)
         {
             var read = ReadGuestWord(address, out word);

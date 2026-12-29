@@ -143,31 +143,7 @@ internal sealed class ProgramPermutation
     public required ShaderProgramInfo Program { get; init; }
     public required ShaderProgram Handle { get; init; }
 
-    // The pipeline of a device-word version (ProgramSourceEntry.DeviceWords) is compiled; until then the host version serves.
-    public bool PipelineReady { get; set; }
-
     public BindingLayout Bindings => Program.Bindings!;
-}
-
-// The frames in which the host waited for words of one program. A program that reads its words itself costs the GPU time at
-// every dispatch (Ghost of Yotei's volume fog 3.2 instead of 1.3 ms a frame on an RTX 4070 Laptop), so waits in a few frames,
-// as while a scene loads, are cheaper. Frames are counted, not the waits' time: a wait drains what is queued, so its length
-// says how busy the host is, and a program that keeps waiting must switch on a fast and on a slow host.
-internal struct WaitingFrames
-{
-    private long _last;
-    private int _score;
-
-    // Notes a wait in a frame.
-    public void Add(long frame)
-    {
-        if (_score != 0 && frame == _last) return;
-        _score = (int)Math.Max(0, _score - (frame - _last)) + 5;
-        _last = frame;
-    }
-
-    // The program waited in every one of 30 frames, or for longer in more than one of five.
-    public readonly bool Due => _score > 120;
 }
 
 // One decoded program with its resource plan and every permutation compiled from it.
@@ -178,27 +154,6 @@ internal sealed class ProgramSourceEntry
 
     // Plans this program again with heap records by the policy that produced Plan: CreateEntry's, or a link's with its call records.
     public Func<ShaderSource, StageCompileOptions, ShaderResourcePlan>? ReplanWithHeapRecords { get; init; }
-
-    // Set once, when the host keeps waiting for the GPU to write words of this compute program: the program whose shader
-    // reads its words itself (ShaderResourcePlan.DeviceWords), planned on a worker, or null when it cannot be made. A
-    // dispatch runs it as soon as a worker has made the module and pipeline it needs, and this entry's version until then.
-    public Task<ProgramSourceEntry?>? DeviceWords;
-    public WaitingFrames WaitingFrames;
-
-    // This entry is another's DeviceWords.
-    public bool ServedByHostWords { get; private init; }
-
-    // The version a dispatch evaluates ahead of CompleteProgram (DirectDispatches): DeviceWords once it has served.
-    public ProgramSourceEntry Serving => DeviceWords is { IsCompletedSuccessfully: true, Result: { } deviceWords } &&
-        Volatile.Read(ref deviceWords.LastPermutation) is { PipelineReady: true } ? deviceWords : this;
-
-    public ProgramSourceEntry WithDeviceWords(ShaderResourcePlan plan, Func<ShaderSource, StageCompileOptions, ShaderResourcePlan> replan) => new()
-    {
-        Plan = plan, ReplanWithHeapRecords = replan, Program = Program, ServedByHostWords = true,
-        HasBitwiseExclusiveOr = HasBitwiseExclusiveOr, HasShaderCalls = HasShaderCalls,
-        ConstantFill = ConstantFill, BoundedFill = BoundedFill, HtileMaskShader = HtileMaskShader, BoundedCopy = BoundedCopy,
-        HtileMaskedFill = HtileMaskedFill, StoresUniformValues = StoresUniformValues,
-    };
 
     // A heap-record plan of this program gained no heap record: the program is not planned again for it.
     public bool HeapRecordReplanDeclined { get; set; }
@@ -949,41 +904,9 @@ internal sealed partial class ShaderProgramCache
 
     private ShaderProgram CompleteProgram(ProgramSourceEntry entry, bool sourceWasCached, ProgramKey? key, ShaderSource source, StageCompileOptions options,
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, bool canRefuse, out bool refused, ProgramSourceEntry? runtimeFallback = null,
-        CallDispatchPreparation? preparation = null, bool replanRetry = false, bool mayRestoreHostWords = true)
+        CallDispatchPreparation? preparation = null, bool replanRetry = false)
     {
         refused = false;
-        if (entry.DeviceWords is { IsCompletedSuccessfully: true, Result: { } deviceWords })
-        {
-            try
-            {
-                var served = CompleteProgram(deviceWords, sourceWasCached: true, key, source, options, ref pushDataCursor, out stage, deferLinking,
-                    canRefuse, out var unready);
-                _lastEntry = entry;
-                if (!unready) return served;
-            }
-            catch (ShaderProgramRejectedException exception)
-            {
-                Console.Error.WriteLine($"[GPU][WARN] A shader keeps the words its host reads: hash=0x{source.Hash:X16} reason={exception.Message}");
-                entry.DeviceWords = Task.FromResult<ProgramSourceEntry?>(null);
-            }
-        }
-
-        // Planned so from its first use on (CreateEntry), it has no host version beside it that could serve instead.
-        if (entry.Plan.DeviceWords && !entry.ServedByHostWords && mayRestoreHostWords)
-        {
-            var cursor = pushDataCursor;
-            try
-            {
-                return CompleteProgram(entry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking, canRefuse, out refused,
-                    runtimeFallback, preparation, replanRetry, mayRestoreHostWords: false);
-            }
-            catch (ShaderProgramRejectedException exception) when (!_speculative)
-            {
-                if (!RestoreHostWords(source, options, entry, exception.Message)) throw;
-                pushDataCursor = cursor;
-            }
-        }
-
         var sourceEntry = entry;
         if (runtimeFallback is null)
         {
@@ -1033,7 +956,6 @@ internal sealed partial class ShaderProgramCache
 
         if (preparation is null)
         {
-            var gpuWaits = _gpuWaits;
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ResourceMaterialization))
             {
                 // Failure capture needs the full walk, so a dump run bypasses the cache.
@@ -1143,9 +1065,6 @@ internal sealed partial class ShaderProgramCache
                     throw SubmissionScheduler.Fatal(message);
                 }
             }
-
-            if (_gpuWaits != gpuWaits) NoteWaitingFrame(entry);
-            if (entry.WaitingFrames.Due && entry.DeviceWords is null) MakeDeviceWords(entry, source, options);
         }
         else
         {
@@ -1360,7 +1279,7 @@ internal sealed partial class ShaderProgramCache
                 throw new ShaderProgramPendingException();
             if (_speculative)
             {
-                if (canRefuse || entry.ServedByHostWords) return RefuseProgram(out stage, out refused);
+                if (canRefuse) return RefuseProgram(out stage, out refused);
                 throw new GpuCommands.SerialResolveRequiredException("speculative permutation compile");
             }
             try
@@ -1421,89 +1340,12 @@ internal sealed partial class ShaderProgramCache
             }
         }
 
-        if (entry.ServedByHostWords && !permutation.PipelineReady)
-        {
-            if (permutation.Program.TranslationRejected)
-                throw new ShaderProgramRejectedException("the version that reads them itself cannot be translated");
-            // The first call starts the compile, for which no dispatch waits.
-            permutation.Program.SpareCompile = true;
-            if (_speculative || TryComputePipeline is { } tryPipeline && !tryPipeline(permutation.Handle, stage, options.ComputeInfo!))
-                return RefuseProgram(out stage, out refused);
-            permutation.PipelineReady = true;
-            if (_host.ShaderPrewarm?.RecordDeviceWords(source.Hash, source.CodeSize, source.ContinuationAddressOffset) != false)
-                Console.Error.WriteLine($"[GPU][INFO] Shader reads its words itself, its host kept waiting for the GPU to write them: hash=0x{source.Hash:X16}.");
-        }
-
         permutation.Bindings.AdvancePushData(ref pushDataCursor);
         if (deferLinking || permutation.Program.ComputeModule is not { } module)
             return permutation.Handle;
         if (module.Value == 0)
             throw new ShaderProgramRejectedException($"The compute shader translation failed: hash=0x{source.Hash:X16}.");
         return permutation.Handle with { Module = module.Value };
-    }
-
-    // How often this thread waited for the GPU to write guest memory it reads. Around the reads of a program's words it tells
-    // whether its host waited for one.
-    [ThreadStatic]
-    private static int _gpuWaits;
-
-    internal static int GpuWaits => _gpuWaits;
-
-    internal static void NoteGpuWait() => _gpuWaits++;
-
-    // The host waited for the GPU to write a word of this program, while it bound the program or compared the words of a kept one.
-    internal void NoteWaitingFrame(ProgramSourceEntry entry)
-    {
-        lock (entry) entry.WaitingFrames.Add(_host.GuestFlips);
-    }
-
-    // The host keeps waiting for the GPU to write words of this program: from now on its shader reads its words itself, as soon
-    // as a worker has made that version (ProgramSourceEntry.DeviceWords). It never goes back, and later sessions start with it.
-    private void MakeDeviceWords(ProgramSourceEntry entry, ShaderSource source, StageCompileOptions options)
-    {
-        if (!entry.Plan.CanUseDeviceWords || options.TessellationHull is not null) return;
-        lock (GateOf(source.Hash))
-        {
-            if (entry.DeviceWords is not null) return;
-            var heapRecords = entry.Plan.PreferredHeapRecords;
-            // The dispatch may change its info once it moves on; planning reads the wave size alone.
-            var planned = new StageCompileOptions { ComputeInfo = new ComputeInputInfo { WaveSize = options.ComputeInfo!.WaveSize } };
-            if (!options.DeviceRecordCounts) planned = planned.WithoutDeviceRecordCounts();
-            entry.DeviceWords = Task.Run(() =>
-            {
-                ShaderResourcePlan Replan(bool heap) => ExtractPlan(source, planned, entry.Program, null, heap, dumpPlanning: false, deviceWords: true);
-                try
-                {
-                    return entry.WithDeviceWords(Replan(heapRecords), (_, _) => Replan(heap: true));
-                }
-                catch (ResourcePlanException)
-                {
-                    return null;
-                }
-            });
-        }
-    }
-
-    // An earlier session switched this program to device words, and a version of it that this one needs cannot be made with them. It goes back to the words
-    // its host reads, for all its versions; the host can switch it again (MakeDeviceWords). False when it cannot be planned that way either.
-    private bool RestoreHostWords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry, string reason)
-    {
-        lock (GateOf(source.Hash))
-        {
-            if (!entry.Plan.DeviceWords) return true;
-            try
-            {
-                entry.Plan = ExtractPlan(source, options, entry.Program, null, entry.Plan.PreferredHeapRecords, dumpPlanning: false);
-            }
-            catch (ResourcePlanException)
-            {
-                return false;
-            }
-
-            entry.ClearPermutations();
-            Console.Error.WriteLine($"[GPU][WARN] A shader goes back to the words its host reads: hash=0x{source.Hash:X16} reason={reason}");
-            return true;
-        }
     }
 
     // The permutation another thread added meanwhile, else one compiled under the program's gate; a deferred translation of a compute
@@ -2086,7 +1928,7 @@ internal sealed partial class ShaderProgramCache
     }
 
     private ShaderResourcePlan ExtractPlan(ShaderSource source, StageCompileOptions options, Gen5ShaderProgram program,
-        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning, bool deviceWords = false)
+        EmbeddedVertexFetchPlan? fetch, bool preferHeapRecords, bool dumpPlanning)
     {
         var plan = ShaderResourcePlan.Extract(program, source.Stage, source.Hash, source.UserDataBase, (uint)source.UserData.Length,
             fetch?.Loads.Select(load => load.Pc).ToHashSet(),
@@ -2104,7 +1946,7 @@ internal sealed partial class ShaderProgramCache
             normalizeBufferDescriptor: source.Registered.Frontend?.NormalizeBufferDescriptor,
             normalizeImageDescriptor: ImageNormalizer(source.Registered.Frontend),
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
-            preferHeapRecords: preferHeapRecords, deviceWords: deviceWords);
+            preferHeapRecords: preferHeapRecords);
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
         plan.ReleaseAccesses();
@@ -2226,9 +2068,6 @@ internal sealed partial class ShaderProgramCache
         }
 
         var preferHeapRecords = PrefersHeapRecords(source);
-        // A program a session switched to device words (MakeDeviceWords) is planned so from the start, as its prewarm is.
-        var deviceWords = source.Stage == ShaderStage.Compute &&
-            _host.ShaderPrewarm?.UsesDeviceWords(source.Hash, source.CodeSize, source.ContinuationAddressOffset) == true;
         var prepared = dumpPlanning ? null : TakePrepared(source, options, preferHeapRecords);
         ShaderResourcePlan plan;
         try
@@ -2243,12 +2082,12 @@ internal sealed partial class ShaderProgramCache
                 }
                 else
                 {
-                    plan = ExtractPlan(source, options, program, fetch, preferHeapRecords, dumpPlanning, deviceWords);
+                    plan = ExtractPlan(source, options, program, fetch, preferHeapRecords, dumpPlanning);
                 }
             }
             catch (ResourcePlanException) when (preferHeapRecords)
             {
-                plan = ExtractPlan(source, options, program, fetch, preferHeapRecords: false, dumpPlanning, deviceWords);
+                plan = ExtractPlan(source, options, program, fetch, preferHeapRecords: false, dumpPlanning);
             }
         }
         catch (ResourcePlanException exception)
@@ -2270,12 +2109,11 @@ internal sealed partial class ShaderProgramCache
             exclusiveOr |= instruction.Opcode.Contains("Xor", StringComparison.Ordinal);
         }
 
-        ProgramSourceEntry entry = null!;
-        return entry = new ProgramSourceEntry
+        return new ProgramSourceEntry
         {
             Plan = plan,
             ReplanWithHeapRecords = (replanSource, replanOptions) =>
-                ExtractPlan(replanSource, replanOptions, program, fetch, preferHeapRecords: true, dumpPlanning: false, entry.Plan.DeviceWords),
+                ExtractPlan(replanSource, replanOptions, program, fetch, preferHeapRecords: true, dumpPlanning: false),
             Program = program,
             Prepared = prepared,
             HasBitwiseExclusiveOr = exclusiveOr,
@@ -2648,9 +2486,7 @@ internal sealed partial class ShaderProgramCache
             ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
             : null;
         var id = Interlocked.Increment(ref _nextProgramId);
-        // A program that started with device words has no host version beside it: a refused translation must show before its dispatch is recorded (RestoreHostWords).
         var background = pipelineTranslation && source.Stage == ShaderStage.Compute && options.TessellationHull is null &&
-            (entry.ServedByHostWords || !plan.DeviceWords) &&
             ComputeTranslationFailed is not null && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash);
         uint? inputMask = null;
         var module = background ? 0 : CompileModule(source, plan, request, key, specialization, translationKey, id,
@@ -2670,8 +2506,7 @@ internal sealed partial class ShaderProgramCache
                 }
                 catch (ShaderProgramRejectedException error)
                 {
-                    // No dispatch needs a device-word version: the host version goes on serving.
-                    if (!entry.ServedByHostWords) ComputeTranslationFailed!(source, error.Message);
+                    ComputeTranslationFailed!(source, error.Message);
                     return 0;
                 }
             });
@@ -3198,7 +3033,7 @@ internal sealed partial class ShaderProgramCache
         uint maxComputeSharedMemoryBytes = ShaderCompileRequest.OfflineComputeSharedMemoryBytes, bool subgroupVotesAsBallots = false,
         bool nonUniformSampledImageIndexing = false, bool roundingModeRteFloat32 = false, bool fmaFloat16 = false,
         PreparedComputePrograms? prepared = null, bool subgroupQuad = false, bool maximalReconvergence = false, bool keepsFloat16Denormals = false,
-        bool denormPreserveFloat32 = false, bool deviceWords = false)
+        bool denormPreserveFloat32 = false)
     {
         compiled = null;
         layout = null;
@@ -3249,7 +3084,7 @@ internal sealed partial class ShaderProgramCache
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
-                preferHeapRecords: record.PreferHeapRecords, deviceWords: deviceWords);
+                preferHeapRecords: record.PreferHeapRecords);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
             var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             if (ResourceMaterializer.RecordsRetiredRuntimeFormat(plan, specialization))
