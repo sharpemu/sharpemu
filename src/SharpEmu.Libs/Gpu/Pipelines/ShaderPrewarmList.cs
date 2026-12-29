@@ -1285,6 +1285,11 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                     continue;
                 }
 
+                // Draw-specific clip planes are excluded from graphics prewarm recording.
+                // The default count in older lists remains zero, so their schema stays compatible.
+                if (type == typeof(StageCompileOptions) && property.Name == nameof(StageCompileOptions.PositionClipPlaneCount))
+                    continue;
+
                 // Packed parameter masks are optional in both pre-rasterization record encodings.
                 if ((type == typeof(VertexPrewarmRecord) || type == typeof(StageCompileOptions)) &&
                     property.Name == nameof(StageCompileOptions.PackedParameterMask))
