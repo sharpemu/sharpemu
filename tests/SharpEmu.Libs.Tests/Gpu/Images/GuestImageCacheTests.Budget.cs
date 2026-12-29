@@ -186,6 +186,50 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // An integrated GPU can have device-local memory alone: an image has nowhere to move then.
+    private bool HasSystemMemoryFor(CachedImage image)
+    {
+        var device = _vulkan!.DeviceInfo;
+        _vulkan.Vk.GetImageMemoryRequirements(device.Device, image.Backing.Handle, out var requirements);
+        return Enumerable.Range(0, (int)device.MemoryTypeCount).Any(type => (requirements.MemoryTypeBits & (1u << type)) != 0 &&
+            (device.GetMemoryTypeFlags((uint)type) & MemoryPropertyFlags.DeviceLocalBit) == 0);
+    }
+
+    [Fact]
+    public void AnUnusedTargetStaysWhereItIsWithoutSystemMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var request = AsColorTarget(Color32(harness.MapBacked(0x10000, ReadWrite)));
+        var target = harness.Find(ref request);
+        ClearColor(harness, target, 0x12345678);
+        var image = harness.Image(target);
+        var backing = image.Backing.Handle.Handle;
+        harness.Finish();
+        var device = _vulkan.DeviceInfo;
+        try
+        {
+            device.SimulateExhaustedMemoryType = type => (device.GetMemoryTypeFlags(type) & MemoryPropertyFlags.DeviceLocalBit) == 0;
+            harness.Worker.Run(() =>
+            {
+                harness.Images.ResetRecency([target], 100);
+                harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 100);
+            });
+        }
+        finally
+        {
+            device.SimulateExhaustedMemoryType = null;
+        }
+
+        Assert.Equal(0L, (long)typeof(GuestImageCache).GetField("_pendingBudgetBytes", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(harness.Images)!);
+        Assert.Equal(backing, image.Backing.Handle.Handle);
+        Assert.False(image.Backing.InSystemMemory);
+        Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // Near the budget a target the title stopped using makes room for what the frame reads: only the GPU has its contents,
     // so it moves to system memory, and its next use brings it back.
     [Fact]
@@ -204,6 +248,7 @@ public sealed partial class GuestImageCacheTests
         ClearColor(harness, idle, 0x12345678);
         ClearColor(harness, used, 0x9ABCDEF0);
         var image = harness.Image(idle);   // looking it up again would count as a use
+        if (!HasSystemMemoryFor(image)) return;
         harness.Finish();
         var worker = idleRequest;
         Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
@@ -254,6 +299,7 @@ public sealed partial class GuestImageCacheTests
         var target = harness.Find(ref request);
         ClearColor(harness, target, 0x12345678);
         var image = harness.Image(target);
+        if (!HasSystemMemoryFor(image)) return;
         harness.Finish();
         harness.Worker.Run(() =>
         {
