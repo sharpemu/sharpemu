@@ -5427,8 +5427,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Console.Error.WriteLine(
                 $"[GPU][INFO] Large guest buffer: request=0x{guestAddress:X}+0x{size:X} merged=0x{overlap.Begin:X}+0x{mergedSize:X} " +
                 $"stream={overlap.HasStreamLeap} mapping={(mappingKnown ? $"0x{mappingBegin:X}-0x{mappingEnd:X}" : "unknown")} arena={(arena is not null ? "yes" : arenaPossible ? "refused" : "unsupported")} " +
-                $"overlapping={string.Join(',', overlapping.Select(id => $"0x{_registry.GetBuffer(id).RangeBegin:X}+0x{_registry.GetBuffer(id).RangeSize:X}"))}" +
-                $"{Environment.NewLine}{Environment.StackTrace}");
+                $"overlapping={overlapping.Count}");
+            if (RenderTrace.Enabled || GuestGpuMemoryHook.Traces(overlap.Begin, mergedSize))
+            {
+                Console.Error.WriteLine(
+                    $"[GPU][TRACE] Large guest buffer overlaps={string.Join(',', overlapping.Select(id => $"0x{_registry.GetBuffer(id).RangeBegin:X}+0x{_registry.GetBuffer(id).RangeSize:X}"))}" +
+                    $"{Environment.NewLine}{Environment.StackTrace}");
+            }
         }
 
         if (arena is not null)
