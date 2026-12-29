@@ -537,7 +537,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
                     frontendOf: Agc.AgcExports.ShaderFrontendForDomain,
-                    prepared: Volatile.Read(ref _shaderPrewarmList)?.Prepared))
+                    prepared: Volatile.Read(ref _shaderPrewarmList)?.Prepared,
+                    deviceWords: Volatile.Read(ref _shaderPrewarmList)?.UsesDeviceWords(record.Hash, record.CodeSize, record.ContinuationAddressOffset) == true))
             {
                 if (error.Length != 0)
                 {

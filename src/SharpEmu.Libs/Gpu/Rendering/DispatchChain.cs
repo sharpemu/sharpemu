@@ -23,6 +23,8 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _unorderedStores = new();
     // Since the last barrier a dispatch may have stored anywhere.
     private bool _storedAnywhere;
+    // The one program behind all stores since the last barrier, null when there is none and 0 when they are of several.
+    private ulong? _storeProgram;
     private readonly List<GuestSpan> _recordArguments = new();
     private bool _sharesMemory;
     private bool _recordSharesMemory;
@@ -92,6 +94,7 @@ internal sealed class DispatchChain
             _unordered.Clear();
             _unorderedStores.Clear();
             _storedAnywhere = false;
+            _storeProgram = null;
         }
 
         Collect(record, in stage);
@@ -105,8 +108,11 @@ internal sealed class DispatchChain
             return keep;
         }
 
-        var countsOverStore = (_storedAnywhere && _recordAtomic.Count != 0) || Overlaps(_recordAtomic, _written) || Overlaps(_recordAtomic, _unorderedStores) ||
-            (_recordCountsAnywhere && (_storedAnywhere || _written.Count != 0 || _unorderedStores.Count != 0));
+        // A program that appends to its lists counts and stores in every dispatch. Where its addresses are unknown, its own stores
+        // are taken to clear no counter of the next one.
+        var ownStores = SameProgramWrites && _recordProgram != 0 && _storeProgram == _recordProgram;
+        var countsOverStore = Overlaps(_recordAtomic, _written) || Overlaps(_recordAtomic, _unorderedStores) || (!ownStores &&
+            ((_storedAnywhere && _recordAtomic.Count != 0) || (_recordCountsAnywhere && (_storedAnywhere || _written.Count != 0 || _unorderedStores.Count != 0))));
         var images = (_recordReadsImages && _wroteImages) || (_recordWritesImages && (_wroteImages || _readImages));
         if (_conservative || _recordConservative || _read.Count > MaxSpans || _written.Count > MaxSpans || _atomic.Count > MaxSpans)
         {
@@ -157,6 +163,7 @@ internal sealed class DispatchChain
             _unordered.Clear();
             _unorderedStores.Clear();
             _storedAnywhere = false;
+            _storeProgram = null;
         }
         else
         {
@@ -232,6 +239,9 @@ internal sealed class DispatchChain
             _oneProgram = false;
         }
 
+        if (_recordUnknownAccesses || _recordWritten.Count != 0)
+            _storeProgram = _storeProgram is null || _storeProgram == _recordProgram ? _recordProgram : 0;
+
         AddMerged(_read, _recordRead);
         AddMerged(_written, _recordWritten);
         AddMerged(_atomic, _recordAtomic);
@@ -251,6 +261,7 @@ internal sealed class DispatchChain
         _unordered.Clear();
         _unorderedStores.Clear();
         _storedAnywhere = false;
+        _storeProgram = null;
         EndSegment();
     }
 

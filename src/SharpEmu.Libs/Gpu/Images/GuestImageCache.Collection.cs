@@ -42,7 +42,7 @@ public sealed partial class GuestImageCache
              (_device.MemoryBudgetSupported && _device.LocalBudgetHeap != uint.MaxValue))
             && !ShouldScanImages(tick, endsFrame))
             return;
-        if (_totalUsedMemory < _collectionStartBytes)
+        if ((_hasRoom && _keepsWithRoom) || _totalUsedMemory < _collectionStartBytes)
         {
             return;
         }
@@ -259,12 +259,22 @@ public sealed partial class GuestImageCache
     }
 
     // Test seams: thresholds, the recency order and the private state the tests inspect.
-    internal void SetCollectionThresholds(ulong trigger, ulong pressure, ulong critical, ulong tick)
+    internal bool HasRoomForTest
+    {
+        get
+        {
+            var (budget, usage) = SelectBudget(_device.ReadLocalBudget(), _device.DxgiBudget?.Read() ?? default);
+            return HasRoom(budget, usage);
+        }
+    }
+
+    internal void SetCollectionThresholds(ulong trigger, ulong pressure, ulong critical, ulong tick, bool keepsWithRoom = false)
     {
         _collectionStartBytes = trigger;
         _memoryPressureBytes = pressure;
         _criticalMemoryBytes = critical;
         _collectionTick = tick;
+        _keepsWithRoom = keepsWithRoom;
     }
 
     internal void ResetRecency(ReadOnlySpan<ResourceSlotIdentifier> oldest, ulong tick)

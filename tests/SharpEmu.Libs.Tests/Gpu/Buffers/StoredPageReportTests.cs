@@ -6,6 +6,7 @@ using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -509,6 +510,32 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
 
         Assert.True(first && second);
         Assert.Equal(4u, BitConverter.ToUInt32(heap.Harness.ReadBacking(heap.Address + 0x3000, 4)));
+    }
+
+    // A compute program takes device words once its host keeps waiting. The words beside a program's stores cost the host a wait only until the program has run.
+    [Fact]
+    public void OnlyAReadThatWaitsForTheGpuCountsAsAWait()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var heap = new Heap(fixture.Vulkan);
+        var cache = heap.Harness.Cache;
+        cache.EagerReadbacksEnabled = false;
+        bool Waits(uint offset)
+        {
+            var before = ShaderProgramCache.GpuWaits;
+            Assert.True(cache.TrySynchronizeCpuRead(heap.Address + offset, 4, GuestMemoryProfile.ReadbackSource.ShaderResourceRead));
+            return ShaderProgramCache.GpuWaits != before;
+        }
+
+        heap.Dispatch(0x80_0000, 0x80_0000, 1);
+        heap.Pump(finish: true);
+        Assert.True(heap.IsCards(0x5000));
+        Assert.False(Waits(0x5000));
+        Assert.True(Waits(0x80_0000));
+
+        heap.Dispatch(0x80_0000, 0x80_0000, 2);
+        Assert.True(heap.IsCards(0x5000));
+        Assert.True(Waits(0x5000));
     }
 
     // Programs overlap in time over one range. The report of each names the pages it stored to, not those of a program in front of it.

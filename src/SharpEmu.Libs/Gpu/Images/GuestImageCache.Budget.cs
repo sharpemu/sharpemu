@@ -10,6 +10,8 @@ public sealed partial class GuestImageCache
     private long _nextBudgetSample;
     private bool _hasBudget;
     private bool _nearBudget;
+    private bool _hasRoom;
+    private bool _keepsWithRoom = true;
     private ulong _lastCollectionCreation;
     private long _pendingBudgetBytes;
     private List<ResourceSlotIdentifier>? _budgetCandidates;
@@ -36,6 +38,7 @@ public sealed partial class GuestImageCache
             _nextBudgetSample = now + 500;
             var (budget, usage) = SelectBudget(_device.ReadLocalBudget(), _device.DxgiBudget?.Read() ?? default);
             _hasBudget = budget != 0;
+            _hasRoom = HasRoom(budget, usage);
             var target = BudgetReclaimTarget(budget, usage, ref _nearBudget);
             var heap = _device.LocalBudgetHeap;
             // Without a shortage no more unused targets move out.
@@ -71,6 +74,10 @@ public sealed partial class GuestImageCache
         lastCreation = created;
         return scan;
     }
+
+    // Well below the budget an image that is out of use costs nothing. The title that turns back to it would have it made and
+    // uploaded again, with the same bytes.
+    internal static bool HasRoom(ulong budget, ulong usage) => usage + 3 * Math.Min(512 * MiB, budget / 16) < budget;
 
     internal static ulong BudgetReclaimTarget(ulong budget, ulong usage, ref bool near)
     {
