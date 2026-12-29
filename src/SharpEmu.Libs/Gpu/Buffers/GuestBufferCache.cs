@@ -3112,6 +3112,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
         ProcessPendingFaultBuffer();
+        ReleaseUnusedArenas();
         if (_device.Residency is { } residency && residency.Frame - _residencyTouchFrame >= ResidencyTouchFrames)
         {
             _residencyTouchFrame = residency.Frame;
@@ -5286,6 +5287,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         Console.Error.WriteLine(
             $"[GPU][INFO] Sparse arena for the mapping 0x{span.Begin:X}-0x{span.End:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
         return created;
+    }
+
+    // Gives back the arenas no buffer is left in. A collection looks for them, since a readback of another thread can hold the last buffer for
+    // longer than its retirement takes.
+    private void ReleaseUnusedArenas()
+    {
+        foreach (var (begin, arena) in _arenas)
+        {
+            if (!arena.IsUnused) continue;
+            _arenas.Remove(begin);
+            arena.Release();
+        }
     }
 
     private const ulong LargeBufferTraceSize = 1UL << 30;

@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // range needs them, and the Vulkan handle and device address never change.
 // Blocks no Cover has reached stay bound to one shared zeroed block, so a stray read of them returns zeros: a driver can
 // report strict non-resident reads and still fault on them (see SparseAddressTable).
-// Bound memory is never given back before the arena is disposed.
+// Bound memory is never given back before the arena is, which the cache lets go once no buffer lives in it.
 internal sealed unsafe class SparseGuestArena
 {
     // Memory is bound, and the zero block is shared, in units of this size at least.
@@ -323,6 +323,10 @@ internal sealed unsafe class SparseGuestArena
 
     // A buffer that lives in the arena holds one reference; the cache holds the first.
     internal void Retain() => Interlocked.Increment(ref _references);
+
+    // Only the cache still holds the arena: every buffer in it has retired, and the GPU work that used them has ended. One that never had a
+    // buffer does not count: it has no memory but the zero block, and the next binding would only make it again.
+    internal bool IsUnused => BoundSize != 0 && Volatile.Read(ref _references) == 1;
 
     // The last reference destroys the buffer and gives the memory back.
     internal void Release()

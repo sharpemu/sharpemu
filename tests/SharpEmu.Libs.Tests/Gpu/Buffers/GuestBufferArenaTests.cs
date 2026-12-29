@@ -182,6 +182,47 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A game that streams large buffers through one mapping after another would otherwise keep the memory of them all.
+    [Fact]
+    public void AnArenaGivesItsMemoryBackBehindItsLastRange()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        cache.ArenaBufferSize = Large;
+        var address = harness.MapBacked(Region, ReadWrite);
+        var pattern = Pattern(Region);
+        harness.Write(address, pattern);
+        var bound = SparseGuestArena.BoundBytes;
+        cache.SetCollectionThresholds(1, ulong.MaxValue);
+        void Collect(int ticks) => harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < ticks; tick++)
+            {
+                cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+        });
+
+        var first = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
+        Assert.True(first.IsArenaBacked);
+        Assert.Equal(bound + (long)Large, SparseGuestArena.BoundBytes);
+
+        // A copy of another queue still reads the range when it retires.
+        first.RetainForeignRead();
+        Collect(170);
+        Assert.False(cache.IsRegionRegistered(address, 0x1000));
+        Assert.Equal(bound + (long)Large, SparseGuestArena.BoundBytes);
+        first.ReleaseForeignRead();
+        Collect(1);
+        Assert.Equal(bound, SparseGuestArena.BoundBytes);
+
+        var again = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
+        Assert.True(again.IsArenaBacked);
+        Assert.Equal(pattern[..4096], harness.ReadBack(again, again.Offset(address), 4096));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void LargeRangesAcrossNeighbouringMappingsShareOneArena()
     {
