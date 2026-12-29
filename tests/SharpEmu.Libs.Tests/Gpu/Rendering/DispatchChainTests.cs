@@ -343,6 +343,28 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(barriers, HazardBarriers);
     }
 
+    // A cull that appends to its lists through addresses, once per batch: each dispatch counts and stores.
+    [Theory]
+    [InlineData(false, false, 1)]
+    [InlineData(true, false, 2)]
+    [InlineData(false, true, 2)]
+    public void AProgramThatCountsAndStoresAnywhereIsNotOrderedAgainstItself(bool otherStoreBetween, bool wait, int barriers)
+    {
+        DispatchChain.SameProgramWrites = true;
+        var append = Stage(new ShaderProgramInfo
+        {
+            Hash = 0x77, Stage = ShaderStageKind.Compute, Buffers = [Read], UsesDeviceAddresses = true, WritesDeviceAddresses = true, CountsThroughDeviceAddresses = true,
+        }, [BufferDescriptor(BufferB, 4, 16)]);
+        DispatchStage(1, append);
+        DispatchStage(2, append);
+        if (otherStoreBetween) DispatchStage(3, OtherProgram(Written, BufferDescriptor(BufferA, 4, 16)));
+        if (wait) _executor.NoteGuestSync();
+        DispatchStage(4, append);
+        DispatchStage(5, append);
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
     [Fact]
     public void ALongSameProgramRunOverOneSpanKeepsOneBarrierAndShortLists()
     {
