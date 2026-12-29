@@ -20,7 +20,7 @@ public static class GcnStorageImageLowering
     private const int DescriptorScalars = 8;
     private const int ExpandedScalars = 28;
     private static readonly uint[] PairScalars = [20, 22, 26];
-    private static readonly uint[] SingleScalars = [8, 9, 10, 11, 12, 13, 16, 17, 19, 24, 25];
+    private static readonly uint[] SingleScalars = [8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 24, 25];
     private static readonly ConcurrentDictionary<uint, byte> UnsupportedImageLoads = new();
 
     public static uint[] NormalizeProjection(ReadOnlySpan<uint> words)
@@ -32,9 +32,13 @@ public static class GcnStorageImageLowering
         var number = (layout >> 6) & 15;
         if (tile is NativeTile or NativeDisplayTile)
             return EmptyProjection();
-        if (tile == 0 && format == 4 && number == 7 && (layout & (1u << 26)) == 0 &&
-            GcnImageDescriptor.IsGpuDepthAddress(words[0] | ((ulong)(words[1] & 0xFF) << 32)))
-            return EmptyProjection();
+        if (tile == 0 && (layout & (1u << 26)) == 0)
+        {
+            var address = words[0] | ((ulong)(words[1] & 0xFF) << 32);
+            if (format == 4 && number == 7 && GcnImageDescriptor.IsGpuDepthAddress(address) ||
+                format == 1 && number == 4 && GcnImageDescriptor.IsGpuStencilAddress(address))
+                return EmptyProjection();
+        }
         if (type is not (8 or 9 or 10 or 11 or 12 or 13) || tile is not (8 or 13 or 19 or 31) ||
             format is < 1 or > 14 or 13 || (tile == 19 && type != 10) || (layout & (1u << 27)) != 0)
             return UnsupportedProjection(layout, type, tile, format, number);
@@ -69,12 +73,14 @@ public static class GcnStorageImageLowering
     public static bool TryLower(Gen5ShaderProgram original, out Gen5ShaderProgram program, out string error,
         bool sampledLoads = false)
     {
-        if (sampledLoads)
+        // Explicit LOD is per lane. A single buffer projection cannot represent the whole mip chain.
+        if (sampledLoads || original.Instructions.Any(static instruction => instruction.Opcode == "ImageLoadMip"))
         {
             original = original with
             {
                 Instructions = original.Instructions.Select(instruction =>
-                    instruction.Control is GcnStorageImageControl image && instruction.Opcode is "ImageLoad" or "ImageLoadMip"
+                    instruction.Control is GcnStorageImageControl image &&
+                    (instruction.Opcode == "ImageLoadMip" || sampledLoads && instruction.Opcode == "ImageLoad")
                         ? instruction with
                         {
                             Control = new Gen5ImageControl(image.Dmask, image.Address, [], image.Data,
@@ -109,7 +115,7 @@ public static class GcnStorageImageLowering
                 if (instruction.Control is GcnStorageImageControl image)
                 {
                     var components = (uint)BitOperations.PopCount(image.Dmask);
-                    if (image.Resource > 120 || image.Address > (instruction.Opcode == "ImageLoadMip" ? 252u : 253u) ||
+                    if (image.Resource > 120 || image.Address > 253u ||
                         components == 0 || image.Data + components > 256 ||
                         instruction.Opcode == "ImageStore" && image.Dmask is not (1 or 3 or 7 or 15))
                     {
@@ -336,8 +342,22 @@ public static class GcnStorageImageLowering
         Select(16, C(16), S(16)); // bytes per texel, not bytes per channel
         S2("SMulI32", 2, S(2), S(16));
         S2("SBfeU32", 17, T(3), C(12 | (4u << 16)));
+        ScalarEq(S(9), C(8));
+        Select(18, C(1), C(0));
+        ScalarEq(S(8), C(9));
+        Select(18, S(18), C(0));
+        ScalarEq(S(17), C(0));
+        Select(18, C(0), S(18));
+        S2("SBfeU32", 13, T(3), C(16 | (4u << 16)));
+        add(Op(Gen5ShaderEncoding.Sopc, "SCmpLeU32", [S(17), S(13)], []));
+        Select(18, S(18), C(0));
         ScalarEq(S(9), C(13));
+        Select(19, C(1), S(18));
+        ScalarEq(S(19), C(1));
         Select(17, S(17), C(0));
+        add(Op(Gen5ShaderEncoding.Sop1, "SFF1I32B32", [S(16)], [S(19)]));
+        S2("SLshrB32", 3, C(64), S(19));
+        S2("SMaxU32", 3, S(3), C(8)); // linear row alignment, in texels
         Move(25, C(0));
         Move(26, S(10));
         Move(27, S(4));
@@ -349,13 +369,35 @@ public static class GcnStorageImageLowering
             S2("SMaxU32", 12, S(12), C(1));
             RoundPow2(11);
             RoundPow2(12);
-            S2("SAddU32", 11, S(11), C(7));
-            S2("SAndB32", 11, S(11), C(0xFFFFFFF8));
-            S2("SAddU32", 12, S(12), C(7));
-            S2("SAndB32", 12, S(12), C(0xFFFFFFF8));
+            // The linear pitch also aligns the entire slice. Each factor of two in its height
+            // supplies one of the alignment bits, down to the minimum row alignment.
+            add(Op(Gen5ShaderEncoding.Sop1, "SFF1I32B32", [S(16)], [S(13)]));
+            S2("SLshrB32", 13, C(256), S(13));
+            S2("SMaxU32", 13, S(13), C(64));
+            add(Op(Gen5ShaderEncoding.Sop1, "SFF1I32B32", [S(12)], [S(19)]));
+            S2("SLshrB32", 13, S(13), S(19));
+            S2("SMaxU32", 13, S(13), S(3));
+            ScalarEq(S(18), C(1));
+            Select(13, S(13), C(8));
+            S2("SSubU32", 13, S(13), C(1));
+            S2("SAddU32", 11, S(11), S(13));
+            add(Op(Gen5ShaderEncoding.Sop1, "SNotB32", [S(13)], [S(13)]));
+            S2("SAndB32", 11, S(11), S(13));
+            if (level == 0)
+            {
+                ScalarEq(S(18), C(1));
+                Select(11, S(4), S(11));
+            }
+            ScalarEq(S(18), C(1));
+            Select(13, C(0), C(7));
+            S2("SAddU32", 12, S(12), S(13));
+            add(Op(Gen5ShaderEncoding.Sop1, "SNotB32", [S(13)], [S(13)]));
+            S2("SAndB32", 12, S(12), S(13));
             for (var step = 0; step < 3; step++)
             {
-                S2("SAddU32", 19, S(11), C(8));
+                ScalarEq(S(18), C(1));
+                Select(19, C(0), C(8));
+                S2("SAddU32", 19, S(11), S(19));
                 S2("SMulI32", 13, S(11), S(12));
                 S2("SMulI32", 13, S(13), S(16));
                 S2("SAndB32", 13, S(13), C(255));
@@ -373,6 +415,8 @@ public static class GcnStorageImageLowering
             S2("SAddU32", 25, S(25), S(13));
         }
         ScalarEq(S(9), C(13));
+        Select(19, C(1), S(18));
+        ScalarEq(S(19), C(1));
         Select(4, S(27), S(4));
         Select(10, S(26), S(10));
         S2("SLshrB32", 7, S(7), S(17));
@@ -381,7 +425,7 @@ public static class GcnStorageImageLowering
         S2("SMaxU32", 5, S(5), C(1));
         S2("SMulI32", 13, S(10), S(16));
         S2("SMulI32", 13, S(13), S(6));
-        ScalarEq(S(9), C(13));
+        ScalarEq(S(19), C(1));
         Select(2, S(13), S(2));
         S2("SAddU32", 0, S(0), S(25));
         S2("SAddcU32", 1, S(1), C(0));
@@ -396,6 +440,14 @@ public static class GcnStorageImageLowering
         if (original.Opcode == "ImageStore")
             S2("SOrB32", 3, S(3), C(1u << 26));
         S2("SAndB32", 11, T(3), C(0x000FF000));
+        // A base-level access uses the descriptor's linear pitch even when its view includes more levels.
+        S2("SAndB32", 13, T(3), C(0x0000F000));
+        ScalarEq(S(9), C(8));
+        Select(11, S(13), S(11));
+        ScalarEq(S(9), C(31));
+        Select(11, S(13), S(11));
+        ScalarEq(S(18), C(1));
+        Select(11, C(0), S(11));
         ScalarEq(S(9), C(13));
         Select(11, C(0), S(11));
         S2("SAndB32", 12, T(3), C(1u << 27));
@@ -422,10 +474,8 @@ public static class GcnStorageImageLowering
         Mov(0, Gen5Operand.Vector(image.Address));
         Mov(1, Gen5Operand.Vector(image.Address + 1));
         // Loads may overwrite their own address tuple before the native-image fallback.
-        if (image.Array || original.Opcode == "ImageLoadMip")
+        if (image.Array)
             Mov(14, Gen5Operand.Vector(image.Address + 2));
-        if (image.Array && original.Opcode == "ImageLoadMip")
-            Mov(15, Gen5Operand.Vector(image.Address + 3));
         ScalarEq(S(8), C(8));
         Select(11, C(0), C(uint.MaxValue));
         ScalarEq(S(8), C(12));
@@ -444,19 +494,7 @@ public static class GcnStorageImageLowering
         V2("VCndmaskB32", 2, V(2), Gen5Operand.Vector(image.Address + 2));
         Compare("VCmpEqU32", C(11), V(3));
         V2("VCndmaskB32", 2, V(2), Gen5Operand.Vector(image.Address + 2));
-        if (original.Opcode == "ImageLoadMip")
-        {
-            // shortcut: only single-mip image layouts are supported; a nonzero LOD reads no texels.
-            Mov(9, Gen5Operand.Vector(image.Address + 3));
-            Mov(8, S(8));
-            Compare("VCmpEqU32", C(8), V(8));
-            V2("VCndmaskB32", 9, V(9), Gen5Operand.Vector(image.Address + 1));
-            Compare("VCmpEqU32", C(9), V(8));
-            V2("VCndmaskB32", 9, V(9), Gen5Operand.Vector(image.Address + 2));
-            Compare("VCmpEqU32", C(12), V(8));
-            V2("VCndmaskB32", 9, V(9), Gen5Operand.Vector(image.Address + 2));
-        }
-        var load = original.Opcode is "ImageLoad" or "ImageLoadMip";
+        var load = original.Opcode == "ImageLoad";
         var packed = image.Dmask is 1 or 3 or 7 or 15;
         if (load)
         {
@@ -464,8 +502,6 @@ public static class GcnStorageImageLowering
             for (var component = 0u; component < components; component++)
                 add(Op(Gen5ShaderEncoding.Vop1, "VMovB32", [C(0)], [Gen5Operand.Vector(image.Data + component)]));
         }
-        if (original.Opcode == "ImageLoadMip")
-            Compare("VCmpxEqU32", C(0), V(9));
         Compare("VCmpxGtU32", S(7), V(0));
         Compare("VCmpxGtU32", S(5), V(1));
         Compare("VCmpxGtU32", S(13), V(2));
@@ -561,8 +597,7 @@ public static class GcnStorageImageLowering
         CompareNativeTile();
         add(Op(Gen5ShaderEncoding.Sop2, "SCselectB64", [S(26), C(0)], [Gen5Operand.Scalar(106)]));
         add(Op(Gen5ShaderEncoding.Sop1, "SMovB64", [Gen5Operand.Scalar(106)], [Gen5Operand.Scalar(126)]));
-        var coordinates = Enumerable.Range(0,
-                (image.Array ? 3 : 2) + (original.Opcode == "ImageLoadMip" ? 1 : 0))
+        var coordinates = Enumerable.Range(0, image.Array ? 3 : 2)
             .Select(index => vector + (uint)(index < 2 ? index : index + 12)).ToArray();
         add(original with
         {
