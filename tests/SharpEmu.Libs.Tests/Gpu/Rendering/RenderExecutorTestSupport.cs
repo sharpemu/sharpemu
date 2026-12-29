@@ -600,7 +600,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         return MetadataHost?.IsMetadata(address) ?? MetadataAddresses.Contains(address);
     }
 
-    public bool CoversMetadata(ulong address, ulong size) => MetadataHost?.CoversMetadata(address, size) ?? IsMetadata(address);
+    public bool IsWholeMetadata(ulong address, ulong size) => MetadataHost?.IsWholeMetadata(address, size) ?? IsMetadata(address);
 
     public readonly List<(uint? Word, ulong Size)> MetadataClearWords = [];
 

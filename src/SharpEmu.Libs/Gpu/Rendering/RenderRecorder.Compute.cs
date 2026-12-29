@@ -445,7 +445,7 @@ internal sealed partial class RenderRecorder
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
         if (record.MetadataClear is { } probes &&
-            TryClearMetadata(record, probes, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record, probes, program))
         {
             return true;
         }
@@ -545,8 +545,9 @@ internal sealed partial class RenderRecorder
         return (null, 0);
     }
 
-    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, bool readsOnlyGuardStores)
+    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, ShaderProgramInfo program)
     {
+        var readsOnlyGuardStores = program.Frontend is not null && program.StoresUniformValues;
         foreach (var probe in probes)
         {
             if (_host.IsMetadata(probe.Address) && (!probe.Written || (probe.Read && !readsOnlyGuardStores)))
@@ -560,11 +561,14 @@ internal sealed partial class RenderRecorder
             return false;
         }
 
-        // Every buffer it writes has to be a whole metadata surface: a store anywhere else is not a clear, and neither
-        // is a small buffer that only starts where a surface's metadata was registered.
+        // Every buffer it writes has to be metadata: a store anywhere else is not a clear. A clear stores one value, over a
+        // buffer of any size. Other values in a smaller or a larger buffer are the guest's own, where the metadata of an older
+        // surface lay.
         foreach (var probe in probes)
         {
-            if (probe.Written && !_host.CoversMetadata(probe.Address, probe.Size))
+            if (!probe.Written) continue;
+            var storesOneValue = program.StoresUniformValues || FillAt(record, probe.Address).Word is not null;
+            if (!(storesOneValue ? _host.IsMetadata(probe.Address) : _host.IsWholeMetadata(probe.Address, probe.Size)))
             {
                 return false;
             }

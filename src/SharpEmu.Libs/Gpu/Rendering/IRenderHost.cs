@@ -430,9 +430,9 @@ public interface IRenderHost
 
     bool IsMetadata(ulong address);
 
-    // Whether a buffer binding of this size at the address spans the whole metadata surface registered there, as a
-    // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.
-    bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
+    // Whether a buffer binding of this size at the address is the metadata surface registered there, no less and no more. A buffer
+    // that merely starts where a surface's metadata once lived is not.
+    bool IsWholeMetadata(ulong address, ulong size);
 
     // The word and the size are those of the fill, when they are known. False when the fill is no clear, and has to be made.
     bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);

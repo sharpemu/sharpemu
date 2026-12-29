@@ -805,10 +805,16 @@ public sealed partial class GuestImageCache
         return !MetadataUnchangedSince(generation, address) && OnlyClearsSince(generation, address) && !AnyCoveredSliceClear(address, in view);
     }
 
-    public bool IsMetadata(ulong address)
+    public bool IsMetadata(ulong address) => IsMetadata(address, null);
+
+    // Whether a buffer of this size at the address is the metadata that is registered there, no less and no more.
+    public bool IsWholeMetadata(ulong address, ulong size) => IsMetadata(address, size);
+
+    private bool IsMetadata(ulong address, ulong? size)
     {
         using var held = _lock.Read();
-        return _surfaceMetadata.TryGetValue(address, out var found) && !found.Invalidated && found.Kind != SurfaceMetadataKind.PendingDcc;
+        return _surfaceMetadata.TryGetValue(address, out var found) && !found.Invalidated && found.Kind != SurfaceMetadataKind.PendingDcc &&
+            (size is not { } whole || whole == found.RangeSize);
     }
 
     // DCC tracks its own slice count. HTile tracks any slice (SurfaceMetadata keeps the slices past 31 apart): a depth
