@@ -72,7 +72,13 @@ public sealed partial class GuestImageCache
         else if (begin <= from && end < to) guard.Begin = to = end;
         else guard.Begin = guard.End = 0;
         if (from < to) _pages.RemoveWatch(from, to - from, blockReads: true);
-        if (!guard.Closed) _closedReads = Array.FindAll(_closedReads, closed => closed != guard);
+        if (!guard.Closed)
+        {
+            // Nobody waits any more for a write so far, also when the pages close for a later one before the waiting thread has run on.
+            guard.Landed = guard.Written;
+            _closedReads = Array.FindAll(_closedReads, closed => closed != guard);
+        }
+
         Monitor.PulseAll(_readGuardGate);
     }
 

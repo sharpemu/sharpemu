@@ -627,6 +627,42 @@ public sealed partial class GuestImageCacheTests
         return page;
     }
 
+    // The image cannot be read back, so its pages open without a landing, and the GPU thread closes them for its next write before the guest thread that
+    // asked has run on. That thread does not wait for a landing of the write before.
+    [Fact]
+    public void LinearReadback_AReadOfAWriteThatNeverLandsIsNotLeftWaiting()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        var image = harness.Acquire(ref request);
+        for (var round = 1u; round <= 50; round++)
+        {
+            harness.Worker.Run(() => Write(round));
+            harness.Image(image).MarkRawWriteAfterGpuWrite();
+            var (busy, go) = (new ManualResetEventSlim(), new ManualResetEventSlim());
+            harness.Worker.Post(() =>
+            {
+                busy.Set();
+                go.Wait();
+            });
+            busy.Wait();
+            var read = Task.Run(() => harness.ReadFault(address));
+            var asked = SpinWait.SpinUntil(() => harness.Worker.Relay.HasPendingCommands, TimeSpan.FromSeconds(10));
+            harness.Worker.Post(() => Write(round + 100));
+            go.Set();
+            Assert.True(asked);
+            Assert.True(read.Wait(TimeSpan.FromSeconds(10)), $"The read of round {round} still waits.");
+            Assert.True(read.Result);
+        }
+
+        harness.Shutdown();
+
+        void Write(uint value) => harness.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, value);
+    }
+
     // The pages of an image that is gone are open again, also under a buffer that blocks the reads of the same page.
     [Fact]
     public void LinearReadback_AnUnmappedImageLeavesNoReadWatch()
