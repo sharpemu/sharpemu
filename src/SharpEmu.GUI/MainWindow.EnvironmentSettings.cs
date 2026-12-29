@@ -21,6 +21,8 @@ public partial class MainWindow
     private readonly List<EnvironmentSettingControl> _gameEnvironmentSettings = new();
     private DispatcherTimer? _clearShaderCacheTimer;
     private Action? _pendingEnvironmentSliderSave;
+    private EnvironmentSettingControl? _audioBackendSettingControl;
+    private EnvironmentSettingControl? _audioDeviceSettingControl;
 
     /// <summary>One emulator switch and the control that edits it.</summary>
     private sealed class EnvironmentSettingControl(
@@ -158,11 +160,11 @@ public partial class MainWindow
             _gameEnvironmentSettingRows.Add((perGame, gameControl));
         }
 
-        var backend = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioBackend");
-        var device = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioDevice");
-        if (backend is not null && device is not null)
+        _audioBackendSettingControl = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioBackend");
+        _audioDeviceSettingControl = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioDevice");
+        if (_audioBackendSettingControl is not null && _audioDeviceSettingControl is not null)
         {
-            HookAudioDeviceChoices(backend, device);
+            HookAudioDeviceChoices(_audioBackendSettingControl, _audioDeviceSettingControl);
         }
 
         OpenShaderCacheButton.Click += (_, _) => OpenFolder(EmulatorShaderCacheRoot());
@@ -424,15 +426,13 @@ public partial class MainWindow
 
     private void SyncAudioDeviceChoicesWithBackend(IEnumerable<string> entries)
     {
-        var backend = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioBackend");
-        var device = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioDevice");
-        if (backend is null || device is null)
+        if (_audioBackendSettingControl is null || _audioDeviceSettingControl is null)
         {
             return;
         }
 
-        var selectedBackend = EnvironmentSettings.GetChoice(entries, backend.Setting);
-        RefreshAudioDeviceChoices(device, selectedBackend);
+        var selectedBackend = EnvironmentSettings.GetChoice(entries, _audioBackendSettingControl.Setting);
+        RefreshAudioDeviceChoices(_audioDeviceSettingControl, selectedBackend);
     }
 
     private void StoreGameEnvironmentSettings(List<string> entries)
