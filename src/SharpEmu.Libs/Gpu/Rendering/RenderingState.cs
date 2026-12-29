@@ -25,6 +25,7 @@ public readonly record struct RenderingAttachment(
 
     // The real image behind this attachment while a mixed-sample scope renders through a temporary (SubstitutedColorSamples).
     internal CachedImage? Backing { get; init; }
+    internal bool Substituted { get; init; }
 
     // The mip level and layers of the real image the attachment views.
     internal SubresourceRange BackingRange { get; init; }
@@ -33,7 +34,7 @@ public readonly record struct RenderingAttachment(
     // and boxes both views, which a draw pays for every attachment it re-checks.
     public bool Equals(RenderingAttachment other) =>
         View.Handle == other.View.Handle && ReferenceEquals(Packed, other.Packed) &&
-        Format == other.Format &&
+        Format == other.Format && Substituted == other.Substituted &&
         ClearWord0 == other.ClearWord0 &&
         ClearWord1 == other.ClearWord1 &&
         ClearWord2 == other.ClearWord2 &&
@@ -46,7 +47,7 @@ public readonly record struct RenderingAttachment(
 
     public override int GetHashCode() => HashCode.Combine(
         View.Handle,
-        HashCode.Combine(Format, ClearWord0, ClearWord1, ClearWord2, ClearWord3),
+        HashCode.Combine(Format, Substituted, ClearWord0, ClearWord1, ClearWord2, ClearWord3),
         HashCode.Combine(IsClear, HasDepth, DepthClear, HasStencil, StencilClear));
 }
 
@@ -70,8 +71,7 @@ public struct RenderingState : IEquatable<RenderingState>
     public uint Samples;
     // Sample count of the color attachments when it is below the depth attachment's; 0 when they match.
     public uint ColorSamples;
-    // Sample count of the color attachments when the device cannot mix it with the depth attachment's: the host draws the scope
-    // through temporaries of the depth sample count and resolves them back (MixedSampleColorResolver); 0 otherwise.
+    // Original sample count of attachments drawn through temporaries at the raster sample count, or 0.
     public uint SubstitutedColorSamples;
 
     public readonly Format DepthFormat => DepthStencilAttachment.HasDepth ? DepthStencilAttachment.Format : Format.Undefined;

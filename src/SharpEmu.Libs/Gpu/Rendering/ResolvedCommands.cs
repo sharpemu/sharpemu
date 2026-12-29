@@ -28,6 +28,20 @@ internal struct DrawState
     public TargetLayoutStamp Targets;
     public ColorTargetStates Colors;
     public uint ColorCount;
+    public readonly (uint Min, uint Max) ColorSampleRange()
+    {
+        if (ColorCount == 0) return (0, 0);
+        var min = Colors[0].Resolution.Samples;
+        var max = min;
+        for (var i = 1; i < ColorCount; i++)
+        {
+            var samples = Colors[i].Resolution.Samples;
+            min = Math.Min(min, samples);
+            max = Math.Max(max, samples);
+        }
+        return (min, max);
+    }
+
     public DepthAttachmentState Depth;
     public bool DepthResolved;
     public bool WritesStencil;

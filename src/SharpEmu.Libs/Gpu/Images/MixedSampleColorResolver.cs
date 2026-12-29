@@ -18,9 +18,8 @@ internal readonly record struct MixedSampleTarget(
     bool Clear,
     ClearColorValue ClearValue);
 
-// Draws that pair one-sample color attachments with a multisample depth attachment, on a device without
-// VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples. Each color attachment is replaced for the scope by a
-// host-only temporary of the depth sample count:
+// When color attachments differ in sample count or the device cannot mix color and depth counts,
+// each one-sample color attachment uses a host-only temporary at the raster sample count.
 //
 //   Begin   the real attachment's content is broadcast into every sample of its temporary (a pending clear is applied to the
 //           real image first), then the scope renders into the temporaries at the depth sample count.
@@ -99,9 +98,8 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         catch { Dispose(); throw; }
     }
 
-    // A draw is substituted when the device cannot mix the counts and the colors hold fewer samples than the depth.
-    internal static bool NeedsSubstitution(bool supportsMixedAttachmentSamples, uint colorSamples, uint depthSamples) =>
-        !supportsMixedAttachmentSamples && colorSamples != 0 && colorSamples < depthSamples;
+    internal static bool NeedsSubstitution(bool supportsMixedAttachmentSamples, uint colorSamples, uint rasterSamples) =>
+        !supportsMixedAttachmentSamples && colorSamples != 0 && colorSamples < rasterSamples;
 
     // Whether a scope can resolve back: the scope may span only these sample counts and color texel sizes.
     internal static bool IsSupportedSampleCount(uint depthSamples) => depthSamples >= 2 && depthSamples <= MaxSamples &&
@@ -121,7 +119,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
     {
         var real = target.Real;
         if (!storageMultisampleSupported) return "the device cannot store to multisample images (shaderStorageImageMultisample)";
-        if (!IsSupportedSampleCount(samples)) return $"depth samples={samples} is not a power of two from 2 to {MaxSamples}";
+        if (!IsSupportedSampleCount(samples)) return $"raster samples={samples} is not a power of two from 2 to {MaxSamples}";
         if (TexelBytes(target.AttachmentFormat) == 0) return $"format {(int)target.AttachmentFormat} has no integer storage class";
         if (!real.Backing.Exists || real.Backing.ImageType != ImageType.Type2D) return "the color target is not a 2D image";
         if (real.Backing.Samples != 1) return $"the color target has {real.Backing.Samples} samples";
@@ -154,8 +152,8 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
             if (Unsupported(in target, samples, _device.StorageImageMultisampleSupported) is { } reason)
             {
                 throw SubmissionScheduler.Fatal(
-                    $"Mixed color and depth sample counts cannot be drawn through temporaries: target={index} " +
-                    $"address=0x{target.Real.Description.Data.Address:X16} colorSamples=1 depthSamples={samples}: {reason}.");
+                    $"Mixed sample counts cannot be drawn through temporaries: target={index} " +
+                    $"address=0x{target.Real.Description.Data.Address:X16} colorSamples=1 rasterSamples={samples}: {reason}.");
             }
 
             var texelBytes = TexelBytes(target.AttachmentFormat);

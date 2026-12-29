@@ -645,14 +645,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         Environment.GetEnvironmentVariable("SHARPEMU_TRACE_MULTISAMPLE_DRAWS") == "1";
     private static int _mixedSampleFallbackLogged;
 
-    private static void NoteMixedSampleFallback(uint colorSamples, uint depthSamples)
+    private static void NoteMixedSampleFallback(uint colorSamples, uint rasterSamples)
     {
         if (Interlocked.Exchange(ref _mixedSampleFallbackLogged, 1) == 0)
         {
             Console.Error.WriteLine(
-                "[GPU][INFO] Mixed color and depth sample counts without VK_NV_framebuffer_mixed_samples or VK_AMD_mixed_attachment_samples: " +
-                $"such draws use the temporary-multisample fallback (color={colorSamples} depth={depthSamples}): the color attachments are " +
-                "drawn through host temporaries of the depth sample count and resolved back when the rendering scope ends.");
+                $"[GPU][INFO] Mixed sample counts (color={colorSamples} raster={rasterSamples}): lower-sample color targets " +
+                "use temporary images and resolve back when the rendering scope ends.");
         }
     }
     private static readonly HashSet<string> _multisampleDrawsLogged = new();
@@ -1681,14 +1680,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             Layers = uint.MaxValue,
             ColorAttachmentCount = state.ColorCount,
         };
-        var attachmentSamples = 0u;
-        var substitute = state.ColorCount != 0 && state.Depth.HasTarget &&
-            MixedSampleColorResolver.NeedsSubstitution(_host.SupportsMixedAttachmentSamples, state.Colors[0].Resolution.Samples,
-                state.Depth.Target.Target.Samples);
-        if (substitute)
+        var (minColor, maxColor) = state.ColorSampleRange();
+        var attachmentSamples = state.Depth.HasTarget ? state.Depth.Target.Target.Samples : maxColor;
+        if (maxColor > attachmentSamples)
+            throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={maxColor} depth={attachmentSamples}.");
+        // The extension path describes one common color count. For heterogeneous MRTs
+        // promote only the single-sample attachments, keeping the others in place.
+        if (minColor != 0 && minColor < attachmentSamples)
         {
-            _host.PrepareMixedSampleFallback();
-            NoteMixedSampleFallback(state.Colors[0].Resolution.Samples, state.Depth.Target.Target.Samples);
+            var canMix = minColor == maxColor && _host.SupportsMixedAttachmentSamples;
+            if (MixedSampleColorResolver.NeedsSubstitution(canMix, minColor, attachmentSamples))
+            {
+                _host.PrepareMixedSampleFallback();
+                rendering.SubstitutedColorSamples = minColor;
+                NoteMixedSampleFallback(minColor, attachmentSamples);
+            }
+            else
+                rendering.ColorSamples = minColor;
         }
 
         for (var i = 0; i < state.ColorCount; i++)
@@ -1708,21 +1716,11 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 throw _host.Fatal($"The color attachment does not match its target: slot={target.Slot} imageSamples={acquired.Samples} targetSamples={samples} view=0x{acquired.View.Handle:X}.");
             }
 
-            if (attachmentSamples == 0)
+            var substitute = rendering.SubstitutedColorSamples != 0 && samples < attachmentSamples;
+            if (substitute && (samples != 1 || acquired.Packed is not null))
             {
-                attachmentSamples = samples;
-            }
-            else if (attachmentSamples != samples)
-            {
-                throw _host.Fatal($"Mixed color attachment sample counts are not supported: first={attachmentSamples} next={samples} " +
-                    $"firstSlot={state.Colors[0].Slot} firstAddress=0x{state.Colors[0].Resolution.BaseAddress:X16} " +
-                    $"nextSlot={target.Slot} nextAddress=0x{target.Resolution.BaseAddress:X16}.");
-            }
-
-            if (substitute && acquired.Packed is not null)
-            {
-                throw _host.Fatal($"A packed color target cannot be drawn through a multisample temporary: slot={target.Slot} " +
-                    $"address=0x{target.Resolution.BaseAddress:X16} colorSamples={samples} depthSamples={state.Depth.Target.Target.Samples}.");
+                throw _host.Fatal($"Only plain single-sample color targets can use a multisample temporary: slot={target.Slot} " +
+                    $"address=0x{target.Resolution.BaseAddress:X16} colorSamples={samples} rasterSamples={attachmentSamples}.");
             }
 
             var view = target.Resolution.Request.View;
@@ -1745,6 +1743,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 StencilClear: false) {
                     Packed = acquired.Packed,
                     Backing = substitute ? acquired.Backing : null,
+                    Substituted = substitute,
                     BackingRange = new SubresourceRange(view.BaseLevel, 1, view.BaseLayer, view.LayerCount),
                 };
         }
@@ -1770,31 +1769,6 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             if (acquired.View.Handle == 0 || acquired.Samples != target.Samples)
             {
                 throw _host.Fatal($"The depth attachment does not match its target: imageSamples={acquired.Samples} targetSamples={target.Samples} view=0x{acquired.View.Handle:X}.");
-            }
-
-            if (attachmentSamples == 0)
-            {
-                attachmentSamples = target.Samples;
-            }
-            else if (attachmentSamples != target.Samples)
-            {
-                // Rasterization runs at the depth sample count. The color attachments keep theirs with the mixed-samples
-                // extensions; without them the host draws through temporaries of the depth sample count and resolves back.
-                if (attachmentSamples > target.Samples)
-                {
-                    throw _host.Fatal($"Mixed color and depth sample counts are not supported: color={attachmentSamples} depth={target.Samples}.");
-                }
-
-                if (_host.SupportsMixedAttachmentSamples)
-                {
-                    rendering.ColorSamples = attachmentSamples;
-                }
-                else
-                {
-                    rendering.SubstitutedColorSamples = attachmentSamples;
-                }
-
-                attachmentSamples = target.Samples;
             }
 
             var loadState = depth.LoadState;

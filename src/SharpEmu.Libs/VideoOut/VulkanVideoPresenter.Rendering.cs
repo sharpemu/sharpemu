@@ -628,9 +628,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_deviceInfo.StorageImageMultisampleSupported)
             {
                 throw SubmissionScheduler.Fatal(
-                    "Mixed color and depth sample counts are not supported: the device offers neither VK_NV_framebuffer_mixed_samples " +
-                    "nor VK_AMD_mixed_attachment_samples, and cannot store to multisample images (shaderStorageImageMultisample) " +
-                    "for the temporary-multisample fallback.");
+                    "Mixed sample counts require temporary attachments but the device lacks shaderStorageImageMultisample.");
             }
         }
 
@@ -1686,21 +1684,23 @@ internal static unsafe partial class VulkanVideoPresenter
         private MixedSampleColorResolver.Scope BeginMixedSamples(CommandBuffer command, in RenderingState state)
         {
             var targets = new MixedSampleTarget[state.ColorAttachmentCount];
+            var count = 0;
             for (var index = 0; index < targets.Length; index++)
             {
                 var attachment = state.ColorAttachments[index];
+                if (!attachment.Substituted) continue;
                 if (attachment.Backing is not { } real || attachment.Packed is not null)
                 {
                     throw SubmissionScheduler.Fatal(
                         $"A mixed-sample scope has no plain color image to substitute: attachment={index} packed={attachment.Packed is not null}.");
                 }
 
-                targets[index] = new MixedSampleTarget(real, attachment.Format, attachment.BackingRange, attachment.IsClear,
+                targets[count++] = new MixedSampleTarget(real, attachment.Format, attachment.BackingRange, attachment.IsClear,
                     new ClearColorValue { Uint32_0 = attachment.ClearWord0, Uint32_1 = attachment.ClearWord1,
                         Uint32_2 = attachment.ClearWord2, Uint32_3 = attachment.ClearWord3 });
             }
 
-            return _imageCache.MixedSamples.Begin(command, targets, state.Width, state.Height, state.Layers, state.Samples);
+            return _imageCache.MixedSamples.Begin(command, targets.AsSpan(0, count), state.Width, state.Height, state.Layers, state.Samples);
         }
 
         private bool HoldsFewerTargets(in RenderingState state) =>
@@ -1756,6 +1756,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _nextDrawWritesMemory = false;
             var colors = stackalloc RenderingAttachmentInfo[RenderingState.ColorAttachmentCapacity];
             var mixed = state.SubstitutedColorSamples != 0 ? BeginMixedSamples(command, in state) : null;
+            var temporaryIndex = 0;
             for (var index = 0; index < state.ColorAttachmentCount; index++)
             {
                 var attachment = state.ColorAttachments[index];
@@ -1768,10 +1769,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 colors[index] = new RenderingAttachmentInfo
                 {
                     SType = StructureType.RenderingAttachmentInfo,
-                    ImageView = mixed is null ? attachment.View : mixed.Items[index].Attachment,
+                    ImageView = attachment.Substituted ? mixed!.Items[temporaryIndex++].Attachment : attachment.View,
                     ImageLayout = ImageLayout.General,
                     // A substituted attachment was cleared in its real image and broadcast into the temporary.
-                    LoadOp = attachment.IsClear && mixed is null ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
+                    LoadOp = attachment.IsClear && !attachment.Substituted ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
                     StoreOp = AttachmentStoreOp.Store,
                     ClearValue = new ClearValue
                     {
