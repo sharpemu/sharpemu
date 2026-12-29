@@ -41,11 +41,15 @@ public static class PixelStageInputResolver
 
     // The first register after the interpolation inputs the hardware fills.
     public static uint CountSystemInputRegisters(ShaderInterfaceRegisters shaderInterface, ulong shaderAddress)
+        => CountSystemInputRegisters(shaderInterface, shaderAddress, null);
+
+    private static uint CountSystemInputRegisters(ShaderInterfaceRegisters shaderInterface, ulong shaderAddress, IShaderFrontend? frontend)
     {
         var enable = shaderInterface.PixelInputEnable;
         var address = shaderInterface.PixelInputAddress;
         // SPI_PS_INPUT_ADDR lays out the VGPRs, including slots reserved for disabled inputs.
-        if ((address & ~SupportedInputBits) != 0 || (enable & ~address) != 0)
+        if ((address & ~SupportedInputBits) != 0 ||
+            ((enable & ~address) != 0 && frontend?.IsDummyPixelInput(enable, address) != true))
         {
             throw SubmissionScheduler.Fatal(
                 $"The pixel input registers are not supported: shader=0x{shaderAddress:X16} enable=0x{enable:X8} address=0x{address:X8}.");
@@ -132,7 +136,7 @@ public static class PixelStageInputResolver
 
         var control = shaderInterface.DepthShaderControl;
         var stencilExport = stencilBound && control.StencilRefExportEnable;
-        var systemBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress);
+        var systemBase = CountSystemInputRegisters(shaderInterface, shader.CodeAddress, shader.Frontend);
         var perspectiveCenter = (activeInputs & InputPerspectiveCenter) != 0
             ? ((shaderInterface.PixelInputAddress & InputPerspectiveSample) != 0 ? 2u : 0u)
             : PixelInputInfo.NoPerspectiveCenterRegister;
@@ -150,7 +154,7 @@ public static class PixelStageInputResolver
                 $"[GPU][WARN] A draw with a quad mask that writes depth is tested behind its shader; hidden pixels store too: shader=0x{shader.CodeAddress:X16}.");
         }
 
-        // The caller checks the program, output bindings, IEEE mode and PixelInputEnable; the address only widens it.
+        // The caller checks the program, output bindings, IEEE mode and PixelInputEnable.
         if (prior is not null && prior.InputCount == inputCount && prior.SystemInputBase == systemBase &&
             prior.PerspectiveCenterRegister == perspectiveCenter && prior.CustomInterpolationMask == customMask &&
             prior.ScratchDwords == shader.ScratchDwords && prior.FrontFaceAllBits == frontMask &&

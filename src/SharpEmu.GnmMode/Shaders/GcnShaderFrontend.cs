@@ -60,6 +60,10 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
     public uint VertexUserDataBase => 0;
     public bool HasVertexTables => false;
     public bool RequiresExplicitBufferLengths => true;
+    // GCN can enable perspective center to keep interpolation running even when
+    // no barycentric VGPRs are allocated. Position inputs still start at v0.
+    public bool IsDummyPixelInput(uint enable, uint address) =>
+        (address & 0x7F) == 0 && (enable & ~address) == 0x2;
     public bool RequiresOrderedImagePreparation => _imageDetiler is not null;
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;

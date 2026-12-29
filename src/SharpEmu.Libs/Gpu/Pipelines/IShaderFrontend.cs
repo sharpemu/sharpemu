@@ -20,6 +20,7 @@ public interface IShaderFrontend
     uint VertexUserDataBase => 8;
     bool HasVertexTables => true;
     bool RequiresExplicitBufferLengths => false;
+    bool IsDummyPixelInput(uint enable, uint address) => false;
     bool RequiresOrderedImagePreparation => false;
     bool SupportsParallelResolution => true;
     bool RetainsTargetlessDraws => true;
