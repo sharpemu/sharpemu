@@ -466,6 +466,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 }
             }
         }
+        else if (!result.IsValid && candidates.Count > 1 && request.Role is not (ImageRole.ColorTarget or ImageRole.DepthTarget))
+        {
+            overlapCandidates = LeaveOutOverwrittenKind(request.Description, candidates);
+        }
 
         _keptApartTarget = null;
         var sameBacking = result.IsValid;

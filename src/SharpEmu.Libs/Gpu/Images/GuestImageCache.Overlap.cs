@@ -644,6 +644,14 @@ public sealed partial class GuestImageCache
             return cachedImageIdentifier;
         }
 
+        // The surface keeps its one depth image, which takes the colour bits. A second one beside it would go on serving the reads
+        // after the next depth write.
+        if (role == ImageRole.Texture && requested.IsDepth && !cachedInfo.IsDepth && FindDepthImage(requested) is { IsValid: true } depthImage)
+        {
+            if (cached.GpuWriteSequence > _slots[depthImage].GpuWriteSequence) CopyWholeImage(depthImage, cachedImageIdentifier);
+            return depthImage;
+        }
+
         // HTile belongs to the attachment view; it does not change the shared depth slice stride.
         var separateDepthMetadata = role == ImageRole.DepthTarget && requested.Metadata.Kind == MetadataKind.Htile &&
             requested.Metadata.Compression == DisplayCompression.Uncompressed && !requested.Metadata.StencilCompressed;
@@ -863,6 +871,47 @@ public sealed partial class GuestImageCache
         var colorFormat = requested.IsDepth ? cachedInfo.PixelFormat : requested.PixelFormat;
         var cachedTarget = cachedInfo.IsDepth ? cached.Uses.DepthTarget : cached.Uses.RenderTarget;
         return cachedTarget && !ViewFormatRules.IsDepthCompatible(colorFormat) && UsedThisFrameForOverlap(cached);
+    }
+
+    // A read converts an image of the other kind, colour bits to depth or back. Of the images laid out as the read is, only the one the GPU
+    // wrote last holds its texels: the others over the start are left out. An image of another size or tiling does not count, as it can
+    // neither serve the read nor tell which image does.
+    private ImageQueryResults LeaveOutOverwrittenKind(in ImageDescription requested, in ImageQueryResults candidates)
+    {
+        var newest = ResourceSlotIdentifier.Invalid;
+        var depth = requested.IsDepth;
+        foreach (var candidate in candidates)
+        {
+            var cached = _slots[candidate];
+            depth |= cached.Description.IsDepth && cached.Description.Data.Address == requested.Data.Address;
+            if (!cached.DepthOwner.IsValid && HoldsSurface(cached.Description, requested) &&
+                (!newest.IsValid || cached.GpuWriteSequence > _slots[newest].GpuWriteSequence)) newest = candidate;
+        }
+
+        if (!depth || !newest.IsValid) return candidates;
+        var remaining = default(ImageQueryResults);
+        foreach (var candidate in candidates)
+        {
+            if (candidate == newest || _slots[candidate].Description.Data.Address != requested.Data.Address) remaining.Add(candidate);
+        }
+
+        return remaining;
+    }
+
+    private static bool HoldsSurface(in ImageDescription held, in ImageDescription surface) =>
+        held.Data.Address == surface.Data.Address && held.Data.Size >= surface.Data.Size && held.Pitch == surface.Pitch &&
+        held.Extent.Height == surface.Extent.Height && held.BytesPerBlock == surface.BytesPerBlock && held.Samples == surface.Samples &&
+        held.Type == surface.Type && held.SameTiling(surface) && held.Resources.Covers(surface.Resources);
+
+    private ResourceSlotIdentifier FindDepthImage(in ImageDescription surface)
+    {
+        foreach (var identifier in FindImagesInRange(surface.Data.Address, 1, pageOverlap: false))
+        {
+            ref readonly var held = ref _slots[identifier].Description;
+            if (held.IsDepth && HoldsSurface(held, surface)) return identifier;
+        }
+
+        return ResourceSlotIdentifier.Invalid;
     }
 
     // The target the serial lookup kept apart from the requested one, linked to the image the lookup ends with.
