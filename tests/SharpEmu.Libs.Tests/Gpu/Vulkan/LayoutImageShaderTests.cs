@@ -1218,7 +1218,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
     }
 
     // Thirty-two lanes work on texels (lane & 1, 0), lane L with the data L - 16, once per instruction. An idle MIN or MAX
-    // is recognized by a read when nothing else works on the image; the texels end as the atomics leave them either way.
+    // is recognized by an atomic load when nothing else works on the image; the texels end as the atomics leave them either way.
     [Theory]
     [InlineData("ImageAtomicUmax", Format32Uint, 0u, 0xFFFF_FFFEu, 0xFFFF_FFFFu, true)]
     [InlineData("ImageAtomicUmax", Format32Uint, 0xFFFF_FFFFu, 0xFFFF_FFFFu, 0xFFFF_FFFFu, true)]
@@ -1249,16 +1249,19 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
         code.Add(EndProgram(pc));
         using var run = new Run(vulkan!, Program([.. code]), UserData(), 32);
-        Assert.Equal(reads, SpirvOpcodes(run.Request).Contains((ushort)SpirvOp.ImageRead));
+        var emitted = SpirvOpcodes(run.Request);
+        Assert.Equal(reads, emitted.Contains((ushort)SpirvOp.AtomicLoad));
+        // An ordinary read would race with the atomics of the other lanes.
+        Assert.DoesNotContain((ushort)SpirvOp.ImageRead, emitted);
 
         var signed = format == Format32Sint;
         var description = Describe(0, signed ? Format.R32Sint : Format.R32Uint, signed ? GuestPixelFormat.Bits32SInt : GuestPixelFormat.Bits32UInt, 4, 4, 1);
-        var target = run.Harness.CreateImage(description);
-        var copies = ImageTestHarness.WholeImageCopies(description, 0);
-        var texels = Enumerable.Repeat(start, (int)(ImageTestHarness.WholeImageBytes(description) / 4)).ToArray();
         // The view a texture request makes: an atomic image is declared R32ui, whatever the T# says.
         var request = ImageRequestBuilders.Texture(run.Snapshot.Images[0], ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
         Assert.Equal(Format.R32Uint, request.View.Format);
+        var target = run.Harness.CreateImage(description);
+        var copies = ImageTestHarness.WholeImageCopies(description, 0);
+        var texels = Enumerable.Repeat(start, (int)(ImageTestHarness.WholeImageBytes(description) / 4)).ToArray();
         run.Harness.UploadImage(target, MemoryMarshal.AsBytes<uint>(texels), copies);
         var view = new DescriptorImageInfo
         {
@@ -1295,7 +1298,7 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         code.Add(EndProgram(pc));
         using var run = new Run(vulkan!, Program([.. code]), UserData(), 32);
         Assert.Equal(2, run.Resources.Info.Images.Count);
-        Assert.DoesNotContain((ushort)SpirvOp.ImageRead, SpirvOpcodes(run.Request));
+        Assert.DoesNotContain((ushort)SpirvOp.AtomicLoad, SpirvOpcodes(run.Request));
     }
 
     private static HashSet<ushort> SpirvOpcodes(ShaderCompileRequest request)

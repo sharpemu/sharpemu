@@ -7061,7 +7061,7 @@ public static partial class Gen5SpirvTranslator
 
         // The comparison of a texel with the data under which a MIN or MAX without a returned value changes the texel, or
         // null when the atomic has to run. Lanes that hit one texel wait for each other, so an atomic that changes nothing
-        // is worth a read. While only this operation works on the image its texels move one way, and a read that misses
+        // is worth a load. While only this operation works on the image its texels move one way, and a load that misses
         // the newest value still proves the atomic idle.
         private SpirvOp? TexelReplacedWhen(Gen5ShaderInstruction instruction, Gen5ImageControl image, SpirvImageResource resource, SpirvOp op)
         {
@@ -7374,24 +7374,21 @@ public static partial class Gen5SpirvTranslator
                     EmitExecConditional(() =>
                     {
                         var data = LoadData(image.VectorData);
-                        var texel = _module.AddInstruction(
-                            SpirvOp.CompositeExtract,
-                            resource.ComponentType,
-                            _module.AddInstruction(SpirvOp.ImageRead, resource.VectorType, imageObject, coordinates),
-                            0);
+                        var pointer = _module.AddInstruction(
+                            SpirvOp.ImageTexelPointer,
+                            _module.TypePointer(SpirvStorageClass.Image, resource.ComponentType),
+                            resource.Variable,
+                            coordinates,
+                            UInt(0));
+                        // Atomic too: an ordinary read would race with the atomics of the other lanes.
+                        var texel = _module.AddInstruction(SpirvOp.AtomicLoad, resource.ComponentType, pointer, UInt(1), UInt(0));
                         EmitConditional(_module.AddInstruction(replaced, _boolType, texel, data), () =>
                             EmitAtomic(
                                 atomicOp,
                                 resource.ComponentType,
-                                _module.AddInstruction(
-                                    SpirvOp.ImageTexelPointer,
-                                    _module.TypePointer(SpirvStorageClass.Image, resource.ComponentType),
-                                    resource.Variable,
-                                    coordinates,
-                                    UInt(0)),
+                                pointer,
                                 scope: 1,
-                                // Nothing else in the program works on the image, so no access can depend on an order
-                                // here; an acquire would drop the texels the reads keep in the cache.
+                                // Nothing else in the program works on the image, so no access can depend on an order here.
                                 semantics: 0,
                                 value: () => data,
                                 comparator: () => data));
