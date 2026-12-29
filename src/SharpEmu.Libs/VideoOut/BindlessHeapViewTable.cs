@@ -163,6 +163,15 @@ internal sealed class BindlessHeapViewTable(uint capacity)
                 ? region.View.ForAccess(heap) : null;
     }
 
+    // Whether the view that an item recorded ahead of its turn names still serves it: the same elements, up to every record it can read. Those are the
+    // ones its V# names and those its shaders have asked for since (Request). A view that only grew for other draws serves it as before.
+    public bool Holds(in BindlessHeapDescriptor heap, HeapView recorded)
+    {
+        using var held = _gate.EnterScope();
+        return ViewOf(heap) is { } view && view with { Records = recorded.Records } == recorded &&
+            (view.Records == recorded.Records || (view.Records > recorded.Records && recorded.Records >= RecordsOf(heap)));
+    }
+
     // A command of this tick reads the heap's run.
     public void NoteUse(in BindlessHeapDescriptor heap, ulong tick)
     {

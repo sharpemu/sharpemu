@@ -1612,9 +1612,8 @@ internal static unsafe partial class VulkanVideoPresenter
             ViewsOf(heap).NoteUse(heap, _heapLastBoundTick);
         }
 
-        // Whether the elements that an item recorded ahead of its turn names are still those of the heap. It can have grown since.
-        internal bool HoldsHeapView(in BindlessHeapDescriptor heap, HeapView recorded) =>
-            ViewOfHeap(heap) is { } view && view.Records >= recorded.Records && view with { Records = recorded.Records } == recorded;
+        // Whether the elements that an item recorded ahead of its turn names are still those of the heap, and all that it can read.
+        internal bool HoldsHeapView(in BindlessHeapDescriptor heap, HeapView recorded) => ViewsOf(heap).Holds(heap, recorded);
 
         public void BindBindlessHeap(CommandBuffer command, PipelineBindPoint bindPoint, PipelineLayout layout)
         {

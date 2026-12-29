@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.CompilerServices;
 using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -110,6 +111,38 @@ public sealed class BindlessHeapViewTableTests
         Assert.Null(table.Reserve(Table(0xB000, 49), completedTick: 4));
         Assert.Equal(two, table.Acquire(Table(0x9000, 49), tick: 6, completedTick: 4, Unreleased, out _)!.View);
         Assert.Equal(one, table.Acquire(Table(0x8000, 49), tick: 6, completedTick: 4, Unreleased, out _)!.View);
+    }
+
+    // The shader data of an item that was recorded ahead keeps the record count of its view. A longer view for another draw changes nothing for it, but
+    // a record that its own shader has asked for since would read null.
+    [Theory]
+    [InlineData("nothing", 160u, true)]
+    [InlineData("a longer V#", 170u, true)]
+    [InlineData("another program's request", 170u, true)]
+    [InlineData("a request", 170u, false)]
+    [InlineData("a request without room", 160u, true)]
+    public void AViewRecordedAheadHoldsUntilItsShaderAsksForMore(string change, uint records, bool holds)
+    {
+        var table = new BindlessHeapViewTable(change == "a request without room" ? 260u : 1000);
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
+        PresenterUnderTest.PresenterType.GetField("_heapImageViews", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, table);
+        bool Holds(BindlessHeapDescriptor named, HeapView? recorded) => (bool)PresenterUnderTest.PresenterType
+            .GetMethod("HoldsHeapView", PresenterUnderTest.InstanceMembers)!.Invoke(presenter, [named, recorded!.Value])!;
+        var heap = new BindlessHeapDescriptor(false, 0x10000, 100, 32, Demand: 7);
+        table.Acquire(heap, tick: 1, completedTick: 0, Unreleased, out _);
+        table.Acquire(heap with { Records = 160 }, tick: 2, completedTick: 0, Unreleased, out _);
+        var recorded = table.ViewOf(heap);
+        Assert.Equal(160u, recorded!.Value.Records);
+
+        var next = heap;
+        if (change == "a longer V#") next = heap with { Records = 170, Demand = 8 };
+        if (change == "another program's request") table.Request((next = heap with { Demand = 8 }).Demand, 170);
+        if (change.StartsWith("a request", StringComparison.Ordinal)) table.Request(heap.Demand, 170);
+        table.Acquire(next, tick: 3, completedTick: 0, Unreleased, out _);
+
+        Assert.Equal(records, table.ViewOf(heap)!.Value.Records);
+        Assert.Equal(holds, Holds(heap, recorded));
+        Assert.True(Holds(heap, table.ViewOf(heap)));
     }
 
     // The heap can be of a frame that did not draw with it in the end.
