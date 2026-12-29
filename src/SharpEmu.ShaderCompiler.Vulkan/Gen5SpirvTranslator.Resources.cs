@@ -234,14 +234,16 @@ public static partial class Gen5SpirvTranslator
             // group stored (Gen5ReadOrderAnalysis), communicates through guest memory with its other thread groups, so its
             // plain loads must see their stores and not a cached line from before them. Without either, nothing orders its reads
             // after another group's stores, and Coherent reads would only skip the host's first-level cache. (GLC loads beside
-            // an image or data share atomic may sit behind a lock.)
+            // an image atomic, or a data share one that returns a value, may sit behind a lock.)
             _coherentBuffers =
                 request.Program.Instructions.Any(static instruction =>
                     instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
                     instruction.Opcode.StartsWith("GlobalAtomic", StringComparison.Ordinal)) ||
                 AcquireWaits.Count != 0 ||
                 (request.Program.Instructions.Any(static instruction => IsGlcAccess(instruction, "Load")) &&
-                 request.Program.Instructions.Any(static instruction => instruction.Opcode.Contains("Atomic", StringComparison.Ordinal)));
+                 request.Program.Instructions.Any(static instruction => instruction.Opcode.Contains("Atomic", StringComparison.Ordinal) ||
+                     instruction.Opcode is "DsAppend" or "DsConsume" or "DsOrderedCount" ||
+                     (Gen5ShaderTranslator.IsDataShareAtomic(instruction.Opcode) && instruction.Opcode.Contains("Rtn", StringComparison.Ordinal))));
             _walksBvh = request.Program.Instructions.Any(static instruction =>
                 instruction.Opcode.StartsWith("ImageBvh", StringComparison.Ordinal));
             _usesCoherentBufferPairs = request.Program.Instructions.Any(static instruction =>
