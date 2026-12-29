@@ -303,6 +303,20 @@ public sealed class SelfLoaderTests
         Assert.Equal(stubAddress, BinaryPrimitives.ReadUInt64LittleEndian(gotEntry));
     }
 
+    [Theory]
+    [InlineData("Vo5V8KAwCmk#A#B", true)]
+    [InlineData("tn3VlD0hG60#A#B", false)]
+    public void Load_LetsTheStartUpPictureStayForATitleThatHidesItItself(string importName, bool stays)
+    {
+        SharpEmu.Libs.VideoOut.VideoOutExports.SplashHoldsGuestFrames = !stays;
+        try
+        {
+            _ = new SelfLoader().Load(CreateElfWithDynamicTable(ValidDynamicEntries(importName), importName), new VirtualMemory());
+            Assert.Equal(stays, SharpEmu.Libs.VideoOut.VideoOutExports.SplashHoldsGuestFrames);
+        }
+        finally { SharpEmu.Libs.VideoOut.VideoOutExports.SplashHoldsGuestFrames = false; }
+    }
+
     [Fact]
     public void Load_RecordsImportedModulesWithoutSymbolRelocations()
     {
