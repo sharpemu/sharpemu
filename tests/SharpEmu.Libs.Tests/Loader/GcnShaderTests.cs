@@ -146,6 +146,18 @@ public sealed class GcnShaderTests
         Assert.Equal(16, Assert.Single(registry.ReadDiagnosticCode(Address)).Code.Length);
     }
 
+    [Theory]
+    [InlineData(0xE0FC2000u, "BufferAtomicFmin", false)]
+    [InlineData(0xE1006000u, "BufferAtomicFmax", true)]
+    public void FloatBufferAtomicsPreserveDataRegisterAndReturnControl(uint word, string opcode, bool glc)
+    {
+        var instruction = Decode(word, 0x80010400, 0xBF810000).Instructions[0];
+        Assert.Equal(opcode, instruction.Opcode);
+        var control = Assert.IsType<Gen5BufferMemoryControl>(instruction.Control);
+        Assert.Equal(4u, control.VectorData);
+        Assert.Equal(glc, control.Glc);
+    }
+
     [Fact]
     public void LocatorlessShaderKeepsItsFirstInstructionsAndExcludesUsageTables()
     {
