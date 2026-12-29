@@ -573,6 +573,24 @@ public sealed class ReleaseOrderTests
         Assert.Equal(7u, queue.GetInterpreter(2).InstanceCount);
     }
 
+    // The list behind a list that no longer follows would pass it as well.
+    [Fact]
+    public void AListIsNotPassedOnceItNoLongerFollows()
+    {
+        var (host, queue) = GraphicsPausesAtTwoReleases();
+        Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Wait32(3, Label, 1), Instances(6));
+        Enqueue(host, queue, FirstCompute + 2, Compute + 0x200, 4, Wait32(3, Label, 1), Instances(7));
+        for (var slices = 0; slices < 16 && queue.GetInterpreter(0).InstanceCount != 3; slices++) queue.ProcessOne();
+        Assert.Equal((3u, 0u), (queue.GetInterpreter(0).InstanceCount, host.ReadDword(SecondLabel)));
+
+        // Both lists were read in the first pause. Now the guest replaces the wait of the older one by a NOP.
+        host.WriteWords(Compute + 0x100, StreamRunner.Packet(PacketOpcode.Nop, 0, 0, 0, 0, 0, 0));
+
+        Assert.Equal((1u, 1u), InstancesBeforeTheSecondRelease(host, queue));
+        RunUntilNothingCanRun(queue);
+        Assert.Equal((6u, 7u), (queue.GetInterpreter(2).InstanceCount, queue.GetInterpreter(3).InstanceCount));
+    }
+
     // A label holds the same value in every frame. In the second one the list is read while the note of the first frame is still the
     // newest: it names a submission that has ended, and must not stick.
     [Fact]

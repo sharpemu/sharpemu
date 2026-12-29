@@ -102,7 +102,7 @@ public sealed partial class CommandStreamQueue
     }
 
     // Before the first slice of a list that passes a release: the guest may have changed the list or reset the label since. Then the list is
-    // held until its new first wait is met or the release lands.
+    // held until its new first wait is met or the release lands, and so are the lists behind it, which passed the release because it did.
     private bool StillFollows(CommandSubmission list)
     {
         var wait = LabelWait.ReadFirst(_host, list);
@@ -115,6 +115,11 @@ public sealed partial class CommandStreamQueue
         list.FirstWait = wait;
         list.FollowedOrdinal = 0;
         list.PassedOrdinal = 0;
+        foreach (var younger in _youngerLists)
+        {
+            if (younger.AdmissionOrdinal > list.AdmissionOrdinal) younger.PassedOrdinal = 0;
+        }
+
         return false;
     }
 }
