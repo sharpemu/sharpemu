@@ -3382,8 +3382,9 @@ public partial class MainWindow : Window
         try
         {
             var arguments = BuildEmulatorArguments(launch);
-            if (GnmRuntime.UsesCompatibilityMode(launch.EbootPath))
+            if (GnmRuntime.UsesCompatibilityMode(launch.EbootPath, out var fixedAddress))
             {
+                process.FixedAddressImage = fixedAddress;
                 _loadExecSession = GnmLoadExecSession.Create(launch.EbootPath, launch.LoadExec);
                 arguments.Add(GnmLoadExecSession.ArgumentPrefix + _loadExecSession.FilePath);
             }

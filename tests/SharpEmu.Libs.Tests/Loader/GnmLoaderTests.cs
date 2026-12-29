@@ -6,6 +6,7 @@ using System.Text;
 using SharpEmu.Core;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
+using SharpEmu.HLE.Host.Windows;
 using SharpEmu.GnmMode.Loader;
 using SharpEmu.GnmMode;
 using SharpEmu.HLE;
@@ -373,6 +374,25 @@ public sealed class GnmLoaderTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void LaunchProbeDistinguishesFixedAndRelocatableImages(bool self, bool fixedAddress)
+    {
+        using var stream = new MemoryStream(CreateImage(self, fixedAddress));
+        stream.Position = 7;
+        Assert.True(GnmLoader.IsGnmExecutable(stream, out var detected));
+        Assert.Equal(fixedAddress, detected);
+        const ulong highEntropyAlwaysOff = 2UL << 20;
+        var expectedPolicy = fixedAddress
+            ? GuestProcessMitigationPolicy.Primary & ~highEntropyAlwaysOff
+            : GuestProcessMitigationPolicy.Primary;
+        Assert.Equal(expectedPolicy, GuestProcessMitigationPolicy.PrimaryForImage(detected));
+        Assert.Equal(7, stream.Position);
+    }
+
     [Fact]
     public void LaunchProbeRecognizesPs4SelfAndElfWithoutConsumingTheStream()
     {
@@ -383,10 +403,11 @@ public sealed class GnmLoaderTests : IDisposable
             Assert.True(GnmLoader.IsGnmExecutable(stream));
             Assert.Equal(7, stream.Position);
         }
-        var ps5 = CreateImage(false);
+        var ps5 = CreateImage(false, fixedAddress: true);
         ps5[8] = 2;
         using var ps5Stream = new MemoryStream(ps5);
-        Assert.False(GnmLoader.IsGnmExecutable(ps5Stream));
+        Assert.False(GnmLoader.IsGnmExecutable(ps5Stream, out var fixedAddress));
+        Assert.False(fixedAddress);
         using var truncatedStream = new MemoryStream(new byte[12]);
         Assert.False(GnmLoader.IsGnmExecutable(truncatedStream));
     }

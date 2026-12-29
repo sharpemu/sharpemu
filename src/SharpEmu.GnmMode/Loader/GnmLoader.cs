@@ -9,6 +9,8 @@ namespace SharpEmu.GnmMode.Loader;
 
 public sealed class GnmLoader
 {
+    private const ushort FixedExecutableType = 0xFE00;
+
     private readonly record struct Payload(int Header, ulong Flags, ulong Offset, ulong Size);
 
     private readonly int _imageLength;
@@ -22,7 +24,7 @@ public sealed class GnmLoader
     public ElfHeader ElfHeader { get; }
     public IReadOnlyList<ProgramHeader> ProgramHeaders => _segments;
     public bool IsSelf => _isSelf;
-    public bool IsFixedAddress => ElfHeader.Type == 0xFE00;
+    public bool IsFixedAddress => ElfHeader.Type == FixedExecutableType;
     public IReadOnlyDictionary<long, ulong> DynamicEntries => _dynamicEntries;
     public IReadOnlyList<uint> ImportedModuleNames => _importedModuleNames;
 
@@ -45,7 +47,7 @@ public sealed class GnmLoader
             throw new InvalidDataException("GNM mode requires a PS4 x86-64 little-endian ELF.");
 
         ElfHeader = MemoryMarshal.Read<ElfHeader>(elf);
-        if (ElfHeader.Type is not (3 or 0xFE00 or 0xFE10 or 0xFE18))
+        if (ElfHeader.Type is not (3 or FixedExecutableType or 0xFE10 or 0xFE18))
             throw new NotSupportedException($"PS4 ELF type 0x{ElfHeader.Type:X} is not a supported executable or relocatable image.");
 
         var headerOffset = BinaryPrimitives.ReadUInt64LittleEndian(elf[32..]);
@@ -95,8 +97,11 @@ public sealed class GnmLoader
 
     public static GnmLoader Open(ReadOnlySpan<byte> image) => new(image);
 
-    public static bool IsGnmExecutable(Stream stream)
+    public static bool IsGnmExecutable(Stream stream) => IsGnmExecutable(stream, out _);
+
+    public static bool IsGnmExecutable(Stream stream, out bool fixedAddress)
     {
+        fixedAddress = false;
         var position = stream.Position;
         try
         {
@@ -115,7 +120,10 @@ public sealed class GnmLoader
             }
             else if (magic != 0x464C457F)
                 return false;
-            return header[..4].SequenceEqual("\u007fELF"u8) && header[7] == 9 && header[8] == 0;
+            if (!header[..4].SequenceEqual("\u007fELF"u8) || header[7] != 9 || header[8] != 0)
+                return false;
+            fixedAddress = MemoryMarshal.Read<ElfHeader>(header).Type == FixedExecutableType;
+            return true;
         }
         finally
         {
