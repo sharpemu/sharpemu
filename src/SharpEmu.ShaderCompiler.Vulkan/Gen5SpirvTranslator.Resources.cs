@@ -232,9 +232,10 @@ public static partial class Gen5SpirvTranslator
                 static instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64");
             // A program with buffer atomics, or that polls a word past its wave's cache (GLC) before it reads what another thread
             // group stored (Gen5ReadOrderAnalysis), communicates through guest memory with its other thread groups, so its
-            // plain loads must see their stores and not a cached line from before them. Without either, nothing orders its reads
-            // after another group's stores, and Coherent reads would only skip the host's first-level cache. (GLC loads beside
-            // an image atomic, or a data share one that returns a value, may sit behind a lock.)
+            // plain loads from the buffers it stores to must see their stores and not a cached line from before them; those from
+            // its other buffers need not (ReadsCached). Without either, nothing orders its reads after another group's stores,
+            // and Coherent reads would only skip the host's first-level cache. (GLC loads beside an image atomic, or a data
+            // share one that returns a value, may sit behind a lock.)
             _coherentBuffers =
                 request.Program.Instructions.Any(static instruction =>
                     instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) ||
@@ -606,6 +607,22 @@ public static partial class Gen5SpirvTranslator
             {
                 DeclareBufferQwordArray(count, bindingNumber);
             }
+
+            if (_coherentBuffers && _request.Resources.Info.Buffers.Any(static buffer => !buffer.Written))
+            {
+                // The buffers the program does not store to, for loads the host may cache (ReadsCached).
+                _inputBuffers = _module.AddGlobalVariable(descriptorsPointer, SpirvStorageClass.StorageBuffer);
+                _module.AddName(_inputBuffers, "guestInputs");
+                _module.AddDecoration(_inputBuffers, SpirvDecoration.DescriptorSet, 0);
+                _module.AddDecoration(_inputBuffers, SpirvDecoration.Binding, bindingNumber);
+                _module.AddDecoration(_inputBuffers, SpirvDecoration.Aliased);
+                if (!_usesCoherentBufferPairs && !_usesBufferQwordAtomics)
+                {
+                    _module.AddDecoration(_globalBuffers, SpirvDecoration.Aliased);
+                }
+
+                _interfaces.Add(_inputBuffers);
+            }
         }
 
         // The same buffers as dword pairs. The GPU does an aligned DWORDX2 access as one 64-bit access, so a thread
@@ -870,9 +887,9 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferBase(int binding) =>
             CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding));
 
-        private uint TableWordPointer(uint origin, uint dwordAddress)
+        private uint TableWordPointer(uint origin, uint dwordAddress, int binding)
         {
-            if (!_coherentBuffers)
+            if (!_coherentBuffers || ReadsCached(binding))
             {
                 // Guest indices can set the sign bit. The host table itself fits in a signed index.
                 return PhysicalWordPointer(origin, Widen(dwordAddress));

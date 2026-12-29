@@ -237,6 +237,7 @@ public static partial class Gen5SpirvTranslator
         // (VGPR, lane).
         private readonly Dictionary<(uint Register, uint Lane), uint> _laneSpillSlots = new();
         private uint _globalBuffers;
+        private uint _inputBuffers;
         private uint _globalBufferPairs;
         private uint _globalBufferQwords;
         private uint _storageBlockPointer;
@@ -5787,7 +5788,7 @@ public static partial class Gen5SpirvTranslator
             var inside = IsBufferWordInRange(binding, IAdd(first, last));
             var origin = _request.Bindings.UsesTableBlock ? TableLoadOrigin(binding, first, inside) : 0;
             uint Word(uint index) => origin != 0
-                ? Load(_uintType, TableWordPointer(origin, index), _glcLoad)
+                ? Load(_uintType, TableWordPointer(origin, index, binding), _glcLoad)
                 : LoadBufferWord(binding, IAdd(first, index));
 
             var words = new uint[lastByte / 4 + 1];
@@ -5811,7 +5812,7 @@ public static partial class Gen5SpirvTranslator
         private uint LoadTableBufferDword(int binding, uint first, uint index)
         {
             var inside = IsBufferWordInRange(binding, IAdd(first, UInt(index)));
-            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index)), _glcLoad);
+            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index), binding), _glcLoad);
         }
 
         // Check the first and last dwords of the required range together.
@@ -10602,12 +10603,16 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferByteAddress(int binding, uint dwordAddress) =>
             IAdd64(TableBufferBase(binding), ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
 
+        // The guest's caches do not follow the stores of other thread groups either: only a GLC load is sure to see them. The
+        // buffers a program stores to stay Coherent for all its loads, as one group may hand its data to the next there.
+        private bool ReadsCached(int binding) => _coherentBuffers && !_glcLoad && !_request.Resources.Info.Buffers[binding].Written;
+
         private uint BufferWordPointer(int binding, uint dwordAddress) =>
-            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress) :
+            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress, binding) :
             _module.AddInstruction(
                 SpirvOp.AccessChain,
                 _storageUintPointer,
-                _globalBuffers,
+                ReadsCached(binding) ? _inputBuffers : _globalBuffers,
                 UInt((uint)binding),
                 UInt(0),
                 dwordAddress);
