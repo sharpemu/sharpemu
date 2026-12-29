@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
@@ -474,6 +475,60 @@ public sealed partial class GuestImageCacheTests
         Volatile.Write(ref stop, true);
         Assert.True(Task.WaitAll(readers, TimeSpan.FromSeconds(30)));
         Assert.Equal(0, older);
+        harness.Shutdown();
+    }
+
+    // The readback of a write lands while the GPU thread notes the next write. That one has superseded the readback, which leaves its bytes out, so the
+    // pages have to stay closed: the guest was told of the first write.
+    [Fact]
+    public void LinearReadback_ALandingBetweenTwoWritesDoesNotOpenPagesItLeftOut()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        var size = request.Description.Data.Size;
+        harness.Images.SetLinearReadback(true);
+        harness.Acquire(ref request);
+        using var decided = new ManualResetEventSlim();
+        using var land = new ManualResetEventSlim();
+        harness.Images.LandingDecidedForTest = () =>
+        {
+            decided.Set();
+            land.Wait(TimeSpan.FromSeconds(30));
+        };
+        harness.Worker.Run(() =>
+        {
+            Assert.True(harness.Images.TryClearImageFromBuffer(address, size, 1));
+            harness.Images.FlushScheduledReadbacks();
+            harness.Scheduler.Flush();
+        });
+        harness.Images.LandingDecidedForTest = null;
+        Assert.True(decided.Wait(TimeSpan.FromSeconds(30)));
+
+        // The GPU thread tells the pending readbacks of its write in turn. It stops at the second one, whose lock the test holds.
+        var landings = (ReadbackLandings)typeof(GuestImageCache).GetField("_readbackLandings", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(harness.Images)!;
+        var first = Assert.Single(landings.Pending);
+        var held = new ImageReadbackOwnership(request.Description.Data, 0);
+        var second = landings.Queue(address, new byte[size], held);
+        var cleared = false;
+        bool superseded, openedOld;
+        lock (held)
+        {
+            harness.Worker.Post(() => cleared = harness.Images.TryClearImageFromBuffer(address, size, 2));
+            superseded = SpinWait.SpinUntil(() => first.Ownership!.Superseded is not null, TimeSpan.FromSeconds(10));
+            land.Set();
+            openedOld = SpinWait.SpinUntil(() => harness.Protection(address) != HostPageProtection.NoAccess, TimeSpan.FromMilliseconds(500)) &&
+                harness.ReadUInt32(address) < 1;
+        }
+
+        landings.Remove(second);
+        harness.Worker.Run(() => { });
+        Assert.True(superseded);
+        Assert.True(cleared);
+        Assert.False(openedOld);
+        Assert.True(harness.ReadFault(address));
+        Assert.Equal(2u, harness.ReadUInt32(address));
         harness.Shutdown();
     }
 

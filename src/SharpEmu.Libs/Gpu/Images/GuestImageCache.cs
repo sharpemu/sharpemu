@@ -1357,8 +1357,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         image.GpuWriteTick = _scheduler.CurrentTick;
         if (supersedesReadbacks)
         {
-            _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
+            // In this order: a readback that lands in between has to find the write in the guard before it leaves out the bytes of it.
             CloseReads(image);
+            _readbackLandings.NoteGpuWrite(image.Description.Data, image.GpuWriteSequence);
         }
 
         if (newest)
