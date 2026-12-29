@@ -2047,16 +2047,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(size, 64UL * 1024));
             try
             {
-                for (ulong offset = 0; offset < size;)
+                var backward = dstVaddr > srcVaddr && dstVaddr - srcVaddr < size;
+                for (ulong copied = 0; copied < size;)
                 {
-                    var chunk = (int)Math.Min(size - offset, (ulong)bytes.Length);
+                    var chunk = (int)Math.Min(size - copied, (ulong)bytes.Length);
+                    var offset = backward ? size - copied - (ulong)chunk : copied;
                     if (!_backing.TryReadBacking(srcVaddr + offset, bytes.AsSpan(0, chunk)))
                     {
                         throw SubmissionScheduler.Fatal("The host DMA source has no direct backing.");
                     }
 
                     WriteHostMemory(dstVaddr + offset, bytes.AsSpan(0, chunk));
-                    offset += (ulong)chunk;
+                    copied += (ulong)chunk;
                 }
             }
             finally
@@ -2090,7 +2092,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var (dst, dstOffset) = dstMemory ? ObtainBuffer(dstVaddr, size, true, true, dstId) : (_gds, dstVaddr);
         if (ReferenceEquals(src, dst) && srcOffset < dstOffset + size && dstOffset < srcOffset + size)
         {
-            throw SubmissionScheduler.Fatal("The resolved Vulkan copy ranges overlap.");
+            if (srcOffset == dstOffset)
+            {
+                src.BarrierRange(command, srcVaddr, size);
+                return;
+            }
+
+            // Vulkan forbids overlapping copies. Stage each chunk on the device, moving
+            // from the far end when a forward write would overwrite unread source bytes.
+            var scratch = _deviceCapacity.Buffer;
+            for (ulong copied = 0; copied < size;)
+            {
+                var chunk = Math.Min(size - copied, scratch.Size);
+                var offset = dstOffset > srcOffset ? size - copied - chunk : copied;
+                scratch.CopyFrom(command, src, srcOffset + offset, 0, chunk);
+                dst.CopyFrom(command, scratch, 0, dstOffset + offset, chunk);
+                copied += chunk;
+            }
+            return;
         }
 
         dst.CopyFrom(command, src, srcOffset, dstOffset, size);
