@@ -775,57 +775,21 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
-    // A resolution change can leave several depth images sharing the stencil base. Prefer the
-    // requested layout, then the most recent GPU write. Smaller views can still use a larger attachment.
-    private ResourceSlotIdentifier SelectStencilPlane(ImageQueryResults candidates, in ImageRequest request)
-    {
-        var best = ResourceSlotIdentifier.Invalid;
-        var bestExact = false;
-        var bestWrite = -1L;
-        for (var index = 0; index < candidates.Count; index++)
-        {
-            var candidate = candidates[index];
-            if (StencilSourceFor(candidate, request) is not { } source) continue;
-
-            var exact = SameExtent(source.Backing.Extent, request.Description.Extent);
-            if (bestExact && !exact) continue;
-            if (exact == bestExact && source.GpuWriteSequence <= bestWrite) continue;
-
-            best = candidate;
-            bestExact = exact;
-            bestWrite = source.GpuWriteSequence;
-        }
-
-        return best;
-    }
-
-    private CachedImage? StencilSourceFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
     {
         ref readonly var wanted = ref request.Description;
-        if (_slots.TryGet(candidate) is not { } record ||
-            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size)
+        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
+            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
         {
-            return null;
+            return false;
         }
-
-        // A split plane has its own R8 backing. An older, larger attachment can still
-        // cover the same address while the depth bytes are bound as a storage image.
-        if (!record.DepthOwner.IsValid)
-        {
-            return record.HoldsSplitStencil && record.SafeToDownload && !record.RawWriteAfterGpuWrite &&
-                record.Description.Resources == wanted.Resources && wanted.Samples <= 1 &&
-                SameExtent(record.Backing.Extent, wanted.Extent) ? record : null;
-        }
-
-        if (_slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
-            return null;
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
-            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height
-            ? depth : null;
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
     }
 
     // Depths of different sizes over one plane (a title that changes its render size) each have a record of it: the plane
