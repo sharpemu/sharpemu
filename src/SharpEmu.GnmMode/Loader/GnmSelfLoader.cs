@@ -66,7 +66,11 @@ public sealed partial class GnmSelfLoader : ISelfLoader
 
         var imageSize = headers.Where(IsLoad).Select(header => checked(header.VirtualAddress + header.MemorySize))
             .DefaultIfEmpty().Max();
-        var imageBase = AllocateImage(memory, imageSize, main);
+        var fixedAddress = layout.IsFixedAddress
+            ? headers.Where(header => IsLoad(header) && header.MemorySize != 0)
+                .Select(header => header.VirtualAddress).DefaultIfEmpty(imageSize).Min()
+            : (ulong?)null;
+        var imageBase = AllocateImage(memory, imageSize, main, fixedAddress);
         for (var i = 0; i < headers.Count; i++)
         {
             var header = headers[i];
@@ -177,12 +181,31 @@ public sealed partial class GnmSelfLoader : ISelfLoader
         Console.Error.WriteLine("[GNM][LOADER] Warning: could not reserve a module arena below 2 GiB.");
     }
 
-    private static ulong AllocateImage(IVirtualMemory memory, ulong size, bool main)
+    private static ulong AllocateImage(IVirtualMemory memory, ulong size, bool main, ulong? fixedAddress = null)
     {
         if (main)
         {
             _moduleArenaStart = 0;
             _moduleArenaEnd = 0;
+        }
+
+        if (fixedAddress is { } required)
+        {
+            if (size <= required)
+                throw new InvalidDataException("The fixed-address PS4 image has no loadable memory.");
+            var span = size - required;
+            if (memory.SnapshotRegions().Any(region => region.VirtualAddress < size &&
+                checked(region.VirtualAddress + region.MemorySize) > required))
+                throw new InvalidOperationException($"The fixed-address PS4 image overlaps guest memory: address=0x{required:X} size=0x{span:X}.");
+            if (memory is PhysicalVirtualMemory fixedMemory)
+            {
+                if (!fixedMemory.TryAllocateAtExact(required, span, true, out var allocated) || allocated != required)
+                    throw new InvalidOperationException($"Cannot allocate fixed-address PS4 image: address=0x{required:X} size=0x{span:X}; this ELF cannot be relocated.");
+                if (main)
+                    ReserveModuleArena(fixedMemory, required, span);
+            }
+            // Segment, symbol, relocation and entry-point addresses already include the executable's base.
+            return 0;
         }
 
         var regionLimit = _moduleArenaEnd != 0 ? _moduleArenaEnd : 0x40000000UL;
