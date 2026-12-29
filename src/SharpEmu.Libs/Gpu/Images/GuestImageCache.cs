@@ -809,7 +809,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         image.Description.Data.Size >= plane.Size;
 
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the
-    // newest GPU write when several do (a copied depth buffer shares its source's plane).
+    // newest GPU write of the plane when several do (a copied depth buffer shares its source's plane).
     public bool TryFindStencilOwner(GuestSpan plane, out ResourceSlotIdentifier owner)
     {
         using var held = _lock.Hold();
@@ -819,11 +819,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             if (image.DepthOwner.IsValid && image.Description.Data.Address == plane.Address &&
                 image.Description.Data.Size >= plane.Size &&
-                _slots.TryGet(image.DepthOwner) is { Registered: true, DepthOwner.IsValid: false } depth &&
-                depth.GpuWriteSequence > bestWrite)
+                _slots.TryGet(image.DepthOwner) is { Registered: true, DepthOwner.IsValid: false } &&
+                image.GpuWriteSequence > bestWrite)
             {
                 best = image.DepthOwner;
-                bestWrite = depth.GpuWriteSequence;
+                bestWrite = image.GpuWriteSequence;
             }
         });
         owner = best;
@@ -1073,7 +1073,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     }
 
     // A bind acquired as read-only that loads the clear of its HTile state, which the view's acquisition registered, writes.
-    internal void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier)
+    internal void MarkDepthTargetCleared(ResourceSlotIdentifier imageIdentifier, bool stencil)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -1085,6 +1085,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         MarkImageGpuWrite(image, by: "depth");
         // The bind has used up the HTile clears of its layers. Those of the other layers stay pending.
         image.HtileClear.Sequence = image.ContentSequence;
+        if (stencil) TakeStencilOwnership(imageIdentifier, image);
     }
 
     private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
@@ -1167,7 +1168,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             if (use.UsesStencil)
             {
                 RefreshStencilPlane(imageIdentifier, image, request.Description.Metadata.StencilCompressed);
-                TakeStencilOwnership(imageIdentifier, image);
+                TakeStencilOwnership(imageIdentifier, image, use.WritesStencil);
             }
         }
 
@@ -1315,24 +1316,29 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
-    private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth)
+    // A bind that only tests stencil leaves the write order alone: another image that is ahead in it still holds the plane, unless
+    // the guest or a buffer has written the plane since. This record has those bytes (RefreshStencilPlane).
+    private void TakeStencilOwnership(ResourceSlotIdentifier depthIdentifier, CachedImage depth, bool writes = true)
     {
         var plane = depth.Description.Stencil;
         var association = AssociateStencilRange(depthIdentifier, plane);
         WatchImage(association);
         var record = _slots[association];
+        var (newer, current) = (false, false);
         foreach (var other in FindImagesInRange(plane.Address, 1, pageOverlap: false))
         {
-            // Reads of the plane resolve to this record from now on (TakeNewerStencilPlaneRecord), remembered ones too.
             var image = _slots[other];
             if (image.GpuWriteSequence > record.GpuWriteSequence && image.Description.Data.Address == plane.Address)
             {
-                InvalidateLookups(plane.Address, plane.Address + plane.Size);
-                break;
+                newer = true;
+                current |= !image.IsBufferModified && !image.IsDefinitelyCpuDirty;
             }
         }
 
-        TakeGpuOwnership(record);
+        writes |= newer && !current;
+        // Reads of the plane resolve to this record from now on (TakeNewerStencilPlaneRecord), remembered ones too.
+        if (writes && newer) InvalidateLookups(plane.Address, plane.Address + plane.Size);
+        TakeGpuOwnership(record, advanceOrder: writes);
     }
 
     private void MarkImageGpuWrite(CachedImage image, bool packedAttachment = false, uint firstLayer = 0, uint layerCount = uint.MaxValue,

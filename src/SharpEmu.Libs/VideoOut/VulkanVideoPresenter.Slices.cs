@@ -2868,9 +2868,16 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 // The join acquires the target for the segment's first draw on it. Without a use of stencil it claims no stencil plane, so
                 // the first draw that uses stencil begins the next segment.
-                if (resolution.Request.Description.HasStencil && DepthUseOf(in depth).UsesStencil && !ClaimsStencilPlane(depth.Image, resolution.Request))
+                var use = DepthUseOf(in depth);
+                if (resolution.Request.Description.HasStencil && use.UsesStencil && !ClaimsStencilPlane(depth.Image, resolution.Request))
                 {
                     throw new SerialRequiredException("stencil claim", resumable: true, beginsSegment: _segment is not { Count: 0, Draws: 0 });
+                }
+
+                // The first draw only tested stencil: the join has to hear of the write, too, which makes the plane the newest one.
+                if (resolution.Request.Description.HasStencil && use.WritesStencil && !ClaimsStencilPlane(depth.Image, resolution.Request, written: true))
+                {
+                    Requests.AddImage(new ImageSliceUse(depth.Image, keptImage, resolution.Request, use));
                 }
 
                 return new DepthAttachmentAcquisition(keptView, keptImage.Backing.Samples, false);
@@ -2929,11 +2936,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
-        private bool ClaimsStencilPlane(ResourceSlotIdentifier image, in ImageRequest request)
+        private bool ClaimsStencilPlane(ResourceSlotIdentifier image, in ImageRequest request, bool written = false)
         {
             foreach (ref readonly var use in CollectionsMarshal.AsSpan(Requests.Images))
             {
-                if (use.Image == image && use.Depth is { UsesStencil: true } && SliceRequests.SameRequest(use.Request, request))
+                if (use.Image == image && use.Depth is { UsesStencil: true } claimed && (!written || claimed.WritesStencil) &&
+                    SliceRequests.SameRequest(use.Request, request))
                 {
                     return true;
                 }

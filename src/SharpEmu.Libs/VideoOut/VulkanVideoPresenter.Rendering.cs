@@ -652,13 +652,13 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // A load clears every layer of its view. Layers that differ in their pending clears get them here, those with the same planes together.
-        private bool ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
+        private ImageAspectFlags ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
             ImageAspectFlags planes, bool onlyMixed)
         {
             Span<ImageAspectFlags> layers = stackalloc ImageAspectFlags[(int)view.LayerCount];
             var pending = _imageCache.PendingHtileClears(htile, view.BaseLayer, view.LayerCount, layers) & planes;
             foreach (ref var layer in layers) layer &= planes;
-            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return false;
+            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return 0;
 
             EndRendering();
             var command = BeginBatchedGuestCommands();
@@ -697,7 +697,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            return true;
+            return pending;
         }
 
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
@@ -723,10 +723,10 @@ internal static unsafe partial class VulkanVideoPresenter
             var layers = resolution.Request.View.LayerCount;
             // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
             var loadsStencil = LoadsHtileStencil(in depth);
-            var mixedClear = resolution.HasHtile && layers > 1 && ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
+            var mixedClear = resolution.HasHtile && layers > 1 ? ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
                 resolution.Request.View, new Extent2D(resolution.Width, resolution.Height),
                 new ClearDepthStencilValue(depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue),
-                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true);
+                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true) : 0;
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
             if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
@@ -734,9 +734,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var stencilClear = loadsStencil && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
-            if ((mixedClear || metadataClear || stencilClear) && !writes)
+            var writesPlane = (stencilClear || (mixedClear & ImageAspectFlags.StencilBit) != 0) && !use.WritesStencil;
+            if (((mixedClear != 0 || metadataClear || stencilClear) && !writes) || writesPlane)
             {
-                _imageCache.MarkDepthTargetCleared(depth.Image);
+                _imageCache.MarkDepthTargetCleared(depth.Image, writesPlane);
             }
 
             if (resolution.HasHtile)

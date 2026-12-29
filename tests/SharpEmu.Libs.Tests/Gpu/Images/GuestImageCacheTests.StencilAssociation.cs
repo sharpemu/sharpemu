@@ -1043,6 +1043,60 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A depth that is drawn again behind the other one and only tests stencil, with or without a write of its depth: the plane is
+    // still the one the other depth wrote.
+    [Theory]
+    [InlineData(ImageAspectFlags.None, false)]
+    [InlineData(ImageAspectFlags.DepthBit, false)]
+    [InlineData(ImageAspectFlags.None, true)]
+    [InlineData(ImageAspectFlags.DepthBit, true)]
+    public void AStencilViewAfterATestOfAnotherDepth_ReadsThePlaneWrittenLast(ImageAspectFlags writes, bool slice)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var plane = address + 0xd000;
+        var large = PlaneDepth(address + 0xa000, plane, new Extent3D(8, 1, 1));
+        var small = PlaneDepth(address + 0xb000, plane);
+        var largeId = harness.Acquire(ref large);
+        ClearStencilPlane(harness, largeId, 0x11);
+        var smallId = harness.Acquire(ref small);
+        ClearStencilPlane(harness, smallId, 0x22);
+
+        Bind(new DepthTargetUse(writes, true));
+        Assert.Equal((smallId, smallId), Owners());
+        Assert.Equal(Filled(0x22), Aspect(harness, smallId));
+        Assert.Equal(Filled(0x11), Aspect(harness, largeId));
+
+        // A write of stencil makes it the newer plane.
+        Bind(new DepthTargetUse(writes | ImageAspectFlags.StencilBit, true));
+        Assert.Equal((largeId, largeId), Owners());
+
+        // Bytes that a buffer has written over both planes: the depth that tests against them has read them, the other one has not.
+        ClearStencilPlane(harness, smallId, 0x44);
+        Assert.Equal((smallId, smallId), Owners());
+        harness.Worker.Run(() => harness.Cache.FillBuffer(plane, 8, 0x33333333, false));
+        Bind(new DepthTargetUse(writes, true));
+        Assert.Equal((largeId, largeId), Owners());
+        Assert.Equal(Filled(0x33), Aspect(harness, largeId));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+
+        void Bind(DepthTargetUse use)
+        {
+            if (slice) harness.Worker.Run(() => harness.Images.ApplySliceUse(largeId, large, use));
+            else Assert.Equal(largeId, harness.AcquireDepth(ref large, use));
+        }
+
+        (ResourceSlotIdentifier View, ResourceSlotIdentifier Plane) Owners()
+        {
+            var view = LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+            var found = harness.Images.FindImage(ref view, false);
+            Assert.True(harness.Images.TryFindStencilOwner(new GuestSpan(plane, 4), out var owner));
+            return (harness.Image(found).DepthOwner, owner);
+        }
+    }
+
     // The depth written last is replaced (its memory becomes a depth without stencil or a colour image) while a depth of
     // another size, drawn before it, still has a record of the plane: the replaced depth's plane is the newer one.
     [Theory]

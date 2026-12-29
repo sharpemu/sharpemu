@@ -679,6 +679,75 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // A bind that only tests stencil leaves the write order of the plane alone, unless it loads a pending clear of the HTile, which writes the plane.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    public void AStencilTest_WritesThePlaneOnlyWhenItLoadsAnHtileClear(uint layers)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth, layers);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height * layers);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.Description.Metadata.StencilCompressed = true;
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            long Order() => images.GetImage(presenter.Harness.ProxyAt(address + 0x4000, 1)).GpuWriteSequence;
+            foreach (var writes in new[] { false, true })
+            {
+                var bind = Bind(presenter, depth, address, htile, writes);
+                bind.Target = bind.Target with { State = bind.Target.State with { StencilTestEnabled = true } };
+                _ = presenter.RenderHost.AcquireDepthAttachment(in bind);
+                var before = Order();
+                _ = presenter.RenderHost.AcquireDepthAttachment(in bind);
+                Assert.Equal(before, Order());
+
+                // Of two layers the second alone is cleared: the layers differ, so each is cleared in a pass of its own.
+                Assert.True(images.ClearMetadata(htile, 0x000000F0));
+                for (uint i = 0; i < layers; i++) Assert.True(images.SetMetadataSlice(htile, i, false));
+                if (layers > 1) Assert.True(images.ConsumeStencilClear(htile, 0, 1));
+                _ = presenter.RenderHost.AcquireDepthAttachment(in bind);
+                Assert.True(Order() > before);
+            }
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // A worker's draws share the first acquisition of a target. One that writes stencil behind one that only tests it adds a use that says so.
+    [Fact]
+    public void AWorkersStencilWrite_BehindATestIsAUseOfItsOwn()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        presenter.Run(() =>
+        {
+            var tested = Bind(presenter, depth, address, htile, writes: false);
+            tested.Target = tested.Target with
+            {
+                Target = tested.Target.Target with { Format = Format.D32SfloatS8Uint, HasStencil = true },
+                State = tested.Target.State with { StencilTestEnabled = true },
+            };
+            var written = tested;
+            written.Target = written.Target with { State = written.Target.State with { StencilClearEnabled = true } };
+            _ = presenter.RenderHost.AcquireDepthAttachment(in tested);
+
+            var host = WorkerHost(presenter, out var requests);
+            foreach (var draw in new[] { tested, tested, written, tested, written }) _ = ((IRenderHost)host).AcquireDepthAttachment(in draw);
+            var uses = (List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!;
+            Assert.Equal([false, true], uses.Select(use => use.Depth!.Value.WritesStencil));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
     // The bug: the slice looked stale to the worker because a read before it in the stream had not been recorded yet, so the
     // worker marked nothing, the read cleared the slice, and the joined geometry left it clear. The worker records its mark
     // whatever the live state says, and a bind that writes nothing records none.
