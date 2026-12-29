@@ -313,7 +313,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             };
             var words = RegisterWords.Texture(address, guestFormat, 48, 24);
             words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 0, 0, 1);
-            var binding = presenter.InvokeMethod("ResolveImageBinding", resource, words, new ShaderProgramInfo(), 0)!;
+            var binding = presenter.InvokeMethod("ResolveImageBinding", resource, words, new ShaderProgramInfo(), 0, Array.Empty<uint[]>())!;
             var identifier = (ResourceSlotIdentifier)GetFieldValue(binding, "ImageIdentifier");
             var request = RequestOf(binding);
             var image = harness.Images.GetImage(identifier);
@@ -350,13 +350,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             };
             var program = new ShaderProgramInfo();
             var words = RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 48, 24);
-            var first = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
-            var second = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+            var first = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
+            var second = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
             Assert.Equal(first, second);
 
             // A removed image is not served again: the binding looks the descriptor up afresh.
             harness.Images.DeleteImageForTest(first);
-            var third = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+            var third = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
             Assert.True(harness.Images.TryGetImage(third, out var image) && image.Registered);
             presenter.RenderHost.ResetBindings();
         });
@@ -403,7 +403,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             presenter.Run(() =>
             {
                 var found = (ResourceSlotIdentifier)GetFieldValue(
-                    presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+                    presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
                 if (identifier.IsValid) Assert.Equal(identifier, found);
                 identifier = found;
                 presenter.RenderHost.ResetBindings();
