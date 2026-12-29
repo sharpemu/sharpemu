@@ -118,6 +118,7 @@ internal static class GnmCommandPackets
         handlers[PacketOpcode.EventWriteEndOfPipe] = EventWriteEndOfPipe;
         handlers[PacketOpcode.EventWriteEndOfShader] = EventWriteEndOfShader;
         handlers[PacketOpcode.MemorySemaphore] = MemorySemaphore;
+        handlers[PacketOpcode.DmaData] = DmaData;
         handlers[PacketOpcode.SetContextRegister] = SetContextRegisters;
         handlers[SetConfigRegisterOpcode] = SetConfigRegisters;
         handlers[PacketOpcode.SetShaderRegister] = SetShaderRegisters;
@@ -161,6 +162,35 @@ internal static class GnmCommandPackets
                 $"header=0x{header:X8} length={PacketHeader.Length(header)} remaining={after}; the NOP is dropped. Further occurrences are omitted.");
             return consumed + after;
         };
+
+    private static uint DmaData(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        var normalized = packet with { Header = packet.Header & ~2u };
+        var handler = PacketDispatchTable.Opcodes[PacketOpcode.DmaData]!;
+        if (normalized.Header != PacketHeader.Make(7, PacketOpcode.DmaData) || payload.Length != 6)
+            return handler(interpreter, in normalized, payload);
+
+        // GCN has a 21-bit count. DIS_WC and the two byte-swap fields occupy bits
+        // that the native DMA decoder includes in its wider byte count.
+        const uint countMask = 0x1F_FFFF;
+        const uint disableWriteConfirm = 1u << 21;
+        const uint swapMask = 0xFu << 22;
+        const uint l2ToL2 = (3u << 29) | (3u << 20);
+        var command = payload[5];
+        if ((command & swapMask) != 0)
+            throw new InvalidOperationException($"Unsupported GNM DMA byte swap at 0x{packet.PacketAddress:X16}: command=0x{command:X8}.");
+        if ((command & disableWriteConfirm) == 0)
+            return handler(interpreter, in normalized, payload);
+
+        // An asynchronous L2 read back to the same address without confirmation
+        // only warms the cache. It neither publishes new bytes nor orders a queue.
+        if (payload[0] == l2ToL2 && (command & ~countMask) == disableWriteConfirm &&
+            (payload[1] | payload[2]) != 0 && payload[1] == payload[3] && payload[2] == payload[4])
+            return 6;
+
+        return handler(interpreter, in normalized,
+            [payload[0], payload[1], payload[2], payload[3], payload[4], command & ~disableWriteConfirm]);
+    }
 
     private static uint EventWriteEndOfShader(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {

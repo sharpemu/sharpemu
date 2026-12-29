@@ -33,6 +33,35 @@ public sealed class GnmComputeExportsTests
     private const ulong Result = Base + 0x200;
 
     [Fact]
+    public void DmaL2PrefetchDoesNotPublishACopyOrConsumeTheNextPacket()
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        var prefetch = StreamRunner.Packet(PacketOpcode.DmaData, 0x60300000, 0x4000, 1, 0x4000, 1, 0x00201000);
+        var fill = StreamRunner.Packet(PacketOpcode.DmaData, 0x40000000, 42, 0, StreamRunner.Low(StreamRunner.DataAddress), 0, 4);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(prefetch, fill));
+        Assert.Single(runner.Host.Calls);
+        Assert.Equal(42u, runner.Host.ReadDword(StreamRunner.DataAddress));
+    }
+
+    [Theory]
+    [InlineData(0x60300000u, 0x00200004u, false)]
+    [InlineData(0xE0300000u, 0x00200004u, true)]
+    [InlineData(0x60300000u, 0x40200004u, true)]
+    [InlineData(0x60300000u, 4u, true)]
+    public void DmaCopiesKeepTheGcnCountAndSynchronization(uint control, uint command, bool sameAddress)
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        var source = StreamRunner.DataAddress;
+        var destination = sameAddress ? source : StreamRunner.LabelAddress;
+        var packet = StreamRunner.Packet(PacketOpcode.DmaData, control, StreamRunner.Low(source), 0,
+            StreamRunner.Low(destination), 0, command);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(packet));
+        Assert.Equal($"copy {destination:X} {source:X} 4 dstGds=False srcGds=False", Assert.Single(runner.Host.Calls));
+    }
+
+    [Fact]
     public void MecIndirectDispatchRegistersAndUsesAnAbsoluteArgumentsAddress()
     {
         var context = Context();
