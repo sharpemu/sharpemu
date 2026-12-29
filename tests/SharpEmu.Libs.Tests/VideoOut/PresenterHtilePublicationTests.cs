@@ -470,6 +470,41 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AShorterBindKeepsUnreadHtileOfTheUpperLayer(bool cpuWrite)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth, layers: 2);
+        depth.Description.Metadata.Range = new GuestSpan(htile, HtileBytes * 2);
+        var id = harness.Acquire(ref depth);
+        var upper = htile + HtileBytes;
+        presenter.Run(() => harness.Images.MarkHtileStale(htile, 1, 1, id, HtileBytes, 2 * HtileBytes, 1f, 0));
+        var smaller = AsDepthTarget(LinearRequest(address + 0x8000, 64, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1), Format.D32Sfloat);
+        smaller.Description.Metadata.Kind = MetadataKind.Htile;
+        smaller.Description.Metadata.Range = new GuestSpan(htile, HtileBytes);
+        harness.AcquireDepth(ref smaller, new DepthTargetUse(ImageAspectFlags.None, false));
+        Assert.True(harness.Images.HasStaleHtile(upper, 4));
+        if (cpuWrite)
+        {
+            presenter.Run(() => harness.Images.InvalidateMemory(upper, 4));
+            Assert.False(harness.Images.HasStaleHtile(upper, 4));
+            harness.Shutdown();
+            return;
+        }
+
+        // A worker leaves the read to the render thread.
+        Assert.True(harness.Images.OverlapsRegisteredHtile(upper, 4));
+        presenter.Run(() => harness.Images.PublishImagesUnderRawRead(upper, 4));
+        var word = Word(ReadHtile(presenter, upper), 0, 0);
+        harness.Shutdown();
+        Assert.Equal(ExpectedWord(0f, 0f, false, 1f), word);
+    }
+
     // A worker never decides on the live stale state, which a read the render thread has yet to record may still clear: a read of
     // a registered HTile goes serial whether its words are stale or not.
     [Fact]

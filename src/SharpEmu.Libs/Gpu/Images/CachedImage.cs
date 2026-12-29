@@ -116,9 +116,22 @@ public sealed unsafe partial class CachedImage : IDisposable
     private bool _gpuModified;
     private bool _bufferModified;
     private bool _bufferHoldsGpuContents;
+    private SurfaceMetadata? _metadataRegistration;
 
     public ImageDescription Description;
-    internal SurfaceMetadata? MetadataRegistration;
+
+    // The images of every size a surface had in the same memory share its registration.
+    internal SurfaceMetadata? MetadataRegistration
+    {
+        get => _metadataRegistration;
+        set
+        {
+            if (value != null) value.ImageCount++;
+            if (_metadataRegistration != null) _metadataRegistration.ImageCount--;
+            _metadataRegistration = value;
+        }
+    }
+
     public readonly ImageBacking Backing = new();
     public readonly List<CachedImageView> Views = new();
     private CachedImageView[] _viewSnapshot = [];

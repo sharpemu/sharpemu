@@ -421,7 +421,7 @@ public sealed partial class GuestImageCache
             var metadataAddress = _surfaceMetadata.GetKeyAtIndex(index);
             if (metadataAddress >= end) break;
             var metadata = _surfaceMetadata.GetValueAtIndex(index);
-            var metadataSize = Math.Max(1UL, Math.Max(metadata.Size, Math.Max(metadata.RangeSize, metadata.FillSize)));
+            var metadataSize = Math.Max(metadata.Size, Math.Max(RegisteredHtileSize(metadata), metadata.FillSize));
             if (metadataAddress >= address || address - metadataAddress < metadataSize)
             {
                 RecordMetadataEvent("invalidate-cpu-write", metadataAddress);

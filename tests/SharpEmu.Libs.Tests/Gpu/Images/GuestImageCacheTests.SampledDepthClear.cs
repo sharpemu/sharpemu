@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using Silk.NET.Vulkan;
@@ -92,6 +93,68 @@ public sealed partial class GuestImageCacheTests
         harness.Images.SetMetadataSlice(metadataAddress, 0, false);
         Assert.True(harness.Images.ClearMetadata(metadataAddress));
         Assert.NotEqual(depthOnlyId, harness.Acquire(ref combined));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
+    // A title that changes its render size draws the new size into the same memory. The cache deletes the old one later, at any
+    // point of a picture: the depth the new one has drawn by then must not be cleared again.
+    [Fact]
+    public void AConsumedHtileClearOutlivesTheOtherSizeOfTheSurface()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var small = HtileDepth(address, metadataAddress, 1);
+        var large = AsDepthTarget(LinearRequest(address, 256, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(8, 8, 1), 1, 4, 1), Format.D32Sfloat);
+        large.Description.Metadata = small.Description.Metadata;
+        var smallId = harness.Acquire(ref small);
+        var largeId = harness.Acquire(ref large);
+        Assert.NotEqual(smallId, largeId);
+        Assert.True(harness.Images.ClearMetadata(metadataAddress));
+        Assert.True(harness.Images.SetMetadataSlice(metadataAddress, 0, false));
+
+        Delete(smallId);
+        Assert.Equal(largeId, harness.Acquire(ref large));
+        Assert.False(harness.Images.IsMetadataCleared(metadataAddress, 0));
+
+        // The last image takes the registration with it.
+        Delete(largeId);
+        Assert.False(harness.Images.IsMetadata(metadataAddress));
+        harness.Shutdown();
+
+        void Delete(ResourceSlotIdentifier id) => harness.Worker.Run(() =>
+        {
+            harness.Image(id).ClearGpuModified();
+            harness.Images.DeleteImageForTest(id);
+        });
+    }
+
+    // Both sizes share one registration. A clear of the whole HTile of the smaller one is a whole clear, though the larger one had more.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWholeHtileClearOfTheSmallerSizeIsTakenBesideTheLargerOne(bool masked)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var metadataAddress = address + 0x20000;
+        var small = HtileDepth(address, metadataAddress, 1);
+        small.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x8000);
+        var large = AsDepthTarget(LinearRequest(address, 256, Format.D32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(8, 8, 1), 1, 4, 1), Format.D32Sfloat);
+        large.Description.Metadata = small.Description.Metadata;
+        large.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x10000);
+        harness.Acquire(ref large);
+        var smallId = harness.Acquire(ref small);
+        harness.Images.SetMetadataSlice(metadataAddress, 0, false);
+
+        if (masked) harness.Images.NoteMaskedHtileDepthClear(metadataAddress, 0x8000, 1f);
+        else harness.Images.ClearRewrittenHtile(metadataAddress, 0x8000);
+        Assert.Equal(smallId, harness.Acquire(ref small));
         Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
         harness.Shutdown();
     }

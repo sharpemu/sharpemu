@@ -1142,7 +1142,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
             metadata.SliceCount = image.Description.Resources.Layers;
-            metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
+            // The bound size alone: the registration outlives the other sizes of its surface. A view of the first layers names their part.
+            metadata.RangeSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers) * image.Description.Resources.Layers;
             metadata.HasStencil = request.Description.HasStencil;
             metadata.StartsImage = request.Description.Data.Address == image.Description.Data.Address;
             // A fill tells by its size which layers it covers, also when no bind has rendered to them yet.

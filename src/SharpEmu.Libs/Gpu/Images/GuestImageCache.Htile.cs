@@ -100,7 +100,7 @@ public sealed partial class GuestImageCache
     // Called under the lock after the bind registered (or kept) the HTile at the address.
     private void NoteHtileRegistered(ulong address, SurfaceMetadata metadata)
     {
-        var end = address + Math.Max(1UL, metadata.RangeSize);
+        var end = address + RegisteredHtileSize(metadata);
         foreach (var range in _htileRanges)
         {
             if (range.Begin == address && range.End == end)
@@ -111,6 +111,10 @@ public sealed partial class GuestImageCache
 
         RebuildHtileRanges();
     }
+
+    // The surface can be bound with fewer layers than still have words to write.
+    private static ulong RegisteredHtileSize(SurfaceMetadata metadata) =>
+        Math.Max(Math.Max(1UL, metadata.RangeSize), metadata.StaleMask == 0 ? 0 : metadata.StaleRangeSize);
 
     // Called under the lock after the registration at the address was removed, replaced or invalidated.
     private void RefreshHtileRanges(ulong address)
@@ -132,7 +136,7 @@ public sealed partial class GuestImageCache
         {
             if (metadata.Kind == SurfaceMetadataKind.HTile && !metadata.Invalidated)
             {
-                (ranges ??= []).Add(new HtileRange(address, address + Math.Max(1UL, metadata.RangeSize)));
+                (ranges ??= []).Add(new HtileRange(address, address + RegisteredHtileSize(metadata)));
             }
         }
 
