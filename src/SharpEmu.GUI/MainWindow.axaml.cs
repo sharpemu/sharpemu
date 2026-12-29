@@ -155,6 +155,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _consoleFlushTimer;
     private readonly DispatcherTimer _libraryLayoutTimer;
     private readonly DispatcherTimer _settingsSaveTimer;
+    private readonly DispatcherTimer _environmentSliderSaveTimer;
 
     private GuiSettings _settings = new();
     private EmulatorProcess? _emulator;
@@ -291,6 +292,11 @@ public partial class MainWindow : Window
             _settingsSaveTimer.Stop();
             _settings.Save();
         };
+        _environmentSliderSaveTimer = new DispatcherTimer(DispatcherPriority.Normal)
+        {
+            Interval = TimeSpan.FromMilliseconds(200),
+        };
+        _environmentSliderSaveTimer.Tick += (_, _) => FlushPendingEnvironmentSliderSave();
         CarouselAddFolderButton.Click += (_, _) => StartAddFolderFromTile();
         EmptyStateAddFolderButton.Click += (_, _) => StartAddFolderFromTile();
         GameList.AddHandler(PointerPressedEvent, OnCarouselPointerPressed, RoutingStrategies.Tunnel, handledEventsToo: true);
@@ -756,6 +762,7 @@ public partial class MainWindow : Window
         OptionsGeneralNav,
         OptionsLoggingNav,
         OptionsGraphicsNav,
+        OptionsAudioNav,
         OptionsControllersNav,
         OptionsPssrNav,
         OptionsEnvironmentNav,
@@ -770,6 +777,7 @@ public partial class MainWindow : Window
         OptionsGeneralPanel,
         OptionsLoggingPanel,
         OptionsGraphicsPanel,
+        OptionsAudioPanel,
         OptionsControllersPanel,
         OptionsPssrPanel,
         OptionsEnvironmentPanel,
@@ -1453,6 +1461,7 @@ public partial class MainWindow : Window
             return;
         }
 
+        FlushPendingEnvironmentSliderSave();
         _isClosing = true;
         Sheets.CloseAll();
         Interlocked.Increment(ref _libraryScanGeneration);
@@ -1460,6 +1469,7 @@ public partial class MainWindow : Window
         _consoleFlushTimer.Stop();
         _libraryLayoutTimer.Stop();
         _settingsSaveTimer.Stop();
+        _environmentSliderSaveTimer.Stop();
         _gamepadTimer.Stop();
     }
 

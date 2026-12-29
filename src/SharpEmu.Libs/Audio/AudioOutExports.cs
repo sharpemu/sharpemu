@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.HLE.Host.Sdl;
 using SharpEmu.Libs.Kernel;
 using System.Buffers;
 using System.Buffers.Binary;
@@ -647,13 +648,13 @@ public static class AudioOutExports
             return Volatile.Read(ref _controllerFactoryForTests)?.Invoke(frequency);
         }
 
-        if (HostPlatform.Current.Audio is not IHostPcmAudioOutput pcm)
-        {
-            return null;
-        }
-
         var maxQueuedBytes = (int)(frequency * ControllerChannels * sizeof(float) * (long)ControllerQueueMilliseconds / 1000);
-        var stream = pcm.TryOpenControllerStream(frequency, maxQueuedBytes, out var channels, speaker);
+        var stream = SdlHostAudio.TryOpenControllerStream(
+            HostPlatform.Current.Audio,
+            frequency,
+            maxQueuedBytes,
+            out var channels,
+            speaker);
         if (stream is not null && channels != ControllerChannels)
         {
             stream.Dispose();

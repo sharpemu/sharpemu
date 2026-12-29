@@ -13,22 +13,27 @@ namespace SharpEmu.GUI;
 
 /// <summary>
 /// Options that only some platforms have, and the emulator switches the launcher exposes from
-/// <see cref="EnvironmentSettings"/>: one row per switch, built in code with the same row, toggle
-/// and combo styles as the hand-written rows, in per-game options.
+/// <see cref="EnvironmentSettings"/>: one row per switch, built in code with the same row, toggle,
+/// slider and combo styles as the hand-written rows, in per-game options.
 /// </summary>
 public partial class MainWindow
 {
     private readonly List<EnvironmentSettingControl> _gameEnvironmentSettings = new();
     private DispatcherTimer? _clearShaderCacheTimer;
+    private Action? _pendingEnvironmentSliderSave;
 
     /// <summary>One emulator switch and the control that edits it.</summary>
     private sealed class EnvironmentSettingControl(
         EnvironmentSetting setting,
         ToggleSwitch? toggle,
         ComboBox? combo,
-        List<LocalizedChoice>? choices)
+        List<LocalizedChoice>? choices,
+        Slider? slider = null,
+        TextBlock? sliderValue = null)
     {
         public EnvironmentSetting Setting { get; } = setting;
+
+        public ComboBox? Combo => combo;
 
         public List<LocalizedChoice>? Choices => choices;
 
@@ -37,6 +42,15 @@ public partial class MainWindow
             if (toggle is not null)
             {
                 toggle.IsChecked = EnvironmentSettings.IsEnabled(entries, Setting);
+                return;
+            }
+
+            if (slider is not null)
+            {
+                slider.Value = EnvironmentSettings.ParseSliderValue(
+                    Setting,
+                    EnvironmentSettings.GetChoice(entries, Setting));
+                SyncSliderText();
                 return;
             }
 
@@ -68,7 +82,22 @@ public partial class MainWindow
             }
 
             var value = EnvironmentSettings.GetChoice(entries, Setting);
+            if (slider is not null)
+            {
+                return EnvironmentSettings.FormatSliderDisplay(
+                    Setting,
+                    EnvironmentSettings.ParseSliderValue(Setting, value));
+            }
+
             return choices!.FirstOrDefault(c => string.Equals(c.Value, value, StringComparison.OrdinalIgnoreCase))?.Label ?? value;
+        }
+
+        public void SyncSliderText()
+        {
+            if (slider is not null && sliderValue is not null)
+            {
+                sliderValue.Text = EnvironmentSettings.FormatSliderDisplay(Setting, slider.Value);
+            }
         }
 
         public void Store(List<string> entries)
@@ -76,6 +105,13 @@ public partial class MainWindow
             if (toggle is not null)
             {
                 EnvironmentSettings.SetEnabled(entries, Setting, toggle.IsChecked == true);
+            }
+            else if (slider is not null)
+            {
+                EnvironmentSettings.SetChoice(
+                    entries,
+                    Setting,
+                    EnvironmentSettings.FormatSliderNumber(slider.Value));
             }
             else if (combo!.SelectedItem is LocalizedChoice choice)
             {
@@ -102,16 +138,31 @@ public partial class MainWindow
         {
             [EnvironmentSettingGroup.Performance] = GamePerformanceHost,
             [EnvironmentSettingGroup.Compatibility] = GameCompatibilityHost,
-            [EnvironmentSettingGroup.Audio] = GameAudioHost,
             [EnvironmentSettingGroup.Debug] = GameDebugExtraHost,
         };
 
         foreach (var setting in EnvironmentSettings.All)
         {
             var perGame = CreateEnvironmentSettingRow(setting, "Game", PersistOpenGameSettings, out var gameControl);
-            gameHosts[setting.Group].Children.Add(perGame);
+            var host = setting.Group == EnvironmentSettingGroup.Audio
+                ? setting.Id switch
+                {
+                    "AudioReserve" or "AudioStretch" or "AudioAdvanceSleep" => GameAudioOut2Host,
+                    "AudioControllerSpeaker" or "AudioControllerSpeakerVolume" or
+                        "AudioControllerHapticVolume" or "AudioHapticRumble" => GameAudioControllerHost,
+                    _ => GameAudioPlaybackHost,
+                }
+                : gameHosts[setting.Group];
+            host.Children.Add(perGame);
             _gameEnvironmentSettings.Add(gameControl);
             _gameEnvironmentSettingRows.Add((perGame, gameControl));
+        }
+
+        var backend = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioBackend");
+        var device = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioDevice");
+        if (backend is not null && device is not null)
+        {
+            HookAudioDeviceChoices(backend, device);
         }
 
         OpenShaderCacheButton.Click += (_, _) => OpenFolder(EmulatorShaderCacheRoot());
@@ -164,11 +215,71 @@ public partial class MainWindow
             return row;
         }
 
+        if (setting.Kind == EnvironmentSettingKind.Slider)
+        {
+            var initial = EnvironmentSettings.ParseSliderValue(setting, setting.DefaultChoice);
+            var slider = new Slider
+            {
+                Name = $"{namePrefix}{setting.Id}Slider",
+                Minimum = setting.SliderMinimum,
+                Maximum = setting.SliderMaximum,
+                SmallChange = setting.SliderStep,
+                LargeChange = Math.Max(setting.SliderStep, setting.SliderStep * 5),
+                TickFrequency = setting.SliderStep,
+                IsSnapToTickEnabled = true,
+                Value = initial,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+            };
+            slider.Classes.Add("appearanceSlider");
+            var valueText = new TextBlock
+            {
+                Name = $"{namePrefix}{setting.Id}Value",
+                Text = EnvironmentSettings.FormatSliderDisplay(setting, initial),
+                Classes = { "sliderValue" },
+            };
+            var panel = new StackPanel
+            {
+                Orientation = Avalonia.Layout.Orientation.Horizontal,
+                Spacing = 12,
+                VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
+                Children = { slider, valueText },
+            };
+            var rowControl = new EnvironmentSettingControl(setting, null, null, null, slider, valueText);
+            slider.ValueChanged += (_, _) =>
+            {
+                rowControl.SyncSliderText();
+                if (!_isLoadingGameSettings)
+                {
+                    ScheduleEnvironmentSliderSave(changed);
+                }
+            };
+            control = rowControl;
+            row.Content = panel;
+            return row;
+        }
+
         var choices = setting.Choices!
             .Select(choice => choice.Label is { } label
                 ? LocalizedChoice.Literal(choice.Value, label)
                 : LocalizedChoice.FromKey(choice.Value, $"Setting.{setting.Id}.{choice.Value}"))
             .ToList();
+        if (string.Equals(setting.Id, "AudioBackend", StringComparison.Ordinal))
+        {
+            choices.RemoveAll(choice =>
+                (string.Equals(choice.Value, "winmm", StringComparison.OrdinalIgnoreCase) && !OperatingSystem.IsWindows()) ||
+                (string.Equals(choice.Value, "alsa", StringComparison.OrdinalIgnoreCase) && !OperatingSystem.IsLinux()));
+        }
+        else if (string.Equals(setting.Id, "AudioDevice", StringComparison.Ordinal))
+        {
+            foreach (var device in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDeviceNames())
+            {
+                if (!choices.Any(choice => string.Equals(choice.Value, device, StringComparison.OrdinalIgnoreCase)))
+                {
+                    choices.Add(LocalizedChoice.Literal(device, device));
+                }
+            }
+        }
+
         foreach (var choice in choices)
         {
             choice.Refresh(Localization.Instance);
@@ -189,6 +300,67 @@ public partial class MainWindow
         return row;
     }
 
+    private void HookAudioDeviceChoices(EnvironmentSettingControl backend, EnvironmentSettingControl device)
+    {
+        if (backend.Combo is null || device.Combo is null || device.Choices is null)
+        {
+            return;
+        }
+
+        backend.Combo.SelectionChanged += (_, _) =>
+        {
+            if (_isLoadingGameSettings)
+            {
+                return;
+            }
+
+            var selectedBackend = (backend.Combo.SelectedItem as LocalizedChoice)?.Value;
+            RefreshAudioDeviceChoices(device, selectedBackend);
+        };
+    }
+
+    private void RefreshAudioDeviceChoices(EnvironmentSettingControl device, string? backend)
+    {
+        if (device.Combo is null || device.Choices is null)
+        {
+            return;
+        }
+
+        var selected = (device.Combo.SelectedItem as LocalizedChoice)?.Value
+            ?? EnvironmentSettings.GetChoice([], device.Setting);
+        device.Choices.Clear();
+        var autoChoice = device.Setting.Choices?.FirstOrDefault(c => string.Equals(c.Value, "auto", StringComparison.OrdinalIgnoreCase));
+        device.Choices.Add(autoChoice?.Label is { } label
+            ? LocalizedChoice.Literal("auto", label)
+            : LocalizedChoice.FromKey("auto", $"Setting.{device.Setting.Id}.auto"));
+        foreach (var name in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDeviceNames(backend))
+        {
+            if (!device.Choices.Any(c => string.Equals(c.Value, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                device.Choices.Add(LocalizedChoice.Literal(name, name));
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(selected) &&
+            !device.Choices.Any(c => string.Equals(c.Value, selected, StringComparison.OrdinalIgnoreCase)))
+        {
+            device.Choices.Add(LocalizedChoice.Literal(selected, selected));
+        }
+
+        foreach (var choice in device.Choices)
+        {
+            choice.Refresh(Localization.Instance);
+        }
+
+        device.Combo.ItemsSource = device.Choices.ToArray();
+        var match = device.Choices.FirstOrDefault(c => string.Equals(c.Value, selected, StringComparison.OrdinalIgnoreCase))
+            ?? device.Choices[0];
+        if (!ReferenceEquals(device.Combo.SelectedItem, match))
+        {
+            device.Combo.SelectedItem = match;
+        }
+    }
+
     private static Binding LocalizedBinding(string key) =>
         new($"[{key}]") { Source = Localization.Instance };
 
@@ -203,12 +375,53 @@ public partial class MainWindow
         }
     }
 
+    // Dragging a slider raises ValueChanged for every step; keep the displayed value and
+    // percentage immediate, but settle the writes until the drag pauses or the page closes.
+    private void ScheduleEnvironmentSliderSave(Action changed)
+    {
+        _pendingEnvironmentSliderSave = changed;
+        _environmentSliderSaveTimer.Stop();
+        if (!_isClosing)
+        {
+            _environmentSliderSaveTimer.Start();
+        }
+    }
+
+    private void FlushPendingEnvironmentSliderSave()
+    {
+        _environmentSliderSaveTimer.Stop();
+        var changed = _pendingEnvironmentSliderSave;
+        _pendingEnvironmentSliderSave = null;
+        changed?.Invoke();
+    }
+
+    private void CancelPendingEnvironmentSliderSave()
+    {
+        _environmentSliderSaveTimer.Stop();
+        _pendingEnvironmentSliderSave = null;
+    }
+
     private void LoadGameEnvironmentSettings(IReadOnlyList<string> entries)
     {
         foreach (var control in _gameEnvironmentSettings)
         {
             control.Load(entries);
         }
+
+        SyncAudioDeviceChoicesWithBackend(entries);
+    }
+
+    private void SyncAudioDeviceChoicesWithBackend(IEnumerable<string> entries)
+    {
+        var backend = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioBackend");
+        var device = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "AudioDevice");
+        if (backend is null || device is null)
+        {
+            return;
+        }
+
+        var selectedBackend = EnvironmentSettings.GetChoice(entries, backend.Setting);
+        RefreshAudioDeviceChoices(device, selectedBackend);
     }
 
     private void StoreGameEnvironmentSettings(List<string> entries)

@@ -13,6 +13,8 @@ internal sealed class PosixHostAudio : IHostAudioOutput
 
     public IHostAudioStream OpenStereoPcm16Stream(uint sampleRate, int maxQueuedPcmBytes = 32 * 1024)
     {
-        return new PosixAlsaAudioStream(sampleRate, maxQueuedPcmBytes);
+        return HostAudioSettings.Wrap(
+            new PosixAlsaAudioStream(sampleRate, maxQueuedPcmBytes),
+            HostPcmFormat.Signed16);
     }
 }
