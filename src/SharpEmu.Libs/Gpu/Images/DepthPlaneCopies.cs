@@ -34,8 +34,9 @@ internal sealed unsafe class DepthPlaneCopies : IDisposable
     // False when the images need the driver's copy.
     internal bool TryCopy(CachedImage source, CachedImage destination)
     {
+        // A device need not sample the depth-stencil format.
         var reads = source.Backing.Format == Format.D32SfloatS8Uint && destination.Backing.Format == Format.R32Sfloat &&
-                    (destination.Backing.Usage & ImageUsageFlags.StorageBit) != 0;
+                    (source.Backing.Usage & ImageUsageFlags.SampledBit) != 0 && (destination.Backing.Usage & ImageUsageFlags.StorageBit) != 0;
         var writes = source.Backing.Format == Format.R32Sfloat && destination.Backing.Format == Format.D32SfloatS8Uint &&
                      (source.Backing.Usage & ImageUsageFlags.SampledBit) != 0;
         if ((!reads && !writes) || !IsSinglePlane(source) || !IsSinglePlane(destination) ||

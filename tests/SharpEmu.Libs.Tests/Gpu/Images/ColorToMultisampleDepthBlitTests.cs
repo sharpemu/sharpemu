@@ -249,6 +249,12 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         var stencil = ImageTestHarness.Pattern((int)(width * height), 5);
         harness.UploadImage(depth, first, depthCopies);
         harness.UploadImage(depth, stencil, stencilCopies);
+        // A device need not sample the format or store to R32F; such images keep the driver's copy.
+        if ((depth.Backing.Usage & ImageUsageFlags.SampledBit) == 0 || (color.Backing.Usage & ImageUsageFlags.StorageBit) == 0)
+        {
+            Assert.False(harness.Run(() => planes.TryCopy(depth, color)));
+            return;
+        }
 
         Assert.True(harness.Run(() => planes.TryCopy(depth, color)));
         Assert.Equal(first, harness.ReadImage(color, ImageTestHarness.WholeImageCopies(colorInfo, 0), (ulong)first.Length));
@@ -257,6 +263,10 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         Assert.True(harness.Run(() => planes.TryCopy(color, depth)));
         Assert.Equal(second, harness.ReadImage(depth, depthCopies, (ulong)second.Length));
         Assert.Equal(stencil, harness.ReadImage(depth, stencilCopies, (ulong)stencil.Length));
+
+        // As on a device that cannot sample the format: the images are created without the usage.
+        depth.Backing.Usage &= ~ImageUsageFlags.SampledBit;
+        Assert.False(harness.Run(() => planes.TryCopy(depth, color)));
         harness.AssertNoValidationMessages();
 
         static byte[] DepthValues(int seed)
