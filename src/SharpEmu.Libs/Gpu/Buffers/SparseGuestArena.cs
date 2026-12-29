@@ -237,7 +237,7 @@ internal sealed unsafe class SparseGuestArena
         var submitted = false;
         // Every block aliases the zero block, so clearing the first clears it.
         Submit(binds, binds.AsSpan(0, 1), ref submitted);
-        foreach (var bind in _binds) Wait(bind);
+        // The queue orders the clear before every use (Submit).
     }
 
     // The same bracket as SparseAddressTable.Submit: sparse bindings have no implicit ordering with command buffers, so

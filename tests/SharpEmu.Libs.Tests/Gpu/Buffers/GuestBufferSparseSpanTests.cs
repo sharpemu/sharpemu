@@ -22,6 +22,30 @@ public sealed class GuestBufferSparseSpanTests : IClassFixture<HeadlessVulkanFix
 
     private bool Ready() => GatePrerequisites.Ready(_vulkan) && SparseGuestArena.IsSupported(_vulkan!.DeviceInfo);
 
+    [Fact]
+    public void InitialZeroBindIsRetiredLikeLaterBinds()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var arena = harness.Worker.Run(() => SparseGuestArena.TryCreate(_vulkan!.DeviceInfo, harness.Scheduler, 0x200000, 0x400000));
+        Assert.NotNull(arena);
+        try
+        {
+            // Pending records fence ownership even if this small clear already finished on the device.
+            var binds = (System.Collections.IList)typeof(SparseGuestArena)
+                .GetField("_binds", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(arena)!;
+            var bind = Assert.Single(binds);
+            Assert.True((bool)bind!.GetType().GetField("Pending")!.GetValue(bind)!);
+            using var buffer = new GpuBuffer(arena, arena.Base, arena.Size);
+            Assert.Equal(new byte[4096], harness.ReadBack(buffer, arena.Size - 4096, 4096));
+        }
+        finally
+        {
+            arena.Release();
+        }
+        harness.Shutdown();
+    }
+
     private static byte[] Pattern(ulong size, int seed) =>
         Enumerable.Range(0, (int)size).Select(index => (byte)(index * 7 + (index >> 12) + seed)).ToArray();
 
