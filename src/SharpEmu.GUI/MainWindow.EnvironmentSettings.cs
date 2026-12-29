@@ -271,16 +271,6 @@ public partial class MainWindow
                 (string.Equals(choice.Value, "winmm", StringComparison.OrdinalIgnoreCase) && !OperatingSystem.IsWindows()) ||
                 (string.Equals(choice.Value, "alsa", StringComparison.OrdinalIgnoreCase) && !OperatingSystem.IsLinux()));
         }
-        else if (string.Equals(setting.Id, "AudioDevice", StringComparison.Ordinal))
-        {
-            foreach (var device in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDeviceNames())
-            {
-                if (!choices.Any(choice => string.Equals(choice.Value, device, StringComparison.OrdinalIgnoreCase)))
-                {
-                    choices.Add(LocalizedChoice.Literal(device, device));
-                }
-            }
-        }
 
         foreach (var choice in choices)
         {
