@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Host.Posix;
 using SharpEmu.HLE.Host.Sdl;
 using SharpEmu.HLE.Host.Windows;
 
@@ -24,8 +25,7 @@ public static class AudioDeviceCatalog
 
             if (normalized == "alsa")
             {
-                // ALSA device names are not enumerated here; keep the manual/default choice.
-                return [];
+                return PosixHostAudio.GetPlaybackDeviceNames();
             }
 
             return SdlHostAudio.GetPlaybackDeviceNames();
