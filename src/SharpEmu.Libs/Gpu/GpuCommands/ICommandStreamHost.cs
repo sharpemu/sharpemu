@@ -100,7 +100,9 @@ public readonly record struct EndOfPipeWrite(
     ulong FlipRequestId = 0,
     bool WaitForGpu = false,
     // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the host names the GPU tick that completes this write.
-    EndOfPipeLanding? Landing = null);
+    EndOfPipeLanding? Landing = null,
+    // The value is a time, that of the read of the packet. The interrupt comes with that of the GPU when the host can tell it.
+    bool IsClock = false);
 
 // Everything a packet handler needs from the renderer, the caches, the scheduler and video out.
 public interface ICommandStreamHost
@@ -311,6 +313,11 @@ public interface ICommandStreamHost
     }
 
     bool TryDeferEndOfPipe(int queueId, in EndOfPipeWrite write) => false;
+
+    // The label at the address holds the time of the read of its packet. A host that can tell when the GPU gets there gives its programs that time.
+    void TakeTime(int queueId, ulong address, ulong read)
+    {
+    }
 
     void RecordEndOfPipe(in EndOfPipeWrite write);
 

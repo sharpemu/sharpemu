@@ -63,7 +63,7 @@ internal static partial class VulkanVideoPresenter
             public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
-            // Takes its place among the occlusion queries when the segment around the call joins.
+            // Takes its place among the occlusion queries when the segment around the call joins. The time of a clock is recorded in the segment.
             public PendingGuestPublications.Entry? Dump;
             public ulong Address;
             public byte[]? Data;
@@ -1611,6 +1611,7 @@ internal static partial class VulkanVideoPresenter
             }
 
             var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
+            if (item.Dump is { Clock: true } clock) clock.Stamped = true;
             Execute(item);
             NoteItemCost(item, Diagnostics.ItemCostTally.Joined, started);
         }

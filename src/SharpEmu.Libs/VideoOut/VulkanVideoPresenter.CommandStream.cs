@@ -1416,8 +1416,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (OnCommandThread)
             {
                 uint[]? words = null;
-                // The words of an HTile are generated when the render thread gets to the copy, so nothing stands in for them before.
-                var known = !sourceIsGds && !_imageCache.OverlapsRegisteredHtile(source, size);
+                // The words of an HTile are generated when the render thread gets to the copy, and the time of a clock is known by then, so nothing
+                // stands in for them before.
+                var known = !sourceIsGds && !NoteTimeRead(source, size) && !_imageCache.OverlapsRegisteredHtile(source, size);
                 if (known && !destinationIsGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((destination | size) & 3) == 0)
                 {
                     var settled = new uint[size / sizeof(uint)];

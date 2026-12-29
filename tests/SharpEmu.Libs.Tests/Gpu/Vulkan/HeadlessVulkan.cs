@@ -183,6 +183,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SamplerFilterMinmax { get; private init; }
     // Depth and color images of one texel size copy into each other directly (VK_KHR_maintenance8).
     public bool DepthColorCopy { get; private init; }
+    public string? EndOfPipeClockExtension { get; private init; }
     public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device)
     {
         MemoryBudgetSupported = MemoryBudgetSupported, StorageImageMultisampleSupported = StorageImageMultisample,
@@ -652,6 +653,16 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &robustness2Features;
         }
         var extensionNames = new List<string>();
+        var hostQueryReset = new PhysicalDeviceHostQueryResetFeatures { SType = StructureType.PhysicalDeviceHostQueryResetFeatures };
+        var hostQueryResetQuery = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &hostQueryReset };
+        vk.GetPhysicalDeviceFeatures2(physical, &hostQueryResetQuery);
+        var endOfPipeClock = hostQueryReset.HostQueryReset ? Array.Find(EndOfPipeClock.Extensions, name => HasDeviceExtensions(vk, physical, [name])) : null;
+        if (endOfPipeClock is not null)
+        {
+            hostQueryReset.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &hostQueryReset;
+            extensionNames.Add(endOfPipeClock);
+        }
         const string maintenance8Extension = "VK_KHR_maintenance8";
         var maintenance8 = new PhysicalDeviceMaintenance8FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance8FeaturesKhr };
         if (HasDeviceExtensions(vk, physical, [maintenance8Extension]))
@@ -826,6 +837,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ShaderDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
             DepthColorCopy = depthColorCopy,
+            EndOfPipeClockExtension = endOfPipeClock,
         };
         if (sparseTable)
         {

@@ -2537,7 +2537,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    // A held command write or a pending dump lands before the shader reads the range.
+                    // A held command write, a pending dump or the time of a clock lands before the shader reads the range.
+                    _presenter.NoteTimeRead(range.Base, size);
                     CompleteOverlappingPublications(range.Base, size, includeLabels: false);
                     // Stream buffers do not populate the device-address page table.
                     _ = FindBuffer(range.Base, size);

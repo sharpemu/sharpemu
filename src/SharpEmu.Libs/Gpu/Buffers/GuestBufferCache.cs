@@ -151,7 +151,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public IGuestImageCache? ImageCache { get; set; }
 
     // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write }
+    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write, Overwrite }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
@@ -1517,7 +1517,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void WriteHostMemory(ulong guestAddress, ReadOnlySpan<byte> data)
     {
-        CompleteGuestPublications?.Invoke(guestAddress, (ulong)data.Length, PublicationAccess.Write);
+        CompleteGuestPublications?.Invoke(guestAddress, (ulong)data.Length, PublicationAccess.Overwrite);
         if (guestAddress == 0 || data.IsEmpty || (ulong)data.Length > ulong.MaxValue - guestAddress)
         {
             throw SubmissionScheduler.Fatal("The host DMA write range is invalid.");
@@ -1572,7 +1572,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void FillBufferCore(ulong guestAddress, ulong size, uint value, bool isGds, bool publishFill)
     {
-        if (!isGds) CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        if (!isGds) CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Overwrite);
         if ((guestAddress & 3) != 0 || size == 0 || (size & 3) != 0 || size > ulong.MaxValue - guestAddress)
         {
             throw SubmissionScheduler.Fatal("The fill range must be aligned to four bytes.");
@@ -2011,7 +2011,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds, bool onGpu = false)
     {
-        if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);
+        if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Overwrite);
         if (!srcGds) CompleteGuestPublications?.Invoke(srcVaddr, size, PublicationAccess.HostRead);
         var dstMemory = !dstGds;
         var srcMemory = !srcGds;

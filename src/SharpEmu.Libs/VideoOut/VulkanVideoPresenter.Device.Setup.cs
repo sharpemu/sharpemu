@@ -8,6 +8,7 @@ using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut.Upscaling;
 using SharpEmu.Libs.VideoOut.Upscaling.Fsr;
 using SharpEmu.Libs.VideoOut.Upscaling.Streamline;
@@ -1009,6 +1010,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // Minimum and maximum sampler reductions (the sampler descriptor's FILTER_MODE).
         private bool _supportsSamplerFilterMinmax;
         private string _deviceConfigurationSignature = "";
+        // The clock extension of a device that can tell when it gets to an end-of-pipe clock write.
+        private string? _endOfPipeClockExtension;
         private bool _dynamicStorageImageIndexing;
         private bool _nonUniformStorageImageIndexing;
 
@@ -1017,7 +1020,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var names = new List<string>();
             for (var index = 0; index < count; index++)
             {
-                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name and not (Maintenance7ExtensionName or NestedCommandBufferExtensionName or UnusedAttachmentsExtensionName))
+                if (SilkMarshal.PtrToString((nint)extensions[index]) is { } name and not (Maintenance7ExtensionName or NestedCommandBufferExtensionName or UnusedAttachmentsExtensionName) &&
+                    !EndOfPipeClock.Extensions.Contains(name))
                 {
                     names.Add(name);
                 }
@@ -1494,6 +1498,7 @@ internal static unsafe partial class VulkanVideoPresenter
             };
             _vk.GetPhysicalDeviceFeatures2(_physicalDevice, &featuresQuery);
             var supportedVulkan12Features = vulkan12Features;
+            _endOfPipeClockExtension = vulkan12Features.HostQueryReset ? Array.Find(EndOfPipeClock.Extensions, IsDeviceExtensionAvailable) : null;
             var supportedVulkan13Features = vulkan13Features;
             _supportsMeshShader = meshExtensionAvailable && meshFeatures.MeshShader &&
                 vulkan13Features.ComputeFullSubgroups &&
@@ -1634,7 +1639,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var dynamicExtensionPointers = new List<nint>();
             try
             {
-                var extensions = stackalloc byte*[39 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
+                var extensions = stackalloc byte*[40 + FsrDeviceFeatures.ExtensionCount + streamlineDeviceExtensions.Count + (_xess?.DeviceExtensions.Count ?? 0)];
                 var extensionCount = 0u;
                 extensions[extensionCount++] = swapchainExtension;
                 if (enableCheckpoints)
@@ -1651,6 +1656,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     extensions[extensionCount++] = pageableExtension;
                 }
                 extensions[extensionCount++] = pushDescriptorExtension;
+                if (_endOfPipeClockExtension is not null)
+                {
+                    var pointer = SilkMarshal.StringToPtr(_endOfPipeClockExtension);
+                    dynamicExtensionPointers.Add(pointer);
+                    extensions[extensionCount++] = (byte*)pointer;
+                }
                 if (supportsViewportIndexLayer)
                 {
                     extensions[extensionCount++] = viewportIndexLayerExtension;
@@ -1806,6 +1817,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     SType = StructureType.PhysicalDeviceVulkan12Features,
                     TimelineSemaphore = true,
                     BufferDeviceAddress = true,
+                    HostQueryReset = _endOfPipeClockExtension is not null,
                     ShaderSharedInt64Atomics = supportsSharedInt64Atomics,
                     ShaderBufferInt64Atomics = supportsBufferInt64Atomics,
                     ShaderFloat16 = _nativeFloat16Conversions,

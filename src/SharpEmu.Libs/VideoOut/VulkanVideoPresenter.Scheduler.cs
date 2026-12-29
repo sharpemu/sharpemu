@@ -29,6 +29,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal SubmissionScheduler _scheduler = null!;
         internal VulkanCommandProfile? _gpuCommandProfile;
         internal VulkanOcclusionQueries? _occlusionQueries;
+        internal EndOfPipeClock? _endOfPipeClock;
         internal bool _supportsPreciseOcclusion;
         internal int _occlusionQueueId;
         internal GpuDeviceInfo _deviceInfo = null!;
@@ -64,6 +65,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 PrepareSubmission,
                 CompleteGuestSubmission,
                 _ => WakeRenderThread()) { CompletionOnlyWakesRenderer = true, SubmissionCallbackOnlyRetiresResources = true };
+            if (_endOfPipeClockExtension is not null)
+                _endOfPipeClock = EndOfPipeClock.Create(_vk, _physicalDevice, _device, _queueFamilyIndex, _endOfPipeClockExtension, PendingPublicationLimit);
         }
 
         private void PrepareSubmission(SubmitBundle bundle)
@@ -101,9 +104,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _guestBacking = backing;
             _bufferCache = new GuestBufferCache(_deviceInfo, _scheduler, _relay, memory.Pages, guest, backing);
             _bufferCache.GpuMemory = memory;
-            _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
-                includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
-                skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            _bufferCache.CompleteGuestPublications = CompletePublicationsFor;
             _bufferCache.HasGuestPublication = HasPendingMemoryPublication;
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
             _bufferCache.OverlayHeldWrites = OverlayHeldWrites;

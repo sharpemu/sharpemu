@@ -1958,6 +1958,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (work is null)
                         {
                             if (isStore) RecordSliceStore(slice.Items[index]);
+                            else if (slice.Items[index].Dump is { Clock: true } clock) _presenter._endOfPipeClock!.Record(_workerBuffer!, clock.Query);
                             else if (slice.Items[index].Dump is not null) RecordSliceDump(segment, index);
                             segment.Attached++;
                             segment.Count++;
@@ -2437,7 +2438,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var publicationOrdinal = _presenter.GuestPublicationOrdinal;
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true))
+            // The time of a clock is not known yet: not to a copy of the bytes, and not to the slice that has the clock itself.
+            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true) || _presenter.NoteTimeRead(address, size))
             {
                 throw Serial("pending publication", resumable: true);
             }

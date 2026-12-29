@@ -78,7 +78,7 @@ internal static partial class VulkanVideoPresenter
             var length = (int)size;
             var pooled = length >= StoreBufferPool.ClassBytes;
             var data = pooled ? StoreBufferPool.Shared.Rent(length) : GC.AllocateUninitializedArray<byte>(length);
-            if (!TryPeekResidentGuestBytes(source, data.AsSpan(0, (int)sourceSize)))
+            if (!TryPeekKernelInput(source, data.AsSpan(0, (int)sourceSize)))
             {
                 if (pooled)
                 {
