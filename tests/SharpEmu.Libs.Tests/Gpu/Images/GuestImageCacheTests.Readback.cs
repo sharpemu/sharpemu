@@ -6,6 +6,7 @@ using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Memory.GuestMemory;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -522,6 +523,66 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.ReadFault(address + 0x1000));
         Assert.Equal(0x55aa55aau, harness.ReadUInt32(address + 0x1000));
         harness.Shutdown();
+    }
+
+    // A guest thread reads a page while the GPU thread is closing it, in a block of memory that the buffer tracker does not know: the fault is the image's.
+    [Fact]
+    public void LinearReadback_AReadWhileThePagesCloseWaitsForTheBytes()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var harness = new CacheHarness(_vulkan, viewHost: host);
+        var page = PageWithoutBufferRegion(harness, out var request);
+        harness.Images.SetLinearReadback(true);
+        var texture = request;
+        var image = harness.Acquire(ref texture);
+        Assert.False(harness.Store.DownloadToCpu(page, 8));
+        Task<bool>? read = null;
+        host.BeforeChangeAccess = (changed, _) =>
+        {
+            if (changed != page) return;
+            host.BeforeChangeAccess = null;
+            read = Task.Run(() => harness.ReadFault(page));
+            read.Wait(TimeSpan.FromMilliseconds(200));
+        };
+
+        var storage = AsStorage(request);
+        Assert.Equal(image, harness.Acquire(ref storage));
+
+        Assert.NotNull(read);
+        Assert.True(read.Wait(TimeSpan.FromSeconds(30)));
+        Assert.True(read.Result);
+        harness.Shutdown();
+    }
+
+    // Two guest threads fault on one page. The second gets to ask only when the page has opened again.
+    [Fact]
+    public void LinearReadback_AReadFaultThatComesLateIsRetried()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var page = PageWithoutBufferRegion(harness, out var request);
+        harness.Images.SetLinearReadback(true);
+        var storage = AsStorage(request);
+        var image = harness.Acquire(ref storage);
+        harness.Image(image).MarkRawWriteAfterGpuWrite();
+        Assert.True(harness.ReadFault(page));
+        Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(page));
+        Assert.False(harness.Store.DownloadToCpu(page, 8));
+
+        Assert.True(harness.ReadFault(page));
+
+        Assert.False(harness.ReadFault(page + 0x100000));
+        harness.Shutdown();
+    }
+
+    // The third page of an image of four. The upload of the image makes the tracker know the block of the first page alone.
+    private static ulong PageWithoutBufferRegion(CacheHarness harness, out ImageRequest request)
+    {
+        var address = harness.MapBacked(2 * TrackerLayout.BlockBytes, ReadWrite);
+        var page = (address + 0x2000 + TrackerLayout.BlockBytes - 1) & ~(TrackerLayout.BlockBytes - 1);
+        request = Color32(page - 0x2000, 0x1000);
+        return page;
     }
 
     // The pages of an image that is gone are open again, also under a buffer that blocks the reads of the same page.
