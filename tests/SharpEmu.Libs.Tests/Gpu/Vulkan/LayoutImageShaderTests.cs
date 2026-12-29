@@ -1256,10 +1256,13 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
         var target = run.Harness.CreateImage(description);
         var copies = ImageTestHarness.WholeImageCopies(description, 0);
         var texels = Enumerable.Repeat(start, (int)(ImageTestHarness.WholeImageBytes(description) / 4)).ToArray();
+        // The view a texture request makes: an atomic image is declared R32ui, whatever the T# says.
+        var request = ImageRequestBuilders.Texture(run.Snapshot.Images[0], ImageRequestBuilders.ShapeOf(run.Resources.Info.Images[0])).Request;
+        Assert.Equal(Format.R32Uint, request.View.Format);
         run.Harness.UploadImage(target, MemoryMarshal.AsBytes<uint>(texels), copies);
         var view = new DescriptorImageInfo
         {
-            ImageView = target.GetOrCreateView(ImageViewDescription.Default with { Format = description.PixelFormat, Usage = ImageUsageFlags.StorageBit }),
+            ImageView = target.GetOrCreateView(request.View),
             ImageLayout = ImageLayout.General,
         };
         run.Dispatch(run.BindImages(new Dictionary<int, DescriptorImageInfo[]> { [0] = [view] }), command =>
