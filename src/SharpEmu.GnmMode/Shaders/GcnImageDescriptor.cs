@@ -31,6 +31,20 @@ public static class GcnImageDescriptor
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
     private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format);
     private static readonly ConcurrentDictionary<ColorView, ColorLayout> ColorTargetViews = new();
+    // Track lookups, including misses, before reading either color map. A collision can only
+    // cause an extra invalidation: changing a marked bucket expires all cached descriptors.
+    private static readonly int[] ColorLookups = new int[1 << 16];
+
+    private static ref int ColorLookup(ulong address) =>
+        ref ColorLookups[(int)(unchecked((address >> 8) * 0x9E37_79B9_7F4A_7C15UL) >> 48)];
+
+    private static void NoteColorLookup(ulong address)
+    {
+        ref var lookup = ref ColorLookup(address);
+        if (Volatile.Read(ref lookup) == 0)
+            Interlocked.Exchange(ref lookup, 1);
+    }
+
     private readonly record struct LinearLayout(uint Pitch, uint Width, uint Height, GuestPixelFormat Format);
     private static readonly ConcurrentDictionary<ulong, LinearLayout> LinearPitches = new();
     private readonly record struct DepthLayout(ulong HostAddress, uint Width, uint Height, uint Layers, GuestPixelFormat Format,
@@ -81,6 +95,7 @@ public static class GcnImageDescriptor
     {
         ColorTargets.Clear();
         ColorTargetViews.Clear();
+        Array.Clear(ColorLookups);
         HostLayoutTargets.Reset();
         LinearPitches.Clear();
         DepthTargets.Clear();
@@ -109,10 +124,10 @@ public static class GcnImageDescriptor
             if (GnmDiagnostics.Log && !ColorTargets.ContainsKey(guestAddress))
                 Console.Error.WriteLine($"[GNMMODE][TRACE] GPU target address=0x{guestAddress:X} host=0x{target.BaseAddress:X} pitch={pitch} height={height} tile={tile} hostTile={target.TileMode} info=0x{target.Info:X8}.");
             var layout = new ColorLayout(pitch, height, tile, target.TileMode, target.BaseAddress, target.Height + 1, target);
-            var changed = StoreColorTarget(guestAddress, layout);
+            var invalidate = StoreColorTarget(guestAddress, layout);
             if (target.BaseAddress != guestAddress)
-                changed |= StoreColorTarget(target.BaseAddress, layout);
-            if (changed)
+                invalidate |= StoreColorTarget(target.BaseAddress, layout);
+            if (invalidate)
                 InvalidateNormalizations(NormalizationInvalidation.Color);
         }
     }
@@ -125,7 +140,9 @@ public static class GcnImageDescriptor
         if (changed)
             RememberColorView(address, in layout);
         ColorTargets[address] = layout;
-        return changed;
+        // Publish both maps before consuming the mark. A racing lookup either sees the
+        // new layout or forces the version check on its deferred work to fail.
+        return changed && Interlocked.Exchange(ref ColorLookup(address), 0) != 0;
     }
 
     private static void RememberColorView(ulong address, in ColorLayout layout)
@@ -145,6 +162,7 @@ public static class GcnImageDescriptor
         out ImageRequest sourceRequest, out ImageRequest destinationRequest)
     {
         sourceRequest = destinationRequest = default;
+        NoteColorLookup(source);
         if (!ColorTargets.TryGetValue(source, out var sourceLayout) || sourceLayout.GcnTile != 14 ||
             sourceLayout.Words.Dimension != 1 || sourceLayout.Words.MaxMip != 0 || sourceLayout.Words.SliceStart != 0 ||
             sourceLayout.Words.SliceMax != 0 || sourceLayout.Words.SamplesLog2 != 0 ||
@@ -153,6 +171,7 @@ public static class GcnImageDescriptor
             return false;
 
         var to = sourceLayout with { HostAddress = destination, Words = sourceLayout.Words with { BaseAddress = destination } };
+        NoteColorLookup(destination);
         if (ColorTargets.TryGetValue(destination, out var known))
         {
             if (known.Pitch != sourceLayout.Pitch || known.Height != sourceLayout.Height || known.GcnTile != sourceLayout.GcnTile ||
@@ -248,6 +267,7 @@ public static class GcnImageDescriptor
         }
         if (descriptor.TileMode != GuestTileMode.RenderTarget)
             return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex), layoutKey);
+        NoteColorLookup(descriptor.BaseAddress);
         if (ColorTargets.TryGetValue(descriptor.BaseAddress, out var color) && TileGeometry.IsExplicitTileMode(color.HostTile) &&
             (layoutKey == 0 || layoutKey == color.Words.GuestLayoutKey))
             return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex, color.HostTile), layoutKey);
@@ -448,6 +468,7 @@ public static class GcnImageDescriptor
         target = default;
         if (words[3] >> 28 != 9 || width > pitch)
             return false;
+        NoteColorLookup(addressBase);
         var matchesLatest = ColorTargets.TryGetValue(addressBase, out target) &&
             tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
         if (matchesLatest && width == target.Words.Width + 1 && height == target.HostHeight)

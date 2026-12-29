@@ -1193,6 +1193,48 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(gcn, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 123, "test-unobserved-pitch"));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ColorLayoutChangesInvalidateSampledAddressesIncludingMissesAndAliases(bool useAlias)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong guest = 0x1_1000_0000;
+            const ulong alias = 0x1_2000_0000;
+            const ulong unrelated = 0x1_3000_0000;
+            var target = new ColorTargetWords
+            {
+                BaseAddress = alias, Info = (12u << 2) | (7u << 8),
+                Attrib2 = (1919u << 14) | 1079, Attrib3 = (uint)GuestTileMode.RenderTarget << 14,
+            };
+            var other = target with { BaseAddress = unrelated };
+            uint[] image = [(uint)((useAlias ? alias : guest) >> 8), (12u << 20) | (7u << 26), 1919u | (1079u << 14),
+                (9u << 28) | (14u << 20) | 0xF2E, 1919u << 13, 0, 0, 0];
+            uint[] Normalize() => GcnImageDescriptor.Normalize(image, ShaderStage.Pixel, 1, "test");
+
+            Assert.Equal(new uint[8], Normalize());
+            var before = GcnImageDescriptor.NormalizationVersion;
+            GcnImageDescriptor.ObserveColorTarget(guest, in target, 1920, 1088, 14);
+            Assert.True(GcnImageDescriptor.NormalizationVersion > before);
+            Assert.Equal(alias, new TextureDescriptorWords(Normalize()).BaseAddress);
+
+            var sampled = GcnImageDescriptor.NormalizationVersion;
+            GcnImageDescriptor.ObserveColorTarget(unrelated, in other, 1920, 1088, 14);
+            GcnImageDescriptor.ObserveColorTarget(unrelated, in other, 1920, 540, 14);
+            GcnImageDescriptor.ObserveColorTarget(guest, in target, 1920, 1088, 14);
+            Assert.Equal(sampled, GcnImageDescriptor.NormalizationVersion);
+            GcnImageDescriptor.ObserveColorTarget(guest, in target, 1920, 540, 14);
+            Assert.True(GcnImageDescriptor.NormalizationVersion > sampled);
+            Assert.Equal(new uint[8], Normalize());
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Fact]
     public void ThinMicrotiledColorTargetAndTextureShareTheActualGuestSlice()
     {
