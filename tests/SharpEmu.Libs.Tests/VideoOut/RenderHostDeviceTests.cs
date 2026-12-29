@@ -1611,7 +1611,11 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                         pushDataStart: PushData.DwordCount),
                     StaticParameters = drawn.StaticParameters,
                 };
-                host.CreateGraphicsPipeline(description);
+                var first = host.CreateGraphicsPipeline(description);
+                var second = host.CreateGraphicsPipeline(description);
+                Assert.NotEqual(first.Pipeline, second.Pipeline);
+                Assert.NotEqual(0UL, first.Layout);
+                Assert.Equal(first.Layout, second.Layout);
             });
 
             // The pipeline's own layout, its pre-rasterization part's (no pixel set) and its pixel part's (no vertex set).
@@ -2085,7 +2089,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             var executor = new RenderExecutor(presenter.RenderHost,
                 new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices));
             presenter.Run(() => executor.DrawAuto(1, Banks(words), Draw()));
-            Assert.NotEmpty(pipelines);
+            var entry = Assert.Single(pipelines.Values.Cast<object>());
+            var description = (GraphicsPipelineDescription)entry.GetType().GetField("Description")!.GetValue(entry)!;
+            var layout = (PipelineLayout)entry.GetType().GetField("Layout")!.GetValue(entry)!;
+            var second = presenter.Run(() => ((IShaderPipelineHost)presenter.Instance).CreateGraphicsPipeline(description));
+            Assert.NotEqual(0UL, layout.Handle);
+            Assert.Equal(layout.Handle, second.Layout);
             Assert.NotEmpty(layouts);
         }
 

@@ -550,8 +550,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var payload = compiled!.Payload;
             var bindings = new List<DescriptorSetLayoutBinding>();
-            DescriptorSetLayout setLayout = default;
-            PipelineLayout pipelineLayout = default;
             ShaderModule module = default;
             Pipeline pipeline = default;
             DriverCacheShard? linkedCache = null;
@@ -579,19 +577,19 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 CollectLayoutBindings(bindings, layout, ShaderStage.Compute);
-                setLayout = CreateDescriptorSetLayout(bindings, out var usesPushDescriptors, out _);
+                var setLayout = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _, out var signature);
                 var identity = VulkanPipelineCacheStorage.CompiledShaderIdentity(payload);
                 var requiredSubgroupSize = ComputeRequiredSubgroupSize(record.Info);
                 if (!linked)
                 {
-                    handoverKey = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors),
+                    handoverKey = ComputeHandoverKey(identity, signature,
                         layout.UsesBindlessHeap, requiredSubgroupSize);
                     var claim = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     var owner = _computePrewarmBuilds.GetOrAdd(handoverKey, claim);
                     if (owner != claim) return owner.Task.GetAwaiter().GetResult();
                     build = claim;
                 }
-                pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.ComputeBit, layout.UsesBindlessHeap);
+                var pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.ComputeBit, layout.UsesBindlessHeap);
                 module = CreateShaderModule(payload);
                 linkedCache = linked ? CreateLinkedPipelineCache(record.Hash) : null;
                 var cache = ResolveGuestPipelineCache(linkedCache?.Cache);
@@ -599,14 +597,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 created = true;
                 if (cache.Handle == _pipelineCache.Handle) MarkPipelineCacheDirty();
                 // A plain record's pipeline waits, with the layouts it was compiled with, for the session's request (a
-                // linked one goes: the session links the callees its own program kept). The handover owns what it took;
-                // finally destroys the rest.
+                // linked one goes: the session links the callees its own program kept). The handover owns the pipeline;
+                // the presenter owns the layouts.
                 if (handoverKey != null && _prewarmedComputePipelines.TryAdd(handoverKey,
                         new PrewarmedComputePipeline(pipeline, setLayout, pipelineLayout)))
                 {
                     pipeline = default;
-                    setLayout = default;
-                    pipelineLayout = default;
                 }
 
                 _prewarmedShaderIdentities![identity] = 0;
@@ -641,16 +637,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     _vk.DestroyShaderModule(_device, module, null);
                 }
-
-                if (pipelineLayout.Handle != 0)
-                {
-                    _vk.DestroyPipelineLayout(_device, pipelineLayout, null);
-                }
-
-                if (setLayout.Handle != 0)
-                {
-                    _vk.DestroyDescriptorSetLayout(_device, setLayout, null);
-                }
             }
         }
 
@@ -669,12 +655,12 @@ internal static unsafe partial class VulkanVideoPresenter
             $"{identity}|{setSignature}|{bindlessHeap}|{requiredSubgroupSize}";
 
         // The prewarm's pipeline for this module, set layout, heap and subgroup size, if it built one.
-        private bool TakePrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+        private bool TakePrewarmedComputePipeline(ulong module, string signature,
             bool bindlessHeap, uint requiredSubgroupSize, out PrewarmedComputePipeline prewarmed)
         {
             prewarmed = default;
             if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) || !_prewarmedComputePipelines.TryRemove(
-                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
+                    ComputeHandoverKey(identity, signature, bindlessHeap, requiredSubgroupSize),
                     out prewarmed))
             {
                 return false;
@@ -685,18 +671,18 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // If the prewarm is compiling this module and layout, wait for it before taking the pipeline and its layouts.
-        private PrewarmedComputePipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+        private PrewarmedComputePipeline? JoinPrewarmedComputePipeline(ulong module, string signature,
             bool bindlessHeap, uint requiredSubgroupSize)
         {
             if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity))
                 return null;
 
             // The prewarm may already have finished while the worker translated this module.
-            var key = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize);
+            var key = ComputeHandoverKey(identity, signature, bindlessHeap, requiredSubgroupSize);
             if (_computePrewarmBuilds.TryGetValue(key, out var build))
                 build.Task.Wait();
 
-            if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
+            if (!TakePrewarmedComputePipeline(module, signature, bindlessHeap, requiredSubgroupSize, out var prewarmed))
             {
                 return null;
             }
@@ -710,8 +696,6 @@ internal static unsafe partial class VulkanVideoPresenter
         private void DestroyPrewarmedComputePipeline(PrewarmedComputePipeline prewarmed)
         {
             _vk.DestroyPipeline(_device, prewarmed.Pipeline, null);
-            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
-            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
         }
 
         private void DestroyPrewarmedComputePipelines()
@@ -769,8 +753,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 StaticParameters = record.StaticParameters,
             };
             var bindings = new List<DescriptorSetLayoutBinding>();
-            DescriptorSetLayout setLayout = default;
-            PipelineLayout pipelineLayout = default;
             try
             {
                 CollectLayoutBindings(bindings, description.VertexStage, ShaderStage.Vertex);
@@ -779,10 +761,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     CollectLayoutBindings(bindings, pixelStage, ShaderStage.Pixel);
                 }
 
-                setLayout = CreateDescriptorSetLayout(bindings, out _, out _);
+                var setLayout = CreateDescriptorSetLayout(bindings, out _, out _);
                 var bindlessHeap = UsesBindlessHeap(description.VertexStage) ||
                     (description.PixelStage is { } heapPixelStage && UsesBindlessHeap(heapPixelStage));
-                pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, bindlessHeap);
+                var pipelineLayout = CreatePipelineLayout(setLayout, ShaderStageFlags.VertexBit | ShaderStageFlags.FragmentBit, bindlessHeap);
                 var pipeline = rectangleList
                     ? CreateRenderPipeline(description, PrimitiveTopology.TriangleList, pipelineLayout, PolygonMode.FillRectangleNV, prewarm: true)
                     : CreateRenderPipeline(description, record.StaticParameters.Topology, pipelineLayout, prewarm: true);
@@ -795,18 +777,6 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 NoteShaderPrewarmFailure("vs", item.Vertex.Record.Hash, item.Vertex.Record.Registered.CodeAddress, exception.Message);
                 return false;
-            }
-            finally
-            {
-                if (pipelineLayout.Handle != 0)
-                {
-                    _vk.DestroyPipelineLayout(_device, pipelineLayout, null);
-                }
-
-                if (setLayout.Handle != 0)
-                {
-                    _vk.DestroyDescriptorSetLayout(_device, setLayout, null);
-                }
             }
         }
 

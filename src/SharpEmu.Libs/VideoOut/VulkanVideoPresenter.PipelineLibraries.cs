@@ -57,8 +57,6 @@ internal static unsafe partial class VulkanVideoPresenter
         // The early pixel compiles not yet waited for; teardown waits for them before the modules go.
         private readonly List<Task> _earlyPixelLibraryTasks = new();
 
-        private static readonly SemaphoreSlim _pixelLibrarySlots = new(Math.Max(2, Environment.ProcessorCount / 2));
-
         // The states every guest graphics pipeline takes from the draw (SetDynamicState), in this order.
         private DynamicState[]? _baseDynamicStates;
 
@@ -144,16 +142,18 @@ internal static unsafe partial class VulkanVideoPresenter
             DescriptorSetLayout vertexSet = default;
             DescriptorSetDemand vertexDemand = default;
             var vertexPush = false;
+            var vertexSignature = EmptySetSignature;
             if (vertexBindings.Count != 0)
             {
-                vertexSet = CreateDescriptorSetLayout(vertexBindings, allowPush: true, out vertexPush, out vertexDemand);
+                vertexSet = CreateDescriptorSetLayout(vertexBindings, allowPush: true, out vertexPush, out vertexDemand, out vertexSignature);
             }
 
             DescriptorSetLayout pixelSet = default;
             DescriptorSetDemand pixelDemand = default;
+            var pixelSignature = EmptySetSignature;
             if (pixelBindings.Count != 0)
             {
-                pixelSet = CreateDescriptorSetLayout(pixelBindings, allowPush: false, out _, out pixelDemand);
+                pixelSet = CreateDescriptorSetLayout(pixelBindings, allowPush: false, out _, out pixelDemand, out pixelSignature);
             }
 
             var heap = UsesBindlessHeap(description.VertexStage) || (description.PixelStage is { } heapStage && UsesBindlessHeap(heapStage));
@@ -165,8 +165,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 PixelSetLayout = pixelSet,
                 PixelDemand = pixelDemand,
                 LinkedFromLibraries = true,
-                VertexSetSignature = SetSignature(vertexBindings, vertexPush),
-                PixelSetSignature = SetSignature(pixelBindings, push: false),
+                VertexSetSignature = vertexSignature,
+                PixelSetSignature = pixelSignature,
                 Layout = CreateLibraryPipelineLayout(vertexSet, pixelSet),
                 UsesBindlessHeap = heap,
                 Description = description,
@@ -175,9 +175,12 @@ internal static unsafe partial class VulkanVideoPresenter
             };
         }
 
+        private const string EmptySetSignature = "a";
+
         private static string SetSignature(List<DescriptorSetLayoutBinding> bindings, bool push)
         {
-            var builder = new StringBuilder(push ? "p" : "a");
+            if (bindings.Count == 0) return push ? "p" : EmptySetSignature;
+            var builder = new StringBuilder(push ? "p" : EmptySetSignature);
             foreach (var binding in bindings)
             {
                 builder.Append(';').Append(binding.Binding).Append(',').Append((int)binding.DescriptorType).Append(',')
@@ -218,7 +221,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 PushConstantRangeCount = pushRangeCount,
                 PPushConstantRanges = pushRanges,
             };
-            Check(_vk.CreatePipelineLayout(_device, &create, null, out var layout), "vkCreatePipelineLayout(independent sets)");
+            var layout = GetPipelineLayout(&create);
             LibraryLayoutCreatedForTest?.Invoke(setLayouts[0], setLayouts[1], setLayouts[2]);
             return layout;
         }
@@ -327,7 +330,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 };
                 // Every depth and stencil state is dynamic.
                 var depthStencil = new PipelineDepthStencilStateCreateInfo { SType = StructureType.PipelineDepthStencilStateCreateInfo };
-                PipelineLayout layout = default;
                 switch (part)
                 {
                     case GraphicsPipelineLibraryFlagsEXT.VertexInputInterfaceBitExt:
@@ -344,7 +346,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         create.PStages = fragmentIndex >= 0 ? info->PStages + fragmentIndex : null;
                         create.PMultisampleState = info->PMultisampleState;
                         create.PDepthStencilState = &depthStencil;
-                        create.Layout = layout = CreateLibraryPipelineLayout(default, entry.PixelSetLayout);
+                        create.Layout = CreateLibraryPipelineLayout(default, entry.PixelSetLayout);
                         break;
                     default:
                         create.PColorBlendState = info->PColorBlendState;
@@ -353,17 +355,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         break;
                 }
 
-                try
-                {
-                    created = CompileGraphicsLibrary(&create, part, label);
-                }
-                finally
-                {
-                    if (layout.Handle != 0)
-                    {
-                        _vk.DestroyPipelineLayout(_device, layout, null);
-                    }
-                }
+                created = CompileGraphicsLibrary(&create, part, label);
             }
             finally
             {
@@ -390,22 +382,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var layout = CreateLibraryPipelineLayout(entry.SetLayout, default);
-            try
+            var created = CreatePreRasterizationLibrary(info->PStages[0], taskIndex >= 0 ? info->PStages + taskIndex : null,
+                state, layout, label, tessellated ? tessellationStages : null, tessellated ? info->PTessellationState : null);
+            // The prewarm records parts of one vertex or mesh stage.
+            if (created.Handle != 0 && !tessellated)
             {
-                var created = CreatePreRasterizationLibrary(info->PStages[0], taskIndex >= 0 ? info->PStages + taskIndex : null,
-                    state, layout, label, tessellated ? tessellationStages : null, tessellated ? info->PTessellationState : null);
-                // The prewarm records parts of one vertex or mesh stage.
-                if (created.Handle != 0 && !tessellated)
-                {
-                    RecordPreRasterization(info->PStages[0].Module.Handle, state);
-                }
+                RecordPreRasterization(info->PStages[0].Module.Handle, state);
+            }
 
-                return created;
-            }
-            finally
-            {
-                _vk.DestroyPipelineLayout(_device, layout, null);
-            }
+            return created;
         }
 
         private static PreRasterizationState PreRasterizationStateOf(GraphicsPipelineCreateInfo* info, PipelineStaticParameters parameters)
@@ -712,7 +697,6 @@ internal static unsafe partial class VulkanVideoPresenter
             var task = Task.Factory.StartNew(
                 () =>
                 {
-                    _pixelLibrarySlots.Wait();
                     try
                     {
                         CompileEarlyLibrary(key, create);
@@ -721,14 +705,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         Console.Error.WriteLine($"[GPU][WARN] Early pipeline library failed: {label} {exception.Message}");
                     }
-                    finally
-                    {
-                        _pixelLibrarySlots.Release();
-                    }
                 },
                 CancellationToken.None,
-                TaskCreationOptions.LongRunning,
-                TaskScheduler.Default);
+                TaskCreationOptions.HideScheduler,
+                _libraryWorkers!);
             lock (_earlyPixelLibraryTasks)
             {
                 _earlyPixelLibraryTasks.RemoveAll(static item => item.IsCompleted);
@@ -766,16 +746,15 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline CreateEarlyVertexLibrary(bool mesh, ulong module, List<DescriptorSetLayoutBinding> bindings, PreRasterizationState state, string label)
         {
             DescriptorSetLayout set = default;
-            PipelineLayout layout = default;
             var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
             try
             {
                 if (bindings.Count != 0)
                 {
-                    set = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _);
+                    set = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _, out _);
                 }
 
-                layout = CreateLibraryPipelineLayout(set, default);
+                var layout = CreateLibraryPipelineLayout(set, default);
                 var created = CreatePreRasterizationLibrary(VertexStageInfo(mesh, new ShaderModule(module), entryPoint), null, state, layout, label);
                 if (created.Handle != 0)
                 {
@@ -786,16 +765,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             finally
             {
-                if (layout.Handle != 0)
-                {
-                    _vk.DestroyPipelineLayout(_device, layout, null);
-                }
-
-                if (set.Handle != 0)
-                {
-                    _vk.DestroyDescriptorSetLayout(_device, set, null);
-                }
-
                 SilkMarshal.Free((nint)entryPoint);
             }
         }
@@ -805,16 +774,15 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var created = default(Pipeline);
             DescriptorSetLayout pixelSet = default;
-            PipelineLayout layout = default;
             var entryPoint = (byte*)SilkMarshal.StringToPtr("main");
             try
             {
                 if (bindings.Count != 0)
                 {
-                    pixelSet = CreateDescriptorSetLayout(bindings, allowPush: false, out _, out _);
+                    pixelSet = CreateDescriptorSetLayout(bindings, allowPush: false, out _, out _, out _);
                 }
 
-                layout = CreateLibraryPipelineLayout(default, pixelSet);
+                var layout = CreateLibraryPipelineLayout(default, pixelSet);
                 var stage = new PipelineShaderStageCreateInfo
                 {
                     SType = StructureType.PipelineShaderStageCreateInfo,
@@ -857,16 +825,6 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             finally
             {
-                if (layout.Handle != 0)
-                {
-                    _vk.DestroyPipelineLayout(_device, layout, null);
-                }
-
-                if (pixelSet.Handle != 0)
-                {
-                    _vk.DestroyDescriptorSetLayout(_device, pixelSet, null);
-                }
-
                 SilkMarshal.Free((nint)entryPoint);
             }
 

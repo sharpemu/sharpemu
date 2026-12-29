@@ -115,7 +115,7 @@ internal sealed class PresenterUnderTest : IDisposable
         {
             "_batchResources", "_batchRetireBuffers", "_pendingGuestSubmissions",
             "_deferredGuestImageVersionDestroys",
-            "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode", "_barycentricModules",
+            "_descriptorSetLayouts", "_pipelineLayouts", "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode", "_barycentricModules",
             "_sharedPipelineBinaries", "_pipelineBuilds", "_pendingGraphicsPipelines", "_graphicsLibraries", "_graphicsLibraryLock",
             "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines", "_computePrewarmBuilds",
             "_linkedComputeCompiles", "_releasedComputePrograms", "_pendingNativeClears", "_strandRecorders", "_closing",
@@ -128,6 +128,7 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_shaderModuleCacheIdentities", new System.Collections.Concurrent.ConcurrentDictionary<ulong, string>());
         var cacheShards = PresenterType.GetField("_pipelineCacheShards", InstanceMembers)!;
         cacheShards.SetValue(Instance, Activator.CreateInstance(cacheShards.FieldType, nonPublic: true));
+        InvokeMethod("StartCompileWorkers", vulkan.SupportsGraphicsPipelineLibrary);
         forwarder.Target = this;
     }
 
@@ -216,6 +217,7 @@ internal sealed class PresenterUnderTest : IDisposable
     private void DestroyPipelineResources()
     {
         InvokeMethod("DrainPendingComputePipelines");
+        InvokeMethod("DrainPendingGraphicsPipelines");
         InvokeMethod("DestroyRenderPipelines");
         GetField<DescriptorHeap>("_descriptorHeap").Dispose();
     }
