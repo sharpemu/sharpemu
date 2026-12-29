@@ -6962,7 +6962,9 @@ public static partial class Gen5SpirvTranslator
 
         private bool TryEmitHeapLoad(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage, out string error)
         {
-            var elementClass = HeapElementClass(HeapRecordIndex(heapImage));
+            // The declarations below all read the record of the same key: it is looked up, and asked for, once.
+            var record = HeapRecordIndex(heapImage);
+            var elementClass = HeapElementClass(record);
             var emitted = true;
             var branchError = string.Empty;
             foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
@@ -6972,16 +6974,20 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
 
-                EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
+                var matches = _module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass)));
+                // Not in a walk of a tree: there the record held across the branches cost an AMD card 3 %.
+                var index = _request.Stage == ShaderStage.Compute && !_walksBvh
+                    ? SelectU(matches, record, UInt(BindlessHeap.CallRecordNullIndex)) : 0;
+                EmitConditional(matches, () =>
                 {
                     if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError, index);
                         return;
                     }
 
                     emitted = TryResolveLayoutImage(instruction, image, out var resource, out var imageObject, out var dstSelect, out branchError,
-                            heapNumericClass: numericClass) &&
+                            heapNumericClass: numericClass, resolvedHeapIndex: index) &&
                         EmitImageOperation(instruction, image, resource, imageObject, dstSelect,
                             HeapReadMipLevel(instruction, image, resource), out branchError);
                 });
@@ -7017,16 +7023,17 @@ public static partial class Gen5SpirvTranslator
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            int slot, out string error)
+            int slot, out string error, uint resolvedHeapIndex = 0)
         {
             // The element's descriptor index is zero while the record has no view of the slot's class.
-            var index = HeapImageIndex(heapImage, slot);
+            var index = resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, slot);
             MarkHeapRecord(slot, index);
             var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, HeapDescriptorIndex(slot, index), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
-                emitted = TryResolveLayoutImage(instruction, image, out var volume, out var volumeObject, out var volumeSelect, out branchError) &&
+                emitted = TryResolveLayoutImage(instruction, image, out var volume, out var volumeObject, out var volumeSelect, out branchError,
+                    resolvedHeapIndex: resolvedHeapIndex) &&
                     EmitImageOperation(instruction, image, volume, volumeObject, volumeSelect,
                         HeapReadMipLevel(instruction, image, volume), out branchError));
             if (!emitted)
@@ -7037,7 +7044,7 @@ public static partial class Gen5SpirvTranslator
 
             EmitConditional(_module.AddInstruction(SpirvOp.LogicalNot, _boolType, isVolume), () =>
                 emitted = TryResolveLayoutImage(instruction, image, out var layers, out var layersObject, out var layersSelect, out branchError,
-                    heapVolumeLayers: true) &&
+                    heapVolumeLayers: true, resolvedHeapIndex: resolvedHeapIndex) &&
                     EmitImageOperation(instruction, image, layers, layersObject, layersSelect,
                         HeapReadMipLevel(instruction, image, layers), out branchError));
             error = branchError;

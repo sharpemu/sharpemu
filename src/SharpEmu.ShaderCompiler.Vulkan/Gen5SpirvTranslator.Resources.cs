@@ -2943,7 +2943,8 @@ public static partial class Gen5SpirvTranslator
             ImageNumericClass heapNumericClass = ImageNumericClass.Float,
             int? compareView = null,
             uint dynamicElement = 0,
-            bool nonUniformElement = false)
+            bool nonUniformElement = false,
+            uint resolvedHeapIndex = 0)
         {
             error = string.Empty;
             resource = default;
@@ -3029,7 +3030,8 @@ public static partial class Gen5SpirvTranslator
                 }
 
                 (elementPointer, imageValue) = LoadHeapElement(heapImageSlot, imageClass.ImageType,
-                    HeapImageIndex(heapImage, heapImageSlot, heapNumericClass), numericClass: heapNumericClass);
+                    resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, heapImageSlot, heapNumericClass),
+                    numericClass: heapNumericClass);
             }
             else if (fixedElement is null && heapImageSlot >= 0 &&
                 request.CallRecordImageByMemoryIndex.TryGetValue(memoryIndex, out var recordImage))
