@@ -31,7 +31,7 @@ internal sealed unsafe class DirectStage(DirectTable table, ShaderStageResources
     // The word of the draw's quad coverage, behind its user data, or -1.
     internal readonly int QuadCoverageWord = source.Program.Bindings is { UsesQuadCoverage: true } ? wordOffset + table.WordCount + userDataWords : -1;
     internal int UserDataOffset => WordOffset + Table.WordCount;
-    internal readonly int ClipPlaneWords = (int)source.Program.Bindings!.PositionClipPlaneCount * 4;
+    internal readonly int ClipPlaneWords = (int)(source.Program.Bindings?.PositionClipPlaneCount ?? 0) * 4;
     internal int ClipPlaneOffset => UserDataOffset + UserDataWords + (QuadCoverageWord < 0 ? 0 : 1);
     internal int EndOffset => ClipPlaneOffset + ClipPlaneWords;
     private readonly int[] _sampledTextures = SampledTexturesOf(table, source.Program, wordOffset);
