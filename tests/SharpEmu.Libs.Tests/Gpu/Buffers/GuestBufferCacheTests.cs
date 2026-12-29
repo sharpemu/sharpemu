@@ -2229,6 +2229,15 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         var keptPage = harness.ReadBack(kept, keptStart, 8);
         Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(keptPage, 0));
         Assert.Equal(0xCAFEF00Du, BitConverter.ToUInt32(keptPage, 4));
+
+        // A scan that brings no more of them empties the list.
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.NoteDeviceAddressWriter();
+            harness.Cache.ProcessFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.Finish();
+        });
         Assert.All(harness.ReadBack(harness.Cache.FaultBuffer, harness.Cache.KeptStoreOffset, 4), value => Assert.Equal(0, value));
         harness.Shutdown();
     }
@@ -2295,12 +2304,14 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
 
     // The submission that made the stores has completed. The guest may reuse the memory from here on, so the stores must
     // already be in it: put there later, they would replace what the guest writes now.
-    [Fact]
-    public void ProcessFaultBuffer_KeptStoresNeverReplaceAGuestWriteAfterTheirSubmission()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ProcessFaultBuffer_KeptStoresNeverReplaceAGuestWriteAfterTheirSubmission(bool readbackQueue)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        if (readbackQueue) harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
         var address = harness.MapBacked(0x10000, ReadWrite);
         uint[] list = [2, 0, 0, 0, (uint)address, (uint)(address >> 32), 0xEEEEEEEE, uint.MaxValue, (uint)address + 4, (uint)(address >> 32), 0xEEEEEEEE, uint.MaxValue];
         harness.Worker.Run(() =>
@@ -2336,12 +2347,14 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     // The label of a submission lets the guest use its memory again, and the scan of its stores comes with a later one. They are there before the label.
-    [Fact]
-    public void KeptStoresAreInMemoryBeforeTheLabelOfTheirSubmission()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void KeptStoresAreInMemoryBeforeTheLabelOfTheirSubmission(bool readbackQueue)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        if (readbackQueue) harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
         harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
         var address = harness.MapBacked(0x10000, ReadWrite);
         var seen = 0u;
@@ -2428,12 +2441,13 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    // Without a queue for readbacks the list is copied and emptied once a scan has counted one store, while programs behind it have added many more.
+    // Without a queue for readbacks as well, the stores that programs add behind the count of a scan come with a later one.
     [Fact]
     public void EveryStoreAddedSinceTheCountLandsWithoutAReadbackQueue()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Worker.PrepareSubmit = harness.Cache.ScanBehindDeviceAddressWriters;
         var address = harness.MapBacked(0x10000, ReadWrite);
         var dropped = BdaFaultProcessor.KeptStoresDropped;
         harness.Worker.Run(() =>

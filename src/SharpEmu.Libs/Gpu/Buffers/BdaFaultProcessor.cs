@@ -410,7 +410,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (count.List != _keptListEmptied) continue;
                 var offset = (ulong)count.Slot * KeptStoreHeaderBytes;
                 _keptCountBuffer.Invalidate(offset, KeptStoreHeaderBytes);
-                if (ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick, count.Tick)) NoteLanded(count.Tick);
+                ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick, count.Tick);
+                NoteLanded(count.Tick);
             }
         }
         finally
@@ -439,7 +440,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         {
             _scheduler.Wait(_scheduler.CurrentTick - 1);
             _scheduler.RunCompletedOperations();
-            if (_keptListFilling && !ScanPending) EmptyKeptStores(_keptStoresApplied, null);
+            if (_keptListFilling && !ScanPending) EmptyKeptStores(_keptStoresApplied);
         }
 
         _retryFaultScan = false;
@@ -545,10 +546,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 if (keptList == _keptListEmptied)
                 {
                     var applied = _keptStoresApplied;
-                    inMemory = ApplyCompletedKeptStores(keptStores, scanTick, writer);
-                    if (inMemory) NoteLanded(writer);
-                    quiet = inMemory && keptStores != 0 && applied == _keptStoresApplied;
-                    _keptListFilling = inMemory && keptStores >= MaxKeptStores / 2;
+                    ApplyCompletedKeptStores(keptStores, scanTick, writer);
+                    NoteLanded(writer);
+                    quiet = keptStores != 0 && applied == _keptStoresApplied;
+                    _keptListFilling = keptStores >= MaxKeptStores / 2;
                 }
                 else
                 {
@@ -603,15 +604,13 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 MapFaultedPages(_faultWindows, scanTick);
                 // A scan still in flight takes its stores from the list. A quiet one waits for the writers no scan has seen
                 // as well, whose stores may not fit the copy.
-                if (_keptListFilling && !ScanPending && _keptCounts.Count == 0 || quiet && !HasUnpublishedWrites) EmptyKeptStores(keptStores, null);
+                if (_keptListFilling && !ScanPending && _keptCounts.Count == 0 || quiet && !HasUnpublishedWrites) EmptyKeptStores(keptStores);
             }
             else
             {
-                var windows = _faultWindows.ToArray();
-                Action map = () => MapFaultedPages(windows, scanTick);
-                if (keptList == _keptListEmptied) EmptyKeptStores(keptStores, map);
                 // The copy that emptied the list has these stores; it completes first.
-                else _scheduler.QueueCompletionAction(map, releases: false);
+                var windows = _faultWindows.ToArray();
+                _scheduler.QueueCompletionAction(() => MapFaultedPages(windows, scanTick), releases: false);
             }
 
             _faultAreas[area] = 0;
@@ -677,9 +676,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
 
     // The guest may reuse memory once the submission that stored to it has completed, and it writes a page without a buffer
     // unseen. So the stores of a completed scan go into guest memory at once: they stay as they are in the list until it is
-    // emptied, and the readback queue reads them past the frames still queued. True when all are there.
+    // emptied, and the readback queue reads them past the frames still queued.
     // writer: the last submission that made any of them.
-    private bool ApplyCompletedKeptStores(uint reported, ulong scanTick, ulong writer)
+    private void ApplyCompletedKeptStores(uint reported, ulong scanTick, ulong writer)
     {
         const uint piece = 65536;
         var end = Math.Min(reported, MaxKeptStores);
@@ -687,11 +686,15 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         {
             var count = Math.Min(end - _keptStoresApplied, piece);
             var offset = KeptStoreOffset + KeptStoreHeaderBytes + _keptStoresApplied * KeptStoreBytes;
-            if (_cache.AsyncReadback is not { } readback)
-                return false;
             ReadbackPiece[] pieces = [new ReadbackPiece(_faultBuffer, offset, count * KeptStoreBytes)];
             // Outside the queue's lock: the stores wait for writes the guest is making through the emulator.
-            if (readback.TryBegin(pieces, scanTick, out var ticket))
+            if (_cache.AsyncReadback is not { } readback)
+            {
+                var stores = new byte[count * KeptStoreBytes];
+                ReadOnMainQueue(offset, stores);
+                _cache.ApplyKeptStores(MemoryMarshal.Cast<byte, KeptStore>(stores), writer);
+            }
+            else if (readback.TryBegin(pieces, scanTick, out var ticket))
             {
                 var stores = new byte[count * KeptStoreBytes];
                 readback.Wait(ticket!);
@@ -709,12 +712,56 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             Interlocked.Add(ref KeptStores, count);
             _keptStoresApplied += count;
         }
-
-        return true;
     }
 
-    // Empties the list. The copy before that takes the stores not in guest memory yet, puts them there and then runs next.
-    private void EmptyKeptStores(uint reported, Action? next)
+    // For a device without a queue for readbacks. The copy waits behind all that is queued, but only where shaders have kept stores. It is a
+    // submission without a tick: the scheduler can be in the middle of one of its own here.
+    private IGpuCommandBufferSource? _storeCommands;
+    private nint _storeCommand;
+    private Silk.NET.Vulkan.Semaphore _storeTimeline;
+    private ulong _storeCopies;
+
+    private void ReadOnMainQueue(ulong offset, Span<byte> stores)
+    {
+        var vk = _device.Vk;
+        var queue = _scheduler.RecordingDevice;
+        if (_storeCommands is null)
+        {
+            var typeInfo = new SemaphoreTypeCreateInfo { SType = StructureType.SemaphoreTypeCreateInfo, SemaphoreType = SemaphoreType.Timeline };
+            var semaphoreInfo = new SemaphoreCreateInfo { SType = StructureType.SemaphoreCreateInfo, PNext = &typeInfo };
+            RequireSuccess(vk.CreateSemaphore(_device.Device, &semaphoreInfo, null, out _storeTimeline), "Kept-store semaphore creation");
+            _storeCommands = queue.CreateBufferSource();
+            _storeCommand = _storeCommands.AllocateBuffers(1)[0];
+        }
+
+        var size = (ulong)stores.Length;
+        using var download = new GpuBuffer(_device, _scheduler, GpuBufferUsage.Download, 0, BufferUsageFlags.TransferDstBit, size);
+        _storeCommands.BeginBuffer(_storeCommand);
+        var command = new CommandBuffer(_storeCommand);
+        var before = ScanBarrier(_faultBuffer, offset, size, AccessFlags2.ShaderWriteBit | AccessFlags2.TransferWriteBit, AccessFlags2.TransferReadBit);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.TransferBit, 0, 0, null, 1, &before, 0, null);
+        var copy = new BufferCopy(offset, 0, size);
+        vk.CmdCopyBuffer(command, _faultBuffer.Handle, download.Handle, 1, &copy);
+        _storeCommands.EndBuffer(_storeCommand, hostRead: true);
+
+        var value = ++_storeCopies;
+        var bundle = new SubmitBundle();
+        bundle.AddSignal(_storeTimeline.Handle, value);
+        lock (queue.QueueGate)
+        {
+            if (!queue.TrySubmit([_storeCommand], bundle, out var failure))
+                throw SubmissionScheduler.Fatal($"The kept-store copy was not submitted: {failure}.");
+        }
+
+        var timeline = _storeTimeline;
+        var waitInfo = new SemaphoreWaitInfo { SType = StructureType.SemaphoreWaitInfo, SemaphoreCount = 1, PSemaphores = &timeline, PValues = &value };
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GpuCompletionWait))
+            RequireSuccess(vk.WaitSemaphores(_device.Device, &waitInfo, ulong.MaxValue), "The wait for the kept-store copy");
+        download.ReadMapped(0, size).CopyTo(stores);
+    }
+
+    // Empties the list. The copy before that takes the stores not in guest memory yet and puts them there.
+    private void EmptyKeptStores(uint reported)
     {
         var first = _keptStoresApplied;
         // Programs may have added any number since the count was read, unless none has run.
@@ -736,7 +783,6 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             ApplyKeptStores(MemoryMarshal.Cast<byte, uint>(download.Mapped[..(int)size]), first, (uint)stores, writer);
             NoteLanded(writer);
             download.Dispose();
-            next?.Invoke();
         }, releases: false);
     }
 
@@ -763,6 +809,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         vk.DestroyPipelineLayout(_device.Device, _pipelineLayout, null);
         vk.DestroyDescriptorPool(_device.Device, _pool, null);
         vk.DestroyDescriptorSetLayout(_device.Device, _layout, null);
+        if (_storeCommands is not null)
+        {
+            vk.DestroySemaphore(_device.Device, _storeTimeline, null);
+            _scheduler.RecordingDevice.ReleaseBufferSource(_storeCommands);
+        }
+
         _downloadBuffer.Dispose();
         _writeDownloadBuffer.Dispose();
         _traceDownloadBuffer.Dispose();
