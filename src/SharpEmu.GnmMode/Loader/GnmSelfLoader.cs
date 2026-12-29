@@ -109,12 +109,16 @@ public sealed partial class GnmSelfLoader : ISelfLoader
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var executable = imageName ?? (main ? "eboot.bin" : string.Empty);
         var appliedPatchIds = new List<string>();
+        uint additionalDmemMiB = 0;
         foreach (var patch in _patches.Where(patch => string.Equals(patch.Executable, executable, StringComparison.OrdinalIgnoreCase)))
         {
             if (!patch.TryApply(memory, headers, imageBase, out var error))
                 Console.Error.WriteLine($"[GNM][PATCH] Could not apply '{patch.Name}': {error}");
             else
+            {
                 appliedPatchIds.Add(patch.Id);
+                additionalDmemMiB = Math.Max(additionalDmemMiB, patch.AdditionalDmemMiB);
+            }
         }
         if (tlsId != 0)
             GuestTlsTemplate.UpdateInitializationImage(tlsId, ReadTlsImage(memory, imageBase, tls));
@@ -128,13 +132,18 @@ public sealed partial class GnmSelfLoader : ISelfLoader
         if (memory is PhysicalVirtualMemory physical)
             _ = GuestRedZonePatcher.Patch(memory, physical, headers, imageBase, imageSize, data, appliedPatchIds);
         var proc = headers.FirstOrDefault(header => header.HeaderType == ProgramHeaderType.SceProcParam);
+        var procParamAddress = proc.MemorySize == 0 ? 0 : checked(imageBase + proc.VirtualAddress);
+        var wiredBytes = WiredImageBytes(headers);
+        if (!main && !KernelMemoryCompatExports.TryWireFlexibleImage(wiredBytes))
+            Console.Error.WriteLine($"[GNM][LOADER] {executable}: its 0x{wiredBytes:X} image bytes exceed the flexible memory left; they are not charged.");
 
         Console.Error.WriteLine($"[GNM][LOADER] {executable}: base=0x{imageBase:X} entry=0x{imageBase + layout.ElfHeader.EntryPoint:X} " +
             $"relocations={relocations.Count} imports={stubs.Count} exports={runtimeSymbols.Count} tls={tlsId}");
         return new SelfImage(layout.IsSelf, layout.ElfHeader, headers, memory.SnapshotRegions(), stubs,
             runtimeSymbols, imported, preInitializers, initializers, initEntry, imageBase,
-            proc.MemorySize == 0 ? 0 : checked(imageBase + proc.VirtualAddress), info.Title, info.TitleId, info.Version,
-            tlsId, tls.MemorySize, tlsOffset, importedModules);
+            procParamAddress, info.Title, info.TitleId, info.Version,
+            tlsId, tls.MemorySize, tlsOffset, importedModules,
+            memoryBudget: main ? ReadPs4MemoryBudget(memory, procParamAddress, wiredBytes, additionalDmemMiB) : null);
     }
 
     private static bool IsLoad(ProgramHeader header) =>

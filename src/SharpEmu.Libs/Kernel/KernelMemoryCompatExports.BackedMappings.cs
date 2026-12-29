@@ -174,12 +174,48 @@ public static partial class KernelMemoryCompatExports
             if ((_backingOwner != null && !ReferenceEquals(_backingOwner, owner)) ||
                 _directAllocations.AvailableBytes != _directAllocations.Capacity || _flexibleBacking.Used != 0)
                 throw new InvalidOperationException("The previous title's memory is still active.");
+            var directCapacity = checked(budget.Value.DirectBytes + budget.Value.HostDirectBytes);
+            // Host section views start at the OS allocation granularity, including for custom budgets.
+            var offset = (directCapacity + 0xFFFF) & ~0xFFFFUL;
+            var flexible = new FlexibleBackingPool(offset, budget.Value.FlexibleBytes);
+            if (!flexible.TryWire(budget.Value.WiredFlexibleBytes))
+                throw new InvalidOperationException("The title's loaded images exceed its flexible memory budget.");
             _backingOwner = owner;
             _titleBudgetActive = true;
-            _directAllocations = new(budget.Value.DirectBytes);
-            // Host section views start at the OS allocation granularity, including for custom budgets.
-            var offset = (budget.Value.DirectBytes + 0xFFFF) & ~0xFFFFUL;
-            _flexibleBacking = new(offset, budget.Value.FlexibleBytes);
+            _directAllocations = new(directCapacity);
+            _guestDirectBytes = budget.Value.DirectBytes;
+            _hostReserveUsed = 0;
+            _flexibleBacking = flexible;
+        }
+    }
+
+    public static bool TryWireFlexibleImage(ulong bytes)
+    {
+        lock (_memoryGate)
+            return _flexibleBacking.TryWire(bytes);
+    }
+
+    internal static bool TryAllocateHostDirectMemory(ulong length, ulong alignment, out ulong offset)
+    {
+        lock (_memoryGate)
+        {
+            var reserved = HostReserveBytes != 0;
+            if (!_directAllocations.TryAllocate(reserved ? _guestDirectBytes : 0, _directAllocations.Capacity, length,
+                    alignment == 0 ? OrbisPageSize : alignment, 0, out offset))
+                return false;
+            if (reserved)
+                _hostReserveUsed += length;
+            return true;
+        }
+    }
+
+    internal static void ReleaseHostDirectMemory(ulong offset, ulong length)
+    {
+        lock (_memoryGate)
+        {
+            _directAllocations.ReleaseRange(offset, length);
+            if (offset >= _guestDirectBytes)
+                _hostReserveUsed -= length;
         }
     }
 
@@ -217,6 +253,7 @@ public static partial class KernelMemoryCompatExports
             if (_titleBudgetActive)
             {
                 _directAllocations = new(GuestMemoryLayout.DirectBytes);
+                _guestDirectBytes = GuestMemoryLayout.DirectBytes;
                 _flexibleBacking = new(GuestMemoryLayout.FlexibleOffset, GuestMemoryLayout.FlexibleBytes);
                 _titleBudgetActive = false;
             }
@@ -225,6 +262,7 @@ public static partial class KernelMemoryCompatExports
                 _directAllocations.Reset();
                 _flexibleBacking.Reset();
             }
+            _hostReserveUsed = 0;
             _nextVirtualAddress = 0;
             _backingOwner = null;
         }

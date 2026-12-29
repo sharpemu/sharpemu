@@ -117,6 +117,10 @@ public static partial class KernelMemoryCompatExports
     private static readonly object _statCacheGate = new();
     private static readonly object _guestMountGate = new();
     private static DirectMemoryAllocationMap _directAllocations = new(GuestMemoryLayout.DirectBytes);
+    private static ulong _guestDirectBytes = GuestMemoryLayout.DirectBytes;
+    private static ulong _hostReserveUsed;
+
+    private static ulong HostReserveBytes => _directAllocations.Capacity - _guestDirectBytes;
     private static readonly Dictionary<ulong, LibcHeapAllocation> _libcAllocations = new();
     // Keep mappings in address order for range and virtual-memory queries.
     private static readonly MappedRegionTable _mappedRegions = new();
@@ -3228,7 +3232,7 @@ public static partial class KernelMemoryCompatExports
         LibraryName = "libKernel")]
     public static int KernelGetDirectMemorySize(CpuContext ctx)
     {
-        ctx[CpuRegister.Rax] = _directAllocations.Capacity;
+        ctx[CpuRegister.Rax] = _guestDirectBytes;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
@@ -3248,7 +3252,7 @@ public static partial class KernelMemoryCompatExports
         ulong totalAvailable;
         lock (_memoryGate)
         {
-            totalAvailable = _directAllocations.AvailableBytes;
+            totalAvailable = _directAllocations.AvailableBytes - (HostReserveBytes - _hostReserveUsed);
         }
 
         if (arg1 != 0 || arg2 != 0 || arg3 != 0 || arg4 != 0)
@@ -3274,7 +3278,7 @@ public static partial class KernelMemoryCompatExports
             }
 
             var searchStart = (ulong)searchStartRaw;
-            var searchEnd = Math.Min((ulong)searchEndRaw, _directAllocations.Capacity);
+            var searchEnd = Math.Min((ulong)searchEndRaw, _guestDirectBytes);
             if (searchStart >= searchEnd)
             {
                 return MemoryNoSpace;
@@ -3394,7 +3398,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        var limit = _directAllocations.Capacity;
+        var limit = _guestDirectBytes;
         ulong searchStart;
         ulong searchEnd;
 
@@ -3433,7 +3437,7 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(searchStart, searchEnd, length, align, memoryType, _directAllocations.Capacity, out selectedAddress))
+            if (!TryAllocateDirectMemoryLocked(searchStart, searchEnd, length, align, memoryType, _guestDirectBytes, out selectedAddress))
             {
                 TraceDirectMemoryCall(
                     ctx,
@@ -3503,8 +3507,8 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             _ = ResolveBackingSpace(ctx);
-            if (!TryAllocateDirectMemoryLocked(0, _directAllocations.Capacity, length,
-                    effectiveAlignment, memoryType, _directAllocations.Capacity, out aligned))
+            if (!TryAllocateDirectMemoryLocked(0, _guestDirectBytes, length,
+                    effectiveAlignment, memoryType, _guestDirectBytes, out aligned))
                 return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN;
         }
 
@@ -4157,7 +4161,7 @@ public static partial class KernelMemoryCompatExports
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
         }
 
-        if (offset >= _directAllocations.Capacity)
+        if (offset >= _guestDirectBytes)
         {
             // Real hardware returns EACCES here (0x8002000D), not ENOENT.
             return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_DELETED;
@@ -4171,7 +4175,7 @@ public static partial class KernelMemoryCompatExports
 
         lock (_memoryGate)
         {
-            if (_directAllocations.TryFindAllocation(offset, findNext, out var block))
+            if (_directAllocations.TryFindAllocation(offset, findNext, out var block) && block.Start < _guestDirectBytes)
             {
                 found = true;
                 matchStart = block.Start;
