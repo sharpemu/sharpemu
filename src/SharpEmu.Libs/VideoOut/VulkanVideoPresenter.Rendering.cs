@@ -1122,7 +1122,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var binding in bindings)
             {
-                if (!binding.IsHostMovie && binding.CachedImage is { } image &&
+                // Host-only fallback images have no guest bytes to alias an attachment.
+                if (!binding.IsHostMovie && binding.CachedImage is { } image && image.Description.Data.Size != 0 &&
                     (OverlapsPackedAttachment(image.Description.Data.Address, image.Description.Data.Size) ||
                      (_mixedScope is { } mixed && MixedSampleColorResolver.Overlaps(mixed, image.Description.Data.Address, image.Description.Data.Size))))
                 {

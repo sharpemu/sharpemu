@@ -1098,6 +1098,41 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     // A null descriptor's destination selects are all SEL_0, so a sampled read is 0 in every channel. A store through a null
     // storage descriptor goes to a placeholder of its own and never reaches what a null texture reads.
     [Fact]
+    public void MixedSampleScopeIgnoresNullTexturesButDetectsItsRealAttachment()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || !_vulkan.DeviceInfo.StorageImageMultisampleSupported) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, new byte[0x10000]);
+        presenter.Run(() =>
+        {
+            var empty = AcquireTexture(presenter, new GuestDrawTexture(0, 1, 1, 0, 0, [], false, false, Descriptor: [], Shape: Sampled2D));
+            var real = AcquireTexture(presenter, Texture(address));
+            var image = (CachedImage)GetFieldValue(real, "CachedImage");
+            var target = new MixedSampleTarget(image, image.Backing.Format, new SubresourceRange(0, 1, 0, 1), false, default);
+            var scope = harness.Images.MixedSamples.Begin(presenter.Command, [target], 64, 64, 1, 4);
+            presenter.SetField("_mixedScope", scope);
+            try
+            {
+                var bindings = Array.CreateInstance(TextureResourceType, 1);
+                bindings.SetValue(empty, 0);
+                Assert.False((bool)presenter.InvokeMethod("ReadsPackedAttachment", bindings)!);
+                bindings.SetValue(real, 0);
+                Assert.True((bool)presenter.InvokeMethod("ReadsPackedAttachment", bindings)!);
+            }
+            finally
+            {
+                presenter.SetField("_mixedScope", null!);
+                harness.Images.MixedSamples.End(presenter.Command, scope);
+            }
+        });
+        harness.Finish();
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void NullTexture_ReadsZeroAndStaysApartFromNullStorage()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
