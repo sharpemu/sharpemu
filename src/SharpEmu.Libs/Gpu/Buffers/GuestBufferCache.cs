@@ -1594,8 +1594,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal("The fill memory address is invalid.");
         }
 
-        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
         var images = RequireImageCache();
+        // HTile words the host has not written yet are older than the fill. Before the claim: they take one over the whole slice.
+        images.PublishStaleHtiles(guestAddress, size, rewrites: true);
+        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
         if (ImageClearTrace.Enabled) images.TraceGuestWrite("command-fill", guestAddress, size, value);
         images.TraceMetadataFill(guestAddress, size, value);
         _ = images.ClearMetadata(guestAddress, value, size);
@@ -1726,6 +1728,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // The fill is a write: earlier GPU writes over the range publish before it, as for any fill, or one landing
         // later would put older keys back over the ones written here.
         CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        // So do the HTile words the host has not written yet: the next kernel that binds the range would put them over the fill.
+        RequireImageCache().PublishStaleHtiles(guestAddress, size, rewrites: true);
         if (HasGpuDirtyBytes(guestAddress, size))
         {
             FillBuffer(guestAddress, size, value, false, publishFill: true);
@@ -2021,8 +2025,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 $"The buffer copy range is invalid: src=0x{srcVaddr:X16} dst=0x{dstVaddr:X16} size=0x{size:X16} src_gds={(srcGds ? 1 : 0)} dst_gds={(dstGds ? 1 : 0)}");
         }
 
-        // HTile words the host has not written yet (GuestImageCache.PublishStaleHtiles) are what a copy out of them reads.
+        // HTile words the host has not written yet (GuestImageCache.PublishStaleHtiles) are what a copy out of them reads, and
+        // older than a copy over them.
         if (srcMemory) RequireImageCache().PublishStaleHtiles(srcVaddr, size);
+        if (dstMemory) RequireImageCache().PublishStaleHtiles(dstVaddr, size, rewrites: true);
         using var managedWriteClaim = dstMemory ? ReserveGpuWrite(dstVaddr, size) : default;
         var images = RequireImageCache();
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);

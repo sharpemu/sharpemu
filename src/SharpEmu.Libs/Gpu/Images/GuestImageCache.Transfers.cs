@@ -1125,6 +1125,8 @@ public sealed unsafe partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The image clear is invalid: address=0x{address:X16} size=0x{size:X16} recording={!command.IsInvalid}.");
         }
 
+        // The words beside the image are still read from the memory.
+        PublishStaleHtiles(address, size);
         using var held = _lock.Hold();
         var selected = ResourceSlotIdentifier.Invalid;
         ImageAspectFlags aspect = 0;

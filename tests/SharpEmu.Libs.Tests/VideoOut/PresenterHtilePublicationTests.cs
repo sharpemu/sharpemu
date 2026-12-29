@@ -505,6 +505,127 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         Assert.Equal(ExpectedWord(0f, 0f, false, 1f), word);
     }
 
+    // A title that changes its render size lays new images over the HTile of the surface before it, which the cache can still hold.
+    // What the GPU writes there is newer than the words the host still owes the old surface: a read of other bytes of that HTile
+    // must not put them over the image.
+    [Theory]
+    [InlineData(ImageRole.StorageImage, false)]
+    [InlineData(ImageRole.StorageImage, true)]
+    [InlineData(ImageRole.ColorTarget, false)]
+    public void AnImageWritten_OverTheHtileOfAnOlderDepthTarget_KeepsItsContents(ImageRole role, bool parked)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth);
+        // The words of the tiles from (4, 0) on start here.
+        var over = new GuestSpan(htile + HtileAddressing.TileOffset(4, 0, 0, Width, Height), 0x400);
+        var texture = LinearRequest(over.Address, over.Size, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(16, 16, 1), 1, 4, 1);
+        var older = presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            return attachment.Image;
+        });
+        if (parked)
+        {
+            // The first surface of the new size over the depth's own memory parks its image and leaves the HTile registered.
+            GuestImageCacheTests.AgeBeyondTheRemovalWindow(harness, older);
+            var newer = LinearRequest(address + 0x400, 0x400, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+                new Extent3D(16, 16, 1), 1, 4, 1);
+            harness.Acquire(ref newer);
+        }
+
+        Assert.Equal(parked, harness.Image(older).Parked);
+        Assert.True(harness.Images.HasStaleHtile(over.Address, over.Size));
+
+        var written = role == ImageRole.StorageImage ? AsStorage(texture) : AsColorTarget(texture);
+        var image = harness.Acquire(ref written);
+        Assert.True(presenter.Run(() => harness.Images.TryClearImageFromBuffer(over.Address, over.Size, 0x12345678)));
+        presenter.Run(() => harness.Images.PublishImagesUnderRawRead(htile + 0x4000, 0x100));
+
+        Assert.Equal(image, harness.Acquire(ref texture));
+        Assert.Equal(Bytes([.. Enumerable.Repeat(0x12345678u, 256)]), harness.ReadImageBytes(harness.Image(image)));
+        Assert.False(harness.Images.HasStaleHtile(htile, HtileBytes));
+        harness.Shutdown();
+    }
+
+    // A title that changes its render size lays a table over the HTile of the surface before it and clears the table: with a command, or
+    // with a kernel whose fill the host does in its place. The clear is newer than the words the host still owes the old surface, so the
+    // next kernel that binds the table finds the zeros.
+    [Theory]
+    [InlineData("command fill")]
+    [InlineData("kernel fill")]
+    [InlineData("kernel fill over GPU bytes")]
+    [InlineData("command copy")]
+    public void ATableClearedOverAStaleHtile_KeepsItsZeros(string clear)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth);
+        var table = htile - 0x1000;
+        const ulong size = HtileBytes + 0x2000;
+        var zeros = harness.MapBacked(0x10000, ReadWrite);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(harness.Images.HasStaleHtile(table, size));
+            if (clear == "command fill") harness.Cache.FillBuffer(table, size, 0, isGds: false);
+            else if (clear == "command copy") harness.Cache.CopyBuffer(table, zeros, size, dstGds: false, srcGds: false);
+            else
+            {
+                if (clear == "kernel fill over GPU bytes")
+                {
+                    // The table of the picture before, a little further on.
+                    var (bound, offset) = harness.Cache.ObtainBuffer(table, 0x100, isWritten: true);
+                    bound.Fill(offset, 0x100, 7);
+                }
+
+                // The host takes the fill, so the kernel does not run.
+                Assert.True(presenter.RenderHost.TryFillDccMetadata(table, size, 0));
+            }
+
+            harness.Images.PublishImagesUnderRawWrite(table, size);
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(0u, Word(words, 3, 0));
+        Assert.Equal(0u, Word(words, 1, 1));
+        harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APartialImageWriteLeavesOtherHtileWordsReadable(bool cached)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth);
+        var over = htile + HtileAddressing.TileOffset(4, 0, 0, Width, Height);
+        var written = AsStorage(LinearRequest(over, 0x400, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(16, 16, 1), 1, 4, 1));
+        if (cached) harness.Acquire(ref written);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+        });
+
+        if (!cached) harness.Acquire(ref written);
+        Assert.True(presenter.Run(() => harness.Images.TryClearImageFromBuffer(over, 0x400, 0x12345678)));
+        var tile = HtileAddressing.TileOffset(3, 0, 0, Width, Height);
+        Assert.True(htile + tile + 4 <= over);
+        presenter.Run(() => harness.Images.PublishImagesUnderRawRead(htile + tile, 4));
+        var word = Word(ReadHtile(presenter, htile), 3, 0);
+        harness.Shutdown();
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, false, 1f), word);
+    }
+
     // A worker never decides on the live stale state, which a read the render thread has yet to record may still clear: a read of
     // a registered HTile goes serial whether its words are stale or not.
     [Fact]

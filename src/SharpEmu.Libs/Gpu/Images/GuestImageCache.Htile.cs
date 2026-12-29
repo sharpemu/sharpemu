@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Vulkan;
@@ -209,8 +210,9 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    // Writes the HTile words of the stale slices over the range from the depth images, before the range is read.
-    public void PublishStaleHtiles(ulong address, ulong size)
+    // Writes the HTile words of the stale slices over the range from the depth images, before the range is read. Before a command
+    // rewrites the range, a slice it covers whole needs none.
+    public void PublishStaleHtiles(ulong address, ulong size, bool rewrites = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -265,12 +267,38 @@ public sealed partial class GuestImageCache
         {
             for (var slice = 0u; slice < 32; slice++)
             {
-                if ((entry.Slices & (1u << (int)slice)) != 0)
+                var sliceAddress = entry.Address + slice * entry.SliceSize;
+                var replaced = rewrites && address <= sliceAddress && sliceAddress + entry.SliceSize <= address + size;
+                if ((entry.Slices & (1u << (int)slice)) != 0 && !replaced)
                 {
                     GenerateHtileSlice(entry, slice);
                 }
             }
         }
+    }
+
+    // Before the GPU writes an image over a part of a slice: the words beside the image are still read from the memory.
+    private void PublishHtilesPartlyUnder(in ImageRequest request)
+    {
+        if (request.Role != ImageRole.Texture) PublishStaleHtiles(request.Description.Data.Address, request.Description.Data.Size, rewrites: true);
+    }
+
+    // The GPU writes an image over these words. They are older than the image, and a later read of the memory would put them over
+    // it: a title that changes its render size lays its images over the HTile of the size before. Called under the lock.
+    private void EndStaleHtiles(GuestSpan written)
+    {
+        if (!OverlapsStaleHtile(written.Address, written.Size))
+        {
+            return;
+        }
+
+        foreach (var (htileAddress, metadata) in _staleHtiles)
+        {
+            metadata.ClearStale(StaleSlicesIn(htileAddress, metadata, written.Address, written.Size));
+            if (metadata.StaleMask == 0) _staleHtiles.Remove(htileAddress);
+        }
+
+        RebuildStaleHtileRanges();
     }
 
     private static HtileDepthEncoding? DepthEncoding(Format format) => format switch

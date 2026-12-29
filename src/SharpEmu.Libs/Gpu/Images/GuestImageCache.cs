@@ -215,6 +215,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return GetNullImage(request);
         }
 
+        PublishHtilesPartlyUnder(in request);
         var metadataBaseLayer = request.View.BaseLayer;
         var result = LookUpImage(ref request, exactFormat);
         if (request.Role == ImageRole.ColorTarget)
@@ -1359,6 +1360,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             return;
         }
 
+        EndStaleHtiles(image.Description.Data);
         image.GpuWriteTick = _scheduler.CurrentTick;
         if (supersedesReadbacks)
         {
