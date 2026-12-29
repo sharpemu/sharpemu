@@ -55,6 +55,7 @@ public sealed partial class GnmSelfLoader : ISelfLoader
             Libraries.Np.GnmMatching2Exports.Reset();
             Libraries.Np.GnmNpTusExports.Reset();
             Libraries.SaveData.GnmSaveDataDialogExports.Reset(memory);
+            Libraries.Codec.GnmVideodecExports.Reset(memory);
             Libraries.Codec.GnmVideodec2Exports.Reset(memory);
             GuestTlsTemplate.Reset();
             _nextTlsModule = 1;
