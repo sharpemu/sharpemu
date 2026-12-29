@@ -327,8 +327,8 @@ internal sealed partial class Gen5WaveInterpreter
     {
         _leadingExitResolved = true;
         if (_currentGroupX != 0 || _wave != 0 || !TryExecMask(out var exec) || (exec & 1) == 0 ||
-            !TryReadSource(compare.Source0, 0, exec, floatConstant: false, out var a) ||
-            !TryReadSource(compare.Source1, 1, exec, floatConstant: false, out var b))
+            !TryReadSource(compare.Source0, 0, exec, out var a) ||
+            !TryReadSource(compare.Source1, 1, exec, out var b))
         {
             return;
         }
@@ -476,7 +476,7 @@ internal sealed partial class Gen5WaveInterpreter
     }
 
     // The row holding the operand's lanes: the register itself, or a scratch row with the value broadcast.
-    private bool TryReadSource(in Gen5EvalOperand operand, int slot, ulong active, bool floatConstant, out int row)
+    private bool TryReadSource(in Gen5EvalOperand operand, int slot, ulong active, out int row)
     {
         if (operand.Kind == Gen5EvalOperandKind.Vector)
         {
@@ -489,7 +489,7 @@ internal sealed partial class Gen5WaveInterpreter
         uint value;
         if (operand.Kind == Gen5EvalOperandKind.Constant)
         {
-            value = floatConstant ? operand.FloatBits : operand.Bits;
+            value = operand.Bits;
         }
         else if (!TryReadScalarOperand(operand, out value))
         {

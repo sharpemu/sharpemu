@@ -19,7 +19,7 @@ internal static unsafe partial class VulkanVideoPresenter
 {
     private sealed partial class Presenter
     {
-        private RecordingHost? _recording;
+        internal RecordingHost? _recording;
 
         private RecordingHost Recording => _recording ??= new RecordingHost(this);
 
@@ -74,7 +74,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryReadGuest(ulong address, Span<byte> destination) => ((ICommandStreamHost)_presenter).TryReadGuest(address, destination);
 
-        public bool MayHoldGpuWrites(ulong address, ulong size) => ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size);
+        public bool TryReadBehindGpuWork(ulong address, Span<byte> destination) =>
+            _worker ? throw Serial("indirect counts", resumable: true) : _bufferCache.TryReadBehindGpuWork(address, destination);
+
+        public bool MayHoldGpuWrites(ulong address, ulong size) =>
+            _presenter._translation.PendingWrites is { HasUnplacedUntilRecorded: true } ||
+            ((ICommandStreamHost)_presenter).HasGpuWrittenCommandData(address, size) || _bufferCache.MayHoldShaderStores(address, size);
+
+        public bool HasUnreportedStores => _bufferCache.HasUnreportedStores;
 
         public Exception Fatal(string message) => ((ICommandStreamHost)_presenter).Fatal(message);
 

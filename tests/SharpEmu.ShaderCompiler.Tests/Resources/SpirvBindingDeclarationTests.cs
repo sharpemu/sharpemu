@@ -82,6 +82,31 @@ public sealed class SpirvBindingDeclarationTests
     }
 
     [Fact]
+    public void RobustDwordStoresUseTheDescriptorRange()
+    {
+        var (plan, resources, layout) = Prepare(Program(BufferStore(0, 4, dwords: 4), EndProgram(8)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { RobustBufferAccess2 = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.DoesNotContain((ushort)SpirvOp.ArrayLength, new SpirvModuleInspector(shader.Spirv).Opcodes);
+    }
+
+    [Fact]
+    public void UniformTables_AreUniformBuffers()
+    {
+        var request = Request(FlattenedReadReuseTests.RepeatedReadProgram(4), userDataCount: 9, pushDataStartDword: PushData.DwordCount, uniformTables: true);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+
+        var module = new SpirvModuleInspector(shader.Spirv);
+        Assert.Equal(ExpectedBindings(request.Bindings, ShaderStage.Compute), module.DescriptorBindings);
+        foreach (var name in new[] { "flattenedResourceTable", "shaderData" })
+        {
+            Assert.Equal((uint)SpirvStorageClass.Uniform, module.VariableStorageClasses[module.Names.Single(pair => pair.Value == name).Key]);
+        }
+
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
+    [Fact]
     public void ThirtyTwoBufferBiasesHavePrivateLayout()
     {
         var instructions = new List<Gen5ShaderInstruction>();
@@ -231,7 +256,8 @@ public sealed class SpirvBindingDeclarationTests
             BindingLayout.CollectUserDataRegisters(plan.Graph.Program, 0, 64),
             false,
             ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
-            false);
+            false,
+            uniformFlattenedTable: ShaderCompileRequest.NamesFlattenedWords(plan, resources));
         return new ShaderCompileRequest(plan, resources, layout);
     }
 
@@ -295,7 +321,8 @@ public sealed class SpirvBindingDeclarationTests
         bool twoLevels = false,
         uint? firstImageType = null,
         uint? secondImageType = null,
-        bool distinctSecond = false)
+        bool distinctSecond = false,
+        uint firstLastSlice = 0)
     {
         var userData = new uint[64];
         uint[] tables = [0x1000, 224 << 16, 2, 0, 0x2000, 16 << 16, 4, 0, 1];
@@ -313,6 +340,7 @@ public sealed class SpirvBindingDeclarationTests
         }
 
         ResourceTrackerTests.WriteImage(memory, 0x2000, descriptor);
+        memory.At(0x2010) = firstLastSlice;
         var secondDescriptor = descriptor.ToArray();
         if (secondImageType is uint imageType)
         {
@@ -342,7 +370,8 @@ public sealed class SpirvBindingDeclarationTests
         bool stableTable = false,
         string indirectOpcode = "ImageSampleLz",
         bool distinctCandidates = false,
-        bool deviceIndexing = false)
+        bool deviceIndexing = false,
+        uint firstLastSlice = 0)
     {
         var program = IndirectImageAfterPlainImageProgram(
             loadMip, gpuDependentSelector, indirectDimension, indirectOpcode);
@@ -353,7 +382,8 @@ public sealed class SpirvBindingDeclarationTests
             loadMip,
             firstImageType,
             secondImageType,
-            distinctCandidates);
+            distinctCandidates,
+            firstLastSlice);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, readCleanMemory: memory.Read), ref snapshot, ref specialization));
@@ -416,8 +446,8 @@ public sealed class SpirvBindingDeclarationTests
     }
 
     // Two candidates of one run with different sizes (4x4 and 8x2) and level counts (one and three), read by a gather at
-    // a level, which queries the levels and the size of the image: each lane's own, so the OpImage those queries read
-    // is NonUniform like the image it came from. The run comes from the device's non-uniform indexing, not the plan's.
+    // a level, which queries the levels and the size of the image: each lane's own, so the image those queries read is
+    // NonUniform. The run comes from the device's non-uniform indexing, not the plan's.
     [Fact]
     public void QueriesOfAnIndexedCandidateImageReadItNonUniform()
     {
@@ -425,18 +455,18 @@ public sealed class SpirvBindingDeclarationTests
             indirectOpcode: "ImageGather4L", distinctCandidates: true, deviceIndexing: true);
         request.Resources.Info.NonUniformImageIndexing = false;
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        var capabilities = new SpirvModuleInspector(shader.Spirv).Capabilities;
-        Assert.Contains((uint)SpirvCapability.SampledImageArrayNonUniformIndexing, capabilities);
+        var module = new SpirvModuleInspector(shader.Spirv);
+        Assert.Contains((uint)SpirvCapability.SampledImageArrayNonUniformIndexing, module.Capabilities);
+        Assert.DoesNotContain((ushort)SpirvOp.Image, module.Opcodes);
         var (queried, nonUniform) = QueriedImages(shader.Spirv);
-        Assert.NotEmpty(queried);
-        Assert.All(queried, image => Assert.Contains(image, nonUniform));
+        // The third query is of the plain image, whose point sample is rounded.
+        Assert.Equal((3, 2), (queried.Count, queried.Count(nonUniform.Contains)));
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
-    // The OpImage results that size and level queries read, and the ids decorated NonUniform.
+    // The images that size and level queries read, and the ids decorated NonUniform.
     private static (List<uint> Queried, HashSet<uint> NonUniform) QueriedImages(byte[] spirv)
     {
-        var images = new HashSet<uint>();
         var queried = new List<uint>();
         var nonUniform = new HashSet<uint>();
         for (var offset = 5 * sizeof(uint); offset < spirv.Length;)
@@ -451,11 +481,7 @@ public sealed class SpirvBindingDeclarationTests
                     when operands.Length == 2 * sizeof(uint) && Word(1) == (uint)SpirvDecoration.NonUniform:
                     nonUniform.Add(Word(0));
                     break;
-                case SpirvOp.Image:
-                    images.Add(Word(1));
-                    break;
-                case SpirvOp.ImageQueryLevels or SpirvOp.ImageQuerySizeLod or SpirvOp.ImageQuerySize
-                    when images.Contains(Word(2)):
+                case SpirvOp.ImageQueryLevels or SpirvOp.ImageQuerySizeLod or SpirvOp.ImageQuerySize:
                     queried.Add(Word(2));
                     break;
             }
@@ -503,6 +529,16 @@ public sealed class SpirvBindingDeclarationTests
         uint secondImageType)
     {
         AssertMixedImageCandidatesAreRejected(firstImageType, secondImageType);
+    }
+
+    [Fact]
+    public void IndirectImage_CubesOfSixFacesAndOfOneShareATable()
+    {
+        var (request, _) = IndirectImageAfterPlainImageRequest(
+            firstImageType: ImageTypeCube, secondImageType: ImageTypeCube, indirectDimension: 3, firstLastSlice: 5);
+        Assert.Equal([ImageDimension.Cube, ImageDimension.Dim2DArray], request.Resources.Info.Images.Skip(1).Select(image => image.Dimension));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 
     private static void AssertMixedImageCandidatesAreRejected(uint firstImageType, uint secondImageType)
@@ -620,6 +656,7 @@ public sealed class SpirvBindingDeclarationTests
     public void IndirectImage_CompilesWithoutTheHeapDescriptorRead()
     {
         var request = IndirectImageRequest();
+        Assert.False(request.Bindings.Find(DescriptorBindingKind.FlattenedResourceTable)!.Uniform);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
 
         var module = new SpirvModuleInspector(shader.Spirv);

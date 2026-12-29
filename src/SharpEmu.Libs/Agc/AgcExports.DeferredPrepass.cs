@@ -38,9 +38,10 @@ public static partial class AgcExports
         if (_deferPrepass && commandAddress != 0 && dwordCount != 0)
         {
             var captured = CapturedPrepassMemory.Rent(ctx.TargetGeneration);
-            if (TryScanPrepassBuffer(ctx, captured, captured.Visited, commandAddress, dwordCount, commands, 0))
+            if (tables is null ? TryScanPrepassBuffer(ctx, captured, commandAddress, dwordCount, commands, 0)
+                : TryScanOtherPackets(ctx, captured, MemoryMarshal.Cast<byte, uint>(commands), tables.OtherPackets))
             {
-                gpuState.Prepass.Enqueue(gpuState, captured.Context, commandAddress, dwordCount);
+                gpuState.Prepass.Enqueue(gpuState, captured.Context, commandAddress, dwordCount, tables);
                 return null;
             }
 
@@ -51,16 +52,25 @@ public static partial class AgcExports
         return CaptureSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes, tables);
     }
 
+    private static bool TryScanOtherPackets(CpuContext ctx, CapturedPrepassMemory captured, ReadOnlySpan<uint> words, List<int> packets)
+    {
+        foreach (var word in packets)
+        {
+            if (!TryCapturePrepassPacket(ctx, captured, words.Slice(word, (int)PacketHeader.Length(words[word])), 0)) return false;
+        }
+
+        return true;
+    }
+
     private static bool TryScanPrepassBuffer(
         CpuContext ctx,
         CapturedPrepassMemory captured,
-        HashSet<(ulong, uint)> visited,
         ulong address,
         uint dwordCount,
         ReadOnlySpan<byte> known,
         int depth)
     {
-        if (address == 0 || dwordCount == 0 || depth > MaximumPrepassScanDepth || !visited.Add((address, dwordCount)))
+        if (address == 0 || dwordCount == 0 || depth > MaximumPrepassScanDepth || !captured.Visited.Add((address, dwordCount)))
         {
             return true;
         }
@@ -100,49 +110,42 @@ public static partial class AgcExports
                 return true;
             }
 
-            var packetLength = Pm4Length(header);
+            var packetLength = PacketHeader.Length(header);
             if (offset + packetLength > dwordCount)
             {
                 return true;
             }
 
-            var opcode = (header >> 8) & 0xFFu;
-            var register = (header >> 2) & 0x3Fu;
-            var packet = words.Slice((int)offset, (int)packetLength);
-            if ((opcode == ItDrawIndex2 && packetLength >= 6) || (opcode == ItDrawIndexAuto && packetLength >= 3))
-            {
-                return false;
-            }
-
-            if (opcode is ItSetShRegIndirect or ItSetUconfigRegIndirect && packetLength >= 5 &&
-                !TryCapturePrepassTable(ctx, captured, (packet[1] | ((ulong)packet[2] << 32)) & ~0x3UL, packet[4] & 0x3FFFu))
-            {
-                return false;
-            }
-
-            if (opcode == ItNop && register is RShRegsIndirect or RUcRegsIndirect && packetLength >= 4 &&
-                !TryCapturePrepassTable(ctx, captured, packet[2] | ((ulong)packet[3] << 32), packet[1]))
-            {
-                return false;
-            }
-
-            if (opcode == ItIndirectBuffer && packetLength >= 4 &&
-                !TryScanPrepassBuffer(
-                    ctx,
-                    captured,
-                    visited,
-                    ((ulong)(packet[2] & 0xFFFFu) << 32) | packet[1],
-                    packet[3] & 0xFFFFFu,
-                    default,
-                    depth + 1))
-            {
-                return false;
-            }
-
+            if (!TryCapturePrepassPacket(ctx, captured, words.Slice((int)offset, (int)packetLength), depth)) return false;
             offset += packetLength;
         }
 
         return true;
+    }
+
+    private static bool TryCapturePrepassPacket(CpuContext ctx, CapturedPrepassMemory captured, ReadOnlySpan<uint> packet, int depth)
+    {
+        var opcode = (packet[0] >> 8) & 0xFFu;
+        var register = (packet[0] >> 2) & 0x3Fu;
+        if ((opcode == ItDrawIndex2 && packet.Length >= 6) || (opcode == ItDrawIndexAuto && packet.Length >= 3))
+        {
+            return false;
+        }
+
+        if (opcode is ItSetShRegIndirect or ItSetUconfigRegIndirect && packet.Length >= 5 &&
+            !TryCapturePrepassTable(ctx, captured, (packet[1] | ((ulong)packet[2] << 32)) & ~0x3UL, packet[4] & 0x3FFFu))
+        {
+            return false;
+        }
+
+        if (opcode == ItNop && register is RShRegsIndirect or RUcRegsIndirect && packet.Length >= 4 &&
+            !TryCapturePrepassTable(ctx, captured, packet[2] | ((ulong)packet[3] << 32), packet[1]))
+        {
+            return false;
+        }
+
+        return opcode != ItIndirectBuffer || packet.Length < 4 ||
+            TryScanPrepassBuffer(ctx, captured, ((ulong)(packet[2] & 0xFFFFu) << 32) | packet[1], packet[3] & 0xFFFFFu, default, depth + 1);
     }
 
     private static bool TryCapturePrepassTable(CpuContext ctx, CapturedPrepassMemory captured, ulong address, uint entries)
@@ -292,18 +295,19 @@ public static partial class AgcExports
     private sealed class DeferredPrepassQueue
     {
         private readonly object _gate = new();
-        private readonly Queue<(SubmittedGpuState State, CpuContext? Context, ulong Address, uint Dwords)> _pending = new();
+        private readonly Queue<(SubmittedGpuState State, CpuContext? Context, ulong Address, uint Dwords, SubmittedTableBlock? Tables)> _pending = new();
         private Thread? _worker;
         private bool _walking;
 
         public ManualResetEventSlim? WalkHold { get; set; }
 
-        public void Enqueue(SubmittedGpuState state, CpuContext context, ulong address, uint dwords)
+        public void Enqueue(SubmittedGpuState state, CpuContext context, ulong address, uint dwords, SubmittedTableBlock? tables)
         {
             Interlocked.Increment(ref _deferredPrepassWalks);
+            tables?.AddUser();
             lock (_gate)
             {
-                _pending.Enqueue((state, context, address, dwords));
+                _pending.Enqueue((state, context, address, dwords, tables));
                 if (_worker is null)
                 {
                     _worker = new Thread(Run)
@@ -328,7 +332,7 @@ public static partial class AgcExports
                     return;
                 }
 
-                _pending.Enqueue((state, null, 0, 0));
+                _pending.Enqueue((state, null, 0, 0, null));
                 Monitor.PulseAll(_gate);
             }
         }
@@ -348,7 +352,7 @@ public static partial class AgcExports
         {
             while (true)
             {
-                (SubmittedGpuState State, CpuContext? Context, ulong Address, uint Dwords) item;
+                (SubmittedGpuState State, CpuContext? Context, ulong Address, uint Dwords, SubmittedTableBlock? Tables) item;
                 lock (_gate)
                 {
                     _walking = false;
@@ -372,7 +376,7 @@ public static partial class AgcExports
 
                 try
                 {
-                    _ = CaptureSubmittedIndexPackets(item.Context, item.State.GeometryCapture, item.Address, item.Dwords, out _);
+                    _ = CaptureSubmittedGeometry(item.Context, item.State, item.Address, item.Dwords, item.Tables?.Commands, item.Tables);
                 }
                 catch (Exception exception)
                 {
@@ -384,6 +388,7 @@ public static partial class AgcExports
                 finally
                 {
                     ((CapturedPrepassMemory)item.Context.Memory).Release();
+                    item.Tables?.Dispose();
                 }
             }
         }

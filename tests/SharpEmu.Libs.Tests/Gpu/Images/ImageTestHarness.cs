@@ -5,6 +5,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -161,12 +162,15 @@ internal sealed unsafe class ImageTestHarness : IDisposable
 {
     private readonly List<GpuBuffer> _retired = new();
     private readonly List<CachedImage> _images = new();
+    private readonly bool _ownsWorker;
 
-    public ImageTestHarness(HeadlessVulkan vulkan)
+    // worker: that of a cache harness, whose scheduler has begun and which outlives this one.
+    public ImageTestHarness(HeadlessVulkan vulkan, CacheWorker? worker = null)
     {
         Vulkan = vulkan;
-        Worker = new CacheWorker(vulkan);
-        Worker.Run(() => Worker.Scheduler.Begin(new SubmissionContext { QueueName = "image.test", SubmissionId = 1 }));
+        Worker = worker ?? new CacheWorker(vulkan);
+        _ownsWorker = worker is null;
+        if (_ownsWorker) Worker.Run(() => Worker.Scheduler.Begin(new SubmissionContext { QueueName = "image.test", SubmissionId = 1 }));
         Stream = new GpuRingBuffer(Device, Scheduler, GpuBufferUsage.Stream, 4 * 1024 * 1024);
         Tiler = new GpuTiler(Device, Scheduler, Stream);
         Blit = new ColorToMultisampleDepthBlit(Device, Scheduler);
@@ -269,6 +273,33 @@ internal sealed unsafe class ImageTestHarness : IDisposable
         return image;
     }
 
+    public void NarrowDepth(GpuBuffer wide, GpuBuffer narrow, bool d32, uint width, uint height, uint pitch, uint layers = 1)
+    {
+        var format = d32 ? Format.D32Sfloat : Format.D24UnormS8Uint;
+        if (!d32 && !Device.TryGetImageFormatProperties(format, ImageType.Type2D, ImageTiling.Optimal, DepthFormatRule.DepthTargetUsage, 0, out _))
+        {
+            // Without D24, supply the same normalized samples in D32 to the D24 shader.
+            var bytes = ReadBack(wide.Handle, 0, wide.Size);
+            foreach (ref var word in MemoryMarshal.Cast<byte, uint>(bytes.AsSpan()))
+                word = BitConverter.SingleToUInt32Bits((float)((word & 0xFFFFFF) / 16777215d));
+            wide = Upload(bytes);
+            format = Format.D32Sfloat;
+        }
+        var image = CreateImage(ImageCacheTestSupport.LinearRequest(ArrayBackedSpace.Base, wide.Size, format, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(width, height, 1), layers, 4, 1).Description);
+        var copies = WholeImageCopies(image.Description, 0);
+        for (uint i = 0; i < layers; i++)
+        {
+            copies[i].BufferOffset = i * (wide.Size / layers);
+            copies[i].BufferRowLength = pitch;
+        }
+        Run(() =>
+        {
+            image.UploadFromBuffer(copies, wide.Handle, 0, wide.Size);
+            Tiler.NarrowDepth(image, new(narrow.Handle, 0, narrow.Size), d32, pitch, narrow.Size / layers);
+        });
+    }
+
     public void UploadImage(CachedImage image, ReadOnlySpan<byte> data, BufferImageCopy[] copies)
     {
         var upload = Upload(data);
@@ -363,9 +394,9 @@ internal sealed unsafe class ImageTestHarness : IDisposable
             }
 
             _retired.Clear();
-            Scheduler.Shutdown();
+            if (_ownsWorker) Scheduler.Shutdown();
         });
-        Worker.Dispose();
+        if (_ownsWorker) Worker.Dispose();
     }
 }
 

@@ -49,16 +49,16 @@ internal sealed partial class MaterializationProgram
 
     internal interface ILevelReader
     {
+        bool TryReadBeforeDispatch(ulong address, Span<byte> bytes) => false;
         bool CanSkipFullGuard => false;
+        bool NeedsPreparation(WordRun[] runs, ulong[] addresses);
         bool TryLevel(WordRun[] runs, ulong[] addresses, int[] targets, int[] offsets, ulong[] values, bool[] valid);
         bool TryGuard(ulong address, Span<uint> words);
     }
 
-    [ThreadStatic] internal static bool IndirectRebind;
-
     // A recorder, a speculative read or a replacement delegate must still see every read.
     private static ILevelReader? LevelReader(ResourceRuntimeInputs inputs) =>
-        IndirectRebind && !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive &&
+        !inputs.ReadsClean && inputs.TablePhase is null && !ResourceMaterializer.SpeculativeReadActive && !ResourceReadRecorder.Active &&
         inputs.ReadResidentMemory?.Target is ILevelReader host && ReferenceEquals(host, inputs.ReadMemory?.Target) &&
         ReferenceEquals(host, inputs.PrepareWordReads?.Target) && ReferenceEquals(host, inputs.ReadCleanMemory?.Target)
             ? host : null;
@@ -131,12 +131,11 @@ internal sealed partial class MaterializationProgram
             ? (read.Immediate + read.ConstantOffset) & ~3L
             : (read.Immediate & ~3L) + (read.ConstantOffset & ~3u);
 
-        public bool TryRead(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch)
+        public bool TryRead(ReadStep[] reads, ResourceRuntimeInputs inputs, Scratch scratch, bool singleLevel)
         {
             if (inputs.ReadResidentMemory is not { } resident || inputs.ReadMemory is null) return false;
             scratch.EnsureReads(reads.Length);
             var addresses = scratch.Addresses;
-            var prepare = inputs.ReadsClean ? null : inputs.PrepareWordReads;
             ulong previous = 0;
             foreach (var run in runs)
             {
@@ -181,21 +180,27 @@ internal sealed partial class MaterializationProgram
                 previous = address + (uint)(run.Bytes - sizeof(uint));
                 addresses[run.Start] = address;
                 scratch.NullBases[run.Start] = pointer;
-                if (prepare is not null)
-                    for (var i = run.Start + 1; i < run.End; i++) addresses[i] = address + (uint)offsets[i];
             }
 
             if (runs.Length > 1 && LevelReader(inputs) is { } reader &&
                 reader.TryLevel(runs, addresses, targets, offsets, scratch.Values, scratch.Valid)) return true;
 
-            prepare?.Invoke(addresses.AsSpan(0, reads.Length));
+            if (!inputs.ReadsClean && inputs.PrepareWordReads is { } prepare &&
+                (prepare.Target is not ILevelReader host || host.NeedsPreparation(runs, addresses)))
+            {
+                foreach (var run in runs)
+                    for (var i = run.Start + 1; i < run.End; i++) addresses[i] = addresses[run.Start] + (uint)offsets[i];
+                prepare(addresses.AsSpan(0, reads.Length));
+            }
+
             var sampled = MaterializationTally.SamplingThread;
             var started = sampled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             foreach (var run in runs)
             {
                 var address = addresses[run.Start];
                 var bytes = scratch.ReadBuffer(run.Bytes);
-                if (resident(address, bytes, inputs.ReadsClean))
+                if (resident(address, bytes, inputs.ReadsClean) ||
+                    (singleLevel && runs.Length == 1 && LevelReader(inputs)?.TryReadBeforeDispatch(address, bytes) == true))
                 {
                     MaterializationTally.NoteRead(sampled, MaterializationTally.ReadKind.Run);
                     if (run.LinearTarget >= 0)
@@ -227,6 +232,7 @@ internal sealed partial class MaterializationProgram
     private readonly bool[] _constantValid;
     private readonly Level[] _levels;
     private readonly int[][] _sourceWords;
+    private readonly int[] _sourceOffsets;
     private readonly int[] _tableWords;
     private readonly uint[] _tableOffsets;
     private readonly int[] _rangeLow;
@@ -295,6 +301,9 @@ internal sealed partial class MaterializationProgram
         _constantValid = constantValid;
         _levels = levels;
         _sourceWords = sourceWords;
+        _sourceOffsets = new int[sourceWords.Length + 1];
+        for (var index = 0; index < sourceWords.Length; index++)
+            _sourceOffsets[index + 1] = _sourceOffsets[index] + sourceWords[index].Length;
         _tableWords = tableWords;
         _tableOffsets = tableOffsets;
         _rangeLow = rangeLow;
@@ -335,10 +344,12 @@ internal sealed partial class MaterializationProgram
 
     private static MaterializationProgram? Build(ShaderResourcePlan plan, Builder builder)
     {
-        var sourceWords = new int[plan.MaterializationSources.Count][];
+        // The descriptors of the heaps follow the materialized sources.
+        var count = plan.MaterializationSources.Count;
+        var sourceWords = new int[count + plan.HeapRecordSources.Count][];
         for (var index = 0; index < sourceWords.Length; index++)
         {
-            var source = plan.MaterializationSources[index];
+            var source = index < count ? plan.MaterializationSources[index] : plan.HeapRecordSources[index - count].Source;
             if (source >= plan.DescriptorSources.Count)
             {
                 return null;
@@ -646,7 +657,7 @@ internal sealed partial class MaterializationProgram
     internal sealed class Output
     {
         public uint[] Words = new uint[256];
-        public int[] Offsets = new int[33];
+        public int[] Offsets = [];
         public uint[] Table = new uint[64];
         public int TableLength;
         public DeviceAddressRange[] Ranges = new DeviceAddressRange[8];
@@ -683,9 +694,11 @@ internal sealed partial class MaterializationProgram
         Array.Copy(_constants, values, _registerCount);
         Array.Copy(_constantValid, valid, _registerCount);
         Span<ulong> operands = stackalloc ulong[8];
+        // Level zero holds registers. Only a single span covering every memory input can use a pre-dispatch snapshot.
+        var singleLevel = _levels.Length == 2;
         foreach (var level in _levels)
         {
-            if (level.Reads.Length != 0 && !(level.Layout?.TryRead(level.Reads, inputs, scratch) ?? false))
+            if (level.Reads.Length != 0 && !(level.Layout?.TryRead(level.Reads, inputs, scratch, singleLevel) ?? false))
             {
                 ReadLevel(level.Reads, inputs, scratch);
             }
@@ -701,28 +714,19 @@ internal sealed partial class MaterializationProgram
     {
         var values = scratch.Values;
         var valid = scratch.Valid;
-        var total = 0;
-        foreach (var registers in _sourceWords)
-        {
-            total += registers.Length;
-        }
-
+        output.Offsets = _sourceOffsets;
+        var total = _sourceOffsets[^1];
         if (output.Words.Length < total)
         {
             output.Words = new uint[Math.Max(total, output.Words.Length * 2)];
-        }
-
-        if (output.Offsets.Length < _sourceWords.Length + 1)
-        {
-            output.Offsets = new int[_sourceWords.Length + 1];
         }
 
         var cursor = 0;
         for (var source = 0; source < _sourceWords.Length; source++)
         {
             var registers = _sourceWords[source];
-            output.Offsets[source] = cursor;
-            var inactive = activeSources.Length != 0 && !activeSources[plan.MaterializationSources[source]];
+            // Heaps are read whatever branches the program takes.
+            var inactive = activeSources.Length != 0 && source < plan.MaterializationSources.Count && !activeSources[plan.MaterializationSources[source]];
             for (var word = 0; word < registers.Length; word++)
             {
                 var register = registers[word];
@@ -741,7 +745,6 @@ internal sealed partial class MaterializationProgram
             }
         }
 
-        output.Offsets[_sourceWords.Length] = cursor;
         var tableLength = checked(_tableWords.Length + additionalTableWords);
         if (output.Table.Length < tableLength)
         {
@@ -755,6 +758,8 @@ internal sealed partial class MaterializationProgram
             var register = _tableWords[index];
             if (!valid[register])
             {
+                // A pointer can overflow before any host read can refuse it. Retry the table in stream order.
+                if (ResourceMaterializer.SpeculativeReadActive) ResourceMaterializer.TryRefuseSpeculativeRead();
                 return false;
             }
 
@@ -794,8 +799,8 @@ internal sealed partial class MaterializationProgram
         Evaluate(inputs, scratch);
         var values = scratch.Values;
         var valid = scratch.Valid;
-        var evaluated = new List<DescriptorWords>(_sourceWords.Length);
-        for (var source = 0; source < _sourceWords.Length; source++)
+        var evaluated = new List<DescriptorWords>(plan.MaterializationSources.Count);
+        for (var source = 0; source < plan.MaterializationSources.Count; source++)
         {
             var registers = _sourceWords[source];
             var words = new uint[registers.Length];

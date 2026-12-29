@@ -125,6 +125,36 @@ public sealed class DeferredLinkingWaitTests : IDisposable
         Assert.DoesNotContain(" waits=", UnavailableProgramTally.TakeReport() ?? "");
     }
 
+    // What a dispatch that ran nothing would have set up is missing for the rest of the session.
+    [Fact]
+    public void ACallerWhoseReadyProgramCannotServeWaitsForItsSmallModule()
+    {
+        using var fatal = new FatalScope();
+        var guest = new PipelineTestGuest(CompileSpirv);
+        guest.Host.RuntimeCallRecordsSupported = true;
+        guest.RegisterProgram(Caller, Header, CallerCode);
+        guest.WriteWords(Callee, 0xBF800000, 0xBE80200E);
+        guest.WriteWords(Table, unchecked((uint)Callee), (uint)(Callee >> 32), 0x3000, 0);
+        var programs = new ShaderProgramCache(guest.Context, guest.Compiler, guest.Host) { DeferLinking = true };
+        UseIsolatedCallUnion(guest, programs);
+        var ready = true;
+        programs.TryComputePipeline = (_, _, _) => ready;
+        programs.SmallModuleCompile = _ => Task.Delay(20).ContinueWith(_ => { ready = true; }, TaskScheduler.Default);
+        var source = guest.Source(Caller, ShaderStage.Compute, PipelineTestGuest.BufferDescriptor(Table, 16, 1, 0));
+        ulong Operation()
+        {
+            var cursor = 0u;
+            Assert.True(programs.TryGetProgramForOperation(source, PipelineTestGuest.ComputeOptions(32), strictShaders: true,
+                ref cursor, out var program, out _, out var rejection), rejection);
+            return program.Id;
+        }
+
+        var first = Operation();
+        guest.WriteWords(Callee, 0xBF800001, 0xBE80200E);
+        ready = false;
+        Assert.NotEqual(first, Operation());
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

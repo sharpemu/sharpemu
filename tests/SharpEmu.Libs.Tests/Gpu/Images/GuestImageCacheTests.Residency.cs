@@ -15,6 +15,22 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Fact]
+    public void RenewingAWarmTextureDoesNotWaitForAnotherPriorityUpdate()
+    {
+        GpuResidency.Entry? texture = null;
+        var residency = new GpuResidency((_, _) =>
+        {
+            var touch = new Thread(() => texture!.Use(Role.Texture));
+            touch.Start();
+            Assert.True(touch.Join(TimeSpan.FromSeconds(2)));
+        });
+        texture = residency.Add(new DeviceMemory(1), Role.Texture, Band.Default);
+        residency.Advance(1);
+        residency.Add(new DeviceMemory(2), Role.Depth, Band.Default);
+        Assert.True(texture.UseIsCurrent(Role.Texture));
+    }
+
+    [Fact]
     public void ResidencyRestoresColdImagesOnUseAndIgnoresRetiredHandles()
     {
         var calls = new List<(ulong, float)>();
@@ -23,12 +39,17 @@ public sealed partial class GuestImageCacheTests
         var texture = residency.Add(new DeviceMemory(1), Role.Texture, Band.Default);
         var shared = residency.Add(new DeviceMemory(2), Role.Slab, Band.Default);
         var staging = residency.Add(new DeviceMemory(3), Role.Upload, Band.Default);
+        var scratch = residency.Add(new DeviceMemory(4), Role.Scratch, Band.Default);
         texture.Use(Role.Depth);
         residency.Advance(1);
         Assert.Equal(Band.High, texture.Applied);
         Assert.Equal(Band.High, shared.Applied);
         Assert.Equal(Band.Low, staging.Applied);
+        Assert.Equal(Band.High, scratch.Applied);
         residency.Advance(128);
+        Assert.Equal(Band.Low, scratch.Applied);
+        scratch.Use(Role.Scratch);
+        Assert.Equal(Band.High, scratch.Applied);
         Assert.Equal(Band.Low, texture.Applied);
         Assert.Equal(Band.Default, shared.Applied);
         texture.Use(Role.Texture);

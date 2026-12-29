@@ -36,7 +36,11 @@ public sealed partial class RenderExecutor
 
     public void NoteGuestSync() => GuestSyncs++;
 
-    public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
+    public void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0) =>
+        Dispatch(submitId, banks, groupsX, groupsY, groupsZ, dispatchInitiator, indirectArgumentsAddress, null);
+
+    internal void Dispatch(ulong submitId, RegisterBanks banks, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator,
+        ulong indirectArgumentsAddress, ComputeProgram? resolved)
     {
         var compute = banks.Shader.Compute;
         var record = _pool.RentDispatch();
@@ -87,7 +91,7 @@ public sealed partial class RenderExecutor
         ComputeProgram computeProgram;
         using (VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.DrawProgramResolution))
         {
-            computeProgram = _pipelines.GetComputeProgram(banks, dispatchInitiator, groupsX, groupsY, groupsZ, indirectArgumentsAddress != 0,
+            computeProgram = resolved ?? _pipelines.GetComputeProgram(banks, dispatchInitiator, groupsX, groupsY, groupsZ, indirectArgumentsAddress != 0,
                 gpuThreadCounts);
         }
 
@@ -166,15 +170,7 @@ public sealed partial class RenderExecutor
 
         if (indirectArgumentsAddress == 0)
         {
-            record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
-            record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
-            record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
-            record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ConstantFill ??= BoundedFill(computeProgram);
+            DecodeDirectDispatch(record, computeProgram, groupsX, groupsY, groupsZ, dispatchInitiator);
             record.DeviceCopy = PostedWordCopyEnabled && record.BoundedCopy is { LargeLinearCopy: true };
             if (!record.DeviceCopy && record.BoundedCopy is { } wordCopy && PostedWordCopyEnabled &&
                 _host.TryPostWordCopy(wordCopy.Destination, wordCopy.Source, wordCopy.Modulus, wordCopy.Words))
@@ -358,7 +354,20 @@ public sealed partial class RenderExecutor
     internal static bool IsEmptyDirectDispatch(ComputeStageRegisters compute, uint dispatchInitiator, uint groupsX, uint groupsY, uint groupsZ) =>
         IsEmptyDispatch(compute, (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0, groupsX, groupsY, groupsZ);
 
-    // The record of a deferred direct dispatch from its rebound program, built as Dispatch builds it after the program
+    private void DecodeDirectDispatch(ResolvedDispatch record, ComputeProgram computeProgram, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)
+    {
+        var input = computeProgram.Input;
+        record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
+        record.MetadataClearHasExclusiveOr = input.Stage.Program!.HasBitwiseExclusiveOr;
+        record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ) ?? BoundedFill(computeProgram);
+        record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+        record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
+    }
+
+    // The record of a deferred dispatch from its rebound program, built as Dispatch builds it after the program
     // lookup. On a worker (serialOnly false), a program that is not plain, a decoded fill, copy or clear, or a linked program
     // returns null: the member rolls back to the command thread. On the render thread (serialOnly true) every case is
     // recorded as Dispatch records it, but a decoded word copy stays in the record instead of being posted.
@@ -370,7 +379,7 @@ public sealed partial class RenderExecutor
         record.Skipped = true;
         record.SubmitId = submitId;
         record.ShaderAddress = compute.Address;
-        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, 0))
+        if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) == 0 && ExceedsDeviceGroups(compute, groupsX, groupsY, groupsZ, indirectArgumentsAddress))
         {
             return record;
         }
@@ -417,29 +426,22 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (indirectArgumentsAddress == 0 &&
-            NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator))
-        {
-            return record;
-        }
-
         if (indirectArgumentsAddress == 0)
         {
-            record.MetadataClear = DecodeMetadataClear(input, groupsX, groupsY, groupsZ);
-            record.MetadataClearHasExclusiveOr = program.HasBitwiseExclusiveOr;
-            record.ConstantFill = DecodeConstantFill(input, groupsX, groupsY, groupsZ);
-            record.BoundedFill = DecodeBoundedFill(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.MaskedHtileClear = DecodeMaskedHtileClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.BoundedCopy = DecodeBoundedCopy(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ImageClear = TryDecodeImageClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.HtileDepthClear = DecodeHtileDepthClear(input, groupsX, groupsY, groupsZ, dispatchInitiator);
-            record.ConstantFill ??= BoundedFill(computeProgram);
-            if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
-                                record.ImageClear is not null || record.MaskedHtileClear is not null))
-            {
-                _pool.Return(record);
-                return null;
-            }
+            if (NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator)) return record;
+            DecodeDirectDispatch(record, computeProgram, groupsX, groupsY, groupsZ, dispatchInitiator);
+        }
+        else if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        {
+            _pool.Return(record);
+            return null;
+        }
+
+        if (!serialOnly && (record.ConstantFill is not null || record.BoundedFill is not null || record.BoundedCopy is not null ||
+                            record.ImageClear is not null || record.MaskedHtileClear is not null))
+        {
+            _pool.Return(record);
+            return null;
         }
 
         if ((dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && !gpuThreadCounts)
@@ -499,8 +501,9 @@ public sealed partial class RenderExecutor
     // Not every linked program is such a pass. A skipped dispatch that set up later work is lost for good (a
     // shader-call path whose first dispatches are skipped during its compile can leave an object out for the rest of
     // the session), so a dispatch first waits for its module, as an unlinked dispatch does, for at most
-    // SHARPEMU_LINKED_COMPILE_WAIT_MS (default 5000, 0 = skip at once, at most 600000). A program whose compile
-    // outlasts the bound is skipped while it compiles and never waited for again.
+    // SHARPEMU_LINKED_COMPILE_WAIT_MS (default 5000, 0 = skip at once, at most 600000), and for a small module until its
+    // compile counts as slow. A program whose compile outlasts the bound is skipped while it compiles and never waited
+    // for again.
     internal static readonly long LinkedCompileWaitTicks =
         (long.TryParse(Environment.GetEnvironmentVariable("SHARPEMU_LINKED_COMPILE_WAIT_MS"), out var waitMs) ? Math.Clamp(waitMs, 0, 600_000) : 5000) *
         System.Diagnostics.Stopwatch.Frequency / 1000;
@@ -560,8 +563,15 @@ public sealed partial class RenderExecutor
             using (SharpEmu.HLE.GuestClockHold.Scope.Begin())
             using (HostCompileStall.Shared.Begin())
             {
-                ready = WaitForLinkedModule(() => _pipelines.TryCreateComputePipeline(input, handle, out _),
-                    () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                bool Created() => _pipelines.TryCreateComputePipeline(input, handle, out _);
+                ready = WaitForLinkedModule(Created, () => _pipelines.GetComputePipelineCompletion(handle), bound);
+                if (!ready && !knownSlow && _pipelines.SmallModuleCompile(handle) is not null)
+                {
+                    // This wait ends as well when the compile has to wait for memory.
+                    WaitForLinkedModule(() => Created() || _pipelines.SmallModuleCompile(handle) is null,
+                        () => _pipelines.SmallModuleCompile(handle), SlowLinkedCompileRecordTicks - bound);
+                    ready = Created();
+                }
             }
 
             var waitedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - waiting) * 1000 / System.Diagnostics.Stopwatch.Frequency;
@@ -668,7 +678,7 @@ public sealed partial class RenderExecutor
         // surface and the HTILE that describes it in one dispatch - and dropping it loses that work and leaves the
         // surface marked cleared (Black Myth: Wukong's characters failed every depth-equal base pass draw).
         if ((ulong)groupsX * groupsY * groupsZ < MetadataClearMinimumGroups ||
-            program.Images.Length != 0 || program.SamplerCount != 0 || program.WritesDeviceAddresses)
+            program.Images.Length != 0 || program.SamplerCount != 0 || program.WritesDeviceAddresses || program.IsLinked)
         {
             return null;
         }
@@ -946,7 +956,7 @@ public sealed partial class RenderExecutor
             return null;
         }
 
-        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f);
+        return new HtileDepthClear(address, size, depthWord == 0xfffc0000 ? 1f : 0f, Stencil: keep == 0x00000c00);
     }
 
     private ConstantFillCandidate? DecodeBoundedFill(ComputeInputInfo input, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator)

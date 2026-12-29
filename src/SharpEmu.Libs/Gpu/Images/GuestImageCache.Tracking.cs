@@ -140,8 +140,9 @@ public sealed partial class GuestImageCache
         }
 
         // A replaced heap view can outlive its registration for many submissions. Under pressure return its
-        // allocation to the driver once the last descriptor and GPU use have retired.
-        discardBacking |= image.HeapChanged != null && (_nearBudget || _totalUsedMemory >= _memoryPressureBytes);
+        // allocation to the driver once the last descriptor and GPU use have retired. The size of the cache
+        // stands in for the card's budget where the driver reports none.
+        discardBacking |= image.HeapChanged != null && (_nearBudget || (!_hasBudget && _totalUsedMemory >= _memoryPressureBytes));
         RemoveFromIndex(imageIdentifier);
         if (discardBacking)
             image.DiscardBackingOnRetirement();
@@ -270,6 +271,16 @@ public sealed partial class GuestImageCache
             image.Parked = false;
             ReleaseImage(imageIdentifier);
         }
+    }
+
+    // A replaced image can still occupy its slot until the last heap descriptor retires.
+    internal bool HoldsHeapImage(ResourceSlotIdentifier slot, CachedImage image) =>
+        (image.Registered && image.RegistrationSlot == slot && ReferenceEquals(image.RegistrationCache, this)) ||
+        (TryGetImage(slot, out var current) && ReferenceEquals(current, image));
+
+    internal void TouchHeapImage(ResourceSlotIdentifier slot, CachedImage image)
+    {
+        if (HoldsHeapImage(slot, image)) TouchImage(image);
     }
 
     private void TouchImage(CachedImage image)
@@ -459,11 +470,19 @@ public sealed partial class GuestImageCache
     }
 
     private const ulong CpuReadbackFrames = 1;
-    private const ulong SmallLinearReadbackBytes = 256;
+    private const ulong SmallReadbackBytes = 256;
+
+    // A thread of the guest reads a linear image as it lies. Of the tiled ones it reads the few texels of a result, such as the light of a captured sky.
+    private static bool MayReadOnCpu(CachedImage image)
+    {
+        ref readonly var info = ref image.Description;
+        return !info.IsTiled || (image.Uses.RenderTarget && !info.IsDepth && info.Resources is { Levels: 1, Layers: 1 } &&
+            (ulong)info.Extent.Width * info.Extent.Height * info.Extent.Depth * info.BytesPerBlock <= SmallReadbackBytes);
+    }
 
     private void ScheduleReadbackAfterCpuWrite(ResourceSlotIdentifier imageIdentifier, CachedImage image, bool cpuWritten)
     {
-        if (!_readbackLinearImages || image.Description.IsTiled)
+        if (!_readbackLinearImages || !MayReadOnCpu(image))
         {
             return;
         }
@@ -473,7 +492,7 @@ public sealed partial class GuestImageCache
             image.ReadbackUntilFrame = _collectionTick + CpuReadbackFrames;
         }
 
-        if (image.Description.Data.Size <= SmallLinearReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
+        if (image.Description.IsTiled || image.Description.Data.Size <= SmallReadbackBytes || _collectionTick <= image.ReadbackUntilFrame)
         {
             ScheduleReadback(imageIdentifier, image);
         }
@@ -481,7 +500,7 @@ public sealed partial class GuestImageCache
 
     private void ScheduleReadback(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
-        if (_readbackLinearImages && !image.Description.IsTiled && !ImageDescription.IsEmptyRange(image.Description.Data) &&
+        if (_readbackLinearImages && MayReadOnCpu(image) && !ImageDescription.IsEmptyRange(image.Description.Data) &&
             !HostLayoutTargets.Holds(image.Description.Data.Address))
         {
             if (!image.IsGpuModified)
@@ -1104,7 +1123,7 @@ public sealed partial class GuestImageCache
         GpuMemoryAccessProfile.CountImageQuery(gpuDirtyOnly: true);
         if (!IsValidRange(address, size) || !_pageOwners.MayHaveOwners(address, size) || !MayOwnPages(address, size)) return false;
 
-        using var held = _lock.Hold();
+        using var held = _lock.Read();
         if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive)) return false;
         for (var page = first; page < lastExclusive; page++)
         {
@@ -1118,6 +1137,9 @@ public sealed partial class GuestImageCache
         }
         return false;
     }
+
+    bool IGuestImageStore.AwaitsGuestWrites(ulong address, ulong size) =>
+        Array.Exists(_readbackLandings.Pending, landing => landing.Overlaps(address, size));
 
     bool IGuestImageStore.IsRangeUncached(ulong address, ulong size)
     {

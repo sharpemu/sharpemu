@@ -135,16 +135,26 @@ internal interface IShaderPipelineHost
 
     // The device was created with shaderFloat16 and converts f16 exactly under float controls (NativeFloat16Conversions).
     bool NativeFloat16Conversions => false;
+    bool KeepsFloat16Denormals => false;
+    bool ShaderDenormPreserveFloat32Supported => false;
     // The device was created with VK_KHR_shader_fma shaderFmaFloat16 (ShaderCompileRequest.SupportsFmaFloat16).
     bool SupportsFmaFloat16 => false;
+
+    // Subgroup quad operations in compute programs (ShaderCompileRequest.ComputeSubgroupQuad).
+    bool ComputeSubgroupQuad => false;
+
+    // The device was created with VK_KHR_shader_maximal_reconvergence (ShaderCompileRequest.MaximalReconvergence).
+    bool MaximalReconvergence => false;
 
     // Wave-wide tests compile as ballot compares instead of subgroup votes (ShaderCompileRequest.SubgroupVotesAsBallots).
     bool SubgroupVotesAsBallots => false;
     bool ExecGuardElisionEnabled => true;
     ShaderPrewarmList? ShaderPrewarm => null;
+    string? HeapRecordPath => null;
     bool PerVertexPixelInputsSupported => true;
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export).
     bool ShaderStencilExportSupported => false;
+    bool PixelInterlockSupported => false;
     bool ClipDistanceEnabled => false;
     bool ShaderDrawParametersSupported => false;
 
@@ -181,8 +191,14 @@ internal interface IShaderPipelineHost
     {
     }
 
+    bool ResolvesAhead => false;
+
     // Reads one guest dword only when no GPU work may still own the range.
     bool TryReadCleanGuestWord(ulong address, out uint word);
+
+    // As TryReadCleanGuestWord, for a caller that nobody resolves again: a refused dword is read once more behind all earlier
+    // GPU work, when its page has come back.
+    bool TryReadBackGuestWord(ulong address, out uint word) => TryReadCleanGuestWord(address, out word);
 
     // For an error report: why a clean read of the dword can fail (mapping and GPU ownership).
     string DescribeCleanRead(ulong address) => "";
@@ -241,6 +257,9 @@ internal interface IShaderPipelineHost
 
     Task? GetComputePipelineCompletion(ShaderProgram program) => null;
 
+    // See IShaderPipelineProvider.SmallModuleCompile.
+    Task? SmallModuleCompile(ShaderProgram program) => null;
+
     // Creates the compute pipeline without blocking the command stream on the host
     // shader compiler: false means the compile is still running and the caller should ask
     // again, true hands over the finished pipeline. A backend that compiles cheaply keeps
@@ -253,4 +272,5 @@ internal interface IShaderPipelineHost
 
     // Whether TryCreateComputePipeline returns while the compile runs on another thread.
     bool CompilesComputePipelinesAsynchronously => false;
+    bool TranslatesComputeOnCompiler => false;
 }

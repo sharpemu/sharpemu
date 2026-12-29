@@ -14,12 +14,12 @@ namespace SharpEmu.Libs.Gpu.Rendering;
 // Copies and clamps GPU-read indirect arguments into device-local scratch before Vulkan executes the command.
 internal sealed unsafe class IndirectGuardPipeline : IDisposable
 {
-    public const int ScratchSlotCount = 16384;
+    public const int ScratchSlotCount = 32768;
     public const ulong SlotBytes = IndirectArgumentGuard.SlotBytes;
     private const ulong ScratchBufferBytes = ScratchSlotCount * SlotBytes;
-    // One batch pass guards up to this many draw records, whose words the host writes before the submission.
-    public const int BatchRecords = 64;
-    public const ulong BatchWordBytes = (SpirvIndirectGuard.BatchHeaderWords + BatchRecords * SpirvIndirectGuard.PushWordCount) * sizeof(uint);
+    // One batch pass guards up to this many indirect records, whose words the host writes before the submission.
+    public const int BatchRecords = (int)SpirvIndirectGuard.BatchRecords;
+    public const ulong BatchWordBytes = (SpirvIndirectGuard.BatchHeaderWords + BatchRecords * SpirvIndirectGuard.RecordWords) * sizeof(uint);
 
     private readonly GpuDeviceInfo _device;
     private readonly KhrPushDescriptor _pushDescriptors;
@@ -72,7 +72,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             _pipeline = CreatePipeline(SpirvIndirectGuard.Create());
             _batchPipeline = CreatePipeline(SpirvIndirectGuard.Create(batch: true));
 
-            _scratch = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, ScratchBufferBytes);
+            _scratch = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AddressedFlags, ScratchBufferBytes);
             if (!drawIndirectFirstInstance)
             {
                 Console.Error.WriteLine("[GPU][WARN][INDIRECT_GUARD] The device lacks drawIndirectFirstInstance: an indirect draw the GPU reads " +
@@ -245,28 +245,26 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
         return new BufferBinding(_scratch!.Handle.Handle, scratchOffset);
     }
 
-    // One pass for the draw records of a rendering scope, behind the same two barriers as a single pass. The host writes
-    // the record count and their words (WriteDrawRecord) at `words` before the submission; every record reads src inside
-    // [src.Offset, src.Offset + srcRange). Returns the first slot: record i writes slot first + i.
-    public int RecordDrawBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words) =>
-        RecordBatch(command, src, srcRange, words, PipelineStageFlags.DrawIndirectBit);
-
-    public int RecordDispatchBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words) =>
-        RecordBatch(command, src, srcRange, words, PipelineStageFlags.DrawIndirectBit | PipelineStageFlags.ComputeShaderBit);
-
-    private int RecordBatch(CommandBuffer command, BufferBinding src, ulong srcRange, BufferBinding words, PipelineStageFlags orderedStages)
+    // The second half of the reservation holds the six words a mesh shader loads by address.
+    public int RecordBatch(CommandBuffer command, GpuBuffer words, ulong offset)
     {
-        var firstSlot = AllocateScratchSlots(BatchRecords);
-        var scratchOffset = (ulong)firstSlot * SlotBytes;
-        const ulong scratchBytes = BatchRecords * SlotBytes;
-        var srcBuffer = new VkBuffer(src.Handle);
-        EmitPreBarrier(command, srcBuffer, src.Offset, srcRange, scratchOffset, scratchBytes);
-        BindAndPushDescriptors(command, srcBuffer, src.Offset, srcRange, words);
+        var first = AllocateScratchSlots(2 * BatchRecords);
+        BindAndPushDescriptors(command, words.Handle, 0, words.Size, new BufferBinding(words.Handle.Handle, offset));
         NativeBindingEpoch.Advance();
-        _device.Vk.CmdDispatch(command, BatchRecords, 1, 1);
-        EmitPostBarrier(command, scratchOffset, scratchBytes, orderedStages);
-        return firstSlot;
+        _device.Vk.CmdDispatch(command, 1, 1, 1);
+        var after = new MemoryBarrier2
+        {
+            SType = StructureType.MemoryBarrier2,
+            SrcAccessMask = AccessFlags2.ShaderWriteBit,
+            DstAccessMask = AccessFlags2.IndirectCommandReadBit | AccessFlags2.ShaderReadBit | AccessFlags2.UniformReadBit,
+        };
+        VulkanSynchronization.PipelineBarrier(_device.Vk, command, PipelineStageFlags.ComputeShaderBit,
+            PipelineStageFlags.DrawIndirectBit | PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.AllGraphicsBit,
+            0, 1, &after, 0, null, 0, null);
+        return first;
     }
+
+    public ulong MeshParameters(int slot) => _scratch!.DeviceAddress + (ulong)(slot + BatchRecords) * SlotBytes;
 
     // The words of one draw record: the push constants of a single pass or a batch job; srcWord counts from the source's
     // descriptor base.
@@ -397,8 +395,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             null);
     }
 
-    private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize,
-        PipelineStageFlags orderedStages = PipelineStageFlags.DrawIndirectBit)
+    private void EmitPostBarrier(CommandBuffer command, ulong scratchOffset, ulong scratchSize)
     {
         // Guard compute shader write -> Vulkan indirect command processor read.
         var barrier = new BufferMemoryBarrier2
@@ -416,7 +413,7 @@ internal sealed unsafe class IndirectGuardPipeline : IDisposable
             _device.Vk,
             command,
             PipelineStageFlags.ComputeShaderBit,
-            orderedStages,
+            PipelineStageFlags.DrawIndirectBit,
             0,
             0,
             null,

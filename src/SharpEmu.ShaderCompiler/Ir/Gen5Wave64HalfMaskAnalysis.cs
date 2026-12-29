@@ -23,16 +23,6 @@ public static class Gen5Wave64HalfMaskAnalysis
     private static readonly UInt128 EvenRegisters = new(0x5555_5555_5555_5555UL, 0x5555_5555_5555_5555UL);
     private static readonly UInt128 OddRegisters = EvenRegisters << 1;
 
-    private static readonly HashSet<string> CarryIn = new(StringComparer.Ordinal)
-    {
-        "VAddcU32", "VAddCoCiU32", "VSubbU32", "VSubCoCiU32", "VSubbrevU32", "VSubrevCoCiU32",
-    };
-
-    private static readonly HashSet<string> CarryOut = new(CarryIn, StringComparer.Ordinal)
-    {
-        "VAddCoU32", "VSubCoU32", "VSubrevCoU32", "VMadU64U32", "VMadI64I32",
-    };
-
     private static readonly HashSet<string> BitwiseWithScc = new(StringComparer.Ordinal)
     {
         "SNotB64", "SAndB64", "SOrB64", "SXorB64", "SAndn1B64", "SAndn2B64", "SOrn1B64", "SOrn2B64",
@@ -194,7 +184,7 @@ public static class Gen5Wave64HalfMaskAnalysis
                 continue;
             }
 
-            if (index == 2 && (opcode == "VCndmaskB32" || CarryIn.Contains(opcode)))
+            if (index == 2 && instruction.ReadsLaneMask)
             {
                 continue;
             }
@@ -325,7 +315,7 @@ public static class Gen5Wave64HalfMaskAnalysis
                 _ => Vcc,
             };
         }
-        else if (CarryOut.Contains(opcode))
+        else if (instruction.WritesCarry || opcode is "VMadU64U32" or "VMadI64I32")
         {
             destination = instruction.Control is Gen5Vop3Control { ScalarDestination: { } carry } ? carry : Vcc;
         }

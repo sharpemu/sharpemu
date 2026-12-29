@@ -22,7 +22,7 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
         vk.GetPhysicalDeviceFeatures2(physical, &features);
         return priority->MemoryPriority && pageable->PageableDeviceLocalMemory;
     }
-    internal enum Role { Other, Buffer, BoundBuffer, Slab, EmptySlab, Upload, Readback, Texture, Color, Depth, WrittenImage, Flip, Scratch, IdleBuffer, IdleImage, IdleScratch }
+    internal enum Role { Other, Buffer, BoundBuffer, Slab, EmptySlab, Upload, Readback, Texture, Color, Depth, WrittenImage, Flip, Scratch, IdleBuffer, IdleImage }
     internal enum Band { Low, Default, High }
     private readonly Lock _gate = new();
     private readonly Dictionary<DeviceMemory, Entry> _entries = new();
@@ -45,7 +45,16 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
 
         internal void Use(Role kind)
         {
-            if (UseIsCurrent(kind)) return;
+            var frame = Volatile.Read(ref owner._frame);
+            var last = Volatile.Read(ref LastUse);
+            if (Kind == kind)
+            {
+                if (last == frame) return;
+                // A warm allocation keeps its priority. A concurrent advance may have aged it during the refresh.
+                if (frame - last is > 0 and < ColdFrames && Live &&
+                    Interlocked.CompareExchange(ref LastUse, frame, last) == last && Volatile.Read(ref owner._frame) == frame) return;
+            }
+
             lock (owner._gate)
             {
                 if (!Live) return;
@@ -65,8 +74,8 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
 
     private static Band Desired(Role role, bool cold) => role switch
     {
-        Role.IdleImage or Role.IdleScratch or Role.IdleBuffer or Role.EmptySlab or Role.Upload or Role.Readback => Band.Low,
-        Role.Texture or Role.Color or Role.Depth or Role.WrittenImage when cold => Band.Low,
+        Role.IdleImage or Role.IdleBuffer or Role.EmptySlab or Role.Upload or Role.Readback => Band.Low,
+        Role.Texture or Role.Color or Role.Depth or Role.WrittenImage or Role.Scratch when cold => Band.Low,
         Role.Slab or Role.BoundBuffer when cold => Band.Default,
         Role.Color or Role.Depth or Role.WrittenImage or Role.BoundBuffer or Role.Slab or Role.Flip or Role.Scratch => Band.High,
         _ => Band.Default,

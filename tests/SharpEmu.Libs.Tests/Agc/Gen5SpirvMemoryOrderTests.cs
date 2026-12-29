@@ -43,7 +43,7 @@ public sealed class Gen5SpirvMemoryOrderTests
             .. Descriptor(),
             BufferAccess(40, "BufferLoadDword", Loaded, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
             Wait(48, VmWait),
-            BufferAccess(52, "BufferStoreDword", Bound, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
+            BufferAccess(52, "BufferStoreDword", Loaded, offsetEnabled: true, vectorAddress: 0, vectorData: 8),
             EndProgram(60)]));
 
         Assert.Equal(0, VolatileLoads(spirv));

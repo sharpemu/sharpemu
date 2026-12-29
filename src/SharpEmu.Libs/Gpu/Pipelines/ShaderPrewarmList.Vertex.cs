@@ -47,7 +47,8 @@ internal readonly record struct PreRasterizationState(
     bool RasterizerDiscardEnable,
     bool DepthClipEnable,
     bool NegativeOneToOne,
-    bool ProvokingVertexLast = false);
+    bool ProvokingVertexLast = false,
+    bool OverRasterize = false);
 
 // One unit of the graphics prewarm; its identity keys the prewarm's progress, and its first use orders it.
 internal abstract record GraphicsPrewarmItem(ulong Identity)
@@ -241,7 +242,7 @@ internal sealed partial class ShaderPrewarmList
             writer.Write(geometry.OutputPrimitiveCapacity);
             writer.Write(geometry.ProvokingVertex);
             writer.Write(geometry.WaveSize);
-            writer.Write(geometry.IeeeMode);
+            writer.Write(geometry.FloatMode.Packed);
             writer.Write(geometry.ScratchDwords);
             writer.Write(geometry.LocalDataShareDwords);
             writer.Write(geometry.PositionExportControl);
@@ -258,7 +259,7 @@ internal sealed partial class ShaderPrewarmList
             writer.Write(info.FetchEmbedded);
             writer.Write(info.FetchAttributeRegister);
             writer.Write(info.FetchBufferRegister);
-            writer.Write(info.IeeeMode);
+            writer.Write(info.FloatMode.Packed);
             writer.Write(info.ScratchDwords);
             writer.Write(info.PositionExportControl);
             WriteClipSpace(writer, info.ClipSpace);
@@ -340,7 +341,7 @@ internal sealed partial class ShaderPrewarmList
                     OutputPrimitiveCapacity = reader.ReadUInt32(),
                     ProvokingVertex = reader.ReadUInt32(),
                     WaveSize = reader.ReadUInt32(),
-                    IeeeMode = reader.ReadBoolean(),
+                    FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
                     ScratchDwords = reader.ReadUInt32(),
                     LocalDataShareDwords = reader.ReadUInt32(),
                     PositionExportControl = reader.ReadUInt32(),
@@ -364,7 +365,7 @@ internal sealed partial class ShaderPrewarmList
                 var fetchEmbedded = reader.ReadBoolean();
                 var fetchAttributeRegister = reader.ReadInt32();
                 var fetchBufferRegister = reader.ReadInt32();
-                var ieeeMode = reader.ReadBoolean();
+                var floatMode = ShaderFloatMode.Unpack(reader.ReadByte());
                 var scratchDwords = reader.ReadUInt32();
                 var positionExportControl = reader.ReadUInt32();
                 var clipSpace = ReadClipSpace(reader);
@@ -384,7 +385,7 @@ internal sealed partial class ShaderPrewarmList
                     FetchEmbedded = fetchEmbedded,
                     FetchAttributeRegister = fetchAttributeRegister,
                     FetchBufferRegister = fetchBufferRegister,
-                    IeeeMode = ieeeMode,
+                    FloatMode = floatMode,
                     ScratchDwords = scratchDwords,
                     PositionExportControl = positionExportControl,
                     ClipSpace = clipSpace,
@@ -484,11 +485,11 @@ internal sealed partial class ShaderPrewarmList
         payload[20] = state.DepthClampEnable ? (byte)1 : (byte)0;
         payload[21] = state.RasterizerDiscardEnable ? (byte)1 : (byte)0;
         payload[22] = state.DepthClipEnable ? (byte)1 : (byte)0;
-        payload[23] = (byte)((state.NegativeOneToOne ? 1 : 0) | (state.ProvokingVertexLast ? 2 : 0));
+        payload[23] = (byte)((state.NegativeOneToOne ? 1 : 0) | (state.ProvokingVertexLast ? 2 : 0) | (state.OverRasterize ? 4 : 0));
         return payload;
     }
 
     private static PreRasterizationState DeserializePreRasterization(byte[] payload) => new(
         BitConverter.ToInt32(payload, 8), BitConverter.ToInt32(payload, 12), BitConverter.ToInt32(payload, 16),
-        payload[20] != 0, payload[21] != 0, payload[22] != 0, (payload[23] & 1) != 0, (payload[23] & 2) != 0);
+        payload[20] != 0, payload[21] != 0, payload[22] != 0, (payload[23] & 1) != 0, (payload[23] & 2) != 0, (payload[23] & 4) != 0);
 }

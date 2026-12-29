@@ -4,6 +4,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.Libs.Gpu.Direct;
@@ -92,8 +93,10 @@ internal sealed unsafe class DirectTable
     private const ulong AddressMask = 0x0000_FFFF_FFFF_FFFFul;
     private const ulong PointerMask = AddressMask & ~3ul;
     private const int MaximumGap = 512;
-    private const int MaximumGroupBytes = 4096;
+    internal const int MaximumGroupBytes = 4096;
     private const ulong GuardMargin = 256;
+    // The guest cannot map its first page: there a null table reads as zero.
+    private const ulong UnmappedBytes = 0x4000;
 
     private readonly Group[] _groups;
     private readonly Copy[] _copies;
@@ -117,6 +120,7 @@ internal sealed unsafe class DirectTable
     private ulong _lastConditions;
     private bool _hasLastConditions;
 
+    internal readonly bool Compute;
     internal readonly int RegisterCount;
     internal readonly int BufferCount;
     internal readonly int ImageCount;
@@ -125,9 +129,11 @@ internal sealed unsafe class DirectTable
     internal readonly int DescriptorWords;
     internal readonly int TableWords;
     internal readonly int RangeCount;
+    internal readonly int HeapCount;
     internal readonly int UserDataWords;
 
     internal int RangeOffset => DescriptorWords + TableWords;
+    internal int HeapOffset => DescriptorWords - HeapCount * 4;
     internal int WordCount => DescriptorWords + TableWords + RangeCount * 2;
     internal int GroupCount => _groups.Length;
     internal int CopyCount => _copies.Length;
@@ -153,6 +159,7 @@ internal sealed unsafe class DirectTable
 
     private DirectTable(ShaderResourcePlan plan, DirectTableBuilder builder)
     {
+        Compute = plan.Stage == ShaderStage.Compute;
         RegisterCount = builder.Nodes.Count;
         BufferCount = plan.Info.Buffers.Count;
         ImageCount = plan.Info.Images.Count;
@@ -166,6 +173,7 @@ internal sealed unsafe class DirectTable
         DescriptorWords = SourceOffsets[^1];
         TableWords = builder.TableWords.Length;
         RangeCount = builder.RangeWords.Length / 2;
+        HeapCount = plan.HeapRecordSources.Count;
         var targets = new List<int>?[RegisterCount];
         void AddTarget(int register, int target) => (targets[register] ??= []).Add(target);
         for (var source = 0; source < builder.SourceWords.Length; source++)
@@ -391,18 +399,12 @@ internal sealed unsafe class DirectTable
         return false;
     }
 
-    private static bool Read<TMemory>(ref TMemory memory, Group* group, Copy* copies, Load* loads, uint* output, ulong* registers)
+    private bool Read<TMemory>(ref TMemory memory, Group* group, Copy* copies, Load* loads, uint* output, ulong* registers)
         where TMemory : struct, IDirectTableMemory
     {
         var high = registers[group->High];
         var pointer = ((high << 32) | (uint)registers[group->Low]) & PointerMask;
         if (group->Origin != 0) registers[group->Origin] = 0;
-        if (pointer == 0)
-        {
-            Clear(group, copies, loads, output, registers);
-            return true;
-        }
-
         ulong address;
         if (group->Buffer)
         {
@@ -430,6 +432,12 @@ internal sealed unsafe class DirectTable
         }
 
         if (address > AddressMask - (uint)group->Bytes) return false;
+        if (pointer == 0 && address + (uint)group->Bytes <= UnmappedBytes)
+        {
+            Clear(group, copies, loads, output, registers);
+            return true;
+        }
+
         var source = memory.Resolve(address, (uint)group->Bytes);
         if (source == null) return false;
         if (group->Origin != 0) registers[group->Origin] = address;

@@ -19,7 +19,7 @@ public sealed class RegisterStampsTests
 
     private static readonly string[] DynamicContextMembers = ["ScreenViewport", "BlendColor", "LineWidth", "PolygonOffset"];
 
-    private static readonly string[] ColorTargetMembers = ["ColorTargets", "ColorClearWord1", "RenderTargetMask", "ColorControl"];
+    private static readonly string[] ColorTargetMembers = ["ColorTargets", "RenderTargetMask", "ColorControl"];
 
     private static readonly string[] DepthTargetMembers =
     [

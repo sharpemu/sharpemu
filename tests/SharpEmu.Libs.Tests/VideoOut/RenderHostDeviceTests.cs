@@ -15,8 +15,10 @@ using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Pipelines;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
@@ -40,6 +42,107 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
     private static bool DefersGlobalBarriers =>
         (bool)PresenterUnderTest.RecordingHostType.GetField("DeferGlobalBarriers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+
+    private static (ShaderPipelineCache, RegisterBanks) DispatchWithScalars(uint[] shader, ReadOnlySpan<uint> scalars)
+    {
+        var guest = new PipelineTestGuest();
+        const ulong code = PipelineTestGuest.MemoryBase + 0x1000;
+        guest.RegisterProgram(code, code + 0x1000, shader);
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+        var compute = banks.Shader.Compute;
+        compute.Address = code;
+        compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+        compute.UserScalarCount = (byte)scalars.Length;
+        compute.UserScalars.SetRange(0, scalars, UserScalarKind.Unknown);
+        return (new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry), banks);
+    }
+
+    [Fact]
+    public void DirectDispatchUpdatesThePointCopyOfASharedSampler()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        // Two 2D images, one floating point and one integer, share s[16:19].
+        static uint[] Image(uint address, uint format) =>
+            [address, format << 20, 3 | 3 << 14, 9u << 28 | DescriptorConstants.IdentityDestinationSelect, 0, 0, 0, 0];
+        var (cache, banks) = DispatchWithScalars([0xF09C0F08, 0x00800400, 0xF09C0F08, 0x00820800, 0xBF810000],
+            [.. Image(0x1000, 22), .. Image(0x2000, 21), 0, 0xFFF000, 0, 0]);
+        var compute = banks.Shader.Compute;
+        var original = cache.GetComputeProgram(banks, 0x8041, 1, 1, 1).Input.Stage.Resources.Samplers;
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8041));
+        compute.UserScalars.Set(17, 0xFFE000, UserScalarKind.Unknown);
+        ComputeProgram? Resolve() => cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, 1, 1, 1, false);
+        var changed = Assert.IsType<ComputeProgram>(Resolve());
+        Assert.Same(changed, Resolve());
+        var samplers = changed.Input.Stage.Resources.Samplers;
+        Assert.Equal(0xFFF000u, original[1][1]);
+        Assert.Equal(0xFFE000u, samplers[0][1]);
+        Assert.Equal(0xFFE000u, samplers[1][1]);
+    }
+
+    // Images beside the exact extent of formatted stores stay where they are, however the dispatch is resolved.
+    [Fact]
+    public void DirectDispatchNamesTheExtentOfItsFormattedStores()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        // Every thread copies one word from the records of s[0:3] to those of s[4:7].
+        var (cache, banks) = DispatchWithScalars([0xD7460004, 0x04010C0C, 0xE00C2000, 0x80000004, 0xBF8C3F70, 0xE01C2000, 0x80010004, 0xBF810000],
+            [0x10000, 4 << 16, 6400, 0x14004, 0x20000, 4 << 16, 6400, 0x14004, 0, 0, 0, 0]);
+        var compute = banks.Shader.Compute;
+        compute.ThreadsX = 64;
+        compute.ThreadGroupIdXEnable = true;
+        var full = cache.GetComputeProgram(banks, 0x8041, 2, 1, 1).BoundedWrite;
+        Assert.Equal((0x20000UL, 512UL), (full!.Address, full.ByteCount));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8041));
+        foreach (var groups in new uint[] { 2, 3, 3 })
+        {
+            var direct = cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, groups, 1, 1, false)!.BoundedWrite;
+            Assert.Equal((0x20000UL, groups * 256UL), (direct!.Address, direct.ByteCount));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DirectDispatchRechecksWriteRanges(bool addressStore)
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        const uint initiator = 0x8061;
+        var (cache, banks) = DispatchWithScalars(addressStore
+            ? [0x7E020281, 0xDCC88000, 0x00000100, 0xBF810000]
+            : [0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000], [0x1000, 1, 4, 0]);
+        var compute = banks.Shader.Compute;
+        var small = cache.GetComputeProgram(banks, initiator, 1, 1, 1);
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, initiator));
+        ComputeProgram? Resolve(uint x) => cache.TryDirectDispatch((ICommandStreamHost)presenter.Instance, kept, compute, x, 1, 1, false);
+
+        var first = Assert.IsType<ComputeProgram>(Resolve(2));
+        compute.UserScalars.Set(0, 0x2000, UserScalarKind.Unknown);
+        var moved = Assert.IsType<ComputeProgram>(Resolve(3));
+        if (addressStore)
+        {
+            Assert.False(ShaderPipelineCache.CanDefer(kept));
+            var range = Assert.Single(moved.Input.Stage.Resources.DeviceAddressRanges);
+            Assert.True(range.Written && range.Planned);
+            Assert.Equal((uint)range.Base, moved.Input.Stage.Resources.FlattenedResourceTable[^3]);
+            Assert.NotEqual(first.Input.Stage.Resources.FlattenedResourceTable[^3], (uint)range.Base);
+            var table = moved.Input.Stage.Program!.Bindings!.Find(DescriptorBindingKind.FlattenedResourceTable);
+            Assert.Equal(DescriptorType.UniformBuffer, DescriptorWriter.DescriptorType(table!));
+            return;
+        }
+
+        Assert.Equal(0x1000u, first.Input.Stage.Resources.Buffers[0][0]);
+        Assert.Equal(0x2000u, moved.Input.Stage.Resources.Buffers[0][0]);
+        compute.UserScalars.Set(2, 16u << 20, UserScalarKind.Unknown);
+        Assert.Null(Resolve(3));
+        var large = cache.GetComputeProgram(banks, initiator, 3, 1, 1);
+        Assert.NotEqual(small.Program.Id, large.Program.Id);
+        var repeated = Assert.IsType<ComputeProgram>(Resolve(3));
+        Assert.Equal(large.Program.Id, repeated.Program.Id);
+        Assert.NotNull(repeated.Input.Stage.Program!.Bindings!.Find(DescriptorBindingKind.StoredPages));
+    }
 
     [Fact]
     public void IndirectCommandDataRechecksDirtyBytesAndPendingWritesOnTheSamePage()
@@ -69,6 +172,12 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             harness.Scheduler.Finish();
             Assert.True(host.HasGpuWrittenCommandData(address + 44, 8));
             Assert.False(host.HasGpuWrittenCommandData(address + 32, 12));
+
+            Assert.True(harness.Store.MarkCpuWrite(address, 8));
+            Assert.False(presenter.RenderHost.MayHoldGpuWrites(address, 8));
+            harness.Cache.NoteDeviceAddressWrites(address, 8);
+            Assert.False(host.HasGpuWrittenCommandData(address, 8));
+            Assert.True(presenter.RenderHost.MayHoldGpuWrites(address, 8));
         });
         harness.Shutdown();
     }
@@ -101,7 +210,11 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         {
             var state = new RenderingState { Width = 1, Height = 1, Layers = 1, Samples = 1 };
             presenter.RenderHost.BeginRendering(in state);
+            var chain = presenter.RenderHost.DispatchChain!;
+            Gpu.Rendering.DispatchChainTests.StoreAnywhereBehindAGuardPass(chain);
+            Assert.True(chain.HoldsGuardedArguments(0, 12));
             ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+            Assert.False(chain.HoldsGuardedArguments(0, 12));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_renderingActive"));
             Assert.Equal(DefersGlobalBarriers, presenter.GetField<bool>("_globalBarrierAfterRendering"));
 
@@ -113,6 +226,13 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
             if (!DefersGlobalBarriers || !(bool)batches.GetValue(null)!) return;
             var current = presenter.Harness.Scheduler.Current;
+            // A wait of the guest ends the scope of a draw that stored, and what follows waits for it.
+            presenter.RenderHost.BeginRendering(in state);
+            var recorded = current.RecordedBarriers;
+            presenter.InvokeMethod("NoteGuestSyncs", 1L);
+            Assert.False(presenter.GetField<bool>("_renderingActive"));
+            _ = current.Handle;
+            Assert.Equal(recorded + 1, current.RecordedBarriers);
             ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
             presenter.SetField("_worker", true);
             presenter.SetField("_workerBuffer", current);
@@ -636,6 +756,9 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x10000, ReadWrite);
+        var memory = new PausingMemory(presenter.Harness.Memory, address, 0);
+        presenter.SetField("_guestMemory", memory);
         var info = new ShaderResourceInfo { Buffers = [new BufferResource { Read = true, Source = 17, FirstUsePc = 0x4C }] };
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 3, info);
         var first = new ResourceSnapshot { Buffers = [[0x600, 0xF000, 32, 0]] };
@@ -658,6 +781,9 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             var updated = Prepare(next);
             Assert.Equal(BufferDescriptorWords.From(first.Buffers[0]), captured[0].Descriptor);
             Assert.Equal(BufferDescriptorWords.From(next.Buffers[0]), updated[0].Descriptor);
+            var mapped = Prepare(new ResourceSnapshot { Buffers = [[(uint)address, (uint)(address >> 32), 32, 0]] });
+            Assert.Equal(32UL, mapped[0].MappedSize);
+            Assert.Equal(1, memory.RangeChecks);
         });
         presenter.Harness.Shutdown();
     }
@@ -792,6 +918,42 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
             });
             Assert.True(cache.TrySynchronizeCpuRead(address, 4));
             Assert.Equal(writer ? 37u : 0u, BitConverter.ToUInt32(harness.Read(address, 4)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
+    // Nothing of a function that the program does not hold runs. So no store keeps the host away from memory, and the record of the call arrives.
+    [Fact]
+    public void ACallOfAnUnknownFunctionStoresNothingAndIsReported()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x8000, false);
+                // The program holds one function, and s[14:15] name none.
+                var caller = Program(Sop1(0, "SSwappcB64", 14, Gen5Operand.Scalar(14)), EndProgram(4));
+                var function = new ShaderCallTarget(0x2000, 0, Program(Sop1(0, "SSetpcB64", 0, Gen5Operand.Scalar(14))));
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, address, out var module, Gen5ShaderCallLinker.Link(caller, [new(0, 14, 16, 14, 4, [function])]));
+                var program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } };
+                var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, 0) { Compute = program };
+                new RenderRecorder(presenter.RenderHost, provider, true).Record(new ResolvedDispatch { Program = program, GroupsX = 1, GroupsY = 1, GroupsZ = 1 });
+                Assert.False(harness.Cache.HasUnreportedStores);
+                harness.Cache.ProcessPendingFaultBuffer();
+                Assert.Contains("unlinked function", Assert.Throws<SchedulerFatalException>(harness.Scheduler.Finish).Message);
+            });
         }
         finally
         {
@@ -961,6 +1123,161 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
         {
             GuestGpuMemoryHook.Attach(null);
         }
+        harness.Shutdown();
+    }
+
+    // One dispatch of a slice reads a word its scalars name, the other its whole window, since it reads the mask. The page between the two waits.
+    // Handed another pointer than its window was planned with, the second takes all that a window of the slice reaches, its own pointer's included.
+    [Theory]
+    [InlineData(true, false, new[] { false, true, false })]
+    [InlineData(false, false, new[] { false, false, false })]
+    [InlineData(false, true, new[] { true, false, false })]
+    public void PrepareDeviceAddresses_ASliceStaysNarrowWhileEveryPointerIsKnown(bool known, bool alone, bool[] waiting)
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x30000, ReadWrite);
+        uint[] Scalars(ulong pointer) => [(uint)pointer, (uint)(pointer >> 32), 0x40];
+        ShaderStageResources Stage(ulong pointer, ulong planned, bool mask = false)
+        {
+            var load = ScalarLoad(mask ? 4u : 0, 0, 30, dynamicOffsetRegister: 2);
+            var plan = Extract(mask ? Program(Sop1(0, "SAndSaveexecB64", 28, SharpEmu.ShaderCompiler.Gen5Operand.Scalar(2)), load, EndProgram(12)) : Program(load, EndProgram(8)), 0, 3);
+            return new(WindowedProgram(plan, 3, usesFlattenedTable: false), new ResourceSnapshot
+            {
+                UserData = Scalars(pointer), DeviceAddressRanges = DeviceAddressRangePlanner.Evaluate(plan, Inputs(Scalars(planned))),
+            });
+        }
+
+        var second = Stage(address + (known ? 0x20000u : 0x10000u), address + 0x20000, mask: known);
+        Assert.Equal(waiting, PagesWaitingBehind(presenter, address, alone ? [second] : [Stage(address, address), second]));
+        presenter.Harness.Shutdown();
+    }
+
+    // Both pointers of the dispatch are known, but only what it reads through the second. The page between the two waits.
+    [Fact]
+    public void PrepareDeviceAddresses_ADispatchIsNarrowThroughOneOfItsPointers()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var address = presenter.Harness.MapBacked(0x30000, ReadWrite);
+        var plan = SharpEmu.Libs.Tests.Gpu.Buffers.ActiveAddressWindowTests.MixedLoads();
+        var table = new uint[plan.TableReads.Count];
+        var ranges = plan.DeviceAddressRanges.Select(range =>
+        {
+            var pointer = address + (range.Handle == 0 ? 0x28010u : 0x10u);
+            (table[range.BaseLow.Payload], table[range.BaseHigh.Payload]) = ((uint)pointer, (uint)(pointer >> 32));
+            return new DeviceAddressRange(range.Handle, unchecked(pointer + (ulong)range.FirstByte), DeviceAddressRangePlanner.MaxRangeBytes, true, false);
+        }).ToArray();
+        var stage = new ShaderStageResources(WindowedProgram(plan, 8, usesFlattenedTable: true), new ResourceSnapshot
+        {
+            UserData = new uint[8], FlattenedResourceTable = table, DeviceAddressRanges = ranges,
+        });
+        Assert.Equal([false, true, false], PagesWaitingBehind(presenter, address, stage));
+        presenter.Harness.Shutdown();
+    }
+
+    private static ShaderProgramInfo WindowedProgram(ShaderResourcePlan plan, uint registers, bool usesFlattenedTable) => new()
+    {
+        Stage = ShaderStageKind.Compute, Hash = plan.Hash, Plan = plan, UserDataCount = registers, UsesDeviceAddresses = true,
+        DeviceAddressReadsWindowed = plan.DeviceAddressReadsWindowed, DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes,
+        Resources = new SpecializedResourceInfo { Info = plan.Info },
+        Bindings = BindingLayout.Allocate(plan.Info, Enumerable.Range(0, (int)registers).Select(static index => (uint)index).ToArray(), false, usesFlattenedTable, false, 0),
+    };
+
+    // Which of the pages at 0, 64 and 160 KiB still wait for their upload when a slice with these dispatches has swept what they read.
+    private static bool[] PagesWaitingBehind(PresenterUnderTest presenter, ulong address, params ShaderStageResources[] stages)
+    {
+        var harness = presenter.Harness;
+        ulong[] pages = [address, address + 0x10000, address + 0x28000];
+        var waiting = new bool[pages.Length];
+        presenter.SetField("_prologueWindowSpans", new List<GuestSpan>());
+        var segment = Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_segment", PresenterUnderTest.InstanceMembers)!.FieldType)!;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x30000, isWritten: false);
+                presenter.SetField("_segment", segment);
+                foreach (var stage in stages)
+                {
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    _ = presenter.RenderHost.PrepareBindings(stage);
+                    presenter.SetField("_worker", true);
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.SetField("_worker", false);
+                }
+
+                foreach (var page in pages) Assert.True(harness.Store.MarkCpuWrite(page, 4));
+                presenter.InvokeMethod("RecordSlicePrologue", segment.GetType().GetField("Requests")!.GetValue(segment));
+                for (var index = 0; index < pages.Length; index++) waiting[index] = harness.Cache.HasCpuDirtyPages(pages[index], 4);
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        return waiting;
+    }
+
+    // The guest has ordered nothing since the last sweep. Only a program that has not stored through addresses before makes another one.
+    [Fact]
+    public void PrepareDeviceAddresses_SweepsAgainForAProgramThatStoresForTheFirstTime()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Cache.ObservationGated = true;
+        ShaderStageResources Writer() => new(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true,
+            Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo() }, Bindings = BindingLayout.Allocate(new ShaderResourceInfo(), [], false, false, false, 0),
+        }, new ResourceSnapshot());
+        bool Sweeps(ShaderStageResources stage)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            _ = presenter.RenderHost.PrepareBindings(stage);
+            presenter.RenderHost.PrepareDeviceAddresses();
+            return !harness.Cache.HasCpuDirtyPages(address, 4);
+        }
+
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+                var (first, second) = (Writer(), Writer());
+                Assert.Equal((true, false, true, false), (Sweeps(first), Sweeps(first), Sweeps(second), Sweeps(first)));
+
+                // A worker records one new writer and gives the next one up. When its segment joins, only the first has stored.
+                var (recorded, refused) = (Writer(), Writer());
+                var segment = Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_segment", PresenterUnderTest.InstanceMembers)!.FieldType)!;
+                var requests = segment.GetType().GetField("Requests")!.GetValue(segment)!;
+                presenter.SetField("_segment", segment);
+                foreach (var stage in new[] { recorded, refused })
+                {
+                    presenter.SetField("_mark", Activator.CreateInstance(PresenterUnderTest.RecordingHostType.GetField("_mark", PresenterUnderTest.InstanceMembers)!.FieldType, requests)!);
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    _ = presenter.RenderHost.PrepareBindings(stage);
+                    presenter.SetField("_worker", true);
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.SetField("_worker", false);
+                }
+
+                presenter.InvokeMethod("DropRequests", requests);
+                presenter.InvokeMethod("StoresFirst", requests.GetType().GetField("NewWriters")!.GetValue(requests));
+                Assert.Equal((false, true), (Sweeps(recorded), Sweeps(refused)));
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
         harness.Shutdown();
     }
 
@@ -1459,6 +1776,8 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
                 new DrawAutoArguments(0, 0, drawCount, instanceCount, 0, 0, DrawOffsetSource.Packet)));
         }
 
+        // Only the geometry fallback rewrites the code of its stages.
+        Assert.Equal(geometryFallback ? 2 : 0, presenter.GetField<System.Collections.Concurrent.ConcurrentDictionary<ulong, byte[]>>("_rectangleStageCode").Count);
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
@@ -1809,6 +2128,91 @@ public sealed unsafe partial class RenderHostDeviceTests : IClassFixture<Headles
 
         harness.Finish();
         harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void DrawsWithFewerTargetsGoOnInTheScopeUnlessTheyReadTheOthers(bool supported)
+    {
+        if (!Ready()) return;
+        using var scene = new DepthScene(_vulkan);
+        var presenter = scene.Presenter;
+        var harness = scene.Harness;
+        supported &= _vulkan.SupportsUnusedAttachments;
+        presenter.SetField("_supportsUnusedAttachments", supported);
+        var first = scene.Target;
+        var last = harness.MapBacked(0x10000, ReadWrite);
+        var both = Banks(first);
+        both.Context.ColorTargets[1] = RegisterWords.Color(last, Size, Size);
+        both.Context.RenderTargetMask = both.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        var two = scene.Executor(CreateSolidFragments(1f, 0x40 / 255f), 1);
+        var one = scene.Executor(SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f), 3);
+        var reader = scene.Executor(CreateInvertingFragment(), 5, new ShaderStageResources(
+            FixedProgramProvider.EmptyProgram(ShaderStageKind.Pixel, 0x60, new ShaderResourceInfo { Images = [FloatSampledImage] }),
+            new ResourceSnapshot { Images = [RegisterWords.Texture(last, GuestPixelFormat.Bits8_8_8_8UNorm, Size, Size)] }));
+        long Scopes() => presenter.GetField<long>("_renderingScopesBegun");
+        uint Center(ColorTargetWords words) => Pixel(harness.ReadImageBytes(TargetImage(presenter, words)), Size / 2, Size / 2);
+
+        presenter.Run(() =>
+        {
+            // The first use of a buffer copies its bytes, which ends a scope.
+            two.DrawAuto(1, both, Draw());
+            one.DrawAuto(1, Banks(first), Draw());
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+            var begun = Scopes();
+            for (var turn = 0; turn < 3; turn++)
+            {
+                two.DrawAuto(1, both, Draw());
+                one.DrawAuto(1, Banks(first), Draw());
+            }
+
+            Assert.Equal(supported ? 1 : 6, Scopes() - begun);
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+        });
+        harness.Finish();
+        Assert.Equal((Red, 0x40404040u), (Center(first), Center(both.Context.ColorTargets[1])));
+
+        presenter.Run(() =>
+        {
+            var begun = Scopes();
+            two.DrawAuto(1, both, Draw());
+            reader.DrawAuto(1, Banks(first), Draw());
+            Assert.Equal(2, Scopes() - begun);
+            presenter.InvokeMethod("FlushBatchedGuestCommands");
+        });
+        harness.Finish();
+        Assert.Equal((0xBFBFBFBFu, 0x40404040u), (Center(first), Center(both.Context.ColorTargets[1])));
+    }
+
+    // Every component of location n has value n.
+    private static byte[] CreateSolidFragments(params float[] values)
+    {
+        var module = new SpirvModuleBuilder();
+        module.AddCapability(SpirvCapability.Shader);
+        var voidType = module.TypeVoid();
+        var floatType = module.TypeFloat(32);
+        var vec4Type = module.TypeVector(floatType, 4);
+        var outputs = new uint[values.Length];
+        for (var index = 0; index < values.Length; index++)
+        {
+            outputs[index] = module.AddGlobalVariable(module.TypePointer(SpirvStorageClass.Output, vec4Type), SpirvStorageClass.Output);
+            module.AddDecoration(outputs[index], SpirvDecoration.Location, (uint)index);
+        }
+
+        var main = module.BeginFunction(voidType, module.TypeFunction(voidType));
+        module.AddLabel();
+        for (var index = 0; index < values.Length; index++)
+        {
+            var value = module.ConstantFloat(floatType, values[index]);
+            module.AddStatement(SpirvOp.Store, outputs[index], module.ConstantComposite(vec4Type, value, value, value, value));
+        }
+
+        module.AddStatement(SpirvOp.Return);
+        module.EndFunction();
+        module.AddEntryPoint(SpirvExecutionModel.Fragment, main, "main", outputs);
+        module.AddExecutionMode(main, SpirvExecutionMode.OriginUpperLeft);
+        return module.Build();
     }
 
     [Fact]

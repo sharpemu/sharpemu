@@ -83,7 +83,7 @@ public sealed class ContentUploadArena : IDisposable
         for (var index = 0; index < _arenas.Length; index++)
         {
             var arena = _arenas[(_active + index) % _arenas.Length];
-            if (!arena.IdentityEntries.TryGetValue(words, out var entry))
+            if (!arena.IdentityEntries.TryGetValue(words, out var entry) || entry.Offset % alignment != 0)
             {
                 continue;
             }
@@ -119,7 +119,7 @@ public sealed class ContentUploadArena : IDisposable
         for (var index = 0; index < _arenas.Length; index++)
         {
             var arena = _arenas[(_active + index) % _arenas.Length];
-            if (!arena.Entries.TryGetValue(hash, out var entry))
+            if (!arena.Entries.TryGetValue(hash, out var entry) || entry.Offset % alignment != 0)
             {
                 continue;
             }

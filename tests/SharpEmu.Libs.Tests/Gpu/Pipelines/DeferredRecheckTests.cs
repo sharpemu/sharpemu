@@ -34,7 +34,7 @@ public sealed class DeferredRecheckTests
         var claimed = 0;
         for (var dispatch = 0; dispatch < 200; dispatch++)
         {
-            var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+            var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
             if (cache.ClaimDeferral(kept, compute, 1, 1, 1, Initiator, inputs))
             {
                 claimed++;

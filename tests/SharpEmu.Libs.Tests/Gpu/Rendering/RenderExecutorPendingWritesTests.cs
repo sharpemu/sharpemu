@@ -68,6 +68,26 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
 
     public void Dispose() => _fatal.Dispose();
 
+    [Fact]
+    public void SpeculativeRetriesReuseOnlyUnsubmittedDraws()
+    {
+        var banks = Banks();
+        _executor.DrawAuto(1, banks, Auto(3));
+        _pipelines.RetryGraphics = true;
+        void Retry()
+        {
+            try { _executor.DrawAuto(2, banks, Auto(6)); }
+            catch (SerialResolveRequiredException) { return; }
+            Assert.Fail("Expected a serial retry.");
+        }
+
+        Retry();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        for (var i = 0; i < 32; i++) Retry();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 32 * 4096);
+        Assert.Equal(3u, Assert.Single(_sink.Draws).Draw.Count);
+    }
+
     private static BufferResourceInfo Written => new(false, true, false, false, false, 4);
 
     [Fact]
@@ -296,6 +316,32 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.Equal(Assert.Single(_sink.Draws).Sequence, sequence);
         Assert.False(_pending.TryGetPending(0x7_2000_0000, 4, out _));
         Assert.False(_pending.TryGetPending(0x7_FFFF_0000, 4, out _));
+    }
+
+    // The call records of a program place its stores once it is recorded. Those through descriptors it finds at run time are placed by a report of the GPU.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnIndirectDrawCanSkipZeroCountsOnlyAfterPendingStoresLand(bool reported)
+    {
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
+        _host.GpuWrittenRanges = false;
+        Assert.True(_executor.DrawsNothing(WrittenBuffer));
+
+        _pipelines.Compute = ComputeProgram(Stage(reported
+            ? new ShaderProgramInfo { Stage = ShaderStageKind.Compute, UsesDeviceAddresses = true, WritesDeviceAddresses = true }
+            : new ShaderProgramInfo { Stage = ShaderStageKind.Compute, CallRecordCallees = [new([], [new(0, Written: true)], 16)] }));
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+        Assert.True(_pending.HasUnplaced);
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
+        _host.HasUnreportedStores = reported;
+        _pending.Release(Assert.Single(_sink.Dispatches).Sequence);
+        Assert.False(_pending.HasUnplaced);
+        Assert.Equal(!reported, _executor.DrawsNothing(WrittenBuffer));
+        _host.HasUnreportedStores = false;
+        Assert.True(_executor.DrawsNothing(WrittenBuffer));
+        Assert.True(_host.GuestMemory.TryWrite(WrittenBuffer, [3, 0, 0, 0, 1, 0, 0, 0]));
+        Assert.False(_executor.DrawsNothing(WrittenBuffer));
     }
 
     [Fact]

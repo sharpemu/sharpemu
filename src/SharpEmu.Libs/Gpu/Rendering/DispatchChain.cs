@@ -13,34 +13,26 @@ internal sealed class DispatchChain
     private const int MaxSpans = 1024;
     private const ulong IndirectArgumentBytes = 12;
 
-    // SHARPEMU_CHAIN_SAME_PROGRAM_WRITES (on unless "0"): inside a chain whose dispatches all run one program, a dispatch
-    // whose only overlaps with the chain are plain writes over plain writes, or atomic accesses over atomic accesses,
-    // takes no barrier. The guest orders compute dispatches only with its own wait and cache events, which end the chain
-    // with a full barrier; it put none between these dispatches, so it does not rely on their order (an append through
-    // an atomic counter is the common case). A read of a chain write, a write over a chain read, an atomic access against
-    // a plain one, image conflicts and a different program keep the barrier.
+    // Between waits, dispatches of the same program can append through a shared atomic counter concurrently.
     internal static bool SameProgramWrites { get; set; } =
         !string.Equals(Environment.GetEnvironmentVariable("SHARPEMU_CHAIN_SAME_PROGRAM_WRITES"), "0", StringComparison.Ordinal);
 
-    // The rule below (NeedsHazardBarrier up to EndSegment) decides where a barrier may be: EndSegment is its only barrier,
-    // so a dispatch that took none before takes none now. There, the barrier is dropped when buffer overlaps between
-    // shader accesses are all that asks for it: the guest orders compute dispatches only with its own wait and cache
-    // events, which end the chain, so on the GPU these dispatches run concurrently and it does not rely on their order.
-    // The barrier stays when the dispatches before it used what the emulator itself must order (an image one of them or
-    // this one writes, unguarded indirect arguments, accesses of unknown extent), when the dispatch reads its arguments from bytes written
-    // since the last barrier, or when the guest waited or released a completion since the last barrier (it may rely on
-    // the order across those). A dropped barrier leaves the earlier dispatches unordered against every later one, and no
-    // later barrier makes up for it, with one exception: the first dispatch behind a guest wait or release takes the
-    // barrier when one was dropped in front of it, so every order the rule before gave across a wait is still given.
+    // Keep earlier unordered writes until a guest wait, shared scratch or indirect arguments require a barrier.
     private readonly List<GuestSpan> _unordered = new();
+    // The plain stores among them.
+    private readonly List<GuestSpan> _unorderedStores = new();
+    // Since the last barrier a dispatch may have stored anywhere.
+    private bool _storedAnywhere;
     private readonly List<GuestSpan> _recordArguments = new();
-    private bool _unknownAccesses;
+    private bool _sharesMemory;
+    private bool _recordSharesMemory;
     private bool _indirect;
     private bool _recordUnknownAccesses;
+    // It counts through an address.
+    private bool _recordCountsAnywhere;
     private bool _recordArgumentsGuarded;
     private bool _dropped;
-    private bool _guestSynced;
-    private long _guestSyncs;
+    private bool _guestSynced = true;
 
     private readonly List<GuestSpan> _read = new();
     private readonly List<GuestSpan> _written = new();
@@ -49,7 +41,8 @@ internal sealed class DispatchChain
     private readonly List<GuestSpan> _recordWritten = new();
     private readonly List<GuestSpan> _recordAtomic = new();
     private readonly List<GuestSpan> _writtenSinceGuard = new();
-    private bool _unknownSinceGuard = true;
+    // The guest's waits in front of the first store of unknown extent behind the pass, -1 when no count holds any more.
+    private long? _unknownSinceGuard = -1;
     private bool _open;
     private bool _conservative;
     private bool _readImages;
@@ -65,6 +58,23 @@ internal sealed class DispatchChain
     // The chain's distinct spans (tests).
     internal int SpanCount => _read.Count + _written.Count + _atomic.Count;
 
+    // The preceding recording of this worker may have been discarded.
+    public void BeginRecording() => _guestSynced = true;
+
+    public long GuestSyncs { get; private set; }
+
+    // The waits and completion releases the guest passed in front of the next draw or dispatch.
+    public void NoteGuestSyncs(long count)
+    {
+        _guestSynced |= count != GuestSyncs;
+        GuestSyncs = count;
+    }
+
+    public void NoteGuestFlush()
+    {
+        if (_unknownSinceGuard is not null) _unknownSinceGuard = -1;
+    }
+
     public bool NeedsHazardBarrier(ResolvedDispatch record, in ShaderStageResources stage, long promotions, bool argumentsGuarded = false)
     {
         _recordArgumentsGuarded = argumentsGuarded;
@@ -73,31 +83,38 @@ internal sealed class DispatchChain
             Reset();
         }
 
-        _guestSynced |= _open && record.GuestSyncs != _guestSyncs;
-        _guestSyncs = record.GuestSyncs;
+        NoteGuestSyncs(record.GuestSyncs);
         // A dropped barrier is only followed by a guest wait or release here: none is dropped behind one in its segment.
         var orderAcrossGuestSync = _guestSynced && _dropped;
         if (orderAcrossGuestSync)
         {
             _dropped = false;
             _unordered.Clear();
+            _unorderedStores.Clear();
+            _storedAnywhere = false;
         }
 
         Collect(record, in stage);
         if (!_open)
         {
-            GpuSyncProfile.CountChain(record.HasStorageWrites ? ChainDecision.Start : ChainDecision.Open);
-            return record.HasStorageWrites;
+            // A promotion orders the preceding dispatches. Only a guest wait or shared scratch orders a new writer.
+            var keep = record.HasStorageWrites && (_guestSynced || _recordSharesMemory);
+            _dropped = record.HasStorageWrites && !keep;
+            _guestSynced &= !keep;
+            GpuSyncProfile.CountChain(keep ? ChainDecision.Start : ChainDecision.Open);
+            return keep;
         }
 
+        var countsOverStore = (_storedAnywhere && _recordAtomic.Count != 0) || Overlaps(_recordAtomic, _written) || Overlaps(_recordAtomic, _unorderedStores) ||
+            (_recordCountsAnywhere && (_storedAnywhere || _written.Count != 0 || _unorderedStores.Count != 0));
         var images = (_recordReadsImages && _wroteImages) || (_recordWritesImages && (_wroteImages || _readImages));
         if (_conservative || _recordConservative || _read.Count > MaxSpans || _written.Count > MaxSpans || _atomic.Count > MaxSpans)
         {
-            return EndSegment(ChainDecision.Conservative, images);
+            return EndSegment(ChainDecision.Conservative, countsOverStore);
         }
 
         // An atomic access against a plain one is ordered like any other read and write.
-        var readAfterWrite = Overlaps(_recordRead, _written) || Overlaps(_recordRead, _atomic) || Overlaps(_recordAtomic, _written);
+        var readAfterWrite = Overlaps(_recordRead, _written) || Overlaps(_recordRead, _atomic) || countsOverStore;
         var writeAfterRead = Overlaps(_recordWritten, _read) || Overlaps(_recordWritten, _atomic) || Overlaps(_recordAtomic, _read);
         if (!images && !readAfterWrite && !writeAfterRead)
         {
@@ -107,17 +124,15 @@ internal sealed class DispatchChain
             }
 
             // A program without a hash is never "the same program".
-            if (SameProgramWrites && _oneProgram && _recordProgram != 0 && _recordProgram == _program)
+            if (!_guestSynced && SameProgramWrites && _oneProgram && _recordProgram != 0 && _recordProgram == _program)
             {
                 return NoSegmentEnd(ChainDecision.SameProgramWrites, orderAcrossGuestSync);
             }
         }
 
-        return EndSegment(ChainDecision.Overlap, images);
+        return EndSegment(ChainDecision.Overlap, countsOverStore);
     }
 
-    // The rule before takes no barrier here. The barrier taken for a guest wait orders every dispatch in front of it, so
-    // the next barrier of the segment may be dropped again.
     private bool NoSegmentEnd(ChainDecision decision, bool orderAcrossGuestSync)
     {
         if (orderAcrossGuestSync)
@@ -129,32 +144,36 @@ internal sealed class DispatchChain
         return orderAcrossGuestSync;
     }
 
-    private bool EndSegment(ChainDecision decision, bool images)
+    // Games clear counters and count into them right behind, without a wait. The counts are right only once the clear is through:
+    // atomics over plain stores keep their barrier.
+    private bool EndSegment(ChainDecision decision, bool countsOverStore = false)
     {
-        var keep = _guestSynced || _unknownAccesses || _recordUnknownAccesses || images || _indirect || _unordered.Count > MaxSpans ||
+        var keep = countsOverStore || _guestSynced || _sharesMemory || _recordSharesMemory || _indirect || _unordered.Count > MaxSpans ||
             Overlaps(_recordArguments, _written) || Overlaps(_recordArguments, _atomic) || Overlaps(_recordArguments, _unordered);
         _dropped = !keep;
         if (keep)
         {
+            _guestSynced = false;
             _unordered.Clear();
+            _unorderedStores.Clear();
+            _storedAnywhere = false;
         }
         else
         {
+            AddMerged(_unorderedStores, _written);
             AddMerged(_unordered, _written);
             AddMerged(_unordered, _atomic);
         }
 
         GpuSyncProfile.CountChain(keep ? decision : ChainDecision.Skipped);
-        var (readImages, wroteImages) = (_readImages && !keep, _wroteImages && !keep);
         EndSegment();
-        _readImages = readImages;
-        _wroteImages = wroteImages;
         return keep;
     }
 
+    // The command processor takes counts without waiting for shaders, so a store of unknown extent reaches them only behind a guest wait or flush.
     public bool HoldsGuardedArguments(ulong address, ulong size)
     {
-        if (_unknownSinceGuard)
+        if (_unknownSinceGuard is { } syncs && syncs != GuestSyncs)
         {
             return false;
         }
@@ -170,22 +189,27 @@ internal sealed class DispatchChain
         return true;
     }
 
+    // The barrier in front of the pass is the one a dispatch takes behind a guest wait.
     public void NoteGuardPass()
     {
         _writtenSinceGuard.Clear();
-        _unknownSinceGuard = false;
+        _unknownSinceGuard = null;
+        _guestSynced = false;
     }
+
+    public void NoteUnknownStore() => _unknownSinceGuard ??= GuestSyncs;
 
     private void NoteWritesSinceGuard()
     {
-        if (_unknownSinceGuard)
+        if (_unknownSinceGuard is -1)
         {
             return;
         }
 
         AddMerged(_writtenSinceGuard, _recordWritten);
         AddMerged(_writtenSinceGuard, _recordAtomic);
-        _unknownSinceGuard = _recordUnknownAccesses || _writtenSinceGuard.Count > MaxSpans;
+        if (_writtenSinceGuard.Count > MaxSpans) _unknownSinceGuard = -1;
+        else if (_recordUnknownAccesses) NoteUnknownStore();
     }
 
     public void Commit(bool deferred, long promotions)
@@ -193,6 +217,7 @@ internal sealed class DispatchChain
         NoteWritesSinceGuard();
         if (!deferred)
         {
+            _guestSynced = true;
             Reset();
             return;
         }
@@ -213,7 +238,8 @@ internal sealed class DispatchChain
         _readImages |= _recordReadsImages;
         _wroteImages |= _recordWritesImages;
         _conservative |= _recordConservative;
-        _unknownAccesses |= _recordUnknownAccesses;
+        _sharesMemory |= _recordSharesMemory;
+        _storedAnywhere |= _recordUnknownAccesses;
         _indirect |= _recordArguments.Count != 0 && !_recordArgumentsGuarded;
         _open = true;
         _promotions = promotions;
@@ -223,13 +249,14 @@ internal sealed class DispatchChain
     {
         _dropped = false;
         _unordered.Clear();
+        _unorderedStores.Clear();
+        _storedAnywhere = false;
         EndSegment();
     }
 
     private void EndSegment()
     {
-        _guestSynced = false;
-        _unknownAccesses = false;
+        _sharesMemory = false;
         _indirect = false;
         _read.Clear();
         _written.Clear();
@@ -252,32 +279,36 @@ internal sealed class DispatchChain
         _recordProgram = 0;
         _recordArguments.Clear();
         _recordUnknownAccesses = false;
+        _recordCountsAnywhere = false;
+        _recordSharesMemory = false;
         if (stage.Program is not { } program)
         {
             _recordConservative = true;
             _recordUnknownAccesses = true;
+            _recordSharesMemory = true;
             return;
         }
 
         _recordProgram = program.Hash;
         var resources = stage.Resources;
-        // Runtime callees and heap accesses can touch resources outside the snapshot below.
-        // Keep their barriers until the chain can account for that complete access set.
-        if (program.CallRecordCallees.Count != 0 || program.Bindings is { UsesBindlessHeap: true } ||
-            stage.CallRecordRanges is { Length: > 0 })
-        {
-            _recordConservative = true;
-            _recordUnknownAccesses = true;
-            return;
-        }
-
         // Consecutive dispatches of programs whose LDS is in device memory use the same slots (LocalDataShareSpill).
         if (program.Bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null ||
             program.Bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null)
         {
             _recordConservative = true;
-            _recordUnknownAccesses = true;
+            _recordSharesMemory = true;
         }
+
+        // Runtime callees can reach buffers outside the snapshot. It still names the counters of the program itself.
+        if (program.CallRecordCallees.Count != 0 || stage.CallRecordRanges is { Length: > 0 })
+        {
+            _recordConservative = true;
+            _recordUnknownAccesses = program.CallRecordCallees.Any(static callee => callee.Buffers.Any(static buffer => buffer.Written)) ||
+                stage.CallRecordRanges?.Any(static range => range.Written) == true;
+        }
+
+        // The heap holds images. Buffer writes that could reach counts still have descriptors.
+        _recordConservative |= program.Bindings is { UsesBindlessHeap: true };
 
         var buffers = resources.Buffers;
         for (var index = 0; index < program.Buffers.Length && index < buffers.Length; index++)
@@ -298,7 +329,7 @@ internal sealed class DispatchChain
             {
                 // No records (a zero footprint): every access is out of range, so loads return zero and stores drop.
                 _recordConservative = true;
-                _recordUnknownAccesses |= descriptor.Footprint() is null;
+                _recordUnknownAccesses |= descriptor.Footprint() is null && (program.Buffers[index].Written || program.Buffers[index].Atomic);
                 continue;
             }
 
@@ -358,10 +389,12 @@ internal sealed class DispatchChain
             }
         }
 
-        if (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0)
+        // The ranges leave out what a program stores through descriptors it finds at run time.
+        if (program.WritesDeviceAddresses || (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0))
         {
             _recordConservative = true;
-            _recordUnknownAccesses = true;
+            _recordUnknownAccesses |= program.WritesDeviceAddresses;
+            _recordCountsAnywhere = program.CountsThroughDeviceAddresses;
         }
 
         if (record.IndirectArgumentsAddress != 0)

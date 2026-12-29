@@ -70,11 +70,11 @@ public static partial class ImageRequestBuilders
         return components == 3 || words.Order is ChannelOrder.Standard or ChannelOrder.Alternate;
     }
 
-    // DCC clears use the target's packed clear word; the fixed-clear set is a format allow-list.
-    private static (bool Supported, bool FixedSupported, ClearColorValue Value) DccClearInfo(Format format, bool hasDcc, uint packedClear)
+    // DCC clears use the target's clear words; the fixed-clear set is a format allow-list.
+    private static (bool Supported, bool FixedSupported, ClearColorValue Value) DccClearInfo(Format format, bool hasDcc, ulong clearWords)
     {
         ClearColorValue value = default;
-        var supported = hasDcc && PackedClearValue.TryDecodeColor(format, packedClear, out value);
+        var supported = hasDcc && PackedClearValue.TryDecodeRegisterColor(format, clearWords, out value);
         var fixedSupported = hasDcc && PackedClearValue.SupportsDccFixedColor(format);
         return (supported, fixedSupported, supported ? value : default);
     }
@@ -422,7 +422,7 @@ public static partial class ImageRequestBuilders
                 out var metadataSize, words.FragmentsLog2);
             description.Metadata.Kind = MetadataKind.Dcc;
             description.Metadata.Range = new GuestSpan(words.DccAddress, metadataSize.Size);
-            description.Metadata.DccClearWord = words.ClearWord0;
+            description.Metadata.DccClearWord = words.ClearWords;
             description.Metadata.DccClearRegisterValid = true;
             description.Metadata.DccAlphaMsb = DccAlphaOnMsb(words);
         }
@@ -448,8 +448,8 @@ public static partial class ImageRequestBuilders
         var viewDescription = new ImageViewDescription(
             targetFormat.HostFormat, viewType, ImageAspectFlags.ColorBit, words.MipLevel, 1, view.BaseLayer, view.LayerCount, default, ImageUsageFlags.ColorAttachmentBit);
         var request = new ImageRequest(description, viewDescription, ImageRole.ColorTarget);
-        var (clearSupported, fixedClearSupported, clearValue) = DccClearInfo(targetFormat.HostFormat, hasDcc, words.ClearWord0);
-        if (hasDcc && fixedClearSupported && words.Order == ChannelOrder.Standard &&
+        var (clearSupported, fixedClearSupported, clearValue) = DccClearInfo(targetFormat.HostFormat, hasDcc, words.ClearWords);
+        if (hasDcc && NativeColorClear.TryDecode(0x40, targetFormat.HostFormat, false, out _) && words.Order == ChannelOrder.Standard &&
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget)
         {
             var sliceSize = NativeColorClear.SliceSize(width, height, bytesPerElement);
@@ -472,7 +472,7 @@ public static partial class ImageRequestBuilders
         if (!words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
             !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
-            PackedClearValue.TryDecodeColor(targetFormat.HostFormat, words.ClearWord0, out var cmaskClear))
+            PackedClearValue.TryDecodeRegisterColor(targetFormat.HostFormat, words.ClearWords, out var cmaskClear))
         {
             var sliceSize = NativeColorClear.CmaskSliceSize(width, height);
             var metadataSize = sliceSize * description.TransferLayers;
@@ -492,7 +492,7 @@ public static partial class ImageRequestBuilders
         {
             ImageClearTrace.Write($"target image=0x{words.BaseAddress:X16} extent={width}x{height} format={targetFormat.HostFormat} " +
                 $"metadata=0x{words.DccAddress:X16} enabled={hasDcc} mip={words.MipLevel} layer={view.BaseLayer} layers={view.LayerCount} " +
-                $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear0=0x{words.ClearWord0:X8} " +
+                $"info=0x{words.Info:X8} control=0x{words.DccControl:X8} clear=0x{words.ClearWords:X16} " +
                 $"packedSupported={clearSupported} fixedSupported={fixedClearSupported}");
         }
         if (normalizedDepth != 0) ReportNormalizedSliceRange(normalizedDepth);

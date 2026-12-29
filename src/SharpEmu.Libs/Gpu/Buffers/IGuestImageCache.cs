@@ -11,11 +11,13 @@ public interface IGuestImageCache
 {
     ImageRegionInfo QueryRegion(ulong address, ulong size);
 
-    bool ClearMetadata(ulong address);
+    bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);
 
     bool MayOverlapMetadata(ulong address, ulong size);
 
     bool OverlapsDccMetadata(ulong address, ulong size);
+
+    bool OverlapsRegisteredHtile(ulong address, ulong size) => false;
 
     // DCC clear keys reached guest memory over the range in stream order (GuestImageCache.NoteMetadataBytesWritten).
     void NoteMetadataBytesWritten(ulong address, ulong size) { }

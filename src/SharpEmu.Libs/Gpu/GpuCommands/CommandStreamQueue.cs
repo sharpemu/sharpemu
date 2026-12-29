@@ -40,8 +40,11 @@ public sealed class CommandStreamQueue
     private readonly LinkedList<CommandSubmission>[] _queues = new LinkedList<CommandSubmission>[QueueCount];
     private readonly GpuCommandInterpreter?[] _interpreters = new GpuCommandInterpreter?[QueueCount];
     private readonly Queue<ControlBarrier> _controlBarriers = new();
-    // Per queue: the admission order of its head while that head's release waits for older compute work, or 0.
+    // Per queue: the admission order before which the release at its head waits for compute work, or 0, and its checks since that
+    // work last got on.
     private readonly ulong[] _waitingReleases = new ulong[QueueCount];
+    private readonly int[] _releaseChecks = new int[QueueCount];
+    private readonly List<CommandSubmission> _olderHeads = [];
     private int _nextQueue;
     private int _submissionCount;
     private ulong _admissionOrdinal;
@@ -218,6 +221,43 @@ public sealed class CommandStreamQueue
         }
     }
 
+    private const int MaxStreamStores = 1024;
+    // The dwords the stream stored last, each with the time of the guest by then (GuestClock).
+    private readonly Dictionary<ulong, (uint Value, long Time)> _streamStores = [];
+
+    // Called before the store, so that a step the guest takes because it saw the value is a later one.
+    internal void NoteStreamStore(ulong address, ulong value, bool is64Bit)
+    {
+        ForgetStreamStores(address, is64Bit ? 8UL : 4UL);
+        if ((address & 3) != 0) return;
+        if (_streamStores.Count >= MaxStreamStores) _streamStores.Clear();
+        var time = GuestClock.Now;
+        _streamStores[address] = ((uint)value, time);
+        if (is64Bit) _streamStores[address + sizeof(uint)] = ((uint)(value >> 32), time);
+    }
+
+    // Something else was stored there, or a wait found another value.
+    internal void ForgetStreamStores(ulong address, ulong size)
+    {
+        if (size <= 64)
+        {
+            for (var dword = address & ~3UL; dword < address + size; dword += sizeof(uint)) _streamStores.Remove(dword);
+            return;
+        }
+
+        foreach (var dword in _streamStores.Keys)
+            if (dword < address + size && address < dword + sizeof(uint)) _streamStores.Remove(dword);
+    }
+
+    // Whether the stream stored this value after the newest step by which the guest handed over its own stores. The guest orders none of
+    // them against such a label: to use one again, it takes the value back and hands that over before the stream waits for it.
+    internal bool HoldsStreamStore(ulong address, ulong value, bool is64Bit, long handedOver)
+    {
+        return Holds(address, (uint)value) && (!is64Bit || Holds(address + sizeof(uint), (uint)(value >> 32)));
+
+        bool Holds(ulong dword, uint word) => _streamStores.TryGetValue(dword, out var store) && store.Value == word && store.Time >= handedOver;
+    }
+
     private void EnqueueLocked(CommandSubmission submission)
     {
         if (!_accepting)
@@ -231,6 +271,7 @@ public sealed class CommandStreamQueue
         }
 
         submission.AdmissionOrdinal = ++_admissionOrdinal;
+        submission.MadeAt = GuestClock.Step();
         _queues[submission.QueueId].AddLast(submission);
         _submissionCount++;
         if (submission.Kind is not (CommandSubmissionKind.FlipPreparation or CommandSubmissionKind.FrameBoundary))
@@ -437,46 +478,54 @@ public sealed class CommandStreamQueue
         }
     }
 
-    // For a release (GpuCommandInterpreter.YieldsToOlderWork): whether another compute queue's head was admitted before the
-    // given submission and, with runnableOnly, is not blocked on an unmet wait. If so, the release waits and the older heads
-    // run before it without soft waits. Its first wait retries the blocked heads once, so each re-reads its wait; later
-    // checks leave the blocked state alone, because a retry from one waiting release kept the heads another one checks
-    // runnable, and two such releases then waited for each other for good.
-    internal bool YieldToOlderWork(int queueId, ulong admissionOrdinal, bool runnableOnly)
+    // A release lands after this many checks in which no work it waits for got on, even if some still looks runnable: work that keeps
+    // being unblocked by other completions must not hold a release for ever.
+    private const int MaxReleaseChecks = 256;
+
+    internal ulong NextAdmissionOrdinal
     {
-        lock (_gate)
-        {
-            var older = false;
-            for (var other = 1; other < QueueCount && !older; other++)
-            {
-                older = other != queueId && _queues[other].First is { } head && head.Value.AdmissionOrdinal < admissionOrdinal &&
-                    (!runnableOnly || !head.Value.Blocked);
-            }
-
-            _waitingReleases[queueId] = older ? admissionOrdinal : 0;
-            if (!older)
-            {
-                return false;
-            }
-
-            for (var other = 1; other < QueueCount; other++)
-            {
-                if (other != queueId && _queues[other].First is { } head && head.Value.AdmissionOrdinal < admissionOrdinal)
-                {
-                    head.Value.Deferral = null;
-                }
-            }
-
-            if (!runnableOnly)
-            {
-                RetryBlocked();
-            }
-
-            return true;
-        }
+        get { lock (_gate) return _admissionOrdinal + 1; }
     }
 
-    // A younger release waits for this submission (YieldToOlderWork).
+    // For a release or a flip (GpuCommandInterpreter.YieldsToOlderWork): whether compute work admitted before the given order can still go
+    // on. It runs first, without soft waits, and the release checks again. Work whose wait is unmet holds nothing up; where a look at the
+    // wait cannot tell, the work runs once, and again after other work got on. What only the host holds back goes on by itself: with
+    // nothing else to run, the release is blocked until something wakes the queues.
+    internal bool YieldToOlderWork(int queueId, ulong admissionOrdinal, bool again, out bool blocked)
+    {
+        _olderHeads.Clear();
+        lock (_gate)
+        {
+            for (var other = 1; other < QueueCount; other++)
+            {
+                if (other != queueId && _queues[other].First is { } head && head.Value.AdmissionOrdinal < admissionOrdinal) _olderHeads.Add(head.Value);
+            }
+        }
+
+        // Only this thread blocks a head or takes it away. A look at its wait reads the host, so the queues are not locked.
+        if (!again) _releaseChecks[queueId] = 0;
+        bool runs = false, held = false;
+        foreach (var head in _olderHeads)
+        {
+            if (head.Blocked)
+            {
+                var interpreter = _interpreters[head.QueueId]!;
+                held |= interpreter.HeldByHost;
+                if (interpreter.HeldByHost || !(interpreter.MeetsWait() ?? _releaseChecks[queueId] == 0)) continue;
+            }
+
+            head.Blocked = false;
+            head.Deferral = null;
+            runs = true;
+        }
+
+        var waits = (runs || held) && _releaseChecks[queueId]++ < MaxReleaseChecks;
+        _waitingReleases[queueId] = waits ? admissionOrdinal : 0;
+        blocked = !runs;
+        return waits;
+    }
+
+    // A release waits for this submission (YieldToOlderWork).
     private bool ReleaseWaitsForLocked(CommandSubmission submission)
     {
         foreach (var ordinal in _waitingReleases)
@@ -585,12 +634,19 @@ public sealed class CommandStreamQueue
                 // An output failure must not prevent queue failure or replace the original exception.
             }
 
+            submission!.ReleaseCommandBytes();
             Fail();
             throw;
         }
 
         lock (_gate)
         {
+            if (submission!.Commands.MadeProgress)
+            {
+                for (var release = 0; release < QueueCount; release++)
+                    if (_waitingReleases[release] > submission.AdmissionOrdinal) _releaseChecks[release] = 0;
+            }
+
             SliceResult result;
             if (!complete)
             {
@@ -679,6 +735,7 @@ public sealed class CommandStreamQueue
             processor.ResetCounters();
             processor.SetFlip(default);
             SubmissionsStarted++;
+            _host.NoteGuestOrderPoint(submission.MadeAt);
         }
 
         SlicesRun++;
@@ -793,6 +850,7 @@ public sealed class CommandStreamQueue
                     _submissionCount -= queue.Count;
                     foreach (var dropped in queue)
                     {
+                        dropped.ReleaseCommandBytes();
                         if (dropped.Kind == CommandSubmissionKind.FrameBoundary)
                         {
                             _pendingBoundaries--;
@@ -902,7 +960,7 @@ public sealed class CommandStreamQueue
             {
                 var queueId = (_nextQueue + offset) % QueueCount;
                 if (_queues[queueId].First is { } head &&
-                    head.Value.AdmissionOrdinal <= control.CutoffOrdinal &&
+                    (head.Value.AdmissionOrdinal <= control.CutoffOrdinal || ReleaseWaitsForLocked(head.Value)) &&
                     !head.Value.Blocked)
                 {
                     return queueId;
@@ -1002,6 +1060,7 @@ public sealed class CommandStreamQueue
     {
         foreach (var queue in _queues)
         {
+            foreach (var dropped in queue) dropped.ReleaseCommandBytes();
             queue.Clear();
         }
 

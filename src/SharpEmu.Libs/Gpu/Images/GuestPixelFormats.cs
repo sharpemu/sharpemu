@@ -478,7 +478,7 @@ public static class GuestPixelFormats
         (GuestPixelFormat.Bits32_32_32_32UInt, Format.R32G32B32A32Uint),
         (GuestPixelFormat.Bits32_32_32_32SInt, Format.R32G32B32A32Sint),
         (GuestPixelFormat.Bits32_32_32_32Float, Format.R32G32B32A32Sfloat),
-        // Narrow sRGB formats are optional in Vulkan; a same-width UNORM format stands in.
+        // Narrow sRGB formats are optional in Vulkan: their images store UNORM, and a sampled view decodes it (SampledViewFormat).
         (GuestPixelFormat.Bits8Srgb, Format.R8Unorm),
         (GuestPixelFormat.Bits8_8Srgb, Format.R8G8Unorm),
         (GuestPixelFormat.Bits8_8_8_8Srgb, Format.R8G8B8A8Srgb),
@@ -569,6 +569,14 @@ public static class GuestPixelFormats
 
     public static Format HostFormat(GuestPixelFormat format) =>
         (uint)format < LookupSize ? HostLookup[(int)format] : Format.Undefined;
+
+    // The format a texture of the guest format is sampled in, given its image's host format.
+    internal static Format SampledViewFormat(GuestPixelFormat format, Format imageFormat) => format switch
+    {
+        GuestPixelFormat.Bits8Srgb => Format.R8Srgb,
+        GuestPixelFormat.Bits8_8Srgb => Format.R8G8Srgb,
+        _ => imageFormat,
+    };
 
     // These permutations are their own inverses, for both sampled reads and color exports.
     internal static ColorComponentMap HostComponentOrder(GuestPixelFormat format) => format switch

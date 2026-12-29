@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.Host;
+using SharpEmu.HLE.Host.Windows;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory.HostViews;
@@ -33,6 +34,26 @@ public sealed unsafe class HostViewCommitTests
         Assert.Equal(0x1122334455667788UL, *(ulong*)(backing.AliasBase + 31 * MiB));
         *(ulong*)(backing.AliasBase + 47 * MiB) = 1;
         Assert.False(views.CommitBacking(backing, 60 * MiB, 8 * MiB));
+    }
+
+    // No view reaches over the end of a section, so each section has few. The alias is one range all the same.
+    [Fact]
+    public void ABackingHasASectionForEachPart()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const ulong section = WindowsHostViews.SectionBytes;
+        Assert.InRange(section, MiB, 64 * MiB);
+        var views = HostViewMemory.Create();
+        Assert.True(views.TryCreateDemandCommittedBacking(3 * section - MiB, out var created, out _));
+        using var backing = created!;
+        Assert.Equal(3, backing.Sections.Distinct().Count());
+        Assert.False(views.TryMapView(backing, MiB, section - MiB, 2 * MiB, HostPageProtection.ReadWrite, out var failure));
+        Assert.Equal(HostViewFailure.OffsetOutOfBounds, failure);
+        Assert.True(views.CommitBacking(backing, section - MiB, section + 2 * MiB));
+        *(ulong*)(backing.AliasBase + section - 4) = 1;
+        *(ulong*)(backing.AliasBase + 2 * section - 4) = 1;
+        Assert.True(views.CommitBacking(backing, 3 * section - 2 * MiB, MiB));
+        *(ulong*)(backing.AliasBase + 3 * section - MiB - 8) = 1;
     }
 
     [Fact]

@@ -41,6 +41,22 @@ public static class GcFootprint
         catch (UnauthorizedAccessException) { return new(-1, -1, -1); }
     }
 
+    // Left alone, the oldest generation is collected only after it has nearly doubled, though what lives for some seconds dies in it.
+    public static void CollectGrownHeap()
+    {
+        var (background, blocking) = (GC.GetGCMemoryInfo(GCKind.Background), GC.GetGCMemoryInfo(GCKind.FullBlocking));
+        if (HasGrown(Occupied(background.Index > blocking.Index ? background : blocking), Occupied(GC.GetGCMemoryInfo(GCKind.Any))))
+            GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: false);
+    }
+
+    internal static bool HasGrown(long alive, long occupied) => occupied - alive > Math.Max(512L << 20, alive / 4);
+
+    private static long Occupied(GCMemoryInfo collection)
+    {
+        var (oldest, large) = (collection.GenerationInfo[2], collection.GenerationInfo[3]);
+        return oldest.SizeAfterBytes - oldest.FragmentationAfterBytes + large.SizeAfterBytes - large.FragmentationAfterBytes;
+    }
+
     // Install only missing defaults before child creation. The GUI restores exactly these names.
     public static IEnumerable<KeyValuePair<string, string>> ChildDefaults()
     {
@@ -67,6 +83,8 @@ public static class GcFootprint
             yield return ("GCgen0MaxBudget", "4000000");
         }
         yield return ("GCGen1MaxBudget", "8000000");
+        // Large arrays use up the budget of the oldest generation, and the shader translator drops many of some hundred KB at once.
+        yield return ("GCLOHThreshold", "200000");
         if (compact) yield return ("GCConserveMemory", "5");
     }
 }

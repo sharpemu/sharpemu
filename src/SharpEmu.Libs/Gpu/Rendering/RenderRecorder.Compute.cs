@@ -14,6 +14,9 @@ internal sealed partial class RenderRecorder
     private ComputeProgram? _keptComputeProgram;
     private PipelineHandle _keptComputePipeline;
     private DispatchChain? _dispatchChain;
+    private DispatchChain Chain => _dispatchChain ??= _host.DispatchChain ?? new();
+
+    public void BeginRecording() => _dispatchChain?.BeginRecording();
 
     public void Record(ResolvedDispatch record)
     {
@@ -146,6 +149,13 @@ internal sealed partial class RenderRecorder
                 {
                     while (!_pipelines.TryCreateComputePipeline(input, computeProgram.Program, out pipeline))
                     {
+                        if (program.TranslationRejected || RunsNoGroup(record))
+                        {
+                            program.SpareCompile = true;
+                            _host.ResetBindings();
+                            return;
+                        }
+
                         using var waitScope = VideoOut.RenderPhaseProfile.MeasureDetail(VideoOut.RenderPhaseProfile.Phase.ComputePipelineWait);
                         // The stream waits for a pipeline build: the guest clock stands still (GuestClockHold), and
                         // the draw waits for a host compile (HostCompileStall).
@@ -187,9 +197,18 @@ internal sealed partial class RenderRecorder
         }
 
         if (record.MaskedHtileClear is { } htile)
-            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth);
+            _host.NoteMaskedHtileDepthClear(htile.Address, htile.Size, htile.Depth, htile.Stencil);
 
         _host.ResetBindings();
+    }
+
+    private bool RunsNoGroup(ResolvedDispatch record)
+    {
+        Span<uint> counts = stackalloc uint[3];
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(counts);
+        if (record.FetchedArguments is { } fetched) fetched.AsSpan(0, bytes.Length).CopyTo(bytes);
+        else if (record.IndirectArgumentsAddress == 0 || !_host.TryReadBehindGpuWork(record.IndirectArgumentsAddress, bytes)) return false;
+        return counts.Contains(0u);
     }
 
     private void RecordPreparedDispatch(ResolvedDispatch record, ComputeProgram computeProgram, ComputeInputInfo input, ShaderProgramInfo program,
@@ -225,20 +244,21 @@ internal sealed partial class RenderRecorder
                 arguments?.Rebind();
             }
 
+            var chain = Chain;
+            chain.NoteGuestSyncs(record.GuestSyncs);
             // The groups and thread limits come from the GPU-written counts; the pass binds its own pipeline, so it is
             // recorded before this dispatch's bindings and outside its checked window.
             using var threadDispatch = record.GpuThreadCounts
                 ? _host.PrepareThreadDispatch(arguments ?? throw _host.Fatal("GPU thread counts have no prepared arguments."),
                     bindings, [input.ThreadsX, input.ThreadsY, input.ThreadsZ], GroupAxisOrder(input))
                 : null;
-            var chain = _dispatchChain ??= new DispatchChain();
             var guardedDispatch = threadDispatch is null && record.IndirectArgumentsAddress != 0 && _host.GuardsIndirectArguments
-                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input), chain)
+                ? _host.GuardIndirectDispatch(arguments, record.IndirectArgumentsAddress, GroupAxisOrder(input))
                 : default;
             Span<IPreparedBindings> stages = [bindings];
             _host.CommitBindings(PipelineBindPoint.Compute, in pipeline, stages);
             var stage = input.Stage;
-            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded: guardedDispatch.Handle != 0))
+            if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions, argumentsGuarded: guardedDispatch.Handle != 0 || threadDispatch is not null))
             {
                 _host.ShaderWriteHazardBarrier();
             }
@@ -378,7 +398,7 @@ internal sealed partial class RenderRecorder
             return DispatchMiss(11);
         }
 
-        var chain = _dispatchChain ??= new DispatchChain();
+        var chain = Chain;
         if (chain.NeedsHazardBarrier(record, in stage, _host.DeferredBarrierPromotions))
         {
             _host.ShaderWriteHazardBarrier();
@@ -421,7 +441,7 @@ internal sealed partial class RenderRecorder
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
         if (record.MetadataClear is { } probes &&
-            TryClearMetadata(probes, record.MetadataClearHasExclusiveOr, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record, probes, program.Frontend is not null && program.StoresUniformValues))
         {
             return true;
         }
@@ -512,7 +532,16 @@ internal sealed partial class RenderRecorder
         return false;
     }
 
-    private bool TryClearMetadata(MetadataBufferProbe[] probes, bool hasExclusiveOr, bool readsOnlyGuardStores)
+    // The word the dispatch fills the buffer at the address with, and the bytes it fills, where its decode knows them.
+    private static (uint? Word, ulong Size) FillAt(ResolvedDispatch record, ulong address)
+    {
+        if (record.ConstantFill is { } constant && constant.Address == address) return (constant.Value, constant.Size);
+        if (record.BoundedFill is { } bounded && bounded.Address == address) return (bounded.Value, bounded.Size);
+        if (record.ImageClear is { } clear && clear.Descriptor.Address == address) return (clear.PackedClear, clear.Size);
+        return (null, 0);
+    }
+
+    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, bool readsOnlyGuardStores)
     {
         foreach (var probe in probes)
         {
@@ -522,7 +551,7 @@ internal sealed partial class RenderRecorder
             }
         }
 
-        if (hasExclusiveOr)
+        if (record.MetadataClearHasExclusiveOr)
         {
             return false;
         }
@@ -539,7 +568,8 @@ internal sealed partial class RenderRecorder
 
         foreach (var probe in probes)
         {
-            if (probe.Written && _host.ClearMetadata(probe.Address))
+            var (word, size) = FillAt(record, probe.Address);
+            if (probe.Written && _host.ClearMetadata(probe.Address, word, size))
             {
                 return true;
             }

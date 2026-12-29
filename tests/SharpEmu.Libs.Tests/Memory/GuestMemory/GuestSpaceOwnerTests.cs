@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.HLE.Host.Windows;
 using Xunit;
 using static SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport;
 using Op = SharpEmu.Libs.Tests.Memory.GuestMemory.FailingHostViews.Op;
@@ -239,6 +240,116 @@ public sealed unsafe partial class GuestSpaceOwnerTests
         Assert.True(owner.ContainsFreeRange(first, hole));
         Assert.Equal(first, owner.FindFreeAddress(first, first + hole, hole, Page));
         Assert.True(owner.UnmapShared(second, Page));
+    }
+
+    // Two views, one in each section of the backing, and one range for everybody else.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AMappingOverTheEndOfASectionIsOneRange(bool failFirst)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const ulong section = WindowsHostViews.SectionBytes;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, 2 * section);
+        var unit = host.Granularity;
+        var address = ProbeGuestAddress(host, 12 * unit);
+        Assert.True(owner.TryReserveAddressRange(address, 12 * unit));
+        var offset = section - 2 * unit;
+        if (failFirst)
+        {
+            host.FailMapViewWhen = static (_, at, _) => at == section;
+            Assert.False(owner.MapShared(address, 4 * unit, offset, HostPageProtection.ReadWrite, out _));
+            Assert.True(owner.ContainsFreeRange(address, 12 * unit));
+            host.FailMapViewWhen = null;
+        }
+
+        Assert.True(owner.MapShared(address, 4 * unit, offset, HostPageProtection.ReadWrite, out _));
+        *(ulong*)(address + 2 * unit - 4) = Marker;
+        Assert.True(owner.TryResolveAlias(address, 4 * unit, out var alias));
+        Assert.Equal(owner.AliasBase + offset, alias);
+        Assert.Equal(Marker, *(ulong*)(alias + 2 * unit - 4));
+
+        // The same memory at a second address, and a copy of it.
+        Assert.True(owner.MapShared(address + 4 * unit, 4 * unit, offset, HostPageProtection.ReadWrite, out _));
+        Assert.Equal(Marker, *(ulong*)(address + 6 * unit - 4));
+        Assert.True(owner.MapShared(address + 8 * unit, 4 * unit, 0, HostPageProtection.ReadWrite, out _));
+        Assert.True(owner.TryCopyBacking(address + 8 * unit, address, 4 * unit));
+        Assert.Equal(Marker, *(ulong*)(address + 10 * unit - 4));
+
+        Assert.True(owner.SetAccess(address, 4 * unit, HostPageProtection.ReadOnly));
+        Assert.True(owner.UnmapShared(address + unit, 2 * unit));
+        Assert.True(owner.IsBacked(address, unit) && owner.IsBacked(address + 3 * unit, unit));
+        Assert.False(owner.IsBacked(address + unit, unit) || owner.IsBacked(address + 2 * unit, unit));
+        Assert.True(owner.MapShared(address + unit, 2 * unit, offset + unit, HostPageProtection.ReadWrite, out _));
+        Assert.Equal(Marker, *(ulong*)(address + 2 * unit - 4));
+    }
+
+    // Only the view that the part lies in is mapped again.
+    [Fact]
+    public void AnUnmappedPartLeavesTheOtherViewsAlone()
+    {
+        if (!Supported) return;
+        const ulong view = SharedBackingViews.LargestView;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, 4 * view);
+        var address = ProbeGuestAddress(host, 4 * view);
+        Assert.True(owner.TryReserveAddressRange(address, 4 * view));
+        Assert.True(owner.MapShared(address, 4 * view, 0, HostPageProtection.ReadWrite, out _));
+
+        var unit = Math.Max(host.Granularity, Page);
+        Assert.True(owner.UnmapShared(address + view + unit, unit));
+        Assert.Equal([false, true, false, false], Enumerable.Range(0, 4).Select(index => owner.IsRestoredView(address + (ulong)index * view)));
+        Assert.True(owner.TryResolveAlias(address + 2 * view, 2 * view, out var alias));
+        Assert.Equal(owner.AliasBase + 2 * view, alias);
+        Assert.False(owner.TryResolveAlias(address, 2 * view, out _));
+
+        host.Log.Clear();
+        Assert.True(owner.UnmapShared(address + 2 * view, view));
+        Assert.DoesNotContain(FailingHostViews.Op.MapView, host.Log);
+    }
+
+    // The rest of a cut view takes stores from the moment it is mapped again until its pages have their access back.
+    [Fact]
+    public void AStoreToTheRestOfACutViewIsFound()
+    {
+        if (!Supported) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, BackingSize);
+        var unit = Math.Max(host.Granularity, Page);
+        var address = AcquireRange(owner, host, 2 * unit);
+        Assert.True(owner.MapShared(address, 2 * unit, 0, HostPageProtection.ReadWrite, out _));
+        *(ulong*)(address + 8) = 1;
+        Assert.True(owner.SetAccess(address, unit, HostPageProtection.NoAccess));
+        host.AfterMapView = () =>
+        {
+            host.AfterMapView = null;
+            *(uint*)(address + 12) = 7;
+        };
+        Assert.True(owner.UnmapShared(address + unit, unit));
+        var (at, bytes) = Assert.Single(owner.TakeUnseenStores()!);
+        Assert.Equal((address + 12, 7u), (at, BitConverter.ToUInt32(bytes)));
+    }
+
+    // The host changes the access of one view at a time, also after it has refused to unmap them.
+    [Fact]
+    public void ViewsThatStayMappedKeepTheirBorders()
+    {
+        if (!Supported) return;
+        const ulong view = SharedBackingViews.LargestView;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var owner = new GuestSpaceOwner(host, 2 * view);
+        var address = ProbeGuestAddress(host, 2 * view);
+        Assert.True(owner.TryReserveAddressRange(address, 2 * view));
+        Assert.True(owner.MapShared(address, 2 * view, 0, HostPageProtection.ReadWrite, out _));
+        host.FailNext(FailingHostViews.Op.UnmapView);
+        Assert.False(owner.UnmapShared(address, 2 * view));
+
+        var changes = new List<(ulong, ulong)>();
+        host.BeforeChangeAccess = (start, size) => changes.Add((start - address, size));
+        Assert.True(owner.SetAccess(address, 2 * view, HostPageProtection.ReadOnly));
+        Assert.Equal([(0, view), (view, view)], changes);
+        Assert.True(owner.UnmapShared(address, 2 * view));
     }
 
     [Fact]

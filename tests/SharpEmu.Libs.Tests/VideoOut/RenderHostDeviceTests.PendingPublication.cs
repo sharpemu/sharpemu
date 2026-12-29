@@ -3,6 +3,8 @@
 
 using System.Buffers.Binary;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -61,6 +63,51 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.Equal(laterFill ? 0x1122334411223344UL : deferredLabel ? 91UL : (1UL << 63) | 37,
                 BinaryPrimitives.ReadUInt64LittleEndian(bytes));
             Assert.Equal(0x12345678u, BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(16)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+    }
+
+    // Both copies take the label, its neighbours stay with the card, and neither the newest writer of the page nor a newer label at the
+    // address, whose work has not run, is waited for.
+    [Fact]
+    public void ALabelLandsInAPageOfTheCardWithoutTheRestOfThePage()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var label = address + 0x20;
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var host = (ICommandStreamHost)presenter.Instance;
+            var (buffer, offset) = presenter.Run(() =>
+            {
+                var bound = harness.Cache.ObtainBuffer(address, 0x40, true);
+                bound.Buffer.Fill(bound.Offset, 0x40, 0x12345678);
+                Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                harness.Scheduler.Flush();
+                harness.Scheduler.Wait(harness.Scheduler.CurrentTick - 1);
+                bound.Buffer.Fill(bound.Offset, 0x10, 0x9ABCDEF0);
+                Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 8, WaitForGpu: true)));
+                var tick = harness.Scheduler.CurrentTick;
+                harness.Scheduler.RunCompletedOperations();
+                Assert.Equal(tick, harness.Scheduler.CurrentTick);
+                Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(harness.ReadBacking(label, 4)));
+                Assert.True(harness.Cache.HasGpuDirtyBytes(address, 0x20));
+                return bound;
+            });
+            Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(harness.ReadBack(buffer, offset + 0x20, 4)));
+            presenter.Run(() => harness.Scheduler.FinishMemoryAccess());
+            // As the page fault of a guest read.
+            Assert.True(harness.Cache.DownloadToCpu(address, 4));
+            var bytes = harness.Read(address, 0x40);
+            Assert.Equal([0x9ABCDEF0u, 0x12345678u, 8u], [.. new[] { 0, 0x10, 0x20 }.Select(at => BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(at)))]);
         }
         finally
         {
@@ -149,7 +196,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var host = (IShaderPipelineHost)presenter.Instance;
                 var render = presenter.RenderHost;
                 var vulkan = _vulkan!;
-                using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+                using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, harness.Scheduler.QueueGate);
                 harness.Cache.AsyncReadback = readback;
                 try
                 {
@@ -203,14 +250,70 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.AssertNoValidationMessages();
     }
 
+    // A binding can force a submission in front of the dispatch it is for. The marks of that dispatch come with the next one, and until then
+    // no thread of the guest gets a page to store beside it.
+    [Fact]
+    public void AStoreWaitsForADispatchThatIsBoundInFrontOfASubmission()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        const uint bytes = 2 << 20;
+        var address = harness.MapBacked(bytes, ReadWrite);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            Task store = null!;
+            presenter.Run(() =>
+            {
+                var render = presenter.RenderHost;
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, address, out var module, bytes: bytes);
+                var input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 };
+                var pipeline = ((IShaderPipelineHost)presenter.Instance).CreateComputePipeline(
+                    new ComputePipelineDescription { Program = module, Stage = stage.Program!, Input = input });
+                using (render.BeginPreparation())
+                {
+                    var bindings = render.PrepareBindings(stage);
+                    render.BindResources(bindings);
+                    harness.Scheduler.Finish();
+                    store = Task.Run(() =>
+                    {
+                        harness.Store.MarkCpuWrite(address + 0x800, sizeof(uint));
+                        harness.Write(address + 0x800, BitConverter.GetBytes(9));
+                    });
+                    store.Wait(200);
+                    render.CommitBindings(PipelineBindPoint.Compute, in pipeline, [bindings]);
+                    render.BeginCheckedDispatch();
+                    render.BindPipeline(PipelineBindPoint.Compute, in pipeline);
+                    render.Dispatch(1, 1, 1);
+                    render.EndCheckedDispatch();
+                    render.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
+                }
+            });
+            Assert.True(store.Wait(TimeSpan.FromSeconds(30)));
+            Assert.True(harness.Cache.DownloadToCpu(address, sizeof(uint)));
+            Assert.Equal((1, 9), (BitConverter.ToInt32(harness.ReadBacking(address, 4)), BitConverter.ToInt32(harness.ReadBacking(address + 0x800, 4))));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     // A held command-processor write or a pending occlusion dump over a range lands before a shader reads it, through a
-    // buffer binding or a planned device address alike.
+    // buffer binding or a planned device address alike. A shader that reads any address finds the held write in the buffer.
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
+    [InlineData(false, true, false)]
     [InlineData(true, false)]
     [InlineData(true, true)]
-    public void APendingPublicationIsVisibleToAGpuReader(bool dump, bool deviceAddress)
+    public void APendingPublicationIsVisibleToAGpuReader(bool dump, bool deviceAddress, bool planned = true)
     {
         if (!Ready()) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -221,7 +324,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 3);
         var snapshot = new ResourceSnapshot
         {
-            DeviceAddressRanges = [new DeviceAddressRange(0, address, 32, true, false)],
+            DeviceAddressRanges = [new DeviceAddressRange(0, address, 32, planned, false)],
         };
         var expected = dump ? (1UL << 63) | 37 : 0x5566778899AABBCCUL;
         var previous = GuestGpuMemoryHook.Current;
@@ -232,12 +335,17 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
                 var entry = dump ? pending.Add(0, address, 8) : pending.AddWrite(33, address, 8);
+                if (!planned)
+                {
+                    entry.Payload = BitConverter.GetBytes(expected);
+                    _ = harness.Cache.FindBuffer(address, 32);
+                }
                 pending.Register(entry, harness.Scheduler.CurrentTick);
                 harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () =>
                 {
                     Assert.True(harness.Memory.TryWrite(address, BitConverter.GetBytes(expected)));
                 }));
-                harness.Scheduler.Flush();
+                if (planned) harness.Scheduler.Flush();
                 if (deviceAddress)
                 {
                     using var preparation = presenter.RenderHost.BeginPreparation();
@@ -254,12 +362,100 @@ public sealed unsafe partial class RenderHostDeviceTests
             harness.Finish();
             var gpuValue = BinaryPrimitives.ReadUInt64LittleEndian(harness.ReadBack(buffer, offset, 8));
             Assert.Equal(expected, gpuValue);
-            Assert.Equal(0, left);
+            Assert.Equal(planned ? 0 : 1, left);
         }
         finally
         {
             GuestGpuMemoryHook.Attach(previous);
         }
+        harness.Shutdown();
+    }
+
+    // The card has run a held-back transfer in a recording that is still open. What the queue, or another one that has read its bytes, stores or releases behind it
+    // lands with the label they follow, and a processor that has seen it must not read the bytes from before.
+    [Theory]
+    [InlineData("a copy", false)]
+    [InlineData("a copy", true)]
+    [InlineData("a large copy", false)]
+    [InlineData("a large copy", true)]
+    [InlineData("a fill", false)]
+    [InlineData("a fill, read by a third queue", false)]
+    public void WhatAHeldTransferWritesIsClosedBeforeTheNextLands(string ahead, bool label)
+    {
+        if (!Ready() || !OperatingSystem.IsWindows()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        harness.Cache.DefersGpuWriteProtection = true;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var (source, foreign, flag) = (address + 0x18000, address + 0x30000, address + 0x34000);
+        // The card owns the source of a small copy. The bytes of a large one are the processor's.
+        var (copies, large) = (ahead.EndsWith("copy"), ahead == "a large copy");
+        var size = large ? 0x11000u : 0x1000u;
+        harness.Write(source, [8, 0, 0, 0]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false);
+                if (!large) _ = harness.Cache.ObtainBuffer(source, 0x1000, isWritten: true);
+                using var cutter = new ShortSliceTests.Cutter(presenter);
+                cutter.BindToPresenter();
+                // The card is not done before the test says so.
+                void Done(bool done) => typeof(SubmissionScheduler).GetField("_publishingMemory", PresenterUnderTest.InstanceMembers)!.SetValue(harness.Scheduler, !done);
+                void Stream(Action packets)
+                {
+                    cutter.AsProducer(packets);
+                    cutter.Run();
+                }
+
+                try
+                {
+                    Stream(() => Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, foreign, 7, WaitForGpu: true))));
+                    var sent = harness.Scheduler.CurrentTick;
+                    harness.Scheduler.Flush();
+                    Done(false);
+                    if (!copies) _ = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: true);
+                    var third = ahead.EndsWith("third queue");
+                    Stream(() =>
+                    {
+                        Assert.True(host.TryReadDeferredLabel(0, foreign, 4, out _, out _));
+                        Assert.False(host.MustHoldTransfer(0, address, size));
+                        if (copies) host.CopyBuffer(address, source, size, destinationIsGds: false, sourceIsGds: false);
+                        else host.FillBuffer(address, 0x1000, 5, isGds: false);
+                        if (!third) return;
+                        Assert.True(host.TryReadDeferredLabel(1, address, 4, out _, out var read));
+                        Assert.Equal(5UL, read);
+                    });
+                    Stream(() => Assert.True(label ? host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, flag, 6, WaitForGpu: false))
+                        : host.TryDeferOrderedWrite(third ? 1 : 0, flag, BitConverter.GetBytes(6))));
+                    Assert.Equal(0u, BitConverter.ToUInt32(harness.ReadBacking(flag, 4)));
+                    Done(true);
+                    harness.Scheduler.Wait(sent);
+                    harness.Scheduler.RunCompletedOperations();
+                    Assert.Equal((7u, 6u), (BitConverter.ToUInt32(harness.ReadBacking(foreign, 4)), BitConverter.ToUInt32(harness.ReadBacking(flag, 4))));
+                    Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address));
+                    if (!copies) return;
+                    harness.Cache.TrySynchronizeCpuRead(address, 4);
+                    Assert.Equal([8, 0, 0, 0], harness.ReadBacking(address, 4));
+                }
+                finally
+                {
+                    Done(true);
+                    presenter.SetField("_commandThread", null!);
+                    harness.Scheduler.Finish();
+                }
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+
         harness.Shutdown();
     }
 }

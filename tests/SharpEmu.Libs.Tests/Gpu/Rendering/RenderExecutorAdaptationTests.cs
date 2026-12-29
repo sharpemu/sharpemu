@@ -151,7 +151,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
     public void MetadataClearQuad_WithANonZeroClearWord_Draws()
     {
         var banks = MetadataQuadBanks();
-        banks.Context.ColorClearWord1[0] = 1;
+        banks.Context.ColorTargets[0] = banks.Context.ColorTargets[0] with { ClearWord1 = 1 };
         _executor.DrawAuto(1, banks, Auto(4));
 
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 4", StringComparison.Ordinal));
@@ -249,6 +249,11 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         var (_, _, arguments) = Assert.Single(_host.RetainedDraws);
         Assert.True(arguments.Indexed);
         Assert.Equal(6u, arguments.Indexed_.IndexCount);
+
+        _executor.DrawAuto(10, TargetlessBanks(), IndirectAuto(3));
+        Assert.Equal(1, _host.GuestReads);
+        Assert.Equal(3u, Assert.Single(_host.RetainedDraws.Skip(1)).Arguments.Auto.VertexCount);
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("draw_indirect", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -270,6 +275,11 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
+
+        _executor.DrawAuto(2, TargetlessBanks(), IndirectAuto(3));
+        Assert.Equal(0, _host.GuestReads);
+        Assert.Empty(_host.RetainedDraws);
+        Assert.Contains(_host.Calls, call => call.StartsWith("draw_indirect", StringComparison.Ordinal));
     }
 
     [Theory]
@@ -295,7 +305,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
-        Assert.Contains(_host.Calls, call => call.StartsWith("write_barrier ", StringComparison.Ordinal));
+        Assert.Contains("prepare_store", _host.Calls);
     }
 
     [Theory]
@@ -312,6 +322,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         _executor.DrawAuto(1, TargetlessBanks(), Auto(3));
 
+        Assert.DoesNotContain("prepare_store", _host.Calls);
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));
@@ -329,6 +340,7 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
 
         _executor.DrawAuto(1, TargetlessBanks(), Auto(3));
 
+        Assert.Contains("prepare_store", _host.Calls);
         Assert.Empty(_host.RetainedDraws);
         Assert.DoesNotContain(_host.Calls, call => call.StartsWith("retain_targetless", StringComparison.Ordinal));
         Assert.Contains(_host.Calls, call => call.StartsWith("draw 3", StringComparison.Ordinal));

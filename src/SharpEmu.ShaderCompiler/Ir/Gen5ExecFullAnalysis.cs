@@ -126,13 +126,15 @@ public static class Gen5ExecFullAnalysis
         var sources = instruction.Sources;
         var destinations = instruction.Destinations;
         var wide = IsWide(opcode);
+        // A wave32 mask is one word. EXEC_HI is a register like any other.
+        var pair = wide && !wave32;
         if (opcode.StartsWith("SMovrel", StringComparison.Ordinal))
         {
             // Writes registers chosen at run time.
             return new State(true, false, 0);
         }
 
-        var written = WrittenScalars(instruction, wide, out var scalarDestination);
+        var written = WrittenScalars(instruction, wide, wave32, out var scalarDestination);
         var writesExec = (written & (Bit(ExecLow) | Bit(ExecHigh))) != 0;
         var nextCopies = copies & ~written;
         var nextExecFull = execFull;
@@ -149,21 +151,21 @@ public static class Gen5ExecFullAnalysis
                         nextExecFull = execFull;
                         break;
                     case "SMovB64" or "SMovB32" when sources.Count == 1:
-                        nextExecFull = IsFullCopy(sources[0], copies, execFull, wide);
+                        nextExecFull = IsFullCopy(sources[0], copies, execFull, pair);
                         break;
                     case "SOrB64" or "SOrB32" when sources.Count == 2:
-                        nextExecFull = IsFullCopy(sources[0], copies, execFull, wide) ||
-                            IsFullCopy(sources[1], copies, execFull, wide);
+                        nextExecFull = IsFullCopy(sources[0], copies, execFull, pair) ||
+                            IsFullCopy(sources[1], copies, execFull, pair);
                         break;
                 }
             }
         }
         else if (opcode is "SMovB64" or "SMovB32" && destinations.Count == 1 &&
-                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 && IsFullCopy(sources[0], copies, execFull, wide))
+                 destinations[0].Kind == Gen5OperandKind.ScalarRegister && sources.Count == 1 && IsFullCopy(sources[0], copies, execFull, pair))
         {
             // A saved copy of the full EXEC, or a copy of one: it holds the full mask whatever EXEC is now.
             nextCopies |= Bit(destinations[0].Value);
-            if (wide)
+            if (pair)
             {
                 nextCopies |= Bit(destinations[0].Value + 1);
             }
@@ -174,7 +176,7 @@ public static class Gen5ExecFullAnalysis
         {
             // The saved destination receives the (full) EXEC from before the instruction.
             nextCopies |= Bit(destinations[0].Value);
-            if (wide)
+            if (pair)
             {
                 nextCopies |= Bit(destinations[0].Value + 1);
             }
@@ -187,23 +189,25 @@ public static class Gen5ExecFullAnalysis
         opcode.StartsWith('S') &&
         (opcode.EndsWith("B64", StringComparison.Ordinal) ||
          opcode.EndsWith("U64", StringComparison.Ordinal) ||
-         opcode.EndsWith("I64", StringComparison.Ordinal));
+         opcode.EndsWith("I64", StringComparison.Ordinal) || opcode == "SBitreplicateB64B32");
 
     // The SGPRs 0..127 an instruction writes, EXEC included, listed or implicit. Relative moves (S_MOVREL*) write
     // registers chosen at run time, which this does not cover.
-    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, out uint? scalarDestination)
+    internal static UInt128 WrittenScalars(Gen5ShaderInstruction instruction, bool wide, bool wave32, out uint? scalarDestination)
     {
         var opcode = instruction.Opcode;
         UInt128 written = 0;
         foreach (var destination in instruction.Destinations)
         {
-            if (destination.Kind != Gen5OperandKind.ScalarRegister)
+            // A compare with a constant names the register it reads as its destination.
+            if (destination.Kind != Gen5OperandKind.ScalarRegister || opcode.StartsWith("SCmpk", StringComparison.Ordinal))
             {
                 continue;
             }
 
             written |= Bit(destination.Value);
-            if (wide)
+            // S_BCNT1_I32_B64 and similar instructions only write one word.
+            if (wide && !opcode.EndsWith("I32B64", StringComparison.Ordinal))
             {
                 written |= Bit(destination.Value + 1);
             }
@@ -216,25 +220,15 @@ public static class Gen5ExecFullAnalysis
             Gen5SdwaControl control => control.ScalarDestination,
             _ => null,
         };
-        if (scalarDestination is { } sdst)
-        {
-            written |= Bit(sdst) | Bit(sdst + 1);
-        }
-
         if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
         {
             written |= Bit(ExecLow) | Bit(ExecHigh);
         }
-        else if (opcode.StartsWith("VCmp", StringComparison.Ordinal) && scalarDestination is null)
+        else if (scalarDestination is not null || opcode.StartsWith("VCmp", StringComparison.Ordinal) || instruction.WritesCarry)
         {
-            // VOPC compares write VCC.
-            written |= Bit(106) | Bit(107);
-        }
-
-        if (opcode.StartsWith('V') && opcode.Contains("Co", StringComparison.Ordinal) && scalarDestination is null)
-        {
-            // VOP2 carry forms write VCC without listing it.
-            written |= Bit(106) | Bit(107);
+            // In wave32 the high word of a lane mask is an independent SGPR.
+            var mask = scalarDestination ?? 106;
+            written |= wave32 ? Bit(mask) : Bit(mask) | Bit(mask + 1);
         }
 
         if (opcode.Contains("Saveexec", StringComparison.Ordinal) || opcode.Contains("Wrexec", StringComparison.Ordinal))

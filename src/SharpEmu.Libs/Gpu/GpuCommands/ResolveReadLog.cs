@@ -3,6 +3,7 @@
 
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Direct;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
@@ -117,6 +118,9 @@ public sealed class ResolveReadLog
     public long Publications;
     public long HostWrites;
 
+    // The bytes that stopped the resolve because an earlier GPU write still owned them.
+    internal GuestSpan Blocked;
+
     public void Add(ulong address, ReadOnlySpan<byte> bytes) => Add(address, bytes, clean: false);
 
     public void Add(ulong address, ReadOnlySpan<byte> bytes, bool clean)
@@ -165,26 +169,24 @@ public sealed class ResolveReadLog
 
     public bool IsClean(int index) => _clean[index];
 
+    internal GuestSpan Range(int index) => new(_addresses[index], (ulong)_lengths[index]);
+
+    // The granules of guest memory the reads touch (HostWriteStamps).
+    internal void CollectPieces(HashSet<ulong> pieces)
+    {
+        var known = ulong.MaxValue;
+        for (var index = 0; index < Count; index++)
+        {
+            var last = (Range(index).End - 1) >> HostWriteStamps.GranuleShift;
+            for (var piece = _addresses[index] >> HostWriteStamps.GranuleShift; piece <= last; piece++)
+                if (piece != known) pieces.Add(known = piece);
+        }
+    }
+
     public ReadOnlySpan<byte> Bytes(int index, out ulong address)
     {
         address = _addresses[index];
         return _bytes.AsSpan(_offsets[index], _lengths[index]);
-    }
-
-    // The reads from start on that never touched a GPU-written page, tested by their page's history bit without loading
-    // their bytes. Stops at a read that is empty, outside tracked space, split across pages or on a GPU-written page.
-    internal int SkipUnwrittenPages(GuestPageTracker tracker, int start)
-    {
-        var i = start;
-        for (; i < Count; i++)
-        {
-            var address = _addresses[i];
-            var size = (ulong)_lengths[i];
-            if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
-                address % TrackerLayout.PageBytes + size > TrackerLayout.PageBytes ||
-                tracker.MayHaveGpuWrittenPage(address / TrackerLayout.PageBytes)) break;
-        }
-        return i;
     }
 
     public void CopyFrom(ResolveReadLog source)
@@ -214,11 +216,12 @@ public sealed class ResolveReadLog
         TracksPages = false;
         Version = source.Version;
         Publications = source.Publications;
+        HostWrites = source.HostWrites;
     }
 
     // A worker template can have a large high-water mark while this draw uses only a few reads.
-    private int CopyCapacity(int used, int previous, int templateCapacity) =>
-        _compact ? (int)Math.Clamp(2L * previous, used, templateCapacity) : templateCapacity;
+    private static int CopyCapacity(int used, int previous, int templateCapacity) =>
+        (int)Math.Clamp(2L * previous, used, templateCapacity);
 
     // A retired work item can spend the rest of the session on its owner's spare queue.
     // Smaller logs retain their storage, and a live template or worker always keeps all of its reads.

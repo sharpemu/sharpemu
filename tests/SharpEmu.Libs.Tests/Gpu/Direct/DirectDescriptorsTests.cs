@@ -94,6 +94,25 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.NotEqual(first, other);
     }
 
+    // An integer image needs a copy of a sampler that filters another image. The copy has no words of its own.
+    [Fact]
+    public void ASamplerSharedWithAnIntegerImageKeepsItsTable()
+    {
+        const uint format32Sint = 21, format32Float = 22;
+        var plan = ShaderResourcePlan.Extract(Program(Image(0, "ImageSample", 0, 16), Image(8, "ImageSample", 8, 16), EndProgram(16)), ShaderStage.Pixel, Hash, 0, 20);
+        uint[] ImageWords(uint address, uint format) =>
+            [address, format << 20, 3 | 3 << 14, 9u << 28 | DescriptorConstants.IdentityDestinationSelect, 0, 0, 0, 0];
+        uint[] userData = [.. ImageWords(0x1000, format32Float), .. ImageWords(0x2000, format32Sint), 0, 0xFFF000, 0, 0];
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = userData }, ref snapshot, ref specialization));
+        Assert.Equal((1, 2), (plan.Info.Samplers.Count, snapshot.Samplers.Length));
+        var expected = new ShaderStageResources(new ShaderProgramInfo { Plan = plan, Hash = Hash }, snapshot);
+        Assert.Null(DirectDraws.TableOf(in expected, out _));
+        snapshot.Samplers[1] = [.. snapshot.Samplers[0]];
+        Assert.NotNull(DirectDraws.TableOf(in expected, out _));
+    }
+
     [Fact]
     public void DescriptorsTheCommandThreadCannotConvertAreRefused()
     {
@@ -175,6 +194,19 @@ public sealed unsafe class DirectDescriptorsTests
             Assert.Null(DirectDraws.Mismatch(state, words, RecordOf()));
             Assert.Equal("vertex_shape", DirectDraws.Mismatch(state, words, RecordOf(0)));
         }
+    }
+
+    // The user data of a fused mesh program starts with an address that no direct key holds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFusedMeshProgramIsNoTemplate(bool fused)
+    {
+        var plan = ShaderResourcePlan.Extract(Program(EndProgram(0)) with { IsFusedProgram = fused }, ShaderStage.Mesh, Hash, 0, 16);
+        var stage = new ShaderStageResources(new ShaderProgramInfo { Plan = plan, Hash = Hash, Bindings = new BindingLayout() }, new ResourceSnapshot());
+        var record = RecordOf();
+        record.State.Programs = new GraphicsPrograms(new VertexInputInfo { Stage = stage }, new PixelInputInfo()) { Available = true, MeshInput = new MeshDrawConfiguration() };
+        Assert.Equal(fused ? "geometry" : null, DirectDraws.Refuses(record, indirect: false));
     }
 
     private static ResolvedDraw RecordOf(params uint[] registers)

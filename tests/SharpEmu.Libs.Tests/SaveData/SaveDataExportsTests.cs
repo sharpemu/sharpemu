@@ -843,11 +843,17 @@ public sealed class SaveDataExportsTests : IDisposable
         BinaryPrimitives.WriteInt32LittleEndian(param, resource);
         BinaryPrimitives.WriteUInt32LittleEndian(param[0x04..], 2);
         Assert.True(_memory.TryWrite(PrepareParam, param));
+        int TryPrepare() => SaveDataExports.SaveDataPrepare(Reg(rdi: MountPointStr, rsi: PrepareParam, rdx: 4));
+        if (OperatingSystem.IsWindows())
+        {
+            using (File.Create(Path.Combine(SlotDir, "busy"))) Assert.NotEqual(0, TryPrepare());
+            Assert.Equal([SlotDir], Directory.GetDirectories(Path.Combine(_root, TitleId)));
+        }
+        var other = Directory.CreateDirectory(Path.Combine(_root, TitleId, $"sce_update_{resource}"));
+        File.WriteAllText(Path.Combine(other.FullName, "data"), "other");
 
-        Assert.Equal(
-            0,
-            SaveDataExports.SaveDataPrepare(
-                Reg(rdi: MountPointStr, rsi: PrepareParam, rdx: 4)));
+        Assert.Equal(0, TryPrepare());
+        Assert.Equal("other", File.ReadAllText(Path.Combine(other.FullName, "data")));
     }
 
     [Fact]
@@ -875,23 +881,229 @@ public sealed class SaveDataExportsTests : IDisposable
     }
 
     [Fact]
-    public void UmountInCommitMode_CommitsThePreparedUpdateOfItsMount()
+    public void CancelLeavesAnEarlierMountAtTheSamePointAlone()
     {
         Assert.Equal(0, Mount());
         WriteAscii(MountPointStr, MountPoint);
         var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
-        Prepare(resource);
+        Prepare(resource, 2);
+        var file = Path.Combine(SlotDir, "a");
+        File.WriteAllText(file, "new");
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountPointStr)));
+        Assert.Equal(0, Mount(dirName: "SAVE0001"));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 2, rsi: MountPointStr)));
+        Assert.Equal(0, Mount(mountMode: 1));
+        Assert.Equal(MountBusy, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+        Assert.True(File.Exists(file));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountPointStr)));
+        Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+        Assert.False(File.Exists(file));
+    }
 
-        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 1, rsi: MountPointStr)));
+    [Fact]
+    public void FailedCancelKeepsThePreparedUpdateForRetry()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(resource, 2);
+        var path = Path.Combine(SlotDir, "new");
+        using (File.Create(path))
+            Assert.NotEqual(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 2, rsi: MountPointStr)));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 2, rsi: MountPointStr)));
+        Assert.False(File.Exists(path));
+    }
 
+    [Theory]
+    [InlineData(0u, 2u, false, "")]
+    [InlineData(0u, 1u, false, "new,more")]
+    [InlineData(2u, null, true, "old")]
+    [InlineData(2u, 1u, true, "new,more")]
+    public void AnUpdateStaysOnlyWhenItIsCommitted(uint prepareMode, uint? umountMode, bool hadFiles, string expected)
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        if (hadFiles) File.WriteAllText(Path.Combine(SlotDir, "a"), "old");
+        Directory.SetLastWriteTimeUtc(SlotDir, new DateTime(2001, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+        var time = Directory.GetLastWriteTimeUtc(SlotDir);
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(resource, prepareMode);
+        File.WriteAllText(Path.Combine(SlotDir, "a"), "new");
+        File.WriteAllText(Path.Combine(SlotDir, "b"), "more");
+
+        Assert.Equal(0, umountMode is { } mode
+            ? SaveDataExports.SaveDataUmount2(Reg(rdi: mode, rsi: MountPointStr))
+            : SaveDataExports.SaveDataCancel(Reg(rdi: (ulong)resource)));
+
+        Assert.Equal(expected, string.Join(',', Directory.GetFiles(SlotDir).Order().Select(File.ReadAllText)));
+        Assert.Equal(umountMode != 1, time == Directory.GetLastWriteTimeUtc(SlotDir));
+        Assert.Equal([SlotDir], Directory.GetDirectories(Path.Combine(_root, TitleId)));
         Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
     }
 
-    private void Prepare(int resource)
+    // What the guest wrote, in the live save and in the copies beside it, as path and text.
+    private string[] SaveFiles() => Directory.EnumerateFiles(Path.Combine(_root, TitleId), "*", SearchOption.AllDirectories)
+        .Where(static file => Path.GetFileName(file) != "param.json")
+        .Select(file => $"{(file.StartsWith(SlotDir) ? "slot" : "copy")}/{Path.GetFileName(file)}={File.ReadAllText(file)}").Order().ToArray();
+
+    private int PrepareUpdate()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        foreach (var name in new[] { "a", "b", "c" }) File.WriteAllText(Path.Combine(SlotDir, name), "old");
+        var resource = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(resource, 2);
+        File.WriteAllText(Path.Combine(SlotDir, "a"), "new");
+        return resource;
+    }
+
+    private string Copy => Directory.GetDirectories(Path.Combine(_root, TitleId), "sce_update_*").Single();
+
+    [Theory]
+    [InlineData("the copy is gone")]
+    [InlineData("a file of the save is open")]
+    [InlineData("a file of the copy is open")]
+    public void ACancelThatFailsLeavesTheSaveAsItIs(string why)
+    {
+        var gone = why == "the copy is gone";
+        if (!gone && !OperatingSystem.IsWindows()) return;
+        var resource = PrepareUpdate();
+        if (gone) Directory.Delete(Copy, recursive: true);
+        var files = SaveFiles();
+        using (gone ? null : File.Open(Path.Combine(why.Contains("copy") ? Copy : SlotDir, "b"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.NotEqual(0, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+
+        Assert.Equal(files, SaveFiles());
+        if (gone) return;
+        Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+        Assert.Equal(["slot/a=old", "slot/b=old", "slot/c=old"], SaveFiles());
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void WhatIsReadOnlyHoldsNoUpdateUp(bool commit, bool folder)
+    {
+        PrepareUpdate();
+        // The host moves a read-only folder with the one around it, but does not delete it.
+        File.SetAttributes(Path.Combine(commit ? Copy : SlotDir, folder ? "sce_sys" : "b"), FileAttributes.ReadOnly);
+        var result = SaveDataExports.SaveDataUmount2(Reg(rdi: commit ? 1u : 2u, rsi: MountPointStr));
+        foreach (var kept in Directory.GetDirectories(_root, "sce_sys", SearchOption.AllDirectories)) File.SetAttributes(kept, FileAttributes.Normal);
+
+        Assert.Equal(0, result);
+        Assert.Equal([$"slot/a={(commit ? "new" : "old")}", "slot/b=old", "slot/c=old"], SaveFiles());
+        if (!folder) Assert.Equal([SlotDir], Directory.GetDirectories(Path.Combine(_root, TitleId)));
+    }
+
+    [Fact]
+    public void AResetInsideAnUpdateDeletesNothing()
+    {
+        PrepareUpdate();
+        var files = SaveFiles();
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+        Assert.Equal(files, SaveFiles());
+    }
+
+    [Theory]
+    [InlineData("one resource, cancelled", "old")]
+    [InlineData("both cancelled by the unmount", "old")]
+    [InlineData("the first cancelled, then the second", "old")]
+    [InlineData("the second committed, then the first cancelled", "newer")]
+    public void OfTwoPreparesOnOneMountNoneBringsBackOrTakesAwayTooMuch(string how, string expected)
+    {
+        var first = PrepareUpdate();
+        var second = how.StartsWith("one") ? first : SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+        Prepare(second, 2);
+        File.WriteAllText(Path.Combine(SlotDir, "a"), "newer");
+
+        if (how.StartsWith("the second"))
+        {
+            Assert.True(_memory.TryWrite(CommitParam, BitConverter.GetBytes((ulong)second)));
+            Assert.Equal(0, SaveDataExports.SaveDataCommit(Reg(rdi: CommitParam)));
+        }
+        if (how.StartsWith("the")) Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)first)));
+        if (how.StartsWith("the first")) Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)second)));
+        else if (!how.StartsWith("the")) Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: 2, rsi: MountPointStr)));
+
+        Assert.Equal([$"slot/a={expected}", "slot/b=old", "slot/c=old"], SaveFiles());
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)second))));
+    }
+
+    // The title is told of the space and the number of its saves, not of the copy that a cancel would bring back, also when that stays behind.
+    [Fact]
+    public void TheCopyOfAnUpdateCountsForNothing()
+    {
+        (ulong Size, ulong Count) Told()
+        {
+            ulong Read(Func<CpuContext, int> export)
+            {
+                Assert.True(_memory.TryWrite(EventOut, new byte[8]));
+                Assert.Equal(0, export(Reg(rsi: EventOut)));
+                var value = new byte[8];
+                Assert.True(_memory.TryRead(EventOut, value));
+                return BinaryPrimitives.ReadUInt64LittleEndian(value);
+            }
+
+            return (Read(SaveDataExports.SaveDataGetAllSize), Read(SaveDataExports.SaveDataGetSaveDataCount));
+        }
+
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        File.WriteAllBytes(Path.Combine(SlotDir, "a"), new byte[1 << 20]);
+        var told = Told();
+        Assert.InRange(told.Size, 1024UL, 1100UL);
+        Assert.Equal(1UL, told.Count);
+        Prepare(SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000)), 2);
+        Assert.True(File.Exists(Path.Combine(Copy, "a")));
+        Assert.Equal(told, Told());
+        SaveDataExports.ConfigureApplicationInfo(TitleId);
+        Assert.Equal(told, Told());
+        File.WriteAllBytes(Path.Combine(_root, TitleId, "loose"), new byte[2048]);
+        Directory.CreateDirectory(Path.Combine(_root, TitleId, "SCE_SLOT"));
+        Assert.Equal((told.Size + 2, told.Count + 1), Told());
+    }
+
+    // An update that was left open brings nothing back over a save that came after it.
+    [Theory]
+    [InlineData("deleted", "")]
+    [InlineData("deleted and made again", "slot/a=later")]
+    [InlineData("moved by a conversion", "copy/a=new,copy/b=old,copy/c=old")]
+    [InlineData("saved again", "slot/a=later,slot/b=old,slot/c=old")]
+    [InlineData("saved again and committed", "slot/a=later,slot/b=old,slot/c=old")]
+    [InlineData("saved in another update, which is cancelled too", "slot/a=old,slot/b=old,slot/c=old")]
+    [InlineData("prepared at the mount point that is gone", "slot/a=old,slot/b=old,slot/c=old")]
+    public void AnUpdateLeftOpenTakesNoLaterSaveAway(string then, string expected)
+    {
+        var resource = PrepareUpdate();
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(MountPointStr)));
+        if (then.StartsWith("prepared")) Prepare(resource, 2);
+        if (then.StartsWith("deleted")) Assert.Equal(0, Delete(DirName));
+        if (then.StartsWith("moved")) Assert.Equal(0, ConvertSlot(DirName, "SAVE0001"));
+        if (then.Contains("again") || then.Contains("another"))
+        {
+            Assert.Equal(0, Mount(then.StartsWith("deleted") ? MountModeCreate : 0));
+            var other = SaveDataExports.SaveDataCreateTransactionResource(Reg(rdi: 0x1000));
+            if (then.Contains("another")) Prepare(other, 2);
+            File.WriteAllText(Path.Combine(SlotDir, "a"), "later");
+            Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rdi: then.Contains("committed") ? 1u : 0u, rsi: MountPointStr)));
+            Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)other)));
+        }
+
+        Assert.Equal(0, SaveDataExports.SaveDataCancel(Reg((ulong)resource)));
+
+        Assert.Equal(expected, string.Join(',', SaveFiles()));
+        Assert.Equal(0, SaveDataExports.SaveDataDeleteTransactionResource(Reg(rdi: unchecked((uint)resource))));
+    }
+
+    private void Prepare(int resource, uint mode = 0)
     {
         Span<byte> param = stackalloc byte[0x28];
         param.Clear();
         BinaryPrimitives.WriteInt32LittleEndian(param, resource);
+        BinaryPrimitives.WriteUInt32LittleEndian(param[0x04..], mode);
         Assert.True(_memory.TryWrite(PrepareParam, param));
         Assert.Equal(
             0,

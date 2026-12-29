@@ -15,7 +15,7 @@ public sealed partial class RenderExecutor
     private const uint DrawLayerOffset = 0;
     private static int _targetVersions;
 
-    private bool TryResolveDrawTargets(RegisterBanks banks, in DrawCall draw, ref DrawState state, ResolvedDraw record)
+    private bool TryResolveDrawTargets(RegisterBanks banks, in DrawCall draw, ref DrawState state, ResolvedDraw record, bool indirect = false)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawTargetResolution);
         if (Diagnostics.DccWriterTrace.Enabled)
@@ -50,7 +50,7 @@ public sealed partial class RenderExecutor
         state.WritesStencil = layout.WritesStencil;
         state.PixelActive = layout.PixelActive;
         if (state.ColorCount == 0 && !state.Depth.HasTarget && !state.PixelActive &&
-            VertexStageWritesMemory(banks, ref state))
+            VertexStageWritesMemory(banks, record, indirect))
         {
             TraceDrawDisposition(banks, in draw, "vertex-stores-only");
             return true;
@@ -237,15 +237,15 @@ public sealed partial class RenderExecutor
         return true;
     }
 
-    private bool VertexStageWritesMemory(RegisterBanks banks, ref DrawState state)
+    private bool VertexStageWritesMemory(RegisterBanks banks, ResolvedDraw record, bool indirect)
     {
         if (banks.Shader.Vertex.ExportAddress == 0)
         {
             return false;
         }
 
-        ResolveShaderPrograms(banks, ref state);
-        var stage = state.Programs.VertexInput.Stage;
+        ResolveShaderPrograms(banks, record, indirect: indirect);
+        var stage = record.State.Programs.VertexInput.Stage;
         return stage.Program is { } program && (WritesStorageImage(program) || HasBufferWrites(stage));
     }
 

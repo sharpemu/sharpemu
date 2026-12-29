@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Tests.VideoOut;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
@@ -53,6 +55,52 @@ public sealed class RegionLockTests
         using var finalRead = regionLock.Hold();
         Assert.Equal(workerCount * iterations, sequence);
         Assert.Equal(~sequence, complement);
+    }
+
+    // Another thread is ready on the processor of one that waits. A waiter lets it run, as it can be the one that holds the lock. Nobody who holds a lock may
+    // run on the processors of the render thread, so that one keeps its own while a holder needs some milliseconds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyTheRenderThreadKeepsItsProcessorWhileItWaits(bool renderThread)
+    {
+        if (renderThread && !HostLaneReservation.Active) return;
+        const int rounds = 8;
+        int round = -1, ran = -1, kept = 0;
+        // One of the two is the render thread. The number of one that has ended can come back.
+        void Prepare(bool render, ThreadPriority priority)
+        {
+            if (render) HostLaneReservation.ApplyToRenderThread();
+            PinnedRaceThreads.Pin(0);
+            Thread.CurrentThread.Priority = priority;
+        }
+
+        var other = PinnedRaceThreads.Run(0, () =>
+        {
+            Prepare(!renderThread, ThreadPriority.AboveNormal);
+            for (var next = 0; next < rounds; next++)
+            {
+                while (Volatile.Read(ref round) < next) Thread.SpinWait(1);
+                Volatile.Write(ref ran, next);
+            }
+        });
+        var waiter = PinnedRaceThreads.Run(0, () =>
+        {
+            Prepare(renderThread, ThreadPriority.Highest);
+            for (var next = 0; next < rounds; next++)
+            {
+                do Thread.Sleep(1);
+                while (Volatile.Read(ref ran) < next - 1);
+                Volatile.Write(ref round, next);
+                var let = false;
+                for (var turns = 0; turns < 1 << 17 && !let; let = Volatile.Read(ref ran) == next) RegionLock.WaitTurn(ref turns);
+                if (!let) kept++;
+            }
+        });
+        await Task.WhenAll(other, waiter).WaitAsync(TimeSpan.FromSeconds(60));
+
+        // In some rounds the runtime stops the thread itself.
+        Assert.Equal(renderThread, kept != 0);
     }
 
     [Fact]

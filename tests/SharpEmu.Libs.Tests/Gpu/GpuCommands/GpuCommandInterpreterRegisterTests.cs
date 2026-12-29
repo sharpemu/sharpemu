@@ -114,6 +114,24 @@ public sealed class GpuCommandInterpreterRegisterTests
     }
 
     [Fact]
+    public void QuadMask_IsWholeAfterAClearAndTakesTheFirstZeroOfATable()
+    {
+        var runner = new StreamRunner();
+        ContextRegisters Context() => runner.Interpreter.TypedRegisters.Context;
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0xFFFE_0001, 0x0003_0002));
+        Assert.Equal(0x0003_0002_FFFE_0001ul, Context().QuadMask);
+        Assert.Equal(0xFF00_00FFu, Context().QuadCoverage);
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetContextRegister, ContextRegisterOffset.PaScAaConfig, 1));
+        Assert.Equal(0xFF02_0201u, Context().QuadCoverage);
+
+        runner.Run(StreamRunner.CustomPacket(Nop, PacketCustomCode.ContextState, (uint)ContextStateOperation.Clear, 0));
+        Assert.Equal(uint.MaxValue, Context().QuadCoverage);
+        runner.Host.WriteWords(Table, Pairs((ContextRegisterOffset.PaScAaMaskX0Y0X1Y0, 0), (ContextRegisterOffset.PaScAaMaskX0Y1X1Y1, 0)));
+        runner.Run(Table5(PacketOpcode.SetContextRegisterIndirect, Table, 2));
+        Assert.Equal(0u, Context().QuadCoverage);
+    }
+
+    [Fact]
     public void TypedBanks_FollowTheContextStateAndTheReset()
     {
         var runner = new StreamRunner();
@@ -229,6 +247,14 @@ public sealed class GpuCommandInterpreterRegisterTests
         Assert.Equal(0x3u, banks.Context.RenderTargetMask);
         Assert.True(banks.Stamp(RegisterStamp.ColorTargets) > before);
         Assert.Equal(untouched, banks.Stamp(RegisterStamp.DepthTargets));
+
+        const uint pixel = ShaderRegisterOffset.SpiShaderUserDataPs0;
+        runner.Host.WriteWords(Table, Pairs((pixel, 1), (pixel + 1, 2), (pixel + 2, 3), (pixel + 3, 4)));
+        runner.Run(StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 1),
+            Table5(PacketOpcode.SetShaderRegisterIndirect, Table, 4));
+        Assert.Equal(banks.Stamp(RegisterStamp.ComputeUserData) + 1, banks.Stamp(RegisterStamp.PixelUserData));
+        Assert.Equal(4u, runner.Interpreter.Registers.Shader[pixel + 3]);
+        Assert.Equal(new uint[] { 1, 2, 3, 4 }, banks.Shader.Pixel.UserScalars.ValueSpan(4).ToArray());
     }
 
     [Fact]

@@ -50,15 +50,13 @@ public sealed class SpinReadWriteLock
 
     public void EnterRead()
     {
-        for (;;)
+        for (var turns = 0; ; RegionLock.WaitTurn(ref turns))
         {
             var state = Volatile.Read(ref _state);
             if (state >= 0 && Volatile.Read(ref _writersWaiting) == 0 && Interlocked.CompareExchange(ref _state, state + 1, state) == state)
             {
                 return;
             }
-
-            Thread.SpinWait(1);
         }
     }
 
@@ -74,9 +72,9 @@ public sealed class SpinReadWriteLock
         }
 
         Interlocked.Increment(ref _writersWaiting);
-        while (Interlocked.CompareExchange(ref _state, Writer, 0) != 0)
+        for (var turns = 0; Volatile.Read(ref _state) != 0 || Interlocked.CompareExchange(ref _state, Writer, 0) != 0;)
         {
-            Thread.SpinWait(1);
+            RegionLock.WaitTurn(ref turns);
         }
 
         Interlocked.Decrement(ref _writersWaiting);

@@ -376,7 +376,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // graphics prewarm builds it from a recorded state: both compile one create info through the pipeline cache.
         private Pipeline CompilePreRasterizationPart(GraphicsPipelineCreateInfo* info, RenderPipelineEntry entry, string label)
         {
-            var state = PreRasterizationStateOf(info, entry.Description!.StaticParameters.ProvokingVertexLast);
+            var state = PreRasterizationStateOf(info, entry.Description!.StaticParameters);
             var taskIndex = StageIndex(info, ShaderStageFlags.TaskBitExt);
             var controlIndex = StageIndex(info, ShaderStageFlags.TessellationControlBit);
             var evaluationIndex = StageIndex(info, ShaderStageFlags.TessellationEvaluationBit);
@@ -407,7 +407,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private static PreRasterizationState PreRasterizationStateOf(GraphicsPipelineCreateInfo* info, bool provokingVertexLast)
+        private static PreRasterizationState PreRasterizationStateOf(GraphicsPipelineCreateInfo* info, PipelineStaticParameters parameters)
         {
             var raster = info->PRasterizationState;
             var viewport = info->PViewportState;
@@ -419,7 +419,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 raster->RasterizerDiscardEnable,
                 HasRasterizationDepthClip(raster) && ((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable,
                 viewport->PNext is not null && ((PipelineViewportDepthClipControlCreateInfoEXT*)viewport->PNext)->NegativeOneToOne,
-                provokingVertexLast);
+                parameters.ProvokingVertexLast,
+                parameters.OverRasterize);
         }
 
         private static bool HasRasterizationDepthClip(PipelineRasterizationStateCreateInfo* raster) =>
@@ -458,15 +459,22 @@ internal static unsafe partial class VulkanVideoPresenter
                 ViewportCount = 1,
                 ScissorCount = 1,
             };
+            var overRasterization = new PipelineRasterizationConservativeStateCreateInfoEXT
+            {
+                SType = StructureType.PipelineRasterizationConservativeStateCreateInfoExt,
+                ConservativeRasterizationMode = ConservativeRasterizationModeEXT.OverestimateExt,
+            };
+            var overRasterize = state.OverRasterize && _supportsConservativeRasterization ? &overRasterization : null;
             var provokingVertex = new PipelineRasterizationProvokingVertexStateCreateInfoEXT
             {
                 SType = StructureType.PipelineRasterizationProvokingVertexStateCreateInfoExt,
+                PNext = overRasterize,
                 ProvokingVertexMode = ProvokingVertexModeEXT.LastVertexExt,
             };
             var depthClip = new PipelineRasterizationDepthClipStateCreateInfoEXT
             {
                 SType = StructureType.PipelineRasterizationDepthClipStateCreateInfoExt,
-                PNext = state.ProvokingVertexLast ? &provokingVertex : null,
+                PNext = state.ProvokingVertexLast ? &provokingVertex : overRasterize,
                 DepthClipEnable = state.DepthClipEnable,
             };
             var rasterization = new PipelineRasterizationStateCreateInfo
@@ -882,7 +890,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var depthClip = HasRasterizationDepthClip(raster) ? ((bool)((PipelineRasterizationDepthClipStateCreateInfoEXT*)raster->PNext)->DepthClipEnable).ToString() : "-";
             return $"pr;{LibraryShaderKey(stage.Module.Handle)};{_heapSetLayout.Handle:X};{(int)stage.Stage};{(int)stage.Flags}{task};{entry.VertexSetSignature};" +
                 $"{clipControl};{(int)raster->PolygonMode};{(int)raster->CullMode};{(int)raster->FrontFace};{depthClip};" +
-                $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};{entry.Description!.StaticParameters.ProvokingVertexLast};" +
+                $"{(bool)raster->DepthClampEnable};{(bool)raster->RasterizerDiscardEnable};{entry.Description!.StaticParameters.ProvokingVertexLast};{entry.Description.StaticParameters.OverRasterize};" +
                 DynamicKey(dynamicState);
         }
 

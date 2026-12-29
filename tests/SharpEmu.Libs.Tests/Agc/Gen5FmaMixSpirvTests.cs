@@ -19,15 +19,23 @@ public sealed class Gen5FmaMixSpirvTests
     private const uint GlslFma = 50;
     private const uint GlslFAbs = 4;
 
-    [Fact]
-    public void FmaMixF32_TranslatesToFmaAndDoesNotDropShader()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void FmaMixF32_TranslatesToFmaAndDoesNotDropShader(bool native, bool preserve)
     {
         // V_FMA_MIX_F32 v3, v0, v1, v2
         //   op_sel_hi = 0b011  -> src0/src1 read as f16, src2 as full f32
         //   op_sel    = 0b010  -> src1 takes its high f16 half (src0 low half)
         //   neg_hi    = 0b001  -> abs(src0)
         //   neg       = 0b100  -> -src2
-        var spirv = Compile([0xCC201103u, 0x9C0A0300u]);
+        var spirv = Compile([0xCC201103u, 0x9C0A0300u], native, preserve);
+        if (native)
+        {
+            Assert.Contains(EnumerateInstructions(spirv), i => i.Op == (ushort)SpirvOp.FConvert);
+            Assert.Equal(!preserve, EnumerateInstructions(spirv).Any(i => i.Op == (ushort)SpirvOp.IsNan));
+        }
 
         Assert.True(
             ContainsExtInst(spirv, GlslFma),
@@ -92,13 +100,19 @@ public sealed class Gen5FmaMixSpirvTests
     private static uint ReadWord(byte[] spirv, int offset) =>
         BinaryPrimitives.ReadUInt32LittleEndian(spirv.AsSpan(offset, sizeof(uint)));
 
-    private static byte[] Compile(uint[] programWords)
+    private static byte[] Compile(uint[] programWords, bool native = false, bool preserve = false)
     {
         var memory = new FakeCpuMemory(ShaderAddress, 0x2000);
         var ctx = new CpuContext(memory, Generation.Gen5);
         Gen5ShaderAtomicDecodeTests.WriteProgram(memory, ShaderAddress, programWords);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(ctx, ShaderAddress, out var program, out var error), error);
-        var request = ResourceTestProgram.Request(program, userDataCount: 16);
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(program, userDataCount: 16);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            WaveSize = 32,
+            NativeFloat16Conversions = native,
+            ShaderSignedZeroInfNanPreserveFloat32Supported = preserve,
+        };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error), error);
         return shader.Spirv;
     }

@@ -317,7 +317,7 @@ public static partial class AgcExports
                     return;
                 }
 
-                var length = Pm4Length(header);
+                var length = PacketHeader.Length(header);
                 if (length == 0 || offset + length > dwordCount)
                 {
                     return;

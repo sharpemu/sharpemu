@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -48,6 +49,10 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(64u, false)]
     public void TaskLaunchedIndirectMeshDrawRendersGuestInputs(uint waveSize, bool gpuArguments)
         => RenderMeshDraw(waveSize, false, indirect: true, taskLaunched: true, gpuArguments: gpuArguments);
+
+    [Fact]
+    public void AWorkerLaunchesAnIndirectMeshDrawFromGpuCounts() =>
+        RenderMeshDraw(32, indexed: false, indirect: true, gpuArguments: true);
 
     [Theory]
     [InlineData(32u, false)]
@@ -114,6 +119,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         using var presenter = new PresenterUnderTest(_vulkan);
         presenter.LoadRenderingCommands();
         presenter.SetField("_supportsMeshShader", true);
+        presenter.SetField("_supportsPreciseOcclusion", true);
         var command = (IntPtr)(void*)_vulkan.Vk.GetDeviceProcAddr(_vulkan.Device, "vkCmdDrawMeshTasksEXT");
         Assert.NotEqual(IntPtr.Zero, command);
         presenter.SetField("_cmdDrawMeshTasks", command);
@@ -135,6 +141,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         var banks = Banks(words);
         if (traceShaderAddress is { } shaderAddress) banks.Shader.Vertex.ExportAddress = shaderAddress;
         banks.Context.ShaderStages = 0x20;
+        banks.Context.DepthCountControl = 0x100;
         var provider = new MeshFrameProgramProvider((IShaderPipelineHost)presenter.Instance, waveSize, taskLaunched, culled, degenerateCulling, coveringInstance, indexed, indexGroups);
         var executor = new RenderExecutor(presenter.RenderHost, provider);
         if (indexed)
@@ -150,9 +157,10 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Write(sourceArguments, [3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
                     255, 255, 255, 255, 0, 0, 0, 0]);
                 presenter.Run(() => harness.Cache.CopyBuffer(arguments, sourceArguments, 20, false, false));
-                presenter.Run(() => executor.DrawIndexed(1, banks,
-                    new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
-                        DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments }));
+                var draw = new DrawIndexedArguments(0, 0, 4, indices, wideIndices ? 1u : 0u, 1, 0, 0,
+                    DrawOffsetSource.Packet) with { IndirectArgumentsAddress = arguments };
+                presenter.Run(() => executor.DrawIndexed(1, banks, draw));
+                if (taskLaunched) RecordOnAWorker(presenter, provider, worker => worker.DrawIndexed(2, banks, draw));
             }
             else if (indexGroups)
             {
@@ -196,7 +204,9 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Write(arguments, [3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
             }
 
-            presenter.Run(() => executor.DrawAuto(1, banks, Draw() with { IndirectArgumentsAddress = arguments }));
+            var draw = Draw() with { IndirectArgumentsAddress = arguments };
+            presenter.Run(() => executor.DrawAuto(1, banks, draw));
+            if (gpuArguments) RecordOnAWorker(presenter, provider, worker => worker.DrawAuto(2, banks, draw));
         }
         else
         {
@@ -212,17 +222,49 @@ public sealed unsafe partial class RenderHostDeviceTests
             if (culled) Assert.NotEqual(Red, BitConverter.ToUInt32(pixels, index * 4));
             else Assert.Equal(Red, BitConverter.ToUInt32(pixels, index * 4));
         });
+        // The draw, and the eight that a worker repeats.
+        var draws = indirect && (taskLaunched && indexed || gpuArguments) ? 9u : 1u;
+        Assert.Equal(culled ? 0 : draws * Size * Size, CountedSamples(presenter));
         harness.Shutdown();
     }
 
+    // Repeats a draw whose target and pipeline exist: a worker records it, so none is left to the render thread.
+    private static void RecordOnAWorker(PresenterUnderTest presenter, IShaderPipelineProvider provider, Action<RenderExecutor> issue) =>
+        presenter.Run(() =>
+        {
+            var host = (ICommandStreamHost)presenter.Instance;
+            presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+            var sink = new SliceDrawSink();
+            var executor = new RenderExecutor(presenter.RenderHost, provider, sink);
+            var work = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", System.Reflection.BindingFlags.NonPublic)!;
+            var inline = 0;
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: _ => inline++);
+            cutter.BindToPresenter();
+            for (var index = 0; index < 8; index++)
+            {
+                issue(executor);
+                cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(work, sink.Draw)!);
+            }
+
+            cutter.AsProducer(host.FlushSlice);
+            Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+            cutter.Run();
+            presenter.Harness.Scheduler.Finish();
+            presenter.SetField("_commandThread", null!);
+            Assert.Equal(0, inline);
+        });
+
     private sealed class MeshFrameProgramProvider(IShaderPipelineHost host, uint waveSize, bool taskLaunched = false, bool culled = false,
-        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false) : IShaderPipelineProvider
+        bool degenerateCulling = false, uint? coveringInstance = null, bool indexed = false, bool indexGroups = false, GraphicsPrograms? programs = null) : IShaderPipelineProvider
     {
+        private GraphicsPrograms? _programs = programs;
+
         public bool MeshShadersSupported => true;
 
         public GraphicsPrograms GetMeshGraphicsPrograms(RegisterBanks banks, UserConfigRegisters userConfig,
             ReadOnlySpan<ColorComponentMap> targetExportMapping, bool pixelActive, bool depthBound)
         {
+            if (_programs is not null) return _programs;
             var groupPrimitives = coveringInstance is null ? 1u : 2u;
             var instructions = new List<Gen5ShaderInstruction>();
             void Add(Gen5ShaderInstruction instruction) => instructions.Add(instruction with { Pc = (uint)instructions.Count * 8 });
@@ -289,7 +331,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 Stage = ShaderStageKind.Mesh, Hash = 1, Resources = resources, Bindings = layout,
                 MeshTask = taskLaunched ? new MeshTaskLaunchInfo(groupPrimitives, false, PackInstances: true, Indexed: indexed) : null,
             };
-            return new GraphicsPrograms
+            return _programs = new GraphicsPrograms
             {
                 Vertex = meshProgram, Pixel = pixelProgram,
                 VertexInput = new VertexInputInfo { Stage = new ShaderStageResources(meshInfo, new() { UserData = [] }) },
@@ -314,7 +356,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         }
 
         public GraphicsPrograms GetGraphicsPrograms(RegisterBanks banks, ReadOnlySpan<ColorComponentMap> targetExportMapping,
-            bool pixelActive, bool depthBound) => throw new InvalidOperationException("The test requires mesh programs.");
+            bool pixelActive, bool depthBound) => _programs is { MeshInput: null } vertex ? vertex : throw new InvalidOperationException("The test requires mesh programs.");
 
         public PipelineHandle CreateGraphicsPipeline(ReadOnlySpan<ColorTargetState> colors, in DepthAttachmentState depth,
             VertexInputInfo vertexInput, PixelInputInfo? pixelInput, ContextRegisters context, in RenderingState rendering,

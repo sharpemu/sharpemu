@@ -23,7 +23,7 @@ public sealed partial class GpuCommandInterpreter
     private bool WaitForPublication()
     {
         if (!_host.HasPendingPublications(QueueId)) return false;
-        Suspend();
+        SuspendForHost();
         return true;
     }
 
@@ -32,13 +32,9 @@ public sealed partial class GpuCommandInterpreter
 
     internal ulong AdmissionOrdinal { get; set; }
 
-    // A release lands after this many checks at the same packet even if older work still looks runnable: work that keeps
-    // being unblocked by other completions must not hold a release for ever.
-    private const int MaxReleaseYields = 256;
-
     private PacketCursorStack? _yieldedExecution;
     private ulong _yieldedPacket;
-    private int _yieldChecks;
+    private ulong _yieldedBefore;
     private bool _suspendedForYield;
 
     // Whether the last slice suspended at a release waiting for older work, taken by the command stream queue.
@@ -49,10 +45,11 @@ public sealed partial class GpuCommandInterpreter
         return yielded;
     }
 
-    // The GPU runs every queue at once, so by the time a release lands, the compute work submitted before it has run as far
-    // as its own waits let it, and the CPU may reuse that work's memory as soon as it sees the label. The command stream
-    // runs one queue at a time and can reach the release first. A release the CPU can observe therefore lets the older
-    // submissions of the compute queues run first, without soft waits, and lands once none of them can.
+    // The GPU runs every queue at once, so by the time a release or a flip lands, the compute work handed in before the stream
+    // reached it has run as far as its own waits let it, and the CPU may reuse that work's memory as soon as it sees the label.
+    // The command stream runs one queue at a time and can reach the release first. A release the CPU can observe therefore lets
+    // that work run first, without soft waits, and lands once none of it can. A release of a compute queue waits for what was
+    // admitted before its own submission only, so that no two of them wait for each other.
     private bool YieldsToOlderWork()
     {
         if (Queues is not { } queues || _execution is not { } execution)
@@ -61,17 +58,16 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var again = ReferenceEquals(_yieldedExecution, execution) && _yieldedPacket == _packetAddress;
-        _yieldChecks = again ? _yieldChecks + 1 : 0;
-        if (_yieldChecks >= MaxReleaseYields || !queues.YieldToOlderWork(QueueId, AdmissionOrdinal, runnableOnly: again))
+        if (!again) _yieldedBefore = IsComputeQueue ? AdmissionOrdinal : queues.NextAdmissionOrdinal;
+        if (!queues.YieldToOlderWork(QueueId, _yieldedBefore, again, out var blocked))
         {
             _yieldedExecution = null;
-            _yieldChecks = 0;
             return false;
         }
 
         _yieldedExecution = execution;
         _yieldedPacket = _packetAddress;
-        _suspendedForYield = true;
+        _suspendedForYield = !blocked;
         Suspend();
         return true;
     }
@@ -305,6 +301,7 @@ public sealed partial class GpuCommandInterpreter
     private void PublishLabel(in EndOfPipeWrite write, bool is64Bit)
     {
         var completion = write with { WaitForGpu = CompletionLabelsRequireGpu };
+        Queues?.NoteStreamStore(write.Destination, write.Value, is64Bit);
         if (_host.TryDeferEndOfPipe(QueueId, in completion))
         {
             _lastWriteLength = 0;
@@ -612,7 +609,7 @@ public sealed partial class GpuCommandInterpreter
     {
         if (_host.HasFlipSlot())
         {
-            return true;
+            return !YieldsToOlderWork();
         }
 
         Suspend();
@@ -704,6 +701,7 @@ public sealed partial class GpuCommandInterpreter
             return;
         }
 
+        _host.NoteGuestOrderPoint(GuestClock.Step());
         _host.NoteGuestSync();
     }
 }

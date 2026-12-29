@@ -29,6 +29,28 @@ public sealed partial class ShaderResourcePlan
         Hash = hash;
     }
 
+    private static (uint Wait, uint Test, uint Done)? FindPixelOrder(IReadOnlyList<Gen5ShaderInstruction> code)
+    {
+        static bool TestsExitingWave(Gen5ShaderInstruction add, Gen5ShaderInstruction compare) =>
+            add.Opcode == "SAddI32" && add.Sources.Any(s => s.Kind == Gen5OperandKind.EncodedConstant && s.Value == 239) &&
+            compare.Opcode == "SCmpGeU32" && compare.Sources[1] == add.Destinations[0];
+
+        // POPS_PACKER, initial test of POPS_EXITING_WAVE_ID, then sleep and retry until the collision clears.
+        for (var i = 0; i + 8 < code.Count; i++)
+        {
+            if (code[i].Opcode != "SSetregB32" || code[i].Sources is not [_, var hwreg] || (hwreg.Value & 63) != 25 ||
+                !TestsExitingWave(code[i + 1], code[i + 2]) ||
+                code[i + 3].Opcode != "SCbranchScc0" || !Ir.Gen5IrBranchResolver.Instance.TryGetBranchTarget(code[i + 3], out var exit) || exit != code[i + 8].Pc ||
+                code[i + 4].Opcode != "SSleep" || !TestsExitingWave(code[i + 5], code[i + 6]) ||
+                code[i + 7].Opcode != "SCbranchScc1" || !Ir.Gen5IrBranchResolver.Instance.TryGetBranchTarget(code[i + 7], out var loop) || loop != code[i + 4].Pc)
+                continue;
+
+            for (var j = i + 8; j < code.Count; j++)
+                if (code[j].Opcode == "SSendmsg" && code[j].Words is [var message] && (message & 15) == 7) return (code[i].Pc, code[i + 2].Pc, code[j].Pc);
+        }
+        return null;
+    }
+
     public ScalarValueGraph Graph { get; }
     public BufferDescriptorNormalizer? NormalizeBufferDescriptor { get; private init; }
     public ImageDescriptorNormalizer? NormalizeImageDescriptor { get; private init; }
@@ -108,15 +130,19 @@ public sealed partial class ShaderResourcePlan
     internal object?[]? SpecializationMemos;
     internal int NextSpecializationMemo;
 
-    internal CompiledResourceEvaluator? CompiledEvaluator
+    // Only whole evaluations count toward compilation. Single values can reuse a compiled plan.
+    internal const int CompileAfterRequests = 64;
+    private int _compileRequests;
+
+    private bool RequestCompiled()
     {
-        get
-        {
-            if (Volatile.Read(ref _compiledEvaluatorState) == 2) return _compiledEvaluator;
-            if (Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
-            return null;
-        }
+        if (Volatile.Read(ref _compiledEvaluatorState) == 2) return true;
+        if (Interlocked.Increment(ref _compileRequests) >= CompileAfterRequests &&
+            Interlocked.CompareExchange(ref _compiledEvaluatorState, 1, 0) == 0) CompiledResourceEvaluator.Enqueue(this);
+        return false;
     }
+
+    internal CompiledResourceEvaluator? CompiledEvaluator => Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledEvaluator : null;
 
     internal CompiledResourceEvaluator? CompileEvaluatorNow()
     {
@@ -167,37 +193,23 @@ public sealed partial class ShaderResourcePlan
         }
     }
 
-    internal CompiledResourceTransaction? CompiledTransaction
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledTransaction : null;
-        }
-    }
+    internal CompiledResourceTransaction? CompiledTransaction => RequestCompiled() ? _compiledTransaction : null;
 
-    internal CompiledResourceTransaction? CompiledTableTransaction
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledTableTransaction : null;
-        }
-    }
+    internal CompiledResourceTransaction? CompiledTableTransaction => RequestCompiled() ? _compiledTableTransaction : null;
 
     // The compiled form of a branch plan's selected sources (CompiledBranchTransaction); null for other plans and
     // until the SRT compiler has built it.
-    internal CompiledBranchTransaction? CompiledBranches
-    {
-        get
-        {
-            _ = CompiledEvaluator;
-            return Volatile.Read(ref _compiledEvaluatorState) == 2 ? _compiledBranches : null;
-        }
-    }
+    internal CompiledBranchTransaction? CompiledBranches => RequestCompiled() ? _compiledBranches : null;
 
     // The handles each memory access reads, after flattened reads were replaced.
     public MemoryAccessBinding?[] Accesses { get; private set; } = [];
+
+    // A finished plan evaluates only address windows and the function buffers of a linked program from their accesses.
+    internal void ReleaseAccesses()
+    {
+        Graph.Accesses = null!;
+        if (!DeviceAddressReadsWindowed && Graph.Program.FunctionBufferAccesses.Count == 0) Accesses = null!;
+    }
 
     // The image accesses whose image or sampler is a bindless heap record, and the heap V#s they read.
     public IReadOnlyList<HeapRecordAccess> HeapRecords { get; private set; } = [];
@@ -261,6 +273,8 @@ public sealed partial class ShaderResourcePlan
         bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
         bool? runtimeBufferFormats = null)
     {
+        var finished = program;
+        program = program.Held();
         // Mesh system inputs are not uniform user data, even when a GS pointer occupies s0:s1.
         var graph = ScalarGraphDiskCache.Build(program, userDataBase, userDataCount, fixedFunctionVertexLoads, waveSize,
             excludedUserDataRegisters: stage == ShaderStage.Mesh ? 0xFCUL : 0, dynamicUserData: dynamicUserData);
@@ -270,7 +284,9 @@ public sealed partial class ShaderResourcePlan
             NormalizeImageDescriptor = normalizeImageDescriptor,
             ImageNormalizationVersion = imageNormalizationVersion,
         };
-        plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? DeviceRecordCountPlan.Create(graph, stage) : null;
+        var recordCounts = DeviceRecordCountPlan.Create(graph, stage);
+        plan.HasRecordCounts = recordCounts is not null;
+        plan.DeviceRecordCounts = (deviceRecordCounts ?? DeviceRecordCountPlan.Enabled) ? recordCounts : null;
         var reads = ResourceTableReadPlanner.Plan(graph, stage, hash, scalarDataOnDevice ?? ScalarDataReadPolicy.Enabled, plan.DeviceRecordCounts);
         var memo = new Dictionary<ScalarValue, ScalarValue>();
         ScalarValue Rewrite(ScalarValue value) => graph.Substitute(value, reads.Replacements, memo);
@@ -306,6 +322,29 @@ public sealed partial class ShaderResourcePlan
         plan.CallRecordArguments = graph.CallRecordArguments.ToDictionary(
             static entry => entry.Key, entry => (Rewrite(entry.Value.Low), Rewrite(entry.Value.High)));
 
+        if (stage == ShaderStage.Pixel && FindPixelOrder(program.Instructions) is { } order)
+        {
+            plan.Memory.PixelOrder = order;
+            // A texture fetch can return stale data across a pixel interlock. Read through the matching storage view.
+            for (var i = 0; i < plan.Memory.Count; i++)
+            {
+                var load = plan.Memory[i];
+                if (load.Opcode != "ImageLoad" || load.Pc < order.Wait || load.Pc >= order.Done || plan.Accesses[i]?.Handle is not { } handle)
+                    continue;
+                for (var j = 0; j < plan.Memory.Count; j++)
+                {
+                    var store = plan.Memory[j];
+                    if (store.Opcode == "ImageStore" && store.Pc >= order.Wait && store.Pc < order.Done &&
+                        store.ImageDimension == load.ImageDimension && store.ImageR128 == load.ImageR128 &&
+                        plan.Accesses[j]?.Handle is { } other && graph.Equivalent(handle, other))
+                    {
+                        load.ImageClass = ImageResourceClass.Storage;
+                        break;
+                    }
+                }
+            }
+        }
+
         // Diagnostics observe rewritten values before descriptor validation.
         beforeResourceTracking?.Invoke(plan);
         var tracked = ResourceTracker.Track(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords);
@@ -323,12 +362,9 @@ public sealed partial class ShaderResourcePlan
             .Distinct()
             .ToList();
         plan.Info.HeapViewCount = (uint)plan.HeapRecordSources.Count;
-        if (program.Instructions.Any(instruction => instruction.Control is ShaderCallFaultControl))
-        {
-            // A shader call reaches code the program does not show, so it may store anywhere.
-            plan.Info.UsesDeviceAddresses = true;
-            plan.Info.WritesDeviceAddresses = true;
-        }
+        // A call of a function that the program does not hold runs none of it and leaves a record in the fault buffer.
+        plan.Info.IsLinked = program.Instructions.Any(instruction => instruction.Control is ShaderCallFaultControl);
+        plan.Info.UsesDeviceAddresses |= plan.Info.IsLinked;
         // A program with shader calls, or a program with many device-address dwords (CompactMemoryAccessPolicy),
         // reads device addresses without branches; an access it does not make reads the host's fallback address.
         if (plan.Info.UsesDeviceAddresses &&
@@ -430,11 +466,19 @@ public sealed partial class ShaderResourcePlan
         plan.StableImageBindings = stableImageLimits.Fits(plan);
         plan.ImageLimits = stableImageLimits;
         plan.FixedDenseStorageTables = stableImageLimits.FitsDenseStorageTables(plan);
+        plan.UserDataLoads = [.. graph.Values.Where(static value =>
+            value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
+            value.Operands is [{ Operands: [{ Kind: ScalarValueKind.UserData }, _, ..] }, _, ..])];
+        graph.ReleasePlanningTables(finished);
         return plan;
     }
 
+    // Every scalar load of the program through a pointer whose low dword is user data, whether the plan reads it or not.
+    internal IReadOnlyList<ScalarValue> UserDataLoads { get; private set; } = [];
+
     public const int WrittenRangeDwordCount = 3;
     public DeviceRecordCountPlan? DeviceRecordCounts { get; private set; }
+    public bool HasRecordCounts { get; private set; }
 
     // Planned after tracking; optional, and never a reason for the plan to fail.
     public IReadOnlyList<DeviceAddressRangePlan> DeviceAddressRanges { get; private set; } = [];

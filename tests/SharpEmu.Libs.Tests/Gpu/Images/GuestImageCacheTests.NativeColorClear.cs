@@ -5,6 +5,7 @@ using SharpEmu.HLE.GpuMemory;
 using System.Collections;
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -54,6 +55,33 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void DccClearSetsAnIntegerStorageImageToItsLargestValueAtEveryUse()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        var request = AsStorage(LinearRequest(address, 4, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        request.Description.Metadata.Kind = MetadataKind.Dcc;
+        request.Description.Metadata.Range = new GuestSpan(metadata, 4096);
+        request.Description.Metadata.NativeColorClear = true;
+        request.Description.Metadata.ColorAlphaOnLeastSignificantBits = true;
+        var id = harness.Find(ref request);
+
+        // A draw that keeps its images does not look them up again: the clear of a later fill must reach the image without that.
+        foreach (var (key, value) in new[] { (0x80808080u, uint.MaxValue), (0u, 0u), (0x80808080u, uint.MaxValue) })
+        {
+            harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, 4096, key));
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, request));
+            Assert.Equal(value, BitConverter.ToUInt32(harness.ReadImageBytes(harness.Image(id))));
+            Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
+        }
+
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void PackedColorDccClearWritesGuestOrderToTheTitleImage()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -78,6 +106,123 @@ public sealed partial class GuestImageCacheTests
         var aliasId = harness.Find(ref alias);
         Assert.True((harness.Image(aliasId).Backing.Usage & ImageUsageFlags.ColorAttachmentBit) != 0);
         Assert.Equal(expected, harness.ReadImageBytes(harness.Image(aliasId)));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A clear to the color of the clear registers (CMASK 0, DCC key 0x20) leaves the registers' bits in every pixel of the target.
+    [Fact]
+    public void RegisterColorClearWritesTheBitsOfTheClearWords()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint size = 64, clearWord0 = 0x3C003801, clearWord1 = 0x3A003900;
+        (ChannelLayout Layout, ChannelType[] Types)[] targets =
+        [
+            (ChannelLayout.Bits8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits8_8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits8_8_8_8, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Srgb]),
+            (ChannelLayout.Bits16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits16_16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits16_16_16_16, [ChannelType.UNorm, ChannelType.SNorm, ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32_32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits32_32_32_32, [ChannelType.UInt, ChannelType.SInt, ChannelType.Float]),
+            (ChannelLayout.Bits11_11_10, [ChannelType.Float]),
+            (ChannelLayout.Bits10_10_10_2, [ChannelType.UNorm, ChannelType.UInt]),
+            (ChannelLayout.Bits5_6_5, [ChannelType.UNorm]),
+            (ChannelLayout.Bits5_5_5_1, [ChannelType.UNorm]),
+        ];
+        foreach (var (layout, types) in targets)
+        {
+            foreach (var type in types)
+            {
+                foreach (var dcc in new[] { false, true })
+                {
+                    var address = harness.MapBacked(0x20000, ReadWrite);
+                    var metadata = address + 0x10000;
+                    var words = RegisterWords.Color(address, size, size, GuestTileMode.RenderTarget, layout: layout, type: type) with
+                    {
+                        CmaskAddress = metadata, DccAddress = dcc ? metadata : 0, ClearWord0 = clearWord0, ClearWord1 = clearWord1,
+                    };
+                    words = words with { Info = words.Info | (dcc ? 1u << 28 : 1u << 13) };
+                    var request = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request;
+                    harness.Write(address, Enumerable.Repeat((byte)0x55, 0x10000).ToArray());
+                    harness.Write(metadata, Enumerable.Repeat(dcc ? (byte)0x20 : (byte)0, 0x10000).ToArray());
+                    var identifier = harness.Find(ref request);
+                    harness.Worker.Run(() =>
+                    {
+                        harness.Images.ApplyNativeColorClear(identifier, request);
+                        harness.Images.AcquireColorTargetView(identifier, request);
+                    });
+                    var pixels = harness.ReadImageBytes(harness.Image(identifier));
+                    byte[] pixel = request.Description.BytesPerBlock == 16
+                        ? Bytes(clearWord0, clearWord0, clearWord0, clearWord1)
+                        : Bytes(clearWord0, clearWord1).Take((int)request.Description.BytesPerBlock).ToArray();
+                    Assert.True(pixel.AsSpan().SequenceEqual(pixels.AsSpan(0, pixel.Length)) &&
+                        pixels.AsSpan(pixel.Length, (int)(size * size - 1) * pixel.Length).SequenceEqual(pixels.AsSpan(0, (int)(size * size - 1) * pixel.Length)),
+                        $"{layout} {type} dcc={dcc}: {Convert.ToHexString(pixels, 0, pixel.Length)}, expected {Convert.ToHexString(pixel)}");
+                }
+            }
+        }
+
+        harness.Shutdown();
+    }
+
+    // A clear whose keys were filled in front of a later write of the layer was due before that write: its keys are used up, and what was written stays. The
+    // layer beside it, with the same keys and no later write, is cleared, and so are both by keys filled behind the write. A storage view of one layer writes
+    // that layer alone.
+    [Theory]
+    [InlineData(true, -1)]
+    [InlineData(false, -1)]
+    [InlineData(true, 1)]
+    [InlineData(true, 0)]
+    [InlineData(false, 1)]
+    public void AnIntegerFastClearErasesNoLaterWriteOfTheLayer(bool writtenLater, int storageLayer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint size = 64, layerBytes = 0x10000, clearWord = 7, written = 0x55555555;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var metadata = address + 0x20000;
+        var words = RegisterWords.Color(address, size, size, GuestTileMode.RenderTarget, sliceMax: 1, layout: ChannelLayout.Bits32, type: ChannelType.UInt) with
+        {
+            DccAddress = metadata, ClearWord0 = clearWord,
+        };
+        var request = ImageRequestBuilders.ColorTarget(words with { Info = words.Info | (1u << 28) }, 0xF, 0, false)!.Value.Request;
+        Assert.True(request.Description.Metadata.NativeColorClear);
+        harness.Write(address, Enumerable.Repeat((byte)0x55, 2 * (int)layerBytes).ToArray());
+        harness.Write(metadata, Enumerable.Repeat((byte)0xFF, 0x2000).ToArray());
+        var identifier = harness.Acquire(ref request);
+        var layer = storageLayer == 0 ? 0u : 1;
+        var storage = AsStorage(request);
+        storage.Description.Metadata = default;
+        storage.View = storage.View with { BaseLayer = layer, LayerCount = 1 };
+        void WriteOne() => harness.Worker.Run(() =>
+        {
+            if (storageLayer >= 0) _ = harness.Images.AcquireTextureView(identifier, storage);
+            else harness.Image(identifier).MarkGpuModified(packedAttachment: false, firstLayer: layer, layerCount: 1);
+        });
+        void Clear(ImageRequest request) => harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, request));
+        uint[] Layers() => [.. System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(harness.Image(identifier))).ToArray().Chunk((int)(size * size)).Select(layer => Assert.Single(layer.Distinct()))];
+
+        if (!writtenLater) WriteOne();
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, 0x2000, 0x20202020));
+        if (writtenLater) WriteOne();
+        Clear(request);
+        Assert.Equal([writtenLater && layer == 0 ? written : clearWord, writtenLater && layer == 1 ? written : clearWord], Layers());
+        Assert.All(harness.ReadBacking(metadata, 0x2000), key => Assert.Equal(0xFF, key));
+
+        // The fill is used up: keys that the card itself stores later count on their own.
+        WriteOne();
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(metadata, 0x2000, isWritten: true);
+            buffer.Fill(offset, 0x2000, 0u);
+            harness.Images.SynchronizeColorMetadata(request);
+        });
+        Clear(request);
+        Assert.Equal([0, 0], Layers());
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
@@ -126,16 +271,23 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
-    // A uniform 0x10 slice on a surface the expansion cannot prove right (here: linear) keeps its keys and its image.
-    [Fact]
-    public void NativeColorClear_DccBlockFirstElementKeyIsRefusedOnALinearSurface()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeColorClear_ExpandsDccBlocksDirectlyOnlyOnTiledSurfaces(bool tiled)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataAddress = address + 0x10000;
-        var target = AsColorTarget(LinearRequest(address, 8, Format.R16G16B16A16Sfloat,
-            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        var target = AsColorTarget(tiled
+            ? ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm,
+                128, 128, tile: GuestTileMode.Standard64KB), StreamedShape).Request
+            : LinearRequest(address, 8, Format.R16G16B16A16Sfloat, GuestPixelFormat.Bits16_16_16_16Float,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 8, 1));
+        var data = new byte[65536];
+        for (var i = 0; i < data.Length; i += 256) data.AsSpan(i, 4).Fill(0x37);
+        if (tiled) harness.Write(address, data);
         target.Description.Metadata.Kind = MetadataKind.Dcc;
         target.Description.Metadata.Range = new GuestSpan(metadataAddress, 4096);
         target.Description.Metadata.NativeColorClear = true;
@@ -143,9 +295,10 @@ public sealed partial class GuestImageCacheTests
         var identifier = harness.Find(ref target);
 
         harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));
-        Assert.Equal(0x10101010u, harness.ReadUInt32(metadataAddress));
-        Assert.Equal(new byte[8], harness.ReadImageBytes(harness.Image(identifier)));
+        Assert.Equal(tiled ? uint.MaxValue : 0x10101010u, harness.ReadUInt32(metadataAddress));
+        Assert.Equal(tiled ? Enumerable.Repeat((byte)0x37, data.Length).ToArray() : new byte[8], harness.ReadImageBytes(harness.Image(identifier)));
         Assert.True(harness.Images.NativeColorClearSettled(identifier, target));
+        Assert.Equal(0UL, harness.Worker.Run(() => harness.Images.TilerForTest.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
@@ -239,6 +392,7 @@ public sealed partial class GuestImageCacheTests
         Set("_worker", true);
         Set("_imageCache", harness.Images);
         Set("_bufferCache", harness.Cache);
+        Set("_buffers", BufferSnapshot.Empty);
         Set("_failedSliceLookups", new List<(ulong, long)>());
         Set("_segment", segment);
         var find = hostType.GetMethod("FindImage", PresenterUnderTest.InstanceMembers)!;
@@ -247,8 +401,16 @@ public sealed partial class GuestImageCacheTests
         Assert.Single((IEnumerable)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!);
         harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, 4096).ToArray());
         Assert.Equal(NativeColorClearPrediction.ClearCode, harness.Images.PredictNativeColorClear(image, target));
+        // A segment looks at the keys once.
+        Assert.Equal(image, find.Invoke(host, [target, false]));
+        Assert.Single((IEnumerable)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!);
+        Set("_segment", Activator.CreateInstance(segmentType)!);
         var error = Assert.Throws<TargetInvocationException>(() => find.Invoke(host, [target, false]));
         Assert.IsType<SerialRequiredException>(error.InnerException);
+        // The join asks nothing for the uses of an item that the worker gave up.
+        ((IList)requests.GetType().GetField("Images")!.GetValue(requests)!).Add(new ImageSliceUse(image, harness.Image(image), target));
+        hostType.GetMethod("DropRequests", PresenterUnderTest.InstanceMembers)!.Invoke(host, [requests]);
+        Assert.Equal(1, requests.GetType().GetField("LeftImages")!.GetValue(requests));
         harness.Shutdown();
     }
 
@@ -417,6 +579,131 @@ public sealed partial class GuestImageCacheTests
         var written = harness.ReadImageBytes(image);
         harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, request));
         Assert.Equal(written, harness.ReadImageBytes(image));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // Slices in a row with one clear code take one key fill and one clear. Every byte ends as it does when each slice is bound and
+    // cleared alone, also where the keys lie in the memory of another image that the GPU wrote, and in a format most devices
+    // clear through a proxy.
+    [Theory]
+    [InlineData(GuestImageType.Color2D, false, false)]
+    [InlineData(GuestImageType.Color2D, true, false)]
+    [InlineData(GuestImageType.Color3D, false, false)]
+    [InlineData(GuestImageType.Color3D, true, false)]
+    [InlineData(GuestImageType.Color2D, false, true)]
+    [InlineData(GuestImageType.Color3D, false, true)]
+    public unsafe void SlicesInARowWithOneClearCodeClearAtOnceWithTheBytesOfOneClearEach(GuestImageType type, bool keysUnderAnotherImage, bool packed)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        const uint slices = 16, mixed = 5, sliceBytes = 0x1000;
+        var texelBytes = packed ? 2u : 4u;
+        var opaque = packed ? 0xF000F000u : 0xFF000000u;
+        const ulong keyBytes = 0x2000, otherSize = 32 * RowsBlockBytes;
+        var expected = Run(together: false);
+        var actual = Run(together: true);
+        Assert.Equal([(0UL, 5 * keyBytes), (6 * keyBytes, 2 * keyBytes), (8 * keyBytes, 8 * keyBytes)], actual.KeyFills);
+        Assert.Equal(expected.Pixels, actual.Pixels);
+        Assert.Equal(expected.Keys, actual.Keys);
+        Assert.Equal(expected.Other, actual.Other);
+        for (uint slice = 0; slice < slices; slice++)
+        {
+            Assert.Equal(slice == mixed ? 0x55555555u : slice < 8 ? opaque : 0u, BitConverter.ToUInt32(actual.Pixels, (int)(slice * sliceBytes)));
+            Assert.Equal(slice == mixed ? 0x40404040u : uint.MaxValue, BitConverter.ToUInt32(actual.Keys, (int)(slice * keyBytes)));
+        }
+
+        // The keys replaced only their own bytes of the other image.
+        Assert.Equal((int)((otherSize - (keysUnderAnotherImage ? slices * keyBytes : 0)) / 4),
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(actual.Other).ToArray().Count(texel => texel == 0x77777777u));
+        _vulkan.AssertNoValidationMessages();
+
+        (byte[] Pixels, byte[] Keys, byte[] Other, List<(ulong Offset, ulong Size)> KeyFills) Run(bool together)
+        {
+            using var harness = new CacheHarness(_vulkan);
+            var address = harness.MapBacked(otherSize + 4 * RowsBlockBytes, ReadWrite);
+            var other = address + 4 * RowsBlockBytes;
+            var keys = keysUnderAnotherImage ? other + 2 * RowsBlockBytes + 0x1000 : address + 2 * RowsBlockBytes;
+            harness.Write(address, Enumerable.Repeat((byte)0x55, (int)(slices * sliceBytes)).ToArray());
+            var written = LinearRequest(other, otherSize, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(128, 4096, 1), 1, 4, 1);
+            written.Description.TileMode = GuestTileMode.RenderTarget;
+            var otherIdentifier = harness.Acquire(ref written);
+            harness.Worker.Run(() =>
+            {
+                var image = harness.Image(otherIdentifier);
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                image.Transition(AccessFlags.TransferWriteBit, null, command);
+                var color = new ClearColorValue { Uint32_0 = 0x77777777 };
+                var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                _vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &color, 1, &range);
+                harness.Images.MarkGpuWritten(otherIdentifier);
+
+                harness.Cache.FillDccMetadata(keys, 8 * keyBytes, 0x40404040);
+                harness.Cache.FillDccMetadata(keys + mixed * keyBytes + keyBytes / 2, keyBytes / 2, uint.MaxValue);
+                harness.Cache.FillDccMetadata(keys + 8 * keyBytes, 8 * keyBytes, 0);
+            });
+
+            var volume = type == GuestImageType.Color3D;
+            var request = AsColorTarget(LinearRequest(address, slices * sliceBytes, packed ? Format.R4G4B4A4UnormPack16 : Format.R8G8B8A8Unorm,
+                packed ? GuestPixelFormat.Bits4_4_4_4UNorm : GuestPixelFormat.Bits8_8_8_8UNorm,
+                type, new Extent3D(256 / texelBytes, 16, volume ? slices : 1), volume ? 1 : slices, texelBytes, 1));
+            request.Description.Metadata.Kind = MetadataKind.Dcc;
+            request.Description.Metadata.Range = new GuestSpan(keys, slices * keyBytes);
+            request.Description.Metadata.NativeColorClear = true;
+            var fills = new List<(ulong, ulong)>();
+            var identifier = ResourceSlotIdentifier.Invalid;
+            for (uint slice = 0; slice < (together ? 1 : slices); slice++)
+            {
+                var bound = request;
+                bound.View = request.View with { Type = ImageViewType.Type2DArray, BaseLayer = slice, LayerCount = together ? slices : 1 };
+                bound.Description.Metadata.ColorMetadataBaseLayer = slice;
+                harness.Worker.Run(() => harness.Images.SynchronizeColorMetadata(bound));
+                identifier = harness.Find(ref bound);
+                harness.Cache.CompleteGuestPublications = (start, size, access) =>
+                {
+                    if (access == GuestBufferCache.PublicationAccess.Write && start >= keys && start + size <= keys + slices * keyBytes &&
+                        !fills.Contains((start - keys, size))) fills.Add((start - keys, size));
+                };
+                harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, bound));
+                harness.Cache.CompleteGuestPublications = null;
+            }
+
+            var pixels = harness.ReadImageBytes(harness.Image(identifier));
+            Assert.Equal(otherIdentifier, harness.Acquire(ref written));
+            var texels = harness.ReadImageBytes(harness.Image(otherIdentifier));
+            var held = harness.Read(keys, (int)(slices * keyBytes));
+            harness.Shutdown();
+            return (pixels, held, texels, fills);
+        }
+    }
+
+    // The first key of the next slice ends a run, so the keys of each slice are read through once, behind the fill in front of it.
+    [Fact]
+    public void SlicesWithAlternatingClearCodesAreReadThroughOnce()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        const int slices = 8;
+        ImageClearBacking? backing = null;
+        using var harness = new CacheHarness(_vulkan, backing: memory => backing = new ImageClearBacking(memory));
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var keys = address + 0x10000;
+        for (var slice = 0; slice < slices; slice++)
+            harness.Write(keys + (ulong)slice * 4096, Enumerable.Repeat(slice % 2 == 0 ? (byte)0x40 : (byte)0xC0, 4096).ToArray());
+        var request = AsColorTarget(LinearRequest(address, slices * 256, Format.R16G16B16A16Sfloat,
+            GuestPixelFormat.Bits16_16_16_16Float, GuestImageType.Color2D, new Extent3D(1, 1, 1), slices, 8, 1));
+        request.View = request.View with { Type = ImageViewType.Type2DArray, LayerCount = slices };
+        request.Description.Metadata.Kind = MetadataKind.Dcc;
+        request.Description.Metadata.Range = new GuestSpan(keys, slices * 4096);
+        request.Description.Metadata.NativeColorClear = true;
+        var identifier = harness.Find(ref request);
+        backing!.CountsFrom = keys;
+        var reads = backing.ReadCount;
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, request));
+        // Its first key and its page, the upload in front of its fill, and that key once more at the end of the run in front of it.
+        Assert.Equal(slices * 4 - 1, backing.ReadCount - reads);
+        var pixels = harness.ReadImageBytes(harness.Image(identifier));
+        for (var slice = 0; slice < slices; slice++)
+            Assert.Equal(slice % 2 == 0 ? (ushort)0 : (ushort)0x3c00, BitConverter.ToUInt16(pixels, slice * 8));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }

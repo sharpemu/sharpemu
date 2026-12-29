@@ -6,6 +6,7 @@ namespace SharpEmu.Libs.VideoOut;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -62,8 +63,8 @@ internal static partial class VulkanVideoPresenter
             public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
-            // Runs when the segment around the call joins, with the occlusion queries recorded before the call.
-            public Action<long>? Dump;
+            // Takes its place among the occlusion queries when the segment around the call joins.
+            public PendingGuestPublications.Entry? Dump;
             public ulong Address;
             public byte[]? Data;
             // The store's length; a pooled Data can be longer.
@@ -80,8 +81,10 @@ internal static partial class VulkanVideoPresenter
             public ulong RangeSize;
             public RangeKind Range;
             public long Sequence;
-            // The stream's order points (NoteOrderPoint) when a deferred item was queued.
+            // The item relies on what the guest stored before this time (NoteOrderPoint).
             public long OrderPoint;
+            // The waits and completion releases the guest passed in front of the draw or dispatch.
+            public long GuestSyncs;
             public bool Sync;
             public bool CarryableCall;
             public bool InSlice;
@@ -118,6 +121,8 @@ internal static partial class VulkanVideoPresenter
         internal const int MinimumSliceItems = 8;
         private const int RestInlineItems = 8;
         internal const int RestChunkItems = 32;
+        // The fewest draws of a long batch that are cut off for a slice.
+        private const int MinimumPartDraws = 16;
         internal const ulong SmallTransferBytes = 64;
 
         private readonly Presenter _presenter;
@@ -132,7 +137,7 @@ internal static partial class VulkanVideoPresenter
         private readonly Action<AgcExports.DeferredWork> _runDeferred;
         private readonly Func<SliceResult> _runSlice;
         private readonly Thread _thread;
-        // Counted on the stream thread; the render thread has observed guest memory for the order points up to the second.
+        // Times (GuestClock): of the newest point of the guest the stream passed, and of the render thread's last observation.
         private long _orderPoints;
         private long _observedOrderPoints;
         private readonly object _lock = new();
@@ -144,6 +149,13 @@ internal static partial class VulkanVideoPresenter
         private Item? _landingStore;
         private int _landingThread, _landingWaiters;
         private long _enqueued;
+        private long _dispatchGeneration, _orderedThrough;
+
+        internal void OrderDispatches() => _orderedThrough = _enqueued;
+
+        // The native argument window ends on waits, releases, acquires and parser synchronizations.
+        internal long OrderedThrough => _pendingContext is null && _orderedThrough < _enqueued &&
+            _presenter._translation.IndirectArguments?.Generation == _dispatchGeneration ? _orderedThrough : long.MaxValue;
         private long _executed;
         private long _waitingForSequence = long.MaxValue;
         // What the producer sleeps on: room in the queue, or its synchronous item.
@@ -336,6 +348,7 @@ internal static partial class VulkanVideoPresenter
             item.Graphics = _presenter._translation?.PostingGraphics == true;
             item.Work = work;
             item.OrderPoint = Volatile.Read(ref _orderPoints);
+            item.GuestSyncs = _presenter._translation?.GuestSyncs ?? 0;
             return item;
         }
 
@@ -350,6 +363,17 @@ internal static partial class VulkanVideoPresenter
         {
             Presenter.NotePost(caller);
             Enqueue(new Item { Kind = Kind.Call, Action = action, Label = caller });
+        }
+
+        public void PostHeldWrite(PendingGuestPublications.Entry entry, Action action, [CallerMemberName] string caller = "")
+        {
+            Presenter.NotePost(caller);
+            Enqueue(new Item
+            {
+                Kind = Kind.Write, Address = entry.Address, Length = (int)entry.Size, Action = action, Label = caller,
+                Graphics = _presenter._translation?.PostingGraphics == true,
+                OrderPoint = Volatile.Read(ref _orderPoints),
+            });
         }
 
         // Only the producer touches this slot. A submission that blocks before posting
@@ -372,7 +396,7 @@ internal static partial class VulkanVideoPresenter
         private static readonly bool SliceLabels = Environment.GetEnvironmentVariable("SHARPEMU_SLICE_LABELS") != "0";
 
         // The render thread runs the call when it joins the segment around it, in order with the segment's stores.
-        public void PostInSlice(Action action, Action<long>? dump = null, [CallerMemberName] string caller = "")
+        public void PostInSlice(Action action, PendingGuestPublications.Entry? dump = null, [CallerMemberName] string caller = "")
         {
             Presenter.NotePost(caller);
             Enqueue(new Item
@@ -504,13 +528,13 @@ internal static partial class VulkanVideoPresenter
             return item.Sequence;
         }
 
-        private readonly record struct MetadataWrite(long Sequence, ulong Address, ulong End);
+        internal readonly record struct MetadataWrite(long Sequence, ulong Address, ulong End, uint? Fill);
 
         private const int MetadataWriteCapacity = 256;
         private readonly MetadataWrite[] _metadataWrites = new MetadataWrite[MetadataWriteCapacity];
         private long _metadataWriteCount;
 
-        public void NoteMetadataWrite(long sequence, ulong address, ulong size)
+        public void NoteMetadataWrite(long sequence, ulong address, ulong size, uint? fill = null)
         {
             if (address == 0 || size == 0 || size > ulong.MaxValue - address)
             {
@@ -518,11 +542,12 @@ internal static partial class VulkanVideoPresenter
             }
 
             var count = _metadataWriteCount;
-            _metadataWrites[count & (MetadataWriteCapacity - 1)] = new MetadataWrite(sequence, address, address + size);
+            _metadataWrites[count & (MetadataWriteCapacity - 1)] = new MetadataWrite(sequence, address, address + size, fill);
             Volatile.Write(ref _metadataWriteCount, count + 1);
         }
 
-        public long LatestPendingMetadataWrite(ulong address, ulong size, long after, long before)
+        // Without one its sequence is zero.
+        public MetadataWrite LatestPendingMetadataWrite(ulong address, ulong size, long after, long before)
         {
             var count = Volatile.Read(ref _metadataWriteCount);
             var end = address + Math.Max(size, 1UL);
@@ -532,21 +557,21 @@ internal static partial class VulkanVideoPresenter
                 Volatile.ReadBarrier();
                 if (Volatile.Read(ref _metadataWriteCount) - index >= MetadataWriteCapacity)
                 {
-                    return 0;
+                    return default;
                 }
 
                 if (write.Sequence <= after)
                 {
-                    return 0;
+                    return default;
                 }
 
                 if (write.Sequence < before && write.Address < end && address < write.End)
                 {
-                    return write.Sequence;
+                    return write;
                 }
             }
 
-            return 0;
+            return default;
         }
 
         // Runs every queued item when one of them is a fill or copy into this range.
@@ -712,6 +737,11 @@ internal static partial class VulkanVideoPresenter
             return false;
         }
 
+        // Whether the item has run: a joined segment releases its writes before the executed position moves past them. Asked after the look for newer
+        // writes, because one that was released in between has replaced the known value of an earlier item.
+        public bool HasRun(long sequence) =>
+            Volatile.Read(ref _executed) >= sequence || _presenter._translation?.PendingWrites is { } pending && pending.Released >= sequence;
+
         public bool TryReadShadow(ulong address, Span<byte> destination, out long sequence, out ShadowSource source) =>
             TryReadShadowBefore(address, destination, long.MaxValue, out sequence, out source);
 
@@ -840,6 +870,23 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 ApplyPendingStoresLocked(address, destination, 0, beforeSequence);
+                return true;
+            }
+        }
+
+        // A covering store replaces all older bytes. Later partial stores still apply in stream order.
+        public bool TryReadQueuedStore(ulong address, Span<byte> destination)
+        {
+            var size = (ulong)destination.Length;
+            if (!HasPendingStores(address, size)) return false;
+            lock (_writeLock)
+            {
+                var sequence = 0L;
+                foreach (var write in !_storePages.HasLarge && _storesByPage.TryGetValue(address >> StorePageShift, out var queued) ? queued : _pendingWrites)
+                    if (write.Address <= address && address + size <= write.Address + (ulong)write.Length) sequence = write.Sequence;
+                if (sequence == 0 || HasPendingRangeAfter(address, size, sequence) || (_presenter._translation.PendingWrites is { } pending &&
+                    (pending.HasUnplaced || pending.HasPendingBetween(address, size, sequence, long.MaxValue)))) return false;
+                ApplyPendingStoresLocked(address, destination, 0);
                 return true;
             }
         }
@@ -998,6 +1045,12 @@ internal static partial class VulkanVideoPresenter
 
             // Only the interpreter posts. Publish the initialized slot before testing the render thread's idle flag.
             item.Sequence = _enqueued + 1;
+            if (item.Work is not { IsDispatch: true }) _orderedThrough = item.Sequence;
+            else if (_presenter._translation?.IndirectArguments is { } window && window.Generation != _dispatchGeneration)
+            {
+                OrderDispatches();
+                _dispatchGeneration = window.Generation;
+            }
             _handoff.Add(item);
             Interlocked.Exchange(ref _enqueued, item.Sequence);
             if (_consumerIdle || item.Sync)
@@ -1181,6 +1234,7 @@ internal static partial class VulkanVideoPresenter
                         return FinishBatch(ran);
                     }
 
+                    var unfinished = TakeUnfinishedGroup(_cutting);
                     if (_presenter.SlicesEnabled && _cutting.Deferred >= 2 * RestChunkItems)
                     {
                         SplitTail();
@@ -1192,6 +1246,7 @@ internal static partial class VulkanVideoPresenter
                         Presenter.NoteTail(_producerState);
                     }
 
+                    _cutting = unfinished;
                     continue;
                 }
 
@@ -1214,6 +1269,7 @@ internal static partial class VulkanVideoPresenter
                     CompleteItem(item);
                     NoteItemCost(item, Diagnostics.ItemCostTally.Inline, started);
                     betweenItems();
+                    CutAhead();
                     ran++;
                 }
 
@@ -1227,8 +1283,21 @@ internal static partial class VulkanVideoPresenter
         public bool CutDuringWait()
         {
             var before = _units.Count;
-            FillUnits();
+            CutAhead();
             return _units.Count != before;
+        }
+
+        // The command thread queues items while one runs here: the workers get them at once. The tail goes along when none of them has
+        // a slice in front of this thread, or when the command thread waits for this one, because then nothing joins the tail any more.
+        private void CutAhead()
+        {
+            FillUnits();
+            var waited = _waitingForSync || Volatile.Read(ref _waitingForSequence) != long.MaxValue;
+            if (_cutting is not { Cost: >= MinimumSliceItems } tail || (!waited && _queuedSlices != 0)) return;
+            var unfinished = TakeUnfinishedGroup(tail);
+            if (tail.Deferred >= 2 * RestChunkItems) SplitTail();
+            else CloseSlice();
+            _cutting = unfinished;
         }
 
         // A fill cuts slices up to the look-ahead limit rather than a fixed number of items, so the render workers keep
@@ -1256,17 +1325,33 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 var item = _draining[_drainIndex];
-                _draining[_drainIndex++] = null!;
-                if (slicing && (item.Kind == Kind.Deferred || JoinsSlice(item)))
+                // A worker records a batch without strands while this thread has work in front of it. The command thread may close it until then.
+                var batch = slicing && (_cutting is not null || _unitHead < _units.Count) ? item.Work as Gpu.Direct.DirectBatch : null;
+                // Asked first, because the kind of a closed batch is settled.
+                var open = batch is { Open: true };
+                if (batch is { InSlice: false }) batch = null;
+                if (batch is not null && open) break;
+                if (batch is { HasRecipes: false }) batch = null;
+                // Of a long batch each slice takes what makes it a full one.
+                var room = Math.Max(MinimumPartDraws, SliceItems - (_cutting?.Cost ?? 0));
+                if (batch?.Left >= room + MinimumPartDraws)
+                {
+                    item = PartOf(item, batch, batch.First, batch.First + room);
+                    batch.First += room;
+                    batch = (Gpu.Direct.DirectBatch)item.Work!;
+                }
+                else _draining[_drainIndex++] = null!;
+                if (slicing && (item.Kind == Kind.Deferred || batch is not null || JoinsSlice(item)))
                 {
                     var cutting = _cutting ??= new RenderSlice();
                     cutting.Items.Add(item);
-                    if (item.Kind != Kind.Deferred && ++cutting.Attached < SliceItems)
+                    if (batch is not null) cutting.BatchDraws += batch.Left - 1;
+                    if (item.Work is null && ++cutting.Attached < SliceItems)
                     {
                         continue;
                     }
 
-                    var deferred = cutting.Deferred;
+                    var deferred = cutting.Cost;
                     // Give the first wave to separate workers. Once each lane has a slice, use full
                     // slices again to amortize validation, prologue recording and submission.
                     var target = _partnerSize != 0 ? _partnerSize : slicesAhead < workers ? waveSize : SliceItems;
@@ -1290,10 +1375,12 @@ internal static partial class VulkanVideoPresenter
                             continue;
                         }
 
+                        var unfinished = TakeUnfinishedGroup(cutting);
                         CloseSlice();
+                        _cutting = unfinished;
                         if (split)
                         {
-                            _partnerSize = target - half;
+                            _partnerSize = target - half + (unfinished?.Deferred ?? 0);
                         }
                         slicesAhead++;
                     }
@@ -1303,7 +1390,7 @@ internal static partial class VulkanVideoPresenter
 
                 _partnerSize = 0;
                 var label = item.Label ?? (item.Kind == Kind.Write ? "Write" : "Call");
-                if (_cutting is not null && FlushCutting(slicesAhead, workers, label) is not null)
+                if (_cutting is not null && FlushCutting(slicesAhead, limit, label) is not null)
                 {
                     slicesAhead++;
                     // Decide admission from the pure deferred prefix, exactly as for an ordinary
@@ -1323,11 +1410,35 @@ internal static partial class VulkanVideoPresenter
             // The producer has temporarily run dry. Give an already substantial tail to
             // a free lane while the render thread consumes older units. Keep larger tails
             // eligible for the balanced split in RunBatch.
-            if (slicesAhead < workers && _unitHead < _units.Count &&
-                _cutting?.Deferred is >= RestChunkItems and < 2 * RestChunkItems)
+            if (slicesAhead < workers && _unitHead < _units.Count && _cutting is { Cost: >= RestChunkItems, Deferred: < 2 * RestChunkItems })
             {
+                var unfinished = TakeUnfinishedGroup(_cutting);
                 CloseSlice();
+                _cutting = unfinished;
             }
+        }
+
+        // End a recording at a guest flush without moving a store or leaving a short prefix.
+        private static RenderSlice? TakeUnfinishedGroup(RenderSlice slice)
+        {
+            var items = slice.Items;
+            var distance = Math.Min(MinimumSliceItems, slice.Deferred - MinimumSliceItems);
+            if (distance <= 0) return null;
+            var last = items.FindLastIndex(items.Count - 1, distance + 1, static item => item.Kind == Kind.Write || item.Work is AgcExports.GlobalBarrierWork);
+            if (last < 0 || last == items.Count - 1 || items[last].Work is null) return null;
+
+            var tail = new RenderSlice();
+            for (var i = last + 1; i < items.Count; i++)
+            {
+                tail.Items.Add(items[i]);
+                if (items[i].Work is null) tail.Attached++;
+                if (items[i].Work is Gpu.Direct.DirectBatch batch) tail.BatchDraws += batch.Left - 1;
+            }
+
+            items.RemoveRange(last + 1, tail.Items.Count);
+            slice.Attached -= tail.Attached;
+            slice.BatchDraws -= tail.BatchDraws;
+            return tail;
         }
 
         private bool RefillDraining()
@@ -1347,17 +1458,16 @@ internal static partial class VulkanVideoPresenter
         private static bool JoinsSlice(Item item) =>
             item.InSlice || SliceStores && !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoSliceStores) && item.Kind == Kind.Write && !item.Large && !item.Pooled && item.Length is > 0 and <= MaxSliceStoreBytes;
 
-        private RenderSlice? FlushCutting(int slicesAhead = 0, int workers = 0, string endLabel = "Tail")
+        private RenderSlice? FlushCutting(int slicesAhead = 0, int limit = 0, string endLabel = "Tail")
         {
             var slice = _cutting!;
-            if (slice.Deferred >= MinimumSliceItems)
+            if (slice.Cost >= MinimumSliceItems)
             {
                 return CloseSlice();
             }
 
-            // Each unjoined slice occupies at most one lane. Only start a short one when
-            // there is spare capacity and earlier work to overlap. FIFO keeps older slices first.
-            if (slicesAhead < workers && _unitHead < _units.Count && WorthRecordingShortGroup(slice))
+            // Only start a short one within the look-ahead and with earlier work to overlap. FIFO keeps older slices first.
+            if (slicesAhead < limit && _unitHead < _units.Count && WorthRecordingShortGroup(slice))
             {
                 return CloseSlice();
             }
@@ -1368,7 +1478,6 @@ internal static partial class VulkanVideoPresenter
                 _units.Add(new Unit { Item = item });
             }
 
-            _serialItems.Add(slice.Items.Count);
             if (RenderPhaseProfile.Enabled)
             {
                 Presenter.NoteInlineGroup(_lastCutLabel ?? "Start", endLabel, slice.Items);
@@ -1396,18 +1505,19 @@ internal static partial class VulkanVideoPresenter
             _partnerSize = 0;
             var tail = _cutting!;
             _cutting = null;
-            var chunks = (tail.Items.Count + RestChunkItems - 1) / RestChunkItems;
-            var start = 0;
-            for (var chunk = 0; chunk < chunks; chunk++)
+            QueueChunks(tail.Items, 0, _units.Count, origin: 1);
+        }
+
+        // The smallest balanced chunk has 16 items. Moving either end by four still leaves a full worker group.
+        private static int CutNearFlush(List<Item> items, int target)
+        {
+            var distance = Math.Min(RestInlineItems / 2, items.Count - target - MinimumSliceItems);
+            for (var step = 0; step <= distance; step++)
             {
-                var end = (int)((long)tail.Items.Count * (chunk + 1) / chunks);
-                var part = new RenderSlice { Origin = 1 };
-                part.Items.AddRange(tail.Items.GetRange(start, end - start));
-                _units.Add(new Unit { Slice = part });
-                _queuedSlices++;
-                _presenter.DispatchSlice(part, urgent: true);
-                start = end;
+                if (items[target - step - 1].Work is AgcExports.GlobalBarrierWork) return target - step;
+                if (items[target + step - 1].Work is AgcExports.GlobalBarrierWork) return target + step;
             }
+            return target;
         }
 
         private RenderSlice CloseSlice()
@@ -1418,7 +1528,7 @@ internal static partial class VulkanVideoPresenter
             _units.Add(new Unit { Slice = slice });
             var items = slice.Items;
             var kept = items.Count;
-            while (items[kept - 1].Kind != Kind.Deferred)
+            while (items[kept - 1].Work is null)
             {
                 kept--;
             }
@@ -1465,17 +1575,27 @@ internal static partial class VulkanVideoPresenter
                 return;
             }
 
-            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
-            translation.ReleaseJoined(segment.ReleaseTo);
+            // When a store lands, the writes in front of it have run and those behind it still count as pending: a read that comes now waits for them
+            // instead of laying the store over their bytes.
             if (segment.Attached != 0)
             {
                 var landed = 0;
+                var release = 0L;
                 for (var i = segment.First; i < end; i++)
                 {
-                    if (slice.Items[i].Work is null) RunAttached(slice.Items[i], segment, ref landed);
+                    if (slice.Items[i].Work is { } work)
+                    {
+                        release = Math.Max(release, AgcExports.CommandStreamTranslation.ReleaseSequence(work));
+                        continue;
+                    }
+
+                    translation.ReleaseJoined(release);
+                    RunAttached(slice.Items[i], segment, ref landed);
                 }
             }
 
+            // Pending writes retire monotonically. Publish the last item only after releasing the whole prefix.
+            translation.ReleaseJoined(segment.ReleaseTo);
             var last = slice.Items[end - 1];
             Volatile.Write(ref _executed, last.Sequence);
             var backlog = Interlocked.Add(ref _backlog, segment.Count);
@@ -1556,9 +1676,9 @@ internal static partial class VulkanVideoPresenter
             {
                 if (slice.WatchHead && slice.Origin == 0) NoteHeadWait(false);
                 var stolenInline = slice.Items.Count;
-                if (SplitStolenSlices && _presenter.SlicesEnabled && stolenInline >= RestInlineItems + MinimumSliceItems)
+                if (SplitStolenSlices && _presenter.SlicesEnabled && !slice.Again && stolenInline >= RestInlineItems + MinimumSliceItems)
                 {
-                    stolenInline = RestInlineItems;
+                    stolenInline = CutNearFlush(slice.Items, RestInlineItems);
                     QueueRestChunks(slice, stolenInline);
                 }
 
@@ -1597,9 +1717,9 @@ internal static partial class VulkanVideoPresenter
                         suffixQueued = true;
                     }
 
-                    if (segment.Count != 0)
+                    if (segment is not { Count: 0, Draws: 0 })
                     {
-                        ObserveOrderPoint(slice.Items[end - 1].OrderPoint);
+                        ObserveOrderPoint(slice.Items[segment.Draws != 0 ? end : end - 1].OrderPoint);
                     }
 
                     var timeJoin = watchHead || RenderPhaseProfile.Enabled;
@@ -1615,8 +1735,14 @@ internal static partial class VulkanVideoPresenter
                     if (joined)
                     {
                         FinishJoined(slice, segment, end);
+                        if (segment.Draws != 0) ((Gpu.Direct.DirectBatch)slice.Items[end].Work!).First = segment.Draws;
                         ran += segment.Count;
                         betweenItems();
+                        CutAhead();
+                    }
+                    else if (segment.Count >= RestInlineItems + MinimumSliceItems && _presenter.SlicesEnabled && !slice.Again)
+                    {
+                        ran += RecordAgain(slice, segment.First, end, betweenItems);
                     }
                     else
                     {
@@ -1627,11 +1753,19 @@ internal static partial class VulkanVideoPresenter
                         }
                     }
 
+                    if (!joined && segment is { Draws: not 0, SerialReason: null })
+                    {
+                        // The next segment holds the draws of the batch behind these.
+                        var batch = (Gpu.Direct.DirectBatch)slice.Items[end].Work!;
+                        RunInline(PartOf(slice.Items[end], batch, batch.First, segment.Draws), betweenItems);
+                        batch.First = segment.Draws;
+                    }
+
                     if (segment.SerialReason is not null)
                     {
                         // The worker published its final segment and will never touch the suffix.
                         var suffix = end + 1;
-                        var queueSuffix = segment.StopsRecording && _presenter.SlicesEnabled &&
+                        var queueSuffix = segment.StopsRecording && _presenter.SlicesEnabled && !slice.Again &&
                             slice.Items.Count - suffix >= MinimumSliceItems;
                         if (queueSuffix && slice.RestQueued)
                         {
@@ -1680,9 +1814,9 @@ internal static partial class VulkanVideoPresenter
             }
 
             var inline = slice.Items.Count;
-            if (_presenter.SlicesEnabled && remaining >= RestInlineItems + MinimumSliceItems)
+            if (_presenter.SlicesEnabled && !slice.Again && remaining >= RestInlineItems + MinimumSliceItems)
             {
-                inline = slice.Resume + RestInlineItems;
+                inline = CutNearFlush(slice.Items, slice.Resume + RestInlineItems);
                 QueueRestChunks(slice, inline);
             }
 
@@ -1694,6 +1828,30 @@ internal static partial class VulkanVideoPresenter
 
             return ran;
         }
+
+        // The workers record the items of a refused segment once more, from the state it was refused for, while the first ones run here.
+        private int RecordAgain(RenderSlice slice, int first, int end, Action betweenItems)
+        {
+            var inline = first + RestInlineItems;
+            var parts = new RenderSlice[(end - inline + RestChunkItems - 1) / RestChunkItems];
+            for (var index = 0; index < parts.Length; index++)
+            {
+                var start = inline + (end - inline) * index / parts.Length;
+                parts[index] = new RenderSlice { Origin = 2, Again = true };
+                parts[index].Items.AddRange(CollectionsMarshal.AsSpan(slice.Items)[start..(inline + (end - inline) * (index + 1) / parts.Length)]);
+                _presenter.DispatchSlice(parts[index], urgent: true);
+            }
+
+            for (var position = first; position < inline; position++) RunInline(slice.Items[position], betweenItems);
+            return RestInlineItems + parts.Sum(part => JoinSlice(part, betweenItems));
+        }
+
+        // It completes nothing: the item of the batch does.
+        private static Item PartOf(Item item, Gpu.Direct.DirectBatch batch, int first, int end) => new()
+        {
+            Kind = Kind.Direct, Work = batch.Part(first, end), Sequence = batch.Sequence - 1, Graphics = item.Graphics,
+            OrderPoint = item.OrderPoint, GuestSyncs = item.GuestSyncs,
+        };
 
         private static readonly bool SplitStolenSlices = Environment.GetEnvironmentVariable("SHARPEMU_SPLIT_STOLEN_SLICES") != "0";
 
@@ -1755,45 +1913,35 @@ internal static partial class VulkanVideoPresenter
 
         private void QueueRestChunksAfter(RenderSlice slice, int unit)
         {
-            var trailer = _units[unit].Item;
-            _units[unit].Item = null;
-            var from = slice.Resume;
-            var chunks = (slice.Items.Count - from + RestChunkItems - 1) / RestChunkItems;
-            var start = from;
-            for (var chunk = 0; chunk < chunks; chunk++)
+            if (_units[unit].Item is { } trailer)
             {
-                var end = from + (int)((long)(slice.Items.Count - from) * (chunk + 1) / chunks);
-                var rest = new RenderSlice { Origin = 2 };
-                rest.Items.AddRange(slice.Items.GetRange(start, end - start));
-                _units.Insert(unit + 1 + chunk, new Unit { Slice = rest });
-                _queuedSlices++;
-                _presenter.DispatchSlice(rest, urgent: true);
-                Presenter.NoteRestChunk(rest.Items.Count);
-                start = end;
+                _units[unit].Item = null;
+                _units.Insert(unit + 1, new Unit { Item = trailer });
             }
-
-            if (trailer is not null)
-            {
-                _units.Insert(unit + 1 + chunks, new Unit { Item = trailer });
-            }
-
-            slice.RestQueued = true;
+            QueueRestChunks(slice, slice.Resume, unit + 1);
         }
 
-        private void QueueRestChunks(RenderSlice slice, int inline)
+        private void QueueRestChunks(RenderSlice slice, int first, int? position = null)
         {
             slice.RestQueued = true;
-            var chunks = (slice.Items.Count - inline + RestChunkItems - 1) / RestChunkItems;
-            var start = inline;
+            QueueChunks(slice.Items, first, position ?? _unitHead, origin: 2);
+        }
+
+        private void QueueChunks(List<Item> items, int first, int position, int origin)
+        {
+            var length = items.Count - first;
+            var width = origin == 2 ? 2 * RestChunkItems : RestChunkItems;
+            var chunks = (length + width - 1) / width;
+            var start = first;
             for (var chunk = 0; chunk < chunks; chunk++)
             {
-                var end = inline + (int)((long)(slice.Items.Count - inline) * (chunk + 1) / chunks);
-                var rest = new RenderSlice { Origin = 2 };
-                rest.Items.AddRange(slice.Items.GetRange(start, end - start));
-                _units.Insert(_unitHead + chunk, new Unit { Slice = rest });
+                var end = chunk + 1 == chunks ? items.Count : CutNearFlush(items, first + length * (chunk + 1) / chunks);
+                var part = new RenderSlice { Origin = origin };
+                part.Items.AddRange(CollectionsMarshal.AsSpan(items)[start..end]);
+                _units.Insert(position + chunk, new Unit { Slice = part });
                 _queuedSlices++;
-                _presenter.DispatchSlice(rest, urgent: true);
-                Presenter.NoteRestChunk(rest.Items.Count);
+                _presenter.DispatchSlice(part, urgent: true);
+                if (origin == 2) Presenter.NoteRestChunk(part.Items.Count);
                 start = end;
             }
         }
@@ -1816,6 +1964,8 @@ internal static partial class VulkanVideoPresenter
                 _serialItems.Increment();
                 _inlineTicks.Add(Stopwatch.GetTimestamp() - started);
             }
+
+            CutAhead();
         }
 
         private void CompleteItem(Item item)
@@ -1855,9 +2005,13 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
-        // A wait met by a guest label or a rewind made valid: the deferred items queued after it observe guest memory before
-        // they run, or before the prologue of the segment that records them, as an item the stream posts does.
-        public void NoteOrderPoint() => Interlocked.Increment(ref _orderPoints);
+        // A point the guest got to at this time: the deferred items queued after it observe guest memory before they run, or before
+        // the prologue of the segment that records them, unless the render thread has done so since.
+        public void NoteOrderPoint(long guestTime)
+        {
+            OrderDispatches();
+            Volatile.Write(ref _orderPoints, Math.Max(_orderPoints, guestTime));
+        }
 
         internal long OrderPoints => Volatile.Read(ref _orderPoints);
 
@@ -1865,15 +2019,15 @@ internal static partial class VulkanVideoPresenter
         {
             if (orderPoint > _observedOrderPoints)
             {
-                _observedOrderPoints = orderPoint;
-                _presenter.NoteObservation();
-                _presenter.NoteHeapMemoryChanged();
+                _observedOrderPoints = GuestClock.Now;
+                _presenter.ObserveGuestStores(_observedOrderPoints);
             }
         }
 
         private void Execute(Item item)
         {
             ObserveOrderPoint(item.OrderPoint);
+            if (item.Work is not null) _presenter._recording?.NoteGuestSyncs(item.GuestSyncs);
             if (item.IsDraw)
             {
                 _runDeferred(item.Work!);
@@ -1888,6 +2042,7 @@ internal static partial class VulkanVideoPresenter
                     case Kind.Direct:
                         _runDeferred(item.Work!);
                         break;
+                    case Kind.Write when item.Action is not null:
                     case Kind.Call:
                         _presenter.NoteObservation();
                         item.Action!();

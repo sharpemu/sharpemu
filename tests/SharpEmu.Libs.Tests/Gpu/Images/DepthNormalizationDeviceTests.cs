@@ -41,7 +41,6 @@ public sealed class DepthNormalizationDeviceTests(HeadlessVulkanFixture fixture)
             }
         }
         var wn = runner.CreatePipeline(TilerShaders.CreateDepthWiden(d32), []);
-        var nr = runner.CreatePipeline(TilerShaders.CreateDepthNarrow(d32), []);
         var i16 = h.Upload(MemoryMarshal.AsBytes(narrow.AsSpan()).ToArray());
         var i32 = h.Upload(MemoryMarshal.AsBytes(wide.AsSpan()).ToArray());
         var o16 = h.CreateDeviceLocalBuffer(2 * count);
@@ -51,8 +50,8 @@ public sealed class DepthNormalizationDeviceTests(HeadlessVulkanFixture fixture)
         {
             o16.Fill(0, o16.Size, 0);
             runner.Dispatch(wn, i16, o32, unused, 0, new TileTransferArguments { Width = count, Height = 1, PitchBytes = count * 2, SliceBytes = count * 4 }, count / 64, 1, 1);
-            runner.Dispatch(nr, i32, o16, unused, 0, new TileTransferArguments { Width = count, Height = 1, PitchBytes = count * 4, SliceBytes = count * 2 }, count / 64, 1, 1);
         });
+        h.NarrowDepth(i32, o16, d32, 256, 256, 256);
         var actualNarrow = MemoryMarshal.Cast<byte, ushort>(h.ReadBack(o16.Handle, 0, o16.Size)).ToArray();
         var actualWide = MemoryMarshal.Cast<byte, uint>(h.ReadBack(o32.Handle, 0, o32.Size)).ToArray();
         Assert.Equal(exactWide, actualWide);

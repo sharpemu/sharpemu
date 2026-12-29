@@ -548,6 +548,78 @@ public sealed class PageGuardTests : IDisposable
         Assert.Equal((0x50000UL, 0x1000UL, GuestPageProtection.Read), space.Protects[2]);
     }
 
+    // One host call goes across the gap in a mask. A page on its way to the host between the runs is left alone, and nobody waits for it.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AMaskDoesNotWaitForAPageBetweenItsRuns(bool opening)
+    {
+        var guard = new PageGuard(_space);
+        var ends = new PageMask();
+        ends.Set(0);
+        ends.Set(32);
+        guard.AddWatch(Block, 0x21000, blockReads: false);
+        guard.RemoveWatchMask(Block, ends, blockReads: false);
+        _space.Protects.Clear();
+        var between = opening ? guard.BeginOpening(Block, 16, 17, false, ProtectionCause.CpuWriteRelease) : default;
+        var update = Task.Run(() => guard.AddWatchMask(Block, ends, blockReads: false));
+        var passed = await CompletesWithin(update, 5000);
+        between.Finish();
+        await update;
+
+        Assert.True(passed);
+        Assert.Equal(opening
+            ? [(Block, 0x1000, GuestPageProtection.Read), (Block + 0x20000, 0x1000, GuestPageProtection.Read), (Block + 0x10000, 0x1000, ReadWrite)]
+            : [(Block, 0x21000, GuestPageProtection.Read)], _space.Protects);
+        Assert.Empty(_fatals);
+    }
+
+    // The host takes a while to open the page of a store. Threads that want other pages of the region go on meanwhile. Those that want this page come behind it:
+    // another store does not find it closed, and an upload closes it again.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AStoreOpensItsPageBesideTheOthersOfItsRegion(bool upload)
+    {
+        const ulong other = Block + 0x10_0000;
+        var space = new BlockingAddressSpace();
+        var guard = new PageGuard(space);
+        var tracker = new GuestPageTracker(guard);
+        guard.Permissions.Set(Block, Block, ReadWrite);
+        void Upload(ulong address) => tracker.ForEachUploadRange(address, 0x1000, isWritten: false, static (_, _) => { }, static () => { });
+        void Store(ulong address) => Assert.True(tracker.InvalidateRegion(address, 8, out _));
+        static Task Run(Action action) => Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        var limit = TimeSpan.FromSeconds(30);
+        Upload(Block);
+        Upload(other);
+        Thread? waiter = null;
+        var store = Run(() =>
+        {
+            space.BlockThread = Environment.CurrentManagedThreadId;
+            Store(Block);
+        });
+        Task same;
+        try
+        {
+            Assert.True(space.Entered.Wait(limit));
+            await Run(() => { Store(other); Upload(other); }).WaitAsync(limit);
+            same = Run(() =>
+            {
+                Volatile.Write(ref waiter, Thread.CurrentThread);
+                if (upload) Upload(Block); else Store(Block);
+            });
+            // The only sleep on its way is the one of a wait.
+            Assert.True(SpinWait.SpinUntil(() => same.IsCompleted || (Volatile.Read(ref waiter)?.ThreadState & System.Threading.ThreadState.WaitSleepJoin) > 0, limit));
+            Assert.False(same.IsCompleted);
+        }
+        finally { space.Release.Set(); }
+
+        await Task.WhenAll(store, same).WaitAsync(limit);
+        Assert.Equal((Block, 0x1000ul, upload ? GuestPageProtection.Read : ReadWrite), space.Protects[^1]);
+        Assert.Equal(!upload, tracker.HasCpuDirtyPages(Block, 8));
+        Assert.Empty(_fatals);
+    }
+
     [Fact]
     public void Dispose_WithLiveWatchersIsFatal()
     {

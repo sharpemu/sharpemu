@@ -245,7 +245,7 @@ public static partial class AmprExports
         SetAmmResult(ctx, SubmitAmmBuffer(ctx, out _));
 
     // The entry takes the buffer the commands were written to, the bytes written and the priority.
-    private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission)
+    private static int SubmitAmmBuffer(CpuContext ctx, out AmprSubmission? submission, ulong resultPointer = 0)
     {
         submission = null;
         var commandBuffer = ctx[CpuRegister.Rdi];
@@ -260,14 +260,19 @@ public static partial class AmprExports
             commandBuffer,
             AmprEngine.Amm,
             priority,
-            (_, executionResult, errorOffset) => ReportAmmFailure(commandBuffer, executionResult, errorOffset),
-            out submission);
+            (context, executionResult, errorOffset) =>
+            {
+                ReportAmmFailure(commandBuffer, executionResult, errorOffset);
+                if (resultPointer != 0) _ = context.TryWriteUInt64(resultPointer, unchecked((uint)executionResult) | (ulong)errorOffset << 32);
+            },
+            out submission,
+            resultPointer);
         if (result != (int)OrbisGen2Result.ORBIS_GEN2_OK)
         {
             return result;
         }
 
-        if (submission!.CompletedInline)
+        if (submission!.CompletedInline && resultPointer == 0)
         {
             ReportAmmFailure(commandBuffer, submission.ExecutionResult, submission.ErrorOffset);
         }
@@ -475,7 +480,10 @@ public static partial class AmprExports
         if (firstMapping < 0)
             result = Apply();
         else if (TryReserveAmmArea(ctx))
-            result = RunAmmMappingTransaction(Apply, OnlyAdds, OnlyUncachedUnmaps);
+        {
+            if (RunAmmMappingTransaction(Apply, OnlyAdds, TakesSettledPages, stayOffGpuQueue: stopAtUnmetWait) is not { } ran) return false;
+            result = ran;
+        }
         else
         {
             // Leading counter writes precede the first mapping failure.
@@ -508,16 +516,29 @@ public static partial class AmprExports
             return 0;
         }
 
-        bool OnlyUncachedUnmaps(GuestGpuMemory memory)
+        // The GPU works on copies that the caches keep until its work is done. So a change waits for it only where bytes have still to
+        // reach guest memory that somebody can read afterwards. Those of an auto page end with its last mapping.
+        bool TakesSettledPages(GuestGpuMemory memory, IGpuTickScheduler scheduler)
         {
             for (var i = start; i < end; i++)
             {
                 var entry = captured.Order[i];
                 if (entry.Kind != 4) continue;
                 var command = captured.AmmCommands[entry.Index];
-                if (command.Kind is not (AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt) ||
-                    !memory.IsRangeUncached(command.Address, command.Size))
+                if (command.Kind is not (AmmCommandKind.Unmap or AmmCommandKind.UnmapToPrt or AmmCommandKind.Map or AmmCommandKind.MapAsPrt or
+                    AmmCommandKind.AllocatePaForPrt))
                     return false;
+                if (scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(command.Address, command.Size)) continue;
+                if (memory.AwaitsGuestWrites(command.Address, command.Size)) return false;
+                if (command.Kind == AmmCommandKind.AllocatePaForPrt) continue;
+                lock (_ammGate)
+                {
+                    for (var index = FirstAmmRunEndingAfterLocked(command.Address);
+                         index < _ammMappings.Count && _ammMappings[index].Address < command.Address + command.Size; index++)
+                    {
+                        if (!_ammMappings[index].Auto || IsSharedLocked(_ammMappings[index])) return false;
+                    }
+                }
             }
             return true;
         }
@@ -646,17 +667,20 @@ public static partial class AmprExports
         }
     }
 
-    private static int RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds, Func<GuestGpuMemory, bool>? onlyUncachedUnmaps = null)
+    // Null when only the GPU queue can make the change and the caller does not wait for it.
+    private static int? RunAmmMappingTransaction(Func<int> apply, Func<bool> onlyAdds,
+        Func<GuestGpuMemory, IGpuTickScheduler, bool>? takesSettledPages = null, bool stayOffGpuQueue = false)
     {
         lock (_ammGate)
         {
             if (KernelMemoryCompatExports.TryRunNewMappings(onlyAdds, apply, out var direct)) return direct;
         }
+        if (stayOffGpuQueue && GuestGpuMemoryHook.Current is { ChangesWaitForGpuQueue: true }) return null;
         // The worker finishes preceding submissions before it enters either allocator lock.
         return KernelMemoryCompatExports.RunMappingTransaction(() =>
         {
             lock (_ammGate) return apply();
-        }, onlyUncachedUnmaps: onlyUncachedUnmaps);
+        }, takesSettledPages: takesSettledPages);
     }
 
     private static int ApplyAmmCommandLocked(CpuContext ctx, AmmCommand command)
@@ -747,7 +771,7 @@ public static partial class AmprExports
         SplitAmmMappingAtLocked(end);
         var segments = new List<(ulong Start, ulong Length, bool Backed)>();
         var cursor = command.Address;
-        var index = FirstAmmMappingAtOrAfterLocked(command.Address);
+        var index = FirstAmmRunEndingAfterLocked(command.Address);
         ulong unbacked = 0;
         while (cursor < end)
         {
@@ -899,7 +923,7 @@ public static partial class AmprExports
         var groupStart = 0UL;
         var groupLength = 0UL;
         var groupHost = 0;
-        for (var index = FirstAmmMappingAtOrAfterLocked(address); index < _ammMappings.Count && _ammMappings[index].Address < end; index++)
+        for (var index = FirstAmmRunEndingAfterLocked(address); index < _ammMappings.Count && _ammMappings[index].Address < end; index++)
         {
             var mapping = _ammMappings[index];
             var updated = (mapping.Protection & ~mask) | (protection & mask);
@@ -966,7 +990,7 @@ public static partial class AmprExports
                 return result;
             }
 
-            InsertAmmMappingLocked(new AmmMapping(address, run.Length, run.Offset, run.Auto, protection, run.Type));
+            _ammMappings.Insert(FirstAmmRunEndingAfterLocked(address), new AmmMapping(address, run.Length, run.Offset, run.Auto, protection, run.Type));
             address += run.Length;
         }
 
@@ -984,8 +1008,8 @@ public static partial class AmprExports
         }
 
         var end = address + size;
-        var first = _ammMappings.FindIndex(mapping => mapping.Address + mapping.Length > address);
-        if (first < 0 || _ammMappings[first].Address >= end)
+        var first = FirstAmmRunEndingAfterLocked(address);
+        if (first == _ammMappings.Count || _ammMappings[first].Address >= end)
         {
             return 0;
         }
@@ -1000,7 +1024,7 @@ public static partial class AmprExports
 
         SplitAmmMappingAtLocked(address);
         SplitAmmMappingAtLocked(end);
-        first = FirstAmmMappingAtOrAfterLocked(address);
+        first = FirstAmmRunEndingAfterLocked(address);
         while (first < _ammMappings.Count && _ammMappings[first].Address < end)
         {
             var mapping = _ammMappings[first];
@@ -1011,20 +1035,11 @@ public static partial class AmprExports
         return 0;
     }
 
-    private static void InsertAmmMappingLocked(AmmMapping mapping) =>
-        _ammMappings.Insert(FirstAmmMappingAtOrAfterLocked(mapping.Address), mapping);
-
-    private static int FirstAmmMappingAtOrAfterLocked(ulong address)
-    {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address >= address);
-        return index < 0 ? _ammMappings.Count : index;
-    }
-
     // Splits the mapping that spans the address in two there.
     private static void SplitAmmMappingAtLocked(ulong address)
     {
-        var index = _ammMappings.FindIndex(mapping => mapping.Address < address && address < mapping.Address + mapping.Length);
-        if (index < 0)
+        var index = FirstAmmRunEndingAfterLocked(address);
+        if (index == _ammMappings.Count || _ammMappings[index].Address >= address)
         {
             return;
         }
@@ -1048,7 +1063,7 @@ public static partial class AmprExports
         SplitAmmMappingAtLocked(end);
         runs = [];
         var cursor = address;
-        for (var index = FirstAmmMappingAtOrAfterLocked(address); cursor < end; index++)
+        for (var index = FirstAmmRunEndingAfterLocked(address); cursor < end; index++)
         {
             if (index >= _ammMappings.Count || _ammMappings[index].Address != cursor)
             {
@@ -1075,6 +1090,16 @@ public static partial class AmprExports
         {
             _ammPageHolders[offset] = _ammPageHolders.TryGetValue(offset, out var holders) ? holders + 1 : 2;
         }
+    }
+
+    private static bool IsSharedLocked(AmmMapping run)
+    {
+        for (var offset = run.Offset; _ammPageHolders.Count != 0 && offset < run.Offset + run.Length; offset += AmmPageSize)
+        {
+            if (_ammPageHolders.ContainsKey(offset)) return true;
+        }
+
+        return false;
     }
 
     private static void ReleaseAmmPageHoldersLocked(AmmMapping run)

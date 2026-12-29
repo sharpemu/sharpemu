@@ -6,6 +6,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.Tests.VideoOut;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -19,7 +20,7 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
 
     private static void Attach(CacheHarness harness, HeadlessVulkan vulkan, bool eagerReadbacks = true)
     {
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, harness.Scheduler.QueueGate);
         harness.Cache.EagerReadbacksEnabled = eagerReadbacks;
     }
 
@@ -37,20 +38,20 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         var vulkan = _vulkan;
         using var harness = new CacheHarness(vulkan);
         using var fatal = new FatalScope();
-        using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+        using var readback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, harness.Scheduler.QueueGate);
         var address = harness.MapBacked(0x10000, ReadWrite);
 
         harness.Worker.Run(() =>
         {
             var scheduler = harness.Scheduler;
             var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
-            buffer.Fill(offset, 8, 0x11223344);
+            buffer.Fill(offset, 8192, 0x11223344);
             var writer = scheduler.Flush();
             scheduler.Wait(writer);
 
             var gate = vulkan.CreateTimelineSemaphore();
             VulkanAsyncReadback.Ticket? ticket = null;
-            uint snapshot = 0;
+            var snapshot = new uint[1024];
             try
             {
                 // Hold the transfer queue before the readback so the test can inspect the actual
@@ -65,7 +66,11 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
                     SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold,
                 };
                 Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
-                Assert.True(readback.TryBegin([new ReadbackPiece(buffer, offset, 4)], writer, out ticket));
+                var pieces = Enumerable.Range(1, snapshot.Length).Select(i => new ReadbackPiece(buffer, offset + (ulong)i * 4, 4)).ToArray();
+                pieces[0] = new ReadbackPiece(buffer, offset, 4);
+                var before = GC.GetAllocatedBytesForCurrentThread();
+                Assert.True(readback.TryBegin(pieces, writer, out ticket));
+                Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 32 * pieces.Length);
                 Assert.False(readback.IsComplete(ticket!));
 
                 buffer.Fill(offset + 4, 4, 0x55667788);
@@ -95,14 +100,108 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
                 if (ticket is not null)
                 {
                     readback.Wait(ticket);
-                    readback.Complete(ticket, (_, bytes) => snapshot = BitConverter.ToUInt32(bytes));
+                    readback.Complete(ticket, (index, bytes) => snapshot[index] = BitConverter.ToUInt32(bytes));
                 }
                 scheduler.Finish();
                 vulkan.DestroySemaphore(gate);
             }
 
-            Assert.Equal(0x11223344u, snapshot);
+            Assert.All(snapshot, word => Assert.Equal(0x11223344u, word));
         });
+        harness.Shutdown();
+    }
+
+    // The driver can hold a submit for a while. The thread that begins a readback goes on, and the copy still sees what was written before it.
+    [Fact]
+    public void AReadbackDoesNotHoldItsThreadForTheSubmit()
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var readback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var (piece, writer) = harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 4, 0x11223344);
+            return (new ReadbackPiece(buffer, offset, 4), harness.Scheduler.Flush());
+        });
+        VulkanAsyncReadback.Ticket? ticket = null;
+        var beginner = new Thread(() => harness.Worker.Run(() => readback.TryBegin([piece], writer, out ticket))) { IsBackground = true };
+        bool passed;
+        lock (harness.Scheduler.QueueGate)
+        {
+            beginner.Start();
+            passed = beginner.Join(5000);
+        }
+
+        beginner.Join();
+        var value = 0u;
+        readback.Wait(ticket!);
+        readback.Complete(ticket!, (_, bytes) => value = BitConverter.ToUInt32(bytes));
+        Assert.True(passed);
+        Assert.Equal(0x11223344u, value);
+        harness.Shutdown();
+    }
+
+    // Vulkan lets nobody submit to any queue while the presenter waits for the whole device.
+    [Fact]
+    public void AWaitForTheDeviceKeepsReadbacksOut()
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.SetField("_queueGate", new object());
+        using var readback = new VulkanAsyncReadback(_vulkan.DeviceInfo, presenter.Harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily);
+        presenter.Harness.Cache.AsyncReadback = readback;
+        var device = new Thread(() => presenter.InvokeMethod("WaitForDevice")) { IsBackground = true };
+        bool early;
+        lock (readback.QueueGate)
+        {
+            device.Start();
+            early = device.Join(200);
+        }
+
+        device.Join();
+        presenter.Harness.Cache.AsyncReadback = null;
+        Assert.False(early);
+        presenter.Harness.Shutdown();
+    }
+
+    // Only the reader waits for the submits of the bytes it reads and of the copy.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGuestReadHoldsTheQueueThreadForNoSubmit(bool deferred)
+    {
+        if (_vulkan is null || !GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        Attach(harness, _vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x100, isWritten: true);
+            buffer.Fill(offset, 0x100, 0x11223344);
+            if (deferred) harness.Scheduler.FlushDeferred([]);
+        });
+        var landed = false;
+        var reader = new Thread(() => landed = harness.Cache.DownloadToCpu(address + 8, 4)) { IsBackground = true };
+        var other = new Thread(() => harness.Worker.Run(static () => { })) { IsBackground = true };
+        var limit = TimeSpan.FromSeconds(30);
+        var begun = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
+        bool passed;
+        lock (harness.Scheduler.QueueGate)
+        {
+            reader.Start();
+            passed = SpinWait.SpinUntil(() => Interlocked.Read(ref GuestBufferCache.ReadbacksStarted) != begun, limit);
+            other.Start();
+            passed &= other.Join(limit) && reader.IsAlive;
+        }
+
+        other.Join();
+        reader.Join();
+        Assert.True(passed);
+        Assert.True(landed);
+        Assert.Equal(0x11223344u, BitConverter.ToUInt32(harness.Read(address + 8, 4)));
+        Detach(harness);
         harness.Shutdown();
     }
 
@@ -126,6 +225,16 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x100));
         Assert.Equal((1L, 0L), (harness.Cache.PendingReadbacksApplied, harness.Cache.PendingReadbacksRetried));
         Assert.Equal(0x11223344u, BitConverter.ToUInt32(harness.Read(address + 0xF0, 4)));
+
+        // Only the resident buffer has a store through an address before its report.
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            buffer.Fill(offset, 12, 0x07070707);
+            var bytes = new byte[12];
+            Assert.True(harness.Cache.TryReadBehindGpuWork(address, bytes));
+            Assert.All(bytes, value => Assert.Equal(7, value));
+        });
         Detach(harness);
         harness.Shutdown();
     }

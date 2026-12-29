@@ -174,7 +174,7 @@ public sealed class WaveLaneTransferDeviceTests(HeadlessVulkanFixture fixture) :
     [InlineData("other-lane", false)]
     [InlineData("vector-write", true)]
     [InlineData("dynamic-lane", true)]
-    [InlineData("block-boundary", true)]
+    [InlineData("block-boundary", false)]
     public void SavedLane_EliminatesBarriersOnlyForProvenValues(string operation, bool needsBarrier)
     {
         var instructions = new List<Gen5ShaderInstruction>

@@ -363,7 +363,7 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
     }
 
     private static void Attach(CacheHarness harness, HeadlessVulkan vulkan) =>
-        harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(vulkan.DeviceInfo, harness.Scheduler, vulkan.ReadbackQueue, vulkan.QueueFamily, harness.Scheduler.QueueGate);
 
     private static void Detach(CacheHarness harness) => harness.Worker.Run(() =>
     {

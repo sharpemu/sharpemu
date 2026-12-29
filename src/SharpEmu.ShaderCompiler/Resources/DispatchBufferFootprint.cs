@@ -14,11 +14,15 @@ public static partial class DispatchBufferFootprint
         Gen5ComputeSystemRegisters Registers);
 
     public static bool TryEvaluate(Gen5ShaderProgram program, IReadOnlyList<uint> userData, uint userDataBase,
-        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans)
+        Dispatch dispatch, IReadOnlySet<uint> accesses, out Dictionary<uint, Span> spans) =>
+        TryEvaluate(program, userData, userDataBase, dispatch, accesses, 0, out spans);
+
+    internal static bool TryEvaluate(Gen5ShaderProgram program, IReadOnlyList<uint> userData, uint userDataBase,
+        Dispatch dispatch, IReadOnlySet<uint> accesses, UInt128 unknown, out Dictionary<uint, Span> spans)
     {
         spans = [];
         if (program.IsFusedProgram || program.FunctionBufferAccesses.Count != 0 ||
-            dispatch.GroupsX == 0 || dispatch.GroupsX > 256 || dispatch.GroupsY != 1 || dispatch.GroupsZ != 1 ||
+            dispatch.GroupsX == 0 || dispatch.GroupsX > 2048 || dispatch.GroupsY != 1 || dispatch.GroupsZ != 1 ||
             dispatch.ThreadsX == 0 || dispatch.ThreadsX > 1024 || dispatch.ThreadsY != 1 || dispatch.ThreadsZ != 1 ||
             dispatch.WaveSize is not (32 or 64) || dispatch.ThreadIdCount != 1 ||
             dispatch.Registers.ThreadGroupSizeRegister.HasValue || userDataBase + (ulong)userData.Count > 106 ||
@@ -30,8 +34,12 @@ public static partial class DispatchBufferFootprint
         for (uint group = 0; group < dispatch.GroupsX; group++)
         {
             var groupSteps = 0;
-            var initial = new State(program.Instructions[0].Pc) { FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0 };
-            for (var index = 0; index < userData.Count; index++) initial.S[userDataBase + index] = Word.Of(userData[index]);
+            var initial = new State(program.Instructions[0].Pc)
+            {
+                FullHigh = dispatch.WaveSize == 64 ? uint.MaxValue : 0, ShortWave = dispatch.ThreadsX % dispatch.WaveSize != 0,
+            };
+            for (var index = 0; index < userData.Count; index++)
+                if ((unknown & (UInt128.One << index)) == 0) initial.S[userDataBase + index] = Word.Of(userData[index]);
             void SystemRegister(uint? register, uint value)
             {
                 if (register is < 106) initial.S[register.Value] = Word.Of(value);
@@ -54,7 +62,7 @@ public static partial class DispatchBufferFootprint
                 while (true)
                 {
                     // Groups have independent state. Bound each group and the entire background job separately.
-                    if (++steps > 1_048_576 || ++groupSteps > 256_000) return false;
+                    if (++steps > 4_194_304 || ++groupSteps > 256_000) return false;
                     if (visited.Count > 4096) return false;
                     if (!instructions.TryGetValue(state.Pc, out var instruction)) return false;
                     var next = instruction.Pc + (uint)instruction.Words.Count * 4;
@@ -212,8 +220,8 @@ public static partial class DispatchBufferFootprint
         {
             if (opcode.StartsWith("VCmpx", StringComparison.Ordinal))
             {
-                // GFX10 CMPX writes EXEC, not VCC. A comparison cannot activate an inactive lane.
-                if (state.Active != 0) state.S[126] = state.S[127] = Word.Unknown;
+                // Masked banks can recover old VCC bits even when EXEC is empty.
+                if (state.Active != 0 || instruction.IsDppCompare) state.S[126] = state.S[127] = Word.Unknown;
             }
             else
             {
@@ -240,7 +248,7 @@ public static partial class DispatchBufferFootprint
             // Modifiers/permutations are not interpreted. Poison the full destination, including SDWA preserve bits.
             if (dest.Kind != Gen5OperandKind.VectorRegister) return false;
             state.Write(dest, Word.Unknown);
-            if (opcode == "VAddI32") state.S[106] = state.S[107] = Word.Unknown;
+            if (opcode == "VAddI32" || instruction.WritesCarry) state.S[106] = state.S[107] = Word.Unknown;
             if (instruction.Control is Gen5Vop3Control { ScalarDestination: { } poisonScalar })
             {
                 if (poisonScalar >= 127) return false;
@@ -318,8 +326,9 @@ public static partial class DispatchBufferFootprint
         {
             if (left < Math.ScaleB(1, -126) || left > Math.ScaleB(1, 126)) return false;
             exact = 1d / left;
-            // Vulkan OpFDiv permits 2.5 ULP. Eight adjacent representations also cover a binade boundary.
-            radius = 8;
+            // The guest's reciprocal is off by one representation at most, and integer divisions rely on it: with a host that is
+            // less exact the quotient itself is wrong.
+            radius = 1;
         }
         else
         {
@@ -327,7 +336,7 @@ public static partial class DispatchBufferFootprint
             var right = BitConverter.UInt32BitsToSingle(b.Min);
             if (!float.IsNormal(right) || right <= 0) return false;
             exact = (double)left * right;
-            radius = 1; // Both directed and nearest rounding of the exact 48-bit product.
+            radius = 0; // The exact 48-bit product, rounded to nearest.
         }
         var center = BitConverter.SingleToUInt32Bits((float)exact);
         if (center < 0x00800000 + radius || center >= 0x7F800000 - radius) return false;
@@ -343,6 +352,8 @@ public static partial class DispatchBufferFootprint
         public Word[] V = Enumerable.Repeat(Word.Unknown, 256).ToArray();
         public Word Scc = new(0, 1);
         public uint FullHigh;
+        // The last wave of a group starts with fewer lanes: a program can read any EXEC then.
+        public bool ShortWave;
         public int Active => S[126].Max == 0 && S[127].Max == 0 ? 0 :
             S[126].Exact && S[126].Min == uint.MaxValue && S[127].Exact && S[127].Min == FullHigh ? 1 : 2;
         public State Copy()
@@ -353,7 +364,7 @@ public static partial class DispatchBufferFootprint
         }
         public Word Read(Gen5Operand operand, bool wide = false) => operand.Kind switch
         {
-            Gen5OperandKind.ScalarRegister when operand.Value < 128 => S[operand.Value],
+            Gen5OperandKind.ScalarRegister when operand.Value < 128 => ShortWave && operand.Value >= 126 ? Word.Unknown : S[operand.Value],
             Gen5OperandKind.VectorRegister when operand.Value < 256 => V[operand.Value],
             Gen5OperandKind.LiteralConstant => Word.Of(operand.Value),
             Gen5OperandKind.EncodedConstant when wide && Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)bits),
@@ -362,7 +373,7 @@ public static partial class DispatchBufferFootprint
         };
         public Word High(Gen5Operand operand) => operand.Kind switch
         {
-            Gen5OperandKind.ScalarRegister when operand.Value < 127 => S[operand.Value + 1],
+            Gen5OperandKind.ScalarRegister when operand.Value < 127 => ShortWave && operand.Value == 126 ? Word.Unknown : S[operand.Value + 1],
             Gen5OperandKind.EncodedConstant when operand.Value is >= 193 and <= 208 => Word.Of(uint.MaxValue),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.IsAperture(operand.Value) => Word.Of((uint)(Gen5InlineConstants.DecodeAperture64(operand.Value) >> 32)),
             Gen5OperandKind.EncodedConstant when Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits) => Word.Of((uint)(bits >> 32)),

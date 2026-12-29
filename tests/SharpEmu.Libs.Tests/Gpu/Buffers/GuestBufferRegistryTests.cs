@@ -12,10 +12,14 @@ namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 [Collection(SchedulingStateCollection.Name)]
 public sealed class GuestBufferRegistryTests
 {
-    private sealed class TestBuffer : IDisposable
+    private sealed class TestBuffer(Action? disposing = null) : IDisposable
     {
         public int DisposeCount { get; private set; }
-        public void Dispose() => DisposeCount++;
+        public void Dispose()
+        {
+            disposing?.Invoke();
+            DisposeCount++;
+        }
     }
 
     [Fact]
@@ -356,5 +360,54 @@ public sealed class GuestBufferRegistryTests
         registry.RegisterBuffer(identifier, 0);
 
         Assert.Equal(registry.RegistrationSerial, registry.RegionStamp(Region, 3 * Region));
+    }
+
+    private sealed record Entry(ResourceSlotIdentifier Slot, TestBuffer Value);
+
+    // The recording threads look slots up beside the one thread that replaces their values.
+    [Fact]
+    public async Task ASlotLookedUpWhileItIsReplacedGivesItsOwnValueOrNone()
+    {
+        var slots = new SlotTable<TestBuffer>();
+        Entry Add(TestBuffer value) => new(slots.Insert(value), value);
+        var entry = Add(new());
+        var (wrong, done) = (0, false);
+        using var running = new CountdownEvent(2);
+        var readers = Enumerable.Range(0, 2).Select(_ => Task.Factory.StartNew(() =>
+        {
+            running.Signal();
+            while (!Volatile.Read(ref done))
+            {
+                var (slot, value) = Volatile.Read(ref entry);
+                if (slots.TryGet(slot) is { } found && !ReferenceEquals(found, value)) Interlocked.Increment(ref wrong);
+            }
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        try
+        {
+            running.Wait();
+            for (var round = 0; round < 1_000_000; round++)
+            {
+                slots.Erase(entry.Slot);
+                Volatile.Write(ref entry, Add(new()));
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref done, true);
+            await Task.WhenAll(readers);
+        }
+
+        Assert.Equal(0, wrong);
+    }
+
+    [Fact]
+    public void AnErasedSlotIsGoneBeforeItsValueIsDestroyed()
+    {
+        var slots = new SlotTable<TestBuffer>();
+        ResourceSlotIdentifier slot = default;
+        var value = new TestBuffer(() => Assert.Null(slots.TryGet(slot)));
+        slot = slots.Insert(value);
+        slots.Erase(slot);
+        Assert.Equal(1, value.DisposeCount);
     }
 }

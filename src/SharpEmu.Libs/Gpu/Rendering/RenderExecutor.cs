@@ -202,6 +202,16 @@ public sealed partial class RenderExecutor
         DrawIndexedCore(submitId, banks, in resolved);
     }
 
+    // Whether an indirect draw has a zero among its two counts, and the CPU knows it. A store is queued, then reported, then the memory holds a
+    // GPU write: asked in this order, none is missed.
+    internal bool DrawsNothing(ulong argumentsAddress)
+    {
+        Span<uint> counts = stackalloc uint[2];
+        var bytes = System.Runtime.InteropServices.MemoryMarshal.AsBytes(counts);
+        return !PendingWrites.HasUnplaced && !_host.HasUnreportedStores && !_host.MayHoldGpuWrites(argumentsAddress, (ulong)bytes.Length) &&
+            _host.TryReadGuest(argumentsAddress, bytes) && counts.Contains(0u);
+    }
+
     // The draw the indirect arguments in guest memory describe.
     private bool TryReadCpuArguments(in DrawIndexedArguments arguments, out DrawIndexedArguments resolved)
     {
@@ -262,9 +272,11 @@ public sealed partial class RenderExecutor
         CanDrawIndirectOnGpu(banks, in first) && DrawHasTargets(banks) && !MeshDrawTrace.Active;
 
     internal static bool SafeForRun(ShaderProgramInfo? program) =>
-        program is { UsesDeviceAddresses: false, CallRecordCallees.Count: 0 } && program.Frontend?.RequiresOrderedImagePreparation != true &&
-        !Array.Exists(program.Buffers, static buffer => buffer.Written) && !WritesStorageImage(program) &&
-        program.Bindings?.UsesBindlessHeap != true &&
+        program is { UsesDeviceAddresses: false } && StoresNothing(program) && program.Frontend?.RequiresOrderedImagePreparation != true &&
+        program.Bindings?.UsesBindlessHeap != true;
+
+    internal static bool StoresNothing(ShaderProgramInfo program) =>
+        !StoresToNonBufferMemory(program) && !Array.Exists(program.Buffers, static buffer => buffer.Written) &&
         program.Bindings?.Find(SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is null;
 
     internal void DrawIndexedCore(ulong submitId, RegisterBanks banks, in DrawIndexedArguments arguments, uint[]? offsets = null)
@@ -437,7 +449,7 @@ public sealed partial class RenderExecutor
             indexType);
         record.TargetsResolved = true;
 
-        ResolveShaderPrograms(banks, ref state, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, record, indexed: true, indirect: arguments.IndirectArgumentsAddress != 0);
         if (!ApplyProgramAdaptations(banks, in draw, ref state, new TargetlessDrawArguments(submitId, true, arguments, default), record))
         {
             TraceDisposition("adapted");
@@ -721,7 +733,7 @@ public sealed partial class RenderExecutor
         var draw = new DrawCall("DrawAuto", RecordedOperation.DrawIndexAuto, arguments.VertexCount, arguments.InstanceCount, arguments.FirstInstance);
         ref var state = ref record.State;
         state.SetDrawOffsets(arguments.StartInstanceUserData, arguments.BaseVertexUserData);
-        if (!TryResolveDrawTargets(banks, in draw, ref state, record))
+        if (!TryResolveDrawTargets(banks, in draw, ref state, record, indirect: arguments.IndirectArgumentsAddress != 0))
         {
             TraceDrawTargets(banks, "no-targets");
             record.ResetBindings = true;
@@ -730,13 +742,6 @@ public sealed partial class RenderExecutor
         }
 
         record.TargetsResolved = true;
-        if (arguments.IndirectArgumentsAddress != 0 && state.ColorCount == 0 && !state.Depth.HasTarget)
-        {
-            Record(record);
-            DrawAutoWithCpuArguments(submitId, banks, in arguments);
-            return;
-        }
-
         if (!ResolveTopology(userConfig, autoDraw: true, out var topology))
         {
             TraceDrawDisposition(banks, in draw, "no-primitive-topology");
@@ -746,12 +751,12 @@ public sealed partial class RenderExecutor
             return;
         }
 
-        ResolveShaderPrograms(banks, ref state, indirect: arguments.IndirectArgumentsAddress != 0);
+        ResolveShaderPrograms(banks, record, indirect: arguments.IndirectArgumentsAddress != 0);
         if (arguments.IndirectArgumentsAddress != 0 &&
-            (state.Programs.SolidClear is not null || (state.Programs.Available && MayBeMetadataClearQuad(banks, ref state))))
+            (state.Programs.SolidClear is not null || MayBeRetained(in state) || (state.Programs.Available && MayBeMetadataClearQuad(banks, ref state))))
         {
-            // A clear program stands in for the draw only when the draw has something to draw, and a metadata clear
-            // quad is recognized from its count and positions.
+            // A clear program stands in for the draw only when the draw has something to draw, a metadata clear quad is
+            // recognized from its count and positions, and the flip replays a retained draw with the counts it had here.
             Record(record);
             DrawAutoWithCpuArguments(submitId, banks, in arguments);
             return;
@@ -810,6 +815,8 @@ public sealed partial class RenderExecutor
         var context = banks.ShareContext();
         var vertexInput = state.Programs.VertexInput;
         var pixelInput = state.Programs.PixelInput;
+        // A draw without a pixel stage takes one that only drops pixels.
+        state.PixelActive |= pixelInput.QuadDrop != QuadDrop.None;
         var pixelProgram = state.PixelActive ? pixelInput.Stage.Program : null;
         var writeStages = PipelineStageFlags.None;
         if (HasBufferWrites(vertexInput.Stage))
@@ -828,6 +835,7 @@ public sealed partial class RenderExecutor
         record.PrimitiveRestart = primitiveRestart;
         record.PrimitiveType = (GuestPrimitiveType)banks.UserConfig.PrimitiveType;
         record.ObjectId = banks.UserConfig.ObjectId;
+        record.QuadCoverage = context.QuadCoverage;
         record.Emission = emission;
         record.Index = indexSource;
         record.Context = context;
@@ -1205,7 +1213,21 @@ public sealed partial class RenderExecutor
         resolution.ValidatedUserConfigStamp = userConfigStamp;
     }
 
-    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed = false, bool indirect = false)
+    private void ResolveShaderPrograms(RegisterBanks banks, ResolvedDraw record, bool indexed = false, bool indirect = false)
+    {
+        try
+        {
+            ResolveShaderPrograms(banks, ref record.State, indexed, indirect);
+        }
+        catch (SerialResolveRequiredException)
+        {
+            // The record has not reached the sink. The in-order retry rents its own.
+            _pool.Return(record);
+            throw;
+        }
+    }
+
+    private void ResolveShaderPrograms(RegisterBanks banks, ref DrawState state, bool indexed, bool indirect)
     {
         if (state.Programs is not null)
         {

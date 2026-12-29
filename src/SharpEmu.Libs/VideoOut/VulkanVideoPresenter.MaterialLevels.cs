@@ -12,8 +12,47 @@ internal static unsafe partial class VulkanVideoPresenter
     // Page proofs never span a callback, a slow read, or another level.
     private sealed partial class Presenter : MaterializationProgram.ILevelReader
     {
+        bool MaterializationProgram.ILevelReader.TryReadBeforeDispatch(ulong address, Span<byte> bytes)
+        {
+            var size = (ulong)bytes.Length;
+            if (!OnCommandThread || OnResolveWorker || _translation.PendingWrites is not { } pending ||
+                !TryGetCleanReadPage(address, size, out var page, out _) || !pending.HasPending(address, size)) return false;
+
+            var thread = _commandThread!;
+            var through = thread.OrderedThrough;
+            var released = pending.Released;
+            if (through == long.MaxValue || pending.HasUnknownExtent || _bufferCache.HasUnreportedStores ||
+                (released < through && pending.HasPendingBetween(address, size, released, through + 1)) ||
+                thread.HasPendingStores(address, size) || thread.HasShadow(address, size) || thread.HasPendingRange(address, size) ||
+                HasPendingMemoryPublication(address, size) || _guestBacking?.BackingAliasSnapshot is not { } mapping) return false;
+
+            // Ownership is published before marks retire. Discard the entire read if a writer lands during the copy.
+            var version = _bufferCache.GpuModifiedVersion;
+            var stamp = Gpu.Direct.GuestChangeStamps.OfPage(page >> 12);
+            if (IsGpuOwnedForCleanRead(address, size) || _bufferCache.MayHoldShaderStores(address, size) ||
+                !_guestMemory.CanRead(address, size) || !_guestMemory.TryRead(address, bytes)) return false;
+            Thread.MemoryBarrier();
+            return !HasPendingMemoryPublication(address, size) && !IsGpuOwnedForCleanRead(address, size) &&
+                stamp == Gpu.Direct.GuestChangeStamps.OfPage(page >> 12) && ReferenceEquals(mapping, _guestBacking.BackingAliasSnapshot) &&
+                !_bufferCache.MayHoldShaderStores(address, size) && released == pending.Released && version == _bufferCache.GpuModifiedVersion;
+        }
+
         bool MaterializationProgram.ILevelReader.CanSkipFullGuard =>
             OnCommandThread && !OnResolveWorker && _guestPublications.NoPendingRanges;
+
+        // Preparation batches round trips only across readback windows.
+        bool MaterializationProgram.ILevelReader.NeedsPreparation(MaterializationProgram.WordRun[] runs, ulong[] addresses)
+        {
+            if (!OnCommandThread || OnResolveWorker) return false;
+            var window = addresses[0] >> WordReadbackWindowShift;
+            foreach (ref readonly var run in runs.AsSpan())
+            {
+                var start = addresses[run.Start];
+                if (start >> WordReadbackWindowShift != window ||
+                    (start + (uint)(run.Bytes - sizeof(uint))) >> WordReadbackWindowShift != window) return true;
+            }
+            return false;
+        }
 
         bool MaterializationProgram.ILevelReader.TryLevel(MaterializationProgram.WordRun[] runs, ulong[] addresses,
             int[] targets, int[] offsets, ulong[] values, bool[] valid)

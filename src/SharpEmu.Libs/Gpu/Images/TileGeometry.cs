@@ -210,7 +210,7 @@ public static partial class TileGeometry
         var size = (ulong)paddedWidth * Math.Max(levelHeight, 1) * bytesPerElement;
         if (size > uint.MaxValue)
         {
-            throw SubmissionScheduler.Fatal($"A linear mip level is too large: level={level} size={size}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"A linear mip level is too large: level={level} size={size}.");
         }
 
         paddedHeight = Math.Max(levelHeight, 1);
@@ -354,8 +354,7 @@ public static partial class TileGeometry
             return false;
         }
 
-        if (kind == TileBlockKind.Depth64KB && GuestPixelFormats.RenderTargetBytesPerElement(format) != element.Bytes ||
-            kind == TileBlockKind.RenderTarget64KBGen5 && (element.TexelWidth != 1 || element.TexelHeight != 1))
+        if (kind == TileBlockKind.Depth64KB && GuestPixelFormats.RenderTargetBytesPerElement(format) != element.Bytes)
         {
             return false;
         }
@@ -463,7 +462,7 @@ public static partial class TileGeometry
     {
         if (layout.BlockSliceSize > uint.MaxValue)
         {
-            throw SubmissionScheduler.Fatal($"A tiled block slice exceeds the 32-bit size limit: size={layout.BlockSliceSize}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"A tiled block slice exceeds the 32-bit size limit: size={layout.BlockSliceSize}.");
         }
 
         var block = layout.Texture.Block;
@@ -791,12 +790,12 @@ public static partial class TileGeometry
             var description = new TiledSurfaceDescription(format, tile, TileSurfaceDimension.Volume3D, width, height, depth, levels, 1);
             if (!TryGetTiledTextureLayout(description, out var layout))
             {
-                throw SubmissionScheduler.Fatal($"The 3D texture layout is not supported: format={(uint)format} tile={(uint)tile} extent={width}x{height}x{depth} levels={levels}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"The 3D texture layout is not supported: format={(uint)format} tile={(uint)tile} extent={width}x{height}x{depth} levels={levels}.");
             }
 
             if (layout.TotalSize > uint.MaxValue)
             {
-                throw SubmissionScheduler.Fatal($"The 3D texture is too large: size={layout.TotalSize}.");
+                throw ImageRequestBuilders.InvalidDescriptor($"The 3D texture is too large: size={layout.TotalSize}.");
             }
 
             return new TileSizeAndAlignment((uint)layout.TotalSize, layout.Texture.Block.BlockSize);
@@ -804,13 +803,13 @@ public static partial class TileGeometry
 
         if (!TryGetTextureSize(format, width, height, levels, tile, out var sliceSize, null, null))
         {
-            throw SubmissionScheduler.Fatal($"The texture layout is not supported: format={(uint)format} width={width} height={height} levels={levels} tile={(uint)tile}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"The texture layout is not supported: format={(uint)format} width={width} height={height} levels={levels} tile={(uint)tile}.");
         }
 
         var total = (ulong)sliceSize.Size * depth;
         if (total > uint.MaxValue)
         {
-            throw SubmissionScheduler.Fatal($"The layered texture is too large: size={total}.");
+            throw ImageRequestBuilders.InvalidDescriptor($"The layered texture is too large: size={total}.");
         }
 
         return new TileSizeAndAlignment((uint)total, sliceSize.Align);

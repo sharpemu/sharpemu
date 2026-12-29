@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using Xunit;
@@ -65,6 +66,28 @@ public sealed class NativeColorClearRequestTests
         Assert.False(ImageRequestBuilders.Texture(words, shape with { R128 = true }).Request.Description.Metadata.NativeColorClear);
         words[6] &= ~(1u << 21);
         Assert.False(ImageRequestBuilders.Texture(words, shape).Request.Description.Metadata.NativeColorClear);
+    }
+
+    [Fact]
+    public void AnIntegerSurfaceHasTheSameNativeClearAsTextureStorageAndTarget()
+    {
+        var words = RegisterWords.Texture(0x100000, GuestPixelFormat.Bits32UInt, 1280, 720, tile: GuestTileMode.RenderTarget);
+        words[6] = 1u << 21;
+        words[7] = 0x20;
+        var shape = new ShaderImageShape(Volume: false, Arrayed: false, Cube: false,
+            Storage: false, DynamicMip: false, NumericClass: TextureNumericClass.Uint);
+        var target = RegisterWords.Color(0x100000, 1280, 720, GuestTileMode.RenderTarget, layout: ChannelLayout.Bits32, type: ChannelType.UInt);
+        target = target with { Info = target.Info | (1u << 28), DccAddress = 0x200000 };
+        foreach (var request in new[]
+        {
+            ImageRequestBuilders.Texture(words, shape).Request, ImageRequestBuilders.Texture(words, shape with { Storage = true }).Request,
+            ImageRequestBuilders.ColorTarget(target, 0xF, 0, false)!.Value.Request,
+        })
+        {
+            Assert.True(request.Description.Metadata.NativeColorClear);
+            Assert.Equal(new GuestSpan(0x200000, 6 * 4096), request.Description.Metadata.Range);
+            Assert.True(request.Description.Metadata.ColorAlphaOnLeastSignificantBits);
+        }
     }
 
     [Fact]

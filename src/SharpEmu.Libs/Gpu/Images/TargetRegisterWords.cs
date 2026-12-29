@@ -15,8 +15,10 @@ public readonly record struct ColorTargetWords(
     ulong CmaskAddress,
     ulong FmaskAddress,
     uint ClearWord0,
+    uint ClearWord1,
     ulong DccAddress)
 {
+    public ulong ClearWords => ClearWord0 | ((ulong)ClearWord1 << 32);
     public uint SliceStart => View & 0x1FFF;
     public uint SliceMax => (View >> 13) & 0x1FFF;
     public uint MipLevel => (View >> 26) & 0xF;
@@ -88,6 +90,9 @@ public readonly record struct DepthTargetWords(
     public bool BackFaceEnabled => ((DepthControl >> 7) & 0x1) != 0;
     public uint StencilCompare => (DepthControl >> 8) & 0x7;
     public uint StencilCompareBack => (DepthControl >> 20) & 0x7;
+    // The tests of a draw leave the target as it is.
+    public bool OnlyTests => !DepthClearEnabled && !StencilClearEnabled && (!DepthWriteEnabled || DepthWriteDisabled) &&
+        (!StencilTestEnabled || StencilWriteDisabled);
     public bool ResummarizeEnabled => ((RenderControl >> 4) & 0x1) != 0;
     public bool StencilCompressDisabled => ((RenderControl >> 5) & 0x1) != 0;
     public bool DepthCompressDisabled => ((RenderControl >> 6) & 0x1) != 0;
@@ -107,7 +112,7 @@ public readonly record struct DisplaySurfaceWords(
     bool Compressed);
 
 // The shape the shader module was compiled with; the view type must match it.
-public readonly record struct ShaderImageShape(bool Volume, bool Arrayed, bool Cube, bool Storage, bool DynamicMip, TextureNumericClass NumericClass, bool OneDimensional = false, bool R128 = false, bool Multisampled = false, bool DepthCompare = false, bool Atomic = false, bool Atomic64 = false)
+public readonly record struct ShaderImageShape(bool Volume, bool Arrayed, bool Cube, bool Storage, bool DynamicMip, TextureNumericClass NumericClass, bool OneDimensional = false, bool R128 = false, bool Multisampled = false, bool DepthCompare = false, bool Atomic = false, bool Atomic64 = false, bool CubeView = false)
 {
     public ShaderImageShape(bool volume, bool arrayed, bool storage, bool dynamicMip, TextureNumericClass numericClass)
         : this(volume, arrayed, false, storage, dynamicMip, numericClass, false, false, false, false, false, false)

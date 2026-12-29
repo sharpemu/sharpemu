@@ -75,6 +75,41 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
     }
 
     [Fact]
+    public void MedianPreservesBothSignedZerosInsideTheClampInterval()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var program = Program(
+            Vop2(0, "VAddU32", 1, Gen5Operand.Scalar(8), Gen5Operand.Vector(0)),
+            Vop2(4, "VLshlrevB32", 7, Operand(5), Gen5Operand.Vector(1)),
+            BufferAccess(8, "BufferLoadDword", 4, vectorData: 8, offsetEnabled: true, vectorAddress: 7),
+            Vop3(16, "VMed3F32", 9, Operand(0), Gen5Operand.Vector(8), Gen5Operand.Source(243)),
+            Vop3(24, "VMed3F32", 10, Gen5Operand.Vector(8), Operand(0x8000_0000), Gen5Operand.Source(242)),
+            BufferAccess(32, "BufferStoreDwordx2", 4, offset: 4, dwords: 2, vectorData: 9, offsetEnabled: true, vectorAddress: 7),
+            EndProgram(40));
+        // For [-1, +0] and [-0, 1] both zeros lie inside the interval. FP32 denormals flush with their sign.
+        uint[] inputs = [0, 0x8000_0000, 1, 0x807F_FFFF, 0xBF80_0000, 0x3F80_0000, 0x7FC0_0000];
+        uint[] negative = [0, 0x8000_0000, 0, 0x8000_0000, 0xBF80_0000, 0, 0xBF80_0000];
+        uint[] positive = [0, 0x8000_0000, 0, 0x8000_0000, 0x8000_0000, 0x3F80_0000, 0x8000_0000];
+        var rows = new byte[Lanes * RowBytes];
+        for (var i = 0; i < inputs.Length; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(rows.AsSpan(i * RowBytes), inputs[i]);
+        foreach (var (preserveNan, preserveDenormals) in new[] { (false, false), (true, false), (true, vulkan.ShaderDenormPreserveFloat32) })
+        {
+            var results = Run(vulkan, program, rows, preserveNan, preserveDenormals);
+            // Where they are preserved, a denormal inside the interval stays.
+            if (preserveDenormals) (positive[2], negative[3]) = (inputs[2], inputs[3]);
+            for (var i = 0; i < inputs.Length; i++)
+            {
+                var lower = Word(results, i, 1);
+                var upper = Word(results, i, 2);
+                Assert.True(negative[i] == lower && positive[i] == upper,
+                    $"input {inputs[i]:X8}, NaN preserved {preserveNan}, denormals preserved {preserveDenormals}: expected {negative[i]:X8}/{positive[i]:X8}, got {lower:X8}/{upper:X8}");
+            }
+        }
+    }
+
+    [Fact]
     public void Float16LoweringsAgree()
     {
         var vulkan = fixture.Vulkan;
@@ -124,12 +159,13 @@ public sealed class FloatMinMaxLoweringDeviceTests(HeadlessVulkanFixture fixture
         return rows;
     }
 
-    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan)
+    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] rows, bool preserveNan, bool preserveDenormals = false)
     {
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             LocalSizeX = Lanes, ThreadCountX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+            PreserveFloat32Denormals = preserveDenormals,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

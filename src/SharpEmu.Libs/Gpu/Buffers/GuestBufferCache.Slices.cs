@@ -7,13 +7,14 @@ using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
-public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, GpuBuffer Buffer);
+public readonly record struct BufferSliceUse(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, GpuBuffer Buffer,
+    bool ReportsPages = false);
 
 // Built from the sealed worker journal before publication. A write or invalidation ends a run.
 // Each owner covers a superset of its reads. A dirty page or a pending dump in a gap only forces a replay.
 internal sealed class RecordedBufferReadPlan
 {
-    internal readonly record struct Run(int First, int End, int FirstOwner, int EndOwner, ulong BeginAddress, ulong EndAddress);
+    internal readonly record struct Run(int First, int End, int FirstOwner, int EndOwner);
     internal readonly record struct Owner(GpuBuffer Buffer, ulong Start, ulong End, bool Texel);
 
     internal readonly List<Run> Runs = [];
@@ -52,15 +53,11 @@ internal sealed class RecordedBufferReadPlan
             }
             _indices.Clear();
             var firstOwner = Owners.Count;
-            var beginAddress = ulong.MaxValue;
-            ulong endAddress = 0;
             var end = first;
             do
             {
                 ref readonly var use = ref uses[end++];
                 var finish = use.Address + use.Size;
-                beginAddress = Math.Min(beginAddress, use.Address);
-                endAddress = Math.Max(endAddress, finish);
                 if (_indices.TryGetValue(use.Buffer, out var index))
                 {
                     var owner = Owners[index];
@@ -73,7 +70,7 @@ internal sealed class RecordedBufferReadPlan
                     Owners.Add(new(use.Buffer, use.Address, finish, use.Texel));
                 }
             } while (end < uses.Length && CanGroup(uses[end]));
-            Runs.Add(new(first, end, firstOwner, Owners.Count, beginAddress, endAddress));
+            Runs.Add(new(first, end, firstOwner, Owners.Count));
             first = end;
         }
     }
@@ -179,7 +176,7 @@ public sealed unsafe partial class GuestBufferCache
 
     // Whether today's obtain would copy the range into the stream ring instead of binding the cache.
     public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer) =>
-        _tracker.HasCpuDirtyPages(guestAddress, size) &&
+        _tracker.MayHaveCpuDirtyPages(guestAddress, size) &&
         !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
         (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
         !_storeDiff.AnyTracked(guestAddress, size);
@@ -243,6 +240,7 @@ public sealed unsafe partial class GuestBufferCache
             return false;
         }
 
+        HostWrites.Note(address, size);
         if (_tracker.MayHaveGpuDirtyPages(address, size) && HasGpuDirtyBytes(address, size))
         {
             using (WriteGpuModified())
@@ -324,7 +322,7 @@ public sealed unsafe partial class GuestBufferCache
         var previousOwner = ResourceSlotIdentifier.Invalid;
         var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses);
         var start = 0;
-        if (graphics && readPlan is not null && readPlan.Matches(uses))
+        if (readPlan is not null && readPlan.Matches(uses))
         {
             foreach (var run in readPlan.Runs)
             {
@@ -351,21 +349,29 @@ public sealed unsafe partial class GuestBufferCache
         PendingGuestPublications publications)
     {
         if (serial != RegistrationSerial) return false;
-        if (!publications.IsClearOfDumps(run.BeginAddress, run.EndAddress - run.BeginAddress, out var dumpVersion)) return false;
+        var dumpVersion = publications.DumpVersion;
         var epoch = CpuDirtyEpoch;
+        var touch = false;
         for (var i = run.FirstOwner; i < run.EndOwner; i++)
         {
             var owner = plan.Owners[i];
             var buffer = owner.Buffer;
-            if (!_registry.UseIsCurrent(buffer.CacheIdentifier, buffer, _retirementPolicy.CurrentTick) || !buffer.ResidencyUseIsCurrent) return false;
+            if (!_registry.UseIsCurrent(buffer.CacheIdentifier, buffer, _retirementPolicy.CurrentTick) || !buffer.ResidencyUseIsCurrent)
+            {
+                if (!ReferenceEquals(_registry.TryGetRegisteredBuffer(buffer.CacheIdentifier), buffer)) return false;
+                touch = true;
+            }
             var size = owner.End - owner.Start;
+            if (!publications.IsClearOfDumps(owner.Start, size)) return false;
             if ((epoch != cleanEpoch || owner.Texel) && _tracker.MayHaveCpuDirtyPages(owner.Start, size)) return false;
-            if (owner.Texel && MayHaveImageBytes(owner.Start, size)) return false;
+            if (owner.Texel && MayHaveImageBytes(owner.Start, size) && RequireImageCache().QueryRegion(owner.Start, size).ImageBytes) return false;
         }
         // Nothing was touched or recorded while proving the run. If a writer arrived during the checks,
         // start the original path at the first use, including its first touch and its publication callback.
         if (!publications.DumpsUnchangedSince(dumpVersion)) return false;
         if (epoch != CpuDirtyEpoch) return false;
+        if (touch)
+            for (var i = run.FirstOwner; i < run.EndOwner; i++) TouchBuffer(plan.Owners[i].Buffer.CacheIdentifier);
         return true;
     }
 
@@ -415,7 +421,7 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         _obtainedSliceUses.Increment();
-        _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false);
+        _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false, reportsPages: use.ReportsPages);
         if (use.InvalidateImages)
         {
             RequireImageCache().InvalidateMemoryFromGpu(use.Address, use.Size);

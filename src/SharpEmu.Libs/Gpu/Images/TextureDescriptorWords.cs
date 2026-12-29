@@ -131,7 +131,8 @@ public readonly struct SamplerDescriptorWords
 
     public uint MaxLod => (Fields[1] >> 12) & 0xFFF;
 
-    public uint LodBias => (Fields[2] >> 0) & 0x3FFF;
+    // A signed 6.8 bias and, above it, a signed 2.4 one that is added. A texture can scale the second down; it counts in full here.
+    public float LodBias => ((int)(Fields[2] << 18) >> 18) / 256.0f + ((int)(Fields[2] << 12) >> 26) / 16.0f;
 
     public uint MagnifyFilter => (Fields[2] >> 20) & 0x3;
 

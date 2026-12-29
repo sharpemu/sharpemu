@@ -121,8 +121,8 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
             Samples = samples,
             LoadOp = AttachmentLoadOp.Clear,
             StoreOp = AttachmentStoreOp.Store,
-            StencilLoadOp = AttachmentLoadOp.DontCare,
-            StencilStoreOp = AttachmentStoreOp.DontCare,
+            StencilLoadOp = key.Samples == 1 ? AttachmentLoadOp.Load : AttachmentLoadOp.DontCare,
+            StencilStoreOp = key.Samples == 1 ? AttachmentStoreOp.Store : AttachmentStoreOp.DontCare,
             InitialLayout = DestinationLayout,
             FinalLayout = DestinationLayout,
         };
@@ -161,14 +161,20 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         }
 
         var renderPass = CreateRenderPass(key, samples);
+        var fragment = _fragmentShader;
         var entry = (byte*)Marshal.StringToHGlobalAnsi("main");
         Pipeline pipeline;
         Result created;
         try
         {
+            if (key.Samples == 1)
+            {
+                var bits = key.Format == Format.D24UnormS8Uint ? 24 : 16;
+                fragment = CreateShader(BlitShaders.CreateColorToMultisampleDepthFragment(bits), "depth widening");
+            }
             var stages = stackalloc PipelineShaderStageCreateInfo[2];
             stages[0] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.VertexBit, Module = _vertexShader, PName = entry };
-            stages[1] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.FragmentBit, Module = _fragmentShader, PName = entry };
+            stages[1] = new PipelineShaderStageCreateInfo { SType = StructureType.PipelineShaderStageCreateInfo, Stage = ShaderStageFlags.FragmentBit, Module = fragment, PName = entry };
             var vertexInput = new PipelineVertexInputStateCreateInfo { SType = StructureType.PipelineVertexInputStateCreateInfo };
             var inputAssembly = new PipelineInputAssemblyStateCreateInfo { SType = StructureType.PipelineInputAssemblyStateCreateInfo, Topology = PrimitiveTopology.TriangleList };
             var viewport = new PipelineViewportStateCreateInfo { SType = StructureType.PipelineViewportStateCreateInfo, ViewportCount = 1, ScissorCount = 1 };
@@ -211,6 +217,7 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         }
         finally
         {
+            if (fragment.Handle != _fragmentShader.Handle) _device.Vk.DestroyShaderModule(_device.Device, fragment, null);
             Marshal.FreeHGlobal((nint)entry);
         }
 
@@ -242,10 +249,16 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
                 $"destinationFormat={(int)destinationInfo.PixelFormat} destinationSamples={destinationInfo.Samples} destinationExtent={destinationInfo.Extent.Width}x{destinationInfo.Extent.Height}x{destinationInfo.Extent.Depth}.");
         }
 
+        Blit(source, destination, sourceInfo.PixelFormat);
+    }
+
+    internal void Blit(CachedImage source, CachedImage destination, Format sourceFormat)
+    {
+        ref readonly var destinationInfo = ref destination.Description;
         _scheduler.EndRendering();
         var sourceView = source.GetOrCreateView(ImageViewDescription.Default with
         {
-            Format = sourceInfo.PixelFormat,
+            Format = sourceFormat,
             Type = ImageViewType.Type2D,
             Aspect = ImageAspectFlags.ColorBit,
             Usage = ImageUsageFlags.SampledBit,
@@ -261,7 +274,9 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         var vk = _device.Vk;
         var command = new CommandBuffer(_scheduler.Current.Handle);
         source.Transition(AccessFlags.ShaderReadBit, null, command);
-        destination.Transition(AccessFlags.DepthStencilAttachmentWriteBit, null, command);
+        var access = AccessFlags.DepthStencilAttachmentWriteBit;
+        if (destinationInfo.Samples == 1) access |= AccessFlags.DepthStencilAttachmentReadBit;
+        destination.Transition(access, null, command);
 
         var cached = GetPipeline(new PipelineKey(destinationInfo.Samples, destinationInfo.PixelFormat));
         var extent = new Extent2D(destinationInfo.Extent.Width, destinationInfo.Extent.Height);

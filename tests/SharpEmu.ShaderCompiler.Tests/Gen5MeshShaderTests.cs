@@ -687,6 +687,7 @@ public sealed class Gen5MeshShaderTests
     [InlineData(64u, 0u, 63u, "dpp", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "dpp8", ShaderStage.Compute)]
     [InlineData(64u, 0u, 63u, "dpp8", ShaderStage.Compute)]
+    [InlineData(64u, 32u, 31u, "dpp8", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "VPermlane16B32", ShaderStage.Compute)]
     [InlineData(64u, 0u, 63u, "VPermlane16B32", ShaderStage.Compute)]
     [InlineData(32u, 0u, 31u, "VPermlanex16B32", ShaderStage.Compute)]
@@ -716,6 +717,8 @@ public sealed class Gen5MeshShaderTests
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
             WaveSize = waveSize, LocalSizeX = 192,
+            HostComputeSubgroup32 = stage == ShaderStage.Compute && hostSubgroupSize == 32,
+            CooperativeWave64Workgroup = stage == ShaderStage.Compute && hostSubgroupSize == 32,
             Mesh = stage == ShaderStage.Mesh
                 ? new MeshShaderConfiguration(192, 64, 0, 62, 64, 0, true, hostSubgroupSize) : null,
         };
@@ -759,7 +762,10 @@ public sealed class Gen5MeshShaderTests
                 [Gen5Operand.Vector(0)], [2]));
         instructions.Add(new Gen5ShaderInstruction((uint)(16 + readCount * 8),
             Gen5ShaderEncoding.Sopp, "SBarrier", [0], [], [], null));
-        instructions.Add(ResourceTestProgram.EndProgram((uint)(20 + readCount * 8)));
+        var pc = (uint)(20 + readCount * 8);
+        instructions.Add(ResourceTestProgram.Branch(pc, "SCbranchScc1", 2));
+        instructions.Add(ResourceTestProgram.DataShare(pc + 4, "DsReadB32", false, [Gen5Operand.Vector(0)], [3]));
+        instructions.Add(ResourceTestProgram.EndProgram(pc + 12));
         var program = ResourceTestProgram.Program(instructions.ToArray());
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, ShaderStage.Mesh);
         var request = new ShaderCompileRequest(plan, resources, layout)
@@ -894,11 +900,12 @@ public sealed class Gen5MeshShaderTests
     [Fact]
     public void PairedMeshHalfSelectionDoesNotEmitMaskWorkForNoOps()
     {
-        byte[] Compile(int count)
+        byte[] Compile(int count, params Gen5ShaderInstruction[] prefix)
         {
             var instructions = Enumerable.Range(0, count)
                 .Select(index => ResourceTestProgram.Nop((uint)index * 4))
                 .Append(ResourceTestProgram.EndProgram((uint)count * 4)).ToArray();
+            prefix.CopyTo(instructions, 0);
             var (plan, resources, layout) = ResourceTestProgram.Prepare(
                 ResourceTestProgram.Program(instructions), ShaderStage.Mesh);
             var request = new ShaderCompileRequest(plan, resources, layout)
@@ -911,6 +918,18 @@ public sealed class Gen5MeshShaderTests
             return shader.Spirv;
         }
         Assert.Equal(Compile(1), Compile(8));
+
+        // No lane reads the old register after EXEC narrows.
+        var narrow = ResourceTestProgram.Vopc(0, "VCmpxEqU32", ResourceTestProgram.Operand(0), 0);
+        var move = ResourceTestProgram.Vop1(4, "VMovB32", 4, Gen5Operand.Vector(0));
+        static int Selects(byte[] code) => ReadInstructions(code).Count(i => i.Op == SpirvOp.Select);
+        Assert.Equal(Selects(Compile(2, narrow)), Selects(Compile(2, narrow, move)));
+
+        // A read from the other half needs the original value once per half, across both writes.
+        var add = ResourceTestProgram.Vop2(8, "VAddU32", 4, ResourceTestProgram.Operand(1), Gen5Operand.Vector(4));
+        var read = ResourceTestProgram.ReadLane(12, 5, 4, 33);
+        var baseline = Selects(Compile(4, narrow, ResourceTestProgram.Nop(4), ResourceTestProgram.Nop(8), read));
+        Assert.Equal(baseline + 2, Selects(Compile(4, narrow, move, add, read)));
     }
 
     [Fact]

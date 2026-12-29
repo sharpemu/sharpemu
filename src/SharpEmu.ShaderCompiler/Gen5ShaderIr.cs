@@ -381,6 +381,14 @@ public sealed record Gen5ShaderInstruction(
     public ulong? AddressOffset { get; init; }
 
     public ulong ProgramOffset => AddressOffset ?? Pc;
+
+    private bool ReadsCarry => Opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32" or
+        "VAddCoCiU32" or "VSubCoCiU32" or "VSubrevCoCiU32";
+    // A DPP compare can keep VCC bits in disabled banks, even outside EXEC.
+    internal bool IsDppCompare => Control is Gen5DppControl && Opcode.StartsWith("VCmp", StringComparison.Ordinal);
+    internal bool ReadsLaneMask => Opcode == "VCndmaskB32" || ReadsCarry;
+    internal bool WritesCarry => ReadsCarry || Opcode is "VAddCoU32" or "VSubCoU32" or "VSubrevCoU32";
+
     public uint DestinationWidth => Opcode is "SBcnt1I32B64" or "SFF1I32B64" or "SFlbitI32B64"
         ? 1u : Opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u;
 }
@@ -444,4 +452,39 @@ public sealed record Gen5ShaderProgram(
         Instructions
             .Select(instruction => instruction.Control)
             .OfType<Gen5ImageControl>();
+
+    // The same program holding its instructions, for work that walks them many times.
+    internal Gen5ShaderProgram Held() => Instructions is RemadeInstructions remade ? this with { Instructions = remade.Decoded } : this;
+}
+
+// The instructions of a program whose code is kept. Once it is compiled only another permutation walks them all again, so
+// ReleaseUnused drops a list nothing has read since its last call, and the next reader decodes the code again.
+public sealed class RemadeInstructions(IReadOnlyList<Gen5ShaderInstruction> decoded, Func<IReadOnlyList<Gen5ShaderInstruction>> decode)
+    : IReadOnlyList<Gen5ShaderInstruction>
+{
+    private IReadOnlyList<Gen5ShaderInstruction>? _decoded = decoded;
+    private bool _read = true;
+
+    public int Count { get; } = decoded.Count;
+
+    public Gen5ShaderInstruction this[int index] => Decoded[index];
+
+    internal IReadOnlyList<Gen5ShaderInstruction> Decoded
+    {
+        get
+        {
+            if (!_read) _read = true;
+            return _decoded ??= decode();
+        }
+    }
+
+    public void ReleaseUnused()
+    {
+        if (!_read) _decoded = null;
+        _read = false;
+    }
+
+    public IEnumerator<Gen5ShaderInstruction> GetEnumerator() => Decoded.GetEnumerator();
+
+    System.Collections.IEnumerator System.Collections.IEnumerable.GetEnumerator() => GetEnumerator();
 }

@@ -68,7 +68,8 @@ public static partial class ImageRequestBuilders
         Multisampled: image.Dimension is ImageDimension.Dim2DMsaa or ImageDimension.Dim2DMsaaArray,
         DepthCompare: image.DepthCompare,
         Atomic: image.Atomic,
-        Atomic64: image.NumericClass == ImageNumericClass.Uint64);
+        Atomic64: image.NumericClass == ImageNumericClass.Uint64,
+        CubeView: image.Dimension == ImageDimension.Cube);
 
     // The unsigned format of a signed-integer one: the view of a write-only signed storage image the program writes as
     // unsigned bits (ResourceMaterializer). Undefined for any other format.
@@ -126,7 +127,7 @@ public static partial class ImageRequestBuilders
             ? GuestImageType.Color3D
             : shape.OneDimensional ? GuestImageType.Color1D : GuestImageType.Color2D;
         description.Extent = new Extent3D(1, 1, 1);
-        description.Resources = SubresourceCount.Single;
+        description.Resources = new SubresourceCount(1, shape.CubeView ? 6u : 1u);
         description.BytesPerBlock = shape.Atomic64 ? 8u : 4u;
         description.Samples = shape.Multisampled ? 4u : 1u;
         description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = 0, Pitch = 1, Height = 1 };
@@ -137,7 +138,9 @@ public static partial class ImageRequestBuilders
                 ? ImageViewType.Type3D
                 : shape.OneDimensional
                     ? shape.Arrayed ? ImageViewType.Type1DArray : ImageViewType.Type1D
+                    : shape.CubeView ? ImageViewType.TypeCubeArray
                     : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D,
+            LayerCount = description.Resources.Layers,
             Aspect = depthCompare ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit,
             Usage = storage ? ImageUsageFlags.StorageBit : ImageUsageFlags.SampledBit,
             // A null descriptor's destination selects are all zero (SEL_0), so the hardware reads 0 in every channel
@@ -224,9 +227,10 @@ public static partial class ImageRequestBuilders
                 $"shape={shape} words={string.Join(',', words.Select(word => word.ToString("X8")))}");
         }
 
-        var layerCount = shape.Arrayed ? imageLayers - baseLayer : 1;
+        var layerCount = shape.CubeView ? (imageLayers - baseLayer) / 6 * 6 : shape.Arrayed ? imageLayers - baseLayer : 1;
         var type = shape.OneDimensional
             ? shape.Arrayed ? ImageViewType.Type1DArray : ImageViewType.Type1D
+            : shape.CubeView ? ImageViewType.TypeCubeArray
             : shape.Arrayed ? ImageViewType.Type2DArray : ImageViewType.Type2D;
         return WithMinLod(new ImageViewDescription(format, type, ImageAspectFlags.ColorBit, baseLevel, viewLevels, baseLayer, layerCount, mapping, usage), descriptor, shape, firstLevel);
     }
@@ -417,9 +421,10 @@ public static partial class ImageRequestBuilders
         var layered = type is GuestImageType.Color1DArray or GuestImageType.Color2DArray or GuestImageType.Color2DMsaaArray;
         var imageLayers = layered ? depth : 1;
         // Cube image_load/store can address a face subset. Our 2D-array views need
-        // valid slice bounds, not the six-face alignment required by native cube views.
+        // valid slice bounds, not the six faces of a cube view.
         if (shape.Cube &&
-            (volume || multisampled || width != height || descriptor.BaseArray > descriptor.Depth))
+            (volume || multisampled || width != height || descriptor.BaseArray > descriptor.Depth ||
+             (shape.CubeView && imageLayers < descriptor.BaseArray + 6)))
         {
             throw InvalidDescriptor(
                 $"The cubemap view is invalid: address=0x{address:X16} extent={width}x{height} layers={imageLayers} baseArray={descriptor.BaseArray} samples={samples} " +
@@ -487,7 +492,8 @@ public static partial class ImageRequestBuilders
             : storage && shape.NumericClass == TextureNumericClass.Uint && GuestImageFormat.IsPacked16Unorm((uint)format)
                 ? Format.R16Uint
                 : ViewFormatRules.SrgbStorageFormat(pixelFormat);
-        var viewFormat = storage && storageViewFormat != Format.Undefined ? storageViewFormat : pixelFormat;
+        var viewFormat = !storage ? GuestPixelFormats.SampledViewFormat(format, pixelFormat)
+            : storageViewFormat != Format.Undefined ? storageViewFormat : pixelFormat;
         var blockBytes = GuestPixelFormats.BlockCompressedBytes(format);
         var description = ImageDescription.Create();
         description.Data = new GuestSpan(address, size.Size);
@@ -585,7 +591,10 @@ public static partial class ImageRequestBuilders
             return NullTextureResolution(shape);
         }
 
-        var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture);
+        var request = new ImageRequest(description, view, storage ? ImageRole.StorageImage : ImageRole.Texture)
+        {
+            MetadataAddress = !storage && !shape.R128 && descriptor.MetadataCompress ? descriptor.MetadataAddress << 8 : 0,
+        };
         if (ImageClearTrace.Enabled && volume)
         {
             request.TraceTextureMetadataAddress = descriptor.MetadataAddress << 8;

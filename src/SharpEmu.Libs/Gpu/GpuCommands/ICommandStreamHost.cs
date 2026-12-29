@@ -170,6 +170,9 @@ public interface ICommandStreamHost
         return TryReadGuestWaitOperand(address, destination);
     }
 
+    // What a wait of the queue would read now, without an effect and without waiting. False when only the wait can tell.
+    bool TryPeekWaitOperand(int queueId, ulong address, Span<byte> destination) => false;
+
     // Draws resolve ahead of the stream on this many worker threads; zero resolves them on the stream thread.
     int ResolveWorkerCount => 0;
 
@@ -213,12 +216,15 @@ public interface ICommandStreamHost
     // Starts a slice of a submission; the geometry snapshots were captured when it was submitted.
     void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots);
 
-    // The stream passed a point the guest CPU orders its stores against without a new submission: a wait met by a
-    // label in guest memory, or a rewind whose valid bit is set. Commands after it must see the CPU's earlier stores, so
-    // a host that captures guest memory once per stretch of the stream starts a new stretch here.
-    void NoteGuestOrderPoint()
+    // The stream passed a point the guest orders its stores against: a submission, a wait the guest can meet (a label it stored, a
+    // semaphore, an atomic compare, a flip, a display buffer) or a rewind made valid. The commands after it must see what the guest
+    // stored before the given time (GuestClock), so a host that captures guest memory once per stretch of the stream starts a new one here.
+    void NoteGuestOrderPoint(long guestTime)
     {
     }
+
+    // The newest of these times.
+    long NewestGuestOrderPoint => long.MaxValue;
 
     // The stream passed a wait (on memory, a semaphore, an atomic compare, a rewind, a flip or a display buffer), signaled
     // a semaphore, applied an atomic operation or released a completion (a label, an interrupt, a flip): the guest may
@@ -285,9 +291,8 @@ public interface ICommandStreamHost
     // True when a read-modify-write must wait for the same reason; the caller suspends and retries.
     bool MustHoldForCrossQueueOrder(int queueId) => false;
 
-    bool IsPlainMemory(ulong address, ulong size) => false;
-
-    bool TryCopyOnGpu(ulong destination, ulong source, ulong size) => false;
+    // The same before a fill or copy, which the host may order behind that label itself.
+    bool MustHoldTransfer(int queueId, ulong destination, ulong size) => MustHoldForCrossQueueOrder(queueId);
 
     // Returns false when a pending publication hides the bytes from the command processor.
     bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)

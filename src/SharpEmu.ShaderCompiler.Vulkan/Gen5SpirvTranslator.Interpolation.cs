@@ -280,16 +280,45 @@ public static partial class Gen5SpirvTranslator
             vgpr++;
         }
 
-        // The offset of sample 0 from the pixel center, in pixels, at the 2x2 quad position of the fragment: the four programmed
-        // locations are constants of the program (PixelSampleZero) and the fragment's window coordinates pick one. Whole window
-        // coordinates start at the target's origin, which is the guest's too when its window offset is even.
-        private uint EmitSampleZeroOffset(uint fragCoord)
+        // The fragment's place in its 2x2 quad, x + 2 * y. Whole window coordinates start at the target's origin, which is the
+        // guest's too when its window offset is even.
+        private uint QuadPixel(uint fragCoord)
         {
             uint Parity(uint component) => BitwiseAnd(
                 _module.AddInstruction(SpirvOp.ConvertFToU, _uintType,
                     _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, fragCoord, component)),
                 UInt(1));
-            var quad = IAdd(Parity(0), _module.AddInstruction(SpirvOp.IMul, _uintType, Parity(1), UInt(2)));
+            return IAdd(Parity(0), _module.AddInstruction(SpirvOp.IMul, _uintType, Parity(1), UInt(2)));
+        }
+
+        // A pixel the draw's quad coverage leaves no sample is a helper of its quad from the start: it writes no color, depth
+        // or memory, and its neighbours keep their derivatives.
+        private void EmitQuadCoverage()
+        {
+            var shift = ShiftLeftLogical(QuadPixel(Load(_vec4Type, _fragCoordInput)), UInt(3));
+            var samples = BitwiseAnd(ShiftRightLogical(LoadShaderDataDword(UInt(_request.Bindings.QuadCoverageDword)), shift), UInt(0xFF));
+            var dropped = _module.AddInstruction(SpirvOp.IEqual, _boolType, samples, UInt(0));
+            var helper = _module.AddGlobalVariable(_privateUintPointer, SpirvStorageClass.Private, UInt(0));
+            _flagVariables.Add(helper);
+            _interfaces.Add(helper);
+            Store(helper, _module.AddInstruction(SpirvOp.LogicalOr, _boolType, Load(_boolType, HelperInvocationInput()), dropped));
+            _helperInvocationInput = helper;
+            _module.AddExtension("SPV_EXT_demote_to_helper_invocation");
+            _module.AddCapability(SpirvCapability.DemoteToHelperInvocation);
+            EmitConditional(dropped, () => _module.AddStatement(SpirvOp.DemoteToHelperInvocation));
+            if (!_request.PixelQuadSamples) return;
+            var maskArray = _module.TypeArray(_intType, 1);
+            var output = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Output, maskArray), SpirvStorageClass.Output);
+            _module.AddDecoration(output, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.SampleMask);
+            _interfaces.Add(output);
+            Store(output, _module.AddInstruction(SpirvOp.CompositeConstruct, maskArray, Bitcast(_intType, samples)));
+        }
+
+        // The offset of sample 0 from the pixel center, in pixels, at the 2x2 quad position of the fragment: the four programmed
+        // locations are constants of the program (PixelSampleZero) and the fragment's window coordinates pick one.
+        private uint EmitSampleZeroOffset(uint fragCoord)
+        {
+            var quad = QuadPixel(fragCoord);
             uint Pick(bool vertical)
             {
                 var (x, y) = PixelSampleZero.Offset(_pixelSampleZero, 0, 0);

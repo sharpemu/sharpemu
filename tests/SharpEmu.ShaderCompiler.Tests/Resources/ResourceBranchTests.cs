@@ -263,10 +263,12 @@ public class ResourceBranchTests
     private protected static readonly uint[] VolumeImage = [.. ResourceTrackerTests.ImageDescriptor()[..3],
         (ResourceTrackerTests.ImageDescriptor()[3] & 0x0FFFFFFFu) | (GuestImageFormat.ImageType3D << 28), 0, 0, 0, 0];
 
-    [Fact]
-    public void NullVolumeSampleSharesTheVolumeSpecializationButARealPlaneDoesNot()
+    [Theory]
+    [InlineData("ImageSampleLz")]
+    [InlineData("ImageStore")]
+    public void NullAndBoundVolumesShareASpecializationButPlanesDoNot(string opcode)
     {
-        var plan = Extract(Program(Image(0, "ImageSampleLz", 0, 8, dimension: 2), EndProgram(8)), userDataCount: 12);
+        var plan = Extract(Program(Image(0, opcode, 0, 8, dimension: 2), EndProgram(8)), userDataCount: 12);
         ResourceRuntimeInputs Texture(uint[] words) => Inputs([.. words, 0, 0, 0, 0], readCleanMemory: CleanRead);
         var empty = Materialize(plan, Texture(new uint[8]), out var absent);
         var filled = Materialize(plan, Texture(VolumeImage), out var volume);

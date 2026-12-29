@@ -1561,6 +1561,26 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Null(templates.Predict(pair, inputs, banks, out _));
     }
 
+    // The guest can put a function into a call table later. So each draw of a linked program reads the table, also of one that holds no function yet.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawOfALinkedProgramIsNeitherKeptNorPredicted(bool linked)
+    {
+        var (pair, banks) = ((VertexShader, PixelShader), Banks());
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Vertex, Bindings = new BindingLayout(), IsLinked = linked };
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        (record.State.ColorCount, record.State.PixelActive) = (1, false);
+        record.State.Programs = Programs(vertexStage: Stage(program));
+        Assert.Equal(linked ? "vertex_calls" : null, SharpEmu.Libs.Gpu.Direct.DirectDraws.Refuses(record, indirect: false));
+        Assert.Equal(!linked, RenderExecutor.StoresNothing(program));
+
+        var inputs = new AgcExports.HeldWriterTemplates.Inputs(1, 0, banks.Context.ShaderStages, -1, -1, _executor.ProgramTargets(banks));
+        var templates = new AgcExports.HeldWriterTemplates(new TestWordMemory().Read, null);
+        templates.Learn(pair, inputs, record);
+        Assert.Equal(linked, templates.Predict(pair, inputs, banks, out _) is null);
+    }
+
     [Fact]
     public void TargetRestoreWitnessFollowsRebuiltAttachmentsAndResetsWithTheDraw()
     {
@@ -1742,17 +1762,23 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.NotEqual(_host.DynamicStates[1], _host.DynamicStates[2]);
     }
 
-    [Fact]
-    public void ShaderBufferWrites_EndRenderingAndBarrierAfterTheDraw()
+    // The next flush or wait of the guest orders what a draw stores, unless the guest orders the pixels of its draws without one.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ShaderBufferWrites_EndRenderingAndBarrierAfterADrawWithOrderedPixels(bool ordered)
     {
         var written = new BufferResourceInfo(false, true, false, false, false, 4);
         var descriptor = BufferDescriptor(VertexBase, 4, 16);
         _pipelines.Graphics = Programs(
             vertexStage: Stage(Program(ShaderStageKind.Vertex, buffers: [written]), buffers: [descriptor]),
             pixelStage: Stage(Program(ShaderStageKind.Pixel, buffers: [written]), buffers: [descriptor]));
-        _executor.DrawIndexed(1, Banks(), Indexed(3));
+        var banks = Banks();
+        banks.Context.ShaderInterface.DepthShaderControl = DepthShaderControlRegisters.Decode(ordered ? 1u << 16 : 0);
+        _executor.DrawIndexed(1, banks, Indexed(3));
 
-        AssertOrder("draw_indexed 3 1 0 0 0", "end_rendering", $"write_barrier {PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit}", "reset_bindings");
+        if (ordered) AssertOrder("draw_indexed 3 1 0 0 0", "end_rendering", $"write_barrier {PipelineStageFlags.VertexShaderBit | PipelineStageFlags.FragmentShaderBit}", "reset_bindings");
+        else Assert.DoesNotContain(_host.Calls, call => call.StartsWith("write_barrier", StringComparison.Ordinal));
     }
 
     [Fact]

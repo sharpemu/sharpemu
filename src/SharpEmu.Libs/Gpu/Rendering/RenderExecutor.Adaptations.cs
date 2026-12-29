@@ -43,11 +43,7 @@ public sealed partial class RenderExecutor
             return false;
         }
 
-        // Later draws can read these stores before flip. Do not defer their producer.
-        if (state.ColorCount == 0 && !state.Depth.HasTarget && state.PixelActive &&
-            programs.PixelInput.Stage.Program is { Images.Length: > 0 } &&
-            !DrawWritesMemory(programs.PixelInput.Stage) && !DrawWritesMemory(programs.VertexInput.Stage) &&
-            _host.TryRetainTargetlessDraw(banks, programs, in arguments))
+        if (MayBeRetained(in state) && _host.TryRetainTargetlessDraw(banks, programs, in arguments))
         {
             TraceTargetlessAttachments(banks, arguments.SubmitId);
             TraceDrawDisposition(banks, in draw, "retained-targetless-draw");
@@ -56,6 +52,12 @@ public sealed partial class RenderExecutor
 
         return true;
     }
+
+    // Later draws can read what a draw stores before the flip: only one that stores nothing is kept for it.
+    private bool MayBeRetained(in DrawState state) =>
+        state.ColorCount == 0 && !state.Depth.HasTarget && state.PixelActive &&
+        state.Programs is { Available: true, PixelInput.Stage.Program.Images.Length: > 0 } programs &&
+        !DrawWritesMemory(programs.PixelInput.Stage) && !DrawWritesMemory(programs.VertexInput.Stage);
 
     private static void TraceDrawDisposition(RegisterBanks banks, in DrawCall draw, string reason)
     {
@@ -131,7 +133,7 @@ public sealed partial class RenderExecutor
 
         var slot = state.Colors[0].Slot;
         var words = context.ColorTargets[slot];
-        return words.DccEnabled && words.ClearWord0 == 0 && context.ColorClearWord1[slot] == 0;
+        return words.DccEnabled && words.ClearWords == 0;
     }
 
     // The quad covers the clip volume when its positions span [-1, 1] on both axes.

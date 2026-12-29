@@ -162,6 +162,25 @@ public sealed class Gen5WaveLoweringTests
         Assert.True(omit ? count == 0 : count >= 2);
     }
 
+    // Whichever register holds a mask, a lane that selects by it reads its own bit from a flag.
+    [Theory]
+    [InlineData(20u, 32u)]
+    [InlineData(106u, 32u)]
+    [InlineData(107u, 32u)]
+    [InlineData(20u, 64u)]
+    public void AMaskReadPerLane_HasAFlagUnderMaximalReconvergence(uint mask, uint wave)
+    {
+        var (plan, resources, layout) = Prepare(Program(
+            new(0, Gen5ShaderEncoding.Vop3, "VCmpLtU32", [0u, 0u], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)], [Gen5Operand.Scalar(mask)],
+                new Gen5Vop3Control(0, 0, 0, false, 0, mask)),
+            Vop3(8, "VCndmaskB32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1), Gen5Operand.Scalar(mask)),
+            BufferAccess(16, "BufferStoreDword", 4, vectorData: 2, offsetEnabled: true, vectorAddress: 0), EndProgram(24)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = wave, LocalSizeX = wave, HostComputeSubgroup32 = wave == 64, MaximalReconvergence = true };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Assert.Contains(Parse(shader.Spirv).Instructions, instruction => instruction.Op == SpirvOp.ExecutionMode &&
+            instruction.Operands[1] == (uint)SpirvExecutionMode.MaximallyReconvergesKhr);
+    }
+
     [Fact]
     public void OnlyTheEmulatedLoweringDeclaresTheExchange()
     {
@@ -210,12 +229,12 @@ public sealed class Gen5WaveLoweringTests
         Assert.Equal(0, module.Count(SpirvOp.ControlBarrier));
     }
 
-    // A paired wave runs on one host subgroup whose invocations are not in lockstep. Its LDS write reaches the
-    // next read through a barrier: the whole group's when the group is one wave, otherwise the subgroup's.
+    // The invocations of a wave are not in lockstep, so its LDS write reaches the next read through a barrier: the whole
+    // group's where the halves of its one wave run apart and meet before the read, the subgroup's where lanes are paired.
     [Theory]
-    [InlineData(64u, 2u)]
-    [InlineData(128u, 3u)]
-    public void PairedWave64_OrdersSharedMemoryPhasesWithinOneWave(uint threads, uint execution)
+    [InlineData(64u, 2u, 1)]
+    [InlineData(128u, 3u, 2)]
+    public void Wave64_OrdersSharedMemoryPhasesWithinOneWave(uint threads, uint execution, int barriers)
     {
         var (plan, resources, layout) = Prepare(DataShareProgram(false));
         var request = new ShaderCompileRequest(plan, resources, layout) { HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = threads };
@@ -231,7 +250,7 @@ public sealed class Gen5WaveLoweringTests
             offset += checked((int)(instruction >> 16) * 4);
         }
 
-        Assert.Equal(2, scopes.Count);
+        Assert.Equal(barriers, scopes.Count);
         Assert.All(scopes, scope => Assert.Equal(new[] { execution, 2u, 0x108u }, scope));
     }
 

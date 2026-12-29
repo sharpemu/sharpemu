@@ -10,11 +10,24 @@ namespace SharpEmu.ShaderCompiler.Tests.Resources;
 public sealed class SpecializationGuardTests
 {
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void EveryBufferBitMatchesFullSpecialization(bool formatted)
+    [InlineData(0xFFFF, false)]
+    [InlineData(0x10000, true)]
+    public void AStoreReportsItsPagesInABufferFromOneMegabyteOn(uint records, bool reports)
     {
-        var plan = Extract(Program(BufferLoad(0, 0, formatted: formatted), EndProgram(8)), userDataCount: 4);
+        var plan = Extract(Program(BufferStore(0, 0), EndProgram(8)), userDataCount: 4);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x8000, 16u << 16, records, 0xFAC]), ref snapshot, ref specialization));
+        Assert.Equal(reports, Assert.Single(specialization.Buffers).ReportsPages);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void EveryBufferBitMatchesFullSpecialization(bool formatted, bool stored)
+    {
+        var plan = Extract(Program(stored ? BufferStore(0, 0) : BufferLoad(0, 0, formatted: formatted), EndProgram(8)), userDataCount: 4);
         uint[] original = [0x8000, 16u << 16, 64, 0xFAC];
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();

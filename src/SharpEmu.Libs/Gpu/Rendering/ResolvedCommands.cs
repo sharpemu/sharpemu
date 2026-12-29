@@ -113,6 +113,7 @@ internal sealed class ResolvedDraw
     public bool PrimitiveRestart;
     public GuestPrimitiveType PrimitiveType;
     public uint ObjectId;
+    public uint QuadCoverage;
     public DrawEmission Emission;
     public uint[]? IndirectOffsets;
     public uint IndirectBytes;
@@ -163,6 +164,7 @@ internal sealed class ResolvedDraw
         Topology = source.Topology;
         PrimitiveRestart = source.PrimitiveRestart;
         PrimitiveType = source.PrimitiveType;
+        QuadCoverage = source.QuadCoverage;
         Emission = source.Emission;
         Index = source.Index;
         TessellationIndexAddress = source.TessellationIndexAddress;
@@ -214,6 +216,7 @@ internal sealed class ResolvedDraw
         PrimitiveRestart = false;
         PrimitiveType = default;
         ObjectId = 0;
+        QuadCoverage = 0;
         Emission = default;
         IndirectOffsets = null;
         IndirectBytes = 0;
@@ -259,7 +262,7 @@ internal sealed class ResolvedDraw
 internal readonly record struct MetadataBufferProbe(ulong Address, ulong Size, bool Written, bool Read);
 
 internal readonly record struct ConstantFillCandidate(ulong Address, ulong Size, uint Value);
-internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth);
+internal readonly record struct HtileDepthClear(ulong Address, ulong Size, float Depth, bool Stencil);
 
 internal readonly record struct BoundedCopyCandidate(ulong Destination, ulong Source, ulong Modulus, ulong Words)
 {

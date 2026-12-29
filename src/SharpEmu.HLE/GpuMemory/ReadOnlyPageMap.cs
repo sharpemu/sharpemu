@@ -23,8 +23,7 @@ internal static class ReadOnlyPageMap
         }
     }
 
-    // Under the block lock of the range's pages, which lie in one tracking block: no other writer of these words runs,
-    // except Clear on another thread, so each word is changed atomically.
+    // Two threads that open different pages of one tracking block, and Clear, can change one word at a time, so each is changed atomically.
     internal static void Note(ulong address, ulong size, bool readOnly)
     {
         var bits = Volatile.Read(ref _bits);

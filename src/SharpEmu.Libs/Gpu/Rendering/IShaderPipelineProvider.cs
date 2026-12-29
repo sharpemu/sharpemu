@@ -227,6 +227,10 @@ public interface IShaderPipelineProvider
 
     Task? GetComputePipelineCompletion(ShaderProgram program) => null;
 
+    // The compile of a module that drivers need seconds for, in front of the others from now on. Null for a larger module, and for
+    // one that has compiled for a minute.
+    Task? SmallModuleCompile(ShaderProgram program) => null;
+
     // Whether a session saw this linked program's module compile for minutes (ShaderPrewarmList.IsSlowLinkedCompile).
     bool IsSlowLinkedCompile(ulong hash) => false;
 

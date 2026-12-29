@@ -489,10 +489,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan VideoOut recreating swapchain after {operation}: {result}");
             _scheduler?.WaitForHandedOffSubmissions();
-            lock (_queueGate)
-            {
-                _vk.DeviceWaitIdle(_device);
-            }
+            WaitForDevice();
 
             DrainFrameSlots();
             CollectCompletedGuestSubmissions(waitForOldest: false);
@@ -504,6 +501,16 @@ internal static unsafe partial class VulkanVideoPresenter
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan VideoOut recreated swapchain: " +
                 $"{_extent.Width}x{_extent.Height}, format={_swapchainFormat}");
+        }
+
+        // Vulkan lets nobody submit to any queue of the device meanwhile. The readbacks have a queue and a thread of their own.
+        private void WaitForDevice()
+        {
+            lock (_queueGate)
+            lock (_bufferCache?.AsyncReadback?.QueueGate ?? _queueGate)
+            {
+                _vk.DeviceWaitIdle(_device);
+            }
         }
 
         private void QueueSplashReplayAfterSwapchainRecreate()

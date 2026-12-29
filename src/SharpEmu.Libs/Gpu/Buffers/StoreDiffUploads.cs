@@ -21,12 +21,23 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     internal const int MergeGapBytes = 64;
 
     private const ulong PageMask = PageBytes - 1;
+    private const byte Set = byte.MaxValue;
+
+    // What guest memory and the buffer last held alike on a page: its last upload, download or write of the queue.
+    internal sealed class Shadow
+    {
+        public readonly byte[] Bytes = new byte[PageBytes];
+        // Set where the buffer got the byte from the CPU or the queue since the page was read back for a merge.
+        public byte[]? Sent;
+        // Set where a write of the emulator replaced the byte since the last upload.
+        public byte[]? Replaced;
+    }
 
     // Reports come from the thread that records, uploads from the render and command threads, and downloads from
     // either plus readback completions: one lock covers the set and the shadows.
     private readonly object _lock = new();
     private readonly HashSet<ulong> _tracked = [];
-    private readonly Dictionary<ulong, byte[]> _shadows = [];
+    private readonly Dictionary<ulong, Shadow> _shadows = [];
     private readonly byte[] _snapshot = new byte[PageBytes];
     private readonly List<(int Offset, int Length)> _runs = [];
     private readonly List<BufferCopy> _result = [];
@@ -45,10 +56,13 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    private bool IsUntracked(ulong address, ulong size) =>
+        size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address >= Volatile.Read(ref _trackedMax) + PageBytes;
+
     // Whether a shader stored to a page of the range through a device address (Track; a page stays tracked).
     internal bool AnyTracked(ulong address, ulong size)
     {
-        if (size == 0 || address + size <= Volatile.Read(ref _trackedMin) || address >= Volatile.Read(ref _trackedMax) + PageBytes)
+        if (IsUntracked(address, size))
             return false;
         lock (_lock)
         {
@@ -58,6 +72,19 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
 
         return false;
+    }
+
+    // The pages of the range that a shader stored to through a device address.
+    internal void VisitTracked(ulong address, ulong size, Action<ulong> visit)
+    {
+        if (IsUntracked(address, size))
+            return;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+                if (_tracked.Contains(page))
+                    visit(page);
+        }
     }
 
     // Marks every tracker page of the range as one a shader stored to.
@@ -194,21 +221,72 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             if (_shadows.Count >= MaxShadows)
                 return false;
 
-            shadow = ArrayPool<byte>.Shared.Rent(PageBytes);
-            _snapshot.CopyTo(shadow, 0);
-            _shadows.Add(page, shadow);
+            _shadows.Add(page, shadow = new Shadow());
+            _snapshot.CopyTo(shadow.Bytes, 0);
             return false;
         }
 
-        ComputeRuns(shadow.AsSpan(0, PageBytes), _snapshot, _runs);
-        _snapshot.CopyTo(shadow, 0);
+        ComputeRuns(shadow.Bytes, _snapshot, _runs);
+        if (shadow.Replaced is { } replaced)
+        {
+            AddReplaced(replaced.AsSpan(0, PageBytes), _runs);
+            ArrayPool<byte>.Shared.Return(replaced);
+            shadow.Replaced = null;
+        }
+
+        _snapshot.CopyTo(shadow.Bytes, 0);
+        foreach (var (offset, length) in _runs)
+            shadow.Sent?.AsSpan(offset, length).Fill(Set);
         return true;
+    }
+
+    // The replaced bytes outside the runs. They equal the old ones, and what lies between them may be a shader's: only they go.
+    private static void AddReplaced(Span<byte> replaced, List<(int Offset, int Length)> runs)
+    {
+        foreach (var (offset, length) in runs)
+            replaced.Slice(offset, length).Clear();
+        for (var end = 0; replaced[end..].IndexOf(Set) is >= 0 and var skipped;)
+        {
+            var start = end + skipped;
+            var length = replaced[start..].IndexOf((byte)0);
+            end = length < 0 ? PageBytes : start + length;
+            runs.Add((start, end - start));
+        }
     }
 
     private void DropShadow(ulong page)
     {
-        if (_shadows.Remove(page, out var shadow))
-            ArrayPool<byte>.Shared.Return(shadow);
+        if (_shadows.Remove(page, out var shadow) && shadow.Replaced is { } replaced) ArrayPool<byte>.Shared.Return(replaced);
+    }
+
+    // A write of the emulator (a file read, a copy) replaced the range, whatever a shader stored there before. Where the new bytes
+    // equal the old ones of guest memory, no comparison tells them from bytes nobody wrote: the next upload sends them all.
+    public void NoteReplaced(ulong address, ulong size)
+    {
+        if (IsUntracked(address, size))
+            return;
+
+        lock (_lock)
+        {
+            var end = Math.Min(address + size, _trackedMax + PageBytes);
+            for (var page = Math.Max(address & ~PageMask, _trackedMin); page < end; page += PageBytes)
+            {
+                if (!_shadows.TryGetValue(page, out var shadow))
+                    continue;
+
+                var from = (int)(Math.Max(address, page) - page);
+                var length = (int)(Math.Min(address + size, page + PageBytes) - page) - from;
+                if (length == PageBytes)
+                {
+                    DropShadow(page);
+                    continue;
+                }
+
+                if (shadow.Replaced is null)
+                    Array.Clear(shadow.Replaced = ArrayPool<byte>.Shared.Rent(PageBytes));
+                shadow.Replaced.AsSpan(from, length).Fill(Set);
+            }
+        }
     }
 
     // A shadow must say what the cache buffer holds, since the next diff sends only the bytes that differ from it. The
@@ -243,7 +321,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                     {
                         var length = (int)(pieceEnd - cursor);
                         var staged = copy.SrcOffset + (cursor - address);
-                        shadow.AsSpan((int)(cursor - page), length).CopyTo(source.MappedRange(staged, length));
+                        shadow.Bytes.AsSpan((int)(cursor - page), length).CopyTo(source.MappedRange(staged, length));
                         source.Flush(staged, (ulong)length);
                     }
 
@@ -253,11 +331,11 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // The owner of the range retired and its pages went back to the CPU: the next owner's buffer holds none of the
-    // shadows' bytes, so its first upload of each page must be whole.
+    // The buffer holds none of the shadows' bytes any more, so the next upload of each page must be whole: its owner retired and
+    // the pages went back to the CPU, other memory is mapped there, or it took bytes that guest memory never had.
     public void DropShadows(ulong address, ulong size)
     {
-        if (Volatile.Read(ref _trackedCount) == 0 || size == 0)
+        if (IsUntracked(address, size))
             return;
 
         lock (_lock)
@@ -265,75 +343,99 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             if (_shadows.Count == 0)
                 return;
 
-            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+            var end = Math.Min(address + size, _trackedMax + PageBytes);
+            for (var page = Math.Max(address & ~PageMask, _trackedMin); page < end; page += PageBytes)
                 DropShadow(page);
         }
     }
 
-    // The bytes a merge readback starts from (MergeShaderBytes), or null when the page has no shadow.
-    internal byte[]? CopyShadow(ulong page)
+    internal bool HasShadow(ulong page)
+    {
+        lock (_lock) return _shadows.ContainsKey(page);
+    }
+
+    // The bytes a merge readback starts from (TryMergeShaderBytes), or null when the page has no shadow.
+    internal byte[]? BeginMerge(ulong page, out Shadow? shadow)
     {
         lock (_lock)
-            return _shadows.TryGetValue(page, out var shadow) ? shadow.AsSpan(0, PageBytes).ToArray() : null;
+        {
+            if (!_shadows.TryGetValue(page, out shadow))
+                return null;
+            shadow.Sent = new byte[PageBytes];
+            return [.. shadow.Bytes];
+        }
     }
 
     // A shader store reported on a page the CPU had written leaves the shader's bytes in the buffer only. Guest memory still
     // holds what the shadow holds there, so a later CPU write of those same bytes (a frame's text written again) looks like
     // no change and never reaches the buffer. read is the page read back from the buffer after the report, begin its shadow
-    // when the read started. A unit the shader changed (read differs from begin) that no upload since (shadow) and no CPU
-    // write since (guest memory) changed goes into guest memory and the shadow, as a download would put it; a CPU write of
-    // the old bytes is then a change the next diff sends.
-    internal void MergeShaderBytes(ulong page, byte[] begin, ReadOnlySpan<byte> read, Func<ulong, ReadOnlySpan<byte>, bool> writeGuest)
+    // when the read started. In a unit that no CPU write since (guest memory) changed, the bytes the shader changed (read differs
+    // from begin) and nothing was sent to since go into guest memory and the shadow, as a download would put them; a CPU write of
+    // the old bytes is then a change the next diff sends. Guest memory is compared and changed in one step, so that a write
+    // landing meanwhile stays; one that landed before with the same bytes is told by Replaced. A page with another shadow by now
+    // is other memory, or was uploaded whole: nothing of the read belongs there. False when guest memory cannot be entered now.
+    internal unsafe bool TryMergeShaderBytes(ulong page, Shadow shadow, byte[] begin, ReadOnlySpan<byte> read, IGuestBackedSpace backing)
     {
         lock (_lock)
         {
-            if (!_shadows.TryGetValue(page, out var shadow) || !guest.TryRead(page, _snapshot))
-                return;
-
-            var runStart = -1;
-            for (var offset = 0; offset <= PageBytes; offset += 8)
+            if (!ReferenceEquals(_shadows.GetValueOrDefault(page), shadow))
+                return true;
+            if (!backing.TryEnterBackingAliasAccess(out var lease))
+                return false;
+            try
             {
-                var take = offset < PageBytes &&
-                    MemoryMarshal.Read<ulong>(read[offset..]) != MemoryMarshal.Read<ulong>(begin.AsSpan(offset)) &&
-                    MemoryMarshal.Read<ulong>(shadow.AsSpan(offset)) == MemoryMarshal.Read<ulong>(begin.AsSpan(offset)) &&
-                    MemoryMarshal.Read<ulong>(_snapshot.AsSpan(offset)) == MemoryMarshal.Read<ulong>(begin.AsSpan(offset));
-                if (take)
+                if (!backing.TryResolveBackingAlias(page, PageBytes, out var alias))
+                    return true;
+
+                var current = new Span<long>((void*)alias, PageBytes / sizeof(long));
+                var uploaded = MemoryMarshal.Cast<byte, long>(shadow.Bytes.AsSpan());
+                var before = MemoryMarshal.Cast<byte, long>(begin);
+                var stored = MemoryMarshal.Cast<byte, long>(read);
+                var sent = MemoryMarshal.Cast<byte, long>(shadow.Sent.AsSpan());
+                var replaced = MemoryMarshal.Cast<byte, long>(shadow.Replaced.AsSpan());
+                for (var unit = 0; unit < before.Length; unit++)
                 {
-                    if (runStart < 0) runStart = offset;
-                    continue;
+                    var newer = replaced.IsEmpty ? sent[unit] : sent[unit] | replaced[unit];
+                    var merged = (stored[unit] & ~newer) | (before[unit] & newer);
+                    if (merged != before[unit] && Interlocked.CompareExchange(ref current[unit], merged, before[unit]) == before[unit])
+                        uploaded[unit] = (stored[unit] & ~newer) | (uploaded[unit] & newer);
                 }
 
-                if (runStart < 0)
-                    continue;
-
-                var bytes = read[runStart..offset];
-                if (writeGuest(page + (ulong)runStart, bytes))
-                    bytes.CopyTo(shadow.AsSpan(runStart));
-                runStart = -1;
+                shadow.Sent = null;
+                return true;
+            }
+            finally
+            {
+                backing.ExitBackingAliasAccess(lease);
             }
         }
     }
 
-    // Guest memory just received downloaded bytes: they are what the CPU sees now, not a CPU change to upload.
+    // Guest memory just received bytes that the buffer holds, too, downloaded or written by the queue: they are what the CPU sees
+    // now, not a CPU change to upload, and the CPU writing back what they replaced is one. A whole page gets a shadow, so that its
+    // next upload spares what a shader has stored there since.
     public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
     {
-        if (Volatile.Read(ref _trackedCount) == 0 || bytes.IsEmpty)
+        if (IsUntracked(address, (ulong)bytes.Length))
             return;
 
         var end = address + (ulong)bytes.Length;
         lock (_lock)
         {
-            if (_shadows.Count == 0)
-                return;
-
             for (var page = address & ~PageMask; page < end; page += PageBytes)
             {
-                if (!_shadows.TryGetValue(page, out var shadow))
-                    continue;
-
                 var from = Math.Max(address, page);
                 var to = Math.Min(end, page + PageBytes);
-                bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.AsSpan((int)(from - page)));
+                if (!_shadows.TryGetValue(page, out var shadow))
+                {
+                    if (to - from < PageBytes || _shadows.Count >= MaxShadows || !_tracked.Contains(page))
+                        continue;
+
+                    _shadows.Add(page, shadow = new Shadow());
+                }
+
+                bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.Bytes.AsSpan((int)(from - page)));
+                shadow.Sent?.AsSpan((int)(from - page), (int)(to - from)).Fill(Set);
             }
         }
     }

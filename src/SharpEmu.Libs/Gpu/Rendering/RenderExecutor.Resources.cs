@@ -18,7 +18,7 @@ public sealed partial class RenderExecutor
         program.UsesDeviceAddresses || WritesStorageImage(program);
 
     private static bool StoresToNonBufferMemory(ShaderProgramInfo program) =>
-        program.WritesDeviceAddresses || program.CallRecordCallees.Count != 0 || WritesStorageImage(program);
+        program.WritesDeviceAddresses || program.IsLinked || program.CallRecordCallees.Count != 0 || WritesStorageImage(program);
 
     private bool HasBufferWrites(ShaderStageResources stage)
     {

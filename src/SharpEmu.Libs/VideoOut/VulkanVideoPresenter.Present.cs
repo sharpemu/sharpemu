@@ -552,14 +552,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
             presenter.Run();
         }
-        catch (Exception exception)
+        catch (Exception exception) when (ReportFailure(exception))
         {
             lock (_gate)
             {
                 _presenterStartupFailure = exception;
                 _activePresenter?.CommandStream.Fail();
             }
-            Console.Error.WriteLine($"[LOADER][ERROR] Vulkan VideoOut presenter failed: {exception}");
         }
         finally
         {
@@ -571,6 +570,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 System.Threading.Monitor.PulseAll(_gate);
             }
         }
+    }
+
+    // A filter runs before the window closes on the way out, which ends the process.
+    private static bool ReportFailure(Exception exception)
+    {
+        Console.Error.WriteLine($"[LOADER][ERROR] Vulkan VideoOut presenter failed: {exception}");
+        return true;
     }
 
     /// <summary>

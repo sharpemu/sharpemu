@@ -122,6 +122,15 @@ public sealed class CompactMemoryAccessPolicyTests
         var compact = Compile(program, compact: true, ShaderStage.Vertex);
         var standard = Compile(program, compact: false, ShaderStage.Vertex);
         Assert.True(compact.Length * 2 < standard.Length, $"{compact.Length} compact against {standard.Length} default bytes");
+
+        var pair = Program([.. code.Take(6), EndProgram(0x28)]);
+        // Entry and format decoder, plus one shared rounding function without native halves.
+        var native = Compile(pair, false, ShaderStage.Vertex, nativeHalf: true);
+        Assert.Equal([0u, 0u], RuntimeBufferFormatTests.FunctionControls(native));
+        // The four components share the aligned words. Two five-way lookups per component alone need 32 comparisons.
+        var decoder = Opcodes(native).SkipWhile(op => op != SpirvOp.FunctionEnd);
+        Assert.True(decoder.Count(op => op == SpirvOp.IEqual) < 32);
+        Assert.Equal([0u, 0u, 0u], RuntimeBufferFormatTests.FunctionControls(Compile(pair, false, ShaderStage.Vertex)));
     }
 
     // Ghost of Yotei's compute program F84BC15C66F7B4DB makes ~128 D16 xyzw and x formatted reads through V#s it loads
@@ -177,6 +186,7 @@ public sealed class CompactMemoryAccessPolicyTests
         Assert.NotNull(layout.Find(DescriptorBindingKind.DeviceAddressFallback));
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+        Assert.All(RuntimeBufferFormatTests.FunctionControls(shader.Spirv), control => Assert.Equal(0u, control & 2));
         var compact = Opcodes(shader.Spirv);
         var standard = Opcodes(Compile(program, compact: false));
         // The invocation reports its first and last missing pages when it ends, not one per dword; a load no longer branches.
@@ -186,6 +196,25 @@ public sealed class CompactMemoryAccessPolicyTests
         var compactBranches = compact.Count(op => op == SpirvOp.BranchConditional);
         var standardBranches = standard.Count(op => op == SpirvOp.BranchConditional);
         Assert.True(compactBranches * 2 < standardBranches, $"{compactBranches} compact against {standardBranches} default conditional branches");
+    }
+
+    [Fact]
+    public void DeviceRangeSharesTheBufferLimit()
+    {
+        static List<SpirvOp> Load(uint count, bool compact) => Opcodes(Compile(Program(
+            Vop2(0, "VAddU32", 2, Operand(unchecked((uint)InputAddress)), Gen5Operand.Vector(0)),
+            ReadFirstLane(8, 12, 2), MoveScalar(12, 13, (uint)(InputAddress >> 32)),
+            ScalarLoad(16, 12, 16, count), EndProgram(24)), compact));
+
+        // Doubling the range needs no extra widening or merging of page fault conditions.
+        static IEnumerable<SpirvOp> Checks(List<SpirvOp> ops) =>
+            ops.SkipWhile(op => op != SpirvOp.FunctionParameter).TakeWhile(op => op != SpirvOp.FunctionEnd)
+                .Where(op => op is SpirvOp.UConvert or SpirvOp.LogicalOr);
+
+        var range = Load(8, compact: true);
+        Assert.Equal(3, range.Count(op => op == SpirvOp.FunctionParameter));
+        Assert.Equal(Checks(range), Checks(Load(16, compact: true)));
+        Assert.Equal(2, Load(8, compact: false).Count(op => op == SpirvOp.AtomicOr));
     }
 
     [Fact]
@@ -203,6 +232,7 @@ public sealed class CompactMemoryAccessPolicyTests
     [Theory]
     [InlineData(InputAddress)]
     [InlineData(0x3FF0ul)]
+    [InlineData((1ul << 46) + InputAddress)] // Narrowing the page index first would alias InputAddress.
     public void CompactAndDefaultLoweringsWriteTheSameMemory(ulong input)
     {
         var program = CopyProgram(CompactMemoryAccessPolicy.DefaultThreshold, input);
@@ -213,8 +243,19 @@ public sealed class CompactMemoryAccessPolicyTests
         foreach (var (address, value) in compact)
         {
             var source = input + (address - OutputAddress);
-            Assert.Equal(source < 0x4000 ? 0u : Word(source), value);
+            Assert.Equal(source is < 0x4000 or >= (1ul << 46) ? 0u : Word(source), value);
         }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DeviceLoadsStopAtTheBoundPageCount(bool compact)
+    {
+        const ulong end = 2 * OutputAddress;
+        var words = Run(Compile(CopyProgram(4, end - 4), compact, pageCount: (uint)(end >> DeviceAddressPaging.PageBits)));
+        Assert.Equal(Word(end - 4), words[OutputAddress]);
+        Assert.Equal(0u, words[OutputAddress + 4]);
     }
 
     // The compact lowering reports an invocation's first and last missing pages when it ends; the null page, reached through
@@ -233,13 +274,14 @@ public sealed class CompactMemoryAccessPolicyTests
             GlobalMemory(0x50, "GlobalLoadDword", 14, 0, 2, 0),
             GlobalMemory(0x58, "GlobalLoadDword", 16, 0, 3, 0),
             GlobalMemory(0x60, "GlobalLoadDword", 18, 0, 4, 0),
-            EndProgram(0x68));
+            GlobalMemory(0x68, "GlobalStoreDword", 16, 0, 0, 1),
+            EndProgram(0x70));
         var pages = new HashSet<ulong> { first >> Gen5SpirvTranslator.DeviceAddressPageBits, middle >> Gen5SpirvTranslator.DeviceAddressPageBits,
             last >> Gen5SpirvTranslator.DeviceAddressPageBits };
         ulong Faults(bool compact, string path)
         {
             var executor = new SpirvExecutor(Compile(program, compact)) { UnmappedPages = pages };
-            executor.Run(Word, (_, _) => throw new InvalidOperationException("the program stores nothing"));
+            executor.Run(Word, (_, _) => throw new InvalidOperationException("a store reached an unmapped page"));
             return executor.ReadVariable("faultBuffer", path);
         }
 
@@ -267,7 +309,8 @@ public sealed class CompactMemoryAccessPolicyTests
         return written;
     }
 
-    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute)
+    private static byte[] Compile(Gen5ShaderProgram program, bool compact, ShaderStage stage = ShaderStage.Compute, bool nativeHalf = false,
+        uint? pageCount = null)
     {
         var plan = Extract(program, userDataCount: 0, stage: stage);
         Assert.True(plan.Info.UsesDeviceAddresses);
@@ -276,7 +319,8 @@ public sealed class CompactMemoryAccessPolicyTests
         var layout = BindingLayout.Allocate(resources.Info, [], false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
             BindingLayout.ReadsShaderBase(program));
         Assert.Equal(compact, layout.Find(DescriptorBindingKind.DeviceAddressFallback) is not null);
-        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout), out var shader, out var error), error);
+        var request = new ShaderCompileRequest(plan, resources, layout) { NativeFloat16Conversions = nativeHalf, DeviceAddressPageCount = pageCount };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
         return shader.Spirv;
     }

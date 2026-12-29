@@ -30,7 +30,7 @@ public sealed partial class GuestPageTracker
     private readonly object _regionGate = new();
     private readonly CpuDirtySummary _cpuDirtySummary = new();
 
-    private static readonly ThreadCounter SweepBlocks = new();
+    internal static readonly ThreadCounter SweepBlocks = new();
     private static readonly ThreadCounter SweepBlocksClean = new();
     private static readonly ThreadCounter SweepBlocksTaken = new();
     private static readonly ThreadCounter SweepPagesTaken = new();
@@ -136,7 +136,7 @@ public sealed partial class GuestPageTracker
             return (vaddr, size);
         }
 
-        using var _ = region.Lock.Hold();
+        // This only widens the request. The upload checks ownership under the region lock.
         return region.ExtendCpuDirtyRun(vaddr, size, lowerBound, upperBound, preserveHotPages, budgetPages);
     }
 
@@ -169,6 +169,34 @@ public sealed partial class GuestPageTracker
     }
 
     internal volatile bool PrearmTracking;
+    // A program that stores through addresses is with the GPU, or its own sweep comes next, and nobody has told where it stored. Then a store of the
+    // guest opens its own pages only.
+    internal volatile bool HasUnreportedStores;
+    private volatile bool _openedAhead;
+    private int _openingAhead;
+
+    internal bool BeginOpeningAhead()
+    {
+        Interlocked.Increment(ref _openingAhead);
+        if (!HasUnreportedStores) return _openedAhead = true;
+        EndOpeningAhead();
+        return false;
+    }
+
+    // Behind the marks of the pages.
+    internal void EndOpeningAhead() => Interlocked.Decrement(ref _openingAhead);
+
+    // Whether a store has opened pages ahead since the last call. They are marked now, and no store does it again until HasUnreportedStores ends.
+    internal bool StopOpeningAhead()
+    {
+        HasUnreportedStores = true;
+        Interlocked.MemoryBarrier();
+        for (var spin = new SpinWait(); Volatile.Read(ref _openingAhead) != 0;) spin.SpinOnce();
+        var opened = _openedAhead;
+        _openedAhead = false;
+        return opened;
+    }
+
     private readonly long[] _prearmBlocks = new long[(TrackerLayout.BlockCount + 63) / 64];
     private int _prearmFirstWord = int.MaxValue;
     private int _prearmEndWord;
@@ -245,6 +273,11 @@ public sealed partial class GuestPageTracker
         return false;
     }
 
+    // Whether the range, all of its pages clean at that CpuDirtyEpoch, still holds the same bytes: a store turns a clean page
+    // dirty first, and only pages the GPU wrote take a download.
+    public bool IsUnchangedSince(ulong vaddr, ulong size, long epoch) =>
+        !CpuDirtiedSince(vaddr, size, epoch) && !MayHaveGpuWrittenPages(vaddr, size);
+
     public bool HasGpuDirtyPages(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))
@@ -318,11 +351,6 @@ public sealed partial class GuestPageTracker
         return false;
     }
 
-    // The one bit MayHaveGpuWrittenPages tests for a range inside this page.
-    internal bool MayHaveGpuWrittenPage(ulong page) =>
-        Volatile.Read(ref _regions[page / TrackerLayout.PagesPerBlock]) is { } region &&
-        region.WasGpuWrittenPage((int)(page % TrackerLayout.PagesPerBlock));
-
     public bool IsGpuOwned(ulong vaddr, ulong size)
     {
         if (IsOutsideTrackedSpace(vaddr, size))
@@ -353,11 +381,7 @@ public sealed partial class GuestPageTracker
     public bool IsCpuWriteHotRange(ulong vaddr, ulong size)
     {
         RejectUploadCallbackReentry();
-        return !VisitRegions(vaddr, size, create: true, (region, offset, bytes) =>
-        {
-            using var _ = region.Lock.Hold();
-            return !region.IsCpuWriteHot(offset, bytes);
-        });
+        return !VisitRegions(vaddr, size, create: true, (region, offset, bytes) => !region.IsCpuWriteHot(offset, bytes));
     }
 
     public ulong CountCpuWriteHotBytes(ulong address, ulong size)
@@ -400,6 +424,25 @@ public sealed partial class GuestPageTracker
     }
 
     public void ClearGpuDirtyPages(ulong vaddr, ulong size) => Mark(vaddr, size, WriteOrigin.Gpu, enable: false, create: false);
+
+    // As ClearGpuDirtyPages, but the host opens a page only for a store or in OpenForReads.
+    public void GiveBackGpuPages(ulong vaddr, ulong size)
+    {
+        RejectUploadCallbackReentry();
+        VisitRegions(vaddr, size, create: false, static (region, offset, bytes) =>
+        {
+            using var _ = region.Lock.Hold();
+            region.GiveBack(region.BaseAddress + offset, bytes);
+            return false;
+        });
+    }
+
+    public void OpenForReads(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, static (region, offset, bytes) =>
+    {
+        using var _ = region.Lock.Hold();
+        region.OpenForReads(region.BaseAddress + offset, bytes);
+        return false;
+    });
 
     // True when every page of the range has a region, so the range is under tracking.
     public bool HasRegion(ulong vaddr, ulong size)
@@ -477,25 +520,25 @@ public sealed partial class GuestPageTracker
             if (Volatile.Read(ref _regions[index]) is { } region)
             {
                 tracked = true;
-                if (region.IsCpuWritableThroughout(offset, bytes))
+                if (!region.IsCpuWritableThroughout(offset, bytes))
                 {
-                    remaining -= bytes;
-                    offset = 0;
-                    index++;
-                    continue;
+                    PageGuard.Opening opening = default;
+                    using (region.Lock.Hold())
+                    {
+                        if (region.IsModified(WriteOrigin.Gpu, offset, bytes))
+                        {
+                            needsGpuFlush = true;
+                        }
+                        else
+                        {
+                            opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes, goesOn: true);
+                        }
+                    }
+
+                    opening.Finish();
                 }
 
-                using (region.Lock.Hold())
-                {
-                    if (region.IsModified(WriteOrigin.Gpu, offset, bytes))
-                    {
-                        needsGpuFlush = true;
-                    }
-                    else
-                    {
-                        region.MarkCpuWrite(region.BaseAddress + offset, bytes);
-                    }
-                }
+                _pages.AwaitOpening(region.BaseAddress + offset, bytes);
             }
 
             remaining -= bytes;
@@ -899,6 +942,8 @@ public sealed partial class GuestPageTracker
         internal GuestSpan[] Spans { get; init; } = [];
         internal ulong[] Blocks { get; init; } = [];
         internal int FirstWord { get; init; }
+        // CpuDirtyEpoch from before the last sweep, which took every covered dirty page: only blocks noted since can hold one.
+        public long SweptEpoch { get; set; } = -1;
     }
 
     public static SweepPlan? PlanSweep(IReadOnlyList<GuestSpan> spans)
@@ -938,6 +983,38 @@ public sealed partial class GuestPageTracker
         return new SweepPlan { Spans = copy, Blocks = blocks, FirstWord = firstWord };
     }
 
+    // A plan that goes on from the last sweep of another one: what that did not look at counts as dirtied since.
+    public SweepPlan? PlanSweep(IReadOnlyList<GuestSpan> spans, SweepPlan? swept)
+    {
+        var plan = PlanSweep(spans);
+        if (plan is null || swept is null) return plan;
+        plan.SweptEpoch = swept.SweptEpoch;
+        var next = 0;
+        foreach (var span in plan.Spans)
+        {
+            var start = span.Address;
+            for (; next < swept.Spans.Length && swept.Spans[next].Address < span.End; next++)
+            {
+                var known = swept.Spans[next];
+                if (start < known.Address) NoteCovered(start, known.Address - start);
+                start = Math.Max(start, known.End);
+                if (known.End > span.End) break;
+            }
+
+            if (start < span.End) NoteCovered(start, span.End - start);
+        }
+
+        return plan;
+    }
+
+    // A buffer now holds these pages. A sweep passed over the dirty ones while none did.
+    public void NoteCovered(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, (region, _, _) =>
+    {
+        using var held = region.Lock.Hold();
+        _cpuDirtySummary.NoteDirtied(region.BaseAddress / BlockBytes);
+        return false;
+    });
+
     public void ForEachCoveredCpuDirtyPageRun(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited = null) =>
         TakeSweepBlocks(plan, coverage, visit, blockVisited, null, 0, TrackerLayout.BlockCount);
 
@@ -957,7 +1034,7 @@ public sealed partial class GuestPageTracker
             {
                 var block = (ulong)word * 64 + (ulong)System.Numerics.BitOperations.TrailingZeroCount(pending);
                 pending &= pending - 1;
-                if (coverage.BlockAt(block) is not { } covered)
+                if (!_cpuDirtySummary.DirtiedSince(block, plan.SweptEpoch) || coverage.BlockAt(block) is not { } covered)
                 {
                     continue;
                 }

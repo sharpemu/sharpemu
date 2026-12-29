@@ -27,6 +27,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private readonly Slot[] _slots;
     private readonly VkSemaphore _timeline;
     private readonly object _gate = new();
+    private readonly object _queueGate;
     private readonly Dictionary<object, List<SourceRead>> _sourceReads = new(ReferenceEqualityComparer.Instance);
     private volatile bool _hasSourceReads;
     private ulong _writeWaitValue;
@@ -36,10 +37,10 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private int _waiters;
     private bool _disposed;
 
-    // Only the pump thread can defer a submit. Waits and other submissions drain
-    // the list under the same queue lock, preserving timeline signal order.
+    // A submit takes the driver a while, so a worker sends the list. Waits and other
+    // submissions drain it before under the same queue lock, preserving timeline signal order.
     private int _batchDepth;
-    private int _batchThread;
+    private bool _sending;
     private readonly List<(CommandBuffer Command, ulong WaitTick, ulong Signal)> _pendingSubmits = new();
 
     // A deferred ticket may already be visible when its submit fails. Never reuse
@@ -48,6 +49,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         private Result _failure;
         public ulong Accepted { get; private set; }
+        public readonly bool Failed => _failure != Result.Success;
 
         public void ThrowIfFailed() => Require(_failure, "vkQueueSubmit2(readback)");
 
@@ -74,7 +76,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
-            if (_batchDepth++ == 0) _batchThread = Environment.CurrentManagedThreadId;
+            _batchDepth++;
         }
     }
 
@@ -82,16 +84,40 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     {
         lock (_gate)
         {
-            if (--_batchDepth == 0) FlushPendingSubmitsLocked();
+            _batchDepth--;
+            SendPendingLocked();
         }
     }
 
-    private bool DefersSubmit => _batchDepth > 0 && _batchThread == Environment.CurrentManagedThreadId;
+    private void SendPendingLocked()
+    {
+        if (_batchDepth != 0 || _sending || _pendingSubmits.Count == 0) return;
+        _sending = true;
+        ThreadPool.UnsafeQueueUserWorkItem(static readback => readback.SendPending(), this, preferLocal: false);
+    }
+
+    private void SendPending()
+    {
+        lock (_gate)
+        {
+            _sending = false;
+            if (_disposed || _batchDepth != 0) return;
+            try
+            {
+                FlushPendingSubmitsLocked();
+            }
+            catch (Exception) when (_signals.Failed)
+            {
+                // Whoever asks for one of the copies gets the failure.
+            }
+        }
+    }
 
     private void FlushPendingSubmitsLocked()
     {
         var count = _pendingSubmits.Count;
         if (count == 0) return;
+        foreach (var (_, writer, _) in _pendingSubmits) _scheduler.WaitForHandedOffSubmissions(writer);
         if (count > 1 && TrySubmitReadyBatch(count)) return;
 
         var waits = stackalloc SemaphoreSubmitInfo[count];
@@ -139,7 +165,8 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private void SubmitBatch(uint count, SubmitInfo2* submits)
     {
         var last = _pendingSubmits[^1].Signal;
-        var result = _device.Vk.QueueSubmit2(_queue, count, submits, default);
+        Result result;
+        lock (_queueGate) result = _device.Vk.QueueSubmit2(_queue, count, submits, default);
         _pendingSubmits.Clear();
         if (result != Result.Success) Monitor.PulseAll(_gate);
         _signals.Submitted(result, last, batch: true);
@@ -199,20 +226,26 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     private readonly record struct SourceRead(ulong Begin, ulong End, ulong Value);
 
-    internal sealed class Ticket(Slot slot, ulong value, ReadbackPiece[] pieces, ulong[] offsets, ulong[] sizes)
+    internal sealed class Ticket(Slot slot, ulong value, ulong waitTick, ReadbackPiece[] pieces, ulong[] offsets, ulong[] sizes)
     {
         public Slot Slot { get; } = slot;
         public ulong Value { get; } = value;
+        // The copies hold every store of the main queue up to this tick.
+        public ulong WaitTick { get; } = waitTick;
         public ReadbackPiece[] Pieces { get; } = pieces;
         public ulong[] Offsets { get; } = offsets;
         public ulong[] Sizes { get; } = sizes;
     }
 
-    public VulkanAsyncReadback(GpuDeviceInfo device, SubmissionScheduler scheduler, Queue queue, uint queueFamilyIndex)
+    internal object QueueGate => _queueGate;
+
+    // queueGate: for a queue that others submit to as well.
+    public VulkanAsyncReadback(GpuDeviceInfo device, SubmissionScheduler scheduler, Queue queue, uint queueFamilyIndex, object? queueGate = null)
     {
         _device = device;
         _scheduler = scheduler;
         _queue = queue;
+        _queueGate = queueGate ?? new object();
         var vk = device.Vk;
         var poolInfo = new CommandPoolCreateInfo
         {
@@ -246,7 +279,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         scheduler.AsyncReadback = this;
     }
 
-    // Like readback submission, write recording and consumption of these waits run on the render thread.
+    // Write recording and consumption of these waits run on the render thread.
     internal void OrderWriteAfterReads(GpuBuffer buffer, ulong offset, ulong size, PipelineStageFlags stages)
     {
         if (!_hasSourceReads)
@@ -329,7 +362,8 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             {
                 if (!_slots[index].Busy)
                 {
-                    ticket = BeginLocked(_slots[index], pieces, waitTick, defer: DefersSubmit);
+                    ticket = BeginLocked(_slots[index], pieces, waitTick, defer: true);
+                    SendPendingLocked();
                     return true;
                 }
             }
@@ -411,7 +445,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     // A host wait acquires the HOST_READ barrier at the end of the main-queue recording.
     internal bool TryAcquireHostRead(ulong tick, bool wait)
     {
-        // Readback submission and publication run on the render thread. Keep the copy-queue order
+        // The render thread records and publishes the readbacks. Keep the copy-queue order
         // when an earlier ticket still owns a slot, including a completed ticket awaiting publication.
         lock (_gate)
         {
@@ -528,9 +562,12 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
     private void ForgetSourceReads(Ticket ticket)
     {
         Predicate<SourceRead> fromTicket = read => read.Value == ticket.Value;
+        object? previous = null;
         foreach (var piece in ticket.Pieces)
         {
             var backing = piece.Source.BackingIdentity;
+            if (ReferenceEquals(backing, previous)) continue;
+            previous = backing;
             if (_sourceReads.TryGetValue(backing, out var reads))
             {
                 reads.RemoveAll(fromTicket);
@@ -606,7 +643,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             _pendingSubmits.Add((command, waitTick, signalValue));
             slot.Busy = true;
             NoteSourceReads(pieces, signalValue);
-            return new Ticket(slot, signalValue, pieces, offsets, sizes);
+            return new Ticket(slot, signalValue, waitTick, pieces, offsets, sizes);
         }
 
         FlushPendingSubmitsLocked();
@@ -642,10 +679,10 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             SignalSemaphoreInfoCount = 1,
             PSignalSemaphoreInfos = &signal,
         };
-        _signals.Submitted(vk.QueueSubmit2(_queue, 1, &submit, default), signalValue);
+        lock (_queueGate) _signals.Submitted(vk.QueueSubmit2(_queue, 1, &submit, default), signalValue);
         slot.Busy = true;
         NoteSourceReads(pieces, signalValue);
-        return new Ticket(slot, signalValue, pieces, offsets, sizes);
+        return new Ticket(slot, signalValue, waitTick, pieces, offsets, sizes);
     }
 
     private void NoteSourceReads(ReadbackPiece[] pieces, ulong signalValue)
@@ -660,7 +697,10 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
             }
 
             var begin = piece.Source.BackingOffset(piece.SourceOffset);
-            reads.Add(new SourceRead(begin, begin + piece.Size, signalValue));
+            if (reads.Count != 0 && reads[^1].Value == signalValue && reads[^1].End == begin)
+                reads[^1] = reads[^1] with { End = begin + piece.Size };
+            else
+                reads.Add(new SourceRead(begin, begin + piece.Size, signalValue));
         }
 
         _hasSourceReads = _sourceReads.Count != 0;

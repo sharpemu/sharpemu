@@ -114,8 +114,8 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
             EndProgram(_pc + 16)]);
         if (laneLocal is { } expected)
         {
-            Assert.Equal(expected, Gen5WaveLaneLocalAnalysis.IsLaneLocal(program, new HashSet<uint>(),
-                privateSpills ? localDataShareDwords : 0, out var reason));
+            Assert.Equal(expected, Gen5WaveLaneLocalAnalysis.Prove(program, new HashSet<uint>(),
+                privateSpills ? localDataShareDwords : 0, false, true, out _, out var reason));
             Assert.True(expected || reason.Length != 0);
         }
 
@@ -125,7 +125,7 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         {
             LocalSizeX = sizeX, LocalSizeY = sizeY, ThreadCountX = fixedThreadsX ?? sizeX, ThreadCountY = fixedThreadsY ?? sizeY,
             WaveSize = waveSize, LocalDataShareDwords = localDataShareDwords, HostComputeSubgroup32 = HostSubgroup32,
-            EnableWave64PrivateSpills = privateSpills, SubgroupVotesAsBallots = HalvesCooperate,
+            EnableWave64PrivateSpills = privateSpills, MaximalReconvergence = fixture.Vulkan.MaximalReconvergence, SubgroupVotesAsBallots = HalvesCooperate,
             MaxComputeSharedMemoryBytes = Math.Min(maxSharedMemoryBytes, fixture.Vulkan.DeviceInfo.MaxComputeSharedMemoryBytes),
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);

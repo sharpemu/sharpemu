@@ -24,7 +24,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (OptimizedPipelines && _graphicsPipelineLibraries)
             {
                 _optimizedPipelineBuilds = new BackgroundPipelineBuilds<RenderPipelineEntry>(
-                    Math.Max(1, Environment.ProcessorCount / 8), DrawsWaitForGraphicsPipelines, BuildOptimizedPipeline);
+                    Math.Max(1, Environment.ProcessorCount / 8), DeferOrReserveCompiler, BuildOptimizedPipeline);
             }
         }
 
@@ -36,11 +36,18 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private bool DrawsWaitForGraphicsPipelines()
+        private bool DeferOrReserveCompiler()
         {
             lock (_pendingGraphicsPipelines)
             {
-                return _pendingGraphicsPipelines.Count != 0;
+                if (_pendingGraphicsPipelines.Count != 0) return true;
+                lock (_waitingCompiles)
+                {
+                    if (_waitingCompiles.Count != 0 || !CompilerAvailable || _busyGraphics >= GraphicsLimit) return true;
+                    _busyCompilers++;
+                    _busyGraphics++;
+                    return false;
+                }
             }
         }
 
@@ -58,6 +65,10 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 PipelineLog.Warn($"A linked pipeline keeps its unoptimized build: vs=0x{entry.ProfileVertexHash:X16} ps=0x{entry.ProfilePixelHash:X16} {exception.Message}");
                 return;
+            }
+            finally
+            {
+                ReleaseCompiler(graphics: true);
             }
 
             var count = Interlocked.Increment(ref _optimizedPipelineCount);

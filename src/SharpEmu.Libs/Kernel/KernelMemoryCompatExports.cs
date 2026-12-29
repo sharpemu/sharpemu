@@ -3860,7 +3860,8 @@ public static partial class KernelMemoryCompatExports
         // A range that no GPU-registered span or lazy aperture reaches holds nothing the GPU worker must drop first.
         return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
             ? direct
-            : RunMappingTransaction(() => UnmapMemoryCore(ctx), onlyUncachedUnmaps: memory => memory.IsRangeUncached(address, length));
+            : RunMappingTransaction(() => UnmapMemoryCore(ctx), takesSettledPages: (memory, scheduler) =>
+                scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(address, length));
     }
 
     private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>

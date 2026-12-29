@@ -10,6 +10,16 @@ internal static unsafe class VulkanSynchronization
 {
     public static AccessFlags2 Access(AccessFlags access) => (AccessFlags2)(ulong)access;
 
+    // IndirectGuardPipeline orders its own command reads.
+    internal const AccessFlags LaterReads = AccessFlags.ShaderReadBit | AccessFlags.UniformReadBit |
+        AccessFlags.VertexAttributeReadBit | AccessFlags.IndexReadBit | AccessFlags.TransferReadBit |
+        AccessFlags.ColorAttachmentReadBit | AccessFlags.DepthStencilAttachmentReadBit;
+
+    // Not every single stage takes all of these reads.
+    private static AccessFlags2 LaterAccess(AccessFlags2 access, PipelineStageFlags stages) =>
+        (access & AccessFlags2.MemoryReadBit) == 0 || (stages & PipelineStageFlags.AllCommandsBit) == 0 ? access :
+        access & ~AccessFlags2.MemoryReadBit | (AccessFlags2)LaterReads;
+
     public static void PipelineBarrier(
         Vk vk,
         CommandBuffer command,
@@ -36,11 +46,13 @@ internal static unsafe class VulkanSynchronization
         {
             memoryBarriers[index].SrcStageMask = sourceStages2;
             memoryBarriers[index].DstStageMask = destinationStages2;
+            memoryBarriers[index].DstAccessMask = LaterAccess(memoryBarriers[index].DstAccessMask, destinationStages);
         }
         for (var index = 0u; index < bufferMemoryBarrierCount; index++)
         {
             bufferMemoryBarriers[index].SrcStageMask = sourceStages2;
             bufferMemoryBarriers[index].DstStageMask = destinationStages2;
+            bufferMemoryBarriers[index].DstAccessMask = LaterAccess(bufferMemoryBarriers[index].DstAccessMask, destinationStages);
         }
         for (var index = 0u; index < imageMemoryBarrierCount; index++)
         {

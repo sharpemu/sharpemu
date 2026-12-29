@@ -117,7 +117,7 @@ public sealed class DeviceAddressRangePlannerTests
         Assert.Equal(0xFCUL, plan.Graph.ExcludedUserDataRegisters);
         Assert.Equal(new uint[] { 0, 1 }, BindingLayout.CollectUserDataRegisters(program, 0, 12,
             plan.Graph.ExcludedUserDataRegisters));
-        Assert.DoesNotContain(plan.Graph.Values, value => value.Kind == ScalarValueKind.UserData &&
+        Assert.DoesNotContain(ScalarValueGraph.Build(program, 0, 12, excludedUserDataRegisters: 0xFC).Values, value => value.Kind == ScalarValueKind.UserData &&
             value.UserDataRegister >= 2 && value.UserDataRegister < 8);
     }
     [Theory]

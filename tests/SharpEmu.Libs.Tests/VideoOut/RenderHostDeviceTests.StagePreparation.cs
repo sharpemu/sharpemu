@@ -96,7 +96,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         // A stand-in for the heap set (the test device has no descriptor indexing): with no feedback copies made, preparing
         // the heap only reads its views.
         presenter.SetField("_heapSet", new Silk.NET.Vulkan.DescriptorSet(1));
-        foreach (var name in new[] { "_heapChangedImages", "_heapRegionEntries", "_callRecordEntries" })
+        foreach (var name in new[] { "_heapChangedImages", "_heapGuestWrittenImages", "_heapRegionEntries", "_callRecordEntries" })
         {
             presenter.SetField(name, Activator.CreateInstance(PresenterUnderTest.PresenterType.GetField(name, HostMembers)!.FieldType)!);
         }

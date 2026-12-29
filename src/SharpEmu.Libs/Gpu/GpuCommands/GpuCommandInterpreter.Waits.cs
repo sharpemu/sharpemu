@@ -47,7 +47,7 @@ public sealed partial class GpuCommandInterpreter
         // A deferred label is visible here at once; guest CPU threads see it after the dump before it.
         if (!_host.TryReadDeferredLabel(QueueId, address, is64Bit ? 8UL : 4UL, out var deferred, out var value))
         {
-            Suspend();
+            SuspendForHost();
             return;
         }
         var stale = false;
@@ -83,14 +83,17 @@ public sealed partial class GpuCommandInterpreter
 
         if (!satisfied)
         {
+            if (!deferred) Queues?.ForgetStreamStores(address, is64Bit ? 8UL : 4UL);
+            _unmetWait = (compareFunction, address, reference, mask, is64Bit);
             Suspend();
             return;
         }
 
-        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read.
-        if (!deferred)
+        // A label in guest memory met the wait: the CPU or the APR writes it after the data the commands behind it read, unless the
+        // stream stored it itself.
+        if (!deferred && Queues?.HoldsStreamStore(address, value, is64Bit, _host.NewestGuestOrderPoint) != true)
         {
-            _host.NoteGuestOrderPoint();
+            _host.NoteGuestOrderPoint(GuestClock.Step());
         }
 
         _host.NoteGuestSync();
@@ -100,6 +103,18 @@ public sealed partial class GpuCommandInterpreter
         {
             ResumeSoftWait(new SoftWait(execution, execution.Depth, _packetAddress, landing, System.Diagnostics.Stopwatch.GetTimestamp()));
         }
+    }
+
+    // The wait that stopped the last slice of this queue.
+    private (uint Function, ulong Address, ulong Reference, ulong Mask, bool Is64Bit)? _unmetWait;
+
+    // Whether the label the queue stopped at meets its wait by now. Null when a look cannot tell.
+    internal bool? MeetsWait()
+    {
+        Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+        bytes.Clear();
+        return _unmetWait is { } wait && _host.TryPeekWaitOperand(QueueId, wait.Address, bytes[..(wait.Is64Bit ? sizeof(ulong) : sizeof(uint))]) &&
+            WaitOperation.TryCompare(BitConverter.ToUInt64(bytes), wait.Reference, wait.Mask, wait.Function, out var met) ? met : null;
     }
 
     // SHARPEMU_END_OF_PIPE_SOFT_WAITS: the wait of this packet passed, on a label another queue's release wrote, but the
@@ -261,16 +276,39 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    internal void WaitForRewind(bool valid)
+    private const int MaxValidRewinds = 4096;
+    // When the guest made a rewind valid through our library (GuestClock), by the address of its packet.
+    private static readonly Dictionary<ulong, long> _validRewinds = [];
+
+    // Called before the packet is written, so that whoever sees the valid bit finds the time.
+    internal static void NoteRewind(ulong packetAddress, bool valid)
+    {
+        lock (_validRewinds)
+        {
+            if (_validRewinds.Count >= MaxValidRewinds) _validRewinds.Clear();
+            if (valid) _validRewinds[packetAddress] = GuestClock.Step();
+            else _validRewinds.Remove(packetAddress);
+        }
+    }
+
+    internal void WaitForRewind(bool valid, ulong packetAddress)
     {
         if (!valid)
         {
+            NoteRewind(packetAddress, valid: false);
             Suspend();
             return;
         }
 
-        // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read.
-        _host.NoteGuestOrderPoint();
+        // The CPU sets the valid bit after it wrote the rest of the buffer and the memory its commands read. The time holds for one pass:
+        // the guest may write the next packet at this address without us.
+        long madeAt;
+        lock (_validRewinds)
+        {
+            if (!_validRewinds.Remove(packetAddress, out madeAt)) madeAt = GuestClock.Step();
+        }
+
+        _host.NoteGuestOrderPoint(madeAt);
         _host.NoteGuestSync();
     }
 
@@ -375,7 +413,7 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The rewind packet is not supported: header=0x{packet.Header:X8} body=0x{payload[0]:X8} address=0x{packet.PacketAddress:X16}.");
         }
 
-        WaitForRewind((payload[0] & RewindValidBit) != 0);
+        WaitForRewind((payload[0] & RewindValidBit) != 0, packet.PacketAddress);
         return 1;
     }
 

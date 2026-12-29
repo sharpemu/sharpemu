@@ -68,11 +68,14 @@ public static class DescriptorWriter
                 DescriptorBindingKind.FaultBuffer or DescriptorBindingKind.FlattenedResourceTable or DescriptorBindingKind.ShaderData or
                 DescriptorBindingKind.MipStatistics or DescriptorBindingKind.CallRecords or DescriptorBindingKind.CallMarks or
                 DescriptorBindingKind.DeviceAddressFallback or DescriptorBindingKind.ImageAtomicLocks or
-                DescriptorBindingKind.LocalDataShareSpill =>
+                DescriptorBindingKind.LocalDataShareSpill or DescriptorBindingKind.StoredPages =>
                 Silk.NET.Vulkan.DescriptorType.StorageBuffer,
             _ => throw SubmissionScheduler.Fatal($"The descriptor binding kind is invalid: kind={kind}."),
         };
     }
+
+    public static DescriptorType DescriptorType(DescriptorBinding binding) =>
+        binding.Uniform ? Silk.NET.Vulkan.DescriptorType.UniformBuffer : DescriptorType(binding.Kind);
 
     public static uint DescriptorCount(DescriptorBinding binding) => binding.Resources.Count == 0 ? 1u : (uint)binding.Resources.Count;
 

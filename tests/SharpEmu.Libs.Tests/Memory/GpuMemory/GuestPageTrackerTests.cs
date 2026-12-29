@@ -26,9 +26,11 @@ public sealed class GuestPageTrackerTests : IDisposable
     {
         public List<(ulong Address, ulong Size, GuestPageProtection Protection)> Protects { get; } = new();
         public ulong? FailGpuProtectionAt { get; set; }
+        public Action? BeforeProtect { get; set; }
 
         public bool TryProtect(ulong address, ulong size, GuestPageProtection protection)
         {
+            BeforeProtect?.Invoke();
             if (FailGpuProtectionAt == address && protection == GuestPageProtection.None)
             {
                 FailGpuProtectionAt = null;
@@ -186,6 +188,14 @@ public sealed class GuestPageTrackerTests : IDisposable
         Assert.Equal((address + Page, Page * 5), _tracker.ExtendCpuDirtyRun(address + Page * 2, Page, address + Page, address + Page * 8, false, 64));
         Assert.Equal((address, Page * 3), _tracker.ExtendCpuDirtyRun(address + Page * 2, Page, address, address + Page * 8, false, 2));
         Assert.Equal((address + Page * 7, Page), _tracker.ExtendCpuDirtyRun(address + Page * 7, Page, address + Page * 6, address + Page * 8, false, 64));
+
+        _space.BeforeProtect = () =>
+        {
+            Assert.False(_tracker.IsCpuWriteHotRange(address, Page));
+            Assert.Equal((address, Page * 7), _tracker.ExtendCpuDirtyRun(address, Page, address, address + Page * 8, true, 64));
+        };
+        _tracker.MarkCpuDirtyPages(address + Page * 6, Page);
+        _space.BeforeProtect = null;
 
         _tracker.UntrackMemory(address, Page * 8);
         Release(address, Page * 8);
@@ -360,6 +370,7 @@ public sealed class GuestPageTrackerTests : IDisposable
         List<(ulong Page, int Span)> Walk()
         {
             var pages = new List<(ulong Page, int Span)>();
+            var epoch = _tracker.CpuDirtyEpoch;
             _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (runAddress, runSize) =>
             {
                 var span = Array.FindIndex(spans, candidate => runAddress >= candidate.Address && runAddress < candidate.End);
@@ -370,6 +381,7 @@ public sealed class GuestPageTrackerTests : IDisposable
                     pages.Add((page, span));
                 }
             });
+            plan.SweptEpoch = epoch;
             return pages;
         }
 
@@ -417,6 +429,7 @@ public sealed class GuestPageTrackerTests : IDisposable
         _tracker.MarkCpuDirtyPages(address + Region * 5 + Page * 4, 8);
         Assert.Empty(Walk());
         coverage.Set(address + Region * 5 + Page * 4, Page, covered: true);
+        _tracker.NoteCovered(address + Region * 5 + Page * 4, Page);
         covered.Add((address + Region * 5 + Page * 4, Page));
         Assert.Equal([(address + Region * 5 + Page * 4, 5)], Walk());
         Assert.Equal(Expected(), Walk());
@@ -428,6 +441,41 @@ public sealed class GuestPageTrackerTests : IDisposable
         Assert.False(coverage.Complete);
         _tracker.UntrackMemory(address, size);
         Release(address, size);
+    }
+
+    // Before each write a sweep has found the block clean. One that sees the write's epoch and an older version would keep it so.
+    [Fact]
+    public async Task AWriteNotedDuringASweepIsFoundByItOrTheNext()
+    {
+        const ulong address = 0x10_0000_0000;
+        var tracker = new GuestPageTracker(new PageGuard(new RecordingAddressSpace()));
+        var coverage = new PageCoverage();
+        coverage.Set(address, Page, covered: true);
+        var plan = GuestPageTracker.PlanSweep([new(address, Region)])!;
+        tracker.MarkCpuDirtyPages(address, Region);
+        long sweeps = 0, taken = 0, done = 0;
+        var sweeper = Task.Factory.StartNew(() =>
+        {
+            for (; Volatile.Read(ref done) == 0; Volatile.Write(ref sweeps, sweeps + 1))
+            {
+                var epoch = tracker.CpuDirtyEpoch;
+                tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (_, _) => Volatile.Write(ref taken, taken + 1));
+                plan.SweptEpoch = epoch;
+            }
+        }, TaskCreationOptions.LongRunning);
+        var found = SpinWait.SpinUntil(() => Volatile.Read(ref taken) == 1, 5000);
+        for (var write = 1; found && write <= 20_000; write++)
+        {
+            tracker.NoteCovered(address, Page);
+            var before = Volatile.Read(ref sweeps);
+            found = SpinWait.SpinUntil(() => Volatile.Read(ref sweeps) > before + 1, 5000);
+            tracker.MarkCpuDirtyPages(address, 8);
+            found = found && SpinWait.SpinUntil(() => Volatile.Read(ref taken) > write, 5000);
+        }
+
+        Volatile.Write(ref done, 1);
+        await sweeper;
+        Assert.True(found);
     }
 
     [Fact]
@@ -767,6 +815,34 @@ public sealed class GuestPageTrackerTests : IDisposable
 
         _tracker.UntrackMemory(address, Region);
         Release(address, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void AGivenBackPageStaysClosedUntilItIsReadOrWritten()
+    {
+        var address = Allocate(4);
+        _tracker.ForEachUploadRange(address, Page * 4, true, NoRange, NoUpload);
+        ResetLog();
+        _tracker.GiveBackGpuPages(address, Page * 4);
+        Assert.False(_tracker.HasGpuDirtyPages(address, Page * 4));
+        _tracker.MarkGpuDirtyPages(address, Page * 4);
+        _tracker.GiveBackGpuPages(address, Page * 4);
+        Assert.Empty(_space.Protects);
+
+        _tracker.OpenForReads(address, Page);
+        Assert.Equal([(address, Page, Read)], _space.Protects);
+        ResetLog();
+        _tracker.MarkCpuDirtyPages(address + Page, Page);
+        Assert.Equal([(address + Page, Page, ReadWrite)], _space.Protects);
+        ResetLog();
+        // The other pages of the region stay as they are when one of them changes hands.
+        _tracker.MarkGpuDirtyPages(address + Page * 2, Page);
+        _tracker.ClearGpuDirtyPages(address + Page * 2, Page);
+        Assert.Equal([(address + Page * 2, Page, Read)], _space.Protects);
+        Assert.Equal(HostPageProtection.NoAccess, Protection(address + Page * 3));
+        _tracker.UntrackMemory(address, Page * 4);
+        Assert.True(IsWritable(address) && IsWritable(address + Page * 3));
+        Release(address, Page * 4);
     }
 
     [NativePageProtectionFact]
@@ -1205,6 +1281,33 @@ public sealed class GuestPageTrackerTests : IDisposable
         _tracker.MarkCpuDirtyPages(address, 8);
         Assert.True(IsWritable(address));
         Assert.Equal(0, _tracker.ArmQuietPages(0, 1));
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
+    // A page the CPU has never stored to between two uploads stays closed, and so does one a shader stored to since.
+    [NativePageProtectionFact]
+    public void AStoreBehindDirtyPagesOpensAsManyAgainInItsStamp()
+    {
+        var address = AllocateAligned(Region, Region);
+        void Upload() => _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        Upload();
+        foreach (var page in Enumerable.Range(0, 64).Where(static page => page != 20))
+        {
+            _tracker.InvalidateRegion(address + (ulong)page * Page, 8, out _);
+            Assert.False(IsWritable(address + (ulong)(page + 1) * Page));
+        }
+
+        Upload();
+        _tracker.MarkGpuDirtyPages(address + 36 * Page, Page);
+        _tracker.ClearGpuDirtyPages(address + 36 * Page, Page);
+        foreach (var (page, end) in new[] { (0UL, 1UL), (1UL, 3UL), (3UL, 7UL), (7UL, 15UL), (15UL, 16UL), (16UL, 20UL), (32UL, 33UL), (33UL, 35UL), (35UL, 36UL), (48UL, 49UL) })
+        {
+            _tracker.InvalidateRegion(address + page * Page, 8, out _);
+            Assert.True(IsWritable(address + (end - 1) * Page));
+            Assert.False(IsWritable(address + end * Page));
+        }
+
         _tracker.UntrackMemory(address, Region);
         Release(address, Region);
     }

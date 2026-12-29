@@ -72,6 +72,8 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         MinStorageBufferOffsetAlignment = Math.Max(properties.Limits.MinStorageBufferOffsetAlignment, 1);
         NonCoherentAtomSize = Math.Max(properties.Limits.NonCoherentAtomSize, 1);
         MaxStorageBufferRange = properties.Limits.MaxStorageBufferRange;
+        MaxFramebufferLayers = properties.Limits.MaxFramebufferLayers;
+        MaxSamplerLodBias = properties.Limits.MaxSamplerLodBias;
         MaxMemoryAllocationCount = properties.Limits.MaxMemoryAllocationCount;
         MaxComputeSharedMemoryBytes = properties.Limits.MaxComputeSharedMemorySize;
         MaxComputeWorkGroupCount = (properties.Limits.MaxComputeWorkGroupCount[0], properties.Limits.MaxComputeWorkGroupCount[1], properties.Limits.MaxComputeWorkGroupCount[2]);
@@ -174,7 +176,11 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
     public uint MaxStorageBufferRange { get; }
 
-    public uint MaxMemoryAllocationCount { get; }
+    internal uint MaxFramebufferLayers { get; }
+
+    internal float MaxSamplerLodBias { get; }
+
+    public uint MaxMemoryAllocationCount { get; internal set; }
 
     public uint MaxComputeSharedMemoryBytes { get; }
     public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount { get; }

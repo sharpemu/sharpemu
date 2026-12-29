@@ -135,6 +135,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _ = bundle;
             _recording?.EndRendering();
+            // A program that is bound and not yet recorded runs behind this submission, and its marks come with the next one.
+            if (_recording is not { IsPreparing: true }) _bufferCache?.CopyStoredPages();
+            _bufferCache?.ScanBehindDeviceAddressWriters();
             _occlusionQueries?.Submit(_scheduler);
             if (!_batchOpen)
             {

@@ -30,6 +30,9 @@ internal static partial class VulkanVideoPresenter
         return null;
     }
 
+    private static bool RangesOverlap(GuestSpan left, GuestSpan right) =>
+        left.Size != 0 && right.Size != 0 && left.Address < right.End && right.Address < left.End;
+
     private static GuestSpan ColorMetadataRange(in ImageDescription description)
     {
         var range = description.Metadata.Range;
@@ -99,61 +102,23 @@ internal static partial class VulkanVideoPresenter
                  (description.Metadata.Kind == MetadataKind.Cmask && description.Metadata.NativeColorClear));
         }
 
-        private void DropPendingColorMetadata(SliceRequests requests, int count, long writer, int nativeUses, int nativeEntries)
+        private void DropPendingColorMetadata(SliceRequests requests, int count, long writer)
         {
             if (!_deferredMetadataForItem) return;
             if (requests.PendingColorMetadataUses is { } uses && uses.Count > count)
                 uses.RemoveRange(count, uses.Count - count);
             requests.PendingMetadataWriter = writer;
-            // A failed speculative item runs inline. Its native entry must not update the
-            // registration as part of the prefix's join.
-            requests.NativeColorUses.RemoveRange(nativeUses, requests.NativeColorUses.Count - nativeUses);
-            requests.NativeColorEntries.RemoveRange(nativeEntries, requests.NativeColorEntries.Count - nativeEntries);
         }
     }
 
     private sealed partial class Presenter
     {
-        private static bool IsNativeColorEntry(SliceRequests requests, in ImageSliceUse use)
-        {
-            foreach (var (image, request) in requests.NativeColorEntries)
-                if (image == use.Image && SliceRequests.SameRequest(request, use.Request)) return true;
-            return false;
-        }
-
-        private static bool HasRecordedNativeColorUse(SliceRequests requests, in ImageSliceUse use)
-        {
-            foreach (var (image, request) in requests.NativeColorUses)
-                if (image == use.Image && SliceRequests.SameRequest(request, use.Request)) return true;
-            return false;
-        }
-
         private bool CanApplyColorClear(RenderSlice slice, SliceSegment segment, ImageSliceUse clear, GuestSpan keys)
         {
             var requests = segment.Requests;
             var data = clear.Request.Description.Data;
-            if (requests.WritesDeviceAddresses || requests.NeedsBdaSweep || requests.NeedsBdaTouch ||
-                requests.GpuWordCopies is { Count: not 0 } || !_bufferCache.HasBufferOwner(keys) ||
-                _imageCache.QueryRegion(keys.Address, keys.Size).ImageBytes || HasPendingMemoryPublication(data.Address, data.Size))
+            if (requests.UsesDeviceAddresses || (requests.Heaps.Count != 0 && clear.Expected.HeapChanged is not null) || requests.Sees(data, keys, clear))
                 return false;
-
-            foreach (var use in requests.Buffers)
-                if (IntersectsClear(new GuestSpan(use.Address, use.Size))) return false;
-            foreach (var (address, size) in requests.SyncRanges)
-                if (IntersectsClear(new GuestSpan(address, size))) return false;
-
-            foreach (var other in requests.Images)
-            {
-                if ((other.Image != clear.Image || !ReferenceEquals(clear.Expected, other.Expected) || !SliceRequests.SameRequest(clear.Request, other.Request)) &&
-                    (IntersectsImage(other.Expected.Description) || IntersectsImage(other.Request.Description)))
-                    return false;
-            }
-            foreach (var (image, request) in requests.NativeColorUses)
-                if ((image != clear.Image || !SliceRequests.SameRequest(request, clear.Request)) &&
-                    IntersectsImage(request.Description)) return false;
-            foreach (var (image, request) in requests.NativeColorEntries)
-                if (!(image == clear.Image && SliceRequests.SameRequest(request, clear.Request)) &&
-                    IntersectsImage(request.Description)) return false;
 
             // These CPU reads were baked into the items. Moving a clear ahead of them must
             // not change those bytes or turn a previously clean read into a GPU-owned read.
@@ -182,13 +147,8 @@ internal static partial class VulkanVideoPresenter
             }
             return true;
 
-            bool IntersectsImage(in ImageDescription description) =>
-                IntersectsClear(description.Data) || IntersectsClear(description.Stencil) || IntersectsClear(ColorMetadataRange(description));
             bool IntersectsClear(GuestSpan span) => RangesOverlap(data, span) || RangesOverlap(keys, span);
         }
-
-        private static bool RangesOverlap(GuestSpan left, GuestSpan right) =>
-            left.Size != 0 && right.Size != 0 && left.Address < right.End && right.Address < left.End;
 
         private bool DescribesPendingKeys(SliceRequests requests, in ImageSliceUse use)
         {
@@ -198,18 +158,17 @@ internal static partial class VulkanVideoPresenter
                     return ReferenceEquals(_imageCache.PeekImage(image), use.Expected) && _imageCache.DccRedescriptionStillHolds(image, request, metadataBaseLayer);
             return false;
         }
-
         private bool PendingColorMetadataStillHolds(SliceRequests requests, bool native)
         {
             // This path waits in stream order through the ordinary cutter. It never runs a producer
             // early or reads back GPU-owned keys to make a recorded command usable.
+            // Stores of the segment through addresses are no more known to a lookup on the render thread before they are reported.
             if (_commandThread is not { } thread || thread.Executed < requests.PendingMetadataWriter) return false;
-            if (requests.WritesDeviceAddresses) return false;
             if (requests.PendingColorMetadataUses is not { Count: > 0 } uses) return false;
 
             foreach (var pending in uses)
             {
-                if (!KeysReady(pending.RequestedRange) || !KeysReady(pending.CachedRange)) return false;
+                if (!KeysReady(pending.RequestedRange) || (pending.CachedRange != pending.RequestedRange && !KeysReady(pending.CachedRange))) return false;
 
                 var use = pending.Use;
                 if (!use.Image.IsValid) continue;

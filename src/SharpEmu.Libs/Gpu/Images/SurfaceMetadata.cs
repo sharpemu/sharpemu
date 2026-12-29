@@ -34,6 +34,7 @@ public sealed class SurfaceMetadata
         {
             _clearMask = value;
             _staleMask = 0;
+            StencilClearMask = 0;
             _upperSlicesClear = value == uint.MaxValue;
             _upperSliceExceptions.Clear();
         }
@@ -61,6 +62,10 @@ public sealed class SurfaceMetadata
         }
     }
 
+    // HTile: the slices below 32 whose words the last fill left with a stencil field (bits 9:8) of 0. Where the HTile holds
+    // stencil, the plane reads as the stencil clear value; the first bind that uses stencil loads it.
+    internal uint StencilClearMask;
+
     internal uint StaleMask => _staleMask;
 
     internal void MarkSliceStale(uint slice)
@@ -81,10 +86,13 @@ public sealed class SurfaceMetadata
     public bool HasDepthClearValue;
     // HTile: the surface of the last depth-target bind has a stencil plane.
     public bool HasStencil;
+    // HTile: its first slice is the first layer of the image of the last depth-target bind.
+    public bool StartsImage;
 
     internal bool MaskedDepthClear;
 
-    // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them.
+    // HTile: what generating the words of the stale slices needs, as of the last bind that rendered to them. The image and the size of
+    // a slice are those of the last bind while no slice is stale.
     public ResourceSlotIdentifier StaleImage;
     public ulong StaleSliceSize;
     public ulong StaleRangeSize;

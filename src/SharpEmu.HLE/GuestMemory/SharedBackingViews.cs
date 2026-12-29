@@ -54,6 +54,12 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     public ulong Size => _backing?.Size ?? 0;
 
+    // The host unmaps whole views only. When a part of one goes, all of the rest is mapped again.
+    internal const ulong LargestView = 2UL << 20;
+
+    // How many of the bytes from the offset on one view holds.
+    public static ulong BytesOfOneView(ulong offset, ulong size) => Math.Min(size, LargestView - offset % LargestView);
+
     public bool Clear(ulong offset, ulong size)
     {
         lock (_lock)
@@ -439,6 +445,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         // would then land without a fault, and the GPU bytes would later overwrite it. The access is read before the view
         // goes and put back on each part right after it is mapped again (RestoreAccess).
         var access = address != old.Address || size != old.Size ? _host.QueryAccess(old.Address, old.Size) : [];
+        using var held = CopyProtected(old, access, address, size);
         bool unmapped;
         GuestMemoryProfile.RecordUnmapSizes(size, old.Size, address - old.Address,
             old.Address + old.Size - address - size);
@@ -478,7 +485,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             var mapped = TryMapReservedRange(old.Address, leftSize, old.Offset, old.Protection, true, out _);
             if (mapped)
             {
-                RestoreAccess(access, old.Address, leftSize, old.Protection);
+                RestoreAccess(access, held, old.Address, leftSize, old.Protection);
             }
 
             ok = mapped && ok;
@@ -489,7 +496,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             var mapped = TryMapReservedRange(rightAddress, rightSize, old.Offset + (rightAddress - old.Address), old.Protection, true, out _);
             if (mapped)
             {
-                RestoreAccess(access, rightAddress, rightSize, old.Protection);
+                RestoreAccess(access, held, rightAddress, rightSize, old.Protection);
             }
 
             ok = mapped && ok;
@@ -517,7 +524,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
 
         RestoreViewMapping(old);
-        RestoreAccess(access, old.Address, old.Size, old.Protection);
+        RestoreAccess(access, held, old.Address, old.Size, old.Protection);
         return false;
     }
 
@@ -552,6 +559,7 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
                 }
 
                 var access = _host.QueryAccess(record.Address, record.Size);
+                using var held = CopyProtected(record, access, 0, 0);
                 if (!TryUnmapSingleView(record.Address, record.Size, out var holePreserved) || !holePreserved)
                 {
                     return false;
@@ -561,11 +569,11 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
                         HostPageProtection.ReadWriteExecute, record.WasRestored, out _))
                 {
                     RestoreViewMapping(record);
-                    RestoreAccess(access, record.Address, record.Size, record.Protection);
+                    RestoreAccess(access, held, record.Address, record.Size, record.Protection);
                     return false;
                 }
 
-                RestoreAccess(access, record.Address, record.Size, HostPageProtection.ReadWriteExecute);
+                RestoreAccess(access, held, record.Address, record.Size, HostPageProtection.ReadWriteExecute);
             }
 
             return true;
@@ -580,21 +588,84 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         _ => protection,
     };
 
+    private sealed class HeldPages : List<(ulong Address, nint Bytes, int Size)>, IDisposable
+    {
+        public void Dispose()
+        {
+            foreach (var pages in this) NativeMemory.Free((void*)pages.Bytes);
+        }
+    }
+
+    // The bytes of a view's pages that take no store, but for the part that goes. Taken while the view still stands, so nothing of
+    // the guest can change them.
+    private HeldPages CopyProtected(ViewRecord view, IReadOnlyList<HostPageAccess> access, ulong goneAddress, ulong goneSize)
+    {
+        var held = new HeldPages();
+        foreach (var run in access)
+        {
+            if (WithoutWrite(run.Protection) != run.Protection) continue;
+            Copy(run.Address, Math.Min(run.Address + run.Size, goneAddress));
+            Copy(Math.Max(run.Address, goneAddress + goneSize), run.Address + run.Size);
+        }
+
+        return held;
+
+        void Copy(ulong start, ulong end)
+        {
+            if (start >= end) return;
+            var bytes = NativeMemory.Alloc((nuint)(end - start));
+            NativeMemory.Copy((void*)(AliasBase + view.Offset + (start - view.Address)), bytes, (nuint)(end - start));
+            held.Add((start, (nint)bytes, checked((int)(end - start))));
+        }
+    }
+
+    private List<(ulong Address, byte[] Bytes)>? _unseenStores;
+
+    // The stores that landed while a view was mapped again and raised no fault. Whoever changed the views takes them before the next
+    // change, and tells the page watchers once it holds no lock of the mappings any more.
+    public List<(ulong Address, byte[] Bytes)>? TakeUnseenStores()
+    {
+        lock (_lock)
+        {
+            var stores = _unseenStores;
+            _unseenStores = null;
+            return stores;
+        }
+    }
+
+    // Compared by words, the unit programs of the GPU store in: a word of the CPU may repeat some of the bytes that were there.
+    private void FindUnseenStores(HeldPages held, ulong address, ulong size)
+    {
+        foreach (var (start, bytes, length) in held)
+        {
+            if (start < address || start >= address + size || !TryResolveAlias(start, (ulong)length, out var alias)) continue;
+            var before = new ReadOnlySpan<uint>((void*)bytes, length / sizeof(uint));
+            var now = new ReadOnlySpan<uint>((void*)alias, before.Length);
+            for (var at = now.CommonPrefixLength(before); at < now.Length; at += now[at..].CommonPrefixLength(before[at..]))
+            {
+                var first = at;
+                while (at < now.Length && now[at] != before[at]) at++;
+                (_unseenStores ??= []).Add((start + (ulong)first * sizeof(uint), MemoryMarshal.AsBytes(now[first..at]).ToArray()));
+            }
+        }
+    }
+
     // Gives each page of a part of a view just mapped again with the view's protection the access it had before: the access
     // the host reported for it, or the view's protection where it reported none. The part first loses write in one change
-    // (a view mapped without write cannot gain it back), so no store lands unseen while the pages get their access one run
-    // at a time; only a read can see the bytes in that window. Nothing changes when every page already has the view's
-    // protection or the host reported nothing.
-    private void RestoreAccess(IReadOnlyList<HostPageAccess> access, ulong address, ulong size, HostPageProtection mapped)
+    // (a view mapped without write cannot gain it back), and read as well if a page of it had none, so nothing goes unseen
+    // while the pages get their access one run at a time; held tells of the stores that landed before. Nothing changes when
+    // every page already has the view's protection or the host reported nothing.
+    private void RestoreAccess(IReadOnlyList<HostPageAccess> access, HeldPages held, ulong address, ulong size, HostPageProtection mapped)
     {
         var end = address + size;
         var differs = false;
+        var closed = WithoutWrite(mapped);
         foreach (var run in access)
         {
             if (run.Address < end && address < run.Address + run.Size && run.Protection != mapped)
             {
                 differs = true;
-                break;
+                if (run.Protection == HostPageProtection.NoAccess) closed = HostPageProtection.NoAccess;
             }
         }
 
@@ -603,8 +674,8 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
             return;
         }
 
-        var held = WithoutWrite(mapped);
-        Apply(address, size, held, mapped);
+        Apply(address, size, closed, mapped);
+        FindUnseenStores(held, address, size);
         var cursor = address;
         foreach (var run in access)
         {
@@ -617,16 +688,16 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
             if (cursor < start)
             {
-                Apply(cursor, start - cursor, mapped, held);
+                Apply(cursor, start - cursor, mapped, closed);
             }
 
-            Apply(start, stop - start, run.Protection, held);
+            Apply(start, stop - start, run.Protection, closed);
             cursor = stop;
         }
 
         if (cursor < end)
         {
-            Apply(cursor, end - cursor, mapped, held);
+            Apply(cursor, end - cursor, mapped, closed);
         }
 
         void Apply(ulong start, ulong bytes, HostPageProtection protection, HostPageProtection current)
@@ -661,26 +732,53 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
 
     public bool Contains(ulong address, ulong size)
     {
-        if (size == 0 || ulong.MaxValue - address < size)
+        // A change holds the lock over its host call. Only a no has to wait for that: the rest of a cut view is on its way back.
+        if (ContainsWithoutLock(address, size))
         {
-            return false;
+            return true;
         }
 
         lock (_lock)
         {
-            var end = address + size;
-            var current = address;
-            while (current < end)
+            return ContainsWithoutLock(address, size);
+        }
+    }
+
+    // The views from the address on, one behind the other, up to the end of the range.
+    public List<(ulong Address, ulong Size)> ViewsIn(ulong address, ulong size)
+    {
+        var views = new List<(ulong, ulong)>();
+        lock (_lock)
+        {
+            for (var view = _views.FindAtOrBelow(address); view.Size != 0 && view.Address == address && size != 0; view = _views.FindAtOrBelow(address))
             {
-                if (!TryFindRecord(current, 1, out var record))
+                views.Add((view.Address, view.Size));
+                address += view.Size;
+                size -= Math.Min(size, view.Size);
+            }
+        }
+
+        return views;
+    }
+
+    // Whether the range cuts no view and leaves none out.
+    public bool IsWholeViews(ulong address, ulong size)
+    {
+        lock (_lock)
+        {
+            var current = address;
+            while (current < address + size)
+            {
+                var record = _views.FindAtOrBelow(current);
+                if (record.Size == 0 || record.Address != current)
                 {
                     return false;
                 }
 
-                current = Math.Min(end, record.Address + record.Size);
+                current += record.Size;
             }
 
-            return true;
+            return current == address + size;
         }
     }
 
@@ -791,26 +889,28 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         return false;
     }
 
-    private bool TryFindRecord(ulong address, ulong size, out ViewRecord record)
+    private bool TryFindRecord(ulong address, ulong size, out ViewRecord record) => TryFindRecord(_views.Snapshot, address, size, out record);
+
+    // Neighbours that hold neighbouring parts of the backing answer as one view.
+    private static bool TryFindRecord(ViewRecordTree.Node? views, ulong address, ulong size, out ViewRecord record)
     {
-        record = default;
-        if (size == 0 || ulong.MaxValue - address < size)
+        record = ViewRecordTree.FindAtOrBelow(views, address);
+        if (size == 0 || ulong.MaxValue - address < size || record.Size == 0)
         {
             return false;
         }
 
-        var candidate = _views.FindAtOrBelow(address);
-        if (candidate.Size == 0)
+        while (address + size > record.Address + record.Size)
         {
-            return false;
+            var next = ViewRecordTree.FindAtOrBelow(views, record.Address + record.Size);
+            if (next.Address != record.Address + record.Size || next.Offset != record.Offset + record.Size)
+            {
+                return false;
+            }
+
+            record = record with { Size = record.Size + next.Size };
         }
 
-        if (address + size > candidate.Address + candidate.Size)
-        {
-            return false;
-        }
-
-        record = candidate;
         return true;
     }
 
@@ -904,17 +1004,13 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
     private bool TryFindAlias(ViewRecordTree.Node? snapshot, ulong address, ulong size, out ulong target)
     {
         target = 0;
-        var record = ViewRecordTree.FindAtOrBelow(snapshot, address);
-        if (record.Size != 0 && !_disposed && _backing != null)
+        if (TryFindRecord(snapshot, address, size, out var record) && !_disposed && _backing != null)
         {
-            if (address + size <= record.Address + record.Size)
+            var offset = record.Offset + address - record.Address;
+            if (IsWithinBacking(offset, size))
             {
-                var offset = record.Offset + address - record.Address;
-                if (IsWithinBacking(offset, size))
-                {
-                    target = AliasBase + offset;
-                    return true;
-                }
+                target = AliasBase + offset;
+                return true;
             }
         }
 

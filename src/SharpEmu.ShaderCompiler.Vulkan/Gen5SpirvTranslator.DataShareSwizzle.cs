@@ -5,10 +5,49 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 public static partial class Gen5SpirvTranslator
 {
+    private static int _levelZeroReported;
+
     private sealed partial class CompilationContext
     {
-        private bool UseFragmentQuad =>
-            _stage == Gen5SpirvStage.Pixel && _request.FragmentSubgroupQuad && _subgroupInvocationIdInput != 0;
+        private uint _quadInvocationInput;
+
+        // A quad is the same four pixels in every subgroup size, so it needs no subgroup that stands for a guest wave.
+        private bool UseFragmentQuad => _stage == Gen5SpirvStage.Pixel && _request.FragmentSubgroupQuad;
+
+        private bool UseComputeQuad => _stage == Gen5SpirvStage.Compute && _request.ComputeSubgroupQuad &&
+            _waveLowering is NativeWave32Lowering or NativeWave64Lowering or HalfWave64Lowering;
+
+        // Compute quads take implicit gradients from the first row and column of four consecutive lanes.
+        private (uint X, uint Y) ComputeQuadGradients(uint coordinates, uint components, uint bias)
+        {
+            _module.AddCapability(SpirvCapability.GroupNonUniformQuad);
+            var type = components == 1 ? _floatType : _module.TypeVector(_floatType, components);
+            uint At(uint lane) => _module.AddInstruction(SpirvOp.GroupNonUniformQuadBroadcast, type, UInt(3), coordinates, UInt(lane));
+            var origin = At(0);
+            var scale = bias == 0 ? 0 : Ext(29, _floatType, bias); // Exp2
+            if (scale != 0 && components != 1)
+            {
+                scale = _module.AddInstruction(SpirvOp.CompositeConstruct, type, [.. Enumerable.Repeat(scale, (int)components)]);
+            }
+
+            uint Toward(uint lane)
+            {
+                var difference = _module.AddInstruction(SpirvOp.FSub, type, At(lane), origin);
+                return scale == 0 ? difference : _module.AddInstruction(SpirvOp.FMul, type, difference, scale);
+            }
+
+            return (Toward(1), Toward(2));
+        }
+
+        private uint FragmentQuadLane()
+        {
+            if (_quadInvocationInput == 0)
+            {
+                _quadInvocationInput = _subgroupInvocationIdInput != 0 ? _subgroupInvocationIdInput : DeclareSubgroupInvocationInput();
+            }
+
+            return BitwiseAnd(Load(_uintType, _quadInvocationInput), UInt(3));
+        }
 
         // Fragment quad operations include helpers even on devices that exclude them from subgroup shuffles.
         private uint ReadFragmentQuad(uint value, uint permutation)
@@ -27,7 +66,7 @@ public static partial class Gen5SpirvTranslator
             var first = permutation & 3;
             var result = Broadcast(first);
             if (permutation == first * 0x55) return result;
-            var lane = BitwiseAnd(Load(_uintType, _subgroupInvocationIdInput), UInt(3));
+            var lane = FragmentQuadLane();
             for (var destination = 1; destination < 4; destination++)
             {
                 var source = (permutation >> (2 * destination)) & 3;
@@ -67,17 +106,17 @@ public static partial class Gen5SpirvTranslator
                 error = selection >= 0xE000 ? "unsupported FFT data-share swizzle" : "invalid data-share swizzle operands";
                 return false;
             }
-            if (_subgroupInvocationIdInput == 0)
-            {
-                error = "data-share swizzle requires subgroup lane access";
-                return false;
-            }
-
             if (UseFragmentQuad && TryGetDsQuadPermutation(selection, out var permutation))
             {
                 var source = SelectU(Load(_boolType, _exec), GetRawSource(instruction, 0), UInt(0));
                 StoreV(instruction.Destinations[0].Value, ReadFragmentQuad(source, permutation));
                 return true;
+            }
+
+            if (_subgroupInvocationIdInput == 0)
+            {
+                error = "data-share swizzle requires subgroup lane access";
+                return false;
             }
 
             var lane = Load(_uintType, _subgroupInvocationIdInput);

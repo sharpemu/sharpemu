@@ -3,6 +3,7 @@
 
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
@@ -29,13 +30,6 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
     private ShaderStageFlags StageFlags => IsMesh ? ShaderStageFlags.MeshBitExt : ShaderStageFlags.ComputeBit;
     private PipelineStageFlags PipelineStages => IsMesh ? PipelineStageFlags.MeshShaderBitExt : PipelineStageFlags.ComputeShaderBit;
 
-    // The descriptor type of one layout kind: images by class, samplers, else a storage buffer.
-    public static DescriptorType DescriptorTypeOf(DescriptorBindingKind kind) =>
-        kind == DescriptorBindingKind.Samplers ? DescriptorType.Sampler
-        : ImageDescriptorBinding.ResourceClass(kind) == ImageResourceClass.Sampled ? DescriptorType.SampledImage
-        : ImageDescriptorBinding.ResourceClass(kind) == ImageResourceClass.Storage ? DescriptorType.StorageImage
-        : DescriptorType.StorageBuffer;
-
     public LayoutComputeRunner(ImageTestHarness harness, ShaderCompileRequest request, byte[] spirv,
         Func<ShaderModule, PipelineLayout, uint, Pipeline>? createCompute = null)
     {
@@ -50,7 +44,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             var descriptor = descriptors[index];
             bindings[index] = new DescriptorSetLayoutBinding(
                 BindingLayout.NativeBindingIndex(request.Stage, descriptor.Kind),
-                DescriptorTypeOf(descriptor.Kind),
+                DescriptorWriter.DescriptorType(descriptor),
                 (uint)Math.Max(descriptor.Resources.Count, 1),
                 StageFlags);
         }
@@ -76,12 +70,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             Require(vk.CreatePipelineLayout(device, &pipelineLayoutInfo, null, out _pipelineLayout), "vkCreatePipelineLayout");
         }
 
-        var sizes = stackalloc DescriptorPoolSize[4];
+        var sizes = stackalloc DescriptorPoolSize[5];
         sizes[0] = new DescriptorPoolSize(DescriptorType.StorageBuffer, 256);
-        sizes[1] = new DescriptorPoolSize(DescriptorType.SampledImage, 64);
+        sizes[1] = new DescriptorPoolSize(DescriptorType.SampledImage, 128);
         sizes[2] = new DescriptorPoolSize(DescriptorType.StorageImage, 64);
         sizes[3] = new DescriptorPoolSize(DescriptorType.Sampler, 64);
-        var poolInfo = new DescriptorPoolCreateInfo { SType = StructureType.DescriptorPoolCreateInfo, MaxSets = 64, PoolSizeCount = 4, PPoolSizes = sizes };
+        sizes[4] = new DescriptorPoolSize(DescriptorType.UniformBuffer, 128);
+        var poolInfo = new DescriptorPoolCreateInfo { SType = StructureType.DescriptorPoolCreateInfo, MaxSets = 64, PoolSizeCount = 5, PPoolSizes = sizes };
         Require(vk.CreateDescriptorPool(device, &poolInfo, null, out _pool), "vkCreateDescriptorPool");
 
         ShaderModule module;
@@ -325,7 +320,7 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             var bound = boundBuffers.TryGetValue(DescriptorBindingKind.Buffers, out var tableBuffers) ? tableBuffers : [];
             var table = flattenedTable ?? [];
             var block = new uint[layout.TableFlattenedDword + table.Length];
-            block[0] = (uint)table.Length;
+            BindingLayout.WriteTableHeader(block, (uint)table.Length);
             for (var index = 0; index < layout.BufferCount; index++)
             {
                 var buffer = index < bound.Length ? bound[index] : CreateBuffer(16);
@@ -342,6 +337,13 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             shaderData[layout.TableBlockDword] = (uint)blockAddress;
             shaderData[layout.TableBlockDword + 1] = (uint)(blockAddress >> 32);
         }
+        else if (layout.UsesTableAddress)
+        {
+            var address = CreateBuffer(MemoryMarshal.AsBytes<uint>(flattenedTable!)).DeviceAddress;
+            shaderData[layout.TableAddressDword] = (uint)address;
+            shaderData[layout.TableAddressDword + 1] = (uint)(address >> 32);
+            shaderData[layout.TableAddressDword + 2] = (uint)flattenedTable!.Length;
+        }
 
         var setLayout = _setLayout;
         var allocateInfo = new DescriptorSetAllocateInfo { SType = StructureType.DescriptorSetAllocateInfo, DescriptorPool = _pool, DescriptorSetCount = 1, PSetLayouts = &setLayout };
@@ -353,9 +355,9 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
         foreach (var descriptor in layout.Descriptors)
         {
             var count = Math.Max(descriptor.Resources.Count, 1);
-            var type = DescriptorTypeOf(descriptor.Kind);
+            var type = DescriptorWriter.DescriptorType(descriptor);
             var binding = BindingLayout.NativeBindingIndex(_request.Stage, descriptor.Kind);
-            if (type != DescriptorType.StorageBuffer)
+            if (type is not (DescriptorType.StorageBuffer or DescriptorType.UniformBuffer))
             {
                 if (boundImages is null || !boundImages.TryGetValue(descriptor.Kind, out var images) || images.Length != count)
                 {
@@ -378,8 +380,9 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
             }
             else if (descriptor.Kind == DescriptorBindingKind.DeviceAddressFallback && !boundBuffers.ContainsKey(descriptor.Kind))
             {
-                // As the buffer cache does: the address of a readable buffer.
-                ulong[] fallback = [CreateBuffer(256).DeviceAddress, 0];
+                var pages = new byte[2 * DeviceAddressPaging.PageSize];
+                pages.AsSpan((int)DeviceAddressPaging.PageSize).Fill(0xFF);
+                ulong[] fallback = [CreateBuffer(pages).DeviceAddress, 0];
                 buffers = [CreateBuffer(MemoryMarshal.AsBytes<ulong>(fallback))];
             }
             else if (!boundBuffers.TryGetValue(descriptor.Kind, out buffers!))
@@ -418,8 +421,8 @@ internal sealed unsafe class LayoutComputeRunner : IDisposable
                     DstBinding = binding,
                     DescriptorCount = (uint)count,
                     DescriptorType = type,
-                    PBufferInfo = type == DescriptorType.StorageBuffer ? infoPointer + first : null,
-                    PImageInfo = type == DescriptorType.StorageBuffer ? null : imageInfoPointer + first,
+                    PBufferInfo = type is DescriptorType.StorageBuffer or DescriptorType.UniformBuffer ? infoPointer + first : null,
+                    PImageInfo = type is DescriptorType.StorageBuffer or DescriptorType.UniformBuffer ? null : imageInfoPointer + first,
                 };
             }
 

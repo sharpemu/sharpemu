@@ -129,6 +129,13 @@ public sealed partial class RenderExecutor
         if (record.State.PixelActive) CollectStageWrites(programs.PixelInput.Stage, into);
     }
 
+    internal static bool MatchesDispatchWrites(ResolvedDispatch record, List<PendingMark> published)
+    {
+        var marks = TakeMarkBatch();
+        CollectDispatchWrites(record, marks);
+        return record.Skipped || CollectionsMarshal.AsSpan(marks).SequenceEqual(CollectionsMarshal.AsSpan(published));
+    }
+
     // The marks a dispatch record would make, collected for a deferred dispatch's finalization.
     internal static void CollectDispatchWrites(ResolvedDispatch record, List<PendingMark> into)
     {
@@ -245,6 +252,18 @@ public sealed partial class RenderExecutor
             {
                 CollectRange(range.Base, range.Size, PendingWriteKind.Range, into);
             }
+        }
+
+        // Those a record holds itself are read when the item is recorded.
+        if (program.CallRecordCallees.Any(static callee => callee.Buffers.Any(static buffer => buffer.Written)))
+        {
+            CollectRange(0, 1, PendingWriteKind.Unplaced, into);
+        }
+
+        // The ranges leave out the stores through descriptors that the program finds at run time.
+        if (program.WritesDeviceAddresses)
+        {
+            CollectRange(0, 1, PendingWriteKind.Unreported, into);
         }
     }
 

@@ -51,10 +51,14 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool SupportsCullDistance { get; }
     public bool SupportsTessellation { get; }
     public bool SupportsFragmentShaderBarycentric { get; private init; }
+    public bool SupportsPixelInterlock { get; private init; }
     public bool SupportsStencilExport { get; private init; }
     public bool SupportsFillRectangle { get; private init; }
+    public bool SupportsConservativeRasterization { get; private init; }
     public bool SupportsMeshShaders { get; private init; }
     public bool SupportsTaskShaders { get; private init; }
+    public bool SupportsUnusedAttachments { get; private init; }
+    public bool SupportsSecondaryScopes { get; private init; }
     public bool CanRequireComputeSubgroup32 { get; private init; }
     public uint SubgroupSize
     {
@@ -66,6 +70,19 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             return subgroup.SubgroupSize;
         }
     }
+
+    // As on the presenter's device (ShaderCompileRequest.ComputeSubgroupQuad).
+    public bool ComputeSubgroupQuad
+    {
+        get
+        {
+            var subgroup = new PhysicalDeviceSubgroupProperties { SType = StructureType.PhysicalDeviceSubgroupProperties };
+            var properties = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &subgroup };
+            Vk.GetPhysicalDeviceProperties2(Physical, &properties);
+            return SharpEmu.Libs.VideoOut.VulkanVideoPresenter.ComputeSubgroupQuadFor(subgroup, Vk.GetPhysicalDeviceFeatures(Physical));
+        }
+    }
+
     public bool SupportsImageInt64Atomics { get; private init; }
     public bool SupportsBufferInt64Atomics { get; private init; }
 
@@ -77,10 +94,15 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // As on the presenter's device: shaderFloat16 is enabled and the 16-bit float controls of
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
+    public bool KeepsFloat16Denormals { get; private init; }
+    public bool ShaderDenormPreserveFloat32 { get; private init; }
 
     // As on the presenter's device: VK_KHR_shader_fma shaderFmaFloat16 with NativeFloat16Conversions
     // (ShaderCompileRequest.SupportsFmaFloat16).
     public bool SupportsFmaFloat16 { get; private init; }
+
+    // As on the presenter's device (ShaderCompileRequest.MaximalReconvergence).
+    public bool MaximalReconvergence { get; private init; }
 
     // As on the presenter's device: shaderRoundingModeRTEFloat32 (ShaderCompileRequest.ShaderRoundingModeRteFloat32Supported).
     public bool ShaderRoundingModeRteFloat32 { get; private init; }
@@ -398,7 +420,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         var float16Features = new PhysicalDeviceShaderFloat16Int8Features { SType = StructureType.PhysicalDeviceShaderFloat16Int8Features };
         var float16Query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &float16Features };
         vk.GetPhysicalDeviceFeatures2(physical, &float16Query);
-        var floatControls = new PhysicalDeviceFloatControlsProperties { SType = StructureType.PhysicalDeviceFloatControlsProperties };
+        var driver = new PhysicalDeviceDriverProperties { SType = StructureType.PhysicalDeviceDriverProperties };
+        var floatControls = new PhysicalDeviceFloatControlsProperties { SType = StructureType.PhysicalDeviceFloatControlsProperties, PNext = &driver };
         var floatControlsQuery = new PhysicalDeviceProperties2 { SType = StructureType.PhysicalDeviceProperties2, PNext = &floatControls };
         vk.GetPhysicalDeviceProperties2(physical, &floatControlsQuery);
         var nativeFloat16 = float16Features.ShaderFloat16 && floatControls.ShaderRoundingModeRtefloat16 &&
@@ -413,6 +436,17 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vk.GetPhysicalDeviceFeatures2(physical, &query);
         }
         var fmaFloat16 = nativeFloat16 && (bool)shaderFmaFeatures.ShaderFmaFloat16;
+        const string maximalReconvergenceExtension = "VK_KHR_shader_maximal_reconvergence";
+        var maximalReconvergenceFeatures = new PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR
+        {
+            SType = StructureType.PhysicalDeviceShaderMaximalReconvergenceFeaturesKhr,
+        };
+        if (HasDeviceExtensions(vk, physical, [maximalReconvergenceExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maximalReconvergenceFeatures };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
+        var maximalReconvergence = (bool)maximalReconvergenceFeatures.ShaderMaximalReconvergence;
         const string pipelineLibraryExtension = "VK_KHR_pipeline_library";
         const string graphicsPipelineLibraryExtension = "VK_EXT_graphics_pipeline_library";
         var graphicsPipelineLibraryFeatures = new PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT
@@ -426,6 +460,20 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
 
         var graphicsPipelineLibrary = (bool)graphicsPipelineLibraryFeatures.GraphicsPipelineLibrary;
+        const string unusedExtension = "VK_EXT_dynamic_rendering_unused_attachments";
+        var unused = new PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesEXT { SType = StructureType.PhysicalDeviceDynamicRenderingUnusedAttachmentsFeaturesExt };
+        if (HasDeviceExtensions(vk, physical, [unusedExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &unused };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
+        const string maintenance7Extension = "VK_KHR_maintenance7";
+        var maintenance7Features = new PhysicalDeviceMaintenance7FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance7FeaturesKhr };
+        if (HasDeviceExtensions(vk, physical, [maintenance7Extension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &maintenance7Features };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+        }
 
         var vulkan13Features = new PhysicalDeviceVulkan13Features
         {
@@ -471,13 +519,16 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SparseResidencyBuffer = sparseTable,
             TessellationShader = baseFeatures.TessellationShader,
             GeometryShader = baseFeatures.GeometryShader,
+            ImageCubeArray = baseFeatures.ImageCubeArray,
             OcclusionQueryPrecise = baseFeatures.OcclusionQueryPrecise,
+            InheritedQueries = baseFeatures.InheritedQueries,
             SampleRateShading = baseFeatures.SampleRateShading,
             SamplerAnisotropy = baseFeatures.SamplerAnisotropy,
             ShaderStorageImageMultisample = baseFeatures.ShaderStorageImageMultisample,
             ShaderStorageImageExtendedFormats = baseFeatures.ShaderStorageImageExtendedFormats,
             ShaderStorageImageWriteWithoutFormat = baseFeatures.ShaderStorageImageWriteWithoutFormat,
             ShaderResourceMinLod = baseFeatures.ShaderResourceMinLod,
+            ShaderImageGatherExtended = baseFeatures.ShaderImageGatherExtended,
             ShaderSampledImageArrayDynamicIndexing = baseFeatures.ShaderSampledImageArrayDynamicIndexing,
             ShaderInt64 = baseFeatures.ShaderInt64,
             ShaderFloat64 = baseFeatures.ShaderFloat64,
@@ -504,6 +555,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             Synchronization2 = true,
             ComputeFullSubgroups = meshShaders,
             SubgroupSizeControl = computeSubgroup32,
+            ShaderDemoteToHelperInvocation = true,
         };
         addressFeatures = new PhysicalDeviceBufferDeviceAddressFeatures
         {
@@ -554,6 +606,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
                 PNext = vulkan13Features.PNext,
             };
             vulkan13Features.PNext = &shaderFmaFeatures;
+        }
+        if (maximalReconvergence)
+        {
+            maximalReconvergenceFeatures.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &maximalReconvergenceFeatures;
         }
         var robustBufferAccess2 = (bool)robustness2Features.RobustBufferAccess2 && baseFeatures.RobustBufferAccess;
         var indexing = new PhysicalDeviceDescriptorIndexingFeatures { SType = StructureType.PhysicalDeviceDescriptorIndexingFeatures };
@@ -633,6 +690,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         }
         if (imageAtomicInt64) extensionNames.Add(imageAtomicInt64Extension);
         if (fmaFloat16) extensionNames.Add(shaderFmaExtension);
+        if (maximalReconvergence) extensionNames.Add(maximalReconvergenceExtension);
         if (robustBufferAccess2 || nullDescriptor) extensionNames.Add(robustness2Extension);
         if (graphicsPipelineLibrary)
         {
@@ -651,6 +709,9 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         const string fillRectangleExtension = "VK_NV_fill_rectangle";
         var fillRectangle = HasDeviceExtensions(vk, physical, [fillRectangleExtension]);
         if (fillRectangle) extensionNames.Add(fillRectangleExtension);
+        const string conservativeExtension = "VK_EXT_conservative_rasterization";
+        var conservativeRasterization = HasDeviceExtensions(vk, physical, [conservativeExtension]);
+        if (conservativeRasterization) extensionNames.Add(conservativeExtension);
         // The extension carries samplerFilterMinmax without the Vulkan 1.2 feature block, which the promoted feature
         // structures chained here exclude.
         const string samplerFilterMinmaxExtension = "VK_EXT_sampler_filter_minmax";
@@ -666,6 +727,18 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &memoryPriority;
             extensionNames.Add(GpuResidency.PriorityExtension);
             extensionNames.Add(GpuResidency.PageableExtension);
+        }
+        if (dynamicRendering && unused.DynamicRenderingUnusedAttachments)
+        {
+            unused.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &unused;
+            extensionNames.Add(unusedExtension);
+        }
+        if (maintenance7Features.Maintenance7)
+        {
+            maintenance7Features.PNext = vulkan13Features.PNext;
+            vulkan13Features.PNext = &maintenance7Features;
+            extensionNames.Add(maintenance7Extension);
         }
         var binary = new PhysicalDevicePipelineBinaryFeaturesKHR { SType = StructureType.PhysicalDevicePipelineBinaryFeaturesKhr };
         var maintenance = new PhysicalDeviceMaintenance5FeaturesKHR { SType = StructureType.PhysicalDeviceMaintenance5FeaturesKhr, PNext = &binary };
@@ -686,6 +759,20 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             vulkan13Features.PNext = &maintenance;
             extensionNames.AddRange(names);
         }
+        const string interlockExtension = "VK_EXT_fragment_shader_interlock";
+        var interlock = new PhysicalDeviceFragmentShaderInterlockFeaturesEXT { SType = StructureType.PhysicalDeviceFragmentShaderInterlockFeaturesExt };
+        if (HasDeviceExtensions(vk, physical, [interlockExtension]))
+        {
+            var query = new PhysicalDeviceFeatures2 { SType = StructureType.PhysicalDeviceFeatures2, PNext = &interlock };
+            vk.GetPhysicalDeviceFeatures2(physical, &query);
+            if (interlock.FragmentShaderPixelInterlock)
+            {
+                interlock.PNext = vulkan13Features.PNext;
+                vulkan13Features.PNext = &interlock;
+                extensionNames.Add(interlockExtension);
+            }
+        }
+
         var deviceExtensions = extensionNames.Count > 0 ? SilkMarshal.StringArrayToPtr(extensionNames.ToArray()) : 0;
         var deviceInfo = new DeviceCreateInfo
         {
@@ -716,10 +803,14 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             ReadbackQueue = readbackQueue,
             MemoryBudgetSupported = useMemoryBudget,
             SupportsFragmentShaderBarycentric = barycentric,
+            SupportsPixelInterlock = interlock.FragmentShaderPixelInterlock,
             SupportsStencilExport = useStencilExport,
             SupportsFillRectangle = fillRectangle,
+            SupportsConservativeRasterization = conservativeRasterization,
             SupportsMeshShaders = meshShaders,
             SupportsTaskShaders = taskShaders,
+            SupportsUnusedAttachments = dynamicRendering && unused.DynamicRenderingUnusedAttachments,
+            SupportsSecondaryScopes = maintenance7Features.Maintenance7,
             CanRequireComputeSubgroup32 = computeSubgroup32,
             SupportsImageInt64Atomics = imageAtomicInt64,
             SupportsBufferInt64Atomics = bufferInt64Atomics,
@@ -727,8 +818,11 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             RobustBufferAccess2 = robustBufferAccess2,
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
+            KeepsFloat16Denormals = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.KeepsFloat16DenormalsFor(driver.DriverID),
             SupportsFmaFloat16 = fmaFloat16,
+            MaximalReconvergence = maximalReconvergence,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
+            ShaderDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32,
             SamplerFilterMinmax = samplerFilterMinmax,
             DepthColorCopy = depthColorCopy,
         };

@@ -47,7 +47,7 @@ public sealed class ResolveReadLogTests
         template.Add(0x1000, new byte[2049], clean: true);
         var target = new ResolveReadLog(compact);
         target.CopyFrom(template);
-        Assert.Equal(compact, target.CapacityBytes < template.CapacityBytes);
+        Assert.True(target.CapacityBytes < template.CapacityBytes);
         Assert.Equal(template.Count, target.Count);
         for (var i = 0; i < target.Count; i++)
         {

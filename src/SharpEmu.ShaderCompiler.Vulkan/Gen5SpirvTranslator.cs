@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 
@@ -9,6 +10,8 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 public static partial class Gen5SpirvTranslator
 {
     private const uint VectorRegisterCount = 512;
+    private const uint DontInline = 2;
+    private const int InlineCallLimit = 8;
     private const uint LdsDwordCount = 8192;
     // Graphics stages model LDS as a per-invocation Private array rather than
     // real workgroup-shared memory. A full 32 KB Private array per vertex/pixel
@@ -112,6 +115,7 @@ public static partial class Gen5SpirvTranslator
         private readonly bool _usesBufferAtomics;
         // The program loads buffers past its wave's cache (GLC): other thread groups write what it waits for.
         private readonly bool _usesGlcBufferLoads;
+        private bool CoherentBuffers => _usesBufferAtomics || _usesGlcBufferLoads;
         // The program walks a BVH (it has a ray intersection): a device page no buffer backs yet reads as all ones there.
         private readonly bool _walksBvh;
         private readonly bool _usesCoherentBufferPairs;
@@ -202,6 +206,7 @@ public static partial class Gen5SpirvTranslator
         private readonly Dictionary<uint, uint> _scalarRegisterVariables = new();
         private readonly Dictionary<uint, uint> _vectorRegisterVariables = new();
         private uint _vectorRegisters;
+        private uint _relativeReaderControl;
         private uint _readRelativeRegister;
         private uint _readUpperRelativeRegister;
         private uint _upperRelativeVectors;
@@ -236,7 +241,6 @@ public static partial class Gen5SpirvTranslator
         private uint _globalBuffers;
         private uint _globalBufferPairs;
         private uint _globalBufferQwords;
-        private uint _gfx10BufferFormatTable;
         private uint _storageBlockPointer;
         private uint _storagePairBlockPointer;
         private uint _storageUintPointer;
@@ -299,7 +303,7 @@ public static partial class Gen5SpirvTranslator
 
         private readonly record struct SpirvImageResource(
             uint Variable,
-            uint ImageType,
+            uint ImageValue,
             uint ObjectType,
             uint ComponentType,
             uint VectorType,
@@ -395,6 +399,7 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
+                _pixelOrder = _request.Memory.PixelOrder;
                 _directMeshBlocks = CanEmitDirectMeshBlocks(blocks);
                 FindLocalComparisonPredicates(blocks);
                 profile.Switch(ShaderTranslationProfile.Part.Declarations);
@@ -434,6 +439,7 @@ public static partial class Gen5SpirvTranslator
                 InitializeStorageBlockLengths();
                 InitializeDeviceAddressFallback();
                 EmitInitialState();
+                InitializeLaneFlags();
                 EmitLdsSpillBase();
                 profile.Switch(ShaderTranslationProfile.Part.Emission);
                 var structuredReason = "structuring off";
@@ -452,6 +458,7 @@ public static partial class Gen5SpirvTranslator
                     structuredProgram ? (ReferenceEquals(structuredBlocks, blocks) ? "structured" : "reordered") :
                     structuredForward ? "forward" : "dispatcher",
                     structuredReason, _request.Program.Instructions.Count, blocks.Count);
+                if (_pixelOrder != null && !structuredProgram) EmitInterlock(SpirvOp.BeginInvocationInterlockExt);
                 if (_request.CooperativeWave64Workgroup)
                 {
                     // The waves of a merged hull branch independently and meet at its barriers.
@@ -460,6 +467,11 @@ public static partial class Gen5SpirvTranslator
                 else if (_directMeshBlocks)
                 {
                     if (!TryEmitDirectMeshBlocks(blocks, out error)) return false;
+                }
+                else if (structuredProgram && _pixelOrder != null)
+                {
+                    // Interlock instructions must be outside the active-lane selection. Pixels start active.
+                    if (!TryStructureProgram(structuredBlocks, emit: true, out error)) return false;
                 }
                 else if (structuredProgram)
                 {
@@ -496,6 +508,8 @@ public static partial class Gen5SpirvTranslator
                 {
                     return false;
                 }
+                if (_pixelOrder != null && (!structuredProgram || _orderEnd < 0))
+                    EmitInterlock(SpirvOp.EndInvocationInterlockExt);
                 profile.Switch(ShaderTranslationProfile.Part.Finalization);
                 FlushDeviceAddressFault();
                 if (_stage == Gen5SpirvStage.Pixel &&
@@ -581,8 +595,8 @@ public static partial class Gen5SpirvTranslator
 
                 // After every function that may call it.
                 EmitRayIntersectFunction();
-                EmitBoxPlaneFunction();
-                EmitTypedElementDecoder();
+                EmitTypedElementDecoder(_typedElementDecoder);
+                EmitTypedElementDecoder(_typedElementLoad);
                 EmitPackedF16FusedMultiplyAddFunction();
                 EmitCallRecordSearch();
                 EmitDeviceRangeFunctions();
@@ -590,6 +604,7 @@ public static partial class Gen5SpirvTranslator
                 EmitRelativeRegisterReader(_readRelativeRegister, _vectorRegisterVariables);
                 EmitRelativeRegisterReader(_readUpperRelativeRegister, _upperVectorRegisterVariables);
                 EmitBoundFormatStoreFunctions();
+                EmitPackHalvesFunction();
                 EmitBoundFormatLoadFunctions();
                 EmitMaskedStoreFunctions();
                 // Last: any function above may store through a device address.
@@ -620,15 +635,31 @@ public static partial class Gen5SpirvTranslator
                     _module.AddCapability(SpirvCapability.RoundingModeRte);
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 32);
                 }
+                if (UsesLaneFlags)
+                {
+                    _module.AddExtension("SPV_KHR_maximal_reconvergence");
+                    _module.AddExecutionMode(main, SpirvExecutionMode.MaximallyReconvergesKhr);
+                }
+                if (_request.PreserveFloat32Denormals)
+                {
+                    _module.AddCapability(SpirvCapability.DenormPreserve);
+                    _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 32);
+                }
                 if (_halfType != 0)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 16);
-                    _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 16);
+                    if (!_request.KeepsFloat16Denormals) _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 16);
                     _module.AddExecutionMode(main, SpirvExecutionMode.SignedZeroInfNanPreserve, 16);
                 }
                 if (_stage == Gen5SpirvStage.Pixel)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.OriginUpperLeft);
+                    if (_pixelOrder != null && _request.SupportsPixelInterlock)
+                    {
+                        _module.AddExtension("SPV_EXT_fragment_shader_interlock");
+                        _module.AddCapability(SpirvCapability.FragmentShaderPixelInterlockExt);
+                        _module.AddExecutionMode(main, SpirvExecutionMode.PixelInterlockOrderedExt);
+                    }
                     // Rejected fragments must not write guest buffers or storage images.
                     if (_request.PixelEarlyDepth)
                     {
@@ -762,6 +793,7 @@ public static partial class Gen5SpirvTranslator
                     !TryGetMoveRelativeOffsets(instruction.Pc, out _)).ToArray();
                 if (dynamicMoves.Length != 0 && dynamicMoves.All(static move => move.Opcode == "VMovrelsB32"))
                 {
+                    _relativeReaderControl = dynamicMoves.Length > InlineCallLimit ? DontInline : HelperFunctionControl;
                     _readRelativeRegister = _module.AllocateId();
                     if (_pairedLanes || _pairedMeshLanes) _readUpperRelativeRegister = _module.AllocateId();
                 }
@@ -852,6 +884,7 @@ public static partial class Gen5SpirvTranslator
                 _waveLowering.DeclareResources();
                 DeclareStageInterface();
                 DeclarePairedMeshRegisters();
+                DeclareLaneFlags(Flag);
                 return;
             }
         }
@@ -1026,28 +1059,26 @@ public static partial class Gen5SpirvTranslator
                 _ => SpirvImageFormat.Unknown,
             };
 
+        private uint DeclareSubgroupInvocationInput()
+        {
+            var input = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Input, _uintType), SpirvStorageClass.Input);
+            _module.AddDecoration(input, SpirvDecoration.BuiltIn, (uint)SpirvBuiltIn.SubgroupLocalInvocationId);
+            if (_stage == Gen5SpirvStage.Pixel)
+            {
+                // Vulkan requires integer fragment inputs, including subgroup
+                // built-ins, to use flat interpolation.
+                _module.AddDecoration(input, SpirvDecoration.Flat);
+            }
+
+            _interfaces.Add(input);
+            return input;
+        }
+
         private void DeclareStageInterface()
         {
             if (UsesSubgroupOperations())
             {
-                var subgroupPointer =
-                    _module.TypePointer(SpirvStorageClass.Input, _uintType);
-                _subgroupInvocationIdInput = _module.AddGlobalVariable(
-                    subgroupPointer,
-                    SpirvStorageClass.Input);
-                _module.AddDecoration(
-                    _subgroupInvocationIdInput,
-                    SpirvDecoration.BuiltIn,
-                    (uint)SpirvBuiltIn.SubgroupLocalInvocationId);
-                if (_stage == Gen5SpirvStage.Pixel)
-                {
-                    // Vulkan requires integer fragment inputs, including subgroup
-                    // built-ins, to use flat interpolation.
-                    _module.AddDecoration(
-                        _subgroupInvocationIdInput,
-                        SpirvDecoration.Flat);
-                }
-                _interfaces.Add(_subgroupInvocationIdInput);
+                _subgroupInvocationIdInput = DeclareSubgroupInvocationInput();
 
                 // LocalInvocationIndex is a compute-stage built-in. Graphics
                 // stages can still use native subgroup operations, but they
@@ -1055,7 +1086,7 @@ public static partial class Gen5SpirvTranslator
                 if ((_stage is Gen5SpirvStage.Compute or Gen5SpirvStage.Mesh) && _waveLaneCount == 64 && !UsesHalfWaveSubgroups)
                 {
                     _localInvocationIndexInput = _module.AddGlobalVariable(
-                        subgroupPointer,
+                        _module.TypePointer(SpirvStorageClass.Input, _uintType),
                         SpirvStorageClass.Input);
                     _module.AddDecoration(
                         _localInvocationIndexInput,
@@ -1476,6 +1507,10 @@ public static partial class Gen5SpirvTranslator
             else
             {
                 _waveLowering.InitializeMasks();
+            }
+            if (_request.Bindings.UsesQuadCoverage)
+            {
+                EmitQuadCoverage();
             }
             if (_pixelExecExcludesHelpers)
             {
@@ -1984,11 +2019,18 @@ public static partial class Gen5SpirvTranslator
             {
                 var instruction = _request.Program.Instructions[index];
                 if (_stage != Gen5SpirvStage.Mesh) _waveLowering.BeforeInstruction(instruction);
+                MakeLaneFlags(instruction);
                 if (IsBranch(instruction.Opcode) || instruction.Opcode == "SEndpgm")
                 {
                     continue;
                 }
 
+                if (_pixelOrder is { } order && instruction.Pc == order.Test)
+                {
+                    // The ordered acquire already waited for the older fragment. Exit the wave-ID poll.
+                    Store(_scc, _module.ConstantBool(false));
+                    continue;
+                }
                 if (_deferGuards && ReadsOtherLanes(instruction))
                 {
                     FlushDeferredGuards();
@@ -2015,8 +2057,9 @@ public static partial class Gen5SpirvTranslator
                     }
                 }
 
-                _execKnownFull = IsExecKnownFull(instruction.Pc);
-                _unobservedWrites = _stage == Gen5SpirvStage.Mesh ? default : ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default;
+                _execKnownFull = IsExecKnownFull(instruction.Pc) || _runByEveryLane?.Contains(instruction.Pc) == true;
+                _unobservedWrites = _stage != Gen5SpirvStage.Mesh || _pairedMeshLanes && _directMeshBlocks
+                    ? ObservationPlan()?.UnobservedWrites(instruction.Pc) ?? default : default;
                 CombineSiteFacts(instruction.Pc);
                 _glcLoad = IsGlcAccess(instruction, "Load");
                 _glcStore = IsGlcAccess(instruction, "Store");
@@ -2194,6 +2237,14 @@ public static partial class Gen5SpirvTranslator
             return TryFindOrderedBlock(blocks, targetPc, out target);
         }
 
+        private (uint Wait, uint Test, uint Done)? _pixelOrder;
+        private int _orderBegin, _orderEnd = -1;
+
+        private void EmitInterlock(SpirvOp boundary)
+        {
+            if (_request.SupportsPixelInterlock) _module.AddStatement(boundary);
+        }
+
         // Emits (or, without emit, only checks) blocks [begin, end). A branch from the range's last
         // block to leave falls through to the range end. Inside a loop body, latch is the block
         // whose backward branch the caller emits as the loop's continue, and a branch to end would
@@ -2241,6 +2292,18 @@ public static partial class Gen5SpirvTranslator
                     var pending = Load(_uintType, SkipPending());
                     Store(SkipPending(), _module.AddInstruction(SpirvOp.Select, _uintType,
                         _module.AddInstruction(SpirvOp.IEqual, _boolType, pending, UInt((uint)index + 1)), UInt(0), pending));
+                }
+
+                // The guest poll may be conditional. Enclose it and the completion at converged boundaries in main.
+                if (_pixelOrder is { } order && begin == 0 && end == blocks.Count && latch < 0)
+                {
+                    if (!emit)
+                    {
+                        if (blocks[index].StartPc <= order.Wait) _orderBegin = index;
+                        if (blocks[index].StartPc >= order.Done && _orderEnd < 0) _orderEnd = index;
+                    }
+                    else if (index == _orderBegin) EmitInterlock(SpirvOp.BeginInvocationInterlockExt);
+                    else if (index == _orderEnd) EmitInterlock(SpirvOp.EndInvocationInterlockExt);
                 }
 
                 using var skipGuard = GuardPendingSkips(emit, skipsAtEntry);
@@ -2540,7 +2603,17 @@ public static partial class Gen5SpirvTranslator
                 }
                 else
                 {
-                    TryGetBranchCondition(terminator, out var taken);
+                    uint taken;
+                    if (_laneSkips?.TryGetValue(terminator.Pc, out var run) == true)
+                    {
+                        (_runByEveryLane ??= []).UnionWith(run);
+                        taken = LogicalNot(Load(_boolType, _exec));
+                    }
+                    else
+                    {
+                        TryGetBranchCondition(terminator, out taken);
+                    }
+
                     var bodyLabel = _module.AllocateId();
                     var mergeLabel = _module.AllocateId();
                     _module.AddStatement(SpirvOp.SelectionMerge, mergeLabel, 0);
@@ -4564,8 +4637,7 @@ public static partial class Gen5SpirvTranslator
 
             var specialized = info.Buffers[bindingIndex];
             var descriptorFormat = specialized.DescriptorFormat;
-            var descriptorSwizzle = specialized.DescriptorSwizzle;
-            var runtimeFormat = specialized.FormatSlot >= 0 && descriptorFormat == DescriptorConstants.InvalidFormat;
+            var runtimeFormat = specialized is { FormatSlot: >= 0, ReportsPages: false } && descriptorFormat == DescriptorConstants.InvalidFormat;
             var descriptorWord3 = runtimeFormat && (IsFormatBufferLoad(instruction.Opcode) || instruction.Opcode.Contains("StoreFormat", StringComparison.Ordinal))
                 ? LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)specialized.FormatSlot)
                 : UInt((specialized.DescriptorFormat << 12) | (specialized.DescriptorSwizzle & 0xFFF));
@@ -4586,6 +4658,11 @@ public static partial class Gen5SpirvTranslator
             if (control.IndexEnabled)
             {
                 byteAddress = IAdd(byteAddress, _module.AddInstruction(SpirvOp.IMul, _uintType, vectorIndex, RuntimeBufferStride(bindingIndex)));
+            }
+
+            if (specialized.ReportsPages && !instruction.Opcode.Contains("Load", StringComparison.Ordinal))
+            {
+                EmitExecConditional(() => EmitStoredPageMarks(instruction.Opcode, specialized.FormatSlot, byteAddress));
             }
 
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);
@@ -4895,8 +4972,7 @@ public static partial class Gen5SpirvTranslator
 
             if (FormatD16Components(instruction.Opcode) is var loadedHalves and not 0 && !control.Typed)
             {
-                var (_, loadedNumberFormat) = DecodeGfx10BufferFormat(
-                    BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F)));
+                var loadedNumberFormat = LoadRuntimeFormat(descriptorWord3).Number;
                 StoreBufferD16Components(control.VectorData,
                     BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, loadedHalves), loadedNumberFormat,
                     IsFormatD16High(instruction.Opcode));
@@ -4909,15 +4985,8 @@ public static partial class Gen5SpirvTranslator
             {
                 if (!control.Typed)
                 {
-                    if (_stage == Gen5SpirvStage.Mesh && TryEmitSpecializedMeshBufferLoad(bindingIndex,
-                        byteAddress, descriptorFormat, descriptorSwizzle, control.VectorData, control.DwordCount))
-                        return true;
-                    EmitBufferFormatLoad(
-                        bindingIndex,
-                        byteAddress,
-                        descriptorWord3,
-                        control.VectorData,
-                        control.DwordCount);
+                    var loaded = BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, control.DwordCount);
+                    for (uint i = 0; i < loaded.Length; i++) StoreV(control.VectorData + i, loaded[i]);
                     return true;
                 }
 
@@ -4935,12 +5004,10 @@ public static partial class Gen5SpirvTranslator
 
             for (uint index = 0; index < control.DwordCount; index++)
             {
-                var indexedDwordAddress = index == 0
-                    ? dwordAddress
-                    : IAdd(dwordAddress, UInt(index));
-                StoreV(
-                    control.VectorData + index,
-                    LoadBufferWord(bindingIndex, indexedDwordAddress, control.Glc));
+                var value = _request.Bindings.UsesTableBlock && control.DwordCount > 1
+                    ? LoadTableBufferDword(bindingIndex, dwordAddress, index)
+                    : LoadBufferWord(bindingIndex, IAdd(dwordAddress, UInt(index)));
+                StoreV(control.VectorData + index, value);
             }
 
             return true;
@@ -5124,8 +5191,7 @@ public static partial class Gen5SpirvTranslator
                     return false;
                 }
 
-                var (_, deviceNumberFormat) = DecodeGfx10BufferFormat(
-                    BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F)));
+                var deviceNumberFormat = LoadRuntimeFormat(descriptorWord3).Number;
                 StoreBufferD16Components(control.VectorData,
                     DeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, deviceHalves), deviceNumberFormat,
                     IsFormatD16High(instruction.Opcode));
@@ -5134,14 +5200,9 @@ public static partial class Gen5SpirvTranslator
 
             if (IsFormatBufferLoad(instruction.Opcode))
             {
-                EmitDeviceBufferFormatLoad(
-                    baseAddress,
-                    size,
-                    byteAddress,
-                    descriptorWord3,
-                    control.VectorData,
-                    control.DwordCount,
-                    !typed && control.SplitDescriptorFormat);
+                var loaded = DeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3,
+                    control.DwordCount, !typed && control.SplitDescriptorFormat);
+                for (uint i = 0; i < loaded.Length; i++) StoreV(control.VectorData + i, loaded[i]);
                 return true;
             }
 
@@ -5419,267 +5480,93 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        private void EmitDeviceBufferFormatLoad(
-            uint baseAddress,
-            uint size,
-            uint byteAddress,
-            uint descriptorWord3,
-            uint vectorData,
-            uint componentCount,
-            bool splitDescriptorFormat)
-        {
-            DeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, componentCount,
-                (destination, value) => StoreV(vectorData + destination, value), splitDescriptorFormat);
-        }
-
-        // The destination registers of a formatted load through a device-address V#; store, when given, writes each one as
-        // soon as it is known.
         private uint[] DeviceBufferFormatLoadValues(
             uint baseAddress,
             uint size,
             uint byteAddress,
             uint descriptorWord3,
             uint componentCount,
-            Action<uint, uint>? store = null,
             bool splitDescriptorFormat = false)
         {
-            if (!splitDescriptorFormat)
+            (uint, uint) Fetch(uint offset, uint bytes)
             {
-                var element = ElementDeviceBufferFormatLoadValues(baseAddress, size, byteAddress, descriptorWord3, componentCount);
-                for (uint destination = 0; destination < componentCount; destination++)
-                {
-                    store?.Invoke(destination, element[destination]);
-                }
-
-                return element;
+                var address = IAdd(byteAddress, offset);
+                var inside = IsDeviceBufferElementInRange(size, address, ISubU(bytes, UInt(1)));
+                uint Word(uint at) => LoadDeviceBufferWord(baseAddress, size, at, inside, bytesInRange: 1);
+                return (SpliceUnalignedWord(address, Word(address), Word(IAdd(address, UInt(4)))), inside);
             }
 
-            var unifiedFormat = BitwiseAnd(
-                ShiftRightLogical(descriptorWord3, UInt(12)),
-                UInt(0x7F));
-            var (dataFormat, numberFormat) = splitDescriptorFormat
-                ? (ShiftRightLogical(unifiedFormat, UInt(3)), BitwiseAnd(unifiedFormat, UInt(7)))
-                : DecodeGfx10BufferFormat(unifiedFormat);
-
-            var canonical = new uint[4];
-            var componentBounds = new uint[4];
-            for (var component = 0; component < canonical.Length; component++)
+            if (splitDescriptorFormat)
             {
-                canonical[component] = LoadGfx10DeviceBufferFormatComponent(
-                    baseAddress,
-                    size,
-                    byteAddress,
-                    dataFormat,
-                    numberFormat,
-                    component,
-                    out componentBounds[component]);
+                return DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: true, Fetch);
             }
 
-            var selectors = new uint[componentCount];
-            var inBounds = _module.ConstantBool(true);
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                var selector = BitwiseAnd(
-                    ShiftRightLogical(descriptorWord3, UInt(destination * 3)),
-                    UInt(7));
-                selectors[destination] = selector;
-                var selectedInBounds = _module.ConstantBool(true);
-                for (uint component = 0; component < 4; component++)
-                {
-                    selectedInBounds = _module.AddInstruction(
-                        SpirvOp.Select,
-                        _boolType,
-                        _module.AddInstruction(SpirvOp.IEqual, _boolType, selector, UInt(component + 4)),
-                        componentBounds[component],
-                        selectedInBounds);
-                }
-
-                inBounds = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, inBounds, selectedInBounds);
-            }
-
-            var one = Gfx10FormatOne(numberFormat);
-            var values = new uint[componentCount];
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                var selector = selectors[destination];
-                var constant = SelectUInt(selector, 1, one, UInt(0));
-                var value = constant;
-                value = SelectUInt(selector, 4, canonical[0], value);
-                value = SelectUInt(selector, 5, canonical[1], value);
-                value = SelectUInt(selector, 6, canonical[2], value);
-                value = SelectUInt(selector, 7, canonical[3], value);
-                values[destination] = _module.AddInstruction(SpirvOp.Select, _uintType, inBounds, value, constant);
-                store?.Invoke(destination, values[destination]);
-            }
-
-            return values;
-        }
-
-        private uint LoadGfx10DeviceBufferFormatComponent(
-            uint baseAddress,
-            uint size,
-            uint elementAddress,
-            uint dataFormat,
-            uint numberFormat,
-            int component,
-            out uint componentInBounds)
-        {
-            var byteOffset = UInt(0);
-            var bitOffset = UInt(0);
-            var bitCount = UInt(0);
-
-            void SetLayout(uint format, uint bytes, uint bits, uint count)
-            {
-                var matches = _module.AddInstruction(SpirvOp.IEqual, _boolType, dataFormat, UInt(format));
-                byteOffset = _module.AddInstruction(SpirvOp.Select, _uintType, matches, UInt(bytes), byteOffset);
-                bitOffset = _module.AddInstruction(SpirvOp.Select, _uintType, matches, UInt(bits), bitOffset);
-                bitCount = _module.AddInstruction(SpirvOp.Select, _uintType, matches, UInt(count), bitCount);
-            }
-
-            foreach (var layout in Gfx10UnifiedFormat.ComponentLayouts)
-            {
-                if (layout.Component == (uint)component)
-                    SetLayout(layout.DataFormat, layout.ByteOffset, layout.BitOffset, layout.BitCount);
-            }
-
-            var componentAddress = IAdd(elementAddress, byteOffset);
-            var componentBytes = ShiftRightLogical(IAdd(IAdd(bitOffset, bitCount), UInt(7)), UInt(3));
-            var lastByteOffset = _module.AddInstruction(SpirvOp.ISub, _uintType, componentBytes, UInt(1));
-            var hasComponent = _module.AddInstruction(SpirvOp.INotEqual, _boolType, bitCount, UInt(0));
-            var inRange = IsDeviceBufferElementInRange(size, componentAddress, lastByteOffset);
-            var accessAllowed = LogicalAnd(hasComponent, inRange);
-            componentInBounds = _module.AddInstruction(
-                SpirvOp.LogicalOr,
-                _boolType,
-                LogicalNot(hasComponent),
-                inRange);
-            var packed = SpliceUnalignedWord(
-                componentAddress,
-                LoadDeviceBufferWord(baseAddress, size, componentAddress, accessAllowed, bytesInRange: 1),
-                LoadDeviceBufferWord(baseAddress, size, IAdd(componentAddress, UInt(sizeof(uint))), accessAllowed, bytesInRange: 1));
-
-            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, bitOffset, bitCount);
-            var converted = ConvertGfx10BufferComponent(raw, bitCount, numberFormat, dataFormat);
-            var valid = _module.AddInstruction(SpirvOp.INotEqual, _boolType, bitCount, UInt(0));
-            return _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                valid,
-                converted,
-                component == 3 ? Gfx10FormatOne(numberFormat) : UInt(0));
-        }
-
-        // A formatted device-buffer load: the element's dwords are read once, as one range.
-        private uint[] ElementDeviceBufferFormatLoadValues(
-            uint baseAddress,
-            uint size,
-            uint byteAddress,
-            uint descriptorWord3,
-            uint componentCount)
-        {
-            var unifiedFormat = BitwiseAnd(
-                ShiftRightLogical(descriptorWord3, UInt(12)),
-                UInt(0x7F));
-            var (dataFormat, _) = DecodeGfx10BufferFormat(unifiedFormat);
-
-            // Every component of every format lies in the 16 bytes from the element's first byte, so the element's
-            // first five dwords hold all of them. They are read once, each with its own bounds check; a dword past
-            // the element's last byte is not read.
-            var elementBytes = ShiftRightLogical(LoadGfx10ComponentLayout(dataFormat, UInt(0)), UInt(24));
-            var elementEnd = IAdd(BitwiseAnd(byteAddress, UInt(3)), elementBytes);
-            var needed = new uint[5];
-            for (var index = 0; index < needed.Length; index++)
-            {
-                needed[index] = _module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd);
-            }
-
-            var words = LoadDeviceBufferWords(baseAddress, size, byteAddress, needed.Length, needed, bytesInRange: 1);
-            uint[] values;
             if (_module.TryGetConstantValue(descriptorWord3, out _))
             {
-                values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, UInt(componentCount), (int)componentCount);
+                return DecodeTypedElement(ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3),
+                    byteAddress, size, descriptorWord3, UInt(componentCount), (int)componentCount);
+            }
+
+            uint decoded;
+            if (UsesSharedDeviceRanges)
+            {
+                if (_typedElementLoad == 0) _typedElementLoad = _module.AllocateId();
+                decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementLoad,
+                    baseAddress, byteAddress, size, descriptorWord3, UInt(componentCount));
             }
             else
             {
-                // A run-time V# decodes in the shared function (EmitTypedElementDecoder).
-                if (_typedElementDecoder == 0)
-                {
-                    _typedElementDecoder = _module.AllocateId();
-                }
-
-                var decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementDecoder,
+                var words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
+                if (_typedElementDecoder == 0) _typedElementDecoder = _module.AllocateId();
+                decoded = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, _typedElementDecoder,
                     words[0], words[1], words[2], words[3], words[4], byteAddress, size, descriptorWord3, UInt(componentCount));
-                values = new uint[componentCount];
-                for (uint destination = 0; destination < componentCount; destination++)
-                {
-                    values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, decoded, destination);
-                }
             }
 
+            return ExtractFormatComponents(decoded, componentCount);
+        }
+
+        private uint[] ExtractFormatComponents(uint vector, uint count)
+        {
+            var values = new uint[count];
+            for (uint i = 0; i < count; i++) values[i] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, i);
             return values;
         }
 
-        // The destinations of a typed element from its first five dwords. Each destination decodes the component its
-        // selector names (4-7); selector 1 is one and the rest zero. Only the first componentCount destinations take
-        // part in the bounds check, and the first destinations of them are returned.
+        private uint[] ReadTypedElement(uint baseAddress, uint size, uint byteAddress, uint descriptorWord3)
+        {
+            var elementEnd = IAdd(BitwiseAnd(byteAddress, UInt(3)), FormatElementBytes(descriptorWord3));
+            return LoadDeviceBufferWords(baseAddress, size, byteAddress, 5, elementEnd);
+        }
+
         private uint[] DecodeTypedElement(uint[] words, uint byteAddress, uint size, uint descriptorWord3, uint componentCount, int destinations)
         {
-            var unifiedFormat = BitwiseAnd(
-                ShiftRightLogical(descriptorWord3, UInt(12)),
-                UInt(0x7F));
-            var (dataFormat, numberFormat) = DecodeGfx10BufferFormat(unifiedFormat);
-            var one = Gfx10FormatOne(numberFormat);
-            var values = new uint[destinations];
-            var constants = new uint[destinations];
-            var inBounds = _module.ConstantBool(true);
-            for (uint destination = 0; destination < destinations; destination++)
+            // Every component fits in one element dword, even when the element itself is unaligned.
+            for (var i = 0; i < 4; i++) words[i] = SpliceUnalignedWord(byteAddress, words[i], words[i + 1]);
+            return DecodeRuntimeElement(descriptorWord3, componentCount, destinations, splitFormat: false, (offset, bytes) =>
             {
-                var selector = BitwiseAnd(
-                    ShiftRightLogical(descriptorWord3, UInt(destination * 3)),
-                    UInt(7));
-                var selectsComponent = _module.AddInstruction(SpirvOp.UGreaterThanEqual, _boolType, selector, UInt(4));
-                var component = LoadCompactGfx10DeviceBufferFormatComponent(
-                    size,
-                    byteAddress,
-                    words,
-                    dataFormat,
-                    numberFormat,
-                    BitwiseAnd(selector, UInt(3)),
-                    out var componentInBounds);
-                constants[destination] = SelectUInt(selector, 1, one, UInt(0));
-                values[destination] = _module.AddInstruction(SpirvOp.Select, _uintType, selectsComponent, component, constants[destination]);
-                var written = _module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt(destination), componentCount);
-                inBounds = LogicalAnd(
-                    inBounds,
-                    _module.AddInstruction(SpirvOp.LogicalOr, _boolType,
-                        LogicalNot(LogicalAnd(written, selectsComponent)), componentInBounds));
-            }
-
-            for (var destination = 0; destination < destinations; destination++)
-            {
-                values[destination] = _module.AddInstruction(SpirvOp.Select, _uintType, inBounds, values[destination], constants[destination]);
-            }
-
-            return values;
+                var upper = IsNotZero(BitwiseAnd(offset, UInt(8)));
+                var odd = IsNotZero(BitwiseAnd(offset, UInt(4)));
+                var word = SelectU(upper, SelectU(odd, words[3], words[2]), SelectU(odd, words[1], words[0]));
+                var packed = ShiftRightLogical(word, ShiftLeftLogical(BitwiseAnd(offset, UInt(3)), UInt(3)));
+                return (packed, IsDeviceBufferElementInRange(size, IAdd(byteAddress, offset), ISubU(bytes, UInt(1))));
+            });
         }
 
         private uint _typedElementDecoder;
+        private uint _typedElementLoad;
 
-        // The run-time format decode of a typed device-buffer load as one DontInline function for every such load: the
-        // driver compiles it once. Inline, these decodes held half the selects of a large ray-tracing program.
-        private void EmitTypedElementDecoder()
+        private void EmitTypedElementDecoder(uint function)
         {
-            if (_typedElementDecoder == 0)
-            {
-                return;
-            }
+            if (function == 0) return;
 
-            const uint dontInline = 2;
-            var functionType = _module.TypeFunction(_uvec4Type,
-                _uintType, _uintType, _uintType, _uintType, _uintType, _uintType, _ulongType, _uintType, _uintType);
-            _module.BeginFunction(_uvec4Type, functionType, dontInline, _typedElementDecoder);
-            _module.AddName(_typedElementDecoder, "decodeTypedElement");
-            var words = new uint[5];
+            var load = function == _typedElementLoad;
+            var functionType = load
+                ? _module.TypeFunction(_uvec4Type, _ulongType, _uintType, _ulongType, _uintType, _uintType)
+                : _module.TypeFunction(_uvec4Type, _uintType, _uintType, _uintType, _uintType, _uintType, _uintType, _ulongType, _uintType, _uintType);
+            _module.BeginFunction(_uvec4Type, functionType, HelperFunctionControl, function);
+            _module.AddName(function, load ? "decodeTypedElementFromAddress" : "decodeTypedElement");
+            var baseAddress = load ? _module.AddFunctionParameter(_ulongType) : 0;
+            var words = load ? [] : new uint[5];
             for (var index = 0; index < words.Length; index++)
             {
                 words[index] = _module.AddFunctionParameter(_uintType);
@@ -5690,207 +5577,46 @@ public static partial class Gen5SpirvTranslator
             var descriptorWord3 = _module.AddFunctionParameter(_uintType);
             var componentCount = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();
+            if (load) words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
             var values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, componentCount, 4);
             _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
             _module.EndFunction();
         }
 
-        // One component (a run-time index 0-3) of a typed element, picked out of the element's dwords.
-        private uint LoadCompactGfx10DeviceBufferFormatComponent(
-            uint size,
-            uint elementAddress,
-            uint[] words,
-            uint dataFormat,
-            uint numberFormat,
-            uint component,
-            out uint componentInBounds)
-        {
-            var layout = LoadGfx10ComponentLayout(dataFormat, component);
-            var byteOffset = BitwiseAnd(layout, UInt(0xFF));
-            var bitOffset = BitwiseAnd(ShiftRightLogical(layout, UInt(8)), UInt(0xFF));
-            var bitCount = BitwiseAnd(ShiftRightLogical(layout, UInt(16)), UInt(0xFF));
-            var componentAddress = IAdd(elementAddress, byteOffset);
-            var componentBytes = ShiftRightLogical(IAdd(IAdd(bitOffset, bitCount), UInt(7)), UInt(3));
-            var lastByteOffset = _module.AddInstruction(SpirvOp.ISub, _uintType, componentBytes, UInt(1));
-            var hasComponent = _module.AddInstruction(SpirvOp.INotEqual, _boolType, bitCount, UInt(0));
-            var inRange = IsDeviceBufferElementInRange(size, componentAddress, lastByteOffset);
-            componentInBounds = _module.AddInstruction(
-                SpirvOp.LogicalOr,
-                _boolType,
-                LogicalNot(hasComponent),
-                inRange);
+        private readonly Dictionary<(int Binding, uint Components), (uint Function, int Sites)> _boundFormatLoads = [];
 
-            // The four bytes from the component's first byte; a component outside the buffer reads zero.
-            var start = IAdd(BitwiseAnd(elementAddress, UInt(3)), byteOffset);
-            var first = ShiftRightLogical(start, UInt(2));
-            var shift = ShiftLeftLogical(BitwiseAnd(start, UInt(3)), UInt(3));
-            var low = SelectWord(words, first);
-            var high = SelectWord(words, IAdd(first, UInt(1)));
-            var packed = BitwiseOr(
-                ShiftRightLogical(low, shift),
-                _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, shift, UInt(0)),
-                    UInt(0),
-                    ShiftLeftLogical(high, _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(32), shift))));
-            packed = _module.AddInstruction(SpirvOp.Select, _uintType, LogicalAnd(hasComponent, inRange), packed, UInt(0));
-
-            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, bitOffset, bitCount);
-            var converted = ConvertGfx10BufferComponent(raw, bitCount, numberFormat, dataFormat);
-            var absent = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(SpirvOp.IEqual, _boolType, component, UInt(3)),
-                Gfx10FormatOne(numberFormat),
-                UInt(0));
-            return _module.AddInstruction(SpirvOp.Select, _uintType, hasComponent, converted, absent);
-        }
-
-        // The word at a run-time index of a short array.
-        private uint SelectWord(uint[] words, uint index)
-        {
-            var value = words[0];
-            for (var candidate = 1; candidate < words.Length; candidate++)
-            {
-                value = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, index, UInt((uint)candidate)),
-                    words[candidate],
-                    value);
-            }
-
-            return value;
-        }
-
-        private uint _gfx10ComponentLayoutTable;
-
-        // A component's byteOffset | bitOffset << 8 | bitCount << 16, with its format's element size << 24, for the
-        // 16 legacy data formats (zero past them), from Gfx10UnifiedFormat.ComponentLayouts. A run-time format reads
-        // a module-level table, as DecodeGfx10BufferFormat does; a known one folds to a constant.
-        private uint LoadGfx10ComponentLayout(uint dataFormat, uint component)
-        {
-            const uint formats = 16;
-            if (_module.TryGetConstantValue(dataFormat, out var knownFormat) &&
-                _module.TryGetConstantValue(component, out var knownComponent))
-            {
-                return UInt(knownFormat < formats ? Gfx10ComponentLayoutWord(knownFormat, knownComponent & 3) : 0);
-            }
-
-            if (_gfx10ComponentLayoutTable == 0)
-            {
-                var entries = new uint[formats * 4];
-                for (uint format = 0; format < formats; format++)
-                {
-                    for (uint part = 0; part < 4; part++)
-                    {
-                        entries[format * 4 + part] = UInt(Gfx10ComponentLayoutWord(format, part));
-                    }
-                }
-
-                var tableType = _module.TypeArray(_uintType, formats * 4);
-                _gfx10ComponentLayoutTable = _module.AddGlobalVariable(
-                    _module.TypePointer(SpirvStorageClass.Private, tableType),
-                    SpirvStorageClass.Private,
-                    _module.ConstantComposite(tableType, entries));
-                _module.AddName(_gfx10ComponentLayoutTable, "gfx10ComponentLayouts");
-                _interfaces.Add(_gfx10ComponentLayoutTable);
-            }
-
-            var known = _module.AddInstruction(SpirvOp.ULessThan, _boolType, dataFormat, UInt(formats));
-            var index = IAdd(
-                ShiftLeftLogical(_module.AddInstruction(SpirvOp.Select, _uintType, known, dataFormat, UInt(0)), UInt(2)),
-                BitwiseAnd(component, UInt(3)));
-            var entry = Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _gfx10ComponentLayoutTable, index));
-            return _module.AddInstruction(SpirvOp.Select, _uintType, known, entry, UInt(0));
-        }
-
-        private static uint Gfx10ComponentLayoutWord(uint dataFormat, uint component)
-        {
-            var elementBytes = Gfx10UnifiedFormat.GetAccessByteSize(dataFormat, 4);
-            return Gfx10UnifiedFormat.TryGetComponentLayout(dataFormat, component, out var byteOffset, out var bitOffset, out var bitCount)
-                ? byteOffset | bitOffset << 8 | bitCount << 16 | elementBytes << 24
-                : elementBytes << 24;
-        }
-
-        private void EmitBufferFormatLoad(
-            int bindingIndex,
-            uint byteAddress,
-            uint descriptorWord3,
-            uint vectorData,
+        // Share the decode across loads of the same width and binding.
+        private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
             uint componentCount)
         {
-            BufferFormatLoadValues(bindingIndex, byteAddress, descriptorWord3, componentCount,
-                (destination, value) => StoreV(vectorData + destination, value));
-        }
-
-        // A scalar formatted load needs only the component selected by DST_SEL_X.
-        private uint LoadSelectedBufferComponent(int binding, uint address, uint word3, uint dataFormat, uint numberFormat)
-        {
-            var selector = BitwiseAnd(word3, UInt(7));
-            var layout = LoadGfx10ComponentLayout(dataFormat, selector);
-            var componentAddress = IAdd(address, BitwiseAnd(layout, UInt(0xFF)));
-            var bitOffset = BitwiseAnd(ShiftRightLogical(layout, UInt(8)), UInt(0xFF));
-            var bitCount = BitwiseAnd(ShiftRightLogical(layout, UInt(16)), UInt(0xFF));
-            var packed = LoadUnalignedBufferWord(binding, componentAddress);
-            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, bitOffset, bitCount);
-            var converted = ConvertGfx10BufferComponent(raw, bitCount, numberFormat, dataFormat);
-            var bytes = ShiftRightLogical(IAdd(IAdd(bitOffset, bitCount), UInt(7)), UInt(3));
-            var inRange = IsBufferElementInRange(binding, componentAddress, _module.AddInstruction(SpirvOp.ISub, _uintType, bytes, UInt(1)));
-            var value = _module.AddInstruction(SpirvOp.Select, _uintType, inRange, converted, UInt(0));
-            var one = Gfx10FormatOne(numberFormat);
-            var absent = SelectUInt(selector, 7, one, UInt(0));
-            value = _module.AddInstruction(SpirvOp.Select, _uintType, IsNotZero(bitCount), value, absent);
-            return _module.AddInstruction(SpirvOp.Select, _uintType,
-                _module.AddInstruction(SpirvOp.UGreaterThanEqual, _boolType, selector, UInt(4)),
-                value, SelectUInt(selector, 1, one, UInt(0)));
-        }
-
-        private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatLoads = [];
-
-        // A run-time format decode is one function per binding and component count, so the module holds each decode once.
-        // The functions, like the masked stores, leave inlining to the driver: NVIDIA compiles a large compute program
-        // that calls no function about twice as fast as one with DontInline calls (the cloth programs, 54 -> 28 s).
-        private uint[] BufferFormatLoadValues(int bindingIndex, uint byteAddress, uint descriptorWord3,
-            uint componentCount, Action<uint, uint>? store = null)
-        {
-            if (_request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
+            if (_glcLoad || _request.Bindings.UsesTableBlock || _request.Bindings.UsesBufferLengths ||
                 _module.TryGetConstantValue(descriptorWord3, out _))
             {
-                return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount, store);
+                return EmitBoundFormatLoadBody(bindingIndex, byteAddress, descriptorWord3, componentCount);
             }
 
-            if (!_boundFormatLoads.TryGetValue((bindingIndex, componentCount), out var function))
-            {
-                function = _module.AllocateId();
-                _boundFormatLoads.Add((bindingIndex, componentCount), function);
-            }
+            var key = (bindingIndex, componentCount);
+            var (function, sites) = _boundFormatLoads.GetValueOrDefault(key);
+            if (function == 0) function = _module.AllocateId();
+            _boundFormatLoads[key] = (function, sites + 1);
 
             if (componentCount == 1)
             {
-                var value = _module.AddInstruction(SpirvOp.FunctionCall, _uintType, function, byteAddress, descriptorWord3);
-                store?.Invoke(0, value);
-                return [value];
+                return [_module.AddInstruction(SpirvOp.FunctionCall, _uintType, function, byteAddress, descriptorWord3)];
             }
 
             var vector = _module.AddInstruction(SpirvOp.FunctionCall, _uvec4Type, function, byteAddress, descriptorWord3);
-            var values = new uint[componentCount];
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                values[destination] = _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, vector, destination);
-                store?.Invoke(destination, values[destination]);
-            }
-
-            return values;
+            return ExtractFormatComponents(vector, componentCount);
         }
 
         private void EmitBoundFormatLoadFunctions()
         {
-            foreach (var ((binding, components), function) in _boundFormatLoads)
+            // Without outlined guest calls, let the driver specialize the decoder at each site.
+            foreach (var ((binding, components), (function, sites)) in _boundFormatLoads)
             {
                 var returnType = components == 1 ? _uintType : _uvec4Type;
-                _module.BeginFunction(returnType, _module.TypeFunction(returnType, _uintType, _uintType), 0, function);
+                var control = _outlinedBodies.Count != 0 && sites > InlineCallLimit * _outlinedBodies.Count ? DontInline : 0u;
+                _module.BeginFunction(returnType, _module.TypeFunction(returnType, _uintType, _uintType), control, function);
                 _module.AddName(function, components == 1 ? $"loadFormatX{binding}" : $"loadFormat{components}x{binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
@@ -5905,77 +5631,37 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
-        // Convert each component with the descriptor's format and swizzle, then store it if requested.
         private uint[] EmitBoundFormatLoadBody(
             int bindingIndex,
             uint byteAddress,
             uint descriptorWord3,
-            uint componentCount,
-            Action<uint, uint>? store = null)
+            uint componentCount)
         {
-            var unifiedFormat = BitwiseAnd(
-                ShiftRightLogical(descriptorWord3, UInt(12)),
-                UInt(0x7F));
-            var (dataFormat, numberFormat) = DecodeGfx10BufferFormat(unifiedFormat);
-
-            if (componentCount == 1 && !_module.TryGetConstantValue(descriptorWord3, out _))
+            if (_module.TryGetConstantValue(descriptorWord3, out var descriptor))
             {
-                var selected = LoadSelectedBufferComponent(bindingIndex, byteAddress, descriptorWord3, dataFormat, numberFormat);
-                store?.Invoke(0, selected);
-                return [selected];
-            }
-
-            var canonical = new uint[4];
-            var componentBounds = new uint[4];
-            var elementWords = new Dictionary<uint, uint>();
-            for (var component = 0; component < canonical.Length; component++)
-            {
-                canonical[component] = LoadGfx10BufferFormatComponent(
-                    bindingIndex,
-                    byteAddress,
-                    dataFormat,
-                    numberFormat,
-                    component,
-                    out componentBounds[component],
-                    elementWords);
-            }
-
-            // Only selected memory components contribute to the shared bounds check.
-            var selectors = new uint[componentCount];
-            var inBounds = _module.ConstantBool(true);
-            for (uint destination = 0; destination < componentCount; destination++)
-            {
-                var selector = BitwiseAnd(
-                    ShiftRightLogical(descriptorWord3, UInt(destination * 3)), UInt(7));
-                selectors[destination] = selector;
-                var selectedInBounds = _module.ConstantBool(true);
-                for (uint component = 0; component < 4; component++)
+                Gfx10UnifiedFormat.TryDecodeBuffer(descriptor >> 12 & 127, out var data, out var number);
+                uint Selector(int i) => descriptor >> (3 * i) & 7;
+                var mask = 0u;
+                for (var i = 0; i < componentCount; i++)
                 {
-                    selectedInBounds = _module.AddInstruction(
-                        SpirvOp.Select, _boolType,
-                        _module.AddInstruction(SpirvOp.IEqual, _boolType, selector, UInt(component + 4)),
-                        componentBounds[component], selectedInBounds);
+                    if (Selector(i) >= 4) mask |= 1u << (int)(Selector(i) - 4);
                 }
 
-                inBounds = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, inBounds, selectedInBounds);
+                var components = LoadKnownElement(bindingIndex, byteAddress, data, number, mask);
+                var values = new uint[componentCount];
+                for (var i = 0; i < values.Length; i++)
+                {
+                    var selector = Selector(i);
+                    values[i] = selector >= 4 ? components[selector - 4] : selector == 1 ? Gfx10FormatOne(UInt(number)) : UInt(0);
+                }
+                return values;
             }
 
-            var one = Gfx10FormatOne(numberFormat);
-            var values = new uint[componentCount];
-            for (uint destination = 0; destination < componentCount; destination++)
+            return DecodeRuntimeElement(descriptorWord3, UInt(componentCount), (int)componentCount, splitFormat: false, (offset, bytes) =>
             {
-                var selector = selectors[destination];
-                var constant = SelectUInt(selector, 1, one, UInt(0));
-                var value = constant;
-                value = SelectUInt(selector, 4, canonical[0], value);
-                value = SelectUInt(selector, 5, canonical[1], value);
-                value = SelectUInt(selector, 6, canonical[2], value);
-                value = SelectUInt(selector, 7, canonical[3], value);
-                values[destination] = _module.AddInstruction(SpirvOp.Select, _uintType, inBounds, value, constant);
-                store?.Invoke(destination, values[destination]);
-            }
-
-            return values;
+                var address = IAdd(byteAddress, offset);
+                return (LoadUnalignedBufferWord(bindingIndex, address), IsBufferElementInRange(bindingIndex, address, ISubU(bytes, UInt(1))));
+            });
         }
 
         // The components a D16 format operation transfers (X to XYZW), or 0 for any other operation.
@@ -6001,7 +5687,7 @@ public static partial class Gen5SpirvTranslator
             {
                 var low = values[index];
                 var high = index + 1 < values.Length ? values[index + 1] : UInt(0);
-                var halves = Ext(58, _uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type,
+                var halves = PackHalves(_module.AddInstruction(SpirvOp.CompositeConstruct, _vec2Type,
                     Bitcast(_floatType, low), Bitcast(_floatType, high)));
                 var integers = BitwiseOr(BitwiseAnd(low, UInt(0xFFFF)), ShiftLeftLogical(BitwiseAnd(high, UInt(0xFFFF)), UInt(16)));
                 var packed = _module.AddInstruction(SpirvOp.Select, _uintType, integer, integers, halves);
@@ -6034,6 +5720,61 @@ public static partial class Gen5SpirvTranslator
                 : Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, half), UInt(0), UInt(16)));
         }
 
+        private uint[] LoadKnownElement(int binding, uint address, uint data, uint number, uint mask)
+        {
+            var values = new[] { UInt(0), UInt(0), UInt(0), Gfx10FormatOne(UInt(number)) };
+            var layouts = Gfx10UnifiedFormat.ComponentLayouts
+                .Where(field => field.DataFormat == data && (mask & (1u << (int)field.Component)) != 0).ToArray();
+            if (layouts.Length == 0) return values;
+
+            // Add the first selected byte before widening so the guest offset can wrap.
+            var first = layouts.Min(static field => field.ByteOffset);
+            var last = layouts.Max(static field => field.ByteOffset + (field.BitOffset + field.BitCount - 1) / 8);
+            var words = LoadElementDwords(binding, IAdd(address, UInt(first)), last - first, ref values[3]);
+            foreach (var field in layouts)
+            {
+                var offset = field.ByteOffset - first;
+                values[field.Component] = DecodeFormatComponent(UInt(number), words[offset / 4],
+                    UInt(offset % 4 * 8 + field.BitOffset), UInt(field.BitCount));
+            }
+
+            return values;
+        }
+
+        private uint[] LoadElementDwords(int binding, uint address, uint lastByte, ref uint alpha)
+        {
+            var first = ShiftRightLogical(address, UInt(2));
+            var last = lastByte == 0 ? UInt(0) : ShiftRightLogical(IAdd(BitwiseAnd(address, UInt(3)), UInt(lastByte)), UInt(2));
+            var inside = IsBufferWordInRange(binding, IAdd(first, last));
+            var origin = _request.Bindings.UsesTableBlock ? TableLoadOrigin(binding, first, inside) : 0;
+            uint Word(uint index) => origin != 0
+                ? Load(_uintType, TableWordPointer(origin, index), _glcLoad)
+                : LoadBufferWord(binding, IAdd(first, index));
+
+            var words = new uint[lastByte / 4 + 1];
+            for (uint i = 0; i < words.Length; i++) words[i] = Word(UInt(i));
+            var tail = lastByte == 0 ? UInt(0) : Word(last);
+            for (var i = 0; i < words.Length; i++)
+            {
+                var high = i + 1 < words.Length ? words[i + 1] : tail;
+                var value = SpliceUnalignedWord(address, words[i], high);
+                words[i] = origin != 0 ? value : SelectU(inside, value, UInt(0));
+            }
+
+            alpha = SelectU(inside, alpha, UInt(0));
+            return words;
+        }
+
+        private uint TableLoadOrigin(int binding, uint first, uint inside) =>
+            _module.AddInstruction(SpirvOp.Select, _ulongType, inside, TableBufferByteAddress(binding, first), Load(_ulongType, _tableBlock));
+
+        // Raw loads can straddle the end of a buffer. Each word selects the buffer or the zero header.
+        private uint LoadTableBufferDword(int binding, uint first, uint index)
+        {
+            var inside = IsBufferWordInRange(binding, IAdd(first, UInt(index)));
+            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index)), _glcLoad);
+        }
+
         // Check the first and last dwords of the required range together.
         private uint IsBufferElementInRange(int bindingIndex, uint byteAddress, uint lastByteOffset)
         {
@@ -6063,33 +5804,12 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            // All transferred components must be bound and inside the binding.
-            var valid = _module.AddInstruction(
-                SpirvOp.LogicalAnd,
-                _boolType,
-                IsDescriptorBound(descriptorWord3),
-                IsBufferElementInRange(
-                    bindingIndex,
-                    byteAddress,
-                    UInt(Gfx10UnifiedFormat.GetAccessByteSize(dataFormat, control.DwordCount) - 1)));
-            var dataFormatId = UInt(dataFormat);
-            var numberFormatId = UInt(numberFormat);
-            var elementWords = new Dictionary<uint, uint>();
-            for (uint destination = 0; destination < control.DwordCount; destination++)
+            var transferred = Math.Min(control.DwordCount, componentCount);
+            var values = LoadKnownElement(bindingIndex, byteAddress, dataFormat, numberFormat, (1u << (int)transferred) - 1);
+            var bound = IsDescriptorBound(descriptorWord3);
+            for (uint i = 0; i < control.DwordCount; i++)
             {
-                var value = destination < componentCount
-                    ? LoadGfx10BufferFormatComponent(
-                        bindingIndex,
-                        byteAddress,
-                        dataFormatId,
-                        numberFormatId,
-                        (int)destination,
-                        out _,
-                        elementWords)
-                    : UInt(0);
-                StoreV(
-                    control.VectorData + destination,
-                    _module.AddInstruction(SpirvOp.Select, _uintType, valid, value, UInt(0)));
+                StoreV(control.VectorData + i, i < transferred ? SelectU(bound, values[i], UInt(0)) : UInt(0));
             }
 
             return true;
@@ -6173,13 +5893,11 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // The store shapes (DeviceFormatStoreShape) of a runtime V#'s formats, each with the format field values that select it
-        // and the unified format it stores as. A split (GCN) word 3 names its format through SplitDescriptorFormats; a field
-        // without a format, or with one that stores nothing, selects no shape.
-        private static List<(DeviceFormatStoreShape Shape, List<uint> Fields, uint Unified)> RuntimeFormatStoreShapes(
+        // Group the format fields that encode the same bits, including normalized split descriptors.
+        private static List<(DeviceFormatStoreShape Shape, List<uint> Fields)> RuntimeFormatStoreShapes(
             uint components, bool packedHalves, bool splitDescriptorFormat)
         {
-            var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Fields, uint Unified)>();
+            var shapes = new List<(DeviceFormatStoreShape Shape, List<uint> Fields)>();
             for (uint field = 1; field <= 0x7F; field++)
             {
                 var format = splitDescriptorFormat ? SplitDescriptorFormats[field] : field;
@@ -6191,7 +5909,7 @@ public static partial class Gen5SpirvTranslator
                 var known = shapes.FindIndex(entry => entry.Shape.Equals(shape));
                 if (known < 0)
                 {
-                    shapes.Add((shape, [field], format));
+                    shapes.Add((shape, [field]));
                 }
                 else
                 {
@@ -6202,67 +5920,15 @@ public static partial class Gen5SpirvTranslator
             return shapes;
         }
 
-        // A runtime V# names its format only when the shader runs, so a bound buffer's store converts through one branch per
-        // store shape, as a formatted store through a bound buffer does. Each branch is selected by the value of word 3's
-        // format field and emitted with the unified format that value names.
-        private void EmitFormatStoreCases(uint descriptorWord3, uint components, bool packedHalves,
-            Action<DeviceFormatStoreShape, uint> emit, bool splitDescriptorFormat = false)
-        {
-            var formatField = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
-            var shapes = RuntimeFormatStoreShapes(components, packedHalves, splitDescriptorFormat);
-
-            // Outlined guest calls require lane-derived branch predicates for NVIDIA reconvergence.
-            if (_divergentConditions)
-            {
-                foreach (var (shape, fields, unified) in shapes)
-                {
-                    var matches = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(fields[0]));
-                    for (var index = 1; index < fields.Count; index++)
-                    {
-                        var match = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(fields[index]));
-                        matches = _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
-                    }
-                    EmitConditional(matches, () => emit(shape, unified));
-                }
-                return;
-            }
-
-            // Disjoint field values choose exactly one conversion. Unsupported formats
-            // branch directly to the merge, leaving the buffer untouched.
-            var merge = _module.AllocateId();
-            var labels = shapes.Select(_ => _module.AllocateId()).ToArray();
-            var operands = new List<uint> { formatField, merge };
-            for (var index = 0; index < shapes.Count; index++)
-            {
-                foreach (var field in shapes[index].Fields)
-                {
-                    operands.Add(field);
-                    operands.Add(labels[index]);
-                }
-            }
-            _module.AddStatement(SpirvOp.SelectionMerge, merge, 0);
-            _module.AddStatement(SpirvOp.Switch, operands.ToArray());
-            for (var index = 0; index < shapes.Count; index++)
-            {
-                _module.AddLabel(labels[index]);
-                var (shape, _, unified) = shapes[index];
-                emit(shape, unified);
-                _module.AddStatement(SpirvOp.Branch, merge);
-            }
-            _module.AddLabel(merge);
-        }
-
         private void EmitRuntimeBoundFormatStore(int binding, uint address, uint word3, Gen5BufferMemoryControl control,
             uint halves = 0, bool highHalf = false)
         {
             if (halves == 0)
             {
                 var key = (binding, control.DwordCount);
-                if (!_boundFormatStores.TryGetValue(key, out var function))
-                {
-                    function = _module.AllocateId();
-                    _boundFormatStores.Add(key, function);
-                }
+                var (function, sites) = _boundFormatStores.GetValueOrDefault(key);
+                if (function == 0) function = _module.AllocateId();
+                _boundFormatStores[key] = (function, sites + 1);
                 var values = new uint[4];
                 for (uint i = 0; i < values.Length; i++)
                     values[i] = i < control.DwordCount ? LoadV(control.VectorData + i) : UInt(0);
@@ -6271,35 +5937,47 @@ public static partial class Gen5SpirvTranslator
                 return;
             }
 
-            EmitFormatStoreCases(word3, halves, true, (shape, format) =>
-            {
-                Gfx10UnifiedFormat.TryDecodeBuffer(format, out _, out var number);
-                TryEmitBufferFormatStore(binding, address, word3, format, halves,
-                    component => LoadBufferD16Component(control.VectorData, component + (highHalf ? 1u : 0u), number));
-            });
+            EmitBoundFormatStore(binding, address, word3, halves, true, (component, number) =>
+                LoadBufferD16Component(control.VectorData, component + (highHalf ? 1u : 0u), number));
         }
 
         // The binding fixes the destination and the component count fixes the conversion.
         // Each store supplies its own byte address, descriptor format and register values under EXEC.
-        private readonly Dictionary<(int Binding, uint Components), uint> _boundFormatStores = [];
+        private readonly Dictionary<(int Binding, uint Components), (uint Function, int Sites)> _boundFormatStores = [];
 
         private void EmitBoundFormatStoreFunctions()
         {
-            const uint dontInline = 2;
-            foreach (var (key, function) in _boundFormatStores)
+            foreach (var (key, (function, sites)) in _boundFormatStores)
             {
-                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uvec4Type), dontInline, function);
+                // One or two conversions cost the driver less at their place than as calls.
+                _module.BeginFunction(_voidType, _module.TypeFunction(_voidType, _uintType, _uintType, _uvec4Type),
+                    sites > 2 ? DontInline : 0u, function);
                 _module.AddName(function, $"storeFormat{key.Components}x{key.Binding}");
                 var address = _module.AddFunctionParameter(_uintType);
                 var word3 = _module.AddFunctionParameter(_uintType);
                 var data = _module.AddFunctionParameter(_uvec4Type);
                 _module.AddLabel();
-                EmitFormatStoreCases(word3, key.Components, false, (shape, format) =>
-                    TryEmitBufferFormatStore(key.Binding, address, word3, format, key.Components,
-                        i => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, data, i)));
+                EmitBoundFormatStore(key.Binding, address, word3, key.Components, false,
+                    (i, _) => _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, data, i));
                 _module.AddStatement(SpirvOp.Return);
                 _module.EndFunction();
             }
+        }
+
+        private void EmitBoundFormatStore(int binding, uint address, uint word3, uint components, bool packedHalves, Func<uint, uint, uint> source)
+        {
+            var whole = _module.ConstantBool(false);
+            var stored = EncodeRuntimeStore(word3, components, packedHalves, false, source,
+                (shape, matches) =>
+                {
+                    if (shape.Components[0].BitCount == 32) whole = LogicalOr(whole, matches);
+                    return LogicalAnd(IsDescriptorBound(word3), IsBufferElementInRange(binding, address, UInt(shape.ElementBytes - 1)));
+                });
+            // Like a specialized store, whole-word formats use the enclosing dword.
+            var offset = SelectU(whole, BitwiseAnd(address, UInt(~3u)), address);
+            var first = ShiftRightLogical(address, UInt(2));
+            StoreElementBits(offset, stored, (i, value, mask) =>
+                StoreBufferMaskedWord(binding, i == 0 ? first : IAdd(first, UInt(i)), value, mask));
         }
 
         // A split (GCN) word 3, which the device reads unconverted, keeps DATA_FORMAT << 3 | NUM_FORMAT in the format field.
@@ -6319,10 +5997,6 @@ public static partial class Gen5SpirvTranslator
             return formats;
         }
 
-        // A runtime V# names its format only when the shader runs, so the registers are converted for every store shape
-        // (DeviceFormatStoreShape) as a formatted store through a bound buffer does, and the shape of the V#'s format selects
-        // the bits and mask of each dword. The formats are disjoint, so at most one shape is selected; with none, every mask
-        // is zero and nothing is stored. One masked store per dword then serves every format.
         private void EmitDeviceBufferFormatStore(
             uint baseAddress,
             uint size,
@@ -6330,13 +6004,21 @@ public static partial class Gen5SpirvTranslator
             uint descriptorWord3,
             Gen5BufferMemoryControl control)
         {
+            var stored = EncodeRuntimeStore(descriptorWord3, control.DwordCount, false, control.SplitDescriptorFormat,
+                (component, _) => LoadV(control.VectorData + component),
+                (shape, _) => IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
+            var first = And64(IAdd64(baseAddress, Widen(BitwiseAnd(byteAddress, UInt(~3u)))), ULong(DeviceAddressMask & ~3ul));
+            StoreElementBits(byteAddress, stored, (i, value, mask) =>
+                StoreDeviceMaskedWord(i == 0 ? first : IAdd64(first, ULong(i * sizeof(uint))), value, mask, _module.ConstantBool(true)));
+        }
+
+        // The format field selects at most one conversion. A missing format or a refused element keeps every mask zero.
+        private (uint Value, uint Mask)[] EncodeRuntimeStore(uint descriptorWord3, uint components, bool packedHalves,
+            bool splitDescriptorFormat, Func<uint, uint, uint> source, Func<DeviceFormatStoreShape, uint, uint> allowed)
+        {
             var formatField = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
-            var shapes = RuntimeFormatStoreShapes(control.DwordCount, packedHalves: false, control.SplitDescriptorFormat);
-            var dwords = 0u;
-            foreach (var (shape, _, _) in shapes)
-            {
-                dwords = Math.Max(dwords, (shape.ElementBytes + 3) / 4);
-            }
+            var shapes = RuntimeFormatStoreShapes(components, packedHalves, splitDescriptorFormat);
+            var dwords = (shapes.Max(entry => entry.Shape.ElementBytes) + 3) / 4;
 
             var stored = new (uint Value, uint Mask)[dwords];
             for (var index = 0; index < stored.Length; index++)
@@ -6344,7 +6026,7 @@ public static partial class Gen5SpirvTranslator
                 stored[index] = (UInt(0), UInt(0));
             }
 
-            foreach (var (shape, fields, _) in shapes)
+            foreach (var (shape, fields) in shapes)
             {
                 uint matches = 0;
                 foreach (var field in fields)
@@ -6353,7 +6035,7 @@ public static partial class Gen5SpirvTranslator
                     matches = matches == 0 ? match : _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
                 }
 
-                var selected = LogicalAnd(matches, IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
+                var selected = LogicalAnd(matches, allowed(shape, matches));
                 var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
                 for (var index = 0; index < element.Length; index++)
                 {
@@ -6363,7 +6045,7 @@ public static partial class Gen5SpirvTranslator
                 for (var component = 0; component < shape.Components.Length; component++)
                 {
                     var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
-                    var register = LoadV(control.VectorData + (uint)component);
+                    var register = source((uint)component, numberFormat);
                     var dword = (int)(byteOffset / 4);
                     if (bitCount == 32)
                     {
@@ -6394,7 +6076,7 @@ public static partial class Gen5SpirvTranslator
                 }
             }
 
-            StoreDeviceElementBits(baseAddress, byteAddress, stored);
+            return stored;
         }
 
         // What a device store's branch for one format depends on: the bytes its element spans, and for each stored component
@@ -6437,17 +6119,13 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // The device form of StoreBufferElementBits: each dword the element touches takes its masked bits. Each value
-        // holds only its mask's bits; values and masks are ids.
-        private void StoreDeviceElementBits(uint baseAddress, uint byteAddress, IReadOnlyList<(uint Value, uint Mask)> element)
+        // Each element contains only bits in its mask. The pair holds SPIR-V ids.
+        private void StoreElementBits(uint byteAddress, IReadOnlyList<(uint Value, uint Mask)> element, Action<uint, uint, uint> store)
         {
             var alignment = BitwiseAnd(byteAddress, UInt(3));
             var shift = ShiftLeftLogical(alignment, UInt(3));
             var aligned = _module.AddInstruction(SpirvOp.IEqual, _boolType, alignment, UInt(0));
             var carryShift = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(32), shift);
-            var firstAddress = And64(
-                IAdd64(baseAddress, Widen(BitwiseAnd(byteAddress, UInt(~3u)))),
-                ULong(DeviceAddressMask & ~3ul));
             for (var index = 0; index <= element.Count; index++)
             {
                 var value = UInt(0);
@@ -6481,11 +6159,7 @@ public static partial class Gen5SpirvTranslator
                             ShiftRightLogical(previousMask, carryShift)));
                 }
 
-                StoreDeviceMaskedWord(
-                    index == 0 ? firstAddress : IAdd64(firstAddress, ULong((ulong)index * sizeof(uint))),
-                    value,
-                    mask,
-                    _module.ConstantBool(true));
+                store((uint)index, value, mask);
             }
         }
 
@@ -6539,7 +6213,7 @@ public static partial class Gen5SpirvTranslator
                             _vec2Type,
                             Bitcast(_floatType, SaturateToHalfRange(value)),
                             Float(0f));
-                        return BitwiseAnd(Ext(58, _uintType, pair), UInt(0xFFFF));
+                        return BitwiseAnd(PackHalves(pair), UInt(0xFFFF));
                     }
 
                     return BitwiseAnd(value, UInt(mask));
@@ -6659,410 +6333,148 @@ public static partial class Gen5SpirvTranslator
                     BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(15)), UInt(0xF)), UInt(0))
                 : IsDescriptorBound(descriptorWord3);
 
-        private (uint DataFormat, uint NumberFormat) DecodeGfx10BufferFormat(
-            uint unifiedFormat)
+        private static class BufferFormats
         {
-            // A specialized descriptor makes the format a translation-time constant.
-            if (_module.TryGetConstantValue(unifiedFormat, out var knownFormat) && knownFormat < 128)
-            {
-                Gfx10UnifiedFormat.TryDecodeBuffer(knownFormat, out var knownDataFormat, out var knownNumberFormat);
-                return (UInt(knownDataFormat), UInt(knownNumberFormat));
-            }
+            // Four descriptor formats per word, then one byte per component of each data format.
+            public static readonly uint[] Kinds = new uint[32];
+            public static readonly uint[] Offsets = new uint[16];
+            public static readonly uint[] Widths = new uint[16];
+            public static readonly uint[] Scales = new uint[64];
+            public const int Unscaled = 2;
 
-            // The descriptor is loaded at execution time, so format decoding
-            // must remain dynamic too. Generate one module-level lookup table
-            // from the same authoritative decoder used by descriptor
-            // evaluation rather than specializing the shader to the SRD seen
-            // at compile time (compiled compute shaders may be reused with new
-            // SRDs). A table also avoids emitting 77 compares at every format
-            // load site, which matters in buffer-heavy compute kernels.
-            if (_gfx10BufferFormatTable == 0)
+            static BufferFormats()
             {
-                const uint formatCount = 128;
-                var entries = new uint[formatCount];
-                for (uint format = 0; format < formatCount; format++)
+                for (uint format = 0; format < 128; format++)
                 {
-                    Gfx10UnifiedFormat.TryDecodeBuffer(
-                        format,
-                        out var decodedDataFormat,
-                        out var decodedNumberFormat);
-                    entries[format] = UInt(
-                        decodedDataFormat | (decodedNumberFormat << 8));
+                    if (Gfx10UnifiedFormat.TryDecodeBuffer(format, out var data, out var number))
+                        Kinds[format / 4] |= (data << 3 | number) << (int)(format % 4 * 8);
                 }
 
-                var tableType = _module.TypeArray(_uintType, formatCount);
-                var tablePointer = _module.TypePointer(
-                    SpirvStorageClass.Private,
-                    tableType);
-                _gfx10BufferFormatTable = _module.AddGlobalVariable(
-                    tablePointer,
-                    SpirvStorageClass.Private,
-                    _module.ConstantComposite(tableType, entries));
-                _module.AddName(_gfx10BufferFormatTable, "gfx10BufferFormats");
-                _interfaces.Add(_gfx10BufferFormatTable);
-            }
-
-            var entryPointer = _module.AddInstruction(
-                SpirvOp.AccessChain,
-                _privateUintPointer,
-                _gfx10BufferFormatTable,
-                unifiedFormat);
-            var entry = Load(_uintType, entryPointer);
-            return (
-                BitwiseAnd(entry, UInt(0xFF)),
-                BitwiseAnd(
-                    ShiftRightLogical(entry, UInt(8)),
-                    UInt(0xFF)));
-        }
-
-        // elementWords, when given, holds the dwords of this element already read, by their index from the element's first
-        // dword. A known component at a dword offset takes its two dwords from there, so neighbouring components share
-        // their reads: a 32_32_32_32 element reads 5 dwords instead of 8.
-        private uint LoadGfx10BufferFormatComponent(
-            int bindingIndex,
-            uint elementAddress,
-            uint dataFormat,
-            uint numberFormat,
-            int component,
-            out uint componentInBounds,
-            Dictionary<uint, uint>? elementWords = null)
-        {
-            var byteOffset = UInt(0);
-            var bitOffset = UInt(0);
-            var bitCount = UInt(0);
-
-            void SetLayout(uint format, uint bytes, uint bits, uint count)
-            {
-                var matches = _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    dataFormat,
-                    UInt(format));
-                byteOffset = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    matches,
-                    UInt(bytes),
-                    byteOffset);
-                bitOffset = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    matches,
-                    UInt(bits),
-                    bitOffset);
-                bitCount = _module.AddInstruction(
-                    SpirvOp.Select,
-                    _uintType,
-                    matches,
-                    UInt(count),
-                    bitCount);
-            }
-
-            // The layout is selected at run time from the descriptor's data format.
-            foreach (var layout in Gfx10UnifiedFormat.ComponentLayouts)
-            {
-                if (layout.Component == (uint)component)
+                foreach (var (component, data, offset, bit, width) in Gfx10UnifiedFormat.ComponentLayouts)
                 {
-                    SetLayout(layout.DataFormat, layout.ByteOffset, layout.BitOffset, layout.BitCount);
-                }
-            }
+                    Offsets[data] |= (offset * 8 + bit) << (int)(component * 8);
+                    Widths[data] |= width << (int)(component * 8);
+                    if (width == 32) continue;
 
-            var knownLayout = _module.TryGetConstantValue(byteOffset, out var knownByteOffset) &
-                _module.TryGetConstantValue(bitOffset, out var knownBitOffset) &
-                _module.TryGetConstantValue(bitCount, out var knownBitCount);
-            if (knownLayout && knownBitCount == 0)
-            {
-                // The format has no such component: it reads as zero (one for W), and nothing is loaded.
-                componentInBounds = _module.ConstantBool(true);
-                return component == 3 ? Gfx10FormatOne(numberFormat) : UInt(0);
-            }
-
-            uint packed;
-            if (elementWords is not null && knownLayout && (knownByteOffset & 3) == 0)
-            {
-                // The component's bytes start in the element's dword knownByteOffset / 4 and end in that dword or the
-                // next, as the element's own byte offset carries; those are the dwords whose bounds it needs. A field in
-                // one byte never reaches the next dword. Dword i is the one (elementAddress + 4 * i) >> 2 names in 32 bits,
-                // so the index wraps at 2^30.
-                var elementDword = ShiftRightLogical(elementAddress, UInt(2));
-                uint ElementDword(uint index) => index == 0 ? elementDword : BitwiseAnd(IAdd(elementDword, UInt(index)), UInt(0x3FFF_FFFF));
-                uint ElementWord(uint index)
-                {
-                    if (!elementWords.TryGetValue(index, out var word))
-                    {
-                        word = LoadBufferWord(bindingIndex, ElementDword(index));
-                        elementWords[index] = word;
-                    }
-
-                    return word;
+                    // The supported widths map to distinct pairs of rows, unsigned then signed.
+                    var row = (int)((width ^ (width >> 1)) & 7);
+                    SetScale(2 * row, SpirvNormalized.DecodeScale((int)width), int.MinValue);
+                    SetScale(2 * row + 1, SpirvNormalized.DecodeScale((int)width - 1), 1 - (1 << ((int)width - 1)));
                 }
 
-                var first = knownByteOffset / 4;
-                var lastByte = (knownBitOffset + knownBitCount + 7) / 8 - 1;
-                var firstInRange = IsBufferWordInRange(bindingIndex, ElementDword(first));
-                if (lastByte == 0)
-                {
-                    packed = ShiftRightLogical(ElementWord(first), ShiftLeftLogical(BitwiseAnd(elementAddress, UInt(3)), UInt(3)));
-                    componentInBounds = firstInRange;
-                }
-                else
-                {
-                    packed = SpliceUnalignedWord(elementAddress, ElementWord(first), ElementWord(first + 1));
-                    var endsInNext = _module.AddInstruction(SpirvOp.UGreaterThan, _boolType,
-                        IAdd(BitwiseAnd(elementAddress, UInt(3)), UInt(lastByte)), UInt(3));
-                    componentInBounds = LogicalAnd(firstInRange, _module.AddInstruction(SpirvOp.Select, _boolType, endsInNext,
-                        IsBufferWordInRange(bindingIndex, ElementDword(first + 1)), firstInRange));
-                }
+                SetScale(Unscaled, (1, 1, 0), int.MinValue);
             }
-            else
+
+            private static void SetScale(int row, (uint Copies, float High, float Low) scale, int minimum)
             {
-                packed = LoadUnalignedBufferWord(
-                    bindingIndex,
-                    IAdd(elementAddress, byteOffset));
-                var componentBytes = ShiftRightLogical(IAdd(IAdd(bitOffset, bitCount), UInt(7)), UInt(3));
-                componentInBounds = _module.AddInstruction(
-                    SpirvOp.LogicalOr, _boolType,
-                    _module.AddInstruction(SpirvOp.IEqual, _boolType, bitCount, UInt(0)),
-                    IsBufferElementInRange(bindingIndex, IAdd(elementAddress, byteOffset),
-                        _module.AddInstruction(SpirvOp.ISub, _uintType, componentBytes, UInt(1))));
+                Scales[4 * row] = scale.Copies;
+                Scales[4 * row + 1] = BitConverter.SingleToUInt32Bits(scale.High);
+                Scales[4 * row + 2] = BitConverter.SingleToUInt32Bits(scale.Low);
+                Scales[4 * row + 3] = unchecked((uint)minimum);
             }
-
-            var raw = _module.AddInstruction(
-                SpirvOp.BitFieldUExtract,
-                _uintType,
-                packed,
-                bitOffset,
-                bitCount);
-            var converted = ConvertGfx10BufferComponent(
-                raw,
-                bitCount,
-                numberFormat,
-                dataFormat);
-            var valid = _module.AddInstruction(
-                SpirvOp.INotEqual,
-                _boolType,
-                bitCount,
-                UInt(0));
-            return _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                valid,
-                converted,
-                component == 3 ? Gfx10FormatOne(numberFormat) : UInt(0));
         }
 
-        private uint ConvertGfx10BufferComponent(
-            uint raw,
-            uint bitCount,
-            uint numberFormat,
-            uint dataFormat)
+        private uint _formatKinds, _formatOffsets, _formatWidths, _formatScales;
+
+        private uint FormatWord(ref uint variable, uint[] table, string name, uint index)
         {
-            var widthIs32 = _module.AddInstruction(
-                SpirvOp.IEqual,
-                _boolType,
-                bitCount,
-                UInt(32));
-            var lowMask = _module.AddInstruction(
-                SpirvOp.ISub,
-                _uintType,
-                ShiftLeftLogical(UInt(1), bitCount),
-                UInt(1));
-            lowMask = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                widthIs32,
-                UInt(uint.MaxValue),
-                lowMask);
-
-            var signedRaw = _module.AddInstruction(
-                SpirvOp.BitFieldSExtract,
-                _intType,
-                Bitcast(_intType, raw),
-                UInt(0),
-                bitCount);
-            var signedBits = Bitcast(_uintType, signedRaw);
-            var unsignedFloat = _module.AddInstruction(
-                SpirvOp.ConvertUToF,
-                _floatType,
-                raw);
-            var signedFloat = _module.AddInstruction(
-                SpirvOp.ConvertSToF,
-                _floatType,
-                signedRaw);
-
-            var mayNormalize = !_module.TryGetConstantValue(numberFormat, out var knownFormat) || knownFormat <= 1;
-            var normalized = raw;
-            if (mayNormalize)
+            if (_module.TryGetConstantValue(index, out var constant)) return UInt(table[constant]);
+            if (variable == 0)
             {
-                var signed = Equal(numberFormat, 1);
-                var negative = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType, signed,
-                    IsNotZero(BitwiseAnd(signedBits, UInt(0x80000000))));
-                var magnitude = SelectU(negative, Ext(38, _uintType, ISubU(UInt(0), signedBits),
-                    ShiftRightLogical(lowMask, UInt(1))), raw);
-                var width = SelectU(signed, ISubU(bitCount, UInt(1)), bitCount);
-                normalized = BitwiseOr(SpirvNormalized.DecodeMagnitude(_module, _glsl, magnitude, width), SelectU(negative, UInt(0x80000000), UInt(0)));
+                var type = _module.TypeArray(_uintType, (uint)table.Length);
+                variable = _module.AddGlobalVariable(_module.TypePointer(SpirvStorageClass.Private, type),
+                    SpirvStorageClass.Private, _module.ConstantComposite(type, [.. table.Select(UInt)]));
+                _module.AddName(variable, name);
+                _interfaces.Add(variable);
             }
-            var uscaled = Bitcast(_uintType, unsignedFloat);
-            var sscaled = Bitcast(_uintType, signedFloat);
 
-            var unpackedHalf = Ext(62, _vec2Type, BitwiseAnd(raw, UInt(0xFFFF)));
-            var half = Bitcast(
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.CompositeExtract,
-                    _floatType,
-                    unpackedHalf,
-                    0));
-            var floating = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    bitCount,
-                    UInt(16)),
-                half,
-                raw);
-
-            // DATA_FORMAT 10_11_11 and 11_11_10 use unsigned mini-floats
-            // when NUM_FORMAT is FLOAT, not ordinary integer bit patterns.
-            var isPackedFloat = _module.AddInstruction(
-                SpirvOp.LogicalOr,
-                _boolType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    dataFormat,
-                    UInt(6)),
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    dataFormat,
-                    UInt(7)));
-            floating = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                isPackedFloat,
-                DecodeUnsignedMiniFloat(raw, bitCount),
-                floating);
-
-            var result = raw;
-            result = SelectU(UCmp(SpirvOp.ULessThanEqual, numberFormat, UInt(1)), normalized, result);
-            result = SelectUInt(numberFormat, 2, uscaled, result);
-            result = SelectUInt(numberFormat, 3, sscaled, result);
-            result = SelectUInt(numberFormat, 4, raw, result);
-            result = SelectUInt(numberFormat, 5, signedBits, result);
-            result = SelectUInt(numberFormat, 7, floating, result);
-            return result;
+            return Load(_uintType, _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, variable, index));
         }
 
-        private uint DecodeUnsignedMiniFloat(uint raw, uint bitCount)
+        private (uint Data, uint Number) LoadRuntimeFormat(uint descriptor, bool splitFormat = false)
         {
-            var mantissaBits = _module.AddInstruction(
-                SpirvOp.ISub,
-                _uintType,
-                bitCount,
-                UInt(5));
-            var mantissaMask = _module.AddInstruction(
-                SpirvOp.ISub,
-                _uintType,
-                ShiftLeftLogical(UInt(1), mantissaBits),
-                UInt(1));
-            var mantissa = BitwiseAnd(raw, mantissaMask);
-            var exponent = BitwiseAnd(
-                ShiftRightLogical(raw, mantissaBits),
-                UInt(0x1F));
-            var mantissaShift = _module.AddInstruction(
-                SpirvOp.ISub,
-                _uintType,
-                UInt(23),
-                mantissaBits);
-            var normalBits = BitwiseOr(
-                ShiftLeftLogical(IAdd(exponent, UInt(112)), UInt(23)),
-                ShiftLeftLogical(mantissa, mantissaShift));
-            var subnormal = Bitcast(
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.FMul,
-                    _floatType,
-                    _module.AddInstruction(
-                        SpirvOp.ConvertUToF,
-                        _floatType,
-                        mantissa),
-                    _module.AddInstruction(
-                        SpirvOp.Select,
-                        _floatType,
-                        _module.AddInstruction(
-                            SpirvOp.IEqual,
-                            _boolType,
-                            mantissaBits,
-                            UInt(6)),
-                        Float(1f / 1_048_576f), // 2^-20 for 11-bit UFLOAT
-                        Float(1f / 524_288f)))); // 2^-19 for 10-bit UFLOAT
-            var special = BitwiseOr(
-                UInt(0x7F800000),
-                ShiftLeftLogical(mantissa, mantissaShift));
-            var result = _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    exponent,
-                    UInt(0)),
-                subnormal,
-                normalBits);
-            return _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    exponent,
-                    UInt(31)),
-                special,
-                result);
+            var kind = BitwiseAnd(ShiftRightLogical(descriptor, UInt(12)), UInt(127));
+            if (!splitFormat)
+            {
+                var word = FormatWord(ref _formatKinds, BufferFormats.Kinds, "bufferFormatKinds", ShiftRightLogical(kind, UInt(2)));
+                kind = ShiftRightLogical(word, ShiftLeftLogical(BitwiseAnd(kind, UInt(3)), UInt(3)));
+            }
+
+            return (BitwiseAnd(ShiftRightLogical(kind, UInt(3)), UInt(15)), BitwiseAnd(kind, UInt(7)));
         }
 
-        private uint Gfx10FormatOne(uint numberFormat)
+        private uint FormatElementBytes(uint descriptor)
         {
-            var isUint = _module.AddInstruction(
-                SpirvOp.IEqual,
-                _boolType,
-                numberFormat,
-                UInt(4));
-            var isSint = _module.AddInstruction(
-                SpirvOp.IEqual,
-                _boolType,
-                numberFormat,
-                UInt(5));
-            return _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.LogicalOr,
-                    _boolType,
-                    isUint,
-                    isSint),
-                UInt(1),
-                UInt(0x3F800000));
+            var widths = FormatWord(ref _formatWidths, BufferFormats.Widths, "bufferFormatBitCounts", LoadRuntimeFormat(descriptor).Data);
+            // The high byte of the product sums the four widths, at most 128 bits.
+            return ShiftRightLogical(_module.AddInstruction(SpirvOp.IMul, _uintType, widths, UInt(0x0101_0101)), UInt(27));
         }
 
-        private uint SelectUInt(
-            uint selector,
-            uint expected,
-            uint whenTrue,
-            uint whenFalse) =>
-            _module.AddInstruction(
-                SpirvOp.Select,
-                _uintType,
-                _module.AddInstruction(
-                    SpirvOp.IEqual,
-                    _boolType,
-                    selector,
-                    UInt(expected)),
-                whenTrue,
-                whenFalse);
+        private uint DecodeFormatComponent(uint numberFormat, uint packed, uint offset, uint width)
+        {
+            if (_module.TryGetConstantValue(width, out var bits) && bits == 32) return packed;
+
+            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, offset, width);
+            var value = SelectU(IsNotZero(BitwiseAnd(numberFormat, UInt(1))),
+                Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, packed), offset, width)), raw);
+
+            var pair = BitwiseAnd(BitwiseXor(width, ShiftRightLogical(width, UInt(1))), UInt(7));
+            var row = SelectU(UCmp(SpirvOp.ULessThan, numberFormat, UInt(2)),
+                IAdd(ShiftLeftLogical(pair, UInt(1)), numberFormat), UInt(BufferFormats.Unscaled));
+            var start = ShiftLeftLogical(row, UInt(2));
+            uint Scale(uint column) => FormatWord(ref _formatScales, BufferFormats.Scales, "bufferFormatScales", BitwiseOr(start, UInt(column)));
+
+            // Both lowest signed normalized codes represent -1.
+            var repeated = _module.AddInstruction(SpirvOp.IMul, _uintType, Ext(42, _uintType, value, Scale(3)), Scale(0));
+            var digits = _module.AddInstruction(SpirvOp.ConvertSToF, _floatType, Bitcast(_intType, repeated));
+            uint Term(uint column) => EmitPreciseFloat(SpirvOp.FMul, digits, Bitcast(_floatType, Scale(column)));
+            var number = EmitPreciseFloat(SpirvOp.FAdd, Term(1), Term(2));
+
+            // Packed unsigned floats share the half exponent. Unpacking can quiet their signaling NaNs.
+            var half = ShiftLeftLogical(raw, Ext(42, _uintType, ISubU(UInt(15), width), UInt(0)));
+            var widened = Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, Ext(62, _vec2Type, half), 0));
+            var payload = LogicalAnd(UCmp(SpirvOp.ULessThan, width, UInt(16)), UCmp(SpirvOp.UGreaterThan, half, UInt(0x7C00)));
+            var floating = SelectU(payload, BitwiseOr(ShiftLeftLogical(half, UInt(13)), UInt(0x7000_0000)), widened);
+            return SelectU(Equal(width, 32), packed,
+                SelectU(UCmp(SpirvOp.ULessThan, numberFormat, UInt(4)), Bitcast(_uintType, number),
+                    SelectU(Equal(numberFormat, 7), floating, value)));
+        }
+
+        private uint[] DecodeRuntimeElement(uint descriptor, uint count, int destinations, bool splitFormat,
+            Func<uint, uint, (uint Packed, uint InRange)> fetch)
+        {
+            var (data, number) = LoadRuntimeFormat(descriptor, splitFormat);
+            var offsets = FormatWord(ref _formatOffsets, BufferFormats.Offsets, "bufferFormatBitOffsets", data);
+            var widths = FormatWord(ref _formatWidths, BufferFormats.Widths, "bufferFormatBitCounts", data);
+            // Formats 6 through 9 pack fields into one dword. Only byte offsets may wrap the guest address.
+            var bitMask = SelectU(UCmp(SpirvOp.ULessThan, ISubU(data, UInt(6)), UInt(4)), UInt(31), UInt(7));
+            var one = Gfx10FormatOne(number);
+            var values = new uint[destinations];
+            var constants = new uint[destinations];
+            var inside = _module.ConstantBool(true);
+            for (var i = 0; i < destinations; i++)
+            {
+                var selector = BitwiseAnd(ShiftRightLogical(descriptor, UInt((uint)i * 3)), UInt(7));
+                var shift = ShiftLeftLogical(BitwiseAnd(selector, UInt(3)), UInt(3));
+                var offset = BitwiseAnd(ShiftRightLogical(offsets, shift), UInt(255));
+                var width = BitwiseAnd(ShiftRightLogical(widths, shift), UInt(255));
+                var bit = BitwiseAnd(offset, bitMask);
+                var stored = LogicalAnd(UCmp(SpirvOp.UGreaterThanEqual, selector, UInt(4)), IsNotZero(width));
+                var (packed, inRange) = fetch(ShiftRightLogical(ISubU(offset, bit), UInt(3)), ShiftRightLogical(IAdd(IAdd(bit, width), UInt(7)), UInt(3)));
+                constants[i] = SelectU(Equal(selector, 1), one, UInt(0));
+                values[i] = SelectU(stored, DecodeFormatComponent(number, packed, bit, width),
+                    SelectU(Equal(selector, 7), one, constants[i]));
+                var written = UCmp(SpirvOp.ULessThan, UInt((uint)i), count);
+                inside = LogicalAnd(inside, LogicalOr(LogicalNot(LogicalAnd(written, stored)), inRange));
+            }
+
+            // Only selected memory components contribute to the shared check. Literal selectors survive a failed load.
+            for (var i = 0; i < destinations; i++) values[i] = SelectU(inside, values[i], constants[i]);
+            return values;
+        }
+
+        private uint Gfx10FormatOne(uint numberFormat) =>
+            SelectU(LogicalOr(Equal(numberFormat, 4), Equal(numberFormat, 5)), UInt(1), UInt(0x3F800000));
 
         private uint LoadUnalignedBufferWord(int bindingIndex, uint byteAddress, uint byteCount = sizeof(uint))
         {
@@ -7157,50 +6569,10 @@ public static partial class Gen5SpirvTranslator
             uint byteAddress,
             IReadOnlyList<(uint Value, uint Mask)> element)
         {
-            var alignment = BitwiseAnd(byteAddress, UInt(3));
-            var shift = ShiftLeftLogical(alignment, UInt(3));
-            var aligned = _module.AddInstruction(SpirvOp.IEqual, _boolType, alignment, UInt(0));
-            var carryShift = _module.AddInstruction(SpirvOp.ISub, _uintType, UInt(32), shift);
-            var firstDword = ShiftRightLogical(byteAddress, UInt(2));
-            for (var index = 0; index <= element.Count; index++)
-            {
-                var value = UInt(0);
-                var mask = UInt(0);
-                if (index < element.Count)
-                {
-                    var (elementValue, elementMask) = element[index];
-                    value = ShiftLeftLogical(BitwiseAnd(elementValue, UInt(elementMask)), shift);
-                    mask = ShiftLeftLogical(UInt(elementMask), shift);
-                }
-
-                if (index > 0)
-                {
-                    // An unaligned element carries its high bits into the next dword.
-                    var (previousValue, previousMask) = element[index - 1];
-                    value = BitwiseOr(
-                        value,
-                        _module.AddInstruction(
-                            SpirvOp.Select,
-                            _uintType,
-                            aligned,
-                            UInt(0),
-                            ShiftRightLogical(BitwiseAnd(previousValue, UInt(previousMask)), carryShift)));
-                    mask = BitwiseOr(
-                        mask,
-                        _module.AddInstruction(
-                            SpirvOp.Select,
-                            _uintType,
-                            aligned,
-                            UInt(0),
-                            ShiftRightLogical(UInt(previousMask), carryShift)));
-                }
-
-                StoreBufferMaskedWord(
-                    bindingIndex,
-                    index == 0 ? firstDword : IAdd(firstDword, UInt((uint)index)),
-                    value,
-                    mask);
-            }
+            var first = ShiftRightLogical(byteAddress, UInt(2));
+            var masked = element.Select(item => (BitwiseAnd(item.Value, UInt(item.Mask)), UInt(item.Mask))).ToArray();
+            StoreElementBits(byteAddress, masked, (i, value, mask) =>
+                StoreBufferMaskedWord(bindingIndex, i == 0 ? first : IAdd(first, UInt(i)), value, mask));
         }
 
         private readonly Dictionary<int, uint> _maskedStoreFunctions = [];
@@ -7509,9 +6881,9 @@ public static partial class Gen5SpirvTranslator
                     return TryEmitHeapLoad(instruction, image, heapLoad, out error);
                 }
 
-                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                if (IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                 {
-                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out error);
+                    return TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out error);
                 }
 
                 if (!TryResolveLayoutImage(instruction, image, out resource, out imageObject, out dstSelect, out error))
@@ -7562,9 +6934,9 @@ public static partial class Gen5SpirvTranslator
 
                 EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
                 {
-                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeType))
+                    if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeType, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError);
                         return;
                     }
 
@@ -7579,19 +6951,19 @@ public static partial class Gen5SpirvTranslator
             return emitted;
         }
 
-        // A heap record a 3D read picks can hold a 2D texture, whose 3D element stays null; the hardware then takes the
-        // third coordinate as the array layer. Reads that place their operands alike in both shapes (no gradients) try
-        // the 3D element and, when it is null, the record's 2D-array element.
-        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out uint volumeType)
+        // A heap record a 3D or cube read picks can hold a 2D texture, whose 3D or cube element stays null; the hardware then
+        // takes the third coordinate as the array layer. Reads that place their operands alike in both shapes (no 3D
+        // gradients) try the element of their own class and, when it is null, the record's 2D-array element.
+        private bool IsHeapVolumeRead(Gen5ShaderInstruction instruction, out HeapRecordUse heapImage, out int slot)
         {
             heapImage = default;
-            volumeType = 0;
+            slot = -1;
             var opcode = instruction.Opcode;
             var sameOperands = Gen5ShaderTranslator.IsImageLoadOperation(opcode) || opcode.StartsWith("ImageGather4", StringComparison.Ordinal) ||
                 (opcode.StartsWith("ImageSample", StringComparison.Ordinal) && !opcode.Contains("SampleD", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCD", StringComparison.Ordinal) && !opcode.Contains("SampleCd", StringComparison.Ordinal) &&
                  !opcode.Contains("SampleCCd", StringComparison.Ordinal));
-            if (!sameOperands || !_request.Memory.TryGetIndex(instruction.Pc, 0, out var memoryIndex) ||
+            if (!_request.Memory.TryGetIndex(instruction.Pc, 0, out var memoryIndex) ||
                 !_request.HeapImageByMemoryIndex.TryGetValue(memoryIndex, out heapImage))
             {
                 return false;
@@ -7599,29 +6971,18 @@ public static partial class Gen5SpirvTranslator
 
             var entry = _request.Memory[memoryIndex];
             var info = _request.Resources.Info;
-            if (entry.Resource >= (uint)info.Images.Count ||
-                ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is not { } kind ||
-                BindlessHeap.ImageSlot(kind) != BindlessHeap.VolumeSlot || !_imageClasses.TryGetValue(kind, out var volumeClass))
-            {
-                return false;
-            }
-
-            volumeType = volumeClass.ImageType;
-            return true;
+            slot = entry.Resource < (uint)info.Images.Count && ImageDescriptorBinding.ForImage(info.Images[(int)entry.Resource]) is { } kind
+                ? BindlessHeap.ImageSlot(kind) : -1;
+            return slot == BindlessHeap.VolumeSlot ? sameOperands : slot >= 0 && BindlessHeap.ImageClasses[slot].Cube;
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            uint volumeType, out string error)
+            int slot, out string error)
         {
-            // A null descriptor reports a zero size. Each branch builds its sampled image in the block that samples it, so the
-            // query loads the 3D element on its own. The size of level 0 is queried instead of the level count: NVIDIA's
-            // compiler crashes in vkCreateComputePipelines on a level query of a 3D image read from the heap.
-            _module.AddCapability(SpirvCapability.ImageQuery);
-            var (_, volumeImage) = LoadHeapElement(BindlessHeap.VolumeSlot, volumeType, HeapImageIndex(heapImage, BindlessHeap.VolumeSlot));
-            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(3), volumeImage, UInt(0));
-            _module.AddDecoration(size, SpirvDecoration.NonUniform);
-            var width = _module.AddInstruction(SpirvOp.CompositeExtract, _intType, size, 0);
-            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, Bitcast(_uintType, width), UInt(0));
+            // The element's descriptor index is zero while the record has no view of the slot's class.
+            var index = HeapImageIndex(heapImage, slot);
+            MarkHeapRecord(slot, index);
+            var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, HeapDescriptorIndex(slot, index), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
@@ -7791,6 +7152,7 @@ public static partial class Gen5SpirvTranslator
                     return true;
                 }
 
+                var signedWidth = GuestImageFormat.SignedStoreWidth(resource.ConversionFormat);
                 var components = new uint[4];
                 for (var component = 0; component < components.Length; component++)
                 {
@@ -7807,6 +7169,8 @@ public static partial class Gen5SpirvTranslator
                         components[component] = resource.ComponentKind switch
                         {
                             ImageComponentKind.Sint => Bitcast(_intType, raw),
+                            ImageComponentKind.Uint when signedWidth != 0 =>
+                                EncodeGfx10BufferComponent(raw, signedWidth, numberFormat: 5, miniFloat: false),
                             ImageComponentKind.Uint => raw,
                             _ => Bitcast(_floatType, raw),
                         };
@@ -8116,11 +7480,30 @@ public static partial class Gen5SpirvTranslator
                     addressCursor += 2 * ImageAddressRegister(gradientImage, stride) * ImageFullAddressSlots(image);
                 }
 
+                var cubeView = resource.Dimension == SpirvImageDim.Cube;
                 var coordinates = BuildFloatCoordinates(
                     image,
                     addressCursor,
                     coordinateComponentCount,
-                    resource.Cube);
+                    resource.Cube && !cubeView);
+                if (cubeView)
+                {
+                    spatialComponentCount = 3;
+                    TurnToCubeDirections(ref coordinates, ref gradientX, ref gradientY);
+                }
+
+                if (UseComputeQuad && !hasGradients && !hasZeroLod && !hasLod)
+                {
+                    (gradientX, gradientY) = ComputeQuadGradients(SpatialCoordinates(resource, coordinates), spatialComponentCount, lodOrBias);
+                    hasGradients = true;
+                }
+                else if (_stage == Gen5SpirvStage.Compute && !hasGradients && !hasZeroLod && !hasLod &&
+                    Interlocked.Exchange(ref _levelZeroReported, 1) == 0)
+                {
+                    Console.Error.WriteLine(
+                        $"[GPU][WARN] The quads of a compute program cannot be read here, so its samples without a level take level 0: shader=0x{_request.Hash:X16}");
+                }
+
                 // Non-pixel samples require explicit derivatives or a level of detail.
                 // Use level zero when the instruction supplies neither.
                 var explicitLod = hasGradients || hasZeroLod || hasLod ||
@@ -8140,19 +7523,29 @@ public static partial class Gen5SpirvTranslator
                     lod = Ext(40, _floatType, lod, minLod);
                     minLod = 0;
                 }
-                if (hasOffset && constantOffset == 0)
+                var level = explicitLod && !hasGradients ? lod : 0;
+                var roundPoint = false;
+                if (!cubeView && _request.Resources.Info.Samplers[(int)resource.CompareSampler].ConstantState is (var control, var limits, var filter) &&
+                    (control & ((1u << 27) | (1u << 15))) == 0 && (filter & 0x00F00000) == 0 &&
+                    (spatialComponentCount != 3 || (filter >> 24 & 3) <= 1))
                 {
-                    // Dynamic offsets cannot be image operands on pre-maintenance8 devices.
-                    var offsetLod = explicitLod && !hasGradients
-                        ? lod
-                        : Float(0);
-                    coordinates = ApplyDynamicSampleOffset(
-                        resource,
-                        imageObject,
-                        coordinates,
-                        offset,
-                        offsetLod);
+                    var mipFilter = filter >> 26 & 3;
+                    var min = (limits & 0xFFF) / 256f;
+                    var max = Math.Max(min, (limits >> 12 & 0xFFF) / 256f);
+                    if (mipFilter == 0 || max == 0 || hasZeroLod && min == 0)
+                    {
+                        level = Float(0);
+                        roundPoint = true;
+                    }
+                    else if (mipFilter == 1 && level != 0)
+                    {
+                        level = Ext(43, _floatType, level, Float(min), Float(max));
+                        level = Ext(9, _floatType, _module.AddInstruction(SpirvOp.FSub, _floatType, level, Float(0.5f)));
+                        roundPoint = true;
+                    }
                 }
+                if (offset != 0 || roundPoint)
+                    coordinates = ApplyDynamicSampleOffset(resource, coordinates, offset, level, roundPoint);
 
                 var imageOperands =
                     hasGradients ? 4u : explicitLod ? 2u : hasBias ? 1u : 0u;
@@ -8200,7 +7593,7 @@ public static partial class Gen5SpirvTranslator
 
                     var depth = hasZeroLod && resource.Dimension == SpirvImageDim.Dim2D && !resource.Cube &&
                         resource.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction
-                        ? CompareColorAtZeroLod(resource, imageObject, coordinates, constantOffset, reference, CompareSample)
+                        ? CompareColorAtZeroLod(resource, coordinates, constantOffset, reference, CompareSample)
                         : CompareSample(imageObject);
                     sampled = _module.AddInstruction(
                         SpirvOp.CompositeConstruct,
@@ -8576,11 +7969,10 @@ public static partial class Gen5SpirvTranslator
             uint sampledImage,
             uint coordinate)
         {
-            var imageValue = Load(resource.ImageType, resource.Variable);
             var width = _module.AddInstruction(
                 SpirvOp.ImageQuerySizeLod,
                 _intType,
-                imageValue,
+                resource.ImageValue,
                 _module.Constant(_intType, 0));
             var widthFloat = _module.AddInstruction(
                 SpirvOp.ConvertSToF,
@@ -8658,7 +8050,7 @@ public static partial class Gen5SpirvTranslator
         {
             if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.VolumeGathers);
-            var imageValue = ExtractImage(resource, sampledImage);
+            var imageValue = resource.ImageValue;
             var vec3Int = _module.TypeVector(_intType, 3);
             var vec3Float = _module.TypeVector(_floatType, 3);
             var size = _module.AddInstruction(
@@ -8745,15 +8137,6 @@ public static partial class Gen5SpirvTranslator
         // level it tests a 2x2-texel corner of the footprint, so patches behind a thin occluder (a character's legs) drop out of the list.
         private static readonly bool GatherCompareLod = Environment.GetEnvironmentVariable("SHARPEMU_GATHER_COMPARE_LOD") != "0";
 
-        // The image of a sampled image. One a lane picked among candidates (NonUniformImage) stays NonUniform, so the
-        // size and level queries that read it see each lane's own descriptor.
-        private uint ExtractImage(SpirvImageResource resource, uint sampledImage)
-        {
-            var image = _module.AddInstruction(SpirvOp.Image, resource.ImageType, sampledImage);
-            if (resource.NonUniformImage) _module.AddDecoration(image, SpirvDecoration.NonUniform);
-            return image;
-        }
-
         // reference != 0: each texel is the depth comparison against it (in the sampler, or emulated when
         // emulatedCompare >= 0), as image_gather4_c* returns.
         private uint EmitGatherAtLevel(
@@ -8766,7 +8149,7 @@ public static partial class Gen5SpirvTranslator
             int emulatedCompare = -1,
             uint texelOffset = 0)
         {
-            var imageValue = ExtractImage(resource, sampledImage);
+            var imageValue = resource.ImageValue;
             var lastLevel = _module.AddInstruction(
                 SpirvOp.ISub,
                 _intType,
@@ -8964,7 +8347,7 @@ public static partial class Gen5SpirvTranslator
                     packed,
                     UInt(componentOffsets[component]),
                     UInt(componentBits[component]));
-                channels[component] = SpirvNormalized.DecodeMagnitude(_module, _glsl, bits, UInt(componentBits[component]));
+                channels[component] = SpirvNormalized.DecodeMagnitude(_module, bits, (int)componentBits[component]);
             }
 
             return _module.AddInstruction(SpirvOp.CompositeConstruct, resource.VectorType, channels);
@@ -9405,6 +8788,44 @@ public static partial class Gen5SpirvTranslator
                 components);
         }
 
+        // The guest names a point of a face, whose coordinates run from 1 to 2, and a layer: the face plus eight times the
+        // cube. A cube view takes the direction of that point, whose slopes are twice the face's, and the cube.
+        private void TurnToCubeDirections(ref uint coordinates, ref uint gradientX, ref uint gradientY)
+        {
+            uint Component(uint vector, uint index) => _module.AddInstruction(SpirvOp.CompositeExtract, _floatType, vector, index);
+            uint Vector(params uint[] components) => _module.AddInstruction(SpirvOp.CompositeConstruct,
+                _module.TypeVector(_floatType, (uint)components.Length), components);
+            uint Negate(uint value) => _module.AddInstruction(SpirvOp.FNegate, _floatType, value);
+            var layer = _module.AddInstruction(SpirvOp.ConvertFToU, _uintType, Component(coordinates, 2));
+            var negative = Equal(BitwiseAnd(layer, UInt(1)), 1);
+            var axis = BitwiseAnd(ShiftRightLogical(layer, UInt(1)), UInt(3));
+            var alongX = Equal(axis, 0);
+            var alongY = Equal(axis, 1);
+            uint[] Direction(uint point, float center, float distance)
+            {
+                uint Signed(uint value) => SelectF(negative, Negate(value), value);
+                uint Doubled(uint index) => FMul(FSub(Component(point, index), Float(center)), Float(2));
+                var u = Doubled(0);
+                var v = Doubled(1);
+                var major = Signed(Float(distance));
+                return
+                [
+                    SelectF(alongX, major, SelectF(alongY, u, Signed(u))),
+                    SelectF(alongY, major, Negate(v)),
+                    SelectF(alongX, Negate(Signed(u)), SelectF(alongY, Signed(v), major)),
+                ];
+            }
+
+            if (gradientX != 0)
+            {
+                gradientX = Vector(Direction(gradientX, 0, 0));
+                gradientY = Vector(Direction(gradientY, 0, 0));
+            }
+
+            coordinates = Vector([.. Direction(coordinates, 1.5f, 1),
+                _module.AddInstruction(SpirvOp.ConvertUToF, _floatType, ShiftRightLogical(layer, UInt(3)))]);
+        }
+
         private static int ImageAddressRegister(
             Gen5ImageControl image,
             int component) => image.A16 ? component / 2 : component;
@@ -9534,7 +8955,7 @@ public static partial class Gen5SpirvTranslator
 
             var shifted = ShiftRightLogical(packed, UInt((component & 1) * 16));
             var low = BitwiseAnd(shifted, UInt(0xFFFF));
-            if (resource.ComponentKind != ImageComponentKind.Sint)
+            if (resource.ComponentKind != ImageComponentKind.Sint && GuestImageFormat.SignedStoreWidth(resource.ConversionFormat) == 0)
             {
                 return low;
             }
@@ -9561,7 +8982,7 @@ public static partial class Gen5SpirvTranslator
                     _vec2Type,
                     Bitcast(_floatType, low),
                     Bitcast(_floatType, high));
-                return Ext(58, _uintType, pair);
+                return PackHalves(pair);
             }
 
             return BitwiseOr(
@@ -9655,127 +9076,35 @@ public static partial class Gen5SpirvTranslator
                 components);
         }
 
-        private uint ApplyDynamicSampleOffset(
-            SpirvImageResource resource,
-            uint sampledImage,
-            uint coordinates,
-            uint texelOffset,
-            uint lod)
+        private uint ApplyDynamicSampleOffset(SpirvImageResource resource, uint coordinates,
+            uint texelOffset, uint lod, bool roundPoint)
         {
-            var spatialComponentCount = ImageSpatialComponentCount(resource);
-            var coordinateComponentCount =
-                ImageCoordinateComponentCount(resource);
-            var spatialIntegerType =
-                spatialComponentCount == 1
-                    ? _intType
-                    : _module.TypeVector(_intType, spatialComponentCount);
-            var spatialFloatType =
-                spatialComponentCount == 1
-                    ? _floatType
-                    : _module.TypeVector(_floatType, spatialComponentCount);
-            var queryComponentCount = resource.Arrayed
-                ? coordinateComponentCount
-                : spatialComponentCount;
-            var queryIntegerType =
-                queryComponentCount == 1
-                    ? _intType
-                    : _module.TypeVector(_intType, queryComponentCount);
-            var image = ExtractImage(resource, sampledImage);
-            var signedLod = _module.AddInstruction(
-                SpirvOp.ConvertFToS,
-                _intType,
-                lod);
-            var lodIsNegative = _module.AddInstruction(
-                SpirvOp.SLessThan,
-                _boolType,
-                signedLod,
-                _module.Constant(_intType, 0));
-            var clampedLod = _module.AddInstruction(
-                SpirvOp.Select,
-                _intType,
-                lodIsNegative,
-                _module.Constant(_intType, 0),
-                signedLod);
-            var size = _module.AddInstruction(
-                SpirvOp.ImageQuerySizeLod,
-                queryIntegerType,
-                image,
-                clampedLod);
+            var spatial = ImageSpatialComponentCount(resource);
+            var count = ImageCoordinateComponentCount(resource);
+            var type = FloatTypeForComponents(spatial);
+            var image = resource.ImageValue;
+            var level = _module.Constant(_intType, 0);
+            if (lod != 0 && lod != Float(0))
+            {
+                var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _intType, image);
+                var last = _module.AddInstruction(SpirvOp.ISub, _intType, levels, _module.Constant(_intType, 1));
+                level = Ext(45, _intType, _module.AddInstruction(SpirvOp.ConvertFToS, _intType, lod), level, last);
+            }
+            var size = _module.AddInstruction(SpirvOp.ImageQuerySizeLod, ImageIntegerCoordinateType(count), image, level);
+            size = SpatialCoordinates(resource, _module.AddInstruction(SpirvOp.ConvertSToF, FloatTypeForComponents(count), size));
+            var offset = texelOffset == 0 ? 0u : _module.AddInstruction(SpirvOp.ConvertSToF, type, texelOffset);
+            if (roundPoint)
+            {
+                // Round to eight fractional texel bits before nearest filtering truncates the coordinates.
+                var halfStep = Float(1f / 512);
+                var bias = spatial == 1 ? halfStep : spatial == 2 ? _module.ConstantComposite(type, halfStep, halfStep)
+                    : _module.ConstantComposite(type, halfStep, halfStep, halfStep);
+                offset = offset == 0 ? bias : _module.AddInstruction(SpirvOp.FAdd, type, offset, bias);
+            }
+            offset = _module.AddInstruction(SpirvOp.FDiv, type, offset, size);
             if (resource.Arrayed)
-            {
-                if (spatialComponentCount == 1)
-                {
-                    size = _module.AddInstruction(
-                        SpirvOp.CompositeExtract,
-                        _intType,
-                        size,
-                        0u);
-                }
-                else
-                {
-                    var spatialSizeComponents =
-                        new uint[checked((int)spatialComponentCount)];
-                    for (uint component = 0;
-                         component < spatialComponentCount;
-                         component++)
-                    {
-                        spatialSizeComponents[component] = component;
-                    }
-
-                    size = _module.AddInstruction(
-                        SpirvOp.VectorShuffle,
-                        spatialIntegerType,
-                        [size, size, .. spatialSizeComponents]);
-                }
-            }
-
-            var sizeFloat = _module.AddInstruction(
-                SpirvOp.ConvertSToF,
-                spatialFloatType,
-                size);
-            var offsetFloat = _module.AddInstruction(
-                SpirvOp.ConvertSToF,
-                spatialFloatType,
-                texelOffset);
-            var normalizedOffset = _module.AddInstruction(
-                SpirvOp.FDiv,
-                spatialFloatType,
-                offsetFloat,
-                sizeFloat);
-            if (!resource.Arrayed)
-            {
-                return _module.AddInstruction(
-                    SpirvOp.FAdd,
-                    spatialFloatType,
-                    coordinates,
-                    normalizedOffset);
-            }
-
-            var arrayOffsetComponents =
-                new uint[checked((int)coordinateComponentCount)];
-            for (uint component = 0;
-                 component < spatialComponentCount;
-                 component++)
-            {
-                arrayOffsetComponents[component] =
-                    spatialComponentCount == 1
-                        ? normalizedOffset
-                        : _module.AddInstruction(
-                            SpirvOp.CompositeExtract,
-                            _floatType,
-                            normalizedOffset,
-                            component);
-            }
-            arrayOffsetComponents[coordinateComponentCount - 1] = Float(0);
-            var arrayOffset = _module.AddInstruction(
-                SpirvOp.CompositeConstruct,
-                _module.TypeVector(_floatType, coordinateComponentCount),
-                arrayOffsetComponents);
-            return _module.AddInstruction(
-                SpirvOp.FAdd,
-                _module.TypeVector(_floatType, coordinateComponentCount),
-                coordinates,
-                arrayOffset);
+                offset = _module.AddInstruction(SpirvOp.CompositeConstruct, FloatTypeForComponents(count), offset, Float(0));
+            return _module.AddInstruction(SpirvOp.FAdd, FloatTypeForComponents(count), coordinates, offset);
         }
 
         private bool TryEmitExport(
@@ -10755,11 +10084,11 @@ public static partial class Gen5SpirvTranslator
             var packed = LoadV(instruction.Sources[component >> 1].Value);
             var code = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, UInt((uint)(component & 1) * 16), UInt(16));
             if (!signed)
-                return Bitcast(_floatType, SpirvNormalized.DecodeMagnitude(_module, _glsl, code, UInt(16)));
+                return Bitcast(_floatType, SpirvNormalized.DecodeMagnitude(_module, code, 16));
 
             var negative = IsNotZero(BitwiseAnd(code, UInt(0x8000)));
             var absolute = SelectU(negative, Ext(38, _uintType, ISubU(UInt(0x10000), code), UInt(32767)), code);
-            var magnitude = SpirvNormalized.DecodeMagnitude(_module, _glsl, absolute, UInt(15));
+            var magnitude = SpirvNormalized.DecodeMagnitude(_module, absolute, 15);
             return Bitcast(_floatType, BitwiseOr(magnitude, SelectU(negative, UInt(0x80000000), UInt(0))));
         }
 
@@ -10972,14 +10301,19 @@ public static partial class Gen5SpirvTranslator
                 _ => _vec4Type,
             };
 
-        private uint LoadBufferWord(int binding, uint dwordAddress, bool volatileAccess = false)
+        // NVIDIA's driver can take a word of a bound buffer from before the program's own store to it, as in a loop that adds to
+        // what it stored one round before.
+        private bool LoadsAnew(int binding) => _glcLoad ||
+            !CoherentBuffers && !_request.Bindings.UsesTableBlock && _request.Resources.Info.Buffers[binding].Written;
+
+        private uint LoadBufferWord(int binding, uint dwordAddress)
         {
             // robustBufferAccess2 reads zero past the view's range, as the selects below do. A view ends on a whole dword
             // (StorageBufferViewRange), so the device bounds the load where ArrayLength does; a length of zero leaves both
             // unbounded. A table-block buffer is read through its device address, which robust access does not bound.
             if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock)
             {
-                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), volatileAccess);
+                return Load(_uintType, BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), LoadsAnew(binding));
             }
 
             var inRange = IsBufferWordInRange(binding, dwordAddress);
@@ -10989,7 +10323,7 @@ public static partial class Gen5SpirvTranslator
                 inRange,
                 dwordAddress,
                 UInt(0));
-            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), volatileAccess);
+            var value = Load(_uintType, BufferWordPointer(binding, safeAddress), LoadsAnew(binding));
             return _module.AddInstruction(
                 SpirvOp.Select,
                 _uintType,
@@ -11009,12 +10343,10 @@ public static partial class Gen5SpirvTranslator
 
         private void StoreBufferWord(int binding, uint dwordAddress, uint value)
         {
-            EmitConditional(
-                IsBufferWordInRange(binding, dwordAddress),
-                () =>
-                {
-                    Store(BufferWordPointer(binding, dwordAddress), value);
-                });
+            if (_request.RobustBufferAccess2 && !_request.Bindings.UsesTableBlock && !_request.Bindings.UsesBufferLengths)
+                Store(BufferWordPointer(binding, RobustDwordIndex(dwordAddress)), value);
+            else
+                EmitConditional(IsBufferWordInRange(binding, dwordAddress), () => Store(BufferWordPointer(binding, dwordAddress), value));
         }
 
         // A GLC DWORDX2 access: one 64-bit access when it is aligned and inside the pair view, else two dword accesses.
@@ -11050,8 +10382,8 @@ public static partial class Gen5SpirvTranslator
                 },
                 () =>
                 {
-                    StoreV(register, LoadBufferWord(binding, dwordAddress, volatileAccess: true));
-                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1)), volatileAccess: true));
+                    StoreV(register, LoadBufferWord(binding, dwordAddress));
+                    StoreV(register + 1, LoadBufferWord(binding, IAdd(dwordAddress, UInt(1))));
                 });
         }
 
@@ -11149,12 +10481,10 @@ public static partial class Gen5SpirvTranslator
 
         // The device address of a dword of a table-block buffer.
         private uint TableBufferByteAddress(int binding, uint dwordAddress) =>
-            IAdd64(
-                CapturedBufferValue(_bufferBaseValues, binding) ?? Load(_ulongType, TableBufferBasePointer(binding)),
-                ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
+            IAdd64(TableBufferBase(binding), ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
 
         private uint BufferWordPointer(int binding, uint dwordAddress) =>
-            _request.Bindings.UsesTableBlock ? TableBufferWordPointer(binding, dwordAddress) :
+            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress) :
             _module.AddInstruction(
                 SpirvOp.AccessChain,
                 _storageUintPointer,
@@ -11200,13 +10530,34 @@ public static partial class Gen5SpirvTranslator
             return slots;
         }
 
+        // The slot of every constant-lane V_WRITELANE spill and of every V_READLANE that reloads one, by instruction.
+        private Dictionary<uint, (uint Register, uint Lane)> FindLaneSpills()
+        {
+            var spills = new Dictionary<uint, (uint Register, uint Lane)>();
+            var slots = FindLaneSpillSlots();
+            _spillReloads = FindSpillReloads(slots);
+            foreach (var instruction in slots.Count == 0 ? [] : _request.Program.Instructions)
+            {
+                if (TryGetConstantLane(instruction, out var lane) &&
+                    (_spillReloads.Contains(instruction.Pc)
+                        ? instruction.Sources[0].Value
+                        : instruction.Opcode == "VWritelaneB32" && TryGetVectorDestination(instruction, out var register)
+                            ? register : (uint?)null) is { } spill && slots.Contains((spill, lane)))
+                {
+                    spills[instruction.Pc] = (spill, lane);
+                }
+            }
+
+            return spills;
+        }
+
         private HashSet<uint>? _spillReloads;
 
         // Whether the constant-lane V_READLANE at pc reads a lane that its V_WRITELANE spill wrote last on every path to it;
         // a body that serves several sites needs that at every site's copy.
         private bool ReloadsItsSpill(uint pc)
         {
-            _spillReloads ??= FindSpillReloads();
+            _spillReloads ??= FindSpillReloads(_laneSpillSlots.Keys);
             return _spillReloads.Contains(pc) &&
                 (_sharedCalls is not { } shared || !shared.TryGetSitePcs(pc, out var sitePcs) || sitePcs.All(_spillReloads.Contains));
         }
@@ -11215,19 +10566,19 @@ public static partial class Gen5SpirvTranslator
         // constant-lane V_WRITELANE to that lane. Any other write that may reach the register (an ALU or memory result, a
         // V_WRITELANE through a lane register, a relative move) and every call or computed jump leave the lane to the
         // register, as does a block the graph reaches only through such a jump.
-        private HashSet<uint> FindSpillReloads()
+        private HashSet<uint> FindSpillReloads(IReadOnlyCollection<(uint Register, uint Lane)> slots)
         {
             var reloads = new HashSet<uint>();
-            if (_laneSpillSlots.Count == 0)
+            if (slots.Count == 0)
             {
                 return reloads;
             }
 
             // A vector write can invalidate every spill in its register. Track the lanes as bits so the
             // instruction's destinations are checked once per spill register, even when it holds many spills.
-            var registers = _laneSpillSlots.Keys.Select(static slot => slot.Register).Distinct().ToArray();
+            var registers = slots.Select(static slot => slot.Register).Distinct().ToArray();
             var tracked = new ulong[registers.Length];
-            foreach (var (register, lane) in _laneSpillSlots.Keys)
+            foreach (var (register, lane) in slots)
             {
                 tracked[Array.IndexOf(registers, register)] |= 1UL << (int)lane;
             }
@@ -11344,7 +10695,8 @@ public static partial class Gen5SpirvTranslator
         }
 
         // Conservative: an ALU result is one register, two for a 64-bit one and up to four for the multi-SAD ops; a memory
-        // result can be up to 16; a relative move may write any register.
+        // result is one register per channel or dword and one more for the residency status, or up to 16 where the count is
+        // not known; a relative move may write any register.
         private static bool MayWriteVectorRegister(Gen5ShaderInstruction instruction, uint register)
         {
             var opcode = instruction.Opcode;
@@ -11354,10 +10706,22 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
 
-            var width = instruction.Encoding is Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
-                Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp
-                ? opcode.Contains("sad", StringComparison.Ordinal) ? 4u : opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u
-                : 16u;
+            if (opcode.Contains("Store", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var width = instruction switch
+            {
+                { Encoding: Gen5ShaderEncoding.Vop1 or Gen5ShaderEncoding.Vop2 or Gen5ShaderEncoding.Vop3 or
+                    Gen5ShaderEncoding.Vop3p or Gen5ShaderEncoding.Vopc or Gen5ShaderEncoding.Vintrp } =>
+                    opcode.Contains("sad", StringComparison.Ordinal) ? 4u : opcode.Contains("64", StringComparison.Ordinal) ? 2u : 1u,
+                { Control: Gen5ImageControl image } =>
+                    (opcode.StartsWith("ImageGather", StringComparison.Ordinal) ? 4u : (uint)BitOperations.PopCount(image.Dmask)) + 1,
+                { Control: Gen5BufferMemoryControl buffer } => Math.Max(buffer.DwordCount, 2) + 1,
+                { Control: Gen5GlobalMemoryControl global } => Math.Max(global.DwordCount, 2) + 1,
+                _ => 16u,
+            };
             bool Covers(uint first) => register >= first && register - first < width;
             for (var index = 0; index < instruction.Destinations.Count; index++)
             {
@@ -11560,8 +10924,7 @@ public static partial class Gen5SpirvTranslator
         private void EmitRelativeRegisterReader(uint reader, Dictionary<uint, uint> registers)
         {
             if (reader == 0) return;
-            const uint dontInline = 2;
-            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), dontInline, reader);
+            _module.BeginFunction(_uintType, _module.TypeFunction(_uintType, _uintType), _relativeReaderControl, reader);
             _module.AddName(reader, reader == _readRelativeRegister ? "readRelativeRegister" : "readUpperRelativeRegister");
             var index = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();
@@ -11696,7 +11059,13 @@ public static partial class Gen5SpirvTranslator
         {
             if (_executingWave != 0) value = GuardCooperativeUint(value, LoadS(register));
             Store(ScalarPointer(register), value);
-            if (_pairedMeshLanes && register is 106 or 107 or 126 or 127)
+            var mask = _waveLaneCount == 32 ? register : register & ~1u;
+            if (HasFlag(_keptLaneFlags, mask))
+            {
+                Store(_laneFlags[mask], _madeLaneFlags.TryGetValue(mask, out var made) ? made
+                    : _waveLaneCount == 32 ? IsCurrentLaneSet(Widen(value)) : IsLaneSetInMaskRegisters(mask));
+            }
+            else if (_pairedMeshLanes && register is 106 or 107 or 126 or 127)
             {
                 UpdatePairedMeshPredicate(register, value);
             }
@@ -11811,7 +11180,8 @@ public static partial class Gen5SpirvTranslator
             {
                 _observationPlanBuilt = true;
                 _observationPlan = ExecSelectElimination && !_pixelExecExcludesHelpers
-                    ? Ir.Gen5VectorObservationAnalysis.Analyze(AnalysisProgram, wave32: _waveLaneCount == 32)
+                    ? Ir.Gen5VectorObservationAnalysis.Analyze(AnalysisProgram, _waveLaneCount == 32, MoveRelativeOffsets(),
+                        launchIsFull: !_canExpandLaunchMask, quads: _stage == Gen5SpirvStage.Pixel || UseComputeQuad)
                     : null;
             }
 
@@ -12114,12 +11484,12 @@ public static partial class Gen5SpirvTranslator
             return UInt(0);
         }
 
-        private uint CompareColorAtZeroLod(SpirvImageResource resource, uint sampledImage, uint coordinates,
+        private uint CompareColorAtZeroLod(SpirvImageResource resource, uint coordinates,
             uint offset, uint reference, Func<uint, uint> compareSample)
         {
             var packed = LoadShaderDataDwordAtEntry(_request.Bindings.CompareSamplersDword + resource.CompareSampler / 8);
             var linear = BitwiseAnd(packed, UInt(8u << (int)(resource.CompareSampler % 8 * 4)));
-            var image = ExtractImage(resource, sampledImage);
+            var image = resource.ImageValue;
             var levels = _module.AddInstruction(SpirvOp.ImageQueryLevels, _intType, image);
             // A single exposed mip has the same footprint regardless of sampler and view LOD clamps.
             var useGather = _module.AddInstruction(SpirvOp.LogicalAnd, _boolType,
@@ -12371,6 +11741,7 @@ public static partial class Gen5SpirvTranslator
                 conditions[_logicalHalf] = condition;
                 return;
             }
+            if (HasFlag(_keptLaneFlags, register)) _madeLaneFlags[register] = condition;
             _waveLowering.StoreWaveMask(register, condition);
         }
 
@@ -12458,6 +11829,8 @@ public static partial class Gen5SpirvTranslator
              _waveLowering is EmulatedWave64Lowering { NeedsBarrierParticipants: true } or HalfWave64Lowering { Cooperates: true } ||
              UsesSubgroupShuffle() ||
              UsesSubgroupBroadcast() ||
+             (UseComputeQuad && _request.Program.Instructions.Any(static instruction =>
+                 instruction.Opcode.StartsWith("ImageSample", StringComparison.Ordinal))) ||
              UsesWaveControl() ||
              // These need the invocation's lane in the guest wave. V_WRITELANE picks its lane by it: without the lane
              // inputs every invocation is lane 0, and a write to any other lane was dropped.

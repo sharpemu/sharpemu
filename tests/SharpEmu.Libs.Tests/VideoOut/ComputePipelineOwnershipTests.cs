@@ -26,6 +26,9 @@ public sealed class ComputePipelineOwnershipTests
     {
         Assert.Equal((total, linked), VulkanVideoPresenter.ComputeCompileLimits(processors, nativeDesktop: true));
         Assert.Equal((linked, linked), VulkanVideoPresenter.ComputeCompileLimits(processors, nativeDesktop: false));
+        Assert.True(VulkanVideoPresenter.CanStartCompiler((total, linked), linked - 1, () => new(-1, 1L << 30, 16L << 30)));
+        Assert.False(VulkanVideoPresenter.CanStartCompiler((total, linked), linked, () => new(-1, 1L << 30, 16L << 30)));
+        Assert.Equal(total > linked, VulkanVideoPresenter.CanStartCompiler((total, linked), linked, () => new(-1, 4L << 30, 16L << 30)));
     }
 
     [Fact]

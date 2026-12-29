@@ -176,7 +176,7 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     public void CompressedTexture_PreservesGenericDccAndNativeClearScopes(GuestImageType type, uint layers, bool nativeClear)
     {
         const ulong metadata = 0x1_2000_0000;
-        var format = nativeClear ? GuestPixelFormat.Bits8_8_8_8UNorm : GuestPixelFormat.Bits8_8_8_8UInt;
+        var format = nativeClear ? GuestPixelFormat.Bits8_8_8_8UNorm : GuestPixelFormat.Bits10_10_10_2UInt;
         var words = RegisterWords.Texture(Base, format, 32, 32, type, GuestTileMode.RenderTarget, layers: layers);
         words[6] |= (1u << 21) | (uint)(((metadata >> 8) & 0xFF) << 24);
         words[7] = (uint)(metadata >> 16);
@@ -578,13 +578,16 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
     [Theory]
     [InlineData(8u, 16u, 0u)]
     [InlineData(8u, 8u, 1u)]
-    public void Texture_CubeStillRejectsInvalidExtentOrSliceBounds(uint width, uint height, uint baseArray)
+    [InlineData(8u, 8u, 0u, true)]
+    [InlineData(8u, 8u, 0u, true, 6u, GuestImageType.Color2D)]
+    public void Texture_CubeStillRejectsInvalidExtentOrSliceBounds(uint width, uint height, uint baseArray, bool cubeView = false,
+        uint layers = 1, GuestImageType type = GuestImageType.Cube)
     {
         using var fatal = new FatalScope();
         var words = RegisterWords.Texture(Base, GuestPixelFormat.Bits16_16_16_16Float,
-            width, height, GuestImageType.Cube, layers: 1, baseArray: baseArray);
+            width, height, type, layers: layers, baseArray: baseArray);
         Assert.Throws<SchedulerFatalException>(() =>
-            ImageRequestBuilders.Texture(words, Sampled2D with { Cube = true, Arrayed = true }));
+            ImageRequestBuilders.Texture(words, Sampled2D with { Cube = true, Arrayed = true, CubeView = cubeView }));
     }
 
     [Fact]
@@ -593,6 +596,7 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         var words = new uint[8];
         var sampled = ImageRequestBuilders.Texture(words, Sampled2D);
         var storage = ImageRequestBuilders.Texture(words, Sampled2D with { Storage = true, NumericClass = TextureNumericClass.Uint });
+        var cube = ImageRequestBuilders.Texture(words, Sampled2D with { Cube = true, Arrayed = true, CubeView = true }).Request;
 
         Assert.Equal(ImageRole.Texture, sampled.Request.Role);
         Assert.Equal(new Extent3D(1, 1, 1), sampled.Request.Description.Extent);
@@ -601,6 +605,7 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal(ImageRole.StorageImage, storage.Request.Role);
         Assert.Equal(Format.R32Uint, storage.Request.Description.PixelFormat);
         Assert.Equal(ImageUsageFlags.StorageBit, storage.Request.View.Usage);
+        Assert.Equal((ImageViewType.TypeCubeArray, 6u, 6u), (cube.View.Type, cube.View.LayerCount, cube.Description.Resources.Layers));
     }
 
     [Fact]

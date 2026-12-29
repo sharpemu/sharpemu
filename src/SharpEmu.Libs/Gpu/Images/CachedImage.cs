@@ -35,6 +35,10 @@ public readonly record struct ImageAccessState(PipelineStageFlags Stage, AccessF
     public bool ReadsAfterRead(AccessFlags access) =>
         Layout == ImageLayout.General && OnlyReadsOutsideAttachments(Access) && OnlyReadsOutsideAttachments(access);
 
+    // A sampled attachment can need just the attachment read on the next draw.
+    internal bool CoversRead(AccessFlags access, PipelineStageFlags stage) =>
+        Layout == ImageLayout.General && access != 0 && (Access & WriteAccess) == 0 && (access & ~Access) == 0 && (stage & ~Stage) == 0;
+
     public bool RepeatsAttachmentAccess(AccessFlags access) =>
         Layout == ImageLayout.General && Access == access && access != 0 && (access & ~AttachmentAccess) == 0;
 
@@ -176,37 +180,14 @@ public sealed unsafe partial class CachedImage : IDisposable
             return;
         }
 
-        Backing.Format = Description.PixelFormat;
-        Backing.ImageType = HostImageType(Description.Type);
-        Backing.Extent = Description.HostExtent;
+        var create = Configure(device, Description, multisampleStorage);
+        Backing.Format = create.Format;
+        Backing.ImageType = create.ImageType;
+        Backing.Extent = create.Extent;
         Backing.GuestPitch = Description.Pitch;
-        Backing.Layers = Description.IsVolume ? 1 : Description.Resources.Layers;
-        Backing.MipLevels = Math.Min(Description.Resources.Levels, MipChainLevels(Backing.ImageType, Backing.Extent));
+        Backing.Layers = create.ArrayLayers;
+        Backing.MipLevels = create.MipLevels;
         Backing.Samples = Description.Samples;
-        Backing.Flags = CreateFlags(Description);
-        Backing.Usage = UsageFlags(device, Description, multisampleStorage);
-
-        var create = new ImageCreateInfo
-        {
-            SType = StructureType.ImageCreateInfo,
-            Flags = Backing.Flags,
-            ImageType = Backing.ImageType,
-            Extent = Backing.Extent,
-            MipLevels = Backing.MipLevels,
-            ArrayLayers = Backing.Layers,
-            Format = Backing.Format,
-            Tiling = ImageTiling.Optimal,
-            InitialLayout = Backing.State.Layout,
-            Usage = Backing.Usage,
-            SharingMode = SharingMode.Exclusive,
-            Samples = ImageDescription.VulkanSampleCount(Backing.Samples),
-        };
-        if (!TrySelectSupportedImageConfiguration(device, ref create))
-        {
-            throw SubmissionScheduler.Fatal(
-                $"The image format does not support the required usage: format={(int)create.Format} type={(int)create.ImageType} usage=0x{(uint)create.Usage:x} flags=0x{(uint)create.Flags:x} samples={Backing.Samples}.");
-        }
-
         Backing.Flags = create.Flags;
         Backing.Usage = create.Usage;
 
@@ -317,11 +298,37 @@ public sealed unsafe partial class CachedImage : IDisposable
             $"layers={create.ArrayLayers} levels={create.MipLevels} usage=0x{(uint)create.Usage:X} flags=0x{(uint)create.Flags:X} " +
             $"samples={create.Samples} allocation_bytes={allocationSize} memory_type_bits=0x{memoryTypeBits:X}.");
 
+    // How the image of a description is made. The record of a heap can describe one that the device does not make.
+    internal static ImageCreateInfo Configure(GpuDeviceInfo device, in ImageDescription description, bool multisampleStorage = false)
+    {
+        var type = HostImageType(description.Type);
+        var create = new ImageCreateInfo
+        {
+            SType = StructureType.ImageCreateInfo,
+            Flags = CreateFlags(description),
+            ImageType = type,
+            Extent = description.HostExtent,
+            MipLevels = Math.Min(description.Resources.Levels, MipChainLevels(type, description.HostExtent)),
+            ArrayLayers = description.IsVolume ? 1 : description.Resources.Layers,
+            Format = description.PixelFormat,
+            Tiling = ImageTiling.Optimal,
+            InitialLayout = ImageAccessState.Initial.Layout,
+            Usage = UsageFlags(device, description, multisampleStorage),
+            SharingMode = SharingMode.Exclusive,
+            Samples = ImageDescription.VulkanSampleCount(description.Samples),
+        };
+        return TrySelectSupportedImageConfiguration(device, ref create) ? create : throw ImageRequestBuilders.InvalidDescriptor(
+            $"The device makes no such image: format={(int)create.Format} type={(int)create.ImageType} usage=0x{(uint)create.Usage:x} flags=0x{(uint)create.Flags:x} samples={create.Samples} " +
+            $"extent={create.Extent.Width}x{create.Extent.Height}x{create.Extent.Depth} levels={create.MipLevels} layers={create.ArrayLayers}.");
+    }
+
     internal static bool TrySelectSupportedImageConfiguration(IImageFormatSupport device, ref ImageCreateInfo configuration)
     {
         static bool SupportsImageConfiguration(IImageFormatSupport device, in ImageCreateInfo configuration) =>
             device.TryGetImageFormatProperties(configuration.Format, configuration.ImageType, configuration.Tiling, configuration.Usage, configuration.Flags, out var properties) &&
-            (properties.SampleCounts & configuration.Samples) != 0;
+            (properties.SampleCounts & configuration.Samples) != 0 && configuration.ArrayLayers <= properties.MaxArrayLayers &&
+            configuration.MipLevels <= properties.MaxMipLevels && configuration.Extent.Width <= properties.MaxExtent.Width &&
+            configuration.Extent.Height <= properties.MaxExtent.Height && configuration.Extent.Depth <= properties.MaxExtent.Depth;
 
         if (SupportsImageConfiguration(device, configuration))
         {
@@ -388,8 +395,7 @@ public sealed unsafe partial class CachedImage : IDisposable
                  description.Samples == 1 &&
                  description.Extent.Depth == 1 &&
                  description.Extent.Width == description.Extent.Height &&
-                 description.Resources.Layers >= 6 &&
-                 description.Resources.Layers % 6 == 0)
+                 description.Resources.Layers >= 6)
         {
             flags |= ImageCreateFlags.CreateCubeCompatibleBit;
         }
@@ -704,6 +710,19 @@ public sealed unsafe partial class CachedImage : IDisposable
     // source's sequence, so the alias is not copied back while neither image is written again.
     public long ContentSequence { get; set; }
 
+    // Layered depth: the layers (a bit each) the last fill of the whole HTile cleared and no pass has rendered since. They hold
+    // while ContentSequence is the one noted with them: any other write of the image ends them (GuestImageCache.SampleClearsDepth).
+    internal (ulong Htile, uint Layers, long Sequence) HtileClear;
+
+    // The layers of the views that texture reads of layered depth have had. A draw that keeps such a view asks for a pending clear of these alone.
+    internal uint SampledLayers;
+
+    // Workers share the field, and nothing changes after the first read of a view.
+    internal void NoteSampledLayers(uint layers)
+    {
+        if (Description.Resources.Layers > 1 && Description.IsDepth && (SampledLayers & layers) != layers) Interlocked.Or(ref SampledLayers, layers);
+    }
+
     public void ClearGpuModified() => _gpuModified = false;
 
     private ulong _readbackUntilFrame;
@@ -910,7 +929,7 @@ public sealed unsafe partial class CachedImage : IDisposable
                     ImageViewType.Type2D => view.LayerCount == 1,
                     ImageViewType.Type2DArray => true,
                     ImageViewType.TypeCube => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.BaseLayer % 6 == 0 && view.LayerCount == 6,
-                    ImageViewType.TypeCubeArray => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.BaseLayer % 6 == 0 && view.LayerCount % 6 == 0,
+                    ImageViewType.TypeCubeArray => (image.Flags & ImageCreateFlags.CreateCubeCompatibleBit) != 0 && view.LayerCount % 6 == 0,
                     _ => false,
                 };
             case ImageType.Type3D:
@@ -963,6 +982,15 @@ public sealed unsafe partial class CachedImage : IDisposable
         normalized = requested;
         var isStorage = (normalized.Usage & ImageUsageFlags.StorageBit) != 0;
         var imageAspect = ViewFormatRules.FullAspects(image.Format);
+        // A device that cannot filter a narrow sRGB format reads the stored UNORM values. So does a view of a stencil plane, and of
+        // an image that was a color target: a target in such a format is written without the encoding a decode would undo.
+        if (normalized.Format is Format.R8Srgb or Format.R8G8Srgb &&
+            ((imageAspect & ImageAspectFlags.ColorBit) == 0 || Uses.RenderTarget ||
+             (_device.GetFormatProperties(normalized.Format).OptimalTilingFeatures & FormatFeatureFlags.SampledImageFilterLinearBit) == 0))
+        {
+            normalized = normalized with { Format = normalized.Format == Format.R8Srgb ? Format.R8Unorm : Format.R8G8Unorm };
+        }
+
         if ((imageAspect & ImageAspectFlags.DepthBit) != 0 && ViewFormatRules.IsDepthCompatible(normalized.Format))
         {
             normalized = normalized with { Format = image.Format, Aspect = ImageAspectFlags.DepthBit };

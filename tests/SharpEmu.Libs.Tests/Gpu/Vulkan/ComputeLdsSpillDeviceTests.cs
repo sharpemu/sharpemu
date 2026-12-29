@@ -62,11 +62,9 @@ public sealed class ComputeLdsSpillDeviceTests(HeadlessVulkanFixture fixture) : 
     // create info's flags and when the pipeline comes from its binaries: its chunks at a nonzero base pass validation
     // (review3 #1: VUID-vkCmdDispatchBase-baseGroupX-00427 on the second chunk).
     [ValidatedVulkanTheory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public unsafe void APipelineFromThePresentersCompilerRunsTheChunks(bool prewarm, bool pipelineBinaries)
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void APipelineFromThePresentersCompilerRunsTheChunks(bool pipelineBinaries)
     {
         using var owned = pipelineBinaries ? HeadlessVulkan.TryCreate(pipelineBinaries: true) : null;
         var vulkan = pipelineBinaries ? owned : fixture.Vulkan;
@@ -93,7 +91,7 @@ public sealed class ComputeLdsSpillDeviceTests(HeadlessVulkanFixture fixture) : 
             {
                 using var runner = new LayoutComputeRunner(harness, request, shader.Spirv, (module, layout, subgroup) =>
                     (Silk.NET.Vulkan.Pipeline)presenter.InvokeMethod("CompileComputePipeline", vulkan.Vk, vulkan.Device,
-                        default(Silk.NET.Vulkan.PipelineCache), module, layout, request.Bindings, subgroup, prewarm)!);
+                        default(Silk.NET.Vulkan.PipelineCache), module, layout, request.Bindings, subgroup)!);
                 RunGrid(harness, runner, waveLocal: false);
             }
 

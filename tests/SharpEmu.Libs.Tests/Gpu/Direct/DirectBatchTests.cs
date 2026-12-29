@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Gpu.Direct;
@@ -26,6 +28,21 @@ public sealed class DirectBatchTests
         batch.Reset();
         Assert.True(batch.Fits(1));
         Assert.Equal(0, batch.Published);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawWithoutCoverageLeavesOnlyTheStoresOfItsVertexStage(bool stores)
+    {
+        var vertex = new ShaderProgramInfo { Buffers = [new BufferResourceInfo(false, stores, false, false, false, 4)] };
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        record.State.Programs = new GraphicsPrograms(new VertexInputInfo { Stage = new ShaderStageResources(vertex, new ResourceSnapshot()) }, new PixelInputInfo());
+        var state = new DirectState(default, false);
+        Assert.False(state.LeavesNothing(0));
+        state.Learn(record);
+        Assert.Equal(!stores, state.LeavesNothing(0));
+        Assert.False(state.LeavesNothing(0xFF));
     }
 
     [Fact]

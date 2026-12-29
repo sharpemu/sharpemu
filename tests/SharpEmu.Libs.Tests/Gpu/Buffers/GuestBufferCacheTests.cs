@@ -540,7 +540,6 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
-    // An upload of ParallelSweepCopyBytes or more copies with the parallel copy's helpers, into the ring or a temporary source.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -647,7 +646,16 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         public bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end) =>
             inner.TryGetMappingBounds(address, out begin, out end);
 
-        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data) => !FailWrites && inner.TryWriteBacking(address, data);
+        public int Copies { get; private set; }
+        public bool TryEnterBackingAliasAccess() => !FailWrites && inner.TryEnterBackingAliasAccess();
+        public void ExitBackingAliasAccess() => inner.ExitBackingAliasAccess();
+        public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias) => inner.TryResolveBackingAlias(address, size, out alias);
+
+        public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data)
+        {
+            Copies++;
+            return !FailWrites && inner.TryWriteBacking(address, data);
+        }
 
         public bool TryReadBacking(ulong address, Span<byte> data) => inner.TryReadBacking(address, data);
     }
@@ -833,6 +841,8 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         var address = harness.MapBacked(0x10000, ReadWrite);
         harness.Write(address, Pattern(0x80, 3));
 
+        Assert.True(harness.Cache.PrefersStreamCopy(address, 0x80, false));
+        Assert.False(harness.Cache.HistoryTracker.HasRegion(address, Page));
         var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x80, isWritten: false));
 
         Assert.Equal(harness.Cache.GetUtilityBuffer(GpuBufferUsage.Stream).Handle.Handle, buffer.Handle.Handle);
@@ -1505,6 +1515,21 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    [Fact]
+    public void LargeSweepsShareGuestReadsWithCopyWorkers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || Environment.ProcessorCount == 1) return;
+        var memory = new ParallelGuestCopyTests.PatternMemory { DelayMilliseconds = 1 };
+        using var harness = new CacheHarness(_vulkan, guest: memory);
+        const ulong size = GuestBufferCache.ParallelSweepCopyBytes;
+        var address = harness.MapBacked(size, ReadWrite);
+        harness.Worker.Run(() => harness.Cache.FindBuffer(address, size));
+        memory.ReadsByThread.Clear();
+        harness.Worker.Run(() => harness.Cache.PrepareBda([new GuestSpan(address, size)]));
+        Assert.True(memory.ReadsByThread.Count > 1);
+        harness.Shutdown();
+    }
+
     // A device-address sweep stages its buffers together: on the render thread alone for a small sweep,
     // with helper threads once it stages ParallelSweepCopyBytes, and each buffer on its own when the
     // sweep is more than the staging ring takes at once. Each way leaves the bytes in the buffers and the
@@ -1524,7 +1549,7 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
     private static (bool CpuDirty, bool GpuDirty, HostPageProtection Protection)[] SweepAndDescribePages(HeadlessVulkan vulkan,
         bool large, bool overStagingLimit, bool sweep)
     {
-        const int bufferCount = 24;
+        const int bufferCount = 48;
         const ulong bufferBytes = 0x20000;
         const ulong pageBytes = 0x1000;
         using var harness = new CacheHarness(vulkan);
@@ -1716,6 +1741,20 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(HostPageProtection.ReadOnly, harness.Protection(readOnly));
         Assert.Equal(HostPageProtection.ReadExecute, harness.Protection(executable));
         Assert.Equal(HostPageProtection.NoAccess, harness.Protection(noAccess));
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(4, 5)]
+    public void MetadataFillCopiesOnlyFromTheFirstChunkThatStraddlesViews(int offset, int copies)
+    {
+        if (_vulkan is null) return;
+        FailingBacking backing = null!;
+        using var harness = new CacheHarness(_vulkan, memory => backing = new FailingBacking(memory));
+        var address = harness.MapBackedNeighbours(0x10000, 2, gap: 0x10000) + (uint)offset;
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(address, 0x20000 - (uint)offset, 0x55555555));
+        Assert.Equal(-1, harness.Read(address, 0x20000 - offset).AsSpan().IndexOfAnyExcept((byte)0x55));
+        Assert.Equal(copies, backing.Copies);
     }
 
     [Fact]

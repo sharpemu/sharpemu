@@ -183,6 +183,7 @@ public sealed unsafe class SamplerStore : IDisposable
 
         ReportDegamma(words);
         var info = DescribeSampler(words, integerView, depthCompare);
+        info.MipLodBias = Math.Clamp(info.MipLodBias, -_device.MaxSamplerLodBias, _device.MaxSamplerLodBias);
         var reduction = new SamplerReductionModeCreateInfo
         {
             SType = StructureType.SamplerReductionModeCreateInfo,
@@ -249,7 +250,7 @@ public sealed unsafe class SamplerStore : IDisposable
         if (mipFilter != SamplerMipFilter.None)
         {
             minLod = words.MinLod / 256.0f;
-            maxLod = words.MaxLod / 256.0f;
+            maxLod = Math.Max(minLod, words.MaxLod / 256.0f);
         }
 
         // CreateSampler reports the approximation once per sampler; describing a sampler has no side effect.
@@ -276,7 +277,7 @@ public sealed unsafe class SamplerStore : IDisposable
             AddressModeU = ToAddressMode(words.ClampX),
             AddressModeV = ToAddressMode(words.ClampY),
             AddressModeW = ToAddressMode(words.ClampZ),
-            MipLodBias = (short)((words.LodBias ^ 0x2000) - 0x2000) / 256.0f,
+            MipLodBias = words.LodBias,
             AnisotropyEnable = anisotropic,
             MaxAnisotropy = anisotropyRatio,
             CompareEnable = depthCompare,

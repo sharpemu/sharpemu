@@ -194,7 +194,7 @@ public sealed partial class GuestImageCacheTests
         const uint slice = 4096;
         harness.Write(keys, Enumerable.Repeat((byte)0xff, (int)slice).ToArray());
         harness.Write(at, Enumerable.Repeat((byte)0xad, 65536).ToArray());
-        var words = RegisterWords.Texture(at, GuestPixelFormat.Bits32UInt, 1, 1, tile: GuestTileMode.RenderTarget);
+        var words = RegisterWords.Texture(at, GuestPixelFormat.Bits10_10_10_2UInt, 1, 1, tile: GuestTileMode.RenderTarget);
         words[6] |= 1u << 21 | (uint)(((keys >> 8) & 255) << 24);
         words[7] = (uint)(keys >> 16);
         var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Uint);
@@ -281,6 +281,7 @@ public sealed partial class GuestImageCacheTests
         sample.Description.Metadata.Kind = MetadataKind.Dcc;
         sample.Description.Metadata.Range = new GuestSpan(keys, slice * layers);
         var id = harness.Acquire(ref sample);
+        var original = sample;
         List<ImageSliceUse> uses = [];
         for (uint layer = 0; layer < layers; layer++)
         {
@@ -289,6 +290,8 @@ public sealed partial class GuestImageCacheTests
         }
         var gen = harness.Images.MetadataGeneration;
         var lookup = harness.Images.LookupGeneration;
+        harness.Acquire(ref original);
+        Assert.Equal(gen, harness.Images.MetadataGeneration);
         harness.Worker.Run(() => harness.Cache.FillDccMetadata(keys, layers * slice, fill));
         var reads = backing.ReadCount;
         Assert.True(harness.Images.ValidateSliceImages(uses, lookup, gen));
@@ -303,6 +306,12 @@ public sealed partial class GuestImageCacheTests
 
         // Even the integer view decodes zero. An earlier validation cannot lend its proof to this one.
         harness.Worker.Run(() => harness.Cache.FillDccMetadata(keys, layers * slice, 0));
+        Assert.False(harness.Images.ValidateSliceImages(uses, lookup, gen));
+
+        // Once the sample takes the clear, only a new owner of the keys forces replay.
+        harness.Acquire(ref original);
+        Assert.True(harness.Images.ValidateSliceImages(uses, lookup, gen));
+        harness.Images.RegisterDccMetadataForTest(keys, layers * slice);
         Assert.False(harness.Images.ValidateSliceImages(uses, lookup, gen));
         harness.Shutdown();
     }

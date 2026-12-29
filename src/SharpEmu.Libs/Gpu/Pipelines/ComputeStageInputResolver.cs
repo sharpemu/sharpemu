@@ -35,7 +35,7 @@ public static class ComputeStageInputResolver
             DispatchThreadsY = threadDimensions ? dispatchY : 0,
             DispatchThreadsZ = threadDimensions ? dispatchZ : 0,
             LocalDataShareDwords = (uint)compute.LocalDataShareSize * LocalDataShareGranuleDwords,
-            IeeeMode = compute.IeeeMode,
+            FloatMode = new(compute.IeeeMode, compute.FloatMode),
             ScratchDwords = shader.ScratchDwords,
             GroupIdX = compute.ThreadGroupIdXEnable,
             GroupIdY = compute.ThreadGroupIdYEnable,

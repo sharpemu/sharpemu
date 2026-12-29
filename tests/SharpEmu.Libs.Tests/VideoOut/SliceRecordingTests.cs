@@ -37,6 +37,9 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     {
         Assert.Equal(-1, VulkanVideoPresenter.InlineShare(3, 1, 1, 1, 1));
         Assert.Equal(12, VulkanVideoPresenter.InlineShare(32, 8, 1, 1, 1));
+        // Neither the recording in front of the share nor the one behind it may be too short.
+        Assert.Equal(-1, VulkanVideoPresenter.InlineShare(32, 7, 1, 1, 1));
+        Assert.Equal(-1, VulkanVideoPresenter.InlineShare(12, 8, 10, 10, 1));
     }
 
     [Fact]
@@ -308,6 +311,33 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void SliceHazards_AHeapReadWaitsForWhatTheSliceWroteToImagesOfTheHeap()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var (held, other, target, later) = (harness.CreateImage(CachedImageTests.Color2D(16, 16)), harness.CreateImage(CachedImageTests.Color2D(16, 16)),
+            harness.CreateImage(CachedImageTests.Color2D(16, 16)), harness.CreateImage(CachedImageTests.Color2D(16, 16)));
+        held.HeapChanged = target.HeapChanged = later.HeapChanged = static _ => { };
+        var hazards = new SliceHazards();
+        List<ImageMemoryBarrier2> Write(CachedImage image) => hazards.Transition(image, AccessFlags.ShaderWriteBit, PipelineStageFlags.ComputeShaderBit, out _);
+        Write(held);
+        Write(other);
+        Write(target);
+
+        var barrier = Assert.Single(hazards.TransitionForHeapRead(image => image == target, out var stages));
+        Assert.Equal((held.Backing.Handle.Handle, PipelineStageFlags.ComputeShaderBit), (barrier.Image.Handle, stages));
+        Assert.Equal([other], hazards.OutsideHeap);
+        Assert.Empty(hazards.TransitionForHeapRead(image => image == target, out _));
+
+        hazards.AfterHeapRead = true;
+        Assert.Single(Write(later));
+        Assert.Single(Write(held));
+        other.KeptAlias = later;
+        Assert.Throws<SerialRequiredException>(() => hazards.TransitionForHeapRead(static _ => false, out _));
+        held.HeapChanged = target.HeapChanged = later.HeapChanged = null;
+    }
+
+    [Fact]
     public void SliceHazards_FirstAccessNeedsNoBarrierAndRepeatedShaderWritesDo()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
@@ -553,7 +583,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void CompletionActionsParkWhileSlicesAreCutAndReleaseWhenTheyJoin()
+    public void OnlyReleasesParkWhileSlicesAreCutUntilTheyJoin()
     {
         var device = new FakeTickDevice { CompleteOnSubmit = true };
         using var scheduler = NewActiveScheduler(device);
@@ -561,9 +591,12 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
 
         var generation = scheduler.BeginSliceCut();
         scheduler.QueueCompletionAction(() => ran.Add("parked"));
+        scheduler.QueueCompletionAction(() => ran.Add("query"), releases: false);
+        scheduler.QueueMemoryPublication(() => ran.Add("label"));
         scheduler.Flush();
         scheduler.RunCompletedOperations();
-        Assert.Empty(ran);
+        Assert.Equal(["query", "label"], ran);
+        ran.Clear();
 
         scheduler.NoteSliceJoined(generation);
         scheduler.RunCompletedOperations();
@@ -610,7 +643,30 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
-    public void JoinSkipsDeferredValidationOnlyWhenEveryDrawReadUnderTheCurrentVersion()
+    public void JoinKeepsAUseBehindAMetadataWriteBesideAStoreThroughAnAddress()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(presenter);
+            cutter.BindToPresenter();
+            var (slice, segment) = NewSegment(presenter, presenter.Harness.Cache.RefreshSnapshot().Serial);
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            var uses = requests.GetType().GetField("PendingColorMetadataUses")!;
+            var pending = (IList)Activator.CreateInstance(uses.FieldType)!;
+            pending.Add(Activator.CreateInstance(uses.FieldType.GetGenericArguments()[0]));
+            uses.SetValue(requests, pending);
+            requests.GetType().GetField("PendingMetadataWriter")!.SetValue(requests, -1L);
+            requests.GetType().GetField("WritesDeviceAddresses")!.SetValue(requests, true);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            presenter.SetField("_commandThread", null!);
+        });
+        presenter.Harness.Shutdown();
+    }
+
+    [Fact]
+    public void JoinLooksAtTheDrawsOnlyWhenSomethingTouchedWhatTheyRead()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -636,22 +692,29 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(ValidateSegment(presenter, slice, segment));
             Assert.Equal(before + 2, skipped.Total);
 
+            // A draw began to read before the GPU took over the buffer: only reads near it are looked at.
             requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)(harness.Cache.GpuModifiedVersion - 1));
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
+            var pieces = (HashSet<ulong>)requestsType.GetField("ReadPieces")!.GetValue(requests)!;
+            pieces.Add((address + 0x8000) >> HostWriteStamps.GranuleShift);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 3, skipped.Total);
+            pieces.Add(address >> HostWriteStamps.GranuleShift);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(before + 3, skipped.Total);
 
+            // The same for bytes the host wrote.
+            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
             harness.Cache.HostWrites.Note(address + 0x100, 4);
-            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, hostWrites);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 3, skipped.Total);
+            pieces.Remove(address >> HostWriteStamps.GranuleShift);
+            Assert.True(ValidateSegment(presenter, slice, segment));
+            Assert.Equal(before + 4, skipped.Total);
 
-            requestsType.GetField("ReadsVersion")!.SetValue(requests, (long?)harness.Cache.GpuModifiedVersion);
-            requestsType.GetField("ReadHostWrites")!.SetValue(requests, harness.Cache.HostWrites.Ordinal);
-            requestsType.GetField("MixedReadsVersions")!.SetValue(requests, true);
+            // Words queued for guest memory after the reads began.
+            presenter.GetField<PendingGuestPublications>("_guestPublications").Add(0, address + 0x8000, 4);
             Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(before + 2, skipped.Total);
+            Assert.Equal(before + 4, skipped.Total);
         });
         harness.Shutdown();
     }
@@ -790,10 +853,13 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Theory]
-    [InlineData(0UL, false)]
-    [InlineData(0UL, true)]
-    [InlineData(16UL, false)]
-    public void JoinValidatesArenaBytesAfterAnEarlierWriterPublishesGpuOwnership(ulong writeOffset, bool landed)
+    [InlineData("write")]
+    [InlineData("landed")]
+    [InlineData("write", 16UL)]
+    [InlineData("shader")]
+    [InlineData("unmap")]
+    [InlineData("unmap counts")]
+    public void JoinValidatesArenaBytesAfterWritesAndUnmaps(string change, ulong writeOffset = 0)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -811,14 +877,35 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             var snapshot = cache.RefreshSnapshot();
             var (slice, segment) = NewSegment(presenter, snapshot.Serial);
             var host = NewArenaRecordingHost(presenter, segment, snapshot, arena);
-            Assert.NotSame(owner, ObtainArenaRead(host, address, 4));
+            if (change == "unmap counts") Assert.True(((IRenderHost)host).TryGuardKnownIndirectDraw(address, false, 0, [], out _));
+            else Assert.NotSame(owner, ObtainArenaRead(host, address, 4));
             Assert.True(ValidateSegment(presenter, slice, segment));
+
+            if (change == "shader")
+            {
+                // Only the resident buffer holds the store on a page the CPU wrote.
+                cache.NoteDeviceAddressWrites(address, TrackerLayout.PageBytes);
+                Assert.False(cache.HasGpuDirtyBytes(address, 4));
+                Assert.False(ValidateSegment(presenter, slice, segment));
+                return;
+            }
+
+            if (change is "unmap" or "unmap counts")
+            {
+                Assert.Null(GuestGpuMemoryHook.Current);
+                harness.Gpu.Unregister(address, 0x10000);
+                Assert.True(harness.Memory.TryUnmapBacked(address, 0x10000));
+                GuestGpuMemoryHook.Attach(harness.Gpu);
+                try { Assert.False(ValidateSegment(presenter, slice, segment)); }
+                finally { GuestGpuMemoryHook.Attach(null); }
+                return;
+            }
 
             var writeAddress = address + writeOffset;
             pending.Mark(writeAddress, 4, 1);
             Assert.Same(owner, cache.ObtainBuffer(writeAddress, 4, true).Buffer);
             pending.Release(1);
-            if (landed)
+            if (change == "landed")
             {
                 // The prediction reaches guest memory once its writer completes.
                 cache.NoteKnownGpuContents(writeAddress, [0xAABBCCDD]);
@@ -873,38 +960,6 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         });
         harness.Shutdown();
     }
-
-    // A page the CPU wrote stays the CPU's when a shader's store to it is reported, so it never becomes GPU-dirty and guest
-    // memory keeps the bytes the arena copied. Only the resident buffer holds the store.
-    [Fact]
-    public void JoinRefusesAnArenaCopyOfAPageAShaderStoreWasReportedForAfterIt()
-    {
-        if (!GatePrerequisites.Ready(_vulkan)) return;
-        using var presenter = new PresenterUnderTest(_vulkan!);
-        var harness = presenter.Harness;
-        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
-        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
-        var arena = new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize);
-        SetUpArenaCommandThread(presenter);
-        presenter.Run(() =>
-        {
-            var cache = harness.Cache;
-            var owner = cache.ObtainBuffer(address, 4, false, allowStream: false).Buffer;
-            Assert.True(harness.Store.MarkCpuWrite(address, 4));
-            harness.Write(address, [1, 2, 3, 4]);
-            var snapshot = cache.RefreshSnapshot();
-            var (slice, segment) = NewSegment(presenter, snapshot.Serial);
-            var host = NewArenaRecordingHost(presenter, segment, snapshot, arena);
-            Assert.NotSame(owner, ObtainArenaRead(host, address, 4));
-            Assert.True(ValidateSegment(presenter, slice, segment));
-
-            cache.NoteDeviceAddressWrites(address, TrackerLayout.PageBytes);
-            Assert.False(cache.HasGpuDirtyBytes(address, 4));
-            Assert.False(ValidateSegment(presenter, slice, segment));
-        });
-        harness.Shutdown();
-    }
-
     [Fact]
     public void DirtyPersistentWorkerReadIsUploadedEvenWhenTheEpochStaysStillUntilJoin()
     {
@@ -936,7 +991,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             var pubs = presenter.GetField<PendingGuestPublications>("_guestPublications");
             Assert.False(cache.PrefersStreamCopy(address, size, false));
             PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferRangeForSlice", PresenterUnderTest.InstanceMembers)!
-                .Invoke(host, [address, size, false, false, false]);
+                .Invoke(host, [address, size, false, false, false, false]);
             var uses = (List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!;
             Assert.Same(buffer, Assert.Single(uses).Buffer);
             Assert.Equal(-1L, (long)epoch.GetValue(requests)!);
@@ -1013,14 +1068,69 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.Same(merged, uses[^1].Buffer);
             Assert.Same(merged, ObtainForSlice(host, address));
             Assert.Equal(hitsBefore + 2, hits.Total);
+
+            // The next segment holds the use as well.
+            segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
+            SetHostField(host, "_segment", segment);
+            requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            Assert.Same(merged, ObtainForSlice(host, address));
+            Assert.Same(merged, Assert.Single((List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!).Buffer);
+
+            // Work in front of the segment writes an image over the buffer while the segment is recorded.
+            SetHostField(host, "_imageCache", harness.Images);
+            var request = ImageCacheTestSupport.LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+            var image = harness.Images.FindImage(ref request);
+            harness.Images.MarkGpuWritten(image);
+            harness.Image(image).ClearGpuModified();
+            Assert.Null(Look());
+            harness.Images.MarkGpuWritten(image);
+            Assert.Equal("image publication", Look());
         });
         harness.Shutdown();
+
+        string? Look() => Record.Exception(() => PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess",
+            PresenterUnderTest.InstanceMembers, [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!
+            .Invoke(host, [false, true, address, 4UL, false]))?.InnerException?.Message;
     }
 
     // A worker passes a native color clear whose only change would be its registration; the join applies it after every
     // other check, unless the apply would now record a clear.
     [Fact]
-    public void JoinAppliesARegistrationOnlyNativeColorClearUnlessItWouldNowClear()
+    public void JoinAppliesARegistrationOnlyNativeColorClearUnlessItWouldNowClear() => JoinNativeColors(0x20, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        ((List<(ResourceSlotIdentifier, ImageRequest)>)requests.GetType().GetField("NativeColorEntries")!.GetValue(requests)!).Add((identifier, target));
+
+        // The slice holds a clear code by the join: the segment is refused and the registration stays as it was.
+        Assert.False(ValidateSegment(presenter, slice, segment));
+        presenter.Harness.Write(target.Description.Metadata.Range.Address, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
+        Assert.Equal(NativeColorClearPrediction.RegistrationOnly, presenter.Harness.Images.PredictNativeColorClear(identifier, target));
+
+        Assert.True(ValidateSegment(presenter, slice, segment));
+        Assert.Equal(NativeColorClearPrediction.Settled, presenter.Harness.Images.PredictNativeColorClear(identifier, target));
+    });
+
+    // The metadata of a surface changed since the recording. An item that used it in another way than the segment noted would refuse the segment. The item
+    // that failed is none of its items.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void JoinAsksOnlyForWhatItsOwnItemsUsed(bool failed) => JoinNativeColors(0xFF, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        var (images, type) = (presenter.Harness.Images, requests.GetType());
+        images.ApplyNativeColorClear(identifier, target);
+        type.GetField("MetadataGeneration")!.SetValue(requests, images.MetadataGeneration);
+        var sampled = target;
+        sampled.Role = ImageRole.Texture;
+        ((List<ImageSliceUse>)type.GetField("Images")!.GetValue(requests)!).AddRange([new(identifier, presenter.Harness.Image(identifier), target), new(identifier, presenter.Harness.Image(identifier), sampled)]);
+        ((List<(ResourceSlotIdentifier, ImageRequest)>)type.GetField("NativeColorUses")!.GetValue(requests)!).Add((identifier, target));
+        if (failed) type.GetField("LeftImages")!.SetValue(requests, 1);
+        images.TryAbsorbDccFill(target.Description.Metadata.Range.Address, 4096, uint.MaxValue);
+        Assert.Equal(failed, ValidateSegment(presenter, slice, segment));
+    });
+
+    // A surface with fast clear metadata of one value, and an empty segment behind its lookup.
+    private void JoinNativeColors(byte keys, Action<PresenterUnderTest, ImageRequest, ResourceSlotIdentifier, object, object, object> join)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1034,10 +1144,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         target.Description.Metadata.NativeColorClear = true;
         target.Description.Metadata.PackedColorClearSupported = true;
         target.Description.Metadata.PackedColorClear = new ClearColorValue(0f, 0f, 1f, 1f);
-        harness.Write(metadataAddress, Enumerable.Repeat((byte)0x20, 4096).ToArray());
+        harness.Write(metadataAddress, Enumerable.Repeat(keys, 4096).ToArray());
         var identifier = harness.Find(ref target);
         presenter.Run(() =>
         {
+            harness.Cache.ObtainBuffer(metadataAddress, 4096, isWritten: false, allowStream: false);
             var slice = Activator.CreateInstance(SliceType, nonPublic: true)!;
             var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
             var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
@@ -1045,15 +1156,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             requestsType.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
             requestsType.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
             requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
-            ((List<(ResourceSlotIdentifier, ImageRequest)>)requestsType.GetField("NativeColorEntries")!.GetValue(requests)!).Add((identifier, target));
-
-            // The slice holds a clear code by the join: the segment is refused and the registration stays as it was.
-            Assert.False(ValidateSegment(presenter, slice, segment));
-            harness.Write(metadataAddress, Enumerable.Repeat((byte)0xFF, 4096).ToArray());
-            Assert.Equal(NativeColorClearPrediction.RegistrationOnly, harness.Images.PredictNativeColorClear(identifier, target));
-
-            Assert.True(ValidateSegment(presenter, slice, segment));
-            Assert.Equal(NativeColorClearPrediction.Settled, harness.Images.PredictNativeColorClear(identifier, target));
+            join(presenter, target, identifier, slice, segment, requests);
         });
         harness.Shutdown();
     }
@@ -1348,6 +1451,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.True(harness.Memory.TryWrite(address, bytes));
         var reads = new SharpEmu.Libs.Gpu.GpuCommands.ResolveReadLog { Publications = -1 };
         reads.Add(address, bytes);
+        var ranges = new[] { 0x4000UL, 2UL << 20 }.Select(size => (harness.MapBacked(size, ImageCacheTestSupport.ReadWrite), size)).ToArray();
         var host = (SharpEmu.Libs.Gpu.GpuCommands.ICommandStreamHost)presenter.Instance;
         presenter.Run(() =>
         {
@@ -1371,13 +1475,21 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             foreach (var word in new[] { written - 2, address, written }) log.Add(word, 0u);
             host.EndWorkerResolve();
             log.Version = -1;
-            Assert.Equal(90, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 0));
-            Assert.Equal(92, log.SkipUnwrittenPages(harness.Cache.HistoryTracker, 91));
             Assert.False(host.ValidateWorkerReads(log));
             Assert.True(harness.Cache.TryWriteOverGpuBytes(written, new byte[4]));
             Assert.True(host.ValidateWorkerReads(log));
             harness.Write(written, BitConverter.GetBytes(0x10000u));
             Assert.False(host.ValidateWorkerReads(log));
+
+            foreach (var (taken, size) in ranges)
+            {
+                host.BeginWorkerResolve(1, log = new ResolveReadLog());
+                log.Add(taken + size - 4, 0u);
+                host.EndWorkerResolve();
+                Assert.True(host.ValidateWorkerReads(log));
+                _ = harness.Cache.ObtainBuffer(taken, size, isWritten: true, allowStream: false);
+                Assert.False(host.ValidateWorkerReads(log));
+            }
         });
         harness.Shutdown();
     }

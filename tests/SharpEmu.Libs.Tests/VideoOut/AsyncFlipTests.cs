@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Runtime.ExceptionServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -33,6 +34,25 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         var record = typeof(AgcExports.CommandStreamTranslation).GetMethod("RecordKnownColorTargets",
             BindingFlags.Static | BindingFlags.NonPublic)!.CreateDelegate<Action<RegisterBanks>>(state);
         return (record, (Dictionary<ulong, ColorTargetWords>)field.GetValue(state)!);
+    }
+
+    [Fact]
+    public void DirectBatchesReuseTheirArenasAcrossBursts()
+    {
+        if (fixture.Vulkan is null) return;
+        using var stream = new FlipStream(fixture.Vulkan);
+        var producer = new AgcExports.CommandStreamTranslation.DirectDrawProducer(stream.Translation);
+        var batches = new DirectBatch[96];
+        void Burst()
+        {
+            for (var i = 0; i < batches.Length; i++) batches[i] = producer.NextBatch(64, continues: true);
+            foreach (var batch in batches) producer.Recycle(batch, 0, reusable: true);
+        }
+
+        Burst();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        Burst();
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 4096);
     }
 
     [Fact]
@@ -659,6 +679,76 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
     }
 
     [Fact]
+    public void AFlipFollowsTheWriteHeldBehindAnotherQueuesLabel()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var memory = stream.Presenter.Harness;
+        var label = memory.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var host = stream.Host;
+        ulong atInterrupt = 0;
+        stream.Interrupt = () => atInterrupt = BitConverter.ToUInt64(memory.Read(label, 8));
+        Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, true, out var request));
+        stream.Presenter.Run(() =>
+        {
+            using var cutter = new ShortSliceTests.Cutter(stream.Presenter, record: _ => host.EmitGlobalBarrier());
+            cutter.BindToPresenter();
+            try
+            {
+                cutter.AsProducer(() =>
+                {
+                    Assert.True(host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                });
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, label + 4, [9, 0, 0, 0])));
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.AsProducer(() =>
+                {
+                    host.PrepareRecordedGpuFlip(0, stream.Handle, 0, request, 0, 5);
+                    Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.FlipWithInterruptWriteBack32, 1,
+                        label + 8, 11, 3, FlipIndex: 0, FlipRequestId: request)));
+                });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                Assert.Equal(0UL, BitConverter.ToUInt64(memory.Read(label, 8)));
+                cutter.Run();
+                memory.Scheduler.Finish();
+                memory.Scheduler.WaitForAllPriorityOperations();
+            }
+            finally { stream.Presenter.SetField("_commandThread", null!); }
+        });
+        Assert.Equal(request, surface.Dequeue());
+        Assert.Equal((9UL << 32) | 7, atInterrupt);
+        VideoOutExports.MarkFlipPresented(request);
+    }
+
+    [Fact]
+    public void ParserPassesARecordedFlipWhileALabelIsOpen()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        var publications = stream.Presenter.GetField<PendingGuestPublications>("_guestPublications");
+        var older = publications.AddOrdering(0);
+        publications.Register(older, stream.Presenter.Harness.Scheduler.CurrentTick);
+        Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, true, out var request));
+        stream.Run(() =>
+        {
+            stream.Host.PrepareRecordedGpuFlip(0, stream.Handle, 0, request, 0, 5);
+            Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Flip, 1, FlipIndex: 0, FlipRequestId: request)));
+            stream.Host.Flush();
+        }, waiting =>
+        {
+            Assert.False(waiting);
+            Assert.False(stream.Host.IsFlipDone(stream.Handle, 0));
+            publications.Publish(older, static () => { });
+        });
+        Assert.Equal(request, surface.Dequeue());
+        VideoOutExports.MarkFlipPresented(request);
+    }
+
+    [Fact]
     public async Task ParserPassesTheFrameBoundaryWhileGuestWaitsForCapture()
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
@@ -780,6 +870,178 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         }
     }
 
+    private delegate bool EarlyReader(ulong address, Span<byte> bytes);
+
+    // The words in front of a queued store are read at once, but not behind stores that the card has still to report.
+    [Fact]
+    public void AnEarlyReadIsRefusedBehindUnreportedStores()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        // Atomically add one through a descriptor in s[0:3].
+        var header = stream.RegisterCompute([0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000]);
+        var output = header + 0x4000;
+        stream.Write(output, 17);
+        stream.Run(() =>
+        {
+            var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
+            compute.Address = header + 0x1000;
+            compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+            compute.UserScalarCount = 4;
+            compute.UserScalars.SetRange(0, [(uint)output, (uint)(output >> 32), 4, 0], UserScalarKind.Unknown);
+            stream.Translation.Dispatch(1, 1, 1, 1, 0x8041);
+            Assert.True(stream.Translation.PendingWrites!.HasPending(output, 4));
+
+            var read = PresenterUnderTest.PresenterType.GetMethods(PresenterUnderTest.InstanceMembers)
+                .Single(static method => method.Name.EndsWith(".TryReadBeforeDispatch")).CreateDelegate<EarlyReader>(stream.Presenter.Instance);
+            var word = new byte[4];
+            Assert.True(read(output, word));
+            Assert.Equal(17u, BitConverter.ToUInt32(word));
+            stream.Presenter.Harness.Cache.NoteDeviceAddressWriter();
+            Assert.False(read(output, word));
+        }, static _ => { });
+    }
+
+    [Theory]
+    [InlineData(false, 0x8041u)]
+    [InlineData(true, 0x8041u)]
+    [InlineData(true, 0x8061u)]
+    [InlineData(false, 0x8041u, true)]
+    [InlineData(false, 0x8041u, false, true)]
+    [InlineData(true, 0x8061u, false, true)]
+    [InlineData(false, 0x8041u, false, false, true)]
+    [InlineData(false, 0x8041u, false, false, false, true)]
+    [InlineData(true, 0x8061u, false, false, false, true)]
+    [InlineData(false, 0x8041u, false, false, false, true, true)]
+    [InlineData(true, 0x8061u, false, false, false, true, false, 1)]
+    [InlineData(false, 0x8041u, false, false, true, true)]
+    public void TheFirstDeferredWriterPublishesItsFullRangeBeforeTheFollowingLabel(bool indirect, uint initiator, bool ordered = false, bool registers = false, bool retry = false, bool repeat = false, bool storeBeside = false, int queueId = 0)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var stream = new FlipStream(fixture.Vulkan!, queueId);
+        // Atomically add one through a descriptor in s[0:3] or loaded through s[0:1].
+        var header = stream.RegisterCompute(registers ? [0x7E000281, 0xE0C80000, 0x80000000, 0xBF810000]
+            : [0xF4080100, 0xFA000000, 0x7E000281, 0xE0C80000, 0x80010000, 0xBF810000]);
+        var presenter = stream.Presenter;
+        var memory = presenter.Harness;
+        var (code, table) = (header + 0x1000, header + 0x2000);
+        var (output, next, label) = (header + 0x4000, header + 0x6000, header + 0x8000);
+        stream.Write(table, (uint)output, (uint)(output >> 32), 4, 0, (uint)output, (uint)(output >> 32), 64, 0);
+        stream.Write(table + 32, 2, 1, 1, 1, 1, 1);
+        stream.Write(output + 16, (uint)next, (uint)(next >> 32), 64, 0);
+        var gate = new RenderHostDeviceTests.PausingMemory(memory.Memory, table + 16, 1, "SharpEmu deferred dispatch");
+        if (!repeat) presenter.SetField("_guestMemory", gate);
+        stream.Run(() =>
+        {
+            var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
+            compute.Address = code;
+            compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+            var address = registers ? output : table;
+            compute.UserScalarCount = registers ? (byte)4 : (byte)2;
+            compute.UserScalars.SetRange(0, [(uint)address, (uint)(address >> 32)], UserScalarKind.Unknown);
+            if (registers) compute.UserScalars.Set(2, 4, UserScalarKind.Unknown);
+            var groups = indirect ? 0u : 1u;
+            void Dispatch() => stream.Translation.Dispatch(1, groups, groups, groups, initiator, indirect ? table + 44 : 0);
+            Dispatch();
+            var runs = stream.Translation.DispatchRuns!;
+            var arguments = indirect ? table + 32 : 0;
+            if (indirect && registers)
+            {
+                var window = stream.Interpreter.IndirectArguments!;
+                window.Fetch(table + 32, 12);
+                Assert.True(window.Overlaps(table + 32, 12));
+            }
+            void Issue(ulong counts) => Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), groups, groups, groups, initiator, counts));
+            if (retry)
+            {
+                // The previous dispatch still owns this descriptor. The following table is readable.
+                compute.UserScalars.Set(0, (uint)output, UserScalarKind.Unknown);
+                Issue(arguments);
+                Assert.NotNull(runs.Barrier());
+                if (repeat) compute.UserScalars.Set(0, (uint)table, UserScalarKind.Unknown);
+                else Assert.Null(runs.Barrier());
+            }
+            if (registers) compute.UserScalars.Set(2, 64, UserScalarKind.Unknown);
+            else if (repeat)
+            {
+                stream.Write(table + 8, 64);
+                // Something queued over the page, but not over the descriptor.
+                if (storeBeside) stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, table + 0x800, 1, WaitForGpu: true));
+            }
+            else compute.UserScalars.Set(0, (uint)table + 16, UserScalarKind.Unknown);
+            Issue(arguments);
+            var published = registers || repeat;
+            try
+            {
+                if (!published) Assert.True(gate.Paused.Wait(TimeSpan.FromSeconds(3)));
+                Assert.Equal(!published, runs.IsOpen);
+                Assert.Equal(published, stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+            }
+            finally { gate.Resume.Set(); }
+            Assert.Null(runs.Barrier());
+            Assert.True(stream.Translation.PendingWrites!.HasPending(output + 60, 4));
+            if (ordered)
+            {
+                stream.Host.NoteGuestSync();
+                // A later writer to the same range must not hide the ordered one.
+                stream.Translation.Dispatch(1, 1, 1, 1, initiator);
+            }
+            compute.UserScalars.Set(0, registers ? (uint)next : (uint)output + 16, UserScalarKind.Unknown);
+            Dispatch();
+            if (!ordered) Assert.True(stream.Translation.PendingWrites.HasPending(next + 60, 4));
+            compute.UserScalars.Set(0, registers ? (uint)output : (uint)table + 16, UserScalarKind.Unknown);
+            if (indirect)
+            {
+                if (repeat) presenter.SetField("_guestMemory", gate);
+                Issue(output + 16);
+                Assert.NotNull(runs.Barrier());
+            }
+            Assert.True(stream.Host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, label, 17, WaitForGpu: true)));
+        }, waiting =>
+        {
+            Assert.Equal(ordered, waiting);
+            Assert.Equal(0u, memory.ReadUInt32(label));
+        });
+        Assert.Equal(17u, memory.ReadUInt32(label));
+        var buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(output, 4));
+        Assert.Equal(indirect || ordered ? 3u : 2u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(output), 4)));
+        buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(next, 4));
+        Assert.Equal(1u, BitConverter.ToUInt32(memory.ReadBack(buffer, buffer.Offset(next), 4)));
+    }
+
+    // Two dispatches in a row read their counts from one record, and the program overwrites the record. The second one still runs the
+    // counts the command processor had fetched, also when the program is known already.
+    [Fact]
+    public void ARepeatedDispatchLeavesTheCountsItOverwritesToTheNextOne()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        // Each group adds one behind the counts and stores 7 over the first of them.
+        var header = stream.RegisterCompute([0x7E000281, 0x7E020287, 0xE0C8000C, 0x80000000, 0xE0700000, 0x80000100, 0xBF810000]);
+        var memory = stream.Presenter.Harness;
+        var (code, elsewhere, record, packets) = (header + 0x1000, header + 0x2000, header + 0x4000, header + 0x8000);
+        const uint initiator = 0x8041;
+        stream.Write(record, 72, 1, 1, 0);
+        uint[] dispatch = [PacketHeader.Make(4, PacketOpcode.DispatchIndirect), (uint)record, (uint)(record >> 32), initiator];
+        uint[] words = [.. dispatch, .. dispatch];
+        stream.Write(packets, words);
+        stream.Run(() =>
+        {
+            var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
+            compute.Address = code;
+            compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+            compute.UserScalarCount = 4;
+            compute.UserScalars.SetRange(0, [(uint)elsewhere, (uint)(elsewhere >> 32)], UserScalarKind.Unknown);
+            compute.UserScalars.Set(2, 16, UserScalarKind.Unknown);
+            stream.Translation.Dispatch(1, 1, 1, 1, initiator);
+            compute.UserScalars.Set(0, (uint)record, UserScalarKind.Unknown);
+            stream.Interpreter.Process(new PacketCursorStack(), packets, (uint)words.Length, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+        }, static _ => { });
+        var buffer = memory.Cache.GetBuffer(memory.Cache.FindBuffer(record, 16));
+        var result = memory.ReadBack(buffer, buffer.Offset(record), 16);
+        Assert.Equal((7u, 144u), (BitConverter.ToUInt32(result), BitConverter.ToUInt32(result, 12)));
+    }
+
     private sealed class FlipStream : IDisposable, IEndOfPipeSink
     {
         private static readonly Type ThreadType = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
@@ -794,17 +1056,36 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         internal object Slot => ((Array)Port.GetType().GetProperty("BufferSlots")!.GetValue(Port)!).GetValue(0)!;
         internal Action? Interrupt;
 
-        internal FlipStream(HeadlessVulkan vulkan)
+        internal void Write(ulong address, params uint[] words) =>
+            Presenter.Harness.Write(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+
+        internal ulong RegisterCompute(uint[] program)
+        {
+            Presenter.LoadRenderingCommands();
+            Presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+            var header = Presenter.Harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+            Write(header + 0x1000, program);
+            Write(header, 0x34333231, 0x18);
+            Write(header + 0x20, 0xE0);
+            Write(header + 0x44, (uint)program.Length * sizeof(uint));
+            Write(header + 0x5C, 2);
+            Write(header + 0x100, 0x20C, 0, 0x20D, 0);
+            Assert.Equal(0, AgcExports.CreateShader(new CpuContext(Presenter.Harness.Memory, Generation.Gen5)
+                { [CpuRegister.Rsi] = header, [CpuRegister.Rdx] = header + 0x1000 }));
+            return header;
+        }
+
+        internal FlipStream(HeadlessVulkan vulkan, int queueId = 0)
         {
             Presenter = new(vulkan);
             _context = new CpuContext(Presenter.Harness.Memory, Generation.Gen5);
             Handle = VideoOutExports.VideoOutOpen(_context);
             Assert.True(Handle > 0);
-            Interpreter = Presenter.GetField<CommandStreamQueue>("_commandStream").GetInterpreter(0);
+            Interpreter = Presenter.GetField<CommandStreamQueue>("_commandStream").GetInterpreter(queueId);
             Translation = AgcExports.CreateCommandStreamTranslation(Host.Memory, Host);
             Presenter.SetField("_translation", Translation);
             Presenter.SetField("_endOfPipe", new EndOfPipe(this, (IFlipSubmitter)Presenter.Instance));
-            Translation.BeginSubmission(0, 1, null, Interpreter);
+            Translation.BeginSubmission(queueId, 1, null, Interpreter);
         }
 
         internal bool SawIndexedDraw

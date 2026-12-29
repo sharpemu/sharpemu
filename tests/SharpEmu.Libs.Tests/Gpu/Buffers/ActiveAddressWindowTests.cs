@@ -70,13 +70,16 @@ public sealed class ActiveAddressWindowTests
         }
     }
 
+    // Reads anywhere behind its first pointer, and at two places behind the second.
+    internal static ShaderResourcePlan MixedLoads() => Extract(Program(ScalarLoad(0, 2, 18, count: 4), Load(8, 18, 1), ReadFirstLane(16, 9, 4),
+        Sop2(20, "SLshlB32", 106, Gen5Operand.Scalar(9), Gen5Operand.Source(141)),
+        ScalarLoad(24, 18, 40, count: 4, immediateOffset: 7, dynamicOffsetRegister: 106),
+        Select(32), Shift(40), Load(44, 20, 7), EndProgram(52)));
+
     [Fact]
     public void MixedLoadsBoundOnlyTheIndependentSiblingAndRejectChangedPointers()
     {
-        var plan = Extract(Program(ScalarLoad(0, 2, 18, count: 4), Load(8, 18, 1), ReadFirstLane(16, 9, 4),
-            Sop2(20, "SLshlB32", 106, Gen5Operand.Scalar(9), Gen5Operand.Source(141)),
-            ScalarLoad(24, 18, 40, count: 4, immediateOffset: 7, dynamicOffsetRegister: 106),
-            Select(32), Shift(40), Load(44, 20, 7), EndProgram(52)));
+        var plan = MixedLoads();
         var program = Module(plan);
         var table = new uint[plan.TableReads.Count];
         var ranges = plan.DeviceAddressRanges.Select(h =>

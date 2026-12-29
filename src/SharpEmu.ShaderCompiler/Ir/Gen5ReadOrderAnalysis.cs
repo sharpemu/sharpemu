@@ -264,11 +264,6 @@ public static class Gen5ReadOrderAnalysis
     private const int VccLow = 106;
     private const int ExecLow = 126;
 
-    private static readonly HashSet<string> LaneMaskOperations = new(StringComparer.Ordinal)
-    {
-        "VCndmaskB32", "VAddcU32", "VAddCoCiU32", "VSubbU32", "VSubCoCiU32", "VSubbrevU32", "VSubrevCoCiU32",
-    };
-
     private static void AddScalar(List<int> keys, uint register, uint width)
     {
         for (var offset = 0u; offset < width && register + offset < 128; offset++) keys.Add((int)(register + offset));
@@ -299,7 +294,7 @@ public static class Gen5ReadOrderAnalysis
             {
                 case Gen5OperandKind.ScalarRegister:
                     // A lane mask (the select or carry operand of a VALU op) is a register pair.
-                    AddScalar(keys, source.Value, wide || (index == 2 && LaneMaskOperations.Contains(opcode)) ? 2u : 1u);
+                    AddScalar(keys, source.Value, wide || (index == 2 && instruction.ReadsLaneMask) ? 2u : 1u);
                     break;
                 case Gen5OperandKind.VectorRegister:
                     var (first, bytes) = instruction.Control is Gen5SdwaControl sdwa && index < 2
@@ -324,7 +319,7 @@ public static class Gen5ReadOrderAnalysis
             keys.Add(SccKey);
         }
         else if (opcode is "SCbranchVccz" or "SCbranchVccnz" ||
-                 (instruction.Encoding == Gen5ShaderEncoding.Vop2 && LaneMaskOperations.Contains(opcode)))
+                 (instruction.Encoding == Gen5ShaderEncoding.Vop2 && instruction.ReadsLaneMask))
         {
             AddScalar(keys, VccLow, 2);
         }
@@ -388,8 +383,7 @@ public static class Gen5ReadOrderAnalysis
             Gen5Vop3Control { ScalarDestination: { } vop3 } => vop3,
             Gen5SdwaControl { ScalarDestination: { } sdwa } => sdwa,
             _ => instruction.Encoding == Gen5ShaderEncoding.Vopc ||
-                 (instruction.Encoding == Gen5ShaderEncoding.Vop2 && (opcode.Contains("Co", StringComparison.Ordinal) ||
-                     opcode is "VAddcU32" or "VSubbU32" or "VSubbrevU32"))
+                 (instruction.Encoding == Gen5ShaderEncoding.Vop2 && instruction.WritesCarry)
                 ? (uint)VccLow
                 : uint.MaxValue,
         };

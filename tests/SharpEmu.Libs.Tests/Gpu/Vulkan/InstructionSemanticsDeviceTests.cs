@@ -19,7 +19,7 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
 
     // Source the operands from guest user data so the driver cannot constant-fold the case.
     private void Check(uint[] body, IEnumerable<Row> cases, int nanWidth = 0, uint waveLanes = 1, bool nativeHalf = false, uint ulps = 0,
-        bool preserveNan = false)
+        bool preserveNan = false, bool preserveDenormals = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -39,6 +39,7 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
             LocalSizeX = waveLanes, ThreadCountX = waveLanes, WaveSize = 32, NativeFloat16Conversions = nativeHalf,
             SupportsFmaFloat16 = nativeHalf && vulkan.SupportsFmaFloat16,
             ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
+            PreserveFloat32Denormals = preserveDenormals,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
@@ -183,6 +184,16 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         }
     }
 
+    [Fact]
+    public void RoundToIntegerBreaksOnlyExactTiesUpward() =>
+        Check([Unary(12)], [new(0x3EFFFFFF, 0, 0, 0), new(0x3F000000, 0, 0, 1),
+            new(0xBFC00000, 0, 0, uint.MaxValue), new(0x4B000001, 0, 0, 8388609)]);
+
+    [Fact]
+    public void ReciprocalProductKeepsTheCeilingAtTheTileBoundary() =>
+        // ceil(rcp(984) * 1968)
+        Check([Unary(42), 0x10000500, 0x7E004500], [new(0x44760000, 0x44F60000, 0, 0x40000000)]);
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -192,6 +203,10 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         Check([Unary(0x2A)], [new(sign, 0, 0, sign | 0x7F80_0000),
             new(sign | 1, 0, 0, sign | 0x7F80_0000), new(sign | 0x007F_FFFF, 0, 0, sign | 0x7F80_0000),
             new(sign | 0x0080_0000, 0, 0, sign | 0x7E80_0000), new(sign | 0x7F80_0000, 0, 0, sign)]);
+        if (fixture.Vulkan is not { ShaderDenormPreserveFloat32: true }) return;
+        // The reciprocals of 2^126 and 2^127; the second is a denormal, also where it feeds a rounding.
+        Check([Unary(0x2A)], [new(sign | 0x7E80_0000, 0, 0, sign | 0x0080_0000), new(sign | 0x7F00_0000, 0, 0, sign)], preserveDenormals: true);
+        if (!negative) Check([Unary(0x2A), 0x7E004500], [new(0x7F00_0000, 0, 0, 0)], preserveDenormals: true);
     }
 
     [Theory]
@@ -294,6 +309,74 @@ public sealed class InstructionSemanticsDeviceTests(HeadlessVulkanFixture fixtur
         // quarter-half-ULP margin so the permitted log2/exp2 error cannot cross a code.
         var inputs = rows.Select(r => r with { A = r.A + 2048, Expected = r.Expected * 0x10001u });
         Check([Unary(0x27), 0x7E000100 | (0x25u << 9), 0x5E000100], inputs);
+    }
+
+    [Fact]
+    public void RoundPackedHalfToNearestEven() =>
+        Check([0x7E000280, 0x7E001501], [new(0x3F803000, 0, 0, 0x3C02), new(0x3F801000, 0, 0, 0x3C00)]);
+
+    [Theory]
+    [InlineData(0x1234FF80u, 0xFFFFFF80u)]
+    [InlineData(0xFFFFFF7Fu, 127u)]
+    public void ScalarSignExtendByte(uint value, uint expected) =>
+        Check([0xBE821908, 0x7E000202], [new(value, 0, 0, expected)]);
+
+    [Fact]
+    public void ScalarBitFieldMask64KeepsTheCondition()
+    {
+        // s_cmp_eq_u32 s8, 1; s_bfm_b64 s[12:13], 12, 44; s_cselect_b32 s2, 1, 0
+        Check([0xBF068108, 0x928CAC8C, 0x85028081, 0x7E000202], [new(0, 0, 0, 0), new(1, 0, 0, 1)]);
+    }
+
+    [Fact]
+    public void ScalarWholeQuadMask64SetsTheCondition()
+    {
+        // s_cmp_eq_u32 s10, 1; s_wqm_b64 s[12:13], s[8:9]; s_cselect_b32 s2, 1, 0
+        Check([0xBF06810A, 0xBE8C0A08, 0x85028081, 0x7E000202],
+            [new(0, 0, 1, 0), new(1, 0, 0, 1), new(0, 0x100, 0, 1)]);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    public void ScalarShiftAddSetsTheCarry(int shift)
+    {
+        // s_lshlN_add_u32 s12, s8, s9; s_cselect_b32 s2, 1, 0
+        uint[] values = [0, 1, 0x0FFFFFFF, 0x7FFFFFFF, 0x80000000, uint.MaxValue];
+        Check([0x970C0908 + ((uint)(shift - 1) << 23), 0x85028081, 0x7E000202], from a in values from b in values
+            select new Row(a, b, 0, ((ulong)a << shift) + b > uint.MaxValue ? 1u : 0u));
+    }
+
+    [Fact]
+    public void IntegerInlineConstantsAreBitsInFloatOperands()
+    {
+        var nativeHalf = fixture.Vulkan?.NativeFloat16Conversions == true;
+        // v_max_f32 v0, 17, v1; v_add_f16 v0, 17, v1; v_cmp_nlt_f16 vcc, v1, 17; v_cndmask_b32 v0, 0, 1, vcc
+        Check([0x20000291], [new(0x3F800000, 0, 0, 0x3F800000)], nativeHalf: nativeHalf, preserveNan: nativeHalf);
+        Check([0x7E000280, 0x64000291], [new(0, 0, 0, 0x11), new(0x3C00, 0, 0, 0x3C00)], nativeHalf: nativeHalf, preserveNan: nativeHalf);
+        Check([0xD4EE006A, 0x00012301, 0xD5010000, 0x01A90280], [new(0x10, 0, 0, 0), new(0x3C00, 0, 0, 1)],
+            nativeHalf: nativeHalf, preserveNan: nativeHalf);
+    }
+
+    [Fact]
+    public void HalfToFloatReadsConstantsModifiersAndTheHighHalf()
+    {
+        const uint halves = 0xC0003C00; // -2 and 1
+        Check([0x7E0016F2], [new(0, 0, 0, 0x3F800000)]); // v_cvt_f32_f16 v0, 1.0
+        Check([0x7E001691], [new(0, 0, 0, 0x35880000)]); // v_cvt_f32_f16 v0, 17
+        Check([0xD58B0800, 0x00000101], [new(halves, 0, 0, 0xC0000000)]); // v1.h
+        Check([0xD58B0900, 0x00000101], [new(halves, 0, 0, 0x40000000)]); // |v1.h|
+        Check([0xD58B0000, 0x20000101], [new(halves, 0, 0, 0xBF800000)]); // -v1.l
+    }
+
+    [Fact]
+    public void CubeMajorAxisKeepsItsSign()
+    {
+        static uint Bits(float value) => BitConverter.SingleToUInt32Bits(value);
+        Check(Ternary(0x147), [new(Bits(-3), Bits(1), Bits(2), Bits(-6)), new(Bits(3), Bits(1), Bits(2), Bits(6)),
+            new(Bits(1), Bits(-5), Bits(2), Bits(-10)), new(Bits(1), Bits(2), Bits(-2), Bits(-4)), new(Bits(-2), Bits(2), Bits(1), Bits(4))]);
+        // Beside a NaN neither y nor z is the largest.
+        Check(Ternary(0x147), [new(Bits(1), 0x7FC0_0000, Bits(-2), Bits(2))], preserveNan: true);
     }
 
     [Fact]

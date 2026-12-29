@@ -5,33 +5,41 @@ namespace SharpEmu.ShaderCompiler.Vulkan;
 
 internal static class SpirvNormalized
 {
-    // Repeat the binary digits of code / (2^width - 1) and round once to binary32.
-    public static uint DecodeMagnitude(SpirvModuleBuilder module, uint glsl, uint code, uint width)
+    // The leading whole repetitions fit exactly in a float. The next two supply the rounding bit.
+    public static (uint Copies, float High, float Low) DecodeScale(int width)
+    {
+        var digits = 24 / width * width;
+        var unit = MathF.ScaleB(1, -digits);
+        return (((1u << digits) - 1) / ((1u << width) - 1), unit, unit * unit * (1 + unit));
+    }
+
+    // Round n * 16777215 / 65535 before converting to float. A rounded D16 float can select the adjacent D24 code.
+    public static uint WidenDepth16(SpirvModuleBuilder module, uint value)
     {
         var u = module.TypeInt(32, signed: false);
-        uint U(uint x) => module.Constant(u, x);
-        uint Add(uint a, uint b) => module.AddInstruction(SpirvOp.IAdd, u, a, b);
-        uint Sub(uint a, uint b) => module.AddInstruction(SpirvOp.ISub, u, a, b);
-        uint And(uint a, uint b) => module.AddInstruction(SpirvOp.BitwiseAnd, u, a, b);
-        uint Or(uint a, uint b) => module.AddInstruction(SpirvOp.BitwiseOr, u, a, b);
-        uint Right(uint a, uint b) => module.AddInstruction(SpirvOp.ShiftRightLogical, u, a, b);
-        var msb = module.AddInstruction(SpirvOp.ExtInst, u, glsl, 75, code); // FindUMsb
-        var leading = And(Sub(U(31), msb), U(31));
-        var stream = module.AddInstruction(SpirvOp.ShiftLeftLogical, u, code, leading);
-        var distance = width;
-        for (var copies = 1; copies < 32; copies *= 2)
+        var high = module.AddInstruction(SpirvOp.IMul, u, value, module.Constant(u, 256));
+        var biased = module.AddInstruction(SpirvOp.IAdd, u, value, module.Constant(u, 128));
+        return module.AddInstruction(SpirvOp.IAdd, u, high, module.AddInstruction(SpirvOp.UDiv, u, biased, module.Constant(u, 257)));
+    }
+
+    public static uint DecodeMagnitude(SpirvModuleBuilder module, uint code, int width)
+    {
+        var u = module.TypeInt(32, signed: false);
+        var f = module.TypeFloat(32);
+        var scale = DecodeScale(width);
+        var digits = module.AddInstruction(SpirvOp.ConvertUToF, f,
+            module.AddInstruction(SpirvOp.IMul, u, code, module.Constant(u, scale.Copies)));
+
+        // Reassociating the two multipliers loses the low term.
+        uint Precise(SpirvOp op, uint left, uint right)
         {
-            if (module.TryGetConstantValue(distance, out var shift) && shift >= 25) break;
-            // Bits below the guard cannot affect a nonzero repeating fraction.
-            var safe = module.AddInstruction(SpirvOp.ExtInst, u, glsl, 38, distance, U(31));
-            stream = Or(stream, Right(stream, safe));
-            distance = Add(distance, distance);
+            var result = module.AddInstruction(op, f, left, right);
+            module.AddDecoration(result, SpirvDecoration.NoContraction);
+            return result;
         }
-        var exponent = module.AddInstruction(SpirvOp.ShiftLeftLogical, u, Add(U(127), Sub(msb, width)), U(23));
-        var mantissa = And(Right(stream, U(8)), U(0x7FFFFF));
-        var rounded = Add(Or(exponent, mantissa), And(Right(stream, U(7)), U(1)));
-        var zero = module.AddInstruction(SpirvOp.IEqual, module.TypeBool(), code, U(0));
-        return module.AddInstruction(SpirvOp.Select, u, zero, U(0), rounded);
+
+        uint Term(float factor) => Precise(SpirvOp.FMul, digits, module.ConstantFloat(f, factor));
+        return module.AddInstruction(SpirvOp.Bitcast, u, Precise(SpirvOp.FAdd, Term(scale.High), Term(scale.Low)));
     }
 
     public static uint Encode(SpirvModuleBuilder module, uint glsl, uint bits, uint width, bool signed)

@@ -60,6 +60,9 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // way, and its view at a new address holds them from its first draw.
     private readonly Dictionary<ulong, uint> _requested = [];
 
+    // Render workers look views up (ViewOf) while the render thread changes the table.
+    private readonly Lock _gate = new();
+
     // The run positions FindReleasable queues, kept from one search to the next.
     private int[] _releasableQueue = [];
 
@@ -89,6 +92,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     public Region? Acquire(in BindlessHeapDescriptor descriptor, ulong tick, ulong completedTick, Action<Region> released, out bool moved,
         out Region? grownFrom, long frame = 0)
     {
+        using var held = _gate.EnterScope();
         // A shader that read past the view's records asked for the ones it needs (Request); the view holds them from this draw on.
         var wanted = descriptor.PointeeOffset is null && _requested.TryGetValue(descriptor.Demand, out var requested)
             ? Math.Min(requested, BindlessHeap.CallRecordFirstIndex) : 0;
@@ -102,12 +106,28 @@ internal sealed class BindlessHeapViewTable(uint capacity)
         return region;
     }
 
+    // The view for an item that is recorded ahead of its turn; null when only its turn can give the heap a run long enough.
+    public HeapView? ViewOf(in BindlessHeapDescriptor heap)
+    {
+        using var held = _gate.EnterScope();
+        return heap.Base == 0 || heap.ViewRecords == 0 ? HeapView.None
+            : _byHeap.TryGetValue(heap.ViewKey, out var region) && region.View.Records >= Math.Min(heap.ViewRecords, capacity)
+                ? region.View.ForAccess(heap) : null;
+    }
+
+    // A command of this tick reads the heap's run.
+    public void NoteUse(in BindlessHeapDescriptor heap, ulong tick)
+    {
+        if (_byHeap.TryGetValue(heap.ViewKey, out var region)) region.LastUsedTick = tick;
+    }
+
     // A view whose records changed while commands not yet completed still read its run: the view gets another run (a free
     // one, or that of an idle view of its shape, moved), and the old run keeps its elements for those commands until it is
     // idle; it is then taken over or released like any other. Null when no other run can be had: the caller updates the
     // run in place.
     public Region? Fork(Region region, ulong tick, ulong completedTick, Action<Region> released, out bool moved, long frame = 0)
     {
+        using var held = _gate.EnterScope();
         moved = false;
         var heap = region.Heap;
         var key = heap.ViewKey;
@@ -428,6 +448,7 @@ internal sealed class BindlessHeapViewTable(uint capacity)
     // Gives up runs idle in both submission ticks and guest frames, once no pending command reads them.
     public void ReleaseIdle(ulong idleBefore, ulong completedTick, Action<Region> released, long idleBeforeFrame = long.MaxValue)
     {
+        using var held = _gate.EnterScope();
         for (var index = _regions.Count - 1; index >= 0; index--)
         {
             var region = _regions[index];

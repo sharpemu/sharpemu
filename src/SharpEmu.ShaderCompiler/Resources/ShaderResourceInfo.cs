@@ -57,7 +57,9 @@ public sealed class BufferResource
     public bool Written { get; set; }
     public bool Atomic { get; set; }
     public bool Formatted { get; set; }
+    // The shader data dword with the V#'s word 3, or with bits 2 to 33 of its base when the module reports its pages.
     public int FormatSlot { get; set; } = -1;
+    public bool ReportsPages => Written && !Formatted && FormatSlot >= 0;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
@@ -85,6 +87,8 @@ public sealed class ImageResource
     public bool FloatAtomic { get; set; }
     // Read by an IMAGE_GATHER4 instruction (diagnostic: the hardware gathers 2D, cube and 2D-array images only).
     public bool Gather { get; set; }
+    // Read by more than plain samples (a load, a gather, a query or a texel offset): a cube then keeps its faces as layers.
+    public bool ReadsLayers { get; set; }
     public bool DepthCompare { get; set; }
     // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
     // emitter can turn the converted texel back into the raw component bits.
@@ -117,6 +121,7 @@ public sealed class SamplerResource
 {
     public uint Source { get; set; }
     public uint FirstUsePc { get; set; }
+    public (uint Control, uint Lod, uint Filter)? ConstantState { get; init; }
     public bool ForcePointFiltering { get; set; }
     public bool DepthCompare { get; set; }
 
@@ -203,6 +208,12 @@ public sealed class ShaderResourceInfo
     // A store or an atomic goes through the device-address page table: it can land on any mapped guest page.
     public bool WritesDeviceAddresses { get; set; }
 
+    // One of them is an atomic.
+    public bool CountsThroughDeviceAddresses { get; set; }
+
+    // The program is linked with its shader calls. It can miss a function that the guest puts into a call table later.
+    public bool IsLinked { get; set; }
+
     // Some image access reads its image or sampler from a bindless heap through descriptor set 1.
     public bool UsesBindlessHeap { get; set; }
 
@@ -249,6 +260,8 @@ public sealed class ShaderResourceInfo
         HasBitwiseExclusiveOr = HasBitwiseExclusiveOr,
         UsesDeviceAddresses = UsesDeviceAddresses,
         WritesDeviceAddresses = WritesDeviceAddresses,
+        CountsThroughDeviceAddresses = CountsThroughDeviceAddresses,
+        IsLinked = IsLinked,
         UsesBindlessHeap = UsesBindlessHeap,
         NonUniformImageIndexing = NonUniformImageIndexing,
         HeapViewCount = HeapViewCount,

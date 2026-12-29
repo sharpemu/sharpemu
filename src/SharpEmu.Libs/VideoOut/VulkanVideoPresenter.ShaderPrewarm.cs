@@ -470,6 +470,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 _supportsShaderRoundingModeRteFloat32,
                 _nativeFloat16Conversions,
                 _supportsFmaFloat16,
+                _keepsFloat16Denormals,
+                _supportsDenormPreserveFloat32,
+                _computeSubgroupQuad,
+                _maximalReconvergence,
                 _subgroupVotesAsBallots,
                 SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.TraceEnabled,
                 Volatile.Read(ref _nativeSubgroupSize),
@@ -524,7 +528,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     bufferInt64Atomics: BufferInt64AtomicsEnabled,
                     robustBufferAccess2: _robustBufferAccess2Enabled,
                     nativeFloat16Conversions: _nativeFloat16Conversions,
+                    keepsFloat16Denormals: _keepsFloat16Denormals,
+                    denormPreserveFloat32: _supportsDenormPreserveFloat32,
                     fmaFloat16: _supportsFmaFloat16,
+                    subgroupQuad: _computeSubgroupQuad,
+                    maximalReconvergence: _maximalReconvergence,
                     subgroupVotesAsBallots: _subgroupVotesAsBallots,
                     roundingModeRteFloat32: _supportsShaderRoundingModeRteFloat32,
                     tableBlocks: ((IShaderPipelineHost)this).TableBlocks,
@@ -675,32 +683,25 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        // The prewarm's pipeline for this module and layout once its compile, if the prewarm is running one, ends; null when
-        // the prewarm builds none. The pipeline keeps to the requester's layouts: the handover key holds the set signature,
-        // heap use and subgroup size, so they are defined the same, and the prewarm's own layouts go.
-        private Pipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
+        // If the prewarm is compiling this module and layout, wait for it before taking the pipeline and its layouts.
+        private PrewarmedComputePipeline? JoinPrewarmedComputePipeline(ulong module, List<DescriptorSetLayoutBinding> bindings, bool usesPushDescriptors,
             bool bindlessHeap, uint requiredSubgroupSize)
         {
-            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity) ||
-                !_computePrewarmBuilds.TryGetValue(
-                    ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize),
-                    out var build))
-            {
+            if (!_shaderModuleCacheIdentities.TryGetValue(module, out var identity))
                 return null;
-            }
 
-            // On the request's compile thread, off the command stream, as its own compile would run.
-            build.Task.Wait();
+            // The prewarm may already have finished while the worker translated this module.
+            var key = ComputeHandoverKey(identity, SetSignature(bindings, usesPushDescriptors), bindlessHeap, requiredSubgroupSize);
+            if (_computePrewarmBuilds.TryGetValue(key, out var build))
+                build.Task.Wait();
 
             if (!TakePrewarmedComputePipeline(module, bindings, usesPushDescriptors, bindlessHeap, requiredSubgroupSize, out var prewarmed))
             {
                 return null;
             }
 
-            Interlocked.Increment(ref _prewarmedComputeJoined);
-            _vk.DestroyPipelineLayout(_device, prewarmed.Layout, null);
-            _vk.DestroyDescriptorSetLayout(_device, prewarmed.SetLayout, null);
-            return prewarmed.Pipeline;
+            if (build is not null) Interlocked.Increment(ref _prewarmedComputeJoined);
+            return prewarmed;
         }
 
         private int _prewarmedComputeJoined;
@@ -885,11 +886,16 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool ShaderRoundingModeRteFloat32Supported => _inner.ShaderRoundingModeRteFloat32Supported;
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
+            public bool KeepsFloat16Denormals => _inner.KeepsFloat16Denormals;
+            public bool ShaderDenormPreserveFloat32Supported => _inner.ShaderDenormPreserveFloat32Supported;
             public bool SupportsFmaFloat16 => _inner.SupportsFmaFloat16;
+            public bool ComputeSubgroupQuad => _inner.ComputeSubgroupQuad;
+            public bool MaximalReconvergence => _inner.MaximalReconvergence;
             public bool SubgroupVotesAsBallots => _inner.SubgroupVotesAsBallots;
             public bool ExecGuardElisionEnabled => _inner.ExecGuardElisionEnabled;
             public bool PerVertexPixelInputsSupported => _inner.PerVertexPixelInputsSupported;
             public bool ShaderStencilExportSupported => _inner.ShaderStencilExportSupported;
+            public bool PixelInterlockSupported => _inner.PixelInterlockSupported;
             public bool ClipDistanceEnabled => _inner.ClipDistanceEnabled;
             public bool ShaderDrawParametersSupported => _inner.ShaderDrawParametersSupported;
             public bool MeshShadersSupported => _inner.MeshShadersSupported;

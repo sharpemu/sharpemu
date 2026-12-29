@@ -18,7 +18,7 @@ internal enum NativeColorClearPrediction : byte
     RegistrationOnly,
     // A clear to record.
     ClearCode,
-    // A view outside its slices, or metadata that cannot be read.
+    // Only the apply itself can tell or do it: a view outside its slices, metadata that cannot be read, a fill with the surface's own blocks.
     BadView,
 }
 
@@ -96,13 +96,45 @@ public sealed unsafe partial class GuestImageCache
             _slots[imageIdentifier].MetadataRegistration = registration;
         }
 
+        // A clear whose keys a host fill wrote in front of a later GPU write of the layer was due before that write (MaterializeDccClear). Only
+        // integer targets ask: the other formats take every clear they find.
+        var dated = metadataKind == SurfaceMetadataKind.Dcc && NativeColorClear.IsInteger(request.ColorMetadataFormat);
+        bool IsLate(uint slice)
+        {
+            if (!dated) return false;
+            using var held = _lock.Read();
+            var filled = _dccKeyFills.Newest(metadata.Range.Address + sliceSize * (metadata.ColorMetadataBaseLayer + slice), sliceSize);
+            return filled >= 0 && _slots[imageIdentifier].LayerWriteSequence(view.BaseLayer + slice) > filled;
+        }
+
         Span<byte> bytes = stackalloc byte[4096];
         for (uint slice = 0; slice < layerCount; slice++)
         {
             var layer = view.BaseLayer + slice;
             var address = metadata.Range.Address + sliceSize * (metadata.ColorMetadataBaseLayer + slice);
             if (!TryInspectColorClear(request, layer, address, sliceSize, bytes, out var operation)) continue;
-            RecordColorClear(imageIdentifier, request, operation);
+            var late = IsLate(slice);
+
+            // One key fill and one attachment clear take a run of slices with the same code. While a write of the keys is still to
+            // reach guest memory, each slice is looked at behind the fill of the one in front of it, which can bring the write in.
+            uint count = 1;
+            if (slice + 1 < layerCount && operation.Kind == ColorClearKind.Fill &&
+                _bufferCache.HasGuestPublication?.Invoke(address, (layerCount - slice) * sliceSize) != true)
+            {
+                while (count < Math.Min(layerCount - slice, _device.MaxFramebufferLayers) && IsLate(slice + count) == late &&
+                    TryInspectColorClear(request, layer + count, address + count * sliceSize, sliceSize, bytes, out _, operation.MetadataCode))
+                    count++;
+            }
+
+            if (dated)
+            {
+                using var held = _lock.Hold();
+                _dccKeyFills.Forget(address, count * sliceSize);
+            }
+
+            if (late) _bufferCache.FillDccMetadata(address, count * sliceSize, uint.MaxValue);
+            else RecordColorClear(imageIdentifier, request, operation with { LayerCount = count });
+            slice += count - 1;
         }
     }
 
@@ -164,17 +196,19 @@ public sealed unsafe partial class GuestImageCache
             registered = NativeColorClearRegistered(imageIdentifier, in metadata, metadataKind, layers);
         }
 
+        var prediction = registered ? NativeColorClearPrediction.Settled : NativeColorClearPrediction.RegistrationOnly;
         Span<byte> bytes = stackalloc byte[4096];
         for (uint slice = 0; slice < layerCount; slice++)
         {
             var address = metadata.Range.Address + sliceSize * (metadata.ColorMetadataBaseLayer + slice);
             if (!_backing.TryReadBacking(address, bytes[..1]))
                 return NativeColorClearPrediction.BadView;
-            if (TryInspectColorClear(request, view.BaseLayer + slice, address, sliceSize, bytes, out _))
-                return NativeColorClearPrediction.ClearCode;
+            if (!TryInspectColorClear(request, view.BaseLayer + slice, address, sliceSize, bytes, out var operation)) continue;
+            if (operation.Kind != ColorClearKind.Fill) return NativeColorClearPrediction.BadView;
+            prediction = NativeColorClearPrediction.ClearCode;
         }
 
-        return registered ? NativeColorClearPrediction.Settled : NativeColorClearPrediction.RegistrationOnly;
+        return prediction;
     }
 
     private bool NativeColorClearRegistered(ResourceSlotIdentifier imageIdentifier, in MetadataDescription metadata,
@@ -190,7 +224,7 @@ public sealed unsafe partial class GuestImageCache
             .SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<MetadataDescription>(in metadata)));
 
     private bool TryInspectColorClear(in ImageRequest request, uint layer, ulong address,
-        ulong sliceSize, Span<byte> bytes, out ColorClearOperation operation)
+        ulong sliceSize, Span<byte> bytes, out ColorClearOperation operation, byte? expected = null)
     {
         operation = default;
         var metadata = request.Description.Metadata;
@@ -198,6 +232,7 @@ public sealed unsafe partial class GuestImageCache
         if (!_backing.TryReadBacking(address, bytes[..1]))
             return false;
         var code = bytes[0];
+        if (expected is { } wanted && code != wanted) return false;
         ClearColorValue color = default;
         var cmask = metadata.Kind == MetadataKind.Cmask;
         var kind = ColorClearKind.Fill;
@@ -295,15 +330,16 @@ public sealed unsafe partial class GuestImageCache
         var description = request.Description;
         var view = request.View;
         var layer = operation.ImageLayer;
+        var layers = operation.LayerCount;
         var address = operation.MetadataAddress;
-        var sliceSize = operation.MetadataSize;
+        var size = operation.MetadataSize * layers;
         var code = operation.MetadataCode;
         var color = operation.Color;
         // Consume the code first: an image whose range covers the slice takes the fill as a write to its memory,
         // and the clear's ownership must have the last word. The consumed code must reach the backing: the next
         // inspection reads it there, and a fill left on the GPU (metadata that overlaps GPU-owned image bytes, as
         // transient-heap aliases do) let it read the old code and clear the slice again over newer writes.
-        _bufferCache.FillDccMetadata(address, sliceSize, uint.MaxValue);
+        _bufferCache.FillDccMetadata(address, size, uint.MaxValue);
         using (var held = _lock.Hold())
         {
             var image = _slots[imageIdentifier];
@@ -314,7 +350,8 @@ public sealed unsafe partial class GuestImageCache
 
             var clearView = view with
             {
-                Format = request.ColorMetadataFormat, BaseLayer = layer, LayerCount = 1, Type = ImageViewType.Type2D,
+                Format = request.ColorMetadataFormat, BaseLayer = layer, LayerCount = layers,
+                Type = layers == 1 ? ImageViewType.Type2D : ImageViewType.Type2DArray,
                 Mapping = default, Usage = ImageUsageFlags.ColorAttachmentBit, MinLod = 0,
             };
             var command = _scheduler.Current;
@@ -322,11 +359,11 @@ public sealed unsafe partial class GuestImageCache
             ClearAttachment(image, clearView, new Extent2D(description.Extent.Width, description.Extent.Height), color,
                 new CommandBuffer(command.Handle));
             WatchImage(imageIdentifier);
-            TakeGpuOwnership(image);
+            TakeGpuOwnership(image, firstLayer: layer, layerCount: layers);
         }
 
         if (ImageClearTrace.Enabled)
-            ImageClearTrace.Write($"applied image=0x{description.Data.Address:X16} metadata=0x{address:X16} size=0x{sliceSize:X} layer={layer} code=0x{code:X2}");
+            ImageClearTrace.Write($"applied image=0x{description.Data.Address:X16} metadata=0x{address:X16} size=0x{size:X} layer={layer} layers={layers} code=0x{code:X2}");
     }
 
     // The tile layout of one layer for a block-expanding detile, or null with the reason it cannot be proven right.
@@ -392,16 +429,9 @@ public sealed unsafe partial class GuestImageCache
 
             var info = image.Description;
             var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(info.Data.Address, info.Data.Size);
-            var linear = _tiler.Detile(source.Handle, sourceOffset, info.Data.Size, plan.LinearSize,
-                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), expandBlocks: true);
-            if (plan.SwapBgra16)
-            {
-                linear = _tiler.SwapBgra16(linear);
-            }
-
-            UploadRegions(image, plan.Regions, linear);
+            UploadColor(image, plan, source, sourceOffset, expandBlocks: true);
             WatchImage(imageIdentifier);
-            TakeGpuOwnership(image);
+            TakeGpuOwnership(image, firstLayer: layer, layerCount: 1);
         }
 
         if (ImageClearTrace.Enabled)

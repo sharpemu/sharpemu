@@ -187,6 +187,7 @@ public static partial class AgcExports
         ["eZ4+17OQz4Q"] = AgcBuilderStub.WriteData,
         ["qj7QZpgr9Uw"] = AgcBuilderStub.ContextState,
         ["HV4j+E0MBHE"] = AgcBuilderStub.InterpolantMapping,
+        ["dbOlWdppb4o"] = AgcBuilderStub.InterpolantMapping2,
     };
 
     internal const uint InterpolantStubFirstRegister = SpiPsInputCntl0;
@@ -353,6 +354,7 @@ public enum AgcBuilderStub : byte
     WriteData,
     ContextState,
     InterpolantMapping,
+    InterpolantMapping2,
 }
 
 public enum AgcVariablePacketStub

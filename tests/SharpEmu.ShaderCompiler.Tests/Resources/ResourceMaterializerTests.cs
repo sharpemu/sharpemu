@@ -393,14 +393,25 @@ public sealed class ResourceMaterializerTests
         }
 
         var synchronizedReads = 0;
-        var inputs = Inputs(
-            userData,
-            readMemory: (ulong address, out uint word) => { synchronizedReads++; return memory.Read(address, out word); },
-            readCleanMemory: (ulong address, out uint word) =>
+        var heapWords = 0;
+        var inputs = new ResourceRuntimeInputs
+        {
+            UserData = userData,
+            ReadMemory = (ulong address, out uint word) => { synchronizedReads++; return memory.Read(address, out word); },
+            ReadResidentMemory = (ulong address, Span<byte> bytes, bool clean) =>
             {
+                if (address != 0x10020 || !clean || bytes.Length != 32) return false;
+                var data = System.Runtime.InteropServices.MemoryMarshal.AsBytes(memory.Words.AsSpan());
+                data.Slice((int)(address - memory.Base), bytes.Length).CopyTo(bytes);
+                return true;
+            },
+            ReadCleanMemory = (ulong address, out uint word) =>
+            {
+                if (address >= 0x10000) heapWords++;
                 word = 0;
                 return address >= 0x1000 + 224 && address < 0x1000 + 2 * 224 ? false : memory.Read(address, out word);
-            });
+            },
+        };
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
 
@@ -408,6 +419,7 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(ResourceMaterializationFailure.None, failure);
         Assert.Equal(2, snapshot.Images.Length);
         Assert.NotEqual(0, synchronizedReads);
+        Assert.Equal(8, heapWords);
     }
 
     [Fact]
@@ -543,8 +555,7 @@ public sealed class ResourceMaterializerTests
         Assert.Equal(ImageNumericClass.Float, image.NumericClass);
     }
 
-    // A 16_SINT storage image the program only writes (as a shipped compute shader does) is compiled as
-    // unsigned bits: the stored low bits are the same.
+    // The unsigned view receives the bits after signed conversion.
     [Fact]
     public void WriteOnlySignedStorageImage_IsCompiledAsUnsignedBits()
     {
@@ -561,6 +572,7 @@ public sealed class ResourceMaterializerTests
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs([]), ref snapshot, ref specialization));
         var image = Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Images);
         Assert.Equal(ImageNumericClass.Uint, image.NumericClass);
+        Assert.Equal(format16Sint, image.ConversionFormat);
     }
 
     // Three images share one sampler; the packed and signed ones need point filtering,

@@ -291,7 +291,7 @@ internal static class Gen5EvaluableLowering
                 Pc = instruction.Pc,
                 Compare = compare,
                 Type = type,
-                Source0 = new Gen5EvalOperand(Gen5EvalOperandKind.Scalar, instruction.Destinations[0].Value, 0, 0, 0),
+                Source0 = new Gen5EvalOperand(Gen5EvalOperandKind.Scalar, instruction.Destinations[0].Value, 0, 0),
                 Source1 = Constant(immediate),
             };
             return true;
@@ -557,10 +557,10 @@ internal static class Gen5EvaluableLowering
                     return false;
                 }
 
-                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Scalar, operand.Value, 0, 0, 0);
+                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Scalar, operand.Value, 0, 0);
                 return true;
             case Gen5OperandKind.VectorRegister:
-                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Vector, operand.Value, 0, 0, 0);
+                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Vector, operand.Value, 0, 0);
                 return operand.Value < 256;
             case Gen5OperandKind.LiteralConstant:
                 lowered = Constant(operand.Value);
@@ -569,13 +569,13 @@ internal static class Gen5EvaluableLowering
                 switch (operand.Value)
                 {
                     case 251:
-                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.VccZero, 0, 0, 0, 0);
+                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.VccZero, 0, 0, 0);
                         return true;
                     case 252:
-                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.ExecZero, 0, 0, 0, 0);
+                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.ExecZero, 0, 0, 0);
                         return true;
                     case 253:
-                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Scc, 0, 0, 0, 0);
+                        lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Scc, 0, 0, 0);
                         return true;
                 }
 
@@ -585,22 +585,16 @@ internal static class Gen5EvaluableLowering
                     return false;
                 }
 
-                var floatBits = operand.Value switch
-                {
-                    >= 128 and <= 192 => BitConverter.SingleToUInt32Bits(operand.Value - 128),
-                    >= 193 and <= 208 => BitConverter.SingleToUInt32Bits(-(float)(operand.Value - 192)),
-                    _ => bits,
-                };
                 if (!Gen5InlineConstants.TryDecodeFloat64(operand.Value, out var bits64))
                     bits64 = operand.Value is >= 193 and <= 208 ? unchecked((ulong)(long)(int)bits) : bits;
-                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Constant, 0, bits, floatBits, bits64);
+                lowered = new Gen5EvalOperand(Gen5EvalOperandKind.Constant, 0, bits, bits64);
                 return true;
             default:
                 return false;
         }
     }
 
-    private static Gen5EvalOperand Constant(uint value) => new(Gen5EvalOperandKind.Constant, 0, value, value, value);
+    private static Gen5EvalOperand Constant(uint value) => new(Gen5EvalOperandKind.Constant, 0, value, value);
 
     private static bool HasModifiers(Gen5Vop3Control control) =>
         (control.AbsoluteMask | control.NegateMask | control.OutputModifier | control.OperandSelect) != 0 || control.Clamp;

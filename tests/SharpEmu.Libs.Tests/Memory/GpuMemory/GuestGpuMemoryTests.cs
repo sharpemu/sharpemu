@@ -676,6 +676,21 @@ public sealed class GuestGpuMemoryTests
     }
 
     [Fact]
+    public void AMappingChangeOfSettledPagesWaitsForNothing()
+    {
+        var scheduler = new RecordingScheduler { Active = true };
+        RegisterQuietly(0x10000, 0x1000, ReadWrite);
+        RegisterQuietly(0x20000, 0x1000, ReadWrite);
+        _memory.AttachGpuQueue(new InlineQueue(), scheduler);
+        _memory.RunMappingChange(() => _memory.Unregister(0x10000, 0x1000), (_, _) => true);
+        Assert.Empty(scheduler.Calls);
+        _memory.Unregister(0x20000, 0x1000);
+        Assert.Equal(new[] { "finish", "wait_priority 7" }, scheduler.Calls);
+        _memory.AttachGpuQueue(null, null);
+        _memory.Dispose();
+    }
+
+    [Fact]
     public async Task MappingChangeWaitsForDetachWhenTheRelayCloses()
     {
         var queue = new InlineQueue { IsGpuQueueThread = false, Accepting = false };

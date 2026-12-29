@@ -127,6 +127,8 @@ public struct RasterModeRegisters
     public bool VertexWindowOffsetEnable;
     public bool ProvokingVertexLast;
     public bool PerspectiveCorrectionDisable;
+    // PA_SC_CONSERVATIVE_RASTERIZATION_CNTL: every pixel a triangle touches is covered.
+    public bool OverRasterize;
 
     public static RasterModeRegisters Decode(uint value) => new()
     {
@@ -267,6 +269,9 @@ public struct DepthShaderControlRegisters
     // can kill, so a fragment that fails them never runs the shader or its memory writes.
     public bool DepthBeforeShader;
 
+    // PRIMITIVE_ORDERED_PIXEL_SHADER: pixels of later primitives, of later draws too, wait for the ones they cover.
+    public readonly bool OrdersPixels => RegisterField.Bit(RemainingBits, 16);
+
     public static DepthShaderControlRegisters Decode(uint value) => new()
     {
         RemainingBits = value & 0xFFFF_808Cu,
@@ -371,6 +376,17 @@ public struct ClipRectangleValues<T>
     private T _first;
 }
 
+// What a pixel program drops for the draw's quad coverage: nothing, whole pixels, or single samples of them too.
+[Flags]
+public enum QuadDrop : byte
+{
+    None = 0,
+    Pixels = 1,
+    Samples = 2,
+    // The draw asks for its depth test before the program, and as the test writes nothing, it may see the dropped pixels.
+    TestedBefore = 4,
+}
+
 // The context bank as the register writers decode it; the draw path reads it without lookups.
 public sealed class ContextRegisters
 {
@@ -383,10 +399,11 @@ public sealed class ContextRegisters
     public BlendRegisters[] BlendControls = NewBlendControls();
     public BlendColorRegisters BlendColor;
     public ColorTargetWords[] ColorTargets = new ColorTargetWords[ColorTargetCount];
-    public uint[] ColorClearWord1 = new uint[ColorTargetCount];
     public uint RenderTargetMask;
     // PA_SC_MODE_CNTL_1, raw (diagnostic: PS_ITER_SAMPLE, bit 16, turns on per-sample shading for DB_EQAA.PS_ITER_SAMPLES).
     public uint ScanModeControl1;
+    // PA_SC_AA_MASK: sixteen sample bits for each pixel of a 2x2 quad, the pixels of the even row first.
+    public ulong QuadMask = ulong.MaxValue;
     public ScreenViewportRegisters ScreenViewport = new();
     public ClipControlRegisters Clip;
     public ColorControlRegisters ColorControl = new();
@@ -419,12 +436,36 @@ public sealed class ContextRegisters
 
     public uint RenderTargetMaskForSlot(uint slot) => (RenderTargetMask >> (int)(slot * 4)) & 0xFu;
 
+    // The samples QuadMask leaves each pixel of a quad, a byte per pixel: 0xFF for all of the rasterizer's samples.
+    public uint QuadCoverage
+    {
+        get
+        {
+            if (QuadMask == ulong.MaxValue) return uint.MaxValue;
+            var samples = (1u << (1 << Math.Min((int)AntialiasingConfig.SampleCountLog2, 3))) - 1;
+            var coverage = 0u;
+            for (var pixel = 0; pixel < 4; pixel++)
+            {
+                var kept = (uint)(QuadMask >> (pixel * 16)) & samples;
+                coverage |= (kept == samples ? 0xFFu : kept) << (pixel * 8);
+            }
+
+            return coverage;
+        }
+    }
+
+    public QuadDrop QuadDrop => QuadCoverage switch
+    {
+        uint.MaxValue => QuadDrop.None,
+        var coverage => ((coverage & 0x0101_0101) * 0xFF == coverage ? QuadDrop.Pixels : QuadDrop.Samples) |
+            (ShaderInterface.DepthShaderControl.DepthBeforeShader && DepthTarget.OnlyTests ? QuadDrop.TestedBefore : QuadDrop.None),
+    };
+
     public ContextRegisters Copy()
     {
         var copy = (ContextRegisters)MemberwiseClone();
         copy.BlendControls = (BlendRegisters[])BlendControls.Clone();
         copy.ColorTargets = (ColorTargetWords[])ColorTargets.Clone();
-        copy.ColorClearWord1 = (uint[])ColorClearWord1.Clone();
         copy.ScreenViewport = ScreenViewport.Copy();
         copy.SampleLocations = SampleLocations.Copy();
         copy.ShaderInterface = ShaderInterface.Copy();

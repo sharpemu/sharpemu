@@ -8,7 +8,7 @@ namespace SharpEmu.ShaderCompiler.Resources;
 // the value asked about, and the graph does not change while one instance answers, so both a phi's answer and each
 // value's answer are kept. A large program asks for every dword of every handle, and walking the whole graph once per
 // phi for each question made planning one program take seconds.
-internal sealed class LoopCarriedReads(Func<ScalarValue, IEnumerable<ScalarValue>> dependencies)
+internal sealed class LoopCarriedReads(Func<ScalarValue, ScalarValue[]> dependencies)
 {
     private readonly Dictionary<ScalarValue, bool> _phis = [];
     private readonly Dictionary<ScalarValue, bool> _values = [];
@@ -59,6 +59,9 @@ internal sealed class LoopCarriedReads(Func<ScalarValue, IEnumerable<ScalarValue
         return result;
     }
 
+    private readonly Stack<(ScalarValue Value, bool ThroughRead)> _stack = new();
+    private readonly HashSet<(ScalarValue, bool)> _seen = [];
+
     // Whether the phi is reached again below a memory read reached from its own operands.
     private bool IsLoopCarried(ScalarValue phi)
     {
@@ -66,13 +69,13 @@ internal sealed class LoopCarriedReads(Func<ScalarValue, IEnumerable<ScalarValue
             return known;
 
         var result = false;
-        var stack = new Stack<(ScalarValue Value, bool ThroughRead)>();
-        var seen = new HashSet<(ScalarValue, bool)>();
+        _stack.Clear();
+        _seen.Clear();
         foreach (var operand in phi.Operands)
-            stack.Push((operand, false));
-        while (stack.TryPop(out var entry))
+            _stack.Push((operand, false));
+        while (_stack.TryPop(out var entry))
         {
-            if (!seen.Add(entry))
+            if (!_seen.Add(entry))
                 continue;
             if (ReferenceEquals(entry.Value, phi) && entry.ThroughRead)
             {
@@ -86,7 +89,7 @@ internal sealed class LoopCarriedReads(Func<ScalarValue, IEnumerable<ScalarValue
                 entry.Value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord or
                     ScalarValueKind.ResourceTableWord;
             foreach (var operand in dependencies(entry.Value))
-                stack.Push((operand, throughRead));
+                _stack.Push((operand, throughRead));
         }
 
         _phis[phi] = result;

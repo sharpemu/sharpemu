@@ -25,14 +25,22 @@ public sealed partial class SubmissionScheduler
 
     private sealed class DeferredSubmitWorker
     {
+        private sealed class Batch
+        {
+            public List<nint> Buffers = new();
+            public List<ulong> Ticks = new();
+            public int ReadbackEnd;
+            public ulong ReadbackTick;
+        }
+
+        private const int MaxBatches = 4;
         private readonly SubmissionScheduler _owner;
         private readonly object _gate = new();
         private readonly Thread _thread;
-        private List<nint> _buffers = new();
-        private List<ulong> _ticks = new();
+        // The first one is on its way to the driver.
+        private readonly Queue<Batch> _batches = new();
+        private readonly Stack<Batch> _free = new();
         private ulong _handedThrough;
-        private int _readbackEnd;
-        private ulong _readbackTick;
         private bool _stop;
 
         internal DeferredSubmitWorker(SubmissionScheduler owner)
@@ -44,19 +52,22 @@ public sealed partial class SubmissionScheduler
 
         internal ulong HandedThrough => Volatile.Read(ref _handedThrough);
 
-        // The owner finishes the previous handoff before reusing the single slot. The two lists
+        // The owner waits only while several batches are under way. The two lists
         // swap ownership, so reserving and recording the next batch need no per-submit copies.
         internal void HandOff(int readbackEnd, ulong readbackTick)
         {
             _owner._device.PrepareWorkerSubmit(CollectionsMarshal.AsSpan(_owner._deferredBuffers));
             lock (_gate)
             {
+                while (_batches.Count == MaxBatches) Monitor.Wait(_gate);
+                if (!_free.TryPop(out var batch)) batch = new Batch();
                 // Publish coverage before removing the ticks from the owner's pending list.
-                _readbackEnd = readbackEnd;
-                _readbackTick = readbackTick;
+                batch.ReadbackEnd = readbackEnd;
+                batch.ReadbackTick = readbackTick;
                 Volatile.Write(ref _handedThrough, _owner._deferredTicks[^1]);
-                (_buffers, _owner._deferredBuffers) = (_owner._deferredBuffers, _buffers);
-                (_ticks, _owner._deferredTicks) = (_owner._deferredTicks, _ticks);
+                (batch.Buffers, _owner._deferredBuffers) = (_owner._deferredBuffers, batch.Buffers);
+                (batch.Ticks, _owner._deferredTicks) = (_owner._deferredTicks, batch.Ticks);
+                _batches.Enqueue(batch);
                 Monitor.PulseAll(_gate);
             }
         }
@@ -66,8 +77,7 @@ public sealed partial class SubmissionScheduler
             if (_owner._timeline.LastSubmittedTick >= through) return;
             lock (_gate)
             {
-                if (_ticks.Count == 0 || _owner._timeline.LastSubmittedTick >= through) return;
-                while (_ticks.Count != 0 && _owner._timeline.LastSubmittedTick < through)
+                while (_batches.Count != 0 && _owner._timeline.LastSubmittedTick < through)
                     Monitor.Wait(_gate);
             }
         }
@@ -88,24 +98,24 @@ public sealed partial class SubmissionScheduler
             var bundle = new SubmitBundle();
             for (;;)
             {
-                ulong last;
+                Batch? batch;
                 lock (_gate)
                 {
-                    while (_ticks.Count == 0 && !_stop) Monitor.Wait(_gate);
-                    if (_ticks.Count == 0) return;
-                    last = _ticks[^1];
+                    while (_batches.Count == 0 && !_stop) Monitor.Wait(_gate);
+                    if (!_batches.TryPeek(out batch)) return;
                 }
 
+                var last = batch.Ticks[^1];
                 string? error = null;
                 try
                 {
                     bundle.Clear();
                     bundle.AddSignal(_owner._timeline.Handle, last);
-                    bundle.ReadbackEnd = _readbackEnd;
-                    bundle.ReadbackTick = _readbackTick;
+                    bundle.ReadbackEnd = batch.ReadbackEnd;
+                    bundle.ReadbackTick = batch.ReadbackTick;
                     lock (_owner._device.QueueGate)
                     {
-                        if (!_owner._device.TrySubmitOnWorker(CollectionsMarshal.AsSpan(_buffers), bundle, out var failure))
+                        if (!_owner._device.TrySubmitOnWorker(CollectionsMarshal.AsSpan(batch.Buffers), bundle, out var failure))
                             error = failure;
                     }
                 }
@@ -120,7 +130,7 @@ public sealed partial class SubmissionScheduler
                 {
                     if (error is null)
                     {
-                        _owner.NoteDeferredSubmitted(_ticks, Stopwatch.GetTimestamp());
+                        _owner.NoteDeferredSubmitted(batch.Ticks, Stopwatch.GetTimestamp());
                         _owner._timeline.NoteSubmitted(last);
                     }
                     else
@@ -133,11 +143,20 @@ public sealed partial class SubmissionScheduler
 
                 lock (_gate)
                 {
-                    _ticks.Clear();
-                    _buffers.Clear();
+                    batch.Ticks.Clear();
+                    batch.Buffers.Clear();
+                    _free.Push(_batches.Dequeue());
+                    // Nothing goes behind a batch that the driver has refused.
+                    while (error is not null)
+                    {
+                        _batches.Clear();
+                        Monitor.PulseAll(_gate);
+                        if (_stop) return;
+                        Monitor.Wait(_gate);
+                    }
+
                     Monitor.PulseAll(_gate);
                 }
-                if (error is not null) return;
             }
         }
     }

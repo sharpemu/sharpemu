@@ -36,6 +36,58 @@ public sealed unsafe class PhysicalVirtualMemoryBackedTests
     }
 
     [Fact]
+    public void ReadersGoOnWhileTheHostMapsAView()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var address = Hold(memory, host);
+        Assert.True(memory.TryMapBacked(address, Segment, 0, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+        var read = false;
+        host.AfterMapView = () => read = Task.Run(() => memory.AllowsMappedAccess(address, GuestPageProtection.Read)).Wait(TimeSpan.FromSeconds(5));
+        Assert.True(memory.TryMapBacked(address + Segment, Segment, Segment, GuestPageProtection.Read, out _));
+        Assert.True(read);
+    }
+
+    // While the host takes a whole view away, readers of another one go on, a reader of the range finds it gone, and a new view there waits. The rest of a
+    // cut view is mapped again, and its readers wait for that.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ReadersGoOnWhileTheHostUnmapsAWholeView(bool cut)
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        var host = new FailingHostViews(HostViewMemory.Create());
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: BackingSize);
+        var address = Hold(memory, host);
+        Assert.True(memory.TryMapBacked(address, cut ? 2 * Segment : Segment, 0, access, out _));
+        if (!cut) Assert.True(memory.TryMapBacked(address + Segment, Segment, Segment, access, out _));
+        var (other, gone, remapped) = (false, false, false);
+        var readers = new Thread(() => (other, gone) = (memory.AllowsMappedAccess(address + Segment, GuestPageProtection.Read), !memory.IsBackedView(address))) { IsBackground = true };
+        var next = new Thread(() => remapped = memory.TryMapBacked(address, Segment, 2 * Segment, access, out _)) { IsBackground = true };
+        var (read, mapped) = (false, true);
+        host.AfterUnmapView = (_, _) =>
+        {
+            host.AfterUnmapView = null;
+            readers.Start();
+            read = readers.Join(cut ? 200 : 5000);
+            next.Start();
+            mapped = next.Join(200);
+        };
+        Assert.True(memory.TryUnmapBacked(address, Segment));
+        Assert.Equal((!cut, false), (read, mapped));
+        Assert.True(readers.Join(5000) && next.Join(5000) && remapped);
+        Assert.True(other && (cut || gone));
+
+        host.FailNext(FailingHostViews.Op.UnmapView);
+        Assert.False(memory.TryUnmapBacked(address, Segment));
+        Assert.True(memory.AllowsMappedAccess(address, GuestPageProtection.Write) && memory.IsBackedView(address));
+        Assert.True(memory.TryUnmapBacked(address, Segment));
+        Assert.False(memory.IsBackedView(address));
+    }
+
+    [Fact]
     public void DefaultHostForwardsAllocationQueriesAndReusesReleasedLowerGap()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -3,7 +3,8 @@
 
 namespace SharpEmu.HLE.GpuMemory;
 
-// Callers serialize access. The tree does not change range ownership or locking.
+// Callers serialize the changes. Each one replaces the tree at once, so a read beside it sees the ranges of before or after. Of several changes
+// before a publication, the later ones work on the nodes of the first: a read beside those takes the published ranges.
 public sealed class AvlSpanSet
 {
     private sealed class Node
@@ -66,6 +67,14 @@ public sealed class AvlSpanSet
 
     public bool PublishedOverlaps(ulong address, ulong size) => Overlaps(Volatile.Read(ref _published), address, size);
 
+    public bool PublishedContains(ulong address, ulong size)
+    {
+        ValidateRange(address, size);
+        var node = Volatile.Read(ref _published);
+        while (node is not null && (address < node.Start || address >= node.End)) node = address < node.Start ? node.Left : node.Right;
+        return node is not null && node.End >= address + size;
+    }
+
     private SpanSnapshot? _snapshot = SpanSnapshot.Empty;
     private SpanSnapshot _built = SpanSnapshot.Empty;
     private ulong _changedStart = ulong.MaxValue;
@@ -90,19 +99,21 @@ public sealed class AvlSpanSet
         ValidateRange(address, size);
         var start = address;
         var end = address + size;
-        var previous = FindAtOrBelow(start);
+        var root = _root;
+        var previous = FindAtOrBelow(root, start);
         if (previous is not null && previous.End >= start)
         {
             if (previous.End >= end) return;
+            // Insert replaces the interval at its old start. Only its successors need removing.
             start = previous.Start;
-            _root = Delete(_root, start);
+            address = previous.End;
         }
-        for (var next = FindAtOrAbove(start); next is not null && next.Start <= end; next = FindAtOrAbove(start))
+        for (var next = FindAtOrAbove(root, address); next is not null && next.Start <= end; next = FindAtOrAbove(root, address))
         {
             end = Math.Max(end, next.End);
-            _root = Delete(_root, next.Start);
+            root = Delete(root, next.Start);
         }
-        _root = Insert(_root, start, end);
+        _root = Insert(root, start, end);
         NoteChange(start, end);
     }
 
@@ -110,29 +121,30 @@ public sealed class AvlSpanSet
     {
         ValidateRange(address, size);
         var end = address + size;
-        var current = FindAtOrBelow(address);
-        if (current is null || current.End <= address) current = FindAtOrAbove(address);
+        var root = _root;
+        var current = FindAtOrBelow(root, address);
+        if (current is null || current.End <= address) current = FindAtOrAbove(root, address);
         if (current is null || current.Start >= end) return;
         while (current is not null && current.Start < end)
         {
             var spanStart = current.Start;
             var spanEnd = current.End;
             NoteChange(spanStart, spanEnd);
-            _root = Delete(_root, spanStart);
-            if (spanStart < address) _root = Insert(_root, spanStart, address);
+            root = spanStart < address ? Insert(root, spanStart, address) : Delete(root, spanStart);
             if (spanEnd > end)
             {
-                _root = Insert(_root, end, spanEnd);
+                root = Insert(root, end, spanEnd);
                 break;
             }
-            current = FindAtOrAbove(address);
+            current = FindAtOrAbove(root, address);
         }
+        _root = root;
     }
 
     public bool Contains(ulong address, ulong size)
     {
         ValidateRange(address, size);
-        var node = FindAtOrBelow(address);
+        var node = FindAtOrBelow(_root, address);
         return node is not null && node.End >= address + size;
     }
 
@@ -277,10 +289,10 @@ public sealed class AvlSpanSet
         Collect(node.Right, starts, ends, ref index);
     }
 
-    private Node? FindAtOrBelow(ulong address)
+    private static Node? FindAtOrBelow(Node? node, ulong address)
     {
         Node? result = null;
-        for (var node = _root; node is not null;)
+        while (node is not null)
         {
             if (node.Start <= address) { result = node; node = node.Right; }
             else node = node.Left;
@@ -288,10 +300,10 @@ public sealed class AvlSpanSet
         return result;
     }
 
-    private Node? FindAtOrAbove(ulong address)
+    private static Node? FindAtOrAbove(Node? node, ulong address)
     {
         Node? result = null;
-        for (var node = _root; node is not null;)
+        while (node is not null)
         {
             if (node.Start >= address) { result = node; node = node.Left; }
             else node = node.Right;

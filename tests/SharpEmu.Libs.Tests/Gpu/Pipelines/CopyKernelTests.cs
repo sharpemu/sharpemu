@@ -255,8 +255,10 @@ public sealed class CopyKernelTests
         Assert.Equal(modules, guest.Host.Modules.Count);
     }
 
-    [Fact]
-    public void RefusedEvaluations_MuteTheProgramUntilARecheck()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RefusedEvaluations_MuteTheProgramUntilARecheck(bool defer)
     {
         var guest = Guest(elementCount: 4, parameter: 2, [3, 4]);
         guest.Host.GpuOwned = (SourceAddress, 2 * sizeof(uint));
@@ -271,11 +273,21 @@ public sealed class CopyKernelTests
         }
 
         guest.Host.GpuOwned = default;
-        for (var index = 1; index < ShaderPipelineCache.MutedRecheckPeriod; index++)
+        var compute = banks.Shader.Compute;
+        if (defer)
+        {
+            var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, 0x8001));
+            var inputs = new DeferredDispatchInputs();
+            Assert.True(cache.ClaimDeferral(kept, compute, 1, 1, 1, 0x8001, inputs));
+            Assert.True(cache.RunDeferredRebind(inputs, out var deferred));
+            Assert.Null(deferred.KnownWrite);
+        }
+        for (var index = defer ? 2 : 1; index < ShaderPipelineCache.MutedRecheckPeriod; index++)
         {
             Assert.Null(Dispatch());
         }
 
+        Assert.False(ShaderPipelineCache.CanDefer(cache.FindWorkerRebind(compute, 0x8001)!));
         var recheck = Dispatch();
         Assert.NotNull(recheck);
         recheck.NoteRead();

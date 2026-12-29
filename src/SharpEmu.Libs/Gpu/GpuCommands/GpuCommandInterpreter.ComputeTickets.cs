@@ -231,7 +231,7 @@ public sealed partial class GpuCommandInterpreter
                 }
 
                 argumentsHeld = true;
-                if (address > requestedThrough && !threadCounts)
+                if (address > requestedThrough && DispatchCountsOnGpu(initiator))
                 {
                     tickets.Request(this, address, shadow.Shader.Compute, 0, 0, 0, initiator, kept);
                     found[count++] = address;
@@ -261,7 +261,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var target = Math.Min(available, Math.Max(needed, read + TicketScanChunkDwords));
-        if (!TryReadCommand(start + (ulong)read * sizeof(uint), MemoryMarshal.AsBytes(words.AsSpan(read, target - read))))
+        if (!TryReadCommand(start + (ulong)read * sizeof(uint), MemoryMarshal.AsBytes(words.AsSpan(read, target - read)), lookAhead: true))
         {
             return false;
         }
@@ -286,7 +286,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         var bytes = (int)count * entryBytes;
-        if (!_submittedCommands.IsEmpty && _host.HasGpuWrittenCommandData(tableAddress, (ulong)bytes))
+        if (_host.HasGpuWrittenCommandData(tableAddress, (ulong)bytes))
         {
             return false;
         }

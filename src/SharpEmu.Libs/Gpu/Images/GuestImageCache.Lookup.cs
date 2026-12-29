@@ -30,6 +30,7 @@ public sealed partial class GuestImageCache
     private readonly record struct LookupEvent(ulong Generation, ulong Begin, ulong End);
 
     private readonly LookupEvent[] _lookupEvents = new LookupEvent[LookupEventSlots];
+    private readonly LookupEventBlocks _lookupEventBlocks = new();
     private int _lookupEventCursor;
     private static readonly ThreadCounter _totalLookupRevalidations = new();
 
@@ -52,8 +53,6 @@ public sealed partial class GuestImageCache
         FormattableString.Invariant($"generation_bumps={_totalGenerationBumps.Take()} revalidated={_totalLookupRevalidations.Take()} ") +
         FormattableString.Invariant($"binding_hits={_totalBindingHits.Take()} binding_misses={_totalBindingMisses.Take()}");
 
-    private void InvalidateLookups() => InvalidateLookups(0, ulong.MaxValue);
-
     // Advance when registration or binding changes can invalidate a recorded image use.
     private long _stateEpoch;
     internal long StateEpoch => Volatile.Read(ref _stateEpoch);
@@ -64,6 +63,7 @@ public sealed partial class GuestImageCache
         BumpStateEpoch();
         _lookupGeneration++;
         _lookupEvents[_lookupEventCursor++ & (LookupEventSlots - 1)] = new LookupEvent(_lookupGeneration, begin, end);
+        _lookupEventBlocks.Note(begin, end, _lookupGeneration);
         _totalGenerationBumps.Increment();
     }
 
@@ -95,13 +95,13 @@ public sealed partial class GuestImageCache
     }
 
     // What a remembered lookup still does on reuse: the image counts as used now. False when the
-    // image is gone, or when the texture must first take what another image drew into its memory.
-    public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing)
+    // image is gone, or when the texture must first take what another image drew into its memory or a clear of its HTile.
+    public bool TryReuseAcquired(ResourceSlotIdentifier imageIdentifier, ulong backing, ulong textureMetadata = 0)
     {
         using var held = _lock.Hold();
         if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
             image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing ||
-            HasNewerImageContents(imageIdentifier, image))
+            HasNewerImageContents(imageIdentifier, image) || SampleClearsDepth(image, textureMetadata))
         {
             return false;
         }
@@ -236,9 +236,12 @@ public sealed partial class GuestImageCache
             return true;
         }
 
+        // A busy scene makes more images between two uses of a texture than the events hold.
         if (_lookupGeneration - generation > LookupEventSlots)
         {
-            return false;
+            if (_lookupEventBlocks.ChangedSince(begin, end, generation)) return false;
+            _totalLookupRevalidations.Increment();
+            return true;
         }
 
         for (var index = _lookupEventCursor - 1; index >= 0 && index > _lookupEventCursor - 1 - LookupEventSlots; index--)
@@ -369,5 +372,41 @@ public sealed partial class GuestImageCache
         var range = UnionRange(original.Description.Data, _slots[result].Description.Data);
         memo.Begin = range.Address;
         memo.End = range.End;
+    }
+}
+
+// The generation of the last lookup event over each 16 KiB of guest memory, by the GiB. No event is forgotten, but one beside a
+// range counts for it when both touch the same 16 KiB.
+internal sealed class LookupEventBlocks
+{
+    private const int BlockBits = 14;
+    private const int BucketBits = 30;
+    private const int BucketBlocks = 1 << (BucketBits - BlockBits);
+
+    private readonly ulong[]?[] _buckets = new ulong[]?[ImagePageOwnerTable.AddressSpaceSize >> BucketBits];
+
+    public void Note(ulong begin, ulong end, ulong generation)
+    {
+        while (TryTakeRun(ref begin, end, out var bucket, out var first, out var count))
+            (_buckets[bucket] ??= new ulong[BucketBlocks]).AsSpan(first, count).Fill(generation);
+    }
+
+    public bool ChangedSince(ulong begin, ulong end, ulong generation)
+    {
+        while (TryTakeRun(ref begin, end, out var bucket, out var first, out var count))
+            if (_buckets[bucket] is { } generations && generations.AsSpan(first, count).ContainsAnyExceptInRange(0UL, generation)) return true;
+        return end > ImagePageOwnerTable.AddressSpaceSize;
+    }
+
+    // The blocks of one bucket that the range starts with. The range goes on behind them.
+    private static bool TryTakeRun(ref ulong begin, ulong end, out int bucket, out int first, out int count)
+    {
+        end = Math.Min(end, ImagePageOwnerTable.AddressSpaceSize);
+        bucket = (int)(begin >> BucketBits);
+        first = (int)(begin >> BlockBits) & (BucketBlocks - 1);
+        var next = Math.Min(end, (begin | ((1UL << BucketBits) - 1)) + 1);
+        count = begin < end ? (int)((next - 1 >> BlockBits) - (begin >> BlockBits)) + 1 : 0;
+        begin = next;
+        return count != 0;
     }
 }

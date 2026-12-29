@@ -17,14 +17,18 @@ public sealed class CpuDirtySummary
 
     public long Epoch => Volatile.Read(ref _epoch);
 
+    // The block's own epoch reads as unknown (-1) meanwhile: who saw the new epoch must not find the block's old one.
     public long NoteDirtied(ulong block)
     {
+        Volatile.Write(ref _blockEpochs[block], -1);
         var epoch = Interlocked.Increment(ref _epoch);
         Volatile.Write(ref _blockEpochs[block], epoch);
         return epoch;
     }
 
     public long BlockEpoch(ulong block) => Volatile.Read(ref _blockEpochs[block]) + 1;
+
+    public bool DirtiedSince(ulong block, long epoch) => Volatile.Read(ref _blockEpochs[block]) is var noted && (noted <= 0 || noted > epoch);
 
     public void Set(ulong block, bool dirty)
     {

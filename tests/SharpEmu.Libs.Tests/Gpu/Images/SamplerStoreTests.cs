@@ -26,12 +26,15 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(5u, words.DepthCompareFunction);
         Assert.True(words.ForceUnnormalizedCoordinates);
         Assert.Equal((0x123u, 0xABCu), (words.MinLod, words.MaxLod));
-        Assert.Equal((0x1FFFu, 3u, 2u, 1u), (words.LodBias, words.MagnifyFilter, words.MinifyFilter, words.MipFilter));
+        Assert.Equal((0x1FFF / 256f, 3u, 2u, 1u), (words.LodBias, words.MagnifyFilter, words.MinifyFilter, words.MipFilter));
         Assert.Equal((7u, 2u), (words.BorderColorIndex, words.BorderColorType));
         Assert.Equal((0u, false, false), (words.FilterMode, words.ForceDegamma, words.SkipDegamma));
 
         var flags = Words((1u << 20) | (2u << 29) | (1u << 31));
         Assert.Equal((2u, true, true), (flags.FilterMode, flags.ForceDegamma, flags.SkipDegamma));
+
+        var clamped = SamplerStore.DescribeSampler(Words(0, (0x100u << 12) | 0x280, 2u << 26), false, false);
+        Assert.Equal((2.5f, 2.5f), (clamped.MinLod, clamped.MaxLod));
     }
 
     // FORCE_DEGAMMA (word 0 bit 20) and SKIP_DEGAMMA (bit 31) are reported by name; other bits of the word ask for neither.
@@ -65,6 +68,8 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
     [InlineData(1u, 0x1FFFu, 31.99609375f)]
     [InlineData(1u, 0x2000u, -32f)]
     [InlineData(2u, 0x3FFFu, -0.00390625f)]
+    [InlineData(2u, 0x28u << 14, -1.5f)]
+    [InlineData(2u, (0x1Fu << 14) | 0x3F00u, 0.9375f)]
     public void AnisotropicSamplerPreservesMipSelectionAndSignedBias(uint mip, uint bias, float expected)
     {
         var words = Words(3u << 9, 0xABC123, (mip << 26) | (3u << 22) | (3u << 20) | bias);
@@ -74,6 +79,17 @@ public sealed class SamplerStoreTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(mip == 0 ? 0f : 0x123 / 256f, info.MinLod);
         Assert.Equal(mip == 0 ? 0f : 0xABC / 256f, info.MaxLod);
         Assert.Equal(expected, info.MipLodBias);
+    }
+
+    // The two biases of a sampler add up to more than some devices take.
+    [Fact]
+    public void GetSampler_KeepsTheBiasInsideTheLimitOfTheDevice()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var store = new SamplerStore(_vulkan.DeviceInfo);
+        const uint both = (0x1Fu << 14) | 0x1FFFu;
+        Assert.NotEqual(0UL, store.GetSampler(Words(0, 0xFFF << 12, (1u << 26) | (1u << 22) | (1u << 20) | both), false).Handle);
+        _vulkan.AssertNoValidationMessages();
     }
 
     [Fact]

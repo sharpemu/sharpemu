@@ -73,7 +73,7 @@ public sealed partial class GuestImageCache
         }
 
         var previous = image.Description.Metadata;
-        var described = previous.Equals(description.Metadata);
+        var described = previous.SameAs(description.Metadata);
         image.Description.Metadata = description.Metadata;
         // The request decides: a one-level view of an image that a texture grew into a mip chain still takes its fast clear on that level.
         if (description.Metadata.Range.Size == 0 || description.Resources.Levels != 1)
@@ -84,10 +84,10 @@ public sealed partial class GuestImageCache
         var removed = _surfaceMetadata.Remove(address, out var registration);
         if (!described || removed || !RedescribedDccKeepsJoins)
         {
-            NoteMetadataChange(address, clearOnly: RedescribedDccKeepsJoins && described && !removed, redescribed: RedescribesDcc(in previous, address, registration));
+            NoteMetadataChange(address, redescribed: RedescribesDcc(in previous, address, registration));
         }
 
-        RefreshHtileRanges(address);
+        if (removed) RefreshHtileRanges(address);
         return true;
     }
 
@@ -399,6 +399,7 @@ public sealed partial class GuestImageCache
         {
             _maskedHtileDepthClears.Remove(address);
             previous.MaskedDepthClear = false;
+            EndSampledHtileClears(address, previous);
         }
         previous.ClearMask = 0;
         previous.FillSize = 0;
@@ -424,6 +425,7 @@ public sealed partial class GuestImageCache
             if (metadataAddress >= address || address - metadataAddress < metadataSize)
             {
                 RecordMetadataEvent("invalidate-cpu-write", metadataAddress);
+                EndSampledHtileClears(metadataAddress, metadata);
                 metadata.ClearMask = 0;
                 metadata.FillSize = 0;
                 metadata.Invalidated = true;
@@ -550,6 +552,7 @@ public sealed partial class GuestImageCache
         if (_lock.IsWriteHeldByCurrentThread)
         {
             ForgetMaskedHtileDepthClears(address, size);
+            EndSampledHtileClears(address, size);
             NoteDccKeyFill(address, size);
             AppendMetadataEvent(address, size, clearOnly: false);
             return;
@@ -557,6 +560,7 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Hold();
         ForgetMaskedHtileDepthClears(address, size);
+        EndSampledHtileClears(address, size);
         NoteDccKeyFill(address, size);
         AppendMetadataEvent(address, size, clearOnly: false);
     }
@@ -829,17 +833,74 @@ public sealed partial class GuestImageCache
 
     public bool IsMetadataCleared(ulong address, uint slice) => IsMetadataCleared(address, slice, out _);
 
+    // The stencil memory and depth fields of an HTile word: 0 reads as the clear value. So does a depth field of 13, an expanded tile
+    // that holds the clear value. 15 is an expanded tile, which shows the depth in memory, and the others are the plane counts of a
+    // compressed one.
+    private const uint HtileStencilField = 0x300;
+    private const uint HtileDepthField = 0xF;
+
+    private static bool HtileReadsAsClear(uint word) => (word & HtileDepthField) is 0 or 13;
+
+    private static uint SliceBits(uint first, uint count) =>
+        first >= 32 ? 0 : (uint)(((1UL << (int)Math.Min(count, 32)) - 1) << (int)first);
+
+    // The planes of any of these slices, and of each, that an HTile clear is pending on. The halves are kept apart: a bind that leaves
+    // stencil alone loads the depth clear only.
+    internal ImageAspectFlags PendingHtileClears(ulong address, uint firstSlice, uint count, Span<ImageAspectFlags> slices = default)
+    {
+        using var held = _lock.Read();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false }) return 0;
+        ImageAspectFlags all = 0;
+        for (uint index = 0; index < count; index++)
+        {
+            var pending = found.IsSliceClear(firstSlice + index) ? ImageAspectFlags.DepthBit : 0;
+            if ((found.StencilClearMask & SliceBits(firstSlice + index, 1)) != 0) pending |= ImageAspectFlags.StencilBit;
+            if (!slices.IsEmpty) slices[(int)index] = pending;
+            all |= pending;
+        }
+
+        return all;
+    }
+
+    // Ends the pending stencil clear of the slices a pass renders; true when the first of them had one.
+    internal bool ConsumeStencilClear(ulong address, uint firstSlice, uint count)
+    {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("stencil clear");
+        }
+
+        using var held = _lock.Hold();
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false } ||
+            (found.StencilClearMask & SliceBits(firstSlice, count)) == 0)
+        {
+            return false;
+        }
+
+        NoteMetadataChange(address, clearOnly: true);
+        var pending = (found.StencilClearMask & SliceBits(firstSlice, 1)) != 0;
+        found.StencilClearMask &= ~SliceBits(firstSlice, count);
+        return pending;
+    }
+
     // The native compute dispatch updates HTILE bytes. Keep the corresponding depth clear until the
     // attachment consumes it, including dispatches that run before the first depth-target bind.
-    private readonly Dictionary<ulong, (ulong Size, float Depth)> _maskedHtileDepthClears = new();
+    private readonly Dictionary<ulong, (ulong Size, float Depth, bool Stencil)> _maskedHtileDepthClears = new();
 
-    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+    internal void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil = false)
     {
         using var held = _lock.Hold();
+        _surfaceMetadata.TryGetValue(address, out var metadata);
+        // A clear of the depth alone keeps the stencil bits of the words, so a stencil clear that no bind has used stays pending.
+        if (_maskedHtileDepthClears.TryGetValue(address, out var earlier) && earlier.Size == size)
+        {
+            stencil |= metadata is { MaskedDepthClear: true } ? (metadata.StencilClearMask & 1) != 0 : earlier.Stencil;
+        }
+
         ForgetMaskedHtileDepthClears(address, size);
         IncludeMetadataWriteRange(address, size);
-        _maskedHtileDepthClears[address] = (size, depth);
-        if (_surfaceMetadata.TryGetValue(address, out var metadata) && metadata.Kind == SurfaceMetadataKind.HTile)
+        _maskedHtileDepthClears[address] = (size, depth, stencil);
+        if (metadata is { Kind: SurfaceMetadataKind.HTile })
         {
             ApplyMaskedHtileDepthClear(address, metadata);
         }
@@ -861,6 +922,7 @@ public sealed partial class GuestImageCache
             metadata.Invalidated = false;
             metadata.MaskedDepthClear = true;
             metadata.SetSliceClear(0, true);
+            if (clear.Stencil) metadata.StencilClearMask |= 1;
             NoteHtileRegistered(address, metadata);
             NoteMetadataChange(address);
         }
@@ -881,9 +943,29 @@ public sealed partial class GuestImageCache
             {
                 metadata.MaskedDepthClear = false;
                 metadata.SetSliceClear(0, false);
+                metadata.StencilClearMask &= ~1u;
                 NoteMetadataChange(start);
             }
         }
+    }
+
+    // These bytes replace HTile words, so a texture read of their layers no longer finds the clear of an earlier fill (CachedImage.HtileClear).
+    private void EndSampledHtileClears(ulong address, ulong size)
+    {
+        for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count && _surfaceMetadata.GetKeyAtIndex(index) < address + size; index++)
+        {
+            var start = _surfaceMetadata.GetKeyAtIndex(index);
+            var found = _surfaceMetadata.GetValueAtIndex(index);
+            if (found.StaleSliceSize == 0) continue;
+            var first = address <= start ? 0 : (address - start) / found.StaleSliceSize;
+            var last = (address + size - 1 - start) / found.StaleSliceSize;
+            EndSampledHtileClears(start, found, SliceBits((uint)Math.Min(first, 32), (uint)Math.Min(last - first + 1, 32)));
+        }
+    }
+
+    private void EndSampledHtileClears(ulong address, SurfaceMetadata metadata, uint layers = uint.MaxValue)
+    {
+        if (_slots.TryGet(metadata.StaleImage) is { } image && image.HtileClear.Htile == address) image.HtileClear.Layers &= ~layers;
     }
 
     public SurfaceMetadataKind? PeekSurfaceMetadataKind(ulong address)
@@ -896,19 +978,16 @@ public sealed partial class GuestImageCache
     // filled on the host, which keeps them CPU-readable instead of GPU-written.
     public bool OverlapsDccMetadata(ulong address, ulong size)
     {
+        if (!MayOverlapMetadata(address, size)) return false;
         using var held = _lock.Read();
+        // Most fills start where their keys do.
+        if (_surfaceMetadata.TryGetValue(address, out var filled) && KeyBytes(filled) != 0) return true;
         var end = address + size;
         for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
         {
             var start = _surfaceMetadata.GetKeyAtIndex(index);
             if (start >= end) break;
-            var metadata = _surfaceMetadata.GetValueAtIndex(index);
-            var extent = metadata.Kind switch
-            {
-                SurfaceMetadataKind.Dcc => metadata.Size,
-                SurfaceMetadataKind.PendingDcc => metadata.FillSize,
-                _ => metadata.NativeColorClear ? metadata.Size : 0UL,
-            };
+            var extent = KeyBytes(_surfaceMetadata.GetValueAtIndex(index));
             if (extent != 0 && address < start + extent && start < address + size)
             {
                 return true;
@@ -916,10 +995,17 @@ public sealed partial class GuestImageCache
         }
 
         return false;
+
+        static ulong KeyBytes(SurfaceMetadata metadata) => metadata.Kind switch
+        {
+            SurfaceMetadataKind.Dcc => metadata.Size,
+            SurfaceMetadataKind.PendingDcc => metadata.FillSize,
+            _ => metadata.NativeColorClear ? metadata.Size : 0UL,
+        };
     }
 
-    // A broad clear applies to CMask, FMask and HTile; DCC needs a validated fill value.
-    public bool ClearMetadata(ulong address)
+    // DCC needs a validated fill. HTile depth and stencil fields clear independently on the layers the fill covers.
+    public bool ClearMetadata(ulong address, uint? word = null, ulong size = 0)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -927,18 +1013,83 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Hold();
-        if (_surfaceMetadata.ContainsKey(address)) RecordMetadataEvent("clear-request", address);
-        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.NativeColorClear ||
-            found.Kind is SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc)
+        var firstSlice = 0u;
+        // A compute fill may have recorded a speculative DCC key at the slice address.
+        // Only a live surface at that address takes precedence over the containing HTile.
+        if (!_surfaceMetadata.TryGetValue(address, out var found) || found.Invalidated || found.Kind == SurfaceMetadataKind.PendingDcc)
         {
+            if (word is not { } inside || size == 0 || !MayOverlapMetadata(address, size))
+                return false;
+            if (FindHtileSliceFill(address, size) is not { } fill)
+            {
+                if (!HtileReadsAsClear(inside)) EndSampledHtileClears(address, size);
+                return false;
+            }
+
+            (address, found, firstSlice) = fill;
+        }
+        RecordMetadataEvent("clear-request", address);
+        if (found.NativeColorClear || found.Kind == SurfaceMetadataKind.Dcc)
             return false;
+
+        var clear = found.Kind != SurfaceMetadataKind.HTile || word is null || HtileReadsAsClear(word.Value);
+        var slices = found.StaleSliceSize != 0 ? size / found.StaleSliceSize : size >= found.RangeSize ? found.SliceCount : 0;
+        var covered = SliceBits(firstSlice, (uint)Math.Min(slices, 32));
+        // A clear shorter than a slice of the last bind belongs to a smaller surface and covers all of it.
+        if (!clear || firstSlice != 0 || (found.Kind == SurfaceMetadataKind.HTile && slices != 0 && slices < found.SliceCount))
+        {
+            if (slices == 0) return false;
+            var end = firstSlice + (uint)Math.Min(slices, found.SliceCount - firstSlice);
+            for (var slice = firstSlice; slice < end; slice++)
+                found.SetSliceClear(slice, clear);
+            found.ClearStale(covered);
+            found.StencilClearMask = (word & HtileStencilField) == 0 ? found.StencilClearMask | covered : found.StencilClearMask & ~covered;
+        }
+        else
+        {
+            found.ClearMask = uint.MaxValue;
+            if ((word & HtileStencilField) == 0) found.StencilClearMask = uint.MaxValue;
+        }
+
+        // A layer can render through its own address. Keep the remaining clears on the image for texture reads.
+        if (covered != 0 && found.Kind == SurfaceMetadataKind.HTile && _slots.TryGet(found.StaleImage) is { } image)
+        {
+            ref var pending = ref image.HtileClear;
+            if (!clear && pending.Htile == address) pending.Layers &= ~covered;
+            if (clear && word is not null && found is { StartsImage: true, StaleSliceSize: not 0 } &&
+                image.Description.Resources.Layers is > 1 and <= 32 and var layers)
+            {
+                var kept = pending.Htile == address && pending.Sequence == image.ContentSequence ? pending.Layers : 0;
+                pending = (address, (kept | covered) & SliceBits(0, layers), image.ContentSequence);
+            }
         }
 
         _maskedHtileDepthClears.Remove(address);
         found.MaskedDepthClear = false;
-        found.ClearMask = uint.MaxValue;
         NoteMetadataChange(address, clearOnly: true);
-        return true;
+        return clear;
+    }
+
+    // The guest can fill a complete layer through its own address while the depth target binds the array's HTile base.
+    private (ulong Address, SurfaceMetadata Metadata, uint FirstSlice)? FindHtileSliceFill(ulong address, ulong size)
+    {
+        for (var index = FirstPossibleMetadataOverlap(address); index < _surfaceMetadata.Count; index++)
+        {
+            var start = _surfaceMetadata.GetKeyAtIndex(index);
+            if (start >= address) break;
+            var metadata = _surfaceMetadata.GetValueAtIndex(index);
+            if (metadata is not { Kind: SurfaceMetadataKind.HTile, Invalidated: false, StartsImage: true, StaleSliceSize: > 0 and var sliceSize })
+                continue;
+
+            var offset = address - start;
+            var first = offset / sliceSize;
+            if (offset < metadata.RangeSize && size <= metadata.RangeSize - offset &&
+                first < metadata.SliceCount && offset % sliceSize == 0 && size % sliceSize == 0 &&
+                size / sliceSize <= metadata.SliceCount - first)
+                return (start, metadata, (uint)first);
+        }
+
+        return null;
     }
 
     // A dispatch zeroed the ZMask of every dword of these bytes in place (AGC's masked fill; Ghost of Yotei clears the HTile
@@ -1149,18 +1300,19 @@ public sealed partial class GuestImageCache
 
     // A depth surface the guest cleared through its HTile and then samples before binding it again: the texture unit reads
     // the cleared value through the HTile, so the clear the next depth-target bind would load is made before the sample.
-    // One layer and one level only: a layered surface's clear bits are not exact per slice. A pending masked clear loads its
-    // own value; any other clear the value of the last bind.
-    private bool SampleClearsDepth(CachedImage image)
+    // One level only. Of a layered surface, the layers no pass has rendered since the fill (CachedImage.HtileClear), for a texture
+    // read through that HTile: one read without it sees the memory, which the fill left alone. The next bind still loads their
+    // clear. A pending masked clear loads its own value; any other clear the value of the last bind.
+    private bool SampleClearsDepth(CachedImage image, ulong textureMetadata = 0, uint layers = uint.MaxValue)
     {
         ref readonly var description = ref image.Description;
-        return description.IsDepth && description.Resources.Levels == 1 && description.Resources.Layers == 1 &&
-               image.MetadataRegistration is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } metadata &&
-               (metadata.HasDepthClearValue || metadata.MaskedDepthClear) && metadata.IsSliceClear(0) &&
-               _surfaceMetadata.TryGetValue(description.Metadata.Range.Address, out var registered) && ReferenceEquals(registered, metadata);
+        return image.MayClearDepthBeforeSample && description.Resources.Levels == 1 &&
+               (description.Resources.Layers == 1 || (image.HtileClear.Htile == textureMetadata && (image.HtileClear.Layers & layers) != 0)) &&
+               _surfaceMetadata.TryGetValue(description.Metadata.Range.Address, out var registered) &&
+               ReferenceEquals(registered, image.MetadataRegistration);
     }
 
-    private unsafe void ClearDepthBeforeSample(CachedImage image)
+    private unsafe void ClearDepthBeforeSample(CachedImage image, uint layers = uint.MaxValue)
     {
         var command = _scheduler.Current;
         if (command.IsInvalid)
@@ -1173,15 +1325,28 @@ public sealed partial class GuestImageCache
         command.EndRendering();
         var native = new CommandBuffer(command.Handle);
         image.Transition(AccessFlags.TransferWriteBit, null, native);
-        var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, 1);
         var clear = new ClearDepthStencilValue(
             metadata.MaskedDepthClear && _maskedHtileDepthClears.TryGetValue(address, out var masked) ? masked.Depth : metadata.DepthClearValue, 0);
+        var layered = image.Description.Resources.Layers != 1;
+        layers = layered ? layers & image.HtileClear.Layers : 1;
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
-            _device.Vk.CmdClearDepthStencilImage(native, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            for (var left = layers; left != 0; left &= left - 1)
+            {
+                var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, (uint)System.Numerics.BitOperations.TrailingZeroCount(left), 1);
+                _device.Vk.CmdClearDepthStencilImage(native, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            }
         }
 
         TakeGpuOwnership(image);
+        if (layered)
+        {
+            // The clears of the layers this read does not see stay pending.
+            image.HtileClear.Layers &= ~layers;
+            image.HtileClear.Sequence = image.ContentSequence;
+            return;
+        }
+
         NoteMetadataChange(address, clearOnly: true);
         metadata.SetSliceClear(0, false);
         if (metadata.MaskedDepthClear)

@@ -293,10 +293,9 @@ public sealed class BindlessHeapTests
         Assert.Equal((ImageNumericClass.Float, ImageDimension.Dim2D, false), (image.NumericClass, image.Dimension, image.Cube));
     }
 
-    // Materialized the way the program cache chooses its path, a heap program still reports its heap: the fast path
-    // assembles no heap descriptors, and with an empty heap the shader's records read nothing.
+    // A heap program takes the fast path, and its snapshot is stale once the heap has moved.
     [Fact]
-    public void AHeapProgramKeepsItsHeapOnThePathTheCacheChooses()
+    public void AHeapProgramMaterializesFastUntilItsHeapMoves()
     {
         var plan = Extract(ResourceTrackerTests.LaneIndexedImageProgram(), stage: ShaderStage.Compute, bindlessHeap: true);
         var userData = new uint[64];
@@ -306,17 +305,17 @@ public sealed class BindlessHeapTests
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
 
-        var materialized = ResourceMaterializer.CanMaterializeFast(plan)
-            ? ResourceMaterializer.MaterializeFast(plan, Inputs(userData), ref snapshot, ref specialization, out _)
-            : ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization);
-
-        Assert.True(materialized);
+        Assert.True(ResourceMaterializer.CanMaterializeFast(plan));
+        Assert.True(ResourceMaterializer.MaterializeFast(plan, Inputs(userData), ref snapshot, ref specialization, out _));
         Assert.Equal([new BindlessHeapDescriptor(false, 0x0001_0000, 4096, 32)], snapshot.Heaps.Select(static heap => heap with { Demand = 0 }));
+        Assert.True(ResourceMaterializer.RevalidateFast(snapshot));
+        userData[0] += 0x1000;
+        Assert.False(ResourceMaterializer.RevalidateFast(snapshot));
     }
 
     // A 3D read of a heap record also has the record's 2D-array element: a record that holds a 2D texture has a null 3D
-    // element, and the hardware takes the third coordinate as the layer. The null test queries the 3D element's size, not
-    // its level count: NVIDIA's compiler crashes in vkCreateComputePipelines on a level query of a 3D heap image.
+    // element, and the hardware takes the third coordinate as the layer. The null test queries no levels: NVIDIA's compiler
+    // crashes in vkCreateComputePipelines on a level query of a 3D heap image.
     [Fact]
     public void AHeapVolumeReadFallsBackToTheRecordsLayers()
     {
@@ -325,9 +324,31 @@ public sealed class BindlessHeapTests
         Assert.Equal([0u, 0u, BindlessHeap.FeedbackBinding], module.SetOneBindings);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeSlot), module.Constants);
         Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.VolumeLayerSlot), module.Constants);
-        Assert.Contains(SpirvOp.ImageQuerySizeLod, module.Opcodes);
         Assert.DoesNotContain(SpirvOp.ImageQueryLevels, module.Opcodes);
-        Assert.Contains((uint)SpirvCapability.ImageQuery, module.Capabilities);
+    }
+
+    // A cube read of a record that holds a flat texture, which has no cube view, takes the record's layers.
+    [Theory]
+    [InlineData("ImageSample")]
+    [InlineData("ImageSampleC")]
+    public void AHeapCubeReadFallsBackToTheRecordsLayers(string opcode)
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram(dimension: 3, opcode: opcode);
+        var plan = Extract(program, bindlessHeap: true);
+        var userData = new uint[64];
+        (userData[0], userData[1], userData[2]) = (0x0001_0000, 32u << 16, 4096);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData), ref snapshot, ref specialization));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64), false,
+            ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var module = Compile(new ShaderCompileRequest(plan, resources, layout));
+
+        var compare = opcode == "ImageSampleC";
+        var cube = Array.FindIndex(BindlessHeap.ImageClasses, heapClass => heapClass.Cube && heapClass.Compare == compare);
+        Assert.Contains(BindlessHeap.DescriptorRow(cube), module.Constants);
+        Assert.Contains(BindlessHeap.DescriptorRow(BindlessHeap.LayerSlot(compare)), module.Constants);
     }
 
     // A size query reports the T#'s own size whatever dimension the instruction names, and compilers commonly encode it 1D.

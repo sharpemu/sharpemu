@@ -42,6 +42,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly Dictionary<ShaderProgramInfo, bool> _tableReplayablePrograms = new(ReferenceEqualityComparer.Instance);
     private bool _replayValid;
     private long _replaySequence;
+    // The place of the draw in its batch, which is one item of the stream.
+    private int _batchDraw;
+    private int _replayBatchDraw;
     private ShaderStageResources _replayVertex;
     private ShaderStageResources _replayPixel;
     private VertexInputBuffer[] _replayVertexBuffers = [];
@@ -178,6 +181,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         return state.Depth.HasTarget == kept.FoundDepthTarget && (!state.Depth.HasTarget || SameDepthAttachment(in state.Depth.Target, in kept.RequestedDepth));
     }
 
+    internal static bool SameColor(in ColorTargetState current, in ColorTargetState kept) => current.Slot == kept.Slot && SameColorTarget(in current.Resolution, in kept.Resolution);
+
     private static bool SameColorTarget(in ColorTargetResolution current, in ColorTargetResolution kept) =>
         current.BaseAddress == kept.BaseAddress && current.BackingSize == kept.BackingSize &&
         current.Extent.Width == kept.Extent.Width && current.Extent.Height == kept.Extent.Height &&
@@ -270,7 +275,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         if (state.Depth.HasTarget)
         {
             state.Depth.View = kept.DepthView;
-            state.Depth.MetadataClear = false;
+            state.Depth.MetadataClear = state.Depth.StencilMetadataClear = false;
             _host.KeepDepthAttachment(in state.Depth);
         }
 
@@ -371,7 +376,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
 
             ref var depth = ref state.Rendering.DepthStencilAttachment;
-            depth = depth with { DepthClear = state.Depth.Target.State.DepthClearEnabled };
+            depth = depth with { DepthClear = state.Depth.Target.State.DepthClearEnabled, StencilClear = state.Depth.Target.State.StencilClearEnabled };
         }
 
         _host.BeginRendering(in state.Rendering);
@@ -416,6 +421,13 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 _pool.Return(record);
             }
         }
+    }
+
+    internal void RecordBatchDraw(ResolvedDraw record, int index)
+    {
+        _batchDraw = index;
+        try { RecordDraw(record); }
+        finally { _batchDraw = 0; }
     }
 
     private void RecordDraw(ResolvedDraw record)
@@ -754,12 +766,12 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             vertexInput.Stage = meshStage;
         }
 
-        // The kept programs serve other draws: this draw's object id goes on a copy of the stage.
-        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true })
+        // The kept programs serve other draws: this draw's object id and quad coverage go on a copy of the stage.
+        if (state.PixelActive && pixelInput.Stage.Program?.Bindings is { UsesObjectId: true } or { UsesQuadCoverage: true })
         {
-            var objectStage = pixelInput.Stage with { ObjectId = record.ObjectId };
+            var drawStage = pixelInput.Stage with { ObjectId = record.ObjectId, QuadCoverage = record.QuadCoverage };
             pixelInput = pixelInput.WithoutStage();
-            pixelInput.Stage = objectStage;
+            pixelInput.Stage = drawStage;
         }
 
         IPreparedBindings vertexBindings;
@@ -964,7 +976,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x400);
         }
 
-        if (record.WritesMemory)
+        if (record.WritesGuestMemory)
         {
             _host.PrepareMemoryWritingDraw();
         }
@@ -1034,7 +1046,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x600);
         }
 
-        if (record.WriteStages != PipelineStageFlags.None)
+        // The next flush or wait of the guest orders what a draw stores, unless the guest orders the pixels of its draws without one.
+        if (record.WriteStages != PipelineStageFlags.None && (record.Context.ShaderInterface.DepthShaderControl.OrdersPixels ||
+            vertexInput.Stage.Program?.Frontend is not null || (state.PixelActive && pixelInput.Stage.Program?.Frontend is not null)))
         {
             if (MeshDrawTrace.Active) MeshDrawTrace.Write("write-barrier", $"sourceStages={record.WriteStages}");
             _inPlace.Valid = false;
@@ -1117,6 +1131,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : program.CallRecordCallees.Count != 0 || layout.CallTargetCount != 0 || layout.CallArgumentCount != 0 ? "calls"
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
+            : layout.UsesQuadCoverage ? "quad_coverage"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"
@@ -1270,7 +1285,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         _replayVertexBuffers = vertexInput.Buffers;
         _replayVertexAttributes = vertexInput.Attributes;
         _replayPixelActive = state.PixelActive;
-        _replaySequence = sequence;
+        (_replaySequence, _replayBatchDraw) = (sequence, _batchDraw);
         _replayCanShareRun = canShareRun;
         _replayValid = true;
         _host.SealDrawReplay();
@@ -1293,7 +1308,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         var sequence = _host.CurrentItemSequence;
-        if (sequence == 0 || sequence != _replaySequence + 1)
+        if (sequence == 0 || (_batchDraw == 0 ? sequence != _replaySequence + 1 : sequence != _replaySequence || _batchDraw != _replayBatchDraw + 1))
         {
             return ReplayMiss(0);
         }
@@ -1420,7 +1435,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x700);
         }
 
-        _replaySequence = sequence;
+        (_replaySequence, _replayBatchDraw) = (sequence, _batchDraw);
         _host.SealDrawReplay();
         _drawReplays.Increment();
         return true;
@@ -1471,18 +1486,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             geometry.SharedVertexCapacity, geometry.SharedPrimitiveCapacity), out groups);
     }
 
+    internal static bool TryCountMeshGroups(MeshDrawConfiguration mesh, uint meshVertexCount, uint instanceCount, uint sharedGroupCount,
+        out uint groupCount, out uint instanceGroupCount)
+    {
+        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
+        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, instanceCount);
+        instanceGroupCount = (uint)(((ulong)instanceCount + instancesPerGroup - 1) / instancesPerGroup);
+        groupCount = sharedGroupCount != 0 ? sharedGroupCount
+            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
+        return groupCount <= mesh.Execution.MaxGroupCountX && instanceGroupCount <= mesh.Execution.MaxGroupCountY &&
+            (ulong)groupCount * instanceGroupCount <= mesh.Execution.MaxGroupTotalCount;
+    }
+
     private void DrawMeshTasks(ResolvedDraw record, MeshDrawConfiguration mesh, uint meshVertexCount, uint sharedGroupCount)
     {
         ref readonly var draw = ref record.Draw;
         ref readonly var emission = ref record.Emission;
-        var primitiveCount = MeshInstancePacking.PrimitiveCount(mesh.Geometry, meshVertexCount);
-        var instancesPerGroup = MeshInstancePacking.InstancesPerGroup(mesh.Geometry, meshVertexCount, draw.InstanceCount);
-        var instanceGroupCount = (uint)(((ulong)draw.InstanceCount + instancesPerGroup - 1) / instancesPerGroup);
-        var groupCount = sharedGroupCount != 0 ? sharedGroupCount
-            : (uint)(((ulong)primitiveCount + mesh.Geometry.InputPrimitiveCountPerWorkgroup - 1) / mesh.Geometry.InputPrimitiveCountPerWorkgroup);
-        var totalGroupCount = (ulong)groupCount * instanceGroupCount;
-        if (groupCount > mesh.Execution.MaxGroupCountX || instanceGroupCount > mesh.Execution.MaxGroupCountY ||
-            totalGroupCount > mesh.Execution.MaxGroupTotalCount)
+        if (!TryCountMeshGroups(mesh, meshVertexCount, draw.InstanceCount, sharedGroupCount, out var groupCount, out var instanceGroupCount))
         {
             // Left out, as the GPU preparation leaves out an indirect draw over the limits.
             var left = Interlocked.Increment(ref _meshDrawsOverLimits);
@@ -1490,7 +1510,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             {
                 Console.Error.WriteLine($"[GPU][WARN] A mesh draw over the device group limits was left out ({left} so far): " +
                     $"groups={groupCount}/{mesh.Execution.MaxGroupCountX} instances={draw.InstanceCount} instance_groups={instanceGroupCount}/{mesh.Execution.MaxGroupCountY} " +
-                    $"total={totalGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
+                    $"total={(ulong)groupCount * instanceGroupCount}/{mesh.Execution.MaxGroupTotalCount} vertices={draw.Count} " +
                     $"hash=0x{(record.State.Programs.VertexInput.Stage.Program?.Hash ?? 0ul):X16}.");
             }
 
@@ -1728,9 +1748,20 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         {
             ref var depth = ref state.Depth;
             var target = depth.Target.Target;
+            // The pass renders the layers all its targets have, so its depth view has no others: a driver can clear every layer of the
+            // view (AMD's does), and the depth and the pending clear of a layer the color targets lack stay as they are.
+            if (rendering.Layers < target.Request.View.LayerCount)
+            {
+                var request = target.Request;
+                request.View = request.View with { LayerCount = rendering.Layers };
+                target = target with { Request = request };
+                depth.Target = depth.Target with { Target = target };
+            }
+
             var acquired = _host.AcquireDepthAttachment(in depth);
             depth.View = acquired.View;
             depth.MetadataClear = acquired.MetadataClear;
+            depth.StencilMetadataClear = acquired.StencilMetadataClear;
             if (acquired.View.Handle == 0 || acquired.Samples != target.Samples)
             {
                 throw _host.Fatal($"The depth attachment does not match its target: imageSamples={acquired.Samples} targetSamples={target.Samples} view=0x{acquired.View.Handle:X}.");
@@ -1779,7 +1810,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 HasDepth: (aspects & ImageAspectFlags.DepthBit) != 0,
                 DepthClear: depth.LoadClear,
                 HasStencil: (aspects & ImageAspectFlags.StencilBit) != 0,
-                StencilClear: depth.Target.State.StencilClearEnabled);
+                StencilClear: depth.LoadStencilClear);
         }
 
         if (state.ColorCount == 0 && !state.Depth.HasTarget)

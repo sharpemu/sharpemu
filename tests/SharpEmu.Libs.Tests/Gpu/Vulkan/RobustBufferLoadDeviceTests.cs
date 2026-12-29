@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
@@ -82,18 +83,45 @@ public sealed class RobustBufferLoadDeviceTests(HeadlessVulkanFixture fixture) :
         Assert.Equal([Word(15), 0u, 0u, 0u, 0u], Enumerable.Range(0, 5).Select(index => Read(robust, 0, (uint)index)).ToArray());
     }
 
+    // sum[k + 1] = sum[k] + word[k] for 64 rounds, and the program checks the offset of each sum it loads. The words end at the view.
+    [Fact]
+    public void ALoopLoadsWhatItStoredTheRoundBefore()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, robustBufferAccess2: true)) return;
+        var program = Program(
+            MoveScalar(0, 16, 0),
+            BufferAccess(4, "BufferLoadDword", 4, vectorData: 3),
+            MoveVectorFromScalar(12, 1, 16),
+            BufferAccess(16, "BufferLoadDword", 8, vectorData: 2, offsetEnabled: true, vectorAddress: 1),
+            BufferAccess(24, "BufferLoadDword", 4, vectorData: 3, offsetEnabled: true, vectorAddress: 1),
+            Vopc(32, "VCmpGtU32", Operand(256), 1),
+            Vop2(36, "VCndmaskB32", 2, Operand(0), Gen5Operand.Vector(2)),
+            Vop2(40, "VAddU32", 2, Gen5Operand.Vector(2), Gen5Operand.Vector(3)),
+            BufferAccess(44, "BufferStoreDword", 8, offset: 4, vectorData: 2, offsetEnabled: true, vectorAddress: 1),
+            Sop2(52, "SAddU32", 16, Gen5Operand.Scalar(16), Operand(4)),
+            Sopc(56, "SCmpLtU32", Gen5Operand.Scalar(16), Operand(256)),
+            Branch(60, "SCbranchScc1", -13),
+            EndProgram(64));
+
+        var sums = Run(vulkan, program, robust: true, 1, new uint[256], wave: 64);
+
+        Assert.Equal(Enumerable.Range(0, 65).Select(round => Math.Min(round, 16)).Select(words => (uint)words * Word(0) + (uint)(words * (words - 1) / 2)),
+            MemoryMarshal.Cast<byte, uint>(sums)[..65].ToArray());
+    }
+
     private static uint Word(uint index) => 0xA000_0000 | index;
 
     private static uint Read(byte[] rows, uint lane, uint word) =>
         BinaryPrimitives.ReadUInt32LittleEndian(rows.AsSpan((int)(lane * RowBytes + word * sizeof(uint))));
 
     // The source buffer holds 64 dwords behind a 16-dword view; the result buffer has a row of 8 dwords per lane.
-    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, bool robust, uint lanes, uint[] registers)
+    private static byte[] Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, bool robust, uint lanes, uint[] registers, uint wave = 32)
     {
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout)
         {
-            LocalSizeX = lanes, ThreadCountX = lanes, WaveSize = 32, RobustBufferAccess2 = robust,
+            LocalSizeX = lanes, ThreadCountX = lanes, WaveSize = wave, HostComputeSubgroup32 = wave == 64, RobustBufferAccess2 = robust,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);

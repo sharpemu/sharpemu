@@ -551,11 +551,14 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private IReadOnlyDictionary<uint, uint[]> MoveRelativeOffsets() =>
+            _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(AnalysisProgram, VectorWriteCoversRead);
+
         // The M0 values a relative move may see; in a body that serves several sites, those of every site's copy.
         private bool TryGetMoveRelativeOffsets(uint pc, out uint[] offsets)
         {
-            _moveRelativeOffsets ??= Ir.Gen5MoveRelativeOffsets.Analyze(AnalysisProgram, VectorWriteCoversRead);
-            if (!_moveRelativeOffsets.TryGetValue(pc, out var own))
+            var offsetsByPc = MoveRelativeOffsets();
+            if (!offsetsByPc.TryGetValue(pc, out var own))
             {
                 offsets = [];
                 return false;
@@ -567,7 +570,7 @@ public static partial class Gen5SpirvTranslator
                 var union = new SortedSet<uint>(own);
                 foreach (var sitePc in sitePcs)
                 {
-                    if (!_moveRelativeOffsets.TryGetValue(sitePc, out var other))
+                    if (!offsetsByPc.TryGetValue(sitePc, out var other))
                     {
                         offsets = [];
                         return false;
@@ -764,14 +767,13 @@ public static partial class Gen5SpirvTranslator
                 return true;
             }
 
-            const uint dontInline = 2;
             var functionType = _module.TypeFunction(_voidType);
             _emittingOutlinedBody = true;
             try
             {
                 foreach (var (first, (last, function)) in _outlinedBodies.OrderBy(static body => body.Key))
                 {
-                    _module.BeginFunction(_voidType, functionType, dontInline, function);
+                    _module.BeginFunction(_voidType, functionType, DontInline, function);
                     _module.AddLabel();
                     // The block lengths main keeps are values of main.
                     InitializeStorageBlockLengths();

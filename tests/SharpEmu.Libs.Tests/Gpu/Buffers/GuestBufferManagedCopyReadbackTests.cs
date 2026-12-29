@@ -67,7 +67,7 @@ public sealed class GuestBufferManagedCopyReadbackTests(HeadlessVulkanFixture fi
             harness.Scheduler.Finish();
             if (asynchronous)
                 harness.Cache.AsyncReadback = new VulkanAsyncReadback(
-                    _vulkan.DeviceInfo, harness.Scheduler, _vulkan.Queue, _vulkan.QueueFamily);
+                    _vulkan.DeviceInfo, harness.Scheduler, _vulkan.Queue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
             harness.Cache.EagerReadbacksEnabled = false;
         });
 

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -128,11 +129,7 @@ public sealed partial class GuestImageCache
         return string.Join(",", parts);
     }
 
-    public CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier)
-    {
-        using var held = _lock.Read();
-        return _slots.TryGet(imageIdentifier);
-    }
+    public CachedImage? PeekImage(ResourceSlotIdentifier imageIdentifier) => _slots.TryGet(imageIdentifier);
 
     public bool TryFindImageForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result) =>
         TryFindImageForSlice(ref request, exactFormat, out result, nativeClearFollows: false);
@@ -164,14 +161,9 @@ public sealed partial class GuestImageCache
         // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
-            {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    result = candidate;
-                    return true;
-                }
-            }
+            var planes = CollectImagesInRange(request.Description.Data.Address, 1);
+            result = SelectStencilPlane(planes, request);
+            if (result.IsValid) return true;
         }
 
         if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
@@ -185,7 +177,8 @@ public sealed partial class GuestImageCache
             var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
             foreach (var candidate in candidates)
             {
-                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat))
+                if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat) &&
+                    !HoldsAnotherTexture(request.Description, request.Role, _slots[candidate]))
                 {
                     result = candidate;
                 }
@@ -205,7 +198,7 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.Format, request.Role);
             }
 
-            if (resolved.Description.Resources < request.Description.Resources ||
+            if (LacksSubresources(resolved.Description, request.Description) ||
                 resolved.Description.FirstLevel > request.Description.FirstLevel ||
                 resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
                     request.Description.FirstLevel + request.Description.Resources.Levels)
@@ -295,7 +288,7 @@ public sealed partial class GuestImageCache
 
     // The serial overlap loop restricted to the outcomes that leave the cache unchanged; false names
     // the mutation the render thread has to perform instead.
-    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, List<ResourceSlotIdentifier> candidates, bool exactFormat,
+    private bool TryResolveOverlapsForSlice(in ImageDescription requested, ImageRole role, in ImageQueryResults candidates, bool exactFormat,
         out ResourceSlotIdentifier result, out int mip, out int layer, out SliceLookupFailure failure)
     {
         result = ResourceSlotIdentifier.Invalid;
@@ -383,7 +376,8 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            if (!requested.SameTiling(cachedInfo) || (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
+            if (!requested.SameTiling(cachedInfo) || HoldsAnotherTexture(requested, role, cached) ||
+                (requested.Resources == cachedInfo.Resources && !SameMipLayout(requested, cachedInfo)))
             {
                 if (safeToDelete)
                 {
@@ -460,9 +454,9 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    private List<ResourceSlotIdentifier> CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
+    private ImageQueryResults CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
     {
-        var result = new List<ResourceSlotIdentifier>();
+        var result = new ImageQueryResults();
         if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
         {
             return result;
@@ -609,16 +603,17 @@ public sealed partial class GuestImageCache
 
     public bool IsStaleForSlice(ResourceSlotIdentifier imageIdentifier)
     {
-        using var held = _lock.Read();
         var image = _slots.TryGet(imageIdentifier);
         return image is null || (!image.Registered && !ImageDescription.IsEmptyRange(image.Description.Data)) || image.Binding.NeedsRebind;
     }
 
-    public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing)
+    public bool CanReuseAcquiredForSlice(ResourceSlotIdentifier imageIdentifier, ulong backing, ulong textureMetadata = 0)
     {
+        if (_slots.TryGet(imageIdentifier) is not { Registered: true, Parked: false } image || image.DepthOwner.IsValid ||
+            image.Binding.NeedsRebind || image.IsCpuDirty || image.IsBufferModified || image.Backing.Handle.Handle != backing) return false;
+        if (!image.MayClearDepthBeforeSample) return true;
         using var held = _lock.Read();
-        return _slots.TryGet(imageIdentifier) is { Registered: true, Parked: false } image && !image.DepthOwner.IsValid &&
-               !image.Binding.NeedsRebind && !image.IsCpuDirty && !image.IsBufferModified && image.Backing.Handle.Handle == backing;
+        return !SampleClearsDepth(image, textureMetadata);
     }
 
     public bool TryRememberedForSlice(ResourceSlotIdentifier imageIdentifier, ref ulong generation, ulong begin, ulong end)
@@ -686,21 +681,9 @@ public sealed partial class GuestImageCache
         var metadata = request.Description.Metadata;
         if (metadata.NativeColorClear) return true; // The existing native join checks re-run settlement.
         if (recorded.NativeColorClear) return false;
-
-        if (metadata.Kind == MetadataKind.Dcc && metadata.Range.Size != 0 && request.Description.Resources.Levels == 1)
-        {
-            // Explicit lookup can unregister the surface or materialize keys with the original layer index.
-            // Only use the recorded view's probe when the backing did not rebase it and has one level.
-            var layers = request.Description.TransferLayers;
-            if (_surfaceMetadata.ContainsKey(metadata.Range.Address) || image.Description.Resources.Levels != 1 ||
-                request.Description.Data.Address != image.Description.Data.Address || layers == 0 ||
-                metadata.Range.Size % layers != 0 || ((metadata.Range.Address | metadata.Range.Size / layers) & 0xfff) != 0)
-                return false;
-        }
-        // Explicit lookup proved there is no registration to consume. Its bytes are checked below.
-        // Other uses keep the conservative tracked-clear check, including a missing registration.
-        else if (recorded.Kind == MetadataKind.Dcc && AnyCoveredSliceClear(recorded.Range.Address, request.View))
-            return false;
+        if (HasExplicitKeys(request.Description)) return ExplicitLookupIsNoop(image, request);
+        // Uses without keys of their own keep the conservative tracked-clear check, including a missing registration.
+        if (recorded.Kind == MetadataKind.Dcc && AnyCoveredSliceClear(recorded.Range.Address, request.View)) return false;
 
         if (request.Role is ImageRole.Texture or ImageRole.StorageImage && recorded.Kind == MetadataKind.Dcc && metadata.Range.Size == 0)
         {
@@ -709,6 +692,20 @@ public sealed partial class GuestImageCache
         }
 
         return DccClearMaterializationIsNoop(image, request);
+    }
+
+    private static bool HasExplicitKeys(in ImageDescription description) =>
+        description.Metadata is { Kind: MetadataKind.Dcc, NativeColorClear: false, Range.Size: not 0 } && description.Resources.Levels == 1;
+
+    // Explicit lookup can unregister the surface or materialize keys with the original layer index.
+    // Only use the recorded view's probe when the backing did not rebase it and has one level.
+    private bool ExplicitLookupIsNoop(CachedImage image, in ImageRequest request)
+    {
+        var range = request.Description.Metadata.Range;
+        var layers = request.Description.TransferLayers;
+        return !_surfaceMetadata.ContainsKey(range.Address) && image.Description.Resources.Levels == 1 &&
+               request.Description.Data.Address == image.Description.Data.Address && layers != 0 &&
+               range.Size % layers == 0 && ((range.Address | range.Size / layers) & 0xfff) == 0 && DccClearMaterializationIsNoop(image, request);
     }
 
     public bool TryPrepareTextureViewForSlice(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, out ImageView view)
@@ -739,9 +736,11 @@ public sealed partial class GuestImageCache
         }
 
         // A sample that would record the pending HTile clear first is the render thread's (AcquireTextureCore).
-        if (hasData && request.Role == ImageRole.Texture && SampleClearsDepth(image))
+        if (hasData && request.Role == ImageRole.Texture)
         {
-            return false;
+            var sampled = SliceBits(request.View.BaseLayer, request.View.LayerCount);
+            image.NoteSampledLayers(sampled);
+            if (SampleClearsDepth(image, request.MetadataAddress, sampled)) return false;
         }
 
         view = image.GetOrCreateView(request.View);
@@ -851,6 +850,9 @@ public sealed partial class GuestImageCache
 
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
+
+    // Whether the GPU ever wrote an image on the pages of the range.
+    internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
 
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
     public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
@@ -999,7 +1001,7 @@ public sealed partial class GuestImageCache
             return true;
 
         InertDccKeys lastInert = default;
-        foreach (var use in uses)
+        foreach (ref readonly var use in CollectionsMarshal.AsSpan(uses))
         {
             var image = _slots.TryGet(use.Image);
             if (!ReferenceEquals(image, use.Expected) || image is null)
@@ -1032,6 +1034,8 @@ public sealed partial class GuestImageCache
             var imageChanged = image.Description.HasMetadata && ReadsImageMetadata(request, image) && !MetadataUnchangedSince(metadataGeneration,
                 image.Description.Metadata.Range.Address, MetadataKeyRangeSize(image.Description), ReadsKeyBytes(image.Description.Metadata.Kind));
             if (!requestChanged && !imageChanged) continue;
+            // Such a use goes by its keys alone. When a lookup has nothing to do now, any clear since was made in front of the segment.
+            if (HasExplicitKeys(request.Description) && ExplicitLookupIsNoop(image, request)) continue;
 
             var clearApplied = request.Role == ImageRole.DepthTarget && HasDepthClear(depthClears, use.Image, request.View);
             if ((requestChanged && !ConsumedClearsOnly(request.Description, request, metadataGeneration, clearApplied, ref lastInert)) ||
@@ -1069,6 +1073,30 @@ public sealed partial class GuestImageCache
         }
 
         return false;
+    }
+
+    // Stop at the first use that can refresh texels, including a mip tail at the start of another layer.
+    internal int TouchSliceTextures(ReadOnlySpan<ImageSliceUse> uses)
+    {
+        if (uses.IsEmpty || uses[0].Request.Role != ImageRole.Texture || ImageClearTrace.Enabled) return 0;
+        using var held = _lock.Hold();
+        var tick = _scheduler.CurrentTick;
+        var count = 0;
+        foreach (ref readonly var use in uses)
+        {
+            if (use.Request.Role != ImageRole.Texture || _slots.TryGet(use.Image) is not { } image) break;
+            ref readonly var info = ref image.Description;
+            var watched = image.WatchedRange;
+            if (!ImageDescription.IsEmptyRange(info.Data) &&
+                (!image.Registered || info.IsDepth || image.IsCpuDirty || image.IsBufferModified ||
+                 image.UnwatchedLayers is { Any: true } || image.WatchBegin != watched.Address || image.WatchEnd != watched.End ||
+                 SharesStartWithAnotherImage(image) || (info.Resources.Levels > 1 && info.Resources.Layers > 1))) break;
+
+            image.LastAccessTick = tick;
+            TouchImage(image);
+            count++;
+        }
+        return count;
     }
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from

@@ -21,7 +21,7 @@ public sealed class ObjectIdOutputTests
         var context = new ContextRegisters { RenderTargetMask = 0xFFFFFFFFu };
         for (var slot = 0; slot < ContextRegisters.ColorTargetCount; slot++)
         {
-            context.ColorTargets[slot] = new ColorTargetWords(0x1000ul * (ulong)(slot + 1), 0, slot == 0 ? Info16Bit : Info32Bit, 0, 0, 0, 0, 0, 0, 0, 0);
+            context.ColorTargets[slot] = new ColorTargetWords(0x1000ul * (ulong)(slot + 1), 0, slot == 0 ? Info16Bit : Info32Bit, 0, 0, 0, 0, 0, 0, 0, 0, 0);
         }
 
         context.ShaderInterface.TargetOutputModes[0] = 4;

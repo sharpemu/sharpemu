@@ -47,7 +47,7 @@ internal sealed class PreparedComputeProgram(Gen5ShaderProgram program, ShaderRe
 
 internal sealed class PreparedComputePrograms(long retainedByteLimit)
 {
-    private const long RetainedBytesPerNode = 200;
+    private const long RetainedBytesPerInstruction = 300;
     private const long MemoryShare = 32;
 
     private readonly ConcurrentDictionary<(ProgramKey Key, uint UserDataBase, bool PreferHeapRecords), PreparedComputeProgram> _programs = new();
@@ -67,13 +67,14 @@ internal sealed class PreparedComputePrograms(long retainedByteLimit)
         var identity = (key, userDataBase, preferHeapRecords);
         if (!_programs.TryGetValue(identity, out var prepared))
         {
-            var bytes = EstimateBytes(program, plan);
+            var bytes = EstimateBytes(program);
             if (Interlocked.Add(ref _retainedBytes, bytes) > retainedByteLimit)
             {
                 Interlocked.Add(ref _retainedBytes, -bytes);
                 return;
             }
 
+            plan.ReleaseAccesses();
             var added = new PreparedComputeProgram(program, plan);
             prepared = _programs.GetOrAdd(identity, added);
             if (!ReferenceEquals(prepared, added))
@@ -92,10 +93,9 @@ internal sealed class PreparedComputePrograms(long retainedByteLimit)
             return null;
         }
 
-        Interlocked.Add(ref _retainedBytes, -EstimateBytes(prepared.Program, prepared.Plan));
+        Interlocked.Add(ref _retainedBytes, -EstimateBytes(prepared.Program));
         return prepared;
     }
 
-    private static long EstimateBytes(Gen5ShaderProgram program, ShaderResourcePlan plan) =>
-        RetainedBytesPerNode * (program.Instructions.Count + (long)plan.Graph.Values.Count);
+    private static long EstimateBytes(Gen5ShaderProgram program) => RetainedBytesPerInstruction * program.Instructions.Count;
 }

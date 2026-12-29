@@ -279,7 +279,36 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     internal bool NeedsRescan => _retryFaultScan || _writeScanRequested;
     internal bool WriteScanRequiredForRetirement => _writeScanRequested || _writeListOverflowed;
     internal bool HasUnpublishedWrites => _writeScanRequested || ScanPending;
-    internal void NoteDeviceAddressWriter() => _writeScanRequested = true;
+    // Whether the cache knows every store through a device address that was recorded up to the tick.
+    internal bool HasPublishedWrites(ulong tick) => Volatile.Read(ref _oldestWriterTick) > tick;
+
+    internal void NoteDeviceAddressWriter()
+    {
+        _writerTick = _scheduler.CurrentTick;
+        _firstWriterTick = Math.Min(_firstWriterTick, _writerTick);
+        PublishOldestWriter();
+        _writeScanRequested = true;
+    }
+
+    // The first submissions with such a program: for each scan under way, behind the last of them, and of all.
+    private readonly Queue<ulong> _scannedWriterTicks = new();
+    private ulong _firstWriterTick = ulong.MaxValue;
+    private ulong _oldestWriterTick = ulong.MaxValue;
+    private ulong _writerTick;
+
+    // Behind a full list the tick of an older program stands behind that of a younger one.
+    private void PublishOldestWriter()
+    {
+        var oldest = _firstWriterTick;
+        foreach (var tick in _scannedWriterTicks) oldest = Math.Min(oldest, tick);
+        Volatile.Write(ref _oldestWriterTick, oldest);
+    }
+
+    // The submission of the last such program, zero when a scan has told of all their stores.
+    internal ulong UnpublishedWriterTick => HasUnpublishedWrites ? _writerTick : 0;
+
+    // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
+    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0;
 
     public void ProcessFaultBuffer()
     {
@@ -385,6 +414,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             LastRecordedScanTick = scanTick;
             _writeScansInFlight++;
             _writeScanRequested = false;
+            _scannedWriterTicks.Enqueue(_firstWriterTick);
+            _firstWriterTick = ulong.MaxValue;
         }
         if (_traceDownloadBuffer is not null)
         {
@@ -426,6 +457,10 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 _writeRanges.Clear();
                 LastProcessedScanTick = Math.Max(LastProcessedScanTick, scanTick);
                 _writeScansInFlight--;
+                var firstWriter = _scannedWriterTicks.Dequeue();
+                if (_writeListOverflowed) _firstWriterTick = Math.Min(_firstWriterTick, firstWriter);
+                PublishOldestWriter();
+                _cache.NoteStoresReported();
             }
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultRanges.Clear();
@@ -481,7 +516,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                         $"device-address-fault-prepared scan_tick={scanTick} submission_tick={_scheduler.CurrentTick} registered={_cache.IsRegionRegistered(start, size)}");
             });
             _faultAreas[area] = 0;
-        });
+        }, releases: false);
 
         _faultAreas[_currentArea++] = _scheduler.CurrentTick;
         _currentArea %= MaxPendingFaults;

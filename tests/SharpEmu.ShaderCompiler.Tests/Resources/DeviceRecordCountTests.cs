@@ -110,9 +110,9 @@ public sealed class DeviceRecordCountTests
         Assert.Equal(256ul, Assert.Single(snapshot.DeviceAddressRanges).Size);
     }
 
-    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true) => new()
+    private static ResourceRuntimeInputs InputsFor(GuestWordReader reader, uint groups = 2, bool mapped = true, bool proof = true, uint[]? words = null) => new()
     {
-        UserData = UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
+        UserData = words ?? UserData, ShaderBase = 0x8000, ReadMemory = reader, ReadCleanMemory = reader,
         IsRangeMapped = (_, _) => mapped,
         ComputeState = new(64, 8, 1, 1, false, 0, 1)
         {
@@ -184,13 +184,23 @@ public sealed class DeviceRecordCountTests
         var reads = 0;
         bool Read(ulong address, out uint value) { reads++; value = 7; return true; }
         var plan = Plan(CountProgram());
-        Assert.Equal(256ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read))).Size);
-        Assert.Equal(512ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, groups: 4))).Size);
+        var words = (uint[])UserData.Clone();
+        ulong Size(uint groups = 2, bool mapped = true) =>
+            Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, groups, mapped, words: words))).Size;
+        Assert.Equal(256ul, Size());
+        Assert.Equal(512ul, Size(groups: 4));
         Assert.Equal(0, reads);
-        Assert.Equal(112ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read, mapped: false))).Size);
+        Assert.Equal(112ul, Size(mapped: false));
         Assert.Equal(1, reads);
-        Assert.Equal(256ul, Assert.Single(DeviceAddressRangePlanner.Evaluate(plan, InputsFor(Read))).Size);
+        Assert.Equal(256ul, Size());
         Assert.Equal(1, reads);
+
+        plan.DeviceRecordCounts!.QueueProof = _ => false;
+        words[2] += 16;
+        Assert.Equal(256ul, Size());
+        Assert.Equal(1, reads);
+        words[1] = 32u << 16;
+        Assert.Equal(224ul, Size());
     }
 
     [Fact]
@@ -282,6 +292,45 @@ public sealed class DeviceRecordCountTests
     }
 
     [Fact]
+    public void DppCarryCanActivateAStore()
+    {
+        var program = Program(Sop1(0, "SMovB64", 106, Operand(0)),
+            Vop2(4, "VSubbU32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(0)) with
+            {
+                Words = [0, 0], Control = new Gen5DppControl(0, false, false, 0, 0, 15, 15),
+            },
+            Sop1(12, "SMovB64", 126, Gen5Operand.Scalar(106)),
+            BufferAccess(16, "BufferStoreDword", 0, indexEnabled: true), EndProgram(24));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch, new HashSet<uint> { 16 }, out var spans));
+        Assert.Equal(116ul, spans[16].Size);
+    }
+
+    [Fact]
+    public void AMaskedCompareCanRestoreAStoreFromEmptyExec()
+    {
+        var program = Program(Sop1(0, "SMovB64", 106, Gen5Operand.Source(193)), Sop1(4, "SMovB64", 126, Operand(0)),
+            Vopc(8, "VCmpxLtU32", Gen5Operand.Vector(2), 3) with
+            {
+                Words = [0, 0], Control = new Gen5DppControl(0x111, false, false, 0, 0, 1, 15),
+            },
+            BufferStore(16, 0), EndProgram(24));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch, new HashSet<uint> { 16 }, out var spans));
+        Assert.Equal(4ul, spans[16].Size);
+    }
+
+    // One thread starts a wave with EXEC = 1, whose upper half is zero.
+    [Theory]
+    [InlineData(8u, 1u)]
+    [InlineData(9u, 0u)]
+    public void AShortWaveReadsItsOwnExec(uint word, uint value)
+    {
+        var program = Program(Sop1(0, "SMovB64", 8, Gen5Operand.Scalar(126)), Sopc(4, "SCmpEqU32", Gen5Operand.Scalar(word), Operand(value)),
+            Branch(8, "SCbranchScc0", 2), BufferStore(12, 0), EndProgram(20));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, UserData, 0, Dispatch with { ThreadsX = 1 }, new HashSet<uint> { 12 }, out var spans));
+        Assert.Contains(12u, spans.Keys);
+    }
+
+    [Fact]
     public void PartialExecWritesPreserveInactiveLanesInTheBound()
     {
         var program = Program(Vop1(0, "VMovB32", 1, Operand(100)),
@@ -291,6 +340,25 @@ public sealed class DeviceRecordCountTests
         Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 200, 0x16204], 0,
             Dispatch with { GroupsX = 1 }, new HashSet<uint> { 16 }, out var spans));
         Assert.Equal(404ul, spans[16].Size);
+    }
+
+    // The threads of a group store at group / 8 * 8, divided as compilers expand it.
+    [Fact]
+    public void AnIntegerDivisionBoundsTheBufferOfManyGroups()
+    {
+        var program = Program(Vop1(0, "VCvtF32U32", 1, Gen5Operand.Scalar(4)),
+            Vop1(4, "VRcpIflagF32", 1, Gen5Operand.Vector(1)),
+            Vop2(8, "VMulF32", 1, Gen5Operand.Vector(1), Operand(0x4F7FFFFE)),
+            Vop1(12, "VCvtU32F32", 1, Gen5Operand.Vector(1)), ReadFirstLane(16, 8, 1),
+            Sop2(20, "SMulI32", 9, Gen5Operand.Scalar(5), Gen5Operand.Scalar(8)),
+            Sop2(24, "SMulHiU32", 9, Gen5Operand.Scalar(8), Gen5Operand.Scalar(9)),
+            Sop2(28, "SAddU32", 8, Gen5Operand.Scalar(8), Gen5Operand.Scalar(9)),
+            Sop2(32, "SMulHiU32", 8, Gen5Operand.Scalar(8), Gen5Operand.Scalar(6)),
+            Vop3(36, "VLshlAddU32", 1, Gen5Operand.Scalar(8), Operand(3), Gen5Operand.Vector(0)),
+            BufferAccess(44, "BufferStoreDword", 0, indexEnabled: true, vectorAddress: 1), EndProgram(52));
+        Assert.True(DispatchBufferFootprint.TryEvaluate(program, [0x1000, 4u << 16, 100, 0x16204, 8, unchecked((uint)-8)], 0,
+            Dispatch with { GroupsX = 1024, Registers = new(6, null, null, null) }, new HashSet<uint> { 44 }, out var spans));
+        Assert.Equal(4096ul, spans[44].Size);
     }
 
     [Fact]

@@ -14,6 +14,7 @@ public static class PixelStageInputResolver
 {
     private const uint PointSpriteTextureBit = 1u << 17;
     private static int _pointSpriteReported;
+    private static int _lateDepthReported;
     private const uint InputPerspectiveSample = 0x0001;
     private const uint InputPerspectiveCenter = 0x0002;
     private const uint InputPerspectiveCentroid = 0x0004;
@@ -79,7 +80,7 @@ public static class PixelStageInputResolver
         ReadOnlySpan<byte> targetOutputModes,
         ReadOnlySpan<ColorComponentMap> targetExportMapping,
         uint inputCount,
-        uint[]? semantics, bool stencilBound, PixelInputInfo? prior)
+        uint[]? semantics, bool stencilBound, PixelInputInfo? prior, QuadDrop quadDrop = QuadDrop.None)
     {
         var activeInputs = shaderInterface.PixelInputEnable & shaderInterface.PixelInputAddress;
         var customMask = 0u;
@@ -138,17 +139,24 @@ public static class PixelStageInputResolver
         var frontMask = (activeInputs & InputFrontFace) != 0 && (shaderInterface.BarycentricControl & BarycentricFrontFaceAllBits) != 0;
         // DEPTH_BEFORE_SHADER tests depth before the shader whatever it exports or kills, as early fragment tests do;
         // otherwise only an early-then-late Z order whose shader cannot kill, replace depth or set coverage tests early:
-        // alpha to mask must gate the depth write, and early fragment tests write depth before the shader's coverage.
-        var early = control.DepthBeforeShader ||
+        // alpha to mask must gate the depth write, and early fragment tests write depth before the shader's coverage. They
+        // would also write the depth of a pixel the program drops for its quad coverage.
+        var early = quadDrop != QuadDrop.None ? (quadDrop & QuadDrop.TestedBefore) != 0 : control.DepthBeforeShader ||
             (control.DepthExportOrder == 1 && !control.KillEnable && !control.DepthExportEnable && !stencilExport && !control.MaskExportEnable &&
              !shaderInterface.AlphaToMask);
+        if (control is { DepthBeforeShader: true, ExecuteOnNoop: true } && !early && Interlocked.Exchange(ref _lateDepthReported, 1) == 0)
+        {
+            Console.Error.WriteLine(
+                $"[GPU][WARN] A draw with a quad mask that writes depth is tested behind its shader; hidden pixels store too: shader=0x{shader.CodeAddress:X16}.");
+        }
+
         // The caller checks the program, output bindings, IEEE mode and PixelInputEnable; the address only widens it.
         if (prior is not null && prior.InputCount == inputCount && prior.SystemInputBase == systemBase &&
             prior.PerspectiveCenterRegister == perspectiveCenter && prior.CustomInterpolationMask == customMask &&
             prior.ScratchDwords == shader.ScratchDwords && prior.FrontFaceAllBits == frontMask &&
             prior.KillEnable == control.KillEnable && prior.DepthExportEnable == control.DepthExportEnable &&
             prior.StencilRefExportEnable == stencilExport && prior.SampleMaskExportEnable == control.MaskExportEnable &&
-            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early &&
+            prior.ExecuteOnNoop == control.ExecuteOnNoop && prior.EarlyDepth == early && prior.QuadDrop == quadDrop &&
             interpolators[..(int)inputCount].SequenceEqual(prior.InterpolatorSettings.AsSpan(0, (int)inputCount)) &&
             outputModes.SequenceEqual(prior.TargetOutputModes) && mappings.SequenceEqual(prior.TargetExportMappings) &&
             shaderInterface.TargetOutputModes.AsSpan().SequenceEqual(prior.TargetExportFormats))
@@ -173,6 +181,7 @@ public static class PixelStageInputResolver
             KillEnable = control.KillEnable,
             DepthExportEnable = control.DepthExportEnable,
             StencilRefExportEnable = stencilExport,
+            QuadDrop = quadDrop,
             SampleMaskExportEnable = control.MaskExportEnable,
             EarlyDepth = early,
             ExecuteOnNoop = control.ExecuteOnNoop,

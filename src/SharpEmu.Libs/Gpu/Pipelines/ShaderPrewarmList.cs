@@ -16,7 +16,8 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 
 internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMemoryWrapper
 {
-    private readonly List<(ulong Address, byte[] Bytes)> _reads = [];
+    // A run for each stretch of words that were read one after another.
+    private readonly List<(ulong Address, List<byte> Bytes)> _reads = [];
 
     public ICpuMemory Inner => inner;
 
@@ -27,7 +28,8 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             return false;
         }
 
-        _reads.Add((virtualAddress, destination.ToArray()));
+        if (_reads.Count == 0 || _reads[^1].Address + (ulong)_reads[^1].Bytes.Count != virtualAddress) _reads.Add((virtualAddress, []));
+        _reads[^1].Bytes.AddRange(destination);
         return true;
     }
 
@@ -45,9 +47,9 @@ internal sealed class RecordingCpuMemory(ICpuMemory inner) : ICpuMemory, ICpuMem
             if (bytes.Count != 0 && address <= end)
             {
                 var overlap = (int)(end - address);
-                if (overlap < data.Length)
+                if (overlap < data.Count)
                 {
-                    bytes.AddRange(data.AsSpan(overlap).ToArray());
+                    bytes.AddRange(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(data)[overlap..]);
                 }
 
                 continue;
@@ -1202,8 +1204,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         {
             if (type == typeof(BufferSpecialization))
             {
-                // Records keep a stride word in front of each buffer's format (written as 0, skipped on load) that the
-                // specialization has no property for, so the schema lists it with the specialization's properties.
+                // Records keep a stride word in front of each buffer's format (WriteSpecialization) that the specialization
+                // has no property for, so the schema lists it in the place of ReportsPages.
                 builder.Append(type.ToString()).Append("{System.UInt32 DescriptorFormat;System.UInt32 DescriptorSwizzle;System.UInt32 PackedStride;}");
                 continue;
             }
@@ -1456,7 +1458,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.WaveSize);
         writer.Write(info.LocalDataShareDwords);
         writer.Write(info.ScratchDwords);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.NeedsLocalDataShareBarriers);
         writer.Write(info.WorkgroupRegister);
 
@@ -1510,7 +1512,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             WaveSize = reader.ReadUInt32(),
             LocalDataShareDwords = reader.ReadUInt32(),
             ScratchDwords = reader.ReadUInt32(),
-            IeeeMode = reader.ReadBoolean(),
+            FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
             NeedsLocalDataShareBarriers = reader.ReadBoolean(),
             WorkgroupRegister = reader.ReadInt32(),
         };
@@ -1558,8 +1560,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(specialization.Buffers.Count);
         foreach (var buffer in specialization.Buffers)
         {
-            // The stride word, written as 0: strides are read at run time, and the word keeps the record layout.
-            writer.Write(0u);
+            // The stride word: strides are read at run time, and the word keeps the record layout. No stride had its highest bit.
+            writer.Write(buffer.ReportsPages ? 1u << 31 : 0u);
             writer.Write(buffer.DescriptorFormat);
             writer.Write(buffer.DescriptorSwizzle);
         }
@@ -1604,8 +1606,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         };
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
         {
-            _ = reader.ReadUInt32();
-            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32()));
+            var stride = reader.ReadUInt32();
+            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32(), stride >> 31 != 0));
         }
 
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
@@ -1692,7 +1694,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.TargetExportFormats);
         writer.Write(info.TargetExportMappings.Length);
         foreach (var mapping in info.TargetExportMappings) writer.Write(mapping.Packed);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionX);
         writer.Write(info.PositionY);
@@ -1770,7 +1772,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
                 TargetOutputModes = outputModes,
                 TargetExportFormats = exportFormats,
                 TargetExportMappings = mappings,
-                IeeeMode = reader.ReadBoolean(),
+                FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
                 ScratchDwords = reader.ReadUInt32(),
                 PositionX = reader.ReadBoolean(),
                 PositionY = reader.ReadBoolean(),
@@ -2051,7 +2053,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(info.FetchEmbedded);
         writer.Write(info.FetchAttributeRegister);
         writer.Write(info.FetchBufferRegister);
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionExportControl);
         var clip = info.ClipSpace;
@@ -2094,7 +2096,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
             FetchEmbedded = reader.ReadBoolean(),
             FetchAttributeRegister = reader.ReadInt32(),
             FetchBufferRegister = reader.ReadInt32(),
-            IeeeMode = reader.ReadBoolean(),
+            FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
             ScratchDwords = reader.ReadUInt32(),
             PositionExportControl = reader.ReadUInt32(),
             ClipSpace = new ClipSpaceTransform(
@@ -2115,7 +2117,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         WriteBytes(writer, info.TargetOutputModes);
         WriteBytes(writer, info.TargetExportFormats);
         WriteBytes(writer, info.TargetExportMappings.Select(static mapping => mapping.Packed).ToArray());
-        writer.Write(info.IeeeMode);
+        writer.Write(info.FloatMode.Packed);
         writer.Write(info.ScratchDwords);
         writer.Write(info.PositionX);
         writer.Write(info.PositionY);
@@ -2141,7 +2143,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         TargetOutputModes = ReadBytes(reader, limit),
         TargetExportFormats = ReadBytes(reader, limit),
         TargetExportMappings = ReadBytes(reader, limit).Select(static packed => new ColorComponentMap(packed)).ToArray(),
-        IeeeMode = reader.ReadBoolean(),
+        FloatMode = ShaderFloatMode.Unpack(reader.ReadByte()),
         ScratchDwords = reader.ReadUInt32(),
         PositionX = reader.ReadBoolean(),
         PositionY = reader.ReadBoolean(),

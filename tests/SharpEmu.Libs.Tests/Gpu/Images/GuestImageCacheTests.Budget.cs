@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Reflection;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using Silk.NET.Vulkan;
@@ -31,17 +32,30 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal(allocations, harness.Device.LiveAllocations);
     }
 
-    [Fact]
-    public void CompletedPoolsExpireWithoutBudgetPressureAndRecreateOnDemand()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompletedPoolsExpireWithoutBudgetPressureAndRecreateOnDemand(bool replacedInTheHeap)
     {
         if (!GatePrerequisites.Ready(_vulkan) || !ImageBackingPool.Enabled) return;
         using var harness = new CacheHarness(_vulkan);
         var request = Color32(harness.MapBacked(0x10000, ReadWrite));
         var id = harness.Acquire(ref request);
         var cache = harness.Images;
+        var image = harness.Image(id);
+        if (replacedInTheHeap)
+        {
+            // The cache is past its own limit, but the card has room.
+            image.HeapChanged = static _ => { };
+            cache.SetCollectionThresholds(1, 1, ulong.MaxValue, 200);
+            typeof(GuestImageCache).GetField("_hasBudget", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(cache, true);
+        }
+
         harness.Worker.Run(() =>
         {
             cache.DeleteImageForTest(id);
+            image.HeapChanged = null;
+            image.DeferredErase?.Invoke();
             cache.TilerForTest.GetScratchBuffer(8UL << 20);
             Assert.Equal((0UL, 0UL), cache.TrimExpiredPools(Environment.TickCount64));
         });

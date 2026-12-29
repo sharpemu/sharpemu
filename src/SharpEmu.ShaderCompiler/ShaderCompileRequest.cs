@@ -141,9 +141,12 @@ public sealed class ShaderCompileRequest
     public const int WrittenRangeDwordCount = 3;
     public bool TraceDeviceAddressFaults { get; init; }
 
+    // When the host binds a fixed page table, the shader need not query its length at each access.
+    public uint? DeviceAddressPageCount { get; init; }
+
     public ShaderCompileRequest(ShaderResourcePlan plan, SpecializedResourceInfo resources, BindingLayout bindings)
     {
-        Program = plan.Graph.Program;
+        Program = plan.Graph.Program.Held();
         Stage = plan.Stage;
         Hash = plan.Hash;
         Memory = plan.Memory;
@@ -218,6 +221,12 @@ public sealed class ShaderCompileRequest
         plan.TableReads.Count != 0 || plan.WrittenRangeCount != 0 ||
         plan.BufferCandidateTables.Count != 0 ||
         resources.Info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
+
+    // Whether the module names every word it reads of the flattened table. The searches for an image or a buffer candidate
+    // also read behind the reserved words, as far as the host fills the table for a draw.
+    public static bool NamesFlattenedWords(ShaderResourcePlan plan, SpecializedResourceInfo resources) =>
+        plan.BufferCandidateTables.Count == 0 &&
+        resources.Info.Images.All(static image => image.IndirectSearchIterations is 0 or DescriptorConstants.DenseImageTable);
 
     public bool DynamicStorageImageIndexing { get; }
     public bool NonUniformStorageImageIndexing { get; }
@@ -412,10 +421,20 @@ public sealed class ShaderCompileRequest
     // so a guest buffer load needs no bounds check of its own.
     public bool RobustBufferAccess2 { get; init; }
 
+    // The device has subgroup quad operations in compute programs, where a sample that names no level takes it from its quad.
+    public bool ComputeSubgroupQuad { get; init; }
+
+    // The device keeps the lanes of a subgroup together as the source has them (VK_KHR_shader_maximal_reconvergence).
+    public bool MaximalReconvergence { get; init; }
+
     // The device has 16-bit floats (shaderFloat16) and float controls that can give them alone round-to-nearest-even, kept
     // denormals and kept signed zero, infinity and NaN, so an f16 value widens and narrows with OpFConvert as the guest
     // converts it.
     public bool NativeFloat16Conversions { get; init; }
+
+    // Some drivers keep half denormals by default and apply an explicit 16-bit mode to 32-bit operations too.
+    public bool KeepsFloat16Denormals { get; init; }
+    public bool PreserveFloat32Denormals { get; init; }
 
     // The device rounds an f16 multiply-add once (VK_KHR_shader_fma shaderFmaFloat16), so with NativeFloat16Conversions the
     // f16 multiply-adds are one OpFmaKHR instead of the round-to-odd sequence in f32.
@@ -427,8 +446,12 @@ public sealed class ShaderCompileRequest
     // The device writes the stencil reference from a pixel program (VK_EXT_shader_stencil_export). Without it the program
     // exports no reference, and the draw's fixed reference applies.
     public bool SupportsShaderStencilExport { get; init; }
+    // The device orders overlapping fragments (VK_EXT_fragment_shader_interlock). Without it an ordered section runs unordered.
+    public bool SupportsPixelInterlock { get; init; }
     public bool PixelDepthExportEnable { get; init; }
     public bool PixelEarlyDepth { get; init; }
+    // The draw's quad coverage can leave a pixel some of its samples: the program writes them as its sample mask.
+    public bool PixelQuadSamples { get; init; }
     public uint PixelInputEnable { get; init; }
     // The draw's color attachments hold fewer samples than it rasterizes (mixed attachment samples), so the program shades once
     // per pixel: no sample id is read, and the sample-rate barycentrics (PERSP_SAMPLE, LINEAR_SAMPLE) read at the pixel center unless

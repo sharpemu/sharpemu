@@ -7,7 +7,7 @@ namespace SharpEmu.ShaderCompiler.Resources;
 
 public sealed partial class ScalarValueGraph
 {
-    private readonly Dictionary<ScalarValue, uint> _bitScanInstructions = [];
+    private Dictionary<ScalarValue, uint> _bitScanInstructions = [];
 
     // Whether targetBlock cannot be reached with selector equal to -1 (0xFFFFFFFF), either because the bit-scan input
     // is guarded against zero before the scan or because every path from the scan to targetBlock branches away on -1.

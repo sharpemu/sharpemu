@@ -129,11 +129,15 @@ public sealed class AgcGeometrySnapshotValidationTests
         Assert.Equal(interpreterRegisters.OrderBy(static entry => entry.Key), capturedRegisters.OrderBy(static entry => entry.Key));
     }
 
-    [Fact]
-    public void ADeferredPrepassReadsTheChainsAndTablesAsTheyWereAtTheSubmit()
+    // The fillers are one-dword NOPs with a custom code that a longer packet uses for a table.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(200)]
+    public void ADeferredPrepassReadsTheChainsAndTablesAsTheyWereAtTheSubmit(int fillers)
     {
         const ulong ChainAddress = BaseAddress + 0x2000;
         const ulong TableAddress = BaseAddress + 0x3000;
+        const ulong OuterTableAddress = BaseAddress + 0x3100;
         const ulong SubmissionAddress = BaseAddress + 0x40;
         const uint ItIndirectBuffer = 0x3F;
         const uint ItSetShaderRegisterIndirect = 0x63;
@@ -149,6 +153,7 @@ public sealed class AgcGeometrySnapshotValidationTests
         }
 
         Write(TableAddress, 0x4A, 3, 0x4B, 4);
+        Write(OuterTableAddress, 0x4C, 5);
         uint[] chain =
         [
             .. SetShaderRegister(0x49, 2),
@@ -159,6 +164,8 @@ public sealed class AgcGeometrySnapshotValidationTests
         [
             .. SetShaderRegister(0x48, 1),
             Pm4Header(4, ItIndirectBuffer), unchecked((uint)ChainAddress), (uint)(ChainAddress >> 32), (uint)chain.Length,
+            .. Enumerable.Repeat(0xFFFF_1044u, fillers),
+            Pm4Header(5, ItSetShaderRegisterIndirect), unchecked((uint)OuterTableAddress), (uint)(OuterTableAddress >> 32), 0x8000_0000u, 1,
         ];
         Write(CommandAddress, top);
         var context = new CpuContext(memory, Generation.Gen5);
@@ -169,12 +176,26 @@ public sealed class AgcGeometrySnapshotValidationTests
         Assert.Equal(0, AgcExports.DriverSubmitDcb(context));
         Write(ChainAddress, SetShaderRegister(0x49, 9));
         Write(TableAddress, 0x4A, 7, 0x4B, 8);
+        Write(OuterTableAddress, 0x4C, 9);
 
         var capturedRegisters = AgcExports.GetGeometryCaptureRegistersForTests(memory);
         Assert.True(AgcExports.DeferredPrepassWalksForTests > deferredBefore);
         Assert.Equal(
-            new Dictionary<uint, uint> { [0x48] = 1, [0x49] = 2, [0x4A] = 3, [0x4B] = 4 }.OrderBy(static entry => entry.Key),
+            new Dictionary<uint, uint> { [0x48] = 1, [0x49] = 2, [0x4A] = 3, [0x4B] = 4, [0x4C] = 5 }.OrderBy(static entry => entry.Key),
             capturedRegisters.OrderBy(static entry => entry.Key));
+    }
+
+    [Fact]
+    public void ACaptureLastsUntilTheLastOfItsReadersIsDone()
+    {
+        var capture = new SharpEmu.Libs.Gpu.GpuCommands.SubmittedTableBlock(CommandAddress, 512);
+        capture.Reserve(8).Fill(7);
+        capture.Commit(3, 8);
+        capture.AddUser();
+        capture.Dispose();
+        Assert.Equal(8, capture.Find(CommandAddress + 12).Length);
+        capture.Dispose();
+        Assert.True(capture.Find(CommandAddress + 12).IsEmpty);
     }
 
     [Fact]

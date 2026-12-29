@@ -35,11 +35,6 @@ internal static unsafe partial class VulkanVideoPresenter
         public IThreadDispatch PrepareThreadDispatch(IIndirectDispatchArguments arguments, IPreparedBindings bindings, ReadOnlySpan<uint> groupSize,
             ReadOnlySpan<int> physicalAxis)
         {
-            if (_worker)
-            {
-                throw Serial("thread dispatch", resumable: true);
-            }
-
             _ = RequirePreparation();
             var stage = (PreparedStageBindings)bindings;
             var layout = stage.Layout;
@@ -56,6 +51,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 limits = new BufferBinding(shaderData.Buffer.Handle, shaderData.Offset + layout.DispatchThreadLimitsDword * sizeof(uint));
             }
 
+            if (groupSize.Length == 3 && arguments is not FetchedDispatchArguments)
+            {
+                var address = arguments is SliceDispatchArguments slice ? slice.Address : ((PreparedDispatchArguments)arguments).Address;
+                var (source, offset) = arguments is PreparedDispatchArguments prepared
+                    ? (prepared.Source!, prepared.Use().Offset)
+                    : ObtainBufferForSlice(address, 12, isWritten: false, isTexelBuffer: false);
+                if (TryBatchDispatch(source, offset, address, physicalAxis, groupSize, limits, out var command))
+                    return new BatchDispatch(this, command);
+            }
+
+            if (_worker) throw Serial("thread dispatch", resumable: true);
             var binding = DispatchArgumentBinding(arguments);
             var pipeline = _presenter._dispatchThreadsPipeline ??= new DispatchThreadsPipeline(_deviceInfo);
             var resources = pipeline.Prepare(_scheduler, binding, limits, groupSize, physicalAxis);
@@ -69,6 +75,25 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 dispatch.Dispose();
                 throw;
+            }
+        }
+
+        // The pass counts for the dispatch from its preparation on, so it may be submitted before the dispatch. Abandoning the dispatch takes the
+        // record back: the pass must leave its shader data untouched.
+        private sealed class BatchDispatch(RecordingHost host, BufferBinding command) : IThreadDispatch
+        {
+            private readonly long _generation = host.CurrentRecording().Generation;
+            private bool _recorded;
+
+            public void Dispatch()
+            {
+                _recorded = true;
+                host.DispatchIndirect(command);
+            }
+
+            public void Dispose()
+            {
+                if (!_recorded && _generation == host.CurrentRecording().Generation) host.PublishBatch(-1);
             }
         }
 
@@ -122,6 +147,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 previous?.Dispose();
             }
 
+            public ulong Address => _address;
             public GpuBuffer? Source => _input?.Buffer;
 
             public BufferBinding Use()
@@ -155,18 +181,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public void Dispatch()
             {
                 var resources = _resources ?? throw SubmissionScheduler.Fatal("The converted dispatch was already released.");
-                using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
-                var command = owner.BeginBatchedGuestCommands();
-                owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.Preparation);
-                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
-                {
-                    owner.MarkComputeCheckpoint(command, Gpu.Vulkan.GpuHangReport.RecordKind.DispatchIndirect);
-                    owner._vk.CmdDispatchIndirect(command, resources.GroupsBuffer, 0);
-                }
-                owner._gpuCommandProfile?.WriteMarker(command, Gpu.Vulkan.VulkanCommandProfile.IntervalKind.DispatchIndirect, owner._profileComputePipeline);
-
-                owner.CountDraw();
-                owner.NoteShaderMayWriteMappedMemory();
+                owner.DispatchIndirect(new BufferBinding(resources.GroupsBuffer.Handle, 0));
                 Dispose();
             }
 

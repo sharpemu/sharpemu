@@ -33,6 +33,10 @@ public enum DescriptorBindingKind : uint
     // Only compute programs whose LDS does not fit the device's shared memory bind this: the slots that hold it
     // (LocalDataShareSpill).
     LocalDataShareSpill,
+
+    // Only compute programs that report what they store to (BufferResource.ReportsPages) bind this: one bit per block of guest memory
+    // (BindingLayout.StoredBlockBits).
+    StoredPages,
 }
 
 // Thirty-two dwords of push data shared by the stages of one pipeline.
@@ -52,7 +56,8 @@ public static class PushData
     public static uint TopFor(uint cursor, uint size) => CanFit(cursor, size) ? DwordCount - size : NoStart;
 }
 
-public sealed record DescriptorBinding(DescriptorBindingKind Kind, IReadOnlyList<uint> Resources);
+// Uniform: the host binds the words as a uniform buffer, which a driver can read as constants of the program.
+public sealed record DescriptorBinding(DescriptorBindingKind Kind, IReadOnlyList<uint> Resources, bool Uniform = false);
 
 // Which binding an image resource occupies: its class, numeric class and dimension.
 public static class ImageDescriptorBinding
@@ -82,11 +87,9 @@ public static class ImageDescriptorBinding
         if (image.DepthCompare && image.ResourceClass == ImageResourceClass.Sampled && !image.Atomic &&
             image.NumericClass == ImageNumericClass.Float)
         {
-            if (image.Cube)
+            if (image.Dimension == ImageDimension.Cube)
             {
-                return image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray
-                    ? (DescriptorBindingKind)SampledCompareCubeBinding
-                    : null;
+                return (DescriptorBindingKind)SampledCompareCubeBinding;
             }
 
             if (image.Dimension == ImageDimension.Dim2D)
@@ -100,9 +103,10 @@ public static class ImageDescriptorBinding
             }
         }
 
-        if (image.Cube)
+        // A sampled cube without a cube view binds as the 2D array it reads.
+        if (image.Dimension == ImageDimension.Cube || (image.Cube && image.ResourceClass == ImageResourceClass.Storage))
         {
-            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray))
+            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube))
             {
                 return null;
             }
@@ -275,9 +279,6 @@ public static class ImageDescriptorBinding
 
     public static uint ArrayIndex(DescriptorBindingKind kind) => (uint)kind - BindingLayout.FirstImageBinding;
 
-    public static bool IsCube(DescriptorBindingKind kind) =>
-        (uint)kind is >= SampledCubeFloatBinding and <= AtomicCubeUintBinding or SampledCompareCubeBinding;
-
     private static readonly ImageDimension[] SampledDimensions =
     [
         ImageDimension.Dim1D, ImageDimension.Dim1DArray, ImageDimension.Dim2D, ImageDimension.Dim2DArray,
@@ -298,8 +299,9 @@ public static class ImageDescriptorBinding
             case SampledCompare2DBinding:
                 return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false);
             case SampledCompare2DArrayBinding:
-            case SampledCompareCubeBinding:
                 return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2DArray, false);
+            case SampledCompareCubeBinding:
+                return (ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Cube, false);
         }
 
         if (index is >= SampledCubeFloatBinding and <= SampledCubeSintBinding)
@@ -310,7 +312,7 @@ public static class ImageDescriptorBinding
                 SampledCubeUintBinding => ImageNumericClass.Uint,
                 _ => ImageNumericClass.Sint,
             };
-            return (ImageResourceClass.Sampled, numericClass, ImageDimension.Dim2DArray, false);
+            return (ImageResourceClass.Sampled, numericClass, ImageDimension.Cube, false);
         }
 
         if (index is >= StorageCubeFloatBinding and <= StorageCubeUintBinding)
@@ -361,6 +363,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public const uint ImageBindingCount = 50;
     public const uint NoShaderBase = uint.MaxValue;
     public const uint ShaderBaseDwordCount = 2;
+    // The size of a block of StoredPages, as a power of two.
+    public const int StoredBlockBits = 8;
     private const int ScalarRegisterCount = 256;
 
     public uint PushDataStartDword { get; init; } = PushData.NoStart;
@@ -377,10 +381,12 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public bool UsesTessellationData { get; init; }
     public bool UsesMeshDrawParameters { get; init; }
     public bool UsesObjectId { get; init; }
+    public bool UsesQuadCoverage { get; init; }
 
     // The mesh program keeps its local data share in MeshLocalDataPool, whose address follows the draw parameters.
     public bool UsesMeshLocalDataPool { get; init; }
     public bool UsesTableBlock { get; init; }
+    public bool UsesTableAddress { get; init; }
     public bool UsesFlattenedTable { get; init; }
     public uint BufferCount { get; init; }
 
@@ -408,12 +414,20 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public IReadOnlyList<uint> UserDataRegisters { get; init; } = [];
     public IReadOnlyList<DescriptorBinding> Descriptors { get; init; } = [];
 
-    public const uint TableBlockHeaderDwords = 1;
+    // Out-of-range loads read up to five consecutive zero words from the aligned header.
+    public const int TableFlattenedLengthDword = 7;
+    public const uint TableBlockHeaderDwords = TableFlattenedLengthDword + 1;
     public const uint TableBufferDwords = 4;
 
-    public uint TableBlockDword => MemoryOffsetDword;
+    public static void WriteTableHeader(Span<uint> block, uint length)
+    {
+        block[..TableFlattenedLengthDword].Clear();
+        block[TableFlattenedLengthDword] = length;
+    }
 
-    public uint TableFlattenedDword => TableBlockHeaderDwords + BufferCount * TableBufferDwords;
+    public uint TableBlockDword => UsesTableAddress ? TableAddressDword : MemoryOffsetDword;
+
+    public uint TableFlattenedDword => UsesTableAddress ? 0 : TableBlockHeaderDwords + BufferCount * TableBufferDwords;
 
     public uint BufferLengthsDword => MemoryOffsetDword + (UsesTableBlock ? 2u : (MemoryOffsetCount + 3) / 4);
 
@@ -444,10 +458,14 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public uint BufferFormatsDword => CompareImagesDword + (CompareImageCount + 31) / 32;
     public uint HeapViewsDword => BufferFormatsDword + BufferFormatCount;
 
-    // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output, last in the shader data.
+    // The draw's VGT_OBJECT_ID of a pixel program that writes the ObjPrimID output.
     public uint ObjectIdDword => HeapViewsDword + HeapViewCount * HeapView.DwordCount;
 
-    public uint ShaderDataDwordCount => ObjectIdDword + (UsesObjectId ? 1u : 0u);
+    // The samples each pixel of a quad keeps, a byte per pixel.
+    public uint QuadCoverageDword => ObjectIdDword + (UsesObjectId ? 1u : 0u);
+
+    public uint TableAddressDword => QuadCoverageDword + (UsesQuadCoverage ? 1u : 0u);
+    public uint ShaderDataDwordCount => TableAddressDword + (UsesTableAddress ? 3u : 0u);
 
     // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
     // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
@@ -459,7 +477,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             var slot = buffers[i].FormatSlot;
             if (slot >= 0)
                 data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
-                    ? words[3] : 0;
+                    ? buffers[i].ReportsPages ? words[0] >> 2 | words[1] << 30 : words[3] : 0;
         }
     }
 
@@ -702,6 +720,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public static uint CountCallTargets(Gen5ShaderProgram program) =>
         (uint)Gen5ShaderCallLinker.CallTargets(program).Length;
 
+    // The words every device takes in one uniform buffer (maxUniformBufferRange is at least 16 KiB).
+    public const uint UniformWordLimit = (16 << 10) / sizeof(uint);
+
     // Allocates one program's bindings: buffers, image groups (one element per mip for a
     // dynamic-mip storage image), samplers, shared buffers, push data or its fallback.
     public static BindingLayout Allocate(
@@ -721,10 +742,15 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool usesTessellationData = false,
         bool usesObjectId = false,
         bool usesLocalDataShareSpill = false,
+        bool usesQuadCoverage = false,
+        bool uniformShaderData = false,
+        bool uniformFlattenedTable = false,
+        bool tableAddress = false,
         bool usesMeshLocalDataPool = false)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
+        tableAddress = tableAddress && flattened && !usesTableBlock && !uniformFlattenedTable;
         var shaderBaseDword = usesShaderBase ? (uint)userDataRegisters.Count : NoShaderBase;
         var memoryOffsetDword = (uint)userDataRegisters.Count + (usesShaderBase ? ShaderBaseDwordCount : 0);
         var memoryOffsetCount = usesTableBlock ? 0u : (uint)info.Buffers.Count;
@@ -741,7 +767,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (usesMeshLocalDataPool ? 1u : 0u) + (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            (usesObjectId ? 1u : 0u);
+            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u) + (tableAddress ? 3u : 0u);
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -807,14 +833,14 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FaultBuffer, []));
         }
 
-        if (flattened && !usesTableBlock)
+        if (flattened && !usesTableBlock && !tableAddress)
         {
-            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FlattenedResourceTable, []));
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.FlattenedResourceTable, [], uniformFlattenedTable));
         }
 
         if (shaderDataDwords != 0 && pushStart == PushData.NoStart)
         {
-            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ShaderData, []));
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.ShaderData, [], uniformShaderData && shaderDataDwords <= UniformWordLimit));
         }
 
         if (mipStatisticsCount != 0)
@@ -847,6 +873,11 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             descriptors.Add(new DescriptorBinding(DescriptorBindingKind.LocalDataShareSpill, []));
         }
 
+        if (info.Buffers.Any(static buffer => buffer.ReportsPages))
+        {
+            descriptors.Add(new DescriptorBinding(DescriptorBindingKind.StoredPages, []));
+        }
+
         return new BindingLayout
         {
             PushDataStartDword = pushStart,
@@ -859,11 +890,13 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             UsesDispatchThreadLimits = usesDispatchThreadLimits,
             UsesTessellationData = usesTessellationData,
             UsesTableBlock = usesTableBlock,
+            UsesTableAddress = tableAddress,
             UsesFlattenedTable = flattened,
             BufferCount = (uint)info.Buffers.Count,
             MipStatisticsCount = mipStatisticsCount,
             UsesMeshDrawParameters = usesMeshDrawParameters,
             UsesObjectId = usesObjectId,
+            UsesQuadCoverage = usesQuadCoverage,
             UsesMeshLocalDataPool = usesMeshLocalDataPool,
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
@@ -891,11 +924,13 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         UsesDispatchThreadLimits == other.UsesDispatchThreadLimits &&
         UsesTessellationData == other.UsesTessellationData &&
         UsesTableBlock == other.UsesTableBlock &&
+        UsesTableAddress == other.UsesTableAddress &&
         UsesFlattenedTable == other.UsesFlattenedTable &&
         BufferCount == other.BufferCount &&
         MipStatisticsCount == other.MipStatisticsCount &&
         UsesMeshDrawParameters == other.UsesMeshDrawParameters &&
         UsesObjectId == other.UsesObjectId &&
+        UsesQuadCoverage == other.UsesQuadCoverage &&
         UsesMeshLocalDataPool == other.UsesMeshLocalDataPool &&
         CallArgumentCount == other.CallArgumentCount &&
         CallTargetCount == other.CallTargetCount &&
@@ -907,7 +942,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         HeapViewCount == other.HeapViewCount &&
         UserDataRegisters.SequenceEqual(other.UserDataRegisters) &&
         Descriptors.Count == other.Descriptors.Count &&
-        Descriptors.Zip(other.Descriptors).All(pair => pair.First.Kind == pair.Second.Kind && pair.First.Resources.SequenceEqual(pair.Second.Resources));
+        Descriptors.Zip(other.Descriptors).All(pair => pair.First.Kind == pair.Second.Kind && pair.First.Uniform == pair.Second.Uniform &&
+            pair.First.Resources.SequenceEqual(pair.Second.Resources));
 
     public override bool Equals(object? obj) => Equals(obj as BindingLayout);
 
@@ -947,10 +983,12 @@ public static class BindingLayoutValidator
         var expected = BindingLayout.Allocate(info, userDataRegisters, usesGlobalDataShare,
             usesFlattenedTable, usesShaderBase, layout.AllocationCursor,
             layout.UsesDispatchThreadLimits, layout.UsesMeshDrawParameters, layout.CallArgumentCount, layout.CallTargetCount,
-            layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, usesBufferLengths: layout.UsesBufferLengths,
-            usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId,
+            layout.PushDataAtTop, tableBlock: layout.UsesTableBlock, tableAddress: layout.UsesTableAddress, usesBufferLengths: layout.UsesBufferLengths,
+            usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId, usesQuadCoverage: layout.UsesQuadCoverage,
             usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
-            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool);
+            usesMeshLocalDataPool: layout.UsesMeshLocalDataPool,
+            uniformShaderData: layout.Find(DescriptorBindingKind.ShaderData) is { Uniform: true },
+            uniformFlattenedTable: layout.Find(DescriptorBindingKind.FlattenedResourceTable) is { Uniform: true });
         if (!expected.Equals(layout))
         {
             throw new ResourcePlanException(
@@ -962,5 +1000,5 @@ public static class BindingLayoutValidator
     private static string Describe(BindingLayout layout) =>
         $"push={layout.PushDataStartDword}{(layout.PushDataAtTop ? "(top)" : "")} base={layout.ShaderBaseDword} offsets={layout.MemoryOffsetDword}+{layout.MemoryOffsetCount} table={layout.UsesTableBlock} " +
         $"user=[{string.Join(",", layout.UserDataRegisters)}] " +
-        string.Join(" ", layout.Descriptors.Select(binding => $"{binding.Kind}:{string.Join(",", binding.Resources)}"));
+        string.Join(" ", layout.Descriptors.Select(binding => $"{binding.Kind}{(binding.Uniform ? "(uniform)" : "")}:{string.Join(",", binding.Resources)}"));
 }

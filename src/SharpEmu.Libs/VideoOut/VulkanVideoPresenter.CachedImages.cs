@@ -132,10 +132,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Pooled;
         public bool InPool;
         public StagePreparationMemo? Preparation;
+        // The segment that holds the use of the image as it is bound here.
+        public long NotedIn;
 
         public ref readonly ImageRequest Request => ref RequestSource.Value.Request;
 
-        public void ReplaceRequest(in ImageRequest request) => RequestSource = TextureResolutionBox.Of(request);
+        public void ReplaceRequest(in ImageRequest request) => (RequestSource, NotedIn) = (TextureResolutionBox.Of(request), 0);
 
         public void CopyBindingFrom(TextureResource source)
         {
@@ -154,6 +156,7 @@ internal static unsafe partial class VulkanVideoPresenter
             MipViews = [];
             IsFeedbackSnapshot = false;
             IsHostMovie = false;
+            NotedIn = 0;
         }
 
         // Back to the state of a new object, so a reused one never carries a previous binding.
@@ -182,6 +185,7 @@ internal static unsafe partial class VulkanVideoPresenter
             MipViews = [];
             IsFeedbackSnapshot = false;
             Preparation = null;
+            NotedIn = 0;
         }
     }
 
@@ -585,6 +589,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return writes;
         }
 
+        private CommandBuffer BeginImageCommands()
+        {
+            EnsureBatchedGuestCommands();
+            return new CommandBuffer(CurrentRecording().RenderingHandle);
+        }
+
         // Final acquisition of the depth target: HTile clear state, the view and the layout.
         private void AcquireDepthAttachment(DepthAttachment depth, in GuestDepthState state)
         {
@@ -596,7 +606,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var useWrites = GetDepthWriteAspects(depth, state);
             depth.View = _imageCache.AcquireDepthTargetView(depth.ImageIdentifier, depth.Request,
                 new DepthTargetUse(useWrites, state.StencilTestEnable && (ViewFormatRules.DepthAspects(depth.Format) & ImageAspectFlags.StencilBit) != 0));
-            var command = BeginBatchedGuestCommands();
+            var command = BeginImageCommands();
             var resolution = depth.Resolution;
             var view = depth.Request.View;
             // View acquisition registers metadata before the queued clear can be recorded.
@@ -609,18 +619,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 depth.QueuedMetadataClear = false;
             }
-            if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
-            {
-                throw SubmissionScheduler.Fatal($"The HTile metadata could not be acquired for a depth clear: htile=0x{resolution.HtileAddress:X16}.");
-            }
 
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, view.BaseLayer);
             depth.ClearDepth = resolution.DepthClearEnabled || metadataClear;
             depth.ClearStencil = resolution.StencilClearEnabled;
             depth.ClearStencilValue = state.StencilClearValue;
-            if (metadataClear && !_imageCache.SetMetadataSlice(resolution.HtileAddress, view.BaseLayer, false))
+            if (resolution.HasHtile && depth.ClearDepth)
             {
-                throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{resolution.HtileAddress:X16} layer={view.BaseLayer}.");
+                ConsumeHtileClears(resolution.HtileAddress, view.BaseLayer, view.LayerCount);
             }
 
             var image = _imageCache.GetImage(depth.ImageIdentifier);
@@ -862,7 +868,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 var writes = _boundDepthLoadState.AttachmentWriteAspects(attachment.Backing.Format);
                 TransitionImage(attachment,
                     AccessFlags.DepthStencilAttachmentReadBit | (writes != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0),
-                    null, BeginBatchedGuestCommands());
+                    null, BeginImageCommands());
             }
 
             return storage;
@@ -917,11 +923,11 @@ internal static unsafe partial class VulkanVideoPresenter
                     AccessFlags.DepthStencilAttachmentReadBit |
                     (writes != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0),
                     new SubresourceRange(depthView.BaseLevel, depthView.LevelCount, depthView.BaseLayer, depthView.LayerCount),
-                    BeginBatchedGuestCommands());
+                    BeginImageCommands());
                 snapshot.Transition(
                     AccessFlags.ShaderReadBit,
                     range,
-                    BeginBatchedGuestCommands());
+                    BeginImageCommands());
             }
             else
             {
@@ -929,7 +935,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 snapshot.Transition(
                     AccessFlags.ShaderReadBit,
                     range,
-                    BeginBatchedGuestCommands());
+                    BeginImageCommands());
             }
 
             var preparation = RequirePreparation();
@@ -1063,7 +1069,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // Finish rendering before the transfer clear changes the image layout.
             EndRendering();
-            var command = BeginBatchedGuestCommands();
+            var command = BeginImageCommands();
             var view = depth.Request.View;
             TransitionImage(depth.Image!, AccessFlags.TransferWriteBit,
                 new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
@@ -1100,12 +1106,12 @@ internal static unsafe partial class VulkanVideoPresenter
                         AccessFlags.DepthStencilAttachmentReadBit |
                         (remainingWrites != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0),
                         new SubresourceRange(attachmentView.BaseLevel, attachmentView.LevelCount,
-                            attachmentView.BaseLayer, attachmentView.LayerCount), BeginBatchedGuestCommands());
+                            attachmentView.BaseLayer, attachmentView.LayerCount), BeginImageCommands());
                     break;
                 }
             }
             // The acquisitions can end the tick; the transitions record into the buffer that is current now.
-            var command = BeginBatchedGuestCommands();
+            var command = BeginImageCommands();
             foreach (var binding in bindings)
             {
                 if (binding.IsHostMovie || binding.CachedImage is not { } image)

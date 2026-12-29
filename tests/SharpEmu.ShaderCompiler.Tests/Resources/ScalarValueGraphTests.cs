@@ -141,7 +141,7 @@ public sealed class ScalarValueGraphTests
     [Fact]
     public void LowHalfOfConstantWideShiftNeedsOnlyTheLowWord()
     {
-        var graph = Extract(Program(EndProgram(0)), userDataCount: 2).Graph;
+        var graph = ScalarValueGraph.Build(Program(EndProgram(0)), 0, 2);
         var pair = graph.Operation(ScalarOperation.Construct64, ScalarValueType.U64, graph.UserData(0), graph.UserData(1));
         ScalarValue Low(uint count) => graph.Operation(ScalarOperation.Extract64, ScalarValueType.U32,
             graph.Operation(ScalarOperation.ShiftLeft64, ScalarValueType.U64, pair, graph.Constant(count)), graph.Constant(0u));

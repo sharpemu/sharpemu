@@ -94,14 +94,27 @@ public sealed unsafe partial class RenderHostDeviceTests
         using var presenter = new PresenterUnderTest(_vulkan!);
         presenter.LoadRenderingCommands();
         var harness = presenter.Harness;
-        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
-        var sampled = RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 8, 8);
-        uint[][] images = [new uint[8], new uint[8], sampled, [.. sampled]];
+        var address = harness.MapBacked(0x50000, ImageCacheTestSupport.ReadWrite);
+        uint[] Texture(int i) => RegisterWords.Texture(address + (uint)i * 4096, GuestPixelFormat.Bits32Float, 8, 8);
+        var sampled = Texture(0);
+        uint[][] images = [new uint[8], new uint[8], sampled, [.. sampled], .. Enumerable.Range(1, 63).Select(Texture)];
         var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xB6,
             new ShaderResourceInfo { Images = images.Select(_ => SampledImage).ToList() });
         var first = BindStageImages(presenter, program, images, 0x1000);
         _ = BindStageImages(presenter, program, images, 0x1000);
         Assert.Equal(first, BindStageImages(presenter, program, images, 0x1000));
+
+        // A new collection rechecks all 65 distinct slots without allocating another array.
+        presenter.Run(() =>
+        {
+            harness.Images.RunGarbageCollector();
+            presenter.RenderHost.ResetBindings();
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            var stage = new ShaderStageResources(program, new ResourceSnapshot { Images = images }, 0x1000);
+            var before = GC.GetAllocatedBytesForCurrentThread();
+            presenter.RenderHost.PrepareBindings(stage);
+            Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
+        });
 
         var old = presenter.Run(() => harness.Images.GetImage(first[2].Image));
         presenter.Run(() => harness.Images.DeleteImageForTest(first[2].Image));

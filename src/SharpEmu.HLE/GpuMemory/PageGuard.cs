@@ -22,7 +22,7 @@ public sealed class PageGuard : IDisposable
     private const int MergeGapPages = 64;
     private static long _nextWriteRestorationVersion;
 
-    private struct PageCounts
+    internal struct PageCounts
     {
         private byte _value;
 
@@ -94,31 +94,73 @@ public sealed class PageGuard : IDisposable
         }
     }
 
-    private sealed class PageBlock
+    internal sealed class PageBlock
     {
-        public int Lock;
+        // One bit for 16 pages. Who changes pages holds theirs until the host has followed.
+        public long Lock;
         public readonly PageCounts[] Pages = new PageCounts[PagesPerBlock];
         public long[]? WriteRestorations;
+
+        // Takes all of the wanted bits, or none and returns 0. Of the others it takes those that nobody holds.
+        public long TryLock(long wanted, long others)
+        {
+            var held = Volatile.Read(ref Lock);
+            var bits = wanted | others & ~held;
+            return (held & wanted) == 0 && Interlocked.CompareExchange(ref Lock, held | bits, held) == held ? bits : 0;
+        }
     }
 
+    private static long LockBits(int firstPage, int endPage) => (long)(ulong.MaxValue << firstPage / 16 & ulong.MaxValue >> 63 - (endPage - 1) / 16);
+
     // This lock runs in the fault handler. It must not allocate.
-    private readonly ref struct BlockLock
+    internal readonly struct BlockLock : IDisposable
     {
         private readonly PageBlock _block;
+        public readonly long Bits;
 
-        public BlockLock(PageBlock block)
+        public BlockLock(PageBlock block, long wanted = -1, long others = 0)
         {
             _block = block;
-            if (Interlocked.CompareExchange(ref block.Lock, 1, 0) != 0)
+            if ((Bits = block.TryLock(wanted, others)) == 0)
             {
                 using var profile = GpuMemoryAccessProfile.MeasureAccess(
                     GpuMemoryAccessProfile.Operation.PageLockWait, GpuMemoryAccessProfile.Operation.FaultPageLockWait);
-                do { Thread.SpinWait(1); }
-                while (Interlocked.CompareExchange(ref block.Lock, 1, 0) != 0);
+                var turns = 0;
+                do { RegionLock.WaitTurn(ref turns); }
+                while ((Bits = block.TryLock(wanted, others)) == 0);
             }
         }
 
-        public void Dispose() => Volatile.Write(ref _block.Lock, 0);
+        public void Dispose() => Interlocked.And(ref _block.Lock, ~Bits);
+    }
+
+    // The pages of a store that faulted, on their way to the host. Their lock was taken under the region's, so later changes of them come behind this one.
+    internal readonly struct Opening(PageGuard guard, PageBlock block, BlockLock held, ulong blockBase, int start, int end, bool closedForReads, ProtectionCause cause)
+    {
+        public void Finish()
+        {
+            if (guard is null) return;
+            using (held)
+            {
+                guard.ChangePages(block, blockBase, start, end, false, false, false, default, cause);
+                if (closedForReads) guard.ChangePages(block, blockBase, start, start + 1, false, true, false, default, ProtectionCause.GpuReadRelease);
+            }
+        }
+    }
+
+    // closedForReads: the first of the pages.
+    internal Opening BeginOpening(ulong blockBase, int start, int end, bool closedForReads, ProtectionCause cause)
+    {
+        var block = FindBlock(blockBase)!;
+        return new Opening(this, block, new BlockLock(block, LockBits(start, end)), blockBase, start, end, closedForReads, cause);
+    }
+
+    // A region calls a page writable before the host has opened it.
+    internal void AwaitOpening(ulong address, ulong size)
+    {
+        if (FindBlock(address) is not { } block) return;
+        var busy = LockBits((int)(address % BlockBytes / PageBytes), (int)((address % BlockBytes + size - 1) / PageBytes) + 1);
+        for (var turns = 0; (busy &= Volatile.Read(ref block.Lock)) != 0;) RegionLock.WaitTurn(ref turns);
     }
 
     private readonly IGuestAddressSpace _addressSpace;
@@ -436,8 +478,9 @@ public sealed class PageGuard : IDisposable
         ApplyAccess(runStart, end - runStart, runAllowedAccess, ProtectionCause.MappingReapply);
     }
 
-    private struct BlockUpdate(ulong blockBase, bool track, bool isRead, ProtectionCause cause)
+    private struct BlockUpdate(ulong blockBase, bool track, bool isRead, ProtectionCause cause, long held)
     {
+        public readonly long Held = held;
         public readonly ulong BlockBase = blockBase;
         public readonly bool Track = track;
         public readonly bool IsRead = isRead;
@@ -453,10 +496,18 @@ public sealed class PageGuard : IDisposable
 
     private void UpdateBlock(PageBlock block, ulong blockBase, int first, int last, bool track, bool isRead, bool masked, in PageMask mask, ProtectionCause cause)
     {
-        using var _ = new BlockLock(block);
+        // A host call can go across a gap in the mask. Nobody waits for the pages of the gap: a store may be opening one of them.
+        long wanted = 0, range = LockBits(first, last);
+        foreach (var (start, end) in mask) wanted |= LockBits(start, end);
+        using var held = new BlockLock(block, masked ? wanted : range, range);
         // Allocate before adding protection, never while resolving a fault.
-        if (track) block.WriteRestorations ??= new long[PagesPerBlock];
-        var update = new BlockUpdate(blockBase, track, isRead, cause);
+        if (track && block.WriteRestorations is null) Interlocked.CompareExchange(ref block.WriteRestorations, new long[PagesPerBlock], null);
+        ChangePages(block, blockBase, first, last, track, isRead, masked, mask, cause, held.Bits);
+    }
+
+    private void ChangePages(PageBlock block, ulong blockBase, int first, int last, bool track, bool isRead, bool masked, in PageMask mask, ProtectionCause cause, long held = 0)
+    {
+        var update = new BlockUpdate(blockBase, track, isRead, cause, held);
         if (masked)
         {
             foreach (var (start, end) in mask)
@@ -535,7 +586,7 @@ public sealed class PageGuard : IDisposable
     {
         // Limit reprotection of clean pages between dirty runs during a sweep.
         var limit = update.Cause == ProtectionCause.SweepReprotect ? 16 : MergeGapPages;
-        if (start - update.UniformEnd > limit)
+        if (start - update.UniformEnd > limit || (LockBits(update.UniformEnd, start) & ~update.Held) != 0)
         {
             return false;
         }

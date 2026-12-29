@@ -604,6 +604,8 @@ public static partial class Gen5SpirvTranslator
         private void UpdatePairedMeshPredicate(uint register, uint value)
         {
             var registers = _meshLaneRegisters[(int)(register & 1)];
+            // A scalar write can change either half's EXEC.
+            if (register >= 126) FlushDeferredGuards();
             var predicate = register >= 126 ? registers.Execution : registers.Comparison;
             var laneBit = ShiftLeftLogical(UInt(1), Load(_uintType, _subgroupInvocationIdInput));
             Store(predicate, IsNotZero(BitwiseAnd(value, laneBit)));
@@ -617,10 +619,11 @@ public static partial class Gen5SpirvTranslator
                 IAdd(Load(_uintType, _subgroupInvocationIdInput), UInt((uint)_logicalHalf * 32)));
         }
 
-        private uint ExecutionWaveMask() => _pairedMeshLanes ? LoadS64(126) : _waveLowering.CurrentExecMask();
+        private uint ExecutionWaveMask() => _pairedMeshLanes ? LoadS64(126) : ReadsMaskWords ? Widen(LoadS(126)) : _waveLowering.CurrentExecMask();
 
         private uint WaveMaskHasLanes(uint register) => _pairedMeshLanes
             ? IsNotZero64(LoadS64(register))
+            : ReadsMaskWords ? IsNotZero(LoadS(register))
             : WaveMaskAny(register, register == 126 ? _exec : _vcc);
 
         private uint ShufflePairedValue(uint low, uint high, uint lane)

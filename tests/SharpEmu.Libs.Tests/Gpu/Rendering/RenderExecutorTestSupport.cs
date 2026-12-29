@@ -267,7 +267,7 @@ internal sealed class RecordingRenderHost : IRenderHost
     public DepthAttachmentAcquisition AcquireDepthAttachment(in DepthAttachmentState depth)
     {
         var target = depth.Target.Target;
-        Calls.Add($"acquire_depth {target.DepthAddress:X} image={depth.Image.Index} clear={depth.Target.State.DepthClearEnabled}");
+        Calls.Add($"acquire_depth {target.DepthAddress:X} image={depth.Image.Index} clear={depth.Target.State.DepthClearEnabled} layers={target.Request.View.LayerCount}");
         return new DepthAttachmentAcquisition(
             new ImageView(0x2000 + depth.Image.Index),
             ImageSamples.TryGetValue(target.DepthAddress, out var samples) ? samples : target.Samples,
@@ -405,6 +405,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool MayHoldGpuWrites(ulong address, ulong size) => GpuWrittenRanges;
 
+    public bool HasUnreportedStores { get; set; }
+
     public bool ShareIndexedBindings { get; set; }
 
     // The answer CanShareIndexedBindings gives once an indexed guard pass ran: the presenter's guard ends the rendering
@@ -500,6 +502,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void ShaderWriteBarrier(PipelineStageFlags sourceStages) => Calls.Add($"write_barrier {sourceStages}");
 
+    public void PrepareMemoryWritingDraw() => Calls.Add("prepare_store");
     public void ShaderWriteHazardBarrier() => Calls.Add("write_hazard_barrier");
 
     public void ShaderAccessBarrier() => Calls.Add("access_barrier");
@@ -590,10 +593,13 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool CoversMetadata(ulong address, ulong size) => MetadataHost?.CoversMetadata(address, size) ?? IsMetadata(address);
 
-    public bool ClearMetadata(ulong address)
+    public readonly List<(uint? Word, ulong Size)> MetadataClearWords = [];
+
+    public bool ClearMetadata(ulong address, uint? word, ulong size)
     {
         Calls.Add($"clear_metadata {address:X}");
-        return MetadataHost?.ClearMetadata(address) ?? ClearableMetadata.Contains(address);
+        MetadataClearWords.Add((word, size));
+        return MetadataHost?.ClearMetadata(address, word, size) ?? ClearableMetadata.Contains(address);
     }
 
     public bool ClearRewrittenHtile(ulong address, ulong size)
@@ -636,6 +642,7 @@ internal sealed class RecordingRenderHost : IRenderHost
 // Hands back the configured programs and records every pipeline request.
 internal sealed class FakePipelineProvider : IShaderPipelineProvider
 {
+    public bool RetryGraphics { get; set; }
     public GraphicsPrograms Graphics { get; set; } = RenderExecutorFixtures.Programs();
 
     public bool MeshShadersSupported { get; set; }
@@ -675,6 +682,7 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
         bool pixelActive,
         bool depthBound)
     {
+        if (RetryGraphics) throw new SerialResolveRequiredException("pending input");
         Calls.Add($"get_graphics_programs pixelActive={pixelActive}");
         ExportMappings.Add(targetExportMapping.ToArray());
         return Graphics;
@@ -740,6 +748,14 @@ internal sealed class FakePipelineProvider : IShaderPipelineProvider
     public List<(ulong Hash, bool Slow)> RecordedLinkedCompiles { get; } = [];
 
     public bool IsSlowLinkedCompile(ulong hash) => SlowLinkedPrograms.Contains(hash);
+
+    public bool SmallModules { get; set; }
+
+    // Completes when the compile has to wait for memory.
+    public Task HeldBack { get; set; } = new TaskCompletionSource().Task;
+
+    public Task? SmallModuleCompile(ShaderProgram program) =>
+        SmallModules && !HeldBack.IsCompleted && PendingComputeCompletion is { } compile ? Task.WhenAny(compile, HeldBack) : null;
 
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) => RecordedLinkedCompiles.Add((hash, slow));
 

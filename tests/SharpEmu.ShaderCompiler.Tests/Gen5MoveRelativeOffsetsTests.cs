@@ -94,6 +94,24 @@ public sealed class Gen5MoveRelativeOffsetsTests
         Assert.Equal(new uint[] { 0, 3, 6, 9 }, Analyze(subsets.Covers)[move]);
     }
 
+    // Without a lane the read takes lane zero, which the index write may have missed.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnIndexReadInLanesTheMoveDoesNotRunIn_StaysUnbounded(bool restores)
+    {
+        Scalar("SMovB32", 2, Gen5Operand.Scalar(126));
+        Scalar("SAndB32", 126, Gen5Operand.Scalar(126), Gen5Operand.Scalar(8));
+        Vector("VBfeU32", 11, Gen5Operand.Vector(5), Constant(Four), Constant(Two));
+        Add("VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Scalar(4)], [Gen5Operand.Vector(11)]);
+        Scalar("SMovB32", M0, Gen5Operand.Scalar(4));
+        if (restores) Scalar("SMovB32", 126, Gen5Operand.Scalar(2));
+        var move = MoveRelative();
+        var subsets = new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32: true);
+
+        Assert.Equal(!restores, Analyze(subsets.Covers).ContainsKey(move));
+    }
+
     [Fact]
     public void ALoopThatRewritesTheIndex_StaysUnbounded()
     {
@@ -126,6 +144,20 @@ public sealed class Gen5MoveRelativeOffsetsTests
     }
 
     [Fact]
+    public void FirstSetBitTimesThree_SelectsOnlyItsRelativeRegisters()
+    {
+        Vector("VCndmaskB32", 6, Constant(Two), Constant(Four));
+        _program[^1] = _program[^1] with { Control = new Gen5SdwaControl(6, 0, 6, 6, false, false, 0, 0, 0, false, null) };
+        Vector("VOrB32", 7, Gen5Operand.Vector(6), Constant(Four));
+        Add("VFfblB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Vector(8)], [Gen5Operand.Vector(7)]);
+        Vector("VLshlAddU32", 9, Gen5Operand.Vector(8), Constant(129), Gen5Operand.Vector(8));
+        Add("VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Scalar(M0)], [Gen5Operand.Vector(9)]);
+        var move = MoveRelative();
+
+        Assert.Equal(new uint[] { 3, 6 }, Analyze((_, _) => true)[move]);
+    }
+
+    [Fact]
     public void BitFieldTimesAConstant_GivesEveryMultiple()
     {
         Scalar("SBfeU32", 106, Gen5Operand.Scalar(32), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x0003000C));
@@ -150,6 +182,17 @@ public sealed class Gen5MoveRelativeOffsetsTests
     public void UserDataOrLoadedValues_StayUnbounded()
     {
         Scalar("SMovB32", M0, Gen5Operand.Scalar(30));
+        var move = MoveRelative();
+
+        Assert.False(Analyze().ContainsKey(move));
+    }
+
+    [Fact]
+    public void ASaveexecInBetween_ReplacesExec()
+    {
+        Scalar("SMovB32", 126, Constant(Two));
+        Scalar("SOrSaveexecB32", 20, Constant(Four));
+        Scalar("SMovB32", M0, Gen5Operand.Scalar(126));
         var move = MoveRelative();
 
         Assert.False(Analyze().ContainsKey(move));
@@ -185,6 +228,19 @@ public sealed class Gen5MoveRelativeOffsetsTests
         _program[branchIndex + 2] = skip with { Words = [0xBF820000u | (ushort)(short)((int)(move + 4 - skip.Pc - 4) / 4)] };
 
         Assert.Equal(new uint[] { 0, 1, 2, 3, 4, 5, 6, 7 }, Analyze()[move]);
+    }
+
+    [Theory]
+    [InlineData(6u, false)]
+    [InlineData(7u, true)]
+    public void AForwardBranchKeepsTheIndexOnlyIfBothPathsDo(uint destination, bool bounded)
+    {
+        Vector("VAndB32", 6, Constant(Three), Gen5Operand.Vector(5));
+        Branch("SCbranchExecz", _pc + 8);
+        Vector("VAddU32", destination, Gen5Operand.Vector(5), Constant(Two));
+        Add("VReadfirstlaneB32", Gen5ShaderEncoding.Vop1, [Gen5Operand.Scalar(M0)], [Gen5Operand.Vector(6)]);
+        var move = MoveRelative();
+        Assert.Equal(bounded, Analyze((_, _) => true).ContainsKey(move));
     }
 
     [Fact]

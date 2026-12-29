@@ -105,6 +105,41 @@ public sealed class SubmissionSchedulerTests
         Assert.Equal(4UL, _device.Submits[1].Tick);
     }
 
+    // The queue can be taken for a while. The thread that records goes on, and a thread that needs the work waits for it.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public void AHandOffLeavesTheWaitForTheQueueToOthers(int batches)
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        var last = 2 * (ulong)batches;
+        var reader = new Thread(() => scheduler.Timeline.Wait(last)) { IsBackground = true };
+        var recorder = new Thread(() =>
+        {
+            for (var batch = 0; batch < batches; batch++)
+            {
+                scheduler.FlushDeferred([]);
+                scheduler.HandOff(ulong.MaxValue);
+            }
+        }) { IsBackground = true };
+        bool passed;
+        lock (_device.QueueGate)
+        {
+            recorder.Start();
+            passed = recorder.Join(5000);
+            reader.Start();
+            Assert.False(reader.Join(100));
+            Assert.Empty(_device.Submits);
+        }
+
+        recorder.Join();
+        Assert.True(reader.Join(5000));
+        Assert.True(passed);
+        Assert.Equal(last, scheduler.HandedOffTick);
+        Assert.Equal(Enumerable.Range(1, batches).Select(static batch => 2 * (ulong)batch), _device.Submits.Select(static submit => submit.Tick));
+    }
+
     [Fact]
     public void FailedHandoffNeverWaitsOnTheRejectedTick()
     {
@@ -136,7 +171,8 @@ public sealed class SubmissionSchedulerTests
         scheduler.EndRecording(worker);
         var first = scheduler.FlushDeferred([worker]);
         var second = scheduler.FlushDeferred([]);
-        scheduler.EnsureReadbackSubmitted(first);
+        scheduler.HandOff(first);
+        scheduler.EnsureSubmitted(second);
         Assert.Equal((2, first), _device.ReadbackBoundary);
         Assert.Equal(second, Assert.Single(_device.Submits).Tick);
     }

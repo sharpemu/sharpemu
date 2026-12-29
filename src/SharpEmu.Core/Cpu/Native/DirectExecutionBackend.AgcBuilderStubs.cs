@@ -51,7 +51,8 @@ public sealed unsafe partial class DirectExecutionBackend
 				EmitAgcContextStateBuilder(a, slow);
 				break;
 			case AgcBuilderStub.InterpolantMapping:
-				EmitAgcInterpolantMapping(a, slow);
+			case AgcBuilderStub.InterpolantMapping2:
+				EmitAgcInterpolantMapping(a, slow, second: kind == AgcBuilderStub.InterpolantMapping2);
 				break;
 			default:
 				throw new ArgumentOutOfRangeException(nameof(kind), kind, "Unknown AGC builder stub.");
@@ -545,7 +546,8 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.ret();
 	}
 
-	private static void EmitAgcInterpolantMapping(Assembler a, Label slow)
+	// The second form refuses the tables that the first one cuts short or reads as empty, and it packs a mode of its own.
+	private static void EmitAgcInterpolantMapping(Assembler a, Label slow, bool second)
 	{
 		const int Registers = AgcExports.InterpolantStubRegisters;
 		const int TableBytes = Registers * 8;
@@ -574,8 +576,14 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(r8d, __dword_ptr[rdx + AgcExports.InterpolantStubInputCountOffset]);
 		a.test(r8d, r8d);
 		a.jz(compute);
+		if (second)
+		{
+			a.cmp(r8d, Registers);
+			a.ja(slow);
+		}
+
 		a.test(r9, r9);
-		a.jz(noInputs);
+		a.jz(second ? slow : noInputs);
 		a.test(rsi, rsi);
 		a.jz(slow);
 		EmitGuestUserPointerCheck(a, rsi, slow);
@@ -584,6 +592,12 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.movzx(r11d, __word_ptr[rsi + AgcExports.InterpolantStubOutputCountOffset]);
 		a.test(r10, r10);
 		a.jnz(outputsCounted);
+		if (second)
+		{
+			a.test(r11d, r11d);
+			a.jnz(slow);
+		}
+
 		a.xor(r11d, r11d);
 		a.Label(ref outputsCounted);
 		a.test(r11d, r11d);
@@ -689,6 +703,26 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.and(ebx, 3);
 		a.shl(ebx, 8);
 		a.or(esi, ebx);
+		if (second)
+		{
+			// Mode 2 has bit 20 of the other modes in bit 5, and the high default in the low one, too.
+			var packed = a.CreateLabel();
+			a.mov(ebx, eax);
+			a.and(ebx, 0x0030_0000);
+			a.cmp(ebx, 0x0020_0000);
+			a.jne(packed);
+			a.mov(ebx, esi);
+			a.shr(ebx, 15);
+			a.and(ebx, 0x20);
+			a.mov(ebp, esi);
+			a.shr(ebp, 13);
+			a.and(ebp, 0x300);
+			a.and(esi, ~0x0010_0320);
+			a.or(esi, ebx);
+			a.or(esi, ebp);
+			a.Label(ref packed);
+		}
+
 		a.mov(__dword_ptr[rsp + rcx * 8 + 4], esi);
 		a.inc(ecx);
 		a.jmp(input);

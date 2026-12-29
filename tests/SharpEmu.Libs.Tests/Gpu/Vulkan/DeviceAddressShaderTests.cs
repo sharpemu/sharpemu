@@ -645,6 +645,39 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(WaterfallReadsTheBufferDescriptorEachLaneSelected));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [InlineData(false, true)]
+    public void ScalarReadOfAStoredDescriptorUsesItsNewAddress(bool buffer, bool strideFirst = false)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        var high = Gen5Operand.Scalar(AddressHigh);
+        var stride = Operand(0x40000);
+        var program = Program(
+            MoveScalarRegister(0, 4, AddressLow),
+            Sop2(4, "SOrB32", 5, strideFirst ? stride : high, strideFirst ? high : stride),
+            MoveScalar(12, 6, 64),
+            MoveScalar(16, 7, 0x16204),
+            MoveVector(20, 2, (uint)GuestBase + 64),
+            BufferAccess(28, "BufferStoreDword", 4, 16, vectorData: 2),
+            buffer ? ScalarBufferLoad(36, 4, 8, immediateOffset: 16) : ScalarLoad(36, AddressLow, 8, immediateOffset: 16),
+            MoveScalar(44, 9, 0x40000),
+            MoveScalar(48, 10, 1),
+            MoveScalar(52, 11, 0x16204),
+            MoveVector(56, 3, 123),
+            BufferAccess(60, "BufferStoreDword", 8, vectorData: 3),
+            EndProgram(68));
+        var run = new Run(vulkan, program);
+        run.MapResult(GuestBase);
+        run.Dispatch(GuestBase);
+        Assert.Equal(123u, run.ResultWord(64));
+        Assert.All(run.FaultWords(), word => Assert.Equal(0u, word));
+        run.Finish(output, nameof(ScalarReadOfAStoredDescriptorUsesItsNewAddress));
+    }
+
     [Fact]
     public void DescriptorLoadedThroughRuntimeScalarAddress_ReadsTheBuffer()
     {
@@ -1365,6 +1398,8 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         public ShaderCompileRequest Request { get; }
 
         public uint[] Spirv { get; }
+
+        public void MapResult(ulong guestPage) => _pages[guestPage] = _result;
 
         public byte[] MapPage(ulong guestPage, byte[] bytes)
         {

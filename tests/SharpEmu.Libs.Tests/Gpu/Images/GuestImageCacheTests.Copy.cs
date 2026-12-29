@@ -65,4 +65,25 @@ public sealed partial class GuestImageCacheTests
         Assert.False(harness.Worker.Run(() => harness.Images.TryCopyImage(source, destination)));
         harness.Shutdown();
     }
+
+    // A read behind a read has no barrier. So the one in front of the tiler also covers the copy that can follow.
+    [Fact]
+    public void ACopyBehindTheTilerSeesWhatWasWrittenInFrontOfIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint size = 0x10000;
+        var address = harness.MapBacked(size, ReadWrite);
+        var request = LinearRequest(address, size, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 128, 1), 1, 4, 1);
+        request.Description.TileMode = GuestTileMode.RenderTarget;
+        var image = harness.Image(harness.Acquire(ref request));
+        harness.Worker.Run(() =>
+        {
+            Assert.True(harness.Images.TryClearImageFromBuffer(address, size, 0x77777777));
+            var buffer = harness.Cache.GetBuffer(harness.Cache.FindBuffer(address, size));
+            Assert.True(harness.Images.TrySynchronizeBufferFromImage(buffer, address, size));
+            Assert.Equal(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, image.Backing.State.Access);
+        });
+        harness.Shutdown();
+    }
 }

@@ -30,6 +30,10 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
     private const uint SEC_RESERVE = 0x4000000;
     private static readonly nint InvalidHandle = -1;
 
+    // Windows moves pages in the background to put large ones together. For each page it goes through all views of the page's section,
+    // under a lock that mapping and unmapping a view take. A title maps tens of thousands of views, so a backing has many sections.
+    internal const ulong SectionBytes = 64UL << 20;
+
     public WindowsHostViews()
     {
         GetSystemInfo(out var info);
@@ -56,28 +60,43 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             return false;
         }
 
-        var handle = CreateFileMappingW(InvalidHandle, null, PAGE_EXECUTE_READWRITE | (demandCommitted ? SEC_RESERVE : SEC_COMMIT),
-            (uint)(size >> 32), (uint)size, null);
-        if (handle == 0)
-        {
-            return false;
-        }
-
         // Keep the host alias above the guest mapping range.
         var requirements = new MemoryAddressRequirements
         {
             LowestStartingAddress = (void*)(WindowsGuestAddressReservation.DataStart + WindowsGuestAddressReservation.DataSize),
         };
         var parameter = new MemoryExtendedParameter { Type = 1, Pointer = &requirements };
-        var alias = FailAliasMapForTests ? null : MapViewOfFile3(
-            handle, GetCurrentProcess(), null, 0, (nuint)size, 0, PAGE_READWRITE, &parameter, 1);
-        if (alias == null)
+        var process = GetCurrentProcess();
+        var alias = (ulong)VirtualAlloc2(process, null, (nuint)size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, &parameter, 1);
+        if (alias == 0)
         {
-            CloseHandle(handle);
             return false;
         }
 
-        backing = new HostBackingObject((ulong)alias, size, ReleaseBackingObject) { Handle = handle, DemandCommitted = demandCommitted };
+        var created = new HostBackingObject(alias, size, ReleaseBackingObject)
+        {
+            Sections = new nint[(size - 1) / SectionBytes + 1],
+            PartBytes = SectionBytes,
+            DemandCommitted = demandCommitted,
+        };
+        for (ulong offset = 0; offset < size; offset += SectionBytes)
+        {
+            var part = (void*)(alias + offset);
+            var bytes = created.BytesInPart(offset, size - offset);
+            var last = offset + bytes == size;
+            var section = CreateFileMappingW(InvalidHandle, null, PAGE_EXECUTE_READWRITE | (demandCommitted ? SEC_RESERVE : SEC_COMMIT),
+                0, (uint)bytes, null);
+            created.Sections[offset / SectionBytes] = section;
+            if (section == 0 || (last && FailAliasMapForTests) ||
+                (!last && !VirtualFree(part, (nuint)bytes, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) ||
+                MapViewOfFile3(section, process, part, 0, (nuint)bytes, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, null, 0) == null)
+            {
+                created.Dispose();
+                return false;
+            }
+        }
+
+        backing = created;
         failure = HostViewFailure.None;
         return true;
     }
@@ -97,8 +116,14 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             if (backing.Committed.Contains(offset, size))
                 return true;
             backing.NativeCommits++;
-            if (VirtualAlloc((void*)(backing.AliasBase + offset), (nuint)size, MEM_COMMIT, PAGE_READWRITE) == null)
-                return false;
+            for (ulong done = 0; done < size;)
+            {
+                var bytes = backing.BytesInPart(offset + done, size - done);
+                if (VirtualAlloc((void*)(backing.AliasBase + offset + done), (nuint)bytes, MEM_COMMIT, PAGE_READWRITE) == null)
+                    return false;
+                done += bytes;
+            }
+
             backing.Committed.Add(offset, size);
             return true;
         }
@@ -200,7 +225,7 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
                 return false;
             }
 
-            if (!HostViewMemory.IsValidOffset(backing, offset, size, PageSize))
+            if (!HostViewMemory.IsValidOffset(backing, offset, size, PageSize) || backing.BytesInPart(offset, size) != size)
             {
                 failure = HostViewFailure.OffsetOutOfBounds;
                 return false;
@@ -217,7 +242,7 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
             var process = GetCurrentProcess();
             void* ptr;
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.HostViewNativeMap))
-                ptr = MapViewOfFile3(backing.Handle, process, (void*)address, offset, (nuint)size, MEM_REPLACE_PLACEHOLDER, mapProtection, null, 0);
+                ptr = MapViewOfFile3(backing.Sections[offset / SectionBytes], process, (void*)address, offset % SectionBytes, (nuint)size, MEM_REPLACE_PLACEHOLDER, mapProtection, null, 0);
             if (ptr == null)
             {
                 failure = HostViewFailure.PlaceholderMapFailed;
@@ -367,8 +392,15 @@ internal sealed unsafe partial class WindowsHostViews : IHostViewMemory
 
     private static void ReleaseBackingObject(HostBackingObject backing)
     {
-        UnmapViewOfFile((void*)backing.AliasBase);
-        CloseHandle(backing.Handle);
+        for (var index = 0; index < backing.Sections.Length; index++)
+        {
+            // Only a creation that failed leaves a part without a view. One without a section is still reserved together with all behind it.
+            var part = (void*)(backing.AliasBase + (ulong)index * SectionBytes);
+            var section = backing.Sections[index];
+            if (section == 0 || !UnmapViewOfFile(part)) VirtualFree(part, 0, MEM_RELEASE);
+            if (section == 0) break;
+            CloseHandle(section);
+        }
     }
 
     private static uint GetNativeProtection(HostPageProtection protection) => protection switch

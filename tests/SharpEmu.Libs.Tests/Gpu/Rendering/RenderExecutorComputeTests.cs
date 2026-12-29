@@ -124,6 +124,18 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 2, 1);
     }
 
+    [Fact]
+    public void AnIndirectDispatchWaitsForItsPipelineOnlyWhenItRunsGroups()
+    {
+        const ulong counts = RecordingRenderHost.MemoryBase + 0x60_0000;
+        _pipelines.PendingComputeCompletion = Task.FromException(new InvalidOperationException("Waited."));
+        _executor.Dispatch(5, Banks(), 0, 0, 0, 0x41, counts);
+        AssertNotDispatched();
+
+        Assert.True(_host.GuestMemory.TryWrite(counts, [4, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]));
+        Assert.Throws<InvalidOperationException>(() => _executor.Dispatch(6, Banks(), 0, 0, 0, 0x41, counts));
+    }
+
     // A program linked with its callees can take the driver minutes to compile: its dispatch is skipped while the module
     // compiles, before any command is recorded for it, and runs once the module is ready.
     [Fact]
@@ -162,6 +174,34 @@ public sealed class RenderExecutorComputeTests : IDisposable
         });
         _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
         AssertDispatched(4, 2, 1);
+    }
+
+    // What a skipped dispatch would have set up is missing for the rest of the session.
+    [Fact]
+    public void LinkedProgram_WithASmallModuleWaitsLongerThanTheBound()
+    {
+        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 100;
+        _pipelines.SmallModules = true;
+        _pipelines.PendingComputeCompletion = Task.Delay(200);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x123B, Bindings = new BindingLayout { CallTargetCount = 1 } };
+        _pipelines.Compute = ComputeProgram(Stage(program));
+        _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
+        AssertDispatched(4, 2, 1);
+    }
+
+    [Fact]
+    public void LinkedProgram_WithASmallModuleThatIsHeldBackIsSkippedAtOnce()
+    {
+        _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 100;
+        _executor.SlowLinkedCompileRecordTicks = System.Diagnostics.Stopwatch.Frequency * 5;
+        _pipelines.SmallModules = true;
+        _pipelines.PendingComputeCompletion = new TaskCompletionSource().Task;
+        _pipelines.HeldBack = Task.Delay(100);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x123C, Bindings = new BindingLayout { CallTargetCount = 1 } };
+        _pipelines.Compute = ComputeProgram(Stage(program));
+        _executor.Dispatch(5, Banks(), 4, 2, 1, 0x41);
+        AssertNotDispatched();
+        Assert.Empty(_pipelines.RecordedLinkedCompiles);
     }
 
     [Fact]
@@ -234,7 +274,6 @@ public sealed class RenderExecutorComputeTests : IDisposable
     public void LinkedProgram_StillCompilingAfterTheRecordThreshold_IsRecordedSlowOnce()
     {
         _executor.LinkedCompileWait = System.Diagnostics.Stopwatch.Frequency / 50;
-        _executor.SlowLinkedCompileRecordTicks = System.Diagnostics.Stopwatch.Frequency / 10;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _pipelines.PendingComputeCompletion = completion.Task;
         var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0x1239, Bindings = new BindingLayout { CallTargetCount = 1 } };
@@ -243,7 +282,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertNotDispatched();
         Assert.Empty(_pipelines.RecordedLinkedCompiles);
 
-        Thread.Sleep(150);
+        _executor.SlowLinkedCompileRecordTicks = _executor.LinkedCompileWait;
         _executor.Dispatch(6, Banks(), 4, 2, 1, 0x41);
         _executor.Dispatch(7, Banks(), 4, 2, 1, 0x41);
         AssertNotDispatched();
@@ -728,6 +767,19 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(4, 1, 1);
     }
 
+    // The call of a function that the program does not hold is reported only when the program runs.
+    [Fact]
+    public void MetadataClear_RefusesAProgramWithCalls()
+    {
+        _host.ClearableMetadata.Add(MetadataAddress);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Buffers = [new(false, true, false, false, false, 4)], IsLinked = true };
+        _pipelines.Compute = ComputeProgram(Stage(program, buffers: [BufferDescriptor(MetadataAddress, 4, 16)]));
+        _executor.Dispatch(1, Banks(), 4, 1, 1, 0x41);
+
+        Assert.DoesNotContain(_host.Calls, c => c.StartsWith("clear_metadata", StringComparison.Ordinal));
+        AssertDispatched(4, 1, 1);
+    }
+
     [Fact]
     public void MetadataClear_WithAMismatchedBufferCountIsFatal()
     {
@@ -774,6 +826,40 @@ public sealed class RenderExecutorComputeTests : IDisposable
                 WorkgroupRegister = 8, Stage = input.Stage,
             },
         };
+    }
+
+    // A dispatch taken as a metadata clear hands over the word it fills with and the size of the fill, when its decode knows them:
+    // the stencil half of an HTile clear depends on the word, and which layers it clears on the size.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MetadataClear_CarriesTheWordOfAFillItKnows(bool decoded)
+    {
+        _host.MetadataAddresses.Add(MetadataAddress);
+        _host.ClearableMetadata.Add(MetadataAddress);
+        static SharpEmu.Libs.Gpu.Pipelines.FillWord User(uint register) =>
+            new(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.UserData, register, 0, 0);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Hash = 0xF112, Buffers = [new BufferResourceInfo(false, true, false, false, false, 4)],
+            BoundedFill = decoded
+                ? new SharpEmu.Libs.Gpu.Pipelines.BoundedFill(8, User(4), null, 0xFFFC00F0, null, [User(0), User(1), User(2), User(3)], true)
+                : null,
+        };
+        var destination = BufferDescriptor(MetadataAddress, 4, 0x400, format: Format32UInt);
+        _pipelines.Compute = new ComputeProgram
+        {
+            Program = new ShaderProgram(0x33),
+            Input = new ComputeInputInfo
+            {
+                ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, GroupIdX = true, ThreadIdCount = 1, WaveSize = 64, WorkgroupRegister = 8,
+                Stage = Stage(program, buffers: [destination], userData: [.. destination, 0x400]),
+            },
+        };
+        _executor.Dispatch(1, Banks(), 16, 1, 1, 0x41);
+
+        Assert.Equal(decoded ? (0xFFFC00F0u, 0x1000ul) : (null, 0ul), Assert.Single(_host.MetadataClearWords));
+        AssertNotDispatched();
     }
 
     [Fact]

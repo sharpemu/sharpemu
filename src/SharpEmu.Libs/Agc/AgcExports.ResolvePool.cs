@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -325,6 +326,7 @@ public static partial class AgcExports
             public void Resolve(CommandStreamTranslation owner, DeferredDraw draw)
             {
                 var released = false;
+                draw.SerialReason = null;
                 try
                 {
                     _executor ??= new RenderExecutor(owner._host.RenderHost!, owner._pipelines!, _sink,
@@ -384,7 +386,7 @@ public static partial class AgcExports
 
         // On a render worker recording a slice: the worker's result when it still holds, otherwise the
         // render thread takes the draw in order through JoinDeferredDraw.
-        internal bool CanRecordDeferred(DeferredWork work, SliceResolver? resolver = null)
+        internal bool CanRecordDeferred(DeferredWork work, SliceResolver? resolver = null, bool again = false)
         {
             if (work is DeferredDispatch dispatch)
             {
@@ -396,7 +398,7 @@ public static partial class AgcExports
                 return true;
             }
 
-            if (resolver is not null && deferred.TryClaim()) resolver.Resolve(this, deferred);
+            if (resolver is not null && (again || deferred.TryClaim())) resolver.Resolve(this, deferred);
             if (!deferred.Done.IsSet)
             {
                 var started = RenderPhaseProfile.Enabled ? Stopwatch.GetTimestamp() : 0;
@@ -417,7 +419,11 @@ public static partial class AgcExports
                 (deferred.IndirectOffsets is null || deferred.Record.IndirectOffsets is not null) && ValidateDeferredReads(deferred);
         }
 
-        // A resolved item whose programs read the bindless heap (set 1): only the render thread binds the heap.
+        // The bytes a draw is still to be resolved for. The marks of a predicted writer are confirmed in stream order.
+        internal static GuestSpan BlockedRead(DeferredWork work) =>
+            work is DeferredDraw { SerialReason: not null, PredictedMarks: null } draw ? draw.Reads.Blocked : default;
+
+        // A resolved item whose programs read the bindless heap (set 1).
         internal static bool ReadsBindlessHeap(DeferredWork work) => work switch
         {
             DeferredDraw { Record: { } draw } => DrawReadsHeap(draw),
@@ -694,6 +700,7 @@ public static partial class AgcExports
                 host.BeginWorkerResolve(work.Sequence, work.Reads);
                 work.Reads.Version = worker.TemplateReads.Version;
                 work.Reads.Publications = worker.TemplateReads.Publications;
+                work.Reads.HostWrites = worker.TemplateReads.HostWrites;
                 try
                 {
                     worker.Sink.Sequence = work.Sequence;

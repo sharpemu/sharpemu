@@ -22,25 +22,17 @@ public readonly record struct MemoryBarrierRequest(
 
     public bool Covers(in MemoryBarrierRequest other) =>
         CoversStages(SourceStages, other.SourceStages) && CoversStages(DestinationStages, other.DestinationStages) &&
-        CoversAccess(SourceAccess, other.SourceAccess) && CoversAccess(DestinationAccess, other.DestinationAccess);
+        CoversAccess(SourceAccess, other.SourceAccess, ~WriteAccess) &&
+        CoversAccess(DestinationAccess, other.DestinationAccess, Vulkan.VulkanSynchronization.LaterReads);
 
     private static bool CoversStages(PipelineStageFlags stages, PipelineStageFlags other) =>
         (stages & PipelineStageFlags.AllCommandsBit) != 0 || (other & ~stages) == 0;
 
-    private static bool CoversAccess(AccessFlags access, AccessFlags other)
+    private static bool CoversAccess(AccessFlags access, AccessFlags other, AccessFlags reads)
     {
-        var uncovered = other & ~access;
-        if ((access & AccessFlags.MemoryWriteBit) != 0)
-        {
-            uncovered &= ~WriteAccess;
-        }
-
-        if ((access & AccessFlags.MemoryReadBit) != 0)
-        {
-            uncovered &= WriteAccess;
-        }
-
-        return uncovered == 0;
+        if ((access & AccessFlags.MemoryWriteBit) != 0) access |= WriteAccess;
+        if ((access & AccessFlags.MemoryReadBit) != 0) access |= reads;
+        return (other & ~access) == 0;
     }
 }
 
@@ -149,6 +141,17 @@ public sealed class RecordingBuffer
     {
         get
         {
+            var handle = RenderingHandle;
+            if (!_checkedWindow && !_rendering.IsRendering) NativeAccesses++;
+            return handle;
+        }
+    }
+
+    // A scope does not end the pass that reads the counts of indirect commands.
+    internal nint RenderingHandle
+    {
+        get
+        {
             if (IsInvalid)
             {
                 throw SubmissionScheduler.Fatal("The command buffer is not recording.");
@@ -162,7 +165,6 @@ public sealed class RecordingBuffer
 
             FlushPendingBarrier();
             _handleWasRequested = true;
-            if (!_checkedWindow) NativeAccesses++;
             return Buffer;
         }
     }
@@ -404,7 +406,6 @@ public sealed class RecordingBuffer
     }
 
     // The next recording emits the full dependency before its first device access.
-    // Keep the host-read barrier at the end of this recording.
     internal void FoldTailRequest(RecordingBuffer next)
     {
         if (_hasPendingBarrier && _pendingBarrier == FullMemoryBarrier && !_hasDeferredBarrier &&

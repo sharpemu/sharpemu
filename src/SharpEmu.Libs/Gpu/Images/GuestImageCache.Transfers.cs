@@ -422,10 +422,33 @@ public sealed unsafe partial class GuestImageCache
         }
 
         buffer.NoteGpuWrite(offset, info.Data.Size);
+        _bufferCache.NoteBufferDiffers(info.Data.Address, info.Data.Size);
         association.MarkBufferHoldsGpuContents();
         association.StencilPublishedSequence = depth.GpuWriteSequence;
         NoteBytesChangedUnderOtherImages(association, association.Description.Data.Address, association.Description.Data.Size);
         return true;
+    }
+
+    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset,
+        bool expandBlocks = false, byte[]? backingBytes = null)
+    {
+        var readSize = GuestReadSize(image.Description, plan);
+        var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
+        if (plan.Tiled)
+        {
+            var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
+            if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
+                source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, expandBlocks)) return;
+            linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: !expandBlocks, expandBlocks);
+        }
+
+        if (plan.SwapBgra16)
+        {
+            linear = _tiler.SwapBgra16(linear);
+        }
+
+        DumpVolumeUpload(image, source, sourceOffset, linear, plan, backingBytes);
+        UploadRegions(image, plan.Regions, linear);
     }
 
     private void UploadFromBuffer(CachedImage image, in ImageRequest request, GpuBuffer source, ulong sourceOffset, byte[]? backingBytes = null, uint firstLayer = 0,
@@ -474,21 +497,8 @@ public sealed unsafe partial class GuestImageCache
                 plan.Tiles.RemoveAll(tile => notResident.Contains(new SharpEmu.HLE.GpuMemory.GuestSpan(tile.TiledOffset, tile.TiledSize)));
             }
 
-            var readSize = GuestReadSize(info, plan);
-            var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
-            if (plan.Tiled)
-            {
-                TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
-                linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles), immediateUpload: true);
-            }
-
-            if (plan.SwapBgra16)
-            {
-                linear = _tiler.SwapBgra16(linear);
-            }
-
-            DumpVolumeUpload(image, source, sourceOffset, linear, plan, backingBytes);
-            UploadRegions(image, plan.Regions, linear);
+            if (plan.Tiled) TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
+            UploadColor(image, plan, source, sourceOffset, backingBytes: backingBytes);
             return;
         }
 
@@ -526,7 +536,7 @@ public sealed unsafe partial class GuestImageCache
             }
 
             var widened = _tiler.GetScratchBuffer(transferSlice * layers);
-            _tiler.ConvertDepth16(depthLinear, widened, DepthConversionDirection.Widen, info.PixelFormat == Format.D32SfloatS8Uint, new DepthConversionLayout
+            _tiler.WidenDepth(depthLinear, widened, info.PixelFormat == Format.D32SfloatS8Uint, new DepthConversionLayout
             {
                 Width = info.Extent.Width,
                 Height = info.Extent.Height,
@@ -719,6 +729,7 @@ public sealed unsafe partial class GuestImageCache
             return false;
         }
 
+        image.HtileClear = default;
         PopulateFromGuest(imageIdentifier, request, "refresh");
         return cpuWritten;
     }
@@ -735,22 +746,15 @@ public sealed unsafe partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The depth readback layout is not supported: transferBytes={transferBytes} texelsPerSlice={texelsPerSlice} bytesPerBlock={info.BytesPerBlock}.");
         }
 
-        var transferSlice = texelsPerSlice * transferBytes;
         var guestSlice = texelsPerSlice * info.BytesPerBlock;
-        if (transferSlice > ulong.MaxValue / layers)
-        {
-            throw SubmissionScheduler.Fatal($"The depth readback size overflows: transferSlice={transferSlice} layers={layers}.");
-        }
-
-        var transferSize = transferSlice * layers;
         if (guestSlice > fullSliceSize)
         {
             throw SubmissionScheduler.Fatal($"The depth readback slice exceeds the guest slice: guestSlice={guestSlice} fullSlice={fullSliceSize}.");
         }
 
-        var copies = DepthCopies(info, fullSliceSize);
         if (transferBytes == info.BytesPerBlock)
         {
+            var copies = DepthCopies(info, fullSliceSize);
             if (!info.IsTiled)
             {
                 for (var index = 0; index < copies.Length; index++)
@@ -772,25 +776,10 @@ public sealed unsafe partial class GuestImageCache
             throw SubmissionScheduler.Fatal($"The depth readback conversion is not supported: bytesPerBlock={info.BytesPerBlock} transferBytes={transferBytes}.");
         }
 
-        for (uint layer = 0; layer < layers; layer++)
-        {
-            copies[layer].BufferOffset = transferSlice * layer;
-        }
-
-        var hostLinear = _tiler.GetScratchBuffer(transferSize);
-        image.DownloadToBuffer(copies, hostLinear.Buffer, 0, hostLinear.Size);
         var tiled = info.IsTiled;
         var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
-        _tiler.ConvertDepth16(hostLinear, guestLinear, DepthConversionDirection.Narrow, DepthFormatRule.AspectTransferFormat(info.PixelFormat) == Format.D32Sfloat, new DepthConversionLayout
-        {
-            Width = info.Extent.Width,
-            Height = info.Extent.Height,
-            Layers = layers,
-            SourceRowStride = (ulong)info.Pitch * sizeof(uint),
-            TargetRowStride = (ulong)info.Pitch * sizeof(ushort),
-            SourceSliceStride = transferSlice,
-            TargetSliceStride = fullSliceSize,
-        });
+        var d32 = DepthFormatRule.AspectTransferFormat(image.Backing.Format) == Format.D32Sfloat;
+        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize);
         if (!tiled)
         {
             return;
@@ -859,6 +848,7 @@ public sealed unsafe partial class GuestImageCache
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageDownload);
         using var held = _lock.Hold();
         // Only an image that starts at the address qualifies, and it owns the address's page: the query reads that page.
+        if (!_registeredStarts.ContainsKey(address)) return false;
         var matches = new ImageQueryResults();
         var owners = FindImagesInRange(address, 1, pageOverlap: false);
         for (var i = 0; i < owners.Count; i++)
@@ -1012,6 +1002,7 @@ public sealed unsafe partial class GuestImageCache
 
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
         buffer.NoteGpuWrite(bufferOffset, copySize);
+        _bufferCache.NoteBufferDiffers(image.Description.Data.Address, copySize);
         image.MarkBufferHoldsGpuContents();
         NoteBytesChangedUnderOtherImages(image, info.Data.Address, copySize);
         return true;
@@ -1098,7 +1089,6 @@ public sealed unsafe partial class GuestImageCache
         _scheduler.EndRendering();
         VulkanSynchronization.PipelineBarrier(_device.Vk,new CommandBuffer(_scheduler.Current.Handle), PipelineStageFlags.AllCommandsBit, PipelineStageFlags.HostBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.Download);
         var backing = _backing;
-        var hostWrites = _bufferCache.HostWrites;
         var landingDecided = LandingDecidedForTest;
         _scheduler.QueuePriorityCompletionAction(() =>
         {
@@ -1109,7 +1099,9 @@ public sealed unsafe partial class GuestImageCache
                 throw SubmissionScheduler.Fatal($"The image readback could not be written to guest memory: address=0x{range.Address:X16} size=0x{range.Size:X}.");
             }
 
-            hostWrites.Note(range.Address, range.Size);
+            // A clean resolve page checks host writes even when the buffer has no GPU write history.
+            _bufferCache.HostWrites.Note(range.Address, range.Size);
+            _bufferCache.NoteImageBytesLanded(range.Address, range.Size);
             if (MeshDrawTrace.Enabled) MeshDrawTrace.Range("image-published", range.Address, range.Size, "completion-callback=true");
         });
         // Completion actions wait for the priority readback before freeing spill buffers.

@@ -96,8 +96,6 @@ public sealed class TrackedRegion
         return _gpuEver.AnyInRange(start, end);
     }
 
-    internal bool WasGpuWrittenPage(int page) => _gpuEver.Get(page);
-
     public bool IsCpuDirtyThroughout(ulong offset, ulong size) => AllSet(_cpuDirty, offset, size);
 
     public bool IsCpuWritableThroughout(ulong offset, ulong size) => AllSet(_writable, offset, size);
@@ -230,11 +228,18 @@ public sealed class TrackedRegion
         return arm.CountPages();
     }
 
-    public void MarkCpuWrite(ulong address, ulong size)
+    public void MarkCpuWrite(ulong address, ulong size) => BeginCpuWrite(address, size).Finish();
+
+    // The host takes microseconds to open the page of a store. Finish does it, without the lock of the region.
+    internal PageGuard.Opening BeginCpuWrite(ulong address, ulong size, bool goesOn = false)
     {
-        var (start, end) = GetPageRange(address, size);
+        var (start, storeEnd) = GetPageRange(address, size);
+        var opensOne = storeEnd - start == 1 && !_writable.Get(start);
+        var end = opensOne && goesOn ? EndOfRun(start) : storeEnd;
+        var ahead = end != storeEnd && _owner!.BeginOpeningAhead();
+        if (!ahead) end = storeEnd;
         if (_owner is { PrearmTracking: true }) NoteRelease(start, end);
-        for (var page = start; page < end; page++)
+        for (var page = start; page < storeEnd; page++)
         {
             if (_cpuDirty.Get(page))
             {
@@ -260,7 +265,23 @@ public sealed class TrackedRegion
             }
         }
 
-        ChangeState(WriteOrigin.Cpu, enable: true, address, size);
+        if (_gpuDirty.AnyInRange(start, end)) PageGuard.OnFatal("Cannot mark GPU-dirty pages as CPU-dirty.");
+        _protectedWhileDirty.UnsetRange(start, end);
+        _cpuDirty.SetRange(start, end);
+        var opening = UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, opensOne ? (start, end) : default);
+        if (ahead) _owner!.EndOpeningAhead();
+        return opening;
+    }
+
+    // Whoever fills one page behind the other goes on with it: a store behind dirty pages opens as many again, inside its stamp. Only
+    // pages the CPU has filled before and the GPU has not had since.
+    private int EndOfRun(int page)
+    {
+        var filled = 0;
+        while (filled < PagesPerStamp && page > filled && _cpuDirty.Get(page - filled - 1)) filled++;
+        var end = page + 1;
+        while (end % PagesPerStamp != 0 && end - page <= filled && _repeatedCpuWrites.Get(end) && !_cpuDirty.Get(end)) end++;
+        return end;
     }
 
     public void MarkCpuWriteKeepingProtection(ulong address, ulong size)
@@ -319,8 +340,22 @@ public sealed class TrackedRegion
         }
         else
         {
-            UpdateGpuProtection();
+            UpdateGpuProtection(start, end);
         }
+    }
+
+    // The GPU wants the pages no more and has not changed them. It often takes them again before anybody looks at them, so they stay closed until
+    // OpenForReads or a store of the CPU.
+    public void GiveBack(ulong address, ulong size)
+    {
+        var (start, end) = GetPageRange(address, size);
+        _gpuDirty.UnsetRange(start, end);
+    }
+
+    public void OpenForReads(ulong address, ulong size)
+    {
+        var (start, end) = GetPageRange(address, size);
+        Open(new PageMask(~_gpuDirty & ~_readable, start, end));
     }
 
     // Hot read-only pages stay writable and dirty, so each obtain observes current CPU bytes.
@@ -477,7 +512,7 @@ public sealed class TrackedRegion
             }
             else
             {
-                UpdateGpuProtection();
+                UpdateGpuProtection(start, end);
             }
         }
 
@@ -492,20 +527,21 @@ public sealed class TrackedRegion
     // Every change to the CPU-dirty mask ends here, so it also publishes the block summary.
     private void UpdateCpuProtection() => UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease);
 
-    private void UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause)
+    // openedLater: the only pages to open, or none to open all of them here.
+    private PageGuard.Opening UpdateCpuProtection(ProtectionCause protectCause, ProtectionCause releaseCause, (int Start, int End) openedLater = default)
     {
         _protectedWhileDirty = _protectedWhileDirty & _cpuDirty;
         _summary?.Set(BaseAddress / BlockBytes, _cpuDirty.Any);
         var changed = _cpuDirty ^ _publishedCpuDirty;
         if (changed.Any)
         {
+            _publishedCpuDirty = _cpuDirty;
+            Interlocked.Increment(ref _cpuDirtyVersion);
+            // Behind the version: a sweep that reads the new epoch must not take the block for clean by the old one.
             if (_summary is not null && (_cpuDirty & changed).Any)
             {
                 StampDirtied(_cpuDirty & changed, _summary.NoteDirtied(BaseAddress / BlockBytes));
             }
-
-            _publishedCpuDirty = _cpuDirty;
-            Interlocked.Increment(ref _cpuDirtyVersion);
         }
 
         var writable = _cpuDirty & ~_protectedWhileDirty;
@@ -523,6 +559,14 @@ public sealed class TrackedRegion
         }
         var protect = _writable & ~writable;
         var release = writable & ~_writable;
+        PageGuard.Opening opening = default;
+        if (openedLater.End != 0 && release.Any)
+        {
+            opening = _pages.BeginOpening(BaseAddress, openedLater.Start, openedLater.End, !_readable.Get(openedLater.Start), releaseCause);
+            _readable.Set(openedLater.Start);
+            release = default;
+        }
+
         _writable = writable;
         if (protect.Any)
         {
@@ -532,18 +576,23 @@ public sealed class TrackedRegion
         if (release.Any)
         {
             _pages.RemoveWatchMask(BaseAddress, release, blockReads: false, releaseCause);
+            // The read watch of a page that was given back keeps stores out as well.
+            Open(release & ~_readable);
         }
+
+        return opening;
     }
 
-    private void UpdateGpuProtection()
+    private void Open(in PageMask pages)
     {
-        var release = ~_gpuDirty & ~_readable;
-        if (release.Any)
-        {
-            _readable = _readable ^ release;
-            _pages.RemoveWatchMask(BaseAddress, release, blockReads: true);
-        }
+        if (pages.None) return;
+        _readable = _readable ^ pages;
+        _pages.RemoveWatchMask(BaseAddress, pages, blockReads: true);
+    }
 
+    private void UpdateGpuProtection(int start, int end)
+    {
+        Open(new PageMask(~_gpuDirty & ~_readable, start, end));
         if ((_readable & _gpuDirty).None)
         {
             return;

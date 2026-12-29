@@ -4,6 +4,8 @@
 using System.Buffers.Binary;
 using System.Numerics;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -19,8 +21,8 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 // narrowed (all 2^32 patterns, as x * 1 + -0 through V_FMA_MIXLO_F16), every f16 widened (all 2^16, through V_FMA_MIX_F32 from
 // either half, V_MAX_F16 and V_PK_MAX_F16), the f16 arithmetic over every ordered pair of halves (all 2^32) and, with its
 // modifiers and constants, over every ordered triple of a value set. The narrowing and widening also match System.Half, and a
-// NaN narrows to 0x7E00 with its sign. V_CVT_F16_F32 and V_CVT_F32_F16 (GLSL packing) keep their bits in a module that declares
-// the float controls.
+// NaN narrows to 0x7E00 with its sign. V_CVT_F16_F32 rounds like System.Half both ways, with any NaN for a NaN, and V_CVT_F32_F16
+// (GLSL packing) keeps its bits in a module that declares the float controls.
 public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fixture, ITestOutputHelper output)
     : IClassFixture<HeadlessVulkanFixture>
 {
@@ -37,6 +39,35 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
     public static IEnumerable<object[]> Parts() => Enumerable.Range(0, 16).Select(part => new object[] { (uint)part });
 
+    [Fact]
+    public void PreserveSinglePrecisionDenormalsInMixedArithmetic()
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        var vulkan = fixture.Vulkan!;
+        // Without a mode for 32 bits, only a driver that applies the 16-bit mode to them keeps their denormals.
+        if (!vulkan.ShaderDenormPreserveFloat32 && !(vulkan.NativeFloat16Conversions && vulkan.KeepsFloat16Denormals)) return;
+        var compute = new ComputeStageRegisters { FloatMode = 0xF0, ThreadsX = Lanes, ThreadsY = 1, ThreadsZ = 1 };
+        var info = ComputeStageInputResolver.Resolve(compute, new RegisteredShader(0, 0, 0, 0, 0, 0, 0), 1u << 15, false, 1, 1, 1);
+        var program = Kernel(2, Vop2(0, "VAddF32", 10, Gen5Operand.Vector(1), Gen5Operand.Vector(1)),
+            Vop1(0, "VCvtF16F32", 11, Gen5Operand.Vector(1)));
+        var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
+        var request = ShaderProgramCache.BuildComputeRequest(plan, resources, layout, info,
+            new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null), false, false, true,
+            nativeFloat16Conversions: vulkan.NativeFloat16Conversions, keepsFloat16Denormals: vulkan.KeepsFloat16Denormals,
+            denormPreserveFloat32: vulkan.ShaderDenormPreserveFloat32);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var buffer = runner.CreateBuffer(new byte[Lanes * 8]);
+        var registers = new uint[256];
+        registers[6] = Lanes * 8;
+        registers[8] = 305;
+        harness.Run(() => runner.Dispatch(registers,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, 1));
+        Assert.Equal(610u, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(buffer, 0, 4)));
+        harness.AssertNoValidationMessages();
+    }
+
     // 2^28 patterns per part, in 64 dispatches of 4,096 groups. A result word is the narrowed half (low) and V_CVT_F16_F32 (high).
     [Theory]
     [MemberData(nameof(Parts))]
@@ -51,7 +82,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             Vop1(0, "VCvtF16F32", 11, Gen5Operand.Vector(1)),
             Vop2(0, "VLshlrevB32", 11, Operand(16), Gen5Operand.Vector(11)),
             Vop2(0, "VOrB32", 10, Gen5Operand.Vector(10), Gen5Operand.Vector(11))), new byte[count * 4], preserveNan: true);
-        long positiveNans = 0, negativeNans = 0, packDiffers = 0;
+        long positiveNans = 0, negativeNans = 0;
         var wrong = new List<string>();
         long integerWrong = 0, nativeWrong = 0, unequal = 0;
         for (var dispatch = 0u; dispatch < 64; dispatch++)
@@ -70,11 +101,11 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                 var expected = nan ? word & 0xFFFF : BitConverter.HalfToUInt16Bits((Half)value);
                 var integerOk = nan ? expected is 0x7E00 or 0xFE00 : (word & 0xFFFF) == expected;
                 var nativeOk = (nativeWord & 0xFFFF) == expected;
-                if (integerOk && nativeOk && word == nativeWord)
+                bool Converts(uint half) => nan ? (half & 0x7FFF) > 0x7C00 : half == expected;
+                if (integerOk && nativeOk && Converts(word >> 16) && Converts(nativeWord >> 16))
                 {
                     if (nan && expected == 0x7E00) positiveNans++;
                     else if (nan) negativeNans++;
-                    else if (word >> 16 != expected) packDiffers++;
                     continue;
                 }
 
@@ -86,8 +117,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             }
         }
 
-        output.WriteLine($"part {part}: NaN results +{positiveNans} -{negativeNans}; " +
-            $"V_CVT_F16_F32 differs from the narrowing for {packDiffers} other inputs");
+        output.WriteLine($"part {part}: NaN results +{positiveNans} -{negativeNans}");
         Assert.True(wrong.Count == 0, $"integer wrong {integerWrong}, native wrong {nativeWrong}, unequal {unequal}:" +
             Environment.NewLine + string.Join(Environment.NewLine, wrong));
     }
@@ -678,6 +708,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
                     NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
+                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));

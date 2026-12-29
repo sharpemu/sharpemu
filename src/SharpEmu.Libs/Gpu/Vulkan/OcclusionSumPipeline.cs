@@ -107,7 +107,8 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
             });
             committed = true;
             var command = new CommandBuffer(scheduler.Current.Handle);
-            Barrier(command);
+            // Copied results and earlier sums come in. Whoever else reads or clears a counter waits for the sum itself.
+            Barrier(command, PipelineStageFlags.TransferBit | PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.ComputeShaderBit);
             _device.Vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _pipeline);
             _device.Vk.CmdBindDescriptorSets(command, PipelineBindPoint.Compute, _layout, 0, 1, &set, 0, null);
             uint* push = stackalloc uint[7]
@@ -120,7 +121,7 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
             NativeBindingEpoch.Advance();
             _device.Vk.CmdDispatch(command, 1, 1, 1);
             output.NoteGpuWrite(outputOffset, 8);
-            Barrier(command);
+            Barrier(command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.TransferBit | PipelineStageFlags.ComputeShaderBit);
         }
         finally
         {
@@ -132,7 +133,7 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
         }
     }
 
-    private void Barrier(CommandBuffer command)
+    private void Barrier(CommandBuffer command, PipelineStageFlags sourceStages, PipelineStageFlags destinationStages)
     {
         var barrier = new MemoryBarrier2
         {
@@ -140,8 +141,7 @@ internal sealed unsafe class OcclusionSumPipeline : IDisposable
             SrcAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
             DstAccessMask = AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit,
         };
-        VulkanSynchronization.PipelineBarrier(_device.Vk, command, PipelineStageFlags.AllCommandsBit,
-            PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        VulkanSynchronization.PipelineBarrier(_device.Vk, command, sourceStages, destinationStages, 0, 1, &barrier, 0, null, 0, null);
     }
 
     private static void Check(Result result)

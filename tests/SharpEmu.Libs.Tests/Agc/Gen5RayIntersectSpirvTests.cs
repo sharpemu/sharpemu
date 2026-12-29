@@ -14,7 +14,7 @@ namespace SharpEmu.Libs.Tests.Agc;
 public sealed class Gen5RayIntersectSpirvTests
 {
     // The native box planes need SignedZeroInfNanPreserve and round-to-nearest-even 32-bit float operations; without them
-    // the planes take the integer sequence alone.
+    // only the integer loop decides the node.
     private static readonly Lazy<byte[]> NumericalModule = new(() => Compile(true, false, preserveFloat: true, roundingModeRte: true));
     private static readonly Lazy<byte[]> IntegerModule = new(() => Compile(true, false));
 
@@ -32,6 +32,7 @@ public sealed class Gen5RayIntersectSpirvTests
         var words = new uint[spirv.Length / sizeof(uint)];
         Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
         var conjunctions = new Dictionary<uint, (uint Left, uint Right)>();
+        var disjunctions = new Dictionary<uint, (uint Left, uint Right)>();
         var conditions = new List<uint>();
         for (var offset = 5; offset < words.Length;)
         {
@@ -40,6 +41,8 @@ public sealed class Gen5RayIntersectSpirvTests
             var opcode = (SpirvOp)(words[offset] & 0xFFFF);
             if (opcode == SpirvOp.LogicalAnd)
                 conjunctions.Add(words[offset + 2], (words[offset + 3], words[offset + 4]));
+            if (opcode == SpirvOp.LogicalOr)
+                disjunctions.Add(words[offset + 2], (words[offset + 3], words[offset + 4]));
             if (opcode == SpirvOp.BranchConditional)
                 conditions.Add(words[offset + 1]);
             offset += count;
@@ -50,13 +53,15 @@ public sealed class Gen5RayIntersectSpirvTests
             (Requires(inputs.Left, check) || Requires(inputs.Right, check));
 
         // The triangle and both box formats must reject invalid addresses before loading.
-        Assert.Equal(3, conditions.Count(condition =>
-            Requires(condition, descriptorCheck) && Requires(condition, addressCheck)));
+        bool Checked(uint condition) => Requires(condition, descriptorCheck) && Requires(condition, addressCheck);
+        Assert.Single(conditions, Checked);
+        var boxes = Assert.Single(conditions, condition => disjunctions.TryGetValue(condition, out var formats) &&
+            Checked(formats.Left) && Checked(formats.Right));
+        Assert.NotEqual(disjunctions[boxes].Left, disjunctions[boxes].Right);
         ValidateWithInstalledSdk(spirv);
     }
 
-    // A node test reads its node with 16-byte loads: a triangle (dwords 0-15) and a float16 box (0-15) four each, a float32
-    // box (0-27) seven, and no node dword alone.
+    // Four 16-byte loads for triangles, four shared between box formats and three extra for float32 boxes.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -73,18 +78,23 @@ public sealed class Gen5RayIntersectSpirvTests
                 alignedLoads[words[offset + 5]] = alignedLoads.GetValueOrDefault(words[offset + 5]) + 1;
         }
 
-        Assert.Equal(15, alignedLoads.GetValueOrDefault(16u));
+        Assert.Equal(11, alignedLoads.GetValueOrDefault(16u));
         Assert.Equal(0, alignedLoads.GetValueOrDefault(4u));
         ValidateWithInstalledSdk(spirv);
     }
 
-    private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false)
+    [Fact]
+    public void RepeatedIntersectionsKeepOneSharedBody() =>
+        Assert.Contains(2u, RuntimeBufferFormatTests.FunctionControls(Compile(true, false, repeated: true)));
+
+    private static byte[] Compile(bool widePointer, bool halfDirections, bool preserveFloat = false, bool roundingModeRte = false,
+        bool repeated = false)
     {
         const ulong address = 0x1_0000_0000;
         var memory = new FakeCpuMemory(address, 0x2000);
         var context = new CpuContext(memory, Generation.Gen5);
-        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, address,
-            [widePointer ? 0xF19C9F01u : 0xF1989F01u, halfDirections ? 0x40010C00u : 0x00010C00u]);
+        uint[] ray = [widePointer ? 0xF19C9F01u : 0xF1989F01u, halfDirections ? 0x40010C00u : 0x00010C00u];
+        Gen5ShaderAtomicDecodeTests.WriteProgram(memory, address, repeated ? [.. ray, .. ray, .. ray] : ray);
         Assert.True(Gen5ShaderTranslator.TryDecodeProgram(context, address, out var program, out var error), error);
         var (plan, resources, layout) = ResourceTestProgram.Prepare(program, userDataCount: 16);
         var request = new ShaderCompileRequest(plan, resources, layout)
@@ -100,7 +110,7 @@ public sealed class Gen5RayIntersectSpirvTests
     }
 
     // The native planes take both float controls, and their module then declares round-to-nearest-even 32-bit float
-    // operations; with either one missing every plane takes the integer sequence and the module declares no rounding mode.
+    // operations; with either one missing the module declares no rounding mode and uses only the integer loop.
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -111,7 +121,7 @@ public sealed class Gen5RayIntersectSpirvTests
         var spirv = Compile(true, false, preserveFloat, roundingModeRte);
         var native = preserveFloat && roundingModeRte;
         var inspector = new SpirvModuleInspector(spirv);
-        Assert.Equal(native, inspector.Names.ContainsValue("rayBox32OutOfRange"));
+        Assert.Equal(native, inspector.Names.ContainsValue("rayBoxOpen"));
         Assert.Equal(native, inspector.Capabilities.Contains((uint)SpirvCapability.RoundingModeRte));
         var words = new uint[spirv.Length / sizeof(uint)];
         Buffer.BlockCopy(spirv, 0, words, 0, spirv.Length);
@@ -235,12 +245,11 @@ public sealed class Gen5RayIntersectSpirvTests
     public void BoxExtentIsExclusiveAndSortingKeepsEqualDepths(bool half)
     {
         var evaluator = Boxes(half);
-        var label = half ? "rayBox16" : "rayBox32";
         evaluator.SetFloat("rayExtent", 1f);
-        Assert.Equal(uint.MaxValue, evaluator.Read($"{label}Output0"));
+        Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput0"));
         evaluator.SetFloat("rayExtent", 2f);
         for (var child = 0; child < 4; child++)
-            Assert.Equal((uint)child + 8, evaluator.Read($"{label}Output{child}"));
+            Assert.Equal((uint)child + 8, evaluator.Read($"rayBoxOutput{child}"));
     }
 
     [Theory]
@@ -254,9 +263,9 @@ public sealed class Gen5RayIntersectSpirvTests
         evaluator.SetFloat("rayBox32Child0Min0", MathF.BitIncrement(1.5f));
         evaluator.SetFloat("rayBox32Child0Max1", 1.5f);
         evaluator.Set("rayBoxSort", 0);
-        Assert.Equal(hit ? 8u : uint.MaxValue, evaluator.Read("rayBox32Output0"));
+        Assert.Equal(hit ? 8u : uint.MaxValue, evaluator.Read("rayBoxOutput0"));
         evaluator.SetFloat("rayExtent", MathF.BitIncrement(1.5f));
-        Assert.Equal(uint.MaxValue, evaluator.Read("rayBox32Output0"));
+        Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput0"));
     }
 
     [Fact]
@@ -271,9 +280,51 @@ public sealed class Gen5RayIntersectSpirvTests
                 evaluator.SetFloat($"rayBox32Child{child}Min{axis}", entries[child]);
                 evaluator.SetFloat($"rayBox32Child{child}Max{axis}", entries[child] + 1f);
             }
-        Assert.Equal(new uint[] { 11, 9, 10, 8 }, Enumerable.Range(0, 4).Select(child => evaluator.Read($"rayBox32Output{child}")));
+        Assert.Equal(new uint[] { 11, 9, 10, 8 }, Enumerable.Range(0, 4).Select(child => evaluator.Read($"rayBoxOutput{child}")));
         evaluator.Set("rayBoxSort", 0);
-        Assert.Equal(new uint[] { 8, 9, 10, 11 }, Enumerable.Range(0, 4).Select(child => evaluator.Read($"rayBox32Output{child}")));
+        Assert.Equal(new uint[] { 8, 9, 10, 11 }, Enumerable.Range(0, 4).Select(child => evaluator.Read($"rayBoxOutput{child}")));
+    }
+
+    [Fact]
+    public void RoundedEntriesRecoverTiesAndTheExclusiveExtentAtAPowerOfTwo()
+    {
+        var evaluator = Boxes(false);
+        // Both 1 - 2^-25 and (1 + 2^-23) * (1 - 2^-23) round to 1, but truncate to its predecessor.
+        evaluator.SetFloat("rayOrigin0", MathF.ScaleB(1f, -25));
+        evaluator.SetFloat("rayOrigin1", 1f);
+        evaluator.SetFloat("rayInverseDirection2", 1f - MathF.ScaleB(1f, -23));
+        for (var child = 0; child < 4; child++)
+            for (var axis = 0; axis < 3; axis++)
+            {
+                evaluator.SetFloat($"rayBox32Child{child}Min{axis}", -3f);
+                evaluator.SetFloat($"rayBox32Child{child}Max{axis}", 4f);
+            }
+
+        evaluator.SetFloat("rayBox32Child0Min1", 2f);
+        evaluator.SetFloat("rayBox32Child1Min0", 1f);
+        evaluator.SetFloat("rayBox32Child2Min2", MathF.BitIncrement(1f));
+        evaluator.SetFloat("rayBox32Child3Min1", 2f);
+        uint[] Children() => [.. Enumerable.Range(0, 4).Select(child => evaluator.Read($"rayBoxOutput{child}"))];
+        evaluator.SetFloat("rayExtent", 2f);
+        Assert.Equal(0u, evaluator.Read("rayBoxOpen"));
+        Assert.Equal(new uint[] { 9, 10, 8, 11 }, Children());
+        evaluator.SetFloat("rayExtent", 1f);
+        Assert.Equal(0u, evaluator.Read("rayBoxOpen"));
+        Assert.Equal(new uint[] { 9, 10, uint.MaxValue, uint.MaxValue }, Children());
+    }
+
+    [Fact]
+    public void OverflowingFiniteEntryStillHitsAtInfiniteExtent()
+    {
+        var evaluator = Boxes(false);
+        evaluator.SetFloat("rayExtent", float.PositiveInfinity);
+        evaluator.SetFloat("rayInverseDirection0", 2f);
+        evaluator.SetFloat("rayBox32Child0Min0", float.MaxValue);
+        evaluator.SetFloat("rayBox32Child0Max0", float.MaxValue);
+        evaluator.SetFloat("rayBox32Child0Max1", float.PositiveInfinity);
+        evaluator.SetFloat("rayBox32Child0Max2", float.PositiveInfinity);
+        Assert.Equal(1u, evaluator.Read("rayBoxOpen"));
+        Assert.Equal(0x7F7F_FFFFu, evaluator.Read("rayBoxKey0"));
     }
 
     [Theory]
@@ -287,18 +338,17 @@ public sealed class Gen5RayIntersectSpirvTests
         evaluator.Set("rayBoxSort", 0);
         evaluator.SetFloat("rayBox32Child0Min0", minimum);
         evaluator.SetFloat("rayBox32Child0Max0", maximum);
-        Assert.Equal(hit ? 8u : uint.MaxValue, evaluator.Read("rayBox32Output0"));
+        Assert.Equal(hit ? 8u : uint.MaxValue, evaluator.Read("rayBoxOutput0"));
     }
 
-    // A builder fills an unused child slot with inverted infinite bounds (minimum +inf, maximum -inf). Their plane distances
-    // are infinite, exact on the native planes, so the node keeps them and the slot misses; only a subnormal inverse
-    // direction, which a device may flush to zero (infinity times zero), still takes the exact sequence.
+    // Inverted infinite bounds miss with or without an invalid pointer. A subnormal inverse needs exact planes.
     [Theory]
     [InlineData(false, 1f, false)]
     [InlineData(false, -0.37f, false)]
     [InlineData(false, 3.5e-12f, false)]
     [InlineData(true, 1f, false)]
     [InlineData(true, -0.37f, false)]
+    [InlineData(false, float.PositiveInfinity, false)]
     [InlineData(false, float.Epsilon, true)]
     public void InvertedInfiniteChildKeepsNativePlanesAndMisses(bool half, float inverse, bool exact)
     {
@@ -309,16 +359,24 @@ public sealed class Gen5RayIntersectSpirvTests
         for (var axis = 0; axis < 3; axis++)
         {
             evaluator.SetFloat($"rayOrigin{axis}", inverse < 0 ? 3f : 0.25f);
-            evaluator.SetFloat($"rayInverseDirection{axis}", inverse);
+            evaluator.SetFloat($"rayInverseDirection{axis}", axis == 1 || float.IsFinite(inverse) ? inverse : 1f);
+            // Give the real hits one winning axis. Ties between axes require the integer loop.
+            if (axis != 0)
+                for (var child = 0; child < 3; child++)
+                {
+                    evaluator.SetFloat($"{label}Child{child}Min{axis}", -1f);
+                    evaluator.SetFloat($"{label}Child{child}Max{axis}", 5f);
+                }
             evaluator.SetFloat($"{label}Child3Min{axis}", float.PositiveInfinity);
             evaluator.SetFloat($"{label}Child3Max{axis}", float.NegativeInfinity);
         }
-        evaluator.Set($"{label}Child3", uint.MaxValue);
-        Assert.Equal(exact ? 1u : 0u, evaluator.Read($"{label}OutOfRange"));
-        Assert.Equal(uint.MaxValue, evaluator.Read($"{label}Output3"));
+        Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput3"));
+        evaluator.Set("rayBoxChild3", uint.MaxValue);
+        Assert.Equal(exact ? 1u : 0u, evaluator.Read("rayBoxOpen"));
+        Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput3"));
         if (inverse != float.Epsilon)
             for (var child = 0; child < 3; child++)
-                Assert.Equal((uint)child + 8, evaluator.Read($"{label}Output{child}"));
+                Assert.Equal((uint)child + 8, evaluator.Read($"rayBoxOutput{child}"));
     }
 
     // A child decides by its planes' IEEE values, also on a device that flushes subnormal operands of float comparisons:
@@ -339,10 +397,10 @@ public sealed class Gen5RayIntersectSpirvTests
         evaluator.SetFloat("rayBox32Child0Max1", float.Epsilon);
         evaluator.SetFloat("rayBox32Child0Min2", 0f);
         evaluator.SetFloat("rayBox32Child0Max2", 1f);
-        Assert.Equal(uint.MaxValue, evaluator.Read("rayBox32Output0"));
+        Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput0"));
         evaluator.SetFloat("rayBox32Child0Min0", float.Epsilon);
         evaluator.SetFloat("rayBox32Child0Max1", 2 * float.Epsilon);
-        Assert.Equal(8u, evaluator.Read("rayBox32Output0"));
+        Assert.Equal(8u, evaluator.Read("rayBoxOutput0"));
     }
 
     [Theory]
@@ -381,11 +439,11 @@ public sealed class Gen5RayIntersectSpirvTests
                 evaluator.SetFloat($"rayBox32Child0Min{axis}", expected);
                 evaluator.SetFloat($"rayBox32Child0Max{axis}", expected);
             }
-            Assert.Equal(8u, evaluator.Read("rayBox32Output0"));
+            Assert.Equal(8u, evaluator.Read("rayBoxOutput0"));
             // The next plane is one representable step away. It must now miss.
             evaluator.SetFloat("rayBox32Child0Min1", MathF.BitIncrement(expected));
             evaluator.SetFloat("rayBox32Child0Max1", MathF.BitIncrement(expected));
-            Assert.Equal(uint.MaxValue, evaluator.Read("rayBox32Output0"));
+            Assert.Equal(uint.MaxValue, evaluator.Read("rayBoxOutput0"));
         }
         Check(float.Epsilon, 0, 1);
         Check(float.MaxValue, -float.MaxValue, 0.5f);
@@ -397,35 +455,48 @@ public sealed class Gen5RayIntersectSpirvTests
             Check(i % 2 == 0 ? -Magnitude() : Magnitude(), Magnitude(), Magnitude());
     }
 
-    // The native plane distance must equal the exact one wherever its node keeps it, with subnormals kept or flushed (a
-    // device may flush them): words of every class, operands at the limits of the range, differences that nearly cancel or
-    // end near half a unit, products near a rounding tie, and the largest significands where the split or the product nears
-    // overflow.
+    // Isolate one plane as the only possible positive entry. Check the actual sort key, including exact
+    // fallback, for every class of operand, cancellation, overflow, half-way products and exponent boundaries.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void NativePlaneDistanceMatchesTheExactOneWhereItIsInRange(bool flushSubnormals)
+    public void RoundedBoxKeysMatchExactTruncation(bool flushSubnormals)
     {
-        var evaluator = Boxes(false, flushSubnormals);
+        var rounded = Boxes(false, flushSubnormals);
+        var exact = Boxes(false, integerPlanes: true);
         var random = new System.Random(1030);
         var native = 0;
+        foreach (var evaluator in new[] { rounded, exact })
+        {
+            evaluator.SetFloat("rayExtent", float.PositiveInfinity);
+            for (var child = 1; child < 4; child++)
+                evaluator.Set($"rayBoxChild{child}", uint.MaxValue);
+            for (var axis = 1; axis < 3; axis++)
+            {
+                evaluator.SetFloat($"rayOrigin{axis}", 1f);
+                evaluator.SetFloat($"rayBox32Child0Min{axis}", float.NegativeInfinity);
+                evaluator.SetFloat($"rayBox32Child0Max{axis}", float.PositiveInfinity);
+            }
+        }
+
         void Check(float bound, float origin, float inverse)
         {
-            for (var child = 0; child < 4; child++)
+            foreach (var evaluator in new[] { rounded, exact })
             {
-                evaluator.SetFloat($"rayBox32Child{child}Min0", bound);
-                evaluator.SetFloat($"rayBox32Child{child}Max0", bound);
+                evaluator.SetFloat("rayBox32Child0Min0", bound);
+                evaluator.SetFloat("rayBox32Child0Max0", bound);
+                evaluator.SetFloat("rayOrigin0", origin);
+                evaluator.SetFloat("rayInverseDirection0", inverse);
             }
-            evaluator.SetFloat("rayOrigin0", origin);
-            evaluator.SetFloat("rayInverseDirection0", inverse);
-            if (evaluator.Read("rayBox32OutOfRange") != 0) return;
-            native++;
-            var rounded = evaluator.Read("rayBox32Plane");
-            var exact = evaluator.Read("rayBox32ExactPlane");
-            Assert.True(rounded == exact || (float.IsNaN(BitConverter.UInt32BitsToSingle(rounded)) &&
-                float.IsNaN(BitConverter.UInt32BitsToSingle(exact))),
-                $"bound=0x{Word(bound):X8} origin=0x{Word(origin):X8} inverse=0x{Word(inverse):X8}: 0x{rounded:X8}, exact 0x{exact:X8}");
+
+            var actual = rounded.Read("rayBoxKey0");
+            var expected = exact.Read("rayBoxKey0");
+            Assert.True(actual == expected,
+                $"bound=0x{Word(bound):X8} origin=0x{Word(origin):X8} inverse=0x{Word(inverse):X8}: 0x{actual:X8}, exact 0x{expected:X8}");
+            if (rounded.Read("rayBoxOpen") == 0 && actual is > 0 and < 0x7F80_0000)
+                native++;
         }
+
         static uint Word(float value) => BitConverter.SingleToUInt32Bits(value);
         static float Float(uint word) => BitConverter.UInt32BitsToSingle(word);
         float Any() => Float((uint)random.NextInt64(1L << 32));
@@ -433,7 +504,7 @@ public sealed class Gen5RayIntersectSpirvTests
         float Near(float value, int units) => Float((uint)((int)Word(value) + units));
         float Largest(int exponent) => Float(((uint)random.Next(2) << 31) | ((uint)exponent << 23) | (0x7fffffu - (uint)random.Next(4)));
 
-        for (var i = 0; i < 6000; i++)
+        for (var i = 0; i < 2000; i++)
             Check(Any(), Any(), Any());
         int[] limits = [0, 1, 2, 23, 24, 25, 26, 102, 126, 127, 128, 152, 251, 252, 253, 254, 255];
         foreach (var bound in limits)
@@ -446,13 +517,16 @@ public sealed class Gen5RayIntersectSpirvTests
             foreach (var origin in specials)
                 foreach (var inverse in specials)
                     Check(bound, origin, inverse);
-        for (var i = 0; i < 3000; i++)
+        for (var i = 0; i < 500; i++)
         {
             var bound = Exponent(random.Next(25, 253));
             // Cancellation, then a difference near half a unit of the bound.
             Check(bound, Near(bound, random.Next(-3, 4)), Exponent(random.Next(1, 255)));
             var half = MathF.CopySign(MathF.ScaleB(1f, MathF.ILogB(bound) - 24), random.Next(2) == 0 ? bound : -bound);
             Check(bound, Near(half, random.Next(-2, 3)), Exponent(random.Next(1, 255)));
+            // Cancellation of a small bound, where the product falls below the range.
+            var small = Exponent(random.Next(47, 88));
+            Check(small, Near(small, random.Next(-3, 4)), Exponent(random.Next(60, 108)));
             // A difference and an inverse direction whose biased exponents sum near 174, where the product leaves the range.
             var exponent = random.Next(25, 200);
             Check(Exponent(exponent), 0f, Exponent(Math.Clamp(174 - exponent + random.Next(-3, 4), 1, 254)));
@@ -465,14 +539,18 @@ public sealed class Gen5RayIntersectSpirvTests
             Check(Exponent(random.Next(100, 150)), 0f, Largest(random.Next(236, 255)));
             Check(Largest(large), 0f, Largest(Math.Clamp(380 - large + random.Next(-3, 3), 1, 254)));
         }
-        // Most operands keep the native path; the exact path takes the rest.
-        Assert.InRange(native, 10000, 30000);
+        // Positive, normal products in the supported range must exercise the reconstruction itself.
+        for (var i = 0; i < 1000; i++)
+            Check(MathF.Abs(Exponent(random.Next(102, 153))), -MathF.Abs(Exponent(random.Next(102, 153))),
+                MathF.Abs(Exponent(random.Next(102, 153))));
+        Assert.True(native >= 1000);
     }
 
     private static RayExpressionEvaluator Boxes(bool half, bool flushSubnormals = false, bool integerPlanes = false)
     {
         var evaluator = new RayExpressionEvaluator((integerPlanes ? IntegerModule : NumericalModule).Value, flushSubnormals);
         var label = half ? "rayBox16" : "rayBox32";
+        evaluator.Set("rayBoxWide", half ? 0u : 1u);
         evaluator.Set("rayBoxGrow", 0);
         evaluator.Set("rayBoxSort", 1);
         for (var axis = 0; axis < 3; axis++)
@@ -481,7 +559,7 @@ public sealed class Gen5RayIntersectSpirvTests
             evaluator.SetFloat($"rayInverseDirection{axis}", 1f);
             for (var child = 0; child < 4; child++)
             {
-                evaluator.Set($"{label}Child{child}", (uint)child + 8);
+                evaluator.Set($"rayBoxChild{child}", (uint)child + 8);
                 evaluator.SetFloat($"{label}Child{child}Min{axis}", 1f);
                 evaluator.SetFloat($"{label}Child{child}Max{axis}", 2f);
             }

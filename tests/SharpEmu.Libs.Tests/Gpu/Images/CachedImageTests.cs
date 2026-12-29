@@ -306,16 +306,28 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
         harness.AssertNoValidationMessages();
     }
 
-    [Fact]
-    public void Barriers_AttachmentReadsKeepTheirBarrierAfterSampling()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Barriers_AttachmentReadsKeepTheirBarrierAfterSampling(bool partial)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new ImageTestHarness(_vulkan);
-        var image = harness.CreateImage(Color2D(64, 64));
+        var image = harness.CreateImage(Color2D(64, 64, levels: 2));
 
         Assert.Single(image.GetBarriers(AccessFlags.ShaderReadBit, PipelineStageFlags.FragmentShaderBit, null).Barriers);
         Assert.Single(image.GetBarriers(AccessFlags.ColorAttachmentReadBit, PipelineStageFlags.ColorAttachmentOutputBit, null).Barriers);
         Assert.Single(image.GetBarriers(AccessFlags.ShaderReadBit, PipelineStageFlags.FragmentShaderBit, null).Barriers);
+
+        SubresourceRange? range = partial ? SubresourceRange.First : null;
+        const AccessFlags both = AccessFlags.ShaderReadBit | AccessFlags.ColorAttachmentReadBit;
+        const PipelineStageFlags stages = PipelineStageFlags.FragmentShaderBit | PipelineStageFlags.ColorAttachmentOutputBit;
+        Assert.Single(image.GetBarriers(both, stages, range).Barriers);
+        Assert.Empty(image.GetBarriers(AccessFlags.ColorAttachmentReadBit, stages, range).Barriers);
+        Assert.Empty(image.GetBarriers(both, stages | PipelineStageFlags.VertexShaderBit, range).Barriers);
+        var (write, source) = image.GetBarriers(AccessFlags.ColorAttachmentWriteBit, stages, range);
+        Assert.Equal((AccessFlags2)both, Assert.Single(write).SrcAccessMask);
+        Assert.Equal(stages | PipelineStageFlags.VertexShaderBit, source);
         harness.AssertNoValidationMessages();
     }
 
@@ -543,6 +555,10 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(cached.Description, actualDepthView);
         Assert.Equal(depthView, depth.GetOrCreateView(depthRequest, out var reusedDepthView));
         Assert.Equal(actualDepthView, reusedDepthView);
+        // A stencil plane holds no encoded values.
+        var stencil = harness.CreateImage(Color2D(16, 16, format: Format.D32SfloatS8Uint));
+        var stencilView = stencil.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8Unorm });
+        Assert.Equal(stencilView, stencil.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8Srgb }));
 
         var volume = harness.CreateImage(Volume(16, 16, 8));
         var slice = volume.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R8G8B8A8Unorm, Type = ImageViewType.Type2DArray, BaseLayer = 2, LayerCount = 4 });

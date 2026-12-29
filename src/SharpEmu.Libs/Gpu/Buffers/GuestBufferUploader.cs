@@ -17,9 +17,7 @@ internal sealed class GuestBufferUploader(
 {
     private const ulong TemporaryPieceBytes = 1UL << 30;
 
-    // An upload of GuestBufferCache.ParallelSweepCopyBytes or more copies its guest bytes in pieces with the parallel
-    // copy's helper threads, as a large sweep does: a loading screen can upload pools of gigabytes, and a serial copy
-    // holds the render thread for each of them. SHARPEMU_PARALLEL_UPLOAD_COPY=0 keeps the serial copy.
+    private const ulong ParallelCopyBytes = 256 * 1024;
     private static readonly bool ParallelUploadCopy = Environment.GetEnvironmentVariable("SHARPEMU_PARALLEL_UPLOAD_COPY") != "0";
     private const ulong ParallelPieceBytes = 64 * 1024;
     private ParallelGuestCopy.Piece[] _pieces = [];
@@ -77,7 +75,7 @@ internal sealed class GuestBufferUploader(
     private unsafe bool TryCopyInParallel(GpuBuffer target, ulong targetOffset, ulong bufferAddress, Span<BufferCopy> regions,
         ulong totalSize)
     {
-        if (parallelCopy is null || !ParallelUploadCopy || totalSize < GuestBufferCache.ParallelSweepCopyBytes)
+        if (parallelCopy is null || !ParallelUploadCopy || totalSize < ParallelCopyBytes)
         {
             return false;
         }

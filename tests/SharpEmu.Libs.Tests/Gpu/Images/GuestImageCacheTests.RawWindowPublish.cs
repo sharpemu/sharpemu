@@ -104,6 +104,10 @@ public sealed partial class GuestImageCacheTests
         var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
 
         Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress, MaskBytes, wholeImages: false, exactImages: true));
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        var publish = harness.Images.WouldPublishImagesUnderWrite(address, 0x10000, wholeImages: false);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
+        Assert.False(publish);
         harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(maskAddress, MaskBytes));
 
         Assert.False(harness.Image(maskId).IsGpuModified);

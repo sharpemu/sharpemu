@@ -360,6 +360,9 @@ internal sealed partial class ShaderPipelineCache
 
         public Gen5EvaluableProgram Evaluable { get; } = evaluable;
 
+        public bool CanDefer => Volatile.Read(ref _refusalRun) >= MuteAfterRefusals &&
+            (Volatile.Read(ref _mutedDispatches) + 1) % MutedRecheckPeriod != 0;
+
         public bool ShouldEvaluate()
         {
             if (Volatile.Read(ref _refusalRun) < MuteAfterRefusals)

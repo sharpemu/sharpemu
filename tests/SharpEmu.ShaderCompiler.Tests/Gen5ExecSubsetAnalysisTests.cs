@@ -37,6 +37,31 @@ public sealed class Gen5ExecSubsetAnalysisTests
         new Gen5ExecSubsetAnalysis(new Gen5ShaderProgram(0x1000, _program), wave32).Covers(earlier, later);
 
     [Fact]
+    public void ACompareThatRetainsVccCanEnableLanesOutsideTheWrite()
+    {
+        Scalar("SMovB32", 106, Gen5Operand.Source(193));
+        Kill();
+        var write = VectorAdd();
+        Kill();
+        _program[^1] = _program[^1] with { Control = new Gen5DppControl(0x111, false, false, 0, 0, 1, 15) };
+        Assert.False(Covers(write, VectorAdd(), wave32: true));
+    }
+
+    [Fact]
+    public void Wave32CompareAndCarryPreserveExecSavedInVccHi()
+    {
+        Kill();
+        Scalar("SMovB32", 107, Gen5Operand.Scalar(Exec));
+        Add("SCmpkEqU32", Gen5ShaderEncoding.Sopk, [Gen5Operand.Scalar(107)], [Gen5Operand.Source(129)]);
+        var write = VectorAdd();
+        Add("VCmpLtF32", Gen5ShaderEncoding.Vopc, [], [Gen5Operand.Vector(0), Gen5Operand.Vector(1)]);
+        Add("VAddcU32", Gen5ShaderEncoding.Vop2, [Gen5Operand.Vector(5)], [Gen5Operand.Vector(6), Gen5Operand.Vector(7)]);
+        Kill();
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(107));
+        Assert.True(Covers(write, VectorAdd(), wave32: true));
+    }
+
+    [Fact]
     public void AWaterfallLoopUnderAPartialExec_OnlyNarrowsIt()
     {
         // EXEC is partial at the write and saved before it; the loop narrows it and the exit restores the saved copy.

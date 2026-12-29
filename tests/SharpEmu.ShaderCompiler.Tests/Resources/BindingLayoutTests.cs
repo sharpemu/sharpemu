@@ -208,6 +208,21 @@ public sealed class BindingLayoutTests
     }
 
     [Fact]
+    public void UniformTables_BelongToTheLayout()
+    {
+        var program = FlattenedReadReuseTests.RepeatedReadProgram(4);
+        var (plan, _, layout) = Prepare(program, userDataCount: 9, pushDataStartDword: PushData.DwordCount, uniformTables: true);
+        var (_, _, storage) = Prepare(program, userDataCount: 9, pushDataStartDword: PushData.DwordCount);
+        Assert.NotEqual(storage, layout);
+
+        // Data that some devices cannot bind as one uniform buffer stays in a storage buffer.
+        var large = BindingLayout.Allocate(plan.Info, layout.UserDataRegisters, false, true, false, PushData.DwordCount,
+            callArgumentCount: BindingLayout.UniformWordLimit / 2, uniformShaderData: true, uniformFlattenedTable: true);
+        Assert.True(large.ShaderDataDwordCount > BindingLayout.UniformWordLimit);
+        Assert.False(large.Find(DescriptorBindingKind.ShaderData)!.Uniform);
+    }
+
+    [Fact]
     public void ImageBindingAbi()
     {
         Assert.Equal(50u, BindingLayout.ImageBindingCount);
@@ -266,14 +281,14 @@ public sealed class BindingLayoutTests
         }
 
         foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
-            CheckBinding(ImageResourceClass.Sampled, numericClass, ImageDimension.Dim2D, false, cube: true);
+            CheckBinding(ImageResourceClass.Sampled, numericClass, ImageDimension.Cube, false);
         foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint })
             CheckBinding(ImageResourceClass.Storage, numericClass, ImageDimension.Dim2D, false, cube: true);
         CheckBinding(ImageResourceClass.Storage, ImageNumericClass.Uint, ImageDimension.Dim2D, true, cube: true);
         // Depth-reference sampling never shares an array with ordinary images.
         CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false, depthCompare: true);
         CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2DArray, false, depthCompare: true);
-        CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Dim2D, false, cube: true, depthCompare: true);
+        CheckBinding(ImageResourceClass.Sampled, ImageNumericClass.Float, ImageDimension.Cube, false, depthCompare: true);
         // An atomic on 64-bit texels declares its images with another format, so it has arrays of its own.
         foreach (var dimension in storageDimensions)
         {

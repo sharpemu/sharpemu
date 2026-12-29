@@ -128,6 +128,17 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
             Assert.Equal(expected, Join());
         });
 
+        List<BufferSliceUse> texels = [new(range, Page, false, true, false, current), new(range + Page, Page, false, true, false, current)];
+        var plan = new RecordedBufferReadPlan();
+        plan.Build(texels);
+        int JoinTexels() => harness.Worker.Run(() => cache.ApplyRecordedBufferUses(texels, serial, clean, publications, readPlan: plan));
+        Assert.Equal(2, JoinTexels());
+        var image = Color32(range + Page);
+        _ = harness.Acquire(ref image);
+        Assert.Equal(0, JoinTexels());
+        harness.ImageStore.Unregister(range + Page, 4);
+        Assert.Equal(2, JoinTexels());
+
         var bytes = Bytes(Size, 42);
         Assert.True(harness.Store.MarkCpuWrite(range, Size));
         harness.Write(range, bytes);
@@ -152,7 +163,8 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void PrologueReadsTouchEveryOwnerWithTheProductionPublicationCallbacks(bool grouped)
+    [InlineData(true, true)]
+    public void PrologueReadsTouchEveryOwnerWithTheProductionPublicationCallbacks(bool grouped, bool texel = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -173,14 +185,14 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
             {
                 var start = address + (ulong)group * 0x10000;
                 var buffer = Read(presenter.Harness, start).Buffer;
-                for (int i = 0; i < 16; i++) uses.Add(new(start + (ulong)i * 128, 64, false, false, false, buffer));
+                for (int i = 0; i < 16; i++) uses.Add(new(start + (ulong)i * 128, 64, false, texel, false, buffer));
             }
             var serial = cache.RegistrationSerial;
             var clean = cache.CpuDirtyEpoch;
             var plan = grouped ? new RecordedBufferReadPlan() : null;
             plan?.Build(uses);
             if (grouped) Assert.Equal(uses.Count, Assert.Single(plan!.Runs).End);
-            int Join() => cache.ApplyRecordedBufferUses(uses, serial, clean, publications, grouped, plan);
+            int Join() => cache.ApplyRecordedBufferUses(uses, serial, clean, publications, grouped && !texel, plan);
             var owners = uses.Select(use => use.Buffer.CacheIdentifier).Distinct().ToHashSet();
             var fields = BindingFlags.Instance | BindingFlags.NonPublic;
             var registry = (GuestBufferRegistry<GpuBuffer>)typeof(GuestBufferCache).GetField("_registry", fields)!.GetValue(cache)!;
@@ -196,6 +208,10 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
             Assert.Equal(4, Untouched());
             Assert.Equal(uses.Count, Join());
             Assert.Equal(0, Untouched());
+
+            var between = publications.Add(1, address + 0x8000, 4);
+            Assert.Equal(uses.Count, Join());
+            publications.Publish(between, static () => { });
         });
     }
 
@@ -431,7 +447,7 @@ public sealed class GuestBufferObtainMemoTests(HeadlessVulkanFixture fixture) : 
 
         public ImageRegionInfo QueryRegion(ulong address, ulong size) => default;
 
-        public bool ClearMetadata(ulong address) => false;
+        public bool ClearMetadata(ulong address, uint? word, ulong size) => false;
 
         public bool MayOverlapMetadata(ulong address, ulong size) => false;
 

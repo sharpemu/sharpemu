@@ -24,7 +24,7 @@ public sealed partial class GuestPageTracker
             {
                 var block = (ulong)word * 64 + (ulong)System.Numerics.BitOperations.TrailingZeroCount(pending);
                 pending &= pending - 1;
-                if (coverage.BlockAt(block) is not { } covered) continue;
+                if (!_cpuDirtySummary.DirtiedSince(block, plan.SweptEpoch) || coverage.BlockAt(block) is not { } covered) continue;
                 var region = Volatile.Read(ref _regions[block]);
                 if (region is not null && covered.CleanRegionVersion == region.CpuDirtyVersion &&
                     covered.CleanCoverageVersion == covered.Version) continue;
@@ -68,7 +68,7 @@ public sealed partial class GuestPageTracker
         }
     }
 
-    // Only protection runs in parallel. Staging remains on the caller in address order.
+    // The caller visits both halves in address order after protection finishes.
     // An upload failure returns every block that has not been fully handed off.
     internal sealed class WindowProtection(GuestPageTracker tracker) : IDisposable
     {

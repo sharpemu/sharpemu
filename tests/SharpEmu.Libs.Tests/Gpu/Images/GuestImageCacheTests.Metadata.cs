@@ -851,7 +851,8 @@ public sealed partial class GuestImageCacheTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void DccKeysOfOneHostFillOverTwoLayers_ClearEachLayerAtItsOwnLookup(bool drawFirstLayer)
+    [InlineData(false, true)]
+    public void DccKeysOfOneHostFillOverTwoLayers_ClearEachLayerAtItsOwnLookup(bool drawFirstLayer, bool clearsFirstLayerNatively = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -877,6 +878,13 @@ public sealed partial class GuestImageCacheTests
         {
             var first = Layer(0);
             harness.Worker.Run(() => harness.Images.AcquireColorTargetView(targetId, first));
+        }
+
+        if (clearsFirstLayerNatively)
+        {
+            var first = Layer(0);
+            first.Description.Metadata.NativeColorClear = true;
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(targetId, first));
         }
 
         var firstLayer = drawFirstLayer ? LateClearUntouched : LateClearCleared;
@@ -1257,6 +1265,30 @@ public sealed partial class GuestImageCacheTests
 
         Assert.True(harness.Images.SetMetadataSlice(metadata, 0, false));
         Assert.True(harness.Images.ConsumedClearsOnlyForTest(generation, metadata, LayerView(0, 1)));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void PendingDccFill_ReportsOnlyTheCoveredHtileLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        const ulong sliceSize = 0x4000;
+        const uint word = 0xfffffff0;
+        var depth = HtileDepth(address, metadata, 3);
+        depth.Description.Metadata.Range = new GuestSpan(metadata, 3 * sliceSize);
+        depth.Description.HtileClearMask = 0;
+        harness.Acquire(ref depth);
+
+        var second = metadata + sliceSize;
+        Assert.False(harness.Images.TryAbsorbDccFill(second, sliceSize, word));
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(second, sliceSize, word));
+
+        Assert.False(harness.Images.IsMetadataCleared(metadata, 0));
+        Assert.True(harness.Images.IsMetadataCleared(metadata, 1));
+        Assert.False(harness.Images.IsMetadataCleared(metadata, 2));
         harness.Shutdown();
     }
 

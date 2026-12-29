@@ -22,6 +22,14 @@ public sealed class GcFootprintTests
     }
 
     [Theory]
+    [InlineData(0, 512, false)]
+    [InlineData(1024, 1537, true)]
+    [InlineData(4096, 5120, false)]
+    [InlineData(4096, 5121, true)]
+    public void AsksForACollectionAfterAQuarterOfGrowth(int aliveMiB, int occupiedMiB, bool expected) =>
+        Assert.Equal(expected, GcFootprint.HasGrown((long)aliveMiB << 20, (long)occupiedMiB << 20));
+
+    [Theory]
     [InlineData(false, null)]
     [InlineData(true, "4000000")]
     public void SelectsOnlyMissingChildDefaults(bool compact, string? gen0)
@@ -30,6 +38,7 @@ public sealed class GcFootprintTests
         var selected = GcFootprint.MissingDefaults(compact, env.GetValueOrDefault).ToDictionary();
         Assert.Equal(gen0, selected.GetValueOrDefault("DOTNET_GCgen0size"));
         Assert.Equal(gen0, selected.GetValueOrDefault("DOTNET_GCgen0MaxBudget"));
+        Assert.Equal("200000", selected["DOTNET_GCLOHThreshold"]);
         Assert.Equal(compact ? "5" : null, selected.GetValueOrDefault("DOTNET_GCConserveMemory"));
         env["DOTNET_GCgen0size"] = "2000000";
         env["COMPlus_GCConserveMemory"] = "1";

@@ -43,7 +43,7 @@ public readonly record struct ColorAttachmentAcquisition(
     internal CachedImage? Backing { get; init; }
 }
 
-public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear);
+public readonly record struct DepthAttachmentAcquisition(ImageView View, uint Samples, bool MetadataClear, bool StencilMetadataClear = false);
 
 public readonly record struct ScissorRectangle(int Left, int Top, int Right, int Bottom)
 {
@@ -164,6 +164,9 @@ public interface IRenderHost
 
     bool TryReadGuest(ulong address, Span<byte> destination);
 
+    // What a command recorded next would read there: the GPU finishes the work recorded so far first.
+    bool TryReadBehindGpuWork(ulong address, Span<byte> destination) => TryReadGuest(address, destination);
+
     // The part of the range that is mapped from its start.
     ulong ClampMappedSize(ulong address, ulong size);
 
@@ -173,6 +176,9 @@ public interface IRenderHost
     // Whether GPU work may have written the range (or may still write it before the reader runs): false only when its
     // guest bytes are the ones the GPU would read, so the CPU can read them now without waiting for the GPU.
     bool MayHoldGpuWrites(ulong address, ulong size) => true;
+
+    // Whether a recorded program stored through addresses that the GPU has yet to report.
+    bool HasUnreportedStores => false;
 
     ResourceSlotIdentifier FindImage(ref ImageRequest request, bool exactFormat);
     ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat);
@@ -186,7 +192,7 @@ public interface IRenderHost
     // Finds the image again when it changed, makes the view and resolves a metadata clear.
     ColorAttachmentAcquisition AcquireColorAttachment(in ColorTargetState target);
 
-    // Makes the view and consumes the metadata clear state; the transition follows in a second call.
+    // Makes the view and consumes the metadata clear state of its layers; the transition follows in a second call.
     DepthAttachmentAcquisition AcquireDepthAttachment(in DepthAttachmentState depth);
 
     void TransitionDepthAttachment(in DepthAttachmentState depth, ImageAspectFlags writeAspects);
@@ -336,8 +342,7 @@ public interface IRenderHost
     BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
         ReadOnlySpan<int> physicalAxisOfLogical) => default;
 
-    internal BufferBinding GuardIndirectDispatch(IIndirectDispatchArguments? arguments, ulong argumentsAddress,
-        ReadOnlySpan<int> physicalAxisOfLogical, DispatchChain chain) => GuardIndirectDispatch(arguments, argumentsAddress, physicalAxisOfLogical);
+    internal DispatchChain? DispatchChain => null;
 
     // Executes vkCmdDispatchIndirect from pre-guarded scratch arguments.
     void DispatchIndirect(BufferBinding arguments) =>
@@ -429,7 +434,8 @@ public interface IRenderHost
     // clear of it does. A small buffer that merely starts where a surface's metadata once lived does not.
     bool CoversMetadata(ulong address, ulong size) => IsMetadata(address);
 
-    bool ClearMetadata(ulong address);
+    // The word and the size are those of the fill, when they are known. False when the fill is no clear, and has to be made.
+    bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);
 
     // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
     bool ClearRewrittenHtile(ulong address, ulong size);
@@ -454,7 +460,7 @@ public interface IRenderHost
     bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
     void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
     void PrepareMaskedHtileDepthClear(ulong address, ulong size) { }
-    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth) { }
+    void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil) { }
 
     // A dispatch proven to write every byte of the range (a compute fill or copy the host did not take) is about to run: the
     // images entirely inside the range take its bytes, those with GPU writes of their own too.

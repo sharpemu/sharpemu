@@ -72,14 +72,14 @@ public static partial class Gen5SpirvTranslator
             // A compute group runs only some of its lanes where a thread count can end inside it (a count the
             // dispatch supplies, or a fixed one that is not a multiple of the group's size on its axis), and where
             // its threads are not a whole number of waves.
-            public static bool GroupCanBePartial(CompilationContext context, ulong threads)
+            public static bool GroupCanBePartial(CompilationContext context, ulong threads, uint waveLanes = GuestWaveLaneCount)
             {
                 static bool EndsInside(uint count, uint size) =>
                     count != ShaderCompileRequest.UnboundedThreadCount && count % size != 0;
 
                 var request = context._request;
                 return request.Bindings is { UsesDispatchThreadLimits: true } ||
-                    threads % GuestWaveLaneCount != 0 ||
+                    threads % waveLanes != 0 ||
                     EndsInside(request.ThreadCountX, context._localSizeX) ||
                     EndsInside(request.ThreadCountY, context._localSizeY) ||
                     EndsInside(request.ThreadCountZ, context._localSizeZ);
@@ -714,8 +714,8 @@ public static partial class Gen5SpirvTranslator
                     for (var index = 0; index < count; index++)
                     {
                         var pair = pairs[start + index];
-                        context.StoreS(pair, context.Load(context._uintType, ExchangePointer(exchange, context.UInt((uint)index * 2))));
-                        context.StoreS(pair + 1, context.Load(context._uintType, ExchangePointer(exchange, context.UInt((uint)index * 2 + 1))));
+                        context.StoreJoinedMaskWord(pair, context.Load(context._uintType, ExchangePointer(exchange, context.UInt((uint)index * 2))));
+                        context.StoreJoinedMaskWord(pair + 1, context.Load(context._uintType, ExchangePointer(exchange, context.UInt((uint)index * 2 + 1))));
                     }
                 }
             }

@@ -61,7 +61,7 @@ public static partial class AgcExports
 
         private unsafe void RunDirectBatch(DirectBatch batch)
         {
-            var index = 0;
+            var index = batch.First;
             var recorded = 0;
             do
             {
@@ -92,6 +92,7 @@ public static partial class AgcExports
                 }
             }
             while (!FinishesDirect(batch, index));
+            if (batch.IsPart) return;
             _executor!.PendingWrites.Release(batch.Sequence);
             _directDraws!.Recycle(batch, index, _host.ReleaseDirectStrands(batch));
         }
@@ -107,12 +108,12 @@ public static partial class AgcExports
             return batch.TryFinish(consumed);
         }
 
-        private sealed unsafe class DirectDrawProducer
+        internal sealed unsafe class DirectDrawProducer
         {
             private const int IndexSlots = 4096;
             private const int MaximumStates = 32768;
             private const int MaximumLargeBatches = 256;
-            private const int MaximumSpareBatches = 64;
+            private const int MaximumSpareBatches = 128;
             private const int MaximumSpareSmallBatches = 1024;
             private const ulong VertexOffsetInRegister = 1ul << 24;
             private const ulong FirstInstanceInRegister = 1ul << 25;
@@ -163,7 +164,7 @@ public static partial class AgcExports
                 if (spare.Count < (batch.Small ? MaximumSpareSmallBatches : MaximumSpareBatches)) spare.Enqueue(batch);
             }
 
-            private DirectBatch NextBatch(int words, bool continues = false)
+            internal DirectBatch NextBatch(int words, bool continues = false)
             {
                 _enqueued = false;
                 var small = words <= DirectBatch.SmallWords && (!continues || Volatile.Read(ref _largeBatches) >= MaximumLargeBatches);
@@ -343,9 +344,17 @@ public static partial class AgcExports
                     return false;
                 }
 
-                if (state.Phase != DirectState.Ready)
+                var phase = state.Phase;
+                // The first draw of a state goes on even so: its pipeline is made for it.
+                if (state.LeavesNothing(banks.Context.QuadCoverage) ||
+                    (draw.Arguments != 0 && offsets is null && phase != DirectState.Unknown && _owner._executor!.DrawsNothing(draw.Arguments)))
                 {
-                    if (state.Phase == DirectState.Unknown)
+                    return true;
+                }
+
+                if (phase != DirectState.Ready)
+                {
+                    if (phase == DirectState.Unknown)
                     {
                         DirectDrawTally.Unlearned.Increment();
                         candidate = new DirectCandidate(state, default, null);
@@ -446,6 +455,7 @@ public static partial class AgcExports
                 scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(pixel.Table, scalars, pixel.ShaderBase, words + pixel.WordOffset, _registers)) return false;
                 scalars.CopyTo(new Span<uint>(words + pixel.UserDataOffset, pixel.UserDataWords));
+                if (pixel.QuadCoverageWord >= 0) words[pixel.QuadCoverageWord] = banks.Context.QuadCoverage;
                 return true;
             }
 
@@ -453,7 +463,7 @@ public static partial class AgcExports
             {
                 var count = draw.Variant.State.WordCount;
                 var sink = _owner.Sink!;
-                var order = _owner._host.DirectOrder;
+                var order = _owner._host.DirectOrder + _owner.GuestSyncs;
                 if (_enqueued)
                 {
                     if (sink.NextSequence == batch.Sequence + 1 && order == batch.Order)
@@ -465,7 +475,7 @@ public static partial class AgcExports
                         var next = batch.Count + 1;
                         var begin = next - DirectStrand.Draws;
                         var host = _owner._host;
-                        var strand = next % DirectStrand.Draws == 0 && Volatile.Read(ref batch.Reached) <= begin && host.RecordsDirectStrands ? batch.Split(begin, next) : null;
+                        var strand = next % DirectStrand.Draws == 0 && !batch.InSlice && Volatile.Read(ref batch.Reached) <= begin && host.RecordsDirectStrands ? batch.Split(begin, next) : null;
                         if (batch.TryPublish())
                         {
                             if (strand is not null) host.DispatchDirectStrand(strand);

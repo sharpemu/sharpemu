@@ -165,6 +165,7 @@ public partial class Wave64HalfMaskDeviceTests
         var lanes = Run(sizeX: waveSize, sizeY: 1, waveSize: waveSize, probe: spirv =>
         {
             liveReads.Add(RunningLaneReads(spirv));
+            liveReads.Add(Barriers(spirv));
             return spirv;
         });
         for (uint thread = 0; thread < waveSize; thread++)
@@ -172,11 +173,56 @@ public partial class Wave64HalfMaskDeviceTests
             Assert.Equal(thread < 8 ? 0x1234u : 0xFFu, lanes[thread]);
         }
 
-        // A wave32 reads the slots alone, not the running lanes' registers.
-        if (waveSize == 32)
+        // The reloads read the slots alone, not the running lanes' registers. The halves of an emulated wave64 meet only for
+        // the compare, independent halves never.
+        Assert.Equal(new[] { 0, waveSize == 64 && !HostSubgroup32 ? 1 : 0 }, liveReads);
+    }
+
+    // In each pass every lane writes its word and reads the one of its mirror lane, which the other half wrote.
+    [Fact]
+    public void SharedWordsPassBetweenTheHalvesOfOneWave()
+    {
+        if (!Ready()) return;
+        const uint passes = 8;
+        Lane();
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(2), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VXorB32", 7, Operand(63 * 4), Gen5Operand.Vector(6)));
+        Add(MoveVector(0, 4, 0));
+        for (uint pass = 1; pass <= passes; pass++)
         {
-            Assert.Equal(new[] { 0 }, liveReads);
+            Add(Vop2(0, "VAddU32", 3, Operand(pass * 100), Gen5Operand.Vector(2)));
+            Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], []));
+            Add(DataShare(0, "DsReadB32", false, [Gen5Operand.Vector(7)], [8]));
+            Add(Vop2(0, "VAddU32", 4, Gen5Operand.Vector(8), Gen5Operand.Vector(4)));
         }
+
+        var barriers = 0;
+        var lanes = Run(localDataShareDwords: 64, sizeX: 64, sizeY: 1, probe: spirv =>
+        {
+            barriers = Barriers(spirv);
+            return spirv;
+        });
+        for (uint lane = 0; lane < 64; lane++)
+        {
+            Assert.Equal(passes * (63 - lane) + 100 * (passes * (passes + 1) / 2), lanes[lane]);
+        }
+
+        if (HostSubgroup32)
+        {
+            Assert.Equal((int)(2 * passes - 1), barriers);
+        }
+    }
+
+    private static int Barriers(byte[] spirv)
+    {
+        var words = MemoryMarshal.Cast<byte, uint>(spirv);
+        var barriers = 0;
+        for (var offset = 5; offset < words.Length; offset += (int)(words[offset] >> 16))
+        {
+            barriers += (SpirvOp)(ushort)words[offset] == SpirvOp.ControlBarrier ? 1 : 0;
+        }
+
+        return barriers;
     }
 
     // One path into the reload writes the register again after its spill, the other does not: the lane is the
@@ -252,6 +298,71 @@ public partial class Wave64HalfMaskDeviceTests
             // Only v40 was overwritten. Both v44 reads must still use their spill slots.
             Assert.Equal(new[] { 1 }, liveReads);
         }
+    }
+
+    // A 32-bit mask takes the single precision bits of an inline constant: 0x3F800000 enables lanes 23 to 29.
+    [Fact]
+    public void AMaskFromAFloatConstantEnablesItsLanes()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 7));
+        Add(Sop1(0, "SMovB32", Exec, Gen5Operand.Source(242)));
+        Add(MoveVector(0, 4, 8));
+        Add(Sop1(0, "SMovB32", Exec, AllLanes));
+        var lanes = Run(sizeX: 32, sizeY: 1, waveSize: 32);
+        for (var lane = 0; lane < lanes.Length; lane++) Assert.Equal(lane is >= 23 and <= 29 ? 8u : 7u, lanes[lane]);
+    }
+
+    // V_READFIRSTLANE takes lane zero of an empty mask, and V_FFBL wrote no lane then: the offset is 3, not 1.
+    [Fact]
+    public void ARelativeReadFollowsTheIndexThatNoLaneWrote()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 6, 3));
+        Add(MoveVector(0, 11, 11));
+        Add(MoveVector(0, 13, 33));
+        Add(MoveScalar(0, Exec, 0));
+        Add(Vop1(0, "VFfblB32", 6, Operand(2)));
+        Add(ReadFirstLane(0, 124, 6));
+        Add(Sop1(0, "SMovB32", Exec, AllLanes));
+        Add(Vop1(0, "VMovrelsB32", 4, Gen5Operand.Vector(10)));
+        Assert.All(Run(sizeX: 32, sizeY: 1, waveSize: 32), value => Assert.Equal(33u, value));
+    }
+
+    // The last instruction of the region turns on the lanes that did not enter it.
+    [Fact]
+    public void ARegionThatEndsWithTheWholeMaskReturnsEveryLane()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 7));
+        Add(Vopc(0, "VCmpEqU32", Operand(0), 2));
+        Add(Sop1(0, "SAndSaveexecB32", 20, Gen5Operand.Scalar(Vcc)));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        Add(MoveVector(0, 4, 8));
+        Add(Sop1(0, "SMovB32", Exec, Gen5Operand.Scalar(20)));
+        Point(skip, _pc);
+        var lanes = Run(sizeX: 32, sizeY: 1, waveSize: 32);
+        for (var lane = 0; lane < lanes.Length; lane++) Assert.Equal(lane == 0 ? 8u : 7u, lanes[lane]);
+    }
+
+    // A lane write fills the register besides the spill, and the first lane of the wave holds it.
+    [Fact]
+    public void ASpilledLaneIsAlsoReadThroughItsRegister()
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 40, 5));
+        Add(MoveScalar(0, 20, 9));
+        Add(WriteLane(0, 40, 20, 0));
+        Add(ReadLane(0, 21, 40, 0));
+        Add(ReadFirstLane(0, 22, 40));
+        Add(Sop2(0, "SLshlB32", 22, Gen5Operand.Scalar(22), Operand(8)));
+        Add(Sop2(0, "SOrB32", 21, Gen5Operand.Scalar(21), Gen5Operand.Scalar(22)));
+        Add(MoveVectorFromScalar(0, 4, 21));
+        Assert.All(Run(), value => Assert.Equal(0x909u, value));
     }
 
     // The lane reads that pick a running lane's register over its spill slot: selects of a lane broadcast.

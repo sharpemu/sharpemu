@@ -458,12 +458,15 @@ public sealed class RenderExecutorStateTests : IDisposable
     {
         _host.DepthMetadataClear = true;
         var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthView = 2u << 13 };
         _executor.DrawIndexed(1, banks, Indexed(3));
 
         var depth = _host.BegunRenderings[0].DepthStencilAttachment;
         Assert.True(depth.DepthClear);
         Assert.True(_host.DynamicStates[0].DepthWriteEnabled);
         Assert.Contains($"transition_depth 2 {ImageAspectFlags.DepthBit} loadClear=True", _host.Calls);
+        // Of the three layers of its view the bind takes the one the color target leaves the pass.
+        Assert.Contains(_host.Calls, call => call.StartsWith("acquire_depth", StringComparison.Ordinal) && call.EndsWith("layers=1", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -823,7 +826,9 @@ public sealed class RenderExecutorStateTests : IDisposable
     {
         var written = new BufferResourceInfo(false, true, false, false, false, 4);
         _pipelines.Graphics = Programs(vertexStage: Stage(Program(ShaderStageKind.Vertex, buffers: [written]), buffers: [BufferDescriptor(VertexBase, 4, 16)]));
-        _executor.DrawIndexed(1, Banks(), Indexed(3));
+        var banks = Banks();
+        banks.Context.ShaderInterface.DepthShaderControl = DepthShaderControlRegisters.Decode(1u << 16);
+        _executor.DrawIndexed(1, banks, Indexed(3));
 
         AssertOrder("preparation_begin", "draw_indexed", "end_rendering", "write_barrier", "preparation_end", "reset_bindings");
         Assert.Equal(0, _host.PreparationDepth);

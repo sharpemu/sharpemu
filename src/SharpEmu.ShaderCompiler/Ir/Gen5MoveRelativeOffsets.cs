@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
+
 namespace SharpEmu.ShaderCompiler.Ir;
 
 // The values M0 can hold at each V_MOVREL* instruction, when they follow from
@@ -18,13 +20,14 @@ public static class Gen5MoveRelativeOffsets
     private const int MaxDepth = 8;
     private const int MaxScanSteps = 4096;
 
-    // The program, the branches into each target pc, and whether a vector write at a pc reached every lane active at a
-    // later pc (null: no vector register is resolved).
+    // The program, the branches into each target pc, whether a vector write at a pc reached every lane active at a
+    // later pc (null: no vector register is resolved), and the relative move that uses the values.
     private sealed record Flow(
         IReadOnlyList<Gen5ShaderInstruction> Instructions,
         Dictionary<uint, int> Targets,
         Dictionary<uint, List<int>> Branches,
-        Func<uint, uint, bool>? WriteCoversRead)
+        Func<uint, uint, bool>? WriteCoversRead,
+        uint MovePc = 0)
     {
         // The loops (head index, register) being checked; see IsLoopKeeping.
         public readonly HashSet<(int Head, uint Register)> Assumed = [];
@@ -89,7 +92,7 @@ public static class Gen5MoveRelativeOffsets
             }
 
             var values = new HashSet<uint>();
-            var bounded = TryResolveRegister(flow, index, M0Register, 0, values);
+            var bounded = TryResolveRegister(flow with { MovePc = instructions[index].Pc }, index, M0Register, 0, values);
             flow.Analyzed[index] = bounded ? [.. values] : null;
             if (bounded)
             {
@@ -157,59 +160,11 @@ public static class Gen5MoveRelativeOffsets
     // exact: the instruction's only effect on the register is its listed destination.
     private static bool Writes(Gen5ShaderInstruction instruction, uint register, out bool exact)
     {
-        exact = false;
-        var wide = instruction.Opcode.StartsWith('S') &&
-            (instruction.Opcode.EndsWith("B64", StringComparison.Ordinal) ||
-             instruction.Opcode.EndsWith("U64", StringComparison.Ordinal) ||
-             instruction.Opcode.EndsWith("I64", StringComparison.Ordinal));
-        foreach (var destination in instruction.Destinations)
-        {
-            if (destination.Kind != Gen5OperandKind.ScalarRegister)
-            {
-                continue;
-            }
-
-            if (destination.Value == register)
-            {
-                exact = !wide && instruction.Destinations.Count == 1;
-                return true;
-            }
-
-            if (wide && destination.Value + 1 == register)
-            {
-                return true;
-            }
-        }
-
-        var scalarDestination = instruction.Control switch
-        {
-            Gen5Vop3Control control => control.ScalarDestination,
-            Gen5SdwaControl control => control.ScalarDestination,
-            _ => null,
-        };
-        if (scalarDestination is { } written && (written == register || written + 1 == register))
-        {
-            return true;
-        }
-
-        // Vector compares and carries write VCC or EXEC without listing them; on gfx10 a
-        // V_CMPX writes EXEC only.
-        if (instruction.Opcode.StartsWith("VCmpx", StringComparison.Ordinal))
-        {
-            return register is 126 or 127;
-        }
-
-        if (register is 106 or 107 &&
-            instruction.Opcode.StartsWith('V') &&
-            (instruction.Opcode.StartsWith("VCmp", StringComparison.Ordinal) ||
-             instruction.Opcode.Contains("Co", StringComparison.Ordinal) ||
-             instruction.Opcode.Contains("Div", StringComparison.Ordinal)))
-        {
-            return true;
-        }
-
-        // Relative scalar moves and loads write registers picked at run time.
-        return instruction.Opcode.StartsWith("SMovrel", StringComparison.Ordinal);
+        var wide = Gen5ExecFullAnalysis.IsWide(instruction.Opcode);
+        exact = !wide && instruction.Destinations is [var destination] && destination == Gen5Operand.Scalar(register);
+        // Relative scalar moves write registers picked at run time.
+        return instruction.Opcode.StartsWith("SMovrel", StringComparison.Ordinal) ||
+            (Gen5ExecFullAnalysis.WrittenScalars(instruction, wide, wave32: false, out _) & Gen5ExecFullAnalysis.Bit(register)) != 0;
     }
 
     private static bool TryEvaluate(
@@ -225,8 +180,10 @@ public static class Gen5MoveRelativeOffsets
             case "SMovB32" when sources.Count == 1:
                 return TryResolveOperand(flow, index, sources[0], depth, values);
             case "VReadfirstlaneB32" when sources.Count == 1 && sources[0].Kind == Gen5OperandKind.VectorRegister:
-                // Whichever lane is first, its value is one the register holds in every lane.
-                return TryResolveVector(flow, index, sources[0].Value, depth + 1, values);
+                // Whichever lane is first, its value is one the register holds in every lane. An empty EXEC reads lane zero;
+                // then the move runs in no lane either.
+                return flow.WriteCoversRead?.Invoke(instruction.Pc, flow.MovePc) == true &&
+                    TryResolveVector(flow, index, sources[0].Value, depth + 1, values);
             case "SBfeU32" when sources.Count == 2 && TryConstant(sources[1], out var field):
             {
                 var width = (int)((field >> 16) & 0x7F);
@@ -306,17 +263,19 @@ public static class Gen5MoveRelativeOffsets
                 return false;
             }
 
-            if (flow.Targets.TryGetValue(instructions[at + 1].Pc, out var branch))
+            if (flow.Branches.TryGetValue(instructions[at + 1].Pc, out var incoming))
             {
                 var fallsThrough = !Gen5IrBranchResolver.IsUnconditionalBranch(instructions[at]) &&
                     !Gen5IrBranchResolver.IsTerminator(instructions[at]);
-                if (branch >= 0 && !fallsThrough)
+                // Branches are recorded in program order. A forward jump must leave the index intact on both paths.
+                if ((!fallsThrough && incoming.Count == 1) ||
+                    (fallsThrough && incoming[^1] <= at && KeepsVector(flow, incoming[0], at, register, depth)))
                 {
-                    at = branch;
+                    at = incoming[0];
                     continue;
                 }
 
-                if (!fallsThrough || !IsLoopKeeping(flow, at + 1, register, depth))
+                if (!fallsThrough || incoming[0] <= at || !IsLoopKeeping(flow, at + 1, incoming[^1], register, depth))
                 {
                     return false;
                 }
@@ -341,7 +300,7 @@ public static class Gen5MoveRelativeOffsets
     // While a loop is checked it is assumed to keep the register, so a relative write in its body whose M0 comes from
     // that register is bounded by the register's entry values. By induction over the iterations this holds: if the
     // register has an entry value at the head, the write misses it and the next iteration starts with the same value.
-    private static bool IsLoopKeeping(Flow flow, int head, uint register, int depth)
+    private static bool IsLoopKeeping(Flow flow, int head, int end, uint register, int depth)
     {
         if (!flow.Assumed.Add((head, register)))
         {
@@ -350,7 +309,7 @@ public static class Gen5MoveRelativeOffsets
 
         try
         {
-            return IsLoopKeepingCore(flow, head, register, depth);
+            return KeepsVector(flow, head, end, register, depth);
         }
         finally
         {
@@ -358,20 +317,9 @@ public static class Gen5MoveRelativeOffsets
         }
     }
 
-    private static bool IsLoopKeepingCore(Flow flow, int head, uint register, int depth)
+    // Only the first instruction may be reached from outside the range.
+    private static bool KeepsVector(Flow flow, int head, int end, uint register, int depth)
     {
-        var instructions = flow.Instructions;
-        var end = head;
-        foreach (var source in flow.Branches[instructions[head].Pc])
-        {
-            if (source < head)
-            {
-                return false;
-            }
-
-            end = Math.Max(end, source);
-        }
-
         for (var at = head; at <= end; at++)
         {
             if (MayWriteVector(flow, at, register, depth))
@@ -379,8 +327,8 @@ public static class Gen5MoveRelativeOffsets
                 return false;
             }
 
-            if (at > head && flow.Branches.TryGetValue(instructions[at].Pc, out var sources) &&
-                sources.Any(source => source < head || source > end))
+            if (at > head && flow.Branches.TryGetValue(flow.Instructions[at].Pc, out var sources) &&
+                (sources[0] < head || sources[^1] > end))
             {
                 return false;
             }
@@ -406,7 +354,7 @@ public static class Gen5MoveRelativeOffsets
             else
             {
                 var resolved = new HashSet<uint>();
-                offsets = TryResolveRegister(flow, index, M0Register, depth + 1, resolved) ? resolved : null;
+                offsets = TryResolveRegister(flow with { MovePc = instruction.Pc }, index, M0Register, depth + 1, resolved) ? resolved : null;
             }
 
             return offsets is null || offsets.Any(offset => ((relative.Value + offset) & (VectorRegisterCount - 1)) == register);
@@ -452,6 +400,10 @@ public static class Gen5MoveRelativeOffsets
             instruction.Control is null or Gen5Vop3Control
             {
                 AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false, OperandSelect: 0,
+            } or Gen5SdwaControl
+            {
+                DestinationSelect: 6, Source0Select: 6, Source1Select: 6,
+                AbsoluteMask: 0, NegateMask: 0, OutputModifier: 0, Clamp: false,
             } &&
             !opcode.Contains("64", StringComparison.Ordinal) &&
             !opcode.Contains("16", StringComparison.Ordinal);
@@ -503,12 +455,21 @@ public static class Gen5MoveRelativeOffsets
                 return TryCombineLanes(flow, index, sources[1], depth, values,
                     value => left ? value << (int)(shift & 31) : value >> (int)(shift & 31));
             }
-            case "VMulU32U24" or "VMulLoU32" or "VAddU32" when sources.Count == 2:
+            case "VCndmaskB32" when sources.Count >= 2:
+                return TryResolveLaneOperand(flow, index, sources[0], depth, values) &&
+                    TryResolveLaneOperand(flow, index, sources[1], depth, values);
+            case "VFfblB32" when sources.Count == 1:
+                return TryCombineLanes(flow, index, sources[0], depth, values,
+                    static value => value == 0 ? uint.MaxValue : (uint)BitOperations.TrailingZeroCount(value));
+            case "VLshlAddU32" when sources.Count == 3 && sources[0] == sources[2] && TryConstant(sources[1], out var scale):
+                return TryCombineLanes(flow, index, sources[0], depth, values, value => (value << (int)scale) + value);
+            case "VMulU32U24" or "VMulLoU32" or "VAddU32" or "VOrB32" when sources.Count == 2:
             {
                 Func<uint, uint, uint> apply = instruction.Opcode switch
                 {
                     "VMulU32U24" => static (a, b) => (a & 0xFFFFFF) * (b & 0xFFFFFF),
                     "VMulLoU32" => static (a, b) => a * b,
+                    "VOrB32" => static (a, b) => a | b,
                     _ => static (a, b) => a + b,
                 };
                 if (TryConstant(sources[0], out var left))

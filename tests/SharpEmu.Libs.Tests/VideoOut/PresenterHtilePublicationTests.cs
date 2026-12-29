@@ -6,8 +6,10 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -48,7 +50,7 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
 
     // The depth surface at the start of the mapping holds the clear value everywhere but in two tiles: the tile at (3, 0) holds
     // 0.25 and 0.5, the tile at (1, 1) holds 0.75 only. The HTile sits 0x10000 into the mapping.
-    private (ulong Depth, ulong Htile) Prepare(PresenterUnderTest presenter, out ImageRequest request)
+    private (ulong Depth, ulong Htile) Prepare(PresenterUnderTest presenter, out ImageRequest request, uint layers = 1)
     {
         var harness = presenter.Harness;
         var address = harness.MapBacked(0x20000, ReadWrite);
@@ -80,8 +82,8 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         }
 
         Assert.True(harness.Memory.TryWrite(address, depthBytes));
-        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length, Format.D32Sfloat,
-            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), 1, 4, 1), Format.D32Sfloat);
+        request = AsDepthTarget(LinearRequest(address, (ulong)depthBytes.Length * layers, Format.D32Sfloat,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(Width, Height, 1), layers, 4, 1), Format.D32Sfloat);
         request.Description.Metadata.Kind = MetadataKind.Htile;
         request.Description.Metadata.Range = new GuestSpan(htile, HtileBytes);
         request.Description.HtileClearMask = 0;
@@ -137,6 +139,83 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // A copy out of the words is a read of them, also one that lands behind another queue's label.
+    [Theory]
+    [InlineData(4u, false)]
+    [InlineData((uint)HtileBytes, false)]
+    [InlineData(4u, true)]
+    [InlineData((uint)HtileBytes, true)]
+    public void ACopy_OutOfTheHtileOfAWrittenDepthTarget_TakesWordsFromTheDepth(uint size, bool held)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var (address, htile) = Prepare(presenter, out var depth);
+        var tile = HtileAddressing.TileOffset(3, 0, 0, Width, Height);
+        var label = harness.MapBacked(0x20000, ReadWrite);
+        var (source, target) = (htile + (size == 4 ? tile : 0), label + 0x10000);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var graphics = presenter.GetField<CommandStreamQueue>("_commandStream").GetInterpreter(0);
+        presenter.Run(() =>
+        {
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            using var cutter = new ShortSliceTests.Cutter(presenter);
+            cutter.BindToPresenter();
+            try
+            {
+                cutter.AsProducer(() =>
+                {
+                    if (held)
+                    {
+                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                        Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                    }
+
+                    graphics.TransferData(0, 3, 0, target, 3, 0, source, size, 0, 0, 0);
+                });
+                cutter.Run();
+            }
+            finally
+            {
+                presenter.SetField("_commandThread", null!);
+                harness.Scheduler.Finish();
+            }
+        });
+
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(target, size));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), BitConverter.ToUInt32(harness.ReadBacking(target + (size == 4 ? 0 : tile), 4)));
+        harness.Shutdown();
+    }
+
+    // The surface is found with its stencil plane before anything reads the words of the depth-only bind: they come from the
+    // image that took over.
+    [Fact]
+    public void ARead_AfterItsDepthImageWasReplaced_PublishesWordsFromTheReplacement()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            var combined = depth;
+            combined.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height);
+            combined.Description.PixelFormat = Format.D32SfloatS8Uint;
+            combined.View = combined.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+            Assert.NotEqual(attachment.Image, images.FindImage(ref combined));
+            images.PublishImagesUnderRawRead(htile, HtileBytes);
+        });
+
+        var words = ReadHtile(presenter, htile);
+        Assert.Equal(ExpectedWord(0, 0, clear: true, 1f), Word(words, 0, 0));
+        Assert.Equal(ExpectedWord(0.25f, 0.5f, clear: false, 1f), Word(words, 3, 0));
+        presenter.Harness.Shutdown();
+    }
+
     // A bind that writes nothing leaves the words to the guest: no read generates any.
     [Fact]
     public void ARead_OfTheHtileOfADepthTargetBoundWithoutWrites_LeavesTheGuestsWords()
@@ -157,10 +236,12 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
-    // The staleness is the host's alone: a guest fill of the HTile after the writing bind (a metadata clear) is what a read
-    // finds, and nothing is generated over it.
-    [Fact]
-    public void AGuestFill_OfTheHtileAfterAWritingBind_EndsItsStaleness()
+    // The staleness is the host's alone: a guest fill of the HTile after the writing bind (a metadata clear, or expanded words) is
+    // what a read finds, and nothing is generated over it.
+    [Theory]
+    [InlineData(0xFFFFFFF0u)]
+    [InlineData(0xFFFFFFFFu)]
+    public void AGuestFill_OfTheHtileAfterAWritingBind_EndsItsStaleness(uint word)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan);
@@ -170,14 +251,14 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             var attachment = Bind(presenter, depth, address, htile, writes: true);
             _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
             Assert.True(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
-            presenter.Harness.Cache.FillBuffer(htile, HtileBytes, 0xFFFFFFF0u, isGds: false);
+            presenter.Harness.Cache.FillBuffer(htile, HtileBytes, word, isGds: false);
             Assert.False(presenter.Harness.Images.HasStaleHtile(htile, HtileBytes));
             presenter.Harness.Images.PublishImagesUnderRawRead(htile, HtileBytes);
         });
 
         var words = ReadHtile(presenter, htile);
-        Assert.Equal(0xFFFFFFF0u, Word(words, 3, 0));
-        Assert.Equal(0xFFFFFFF0u, Word(words, 1, 1));
+        Assert.Equal(word, Word(words, 3, 0));
+        Assert.Equal(word, Word(words, 1, 1));
         presenter.Harness.Shutdown();
     }
 
@@ -203,6 +284,12 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
             Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
             Assert.False(images.OverlapsRegisteredHtile(address, 0x1000));
             Assert.False(images.OverlapsRegisteredHtile(htile + HtileBytes, 0x100));
+
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            Assert.True(images.HasStaleHtile(htile, HtileBytes));
+            presenter.Harness.Image(attachment.Image).ClearGpuModified();
+            images.DeleteImageForTest(attachment.Image);
+            Assert.False(images.HasStaleHtile(htile, HtileBytes));
         });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();
@@ -290,6 +377,60 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
 
             presenter.Recording.GetType().GetMethod("ApplySliceHtileMarks", PresenterUnderTest.InstanceMembers)!.Invoke(presenter.Recording, [marks]);
             Assert.True(images.HasStaleHtile(htile, HtileBytes));
+        });
+        presenter.Harness.Finish();
+        presenter.Harness.Shutdown();
+    }
+
+    // The render thread loads the stencil half of an HTile clear. A worker hands back a draw that uses stencil while one is pending,
+    // and the join refuses its segment when one arrived after the worker recorded it.
+    [Theory]
+    [InlineData(1u)]
+    [InlineData(2u)]
+    public void AWorkersStencilBind_LeavesAPendingHtileStencilClearToTheRenderThread(uint layers)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth, layers);
+        depth.Description.Stencil = new GuestSpan(address + 0x4000, Width * Height * layers);
+        depth.Description.PixelFormat = Format.D32SfloatS8Uint;
+        depth.Description.Metadata.StencilCompressed = true;
+        depth.View = depth.View with { Format = Format.D32SfloatS8Uint, Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            DepthAttachmentState StencilBind(bool tested)
+            {
+                var attachment = Bind(presenter, depth, address, htile, writes: false);
+                attachment.Target = attachment.Target with { State = attachment.Target.State with { StencilTestEnabled = tested } };
+                return attachment;
+            }
+
+            void ClearStencil()
+            {
+                Assert.True(images.ClearMetadata(htile, 0x000000F0));
+                for (uint i = 0; i < layers; i++) Assert.True(images.SetMetadataSlice(htile, i, false));
+                if (layers > 1) Assert.True(images.ConsumeStencilClear(htile, 0, 1));
+            }
+
+            var bind = StencilBind(tested: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in bind);
+            var untested = StencilBind(tested: false);
+            foreach (var worker in new[] { untested, bind })
+            {
+                var host = WorkerHost(presenter, out var requests);
+                _ = ((IRenderHost)host).AcquireDepthAttachment(in untested);
+                _ = ((IRenderHost)host).AcquireDepthAttachment(in worker);
+                Assert.True((bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
+                ClearStencil();
+                Assert.Equal(!worker.Target.State.StencilTestEnabled, (bool)presenter.InvokeMethod("DepthClearsAppliable", requests)!);
+                Assert.True(images.ConsumeStencilClear(htile, layers - 1, 1));
+            }
+
+            ClearStencil();
+            var late = WorkerHost(presenter, out _);
+            _ = ((IRenderHost)late).AcquireDepthAttachment(in untested);
+            Assert.Equal("stencil clear", Assert.Throws<SerialRequiredException>(() => ((IRenderHost)late).AcquireDepthAttachment(in bind)).Message);
         });
         presenter.Harness.Finish();
         presenter.Harness.Shutdown();

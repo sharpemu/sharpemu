@@ -54,7 +54,7 @@ public static class RuntimeDepthCompare
             }
             var current = source.Images[i];
             var function = role?.NativeCompareView >= 0 ? SamplerFunction :
-                role?.ColorCompareView >= 0 && current.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray ? -1 :
+                role?.ColorCompareView >= 0 && current.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube ? -1 :
                 current.EmulatedCompareFunction >= 0 ? SamplerFunction : -1;
             if (function == current.EmulatedCompareFunction) continue;
             result ??= source.Clone();

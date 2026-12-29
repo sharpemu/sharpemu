@@ -29,7 +29,7 @@ public struct MetadataDescription
     public GuestSpan Range;
     public MetadataKind Kind;
     public uint Control;
-    public uint DccClearWord;
+    public ulong DccClearWord;
     public DisplayCompression Compression;
     public bool StencilCompressed;
     public bool DccClearRegisterValid;
@@ -53,6 +53,10 @@ public struct MetadataDescription
 public readonly record struct SubresourceCount(uint Levels, uint Layers) : IComparable<SubresourceCount>
 {
     public static SubresourceCount Single => new(1, 1);
+
+    // Whether an image of these counts holds every level and every layer of the other. The order below does not tell: more levels
+    // go before more layers.
+    public bool Covers(SubresourceCount other) => Levels >= other.Levels && Layers >= other.Layers;
 
     // Levels order first, then layers.
     public int CompareTo(SubresourceCount other) => Levels != other.Levels ? Levels.CompareTo(other.Levels) : Layers.CompareTo(other.Layers);
@@ -691,7 +695,7 @@ public static class PackedClearValue
         if (code == 0x20)
         {
             return allowClearToRegister && metadata.DccClearRegisterValid &&
-                   TryDecodeColor(format, metadata.DccClearWord, out clear);
+                   TryDecodeRegisterColor(format, metadata.DccClearWord, out clear);
         }
 
         if (code == 0x00)
@@ -856,6 +860,75 @@ public static class PackedClearValue
             default:
                 return false;
         }
+    }
+
+    // CB_COLOR_CLEAR_WORD0 (the low half) and CLEAR_WORD1 hold one pixel as the target stores it. A 128-bit pixel does not fit:
+    // the first word is its red, green and blue, the second its alpha.
+    public static bool TryDecodeRegisterColor(Format format, ulong words, out ClearColorValue clear)
+    {
+        // An 11- or 10-bit float is a 16-bit one without the sign and the low bits of the mantissa.
+        static float Half16(uint bits) => (float)BitConverter.UInt16BitsToHalf((ushort)bits);
+
+        var (low, high) = ((uint)words, (uint)(words >> 32));
+        clear = default;
+        switch (format)
+        {
+            case Format.R5G6B5UnormPack16:
+                clear = new ClearColorValue(((low >> 11) & 31) / 31f, ((low >> 5) & 63) / 63f, (low & 31) / 31f, 1f);
+                return true;
+            case Format.A1R5G5B5UnormPack16:
+                clear = new ClearColorValue(((low >> 10) & 31) / 31f, ((low >> 5) & 31) / 31f, (low & 31) / 31f, (float)((low >> 15) & 1));
+                return true;
+            case Format.B10G11R11UfloatPack32:
+                clear = new ClearColorValue(Half16((low & 0x7FF) << 4), Half16(((low >> 11) & 0x7FF) << 4), Half16((low >> 22) << 5), 1f);
+                return true;
+            case Format.A2B10G10R10UintPack32:
+                clear = new ClearColorValue { Uint32_0 = low & 0x3FF, Uint32_1 = (low >> 10) & 0x3FF, Uint32_2 = (low >> 20) & 0x3FF, Uint32_3 = low >> 30 };
+                return true;
+            case Format.R32G32Uint or Format.R32G32Sint or Format.R32G32Sfloat:
+                clear = new ClearColorValue { Uint32_0 = low, Uint32_1 = high };
+                return true;
+            case Format.R32G32B32A32Uint or Format.R32G32B32A32Sint or Format.R32G32B32A32Sfloat:
+                clear = new ClearColorValue { Uint32_0 = low, Uint32_1 = low, Uint32_2 = low, Uint32_3 = high };
+                return true;
+        }
+
+        var (bits, type) = format switch
+        {
+            Format.R8Unorm or Format.R8G8Unorm => (8, ChannelType.UNorm),
+            Format.R8SNorm or Format.R8G8SNorm or Format.R8G8B8A8SNorm => (8, ChannelType.SNorm),
+            Format.R8Uint or Format.R8G8Uint or Format.R8G8B8A8Uint => (8, ChannelType.UInt),
+            Format.R8Sint or Format.R8G8Sint or Format.R8G8B8A8Sint => (8, ChannelType.SInt),
+            Format.R16Unorm or Format.R16G16Unorm or Format.R16G16B16A16Unorm => (16, ChannelType.UNorm),
+            Format.R16SNorm or Format.R16G16SNorm or Format.R16G16B16A16SNorm => (16, ChannelType.SNorm),
+            Format.R16Uint or Format.R16G16Uint or Format.R16G16B16A16Uint => (16, ChannelType.UInt),
+            Format.R16Sint or Format.R16G16Sint or Format.R16G16B16A16Sint => (16, ChannelType.SInt),
+            Format.R16Sfloat or Format.R16G16Sfloat or Format.R16G16B16A16Sfloat => (16, ChannelType.Float),
+            _ => (0, default),
+        };
+        if (bits == 0)
+        {
+            return TryDecodeColor(format, low, out clear);
+        }
+
+        Span<uint> channels = stackalloc uint[4];
+        var maximum = (1u << bits) - 1;
+        for (var channel = 0; channel < ViewFormatRules.BlockBytes(format) * 8 / bits; channel++)
+        {
+            var value = (uint)(words >> (channel * bits)) & maximum;
+            var signed = (int)(value << (32 - bits)) >> (32 - bits);
+            channels[channel] = type switch
+            {
+                ChannelType.UInt => value,
+                ChannelType.SInt => (uint)signed,
+                ChannelType.Float => BitConverter.SingleToUInt32Bits(Half16(value)),
+                ChannelType.SNorm => BitConverter.SingleToUInt32Bits(Math.Max(signed / (float)(maximum >> 1), -1f)),
+                _ => BitConverter.SingleToUInt32Bits(value / (float)maximum),
+            };
+        }
+
+        clear = new ClearColorValue { Uint32_0 = channels[0], Uint32_1 = channels[1], Uint32_2 = channels[2], Uint32_3 = channels[3] };
+        return true;
     }
 
     public static bool TryDecodeStencil(uint packed, out byte clear)

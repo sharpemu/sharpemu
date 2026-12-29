@@ -83,6 +83,18 @@ public sealed class GpuCommandInterpreterLoopTests
         Assert.Equal(3u, runner.Interpreter.InstanceCount);
     }
 
+    // The handler takes the register and its value behind this header, which names one dword less. The packet window ends between the two.
+    [Fact]
+    public void APacketThatTakesMoreThanItsLength_GoesOnBehindItsWindow()
+    {
+        var runner = new StreamRunner(host: new RecordingCommandStreamHost { CommandSignal = new PendingCommandSignal() });
+        const ulong buffer = Nested + 0xFF8;
+        runner.Load(buffer, [PacketHeader.Make(2, PacketOpcode.SetShaderRegister), 0x280, PacketHeader.FillerHeader, PacketHeader.FillerHeader]);
+
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(IndirectBuffer(buffer, 4), CreateInstanceCountPacket(3)));
+        Assert.Equal(3u, runner.Interpreter.InstanceCount);
+    }
+
     [Fact]
     public void ChainedIndirectBuffer_ReplacesTheParent()
     {
@@ -157,7 +169,7 @@ public sealed class GpuCommandInterpreterLoopTests
         // The next word of the ring is still unwritten: the stream parks until the guest appends.
         runner.Host.WriteWords(nextChunk + 8, CreateInstanceCountPacket(8));
         Assert.Equal(SubmissionProgress.Blocked, runner.Run());
-        Assert.Equal(8u, runner.Interpreter.InstanceCount);
+        Assert.Equal((8u, 2), (runner.Interpreter.InstanceCount, runner.Host.OrderPoints));
     }
 
     [Fact]

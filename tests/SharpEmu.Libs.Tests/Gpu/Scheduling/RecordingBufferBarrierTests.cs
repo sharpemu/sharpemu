@@ -236,5 +236,8 @@ public sealed class RecordingBufferBarrierTests
         Assert.True(full.Covers(new MemoryBarrierRequest(PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.TransferBit,
             AccessFlags.MemoryWriteBit, AccessFlags.MemoryReadBit)));
         Assert.False(full.Covers(AllToCompute));
+        Assert.False(full.Covers(full with { DestinationAccess = AccessFlags.IndirectCommandReadBit }));
+        Assert.False(full.Covers(full with { DestinationAccess = AccessFlags.InputAttachmentReadBit }));
+        Assert.True(AllToCompute.Covers(AllToCompute with { SourceAccess = AccessFlags.IndirectCommandReadBit }));
     }
 }

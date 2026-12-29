@@ -78,8 +78,10 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_device", vulkan.Device);
         InvokeMethod("LoadDebugUtilsCommands");
         SetField("_supportsFragmentShaderBarycentric", vulkan.SupportsFragmentShaderBarycentric);
+        SetField("_supportsPixelInterlock", vulkan.SupportsPixelInterlock);
         SetField("_supportsShaderStencilExport", vulkan.SupportsStencilExport);
         SetField("_supportsFillRectangle", vulkan.SupportsFillRectangle);
+        SetField("_supportsConservativeRasterization", vulkan.SupportsConservativeRasterization);
         SetField("_supportsShaderClipDistance", vulkan.SupportsClipDistance);
         SetField("_supportsShaderCullDistance", vulkan.SupportsCullDistance);
         SetField("_supportsTessellation", vulkan.SupportsTessellation);
@@ -87,9 +89,11 @@ internal sealed class PresenterUnderTest : IDisposable
         SetField("_nullDescriptorEnabled", vulkan.SupportsNullDescriptor);
         SetField("_scheduler", Harness.Scheduler);
         SetField("_guestPublications", new PendingGuestPublications());
+        SetField("_renderReadBuffer", new byte[256]);
         Harness.Cache.CompleteGuestPublications = (address, size, access) =>
             InvokeMethod("CompleteOverlappingPublications", address, size, access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 access == GuestBufferCache.PublicationAccess.OverlaidRead);
+        Harness.Cache.OverlayHeldWrites = () => InvokeMethod("OverlayHeldWrites");
         Harness.Cache.OverlayGuestPublications = (buffer, offset, address, size) =>
             InvokeMethod("OverlayPendingDumps", buffer, offset, address, size);
         SetField("_relay", Harness.Worker.Relay);
@@ -113,10 +117,10 @@ internal sealed class PresenterUnderTest : IDisposable
         {
             "_batchResources", "_batchRetireBuffers", "_pendingGuestSubmissions",
             "_deferredGuestImageVersionDestroys",
-            "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode",
+            "_pipelineEntries", "_shaderModules", "_shaderModuleSpirvBytes", "_rectangleStageCode", "_barycentricModules",
             "_sharedPipelineBinaries", "_pipelineBuilds", "_pendingGraphicsPipelines", "_graphicsLibraries", "_graphicsLibraryLock",
             "_graphicsLibraryCompiles", "_earlyPixelLibraryTasks", "_pendingComputePipelines", "_prewarmedComputePipelines", "_computePrewarmBuilds",
-            "_releasedComputePrograms", "_pendingNativeClears",
+            "_linkedComputeCompiles", "_releasedComputePrograms", "_pendingNativeClears", "_strandRecorders", "_closing",
         })
         {
             var field = PresenterType.GetField(name, InstanceMembers)!;
@@ -213,6 +217,7 @@ internal sealed class PresenterUnderTest : IDisposable
 
     private void DestroyPipelineResources()
     {
+        InvokeMethod("DrainPendingComputePipelines");
         InvokeMethod("DestroyRenderPipelines");
         GetField<DescriptorHeap>("_descriptorHeap").Dispose();
     }

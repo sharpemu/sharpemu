@@ -38,7 +38,7 @@ public sealed class GuestBufferManagedWriteAdmissionTests(HeadlessVulkanFixture 
             harness.Cache.EagerReadbacksEnabled = false;
             if (asynchronous)
                 harness.Cache.AsyncReadback = new VulkanAsyncReadback(
-                    _vulkan.DeviceInfo, harness.Scheduler, _vulkan.Queue, _vulkan.QueueFamily);
+                    _vulkan.DeviceInfo, harness.Scheduler, _vulkan.Queue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
         });
         Assert.True(harness.Cache.HasGpuDirtyBytes(destination, size));
         var premarkReturned = Signal();

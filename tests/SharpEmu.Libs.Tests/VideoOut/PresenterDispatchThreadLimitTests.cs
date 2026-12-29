@@ -23,9 +23,11 @@ public sealed class PresenterDispatchThreadLimitTests(HeadlessVulkanFixture fixt
     : IClassFixture<HeadlessVulkanFixture>
 {
     [Theory]
-    [InlineData(0u)]
-    [InlineData(32u)]
-    public void BufferBindingPreservesThreadLimitsForQueuedDispatches(uint pushDataStart)
+    [InlineData(0u, false)]
+    [InlineData(32u, false)]
+    [InlineData(32u, true)]
+    [InlineData(32u, true, true)]
+    public void BufferBindingPreservesThreadLimitsForQueuedDispatches(uint pushDataStart, bool indirect, bool submittedBefore = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -61,6 +63,8 @@ public sealed class PresenterDispatchThreadLimitTests(HeadlessVulkanFixture fixt
             Bindings = layout,
         };
         DispatchThreadLimits[] limits = [new(0, 3, 3), new(1, 1, 1), new(63, 2, 2), new(64, 2, 2), new(65, 3, 3)];
+        var counts = allocation + 256;
+        if (indirect) harness.Write(counts, System.Runtime.InteropServices.MemoryMarshal.AsBytes(limits.AsSpan()).ToArray());
         var buffer = presenter.Run(() =>
         {
             var pipelineHost = (IShaderPipelineHost)presenter.Instance;
@@ -73,14 +77,22 @@ public sealed class PresenterDispatchThreadLimitTests(HeadlessVulkanFixture fixt
             });
             foreach (var limit in limits)
             {
-                var stage = new ShaderStageResources(stageInfo, snapshot) { ThreadLimits = limit };
+                var stage = new ShaderStageResources(stageInfo, snapshot) { ThreadLimits = limit, GpuThreadLimits = indirect };
                 using var preparation = presenter.RenderHost.BeginPreparation();
+                using var arguments = indirect ? presenter.RenderHost.PrepareIndirectDispatchArguments(counts) : null;
+                counts += 12;
                 var prepared = presenter.RenderHost.PrepareBindings(stage);
                 presenter.RenderHost.BindResources(prepared);
+                arguments?.Rebind();
+                using var dispatch = arguments is null ? null : presenter.RenderHost.PrepareThreadDispatch(arguments, prepared, [64, 2, 2], [0, 1, 2]);
+                if (submittedBefore) presenter.InvokeMethod("FlushBatchedGuestCommands");
                 presenter.RenderHost.CommitBindings(PipelineBindPoint.Compute, in pipeline, [prepared]);
                 presenter.RenderHost.ShaderWriteHazardBarrier();
+                presenter.RenderHost.BeginCheckedDispatch();
                 presenter.RenderHost.BindPipeline(PipelineBindPoint.Compute, in pipeline);
-                presenter.RenderHost.Dispatch(2, 2, 2);
+                if (dispatch is null) presenter.RenderHost.Dispatch(2, 2, 2);
+                else dispatch.Dispatch();
+                presenter.RenderHost.EndCheckedDispatch();
                 presenter.RenderHost.ShaderAccessBarrier();
             }
             presenter.RenderHost.ResetBindings();

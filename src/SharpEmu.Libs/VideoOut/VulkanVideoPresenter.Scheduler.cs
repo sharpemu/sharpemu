@@ -104,7 +104,9 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.CompleteGuestPublications = (address, size, access) => CompleteOverlappingPublications(address, size,
                 includeLabels: access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.HostRead,
                 skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            _bufferCache.HasGuestPublication = HasPendingMemoryPublication;
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
+            _bufferCache.OverlayHeldWrites = OverlayHeldWrites;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;
             _bufferCache.StreamOffsetAlignment = Math.Max(_bufferCache.StreamOffsetAlignment, GuestStorageBufferOffsetAlignment);
             _bufferCache.DefersGpuWriteProtection = true;
@@ -140,8 +142,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 // Drain accepted submissions before closing the relay.
                 // Cancel blocked submissions if a full retry cycle makes no progress.
                 _commandStream.StopAccepting();
-                // The command stream thread ends after its slice; the rest drains here.
-                _commandThread?.Stop(() => RunCommandStreamSlices(long.MaxValue));
+                _closing.TrySetResult();
+                // The command stream thread ends after its slice; the rest drains here, with the downloads its reads wait for.
+                _commandThread?.Stop(() =>
+                {
+                    RunCommandStreamSlices(long.MaxValue);
+                    _relay.RunPendingCommands();
+                });
                 _framePacer?.Dispose();
                 _framePacer = null;
                 if (_translation is not null)

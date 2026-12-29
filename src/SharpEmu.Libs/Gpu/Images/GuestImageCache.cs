@@ -37,7 +37,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
     private readonly ImagePageOwnerTable _pageOwners = new();
-    private readonly Dictionary<(Format Format, GuestImageType Type, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
+    private readonly Dictionary<(Format Format, GuestImageType Type, uint Layers, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
     private readonly HashSet<ResourceSlotIdentifier> _scheduledReadbacks = new();
     private readonly ReadbackLandings _readbackLandings = new();
@@ -344,7 +344,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
     private static bool HasAnotherLayout(in ImageDescription image, in ImageDescription other) =>
         other.Extent.Width != image.Extent.Width || other.Extent.Height != image.Extent.Height || other.Pitch != image.Pitch ||
-        other.BytesPerBlock != image.BytesPerBlock || !other.SameTiling(image);
+        other.BytesPerBlock != image.BytesPerBlock || !other.SameTiling(image) || LieApart(image.Resources, other.Resources);
+
+    // One has more levels and the other more layers, so the levels lie elsewhere.
+    private static bool LieApart(SubresourceCount left, SubresourceCount right) => !left.Covers(right) && !right.Covers(left);
 
     // Whether this guest-content texture shares its start address with a GPU-written image of another layout, the
     // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
@@ -378,13 +381,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         using var held = _lock.Hold();
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
+            var planes = FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false);
+            var plane = SelectStencilPlane(planes, request);
+            if (plane.IsValid)
             {
-                if (IsStencilPlaneRecordFor(candidate, request))
-                {
-                    TouchImage(_slots[candidate]);
-                    return candidate;
-                }
+                TouchImage(_slots[plane]);
+                return plane;
             }
         }
 
@@ -430,6 +432,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             var cached = _slots[imageIdentifier];
             if (HasSameBacking(cached.Description, request.Description, exactFormat) &&
+                !HoldsAnotherTexture(request.Description, request.Role, cached) &&
                 (!result.IsValid || cached.SupportsViewType(request.View) || !_slots[result].SupportsViewType(request.View)))
             {
                 result = imageIdentifier;
@@ -488,7 +491,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             {
                 result = ResourceSlotIdentifier.Invalid;
             }
-            else if (resolved.Description.Resources < request.Description.Resources ||
+            else if (LacksSubresources(resolved.Description, request.Description) ||
                      resolved.Description.FirstLevel > request.Description.FirstLevel ||
                      resolved.Description.FirstLevel + resolved.Description.Resources.Levels <
                      request.Description.FirstLevel + request.Description.Resources.Levels)
@@ -507,7 +510,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             else if (!resolved.SupportsViewType(request.View) &&
                      resolved.Description.Extent.Height == 1 && resolved.Description.Extent.Depth == 1 &&
                      ((resolved.Backing.ImageType == ImageType.Type1D &&
-                       request.View.Type is ImageViewType.Type2D or ImageViewType.Type2DArray) ||
+                       request.View.Type is ImageViewType.Type2D or ImageViewType.Type2DArray or ImageViewType.TypeCubeArray) ||
                       (resolved.Backing.ImageType == ImageType.Type2D &&
                        request.View.Type is ImageViewType.Type1D or ImageViewType.Type1DArray)))
             {
@@ -524,9 +527,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     : GrowImage(replacement, result);
             }
             // A volume view needs a 3D image, and only a volume request makes one: an image made from any other request
-            // would not be 3D either, so each lookup would make another image that never serves the view.
-            else if (request.View.Type == ImageViewType.Type3D && resolved.Backing.ImageType != ImageType.Type3D &&
-                     request.Description.IsVolume)
+            // would not be 3D either, so each lookup would make another image that never serves the view. In the same way a
+            // cube view needs an image of equal sides, and the one the GPU wrote can be wider than the request.
+            else if ((request.View.Type == ImageViewType.Type3D && resolved.Backing.ImageType != ImageType.Type3D &&
+                      request.Description.IsVolume) ||
+                     (request.View.Type == ImageViewType.TypeCubeArray && !resolved.SupportsViewType(request.View) &&
+                      request.Description.Extent.Width == request.Description.Extent.Height))
             {
                 result = ResourceSlotIdentifier.Invalid;
                 viewMip = -1;
@@ -623,7 +629,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                         overlapped.Description.Data.Address == inserted.Description.Data.Address &&
                         (overlapped.Description.Extent.Width != inserted.Description.Extent.Width ||
                          overlapped.Description.Extent.Height != inserted.Description.Extent.Height ||
-                         overlapped.Description.Pitch != inserted.Description.Pitch))
+                         overlapped.Description.Pitch != inserted.Description.Pitch ||
+                         LieApart(overlapped.Description.Resources, inserted.Description.Resources)))
                     {
                         _insertedOverGpuImages = result;
                         break;
@@ -739,7 +746,6 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // The image behind a slot without touching its recency; false once the slot was erased.
     public bool TryGetImage(ResourceSlotIdentifier imageIdentifier, out CachedImage image)
     {
-        using var held = _lock.Read();
         var found = _slots.TryGet(imageIdentifier);
         image = found!;
         return found != null;
@@ -757,21 +763,57 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
-    private bool IsStencilPlaneRecordFor(ResourceSlotIdentifier candidate, in ImageRequest request)
+    // A resolution change can leave several depth images sharing the stencil base. Prefer the
+    // requested layout, then the most recent GPU write. Smaller views can still use a larger attachment.
+    private ResourceSlotIdentifier SelectStencilPlane(ImageQueryResults candidates, in ImageRequest request)
+    {
+        var best = ResourceSlotIdentifier.Invalid;
+        var bestExact = false;
+        var bestWrite = -1L;
+        for (var index = 0; index < candidates.Count; index++)
+        {
+            var candidate = candidates[index];
+            if (StencilSourceFor(candidate, request) is not { } source) continue;
+
+            var exact = SameExtent(source.Backing.Extent, request.Description.Extent);
+            if (bestExact && !exact) continue;
+            if (exact == bestExact && source.GpuWriteSequence <= bestWrite) continue;
+
+            best = candidate;
+            bestExact = exact;
+            bestWrite = source.GpuWriteSequence;
+        }
+
+        return best;
+    }
+
+    private CachedImage? StencilSourceFor(ResourceSlotIdentifier candidate, in ImageRequest request)
     {
         ref readonly var wanted = ref request.Description;
-        if (_slots.TryGet(candidate) is not { } record || !record.DepthOwner.IsValid ||
-            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size ||
-            _slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+        if (_slots.TryGet(candidate) is not { } record ||
+            record.Description.Data.Address != wanted.Data.Address || wanted.Data.Size > record.Description.Data.Size)
         {
-            return false;
+            return null;
         }
+
+        // A split plane has its own R8 backing. An older, larger attachment can still
+        // cover the same address while the depth bytes are bound as a storage image.
+        if (!record.DepthOwner.IsValid)
+        {
+            return record.HoldsSplitStencil && record.SafeToDownload && !record.RawWriteAfterGpuWrite &&
+                record.Description.Resources == wanted.Resources && wanted.Samples <= 1 &&
+                SameExtent(record.Backing.Extent, wanted.Extent) ? record : null;
+        }
+
+        if (_slots.TryGet(record.DepthOwner) is not { Registered: true } depth || depth.DepthOwner.IsValid || !depth.Backing.Exists)
+            return null;
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
             depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
-            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
+            wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height
+            ? depth : null;
     }
 
     // The registered depth image whose stencil aspect holds the plane starting at this span, with the
@@ -841,9 +883,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             SynchronizeAliases(imageIdentifier);
         }
 
+        // As a colour target, a storage view of some layers writes those alone.
+        var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
         if (request.Role == ImageRole.StorageImage)
         {
-            MarkImageGpuWrite(image, by: "storage");
+            MarkImageGpuWrite(image, firstLayer: firstLayer, layerCount: layerCount, by: "storage");
         }
 
         var cpuWritten = false;
@@ -857,9 +901,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         {
             case ImageRole.Texture:
                 image.DepthStorageCopies = 0;
-                if (hasData && SampleClearsDepth(image))
+                var sampled = SliceBits(request.View.BaseLayer, request.View.LayerCount);
+                image.NoteSampledLayers(sampled);
+                if (hasData && SampleClearsDepth(image, request.MetadataAddress, sampled))
                 {
-                    ClearDepthBeforeSample(image);
+                    ClearDepthBeforeSample(image, sampled);
                 }
 
                 break;
@@ -871,7 +917,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                         throw SubmissionScheduler.Fatal($"A storage image that is not available cannot be acquired: address=0x{image.Description.Data.Address:X16}.");
                     }
 
-                    TakeGpuOwnership(image);
+                    TakeGpuOwnership(image, firstLayer: firstLayer, layerCount: layerCount);
                 }
 
                 ScheduleReadbackAfterCpuWrite(imageIdentifier, image, cpuWritten);
@@ -922,13 +968,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         finally { if (image.Registered) _totalUsedMemory += image.ColorProxyBytes - before; }
     }
 
+    // A texture reads the stored values of a one- or two-channel image from its first use as a target on (CachedImage.GetOrCreateView),
+    // so the views kept from before are looked up again.
+    private void NoteTargetUse(CachedImage image)
+    {
+        if (!image.Uses.RenderTarget && image.Backing.Format is Format.R8Unorm or Format.R8G8Unorm)
+        {
+            InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+            image.HeapChanged?.Invoke(image);
+        }
+
+        image.Uses.RenderTarget = true;
+    }
+
     private void AcquireColorTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool packedAttachment = false)
     {
         // A view of some layers writes those layers alone (CachedImage.LayerWriteSequence).
         var (firstLayer, layerCount) = image.Description.IsVolume ? (0u, uint.MaxValue) : (request.View.BaseLayer, request.View.LayerCount);
         SynchronizeAliases(imageIdentifier);
         MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, by: "color");
-        image.Uses.RenderTarget = true;
+        NoteTargetUse(image);
         TraceVolumeState("color-acquire", image, request);
         var cpuWritten = RefreshFromGuest(imageIdentifier, request);
         TraceMetadataBinding(request);
@@ -1014,7 +1073,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         using var held = _lock.Hold();
-        MarkImageGpuWrite(_slots[imageIdentifier], by: "depth");
+        var image = _slots[imageIdentifier];
+        MarkImageGpuWrite(image, by: "depth");
+        // The bind has used up the HTile clears of its layers. Those of the other layers stay pending.
+        image.HtileClear.Sequence = image.ContentSequence;
     }
 
     private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
@@ -1027,6 +1089,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         SynchronizeAliases(imageIdentifier);
+        if (image.HtileClear.Sequence != image.ContentSequence)
+        {
+            image.HtileClear = default;
+        }
+
         MarkImageGpuWrite(image, advanceOrder: writes, by: "depth");
         image.Uses.DepthTarget = true;
         image.DepthStorageCopies = 0;
@@ -1068,6 +1135,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             metadata.SliceCount = image.Description.Resources.Layers;
             metadata.RangeSize = Math.Max(metadata.RangeSize, request.Description.Metadata.Range.Size);
             metadata.HasStencil = request.Description.HasStencil;
+            metadata.StartsImage = request.Description.Data.Address == image.Description.Data.Address;
+            // A fill tells by its size which layers it covers, also when no bind has rendered to them yet.
+            if (metadata.StaleMask == 0 && request.View.BaseLevel == 0)
+            {
+                metadata.StaleImage = imageIdentifier;
+                metadata.StaleSliceSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers);
+            }
+
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
@@ -1089,6 +1164,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         TakeGpuOwnership(image, advanceOrder: writes);
+        image.HtileClear.Layers &= ~SliceBits(request.View.BaseLayer, request.View.LayerCount);
+        image.HtileClear.Sequence = image.ContentSequence;
     }
 
     // GFX10 packs the mips smaller than half a swizzle block into one block at the start of the chain.
@@ -1323,9 +1400,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     private ResourceSlotIdentifier GetNullImage(in ImageRequest request)
     {
-        // The placeholder has the type and sample count of the binding: a 1D or 3D view needs an image of that
-        // type, and a multisampled binding a multisampled image. Storage bindings get placeholders of their own: the
-        // hardware drops a store through a null descriptor, so it must not reach what a null texture reads.
+        // The placeholder has the type, layers and sample count of the binding: a 1D or 3D view needs an image of that
+        // type, a cube view its six faces, and a multisampled binding a multisampled image. Storage bindings get
+        // placeholders of their own: the hardware drops a store through a null descriptor, so it must not reach what a
+        // null texture reads.
         var type = request.Description.Type;
         var samples = Math.Max(request.Description.Samples, 1u);
         var key = NullImageKey(request);
@@ -1339,7 +1417,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         description.GuestFormat = request.Description.GuestFormat;
         description.Type = type;
         description.Extent = new Extent3D(1, 1, 1);
-        description.Resources = SubresourceCount.Single;
+        description.Resources = new SubresourceCount(1, request.Description.Resources.Layers);
         description.Pitch = 1;
         description.BytesPerBlock = Math.Max(request.Description.BytesPerBlock, 1);
         description.Samples = samples;
@@ -1350,8 +1428,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return imageIdentifier;
     }
 
-    private static (Format, GuestImageType, uint, bool) NullImageKey(in ImageRequest request) =>
-        (request.Description.PixelFormat, request.Description.Type, Math.Max(request.Description.Samples, 1u), request.Role == ImageRole.StorageImage);
+    private static (Format, GuestImageType, uint, uint, bool) NullImageKey(in ImageRequest request) =>
+        (request.Description.PixelFormat, request.Description.Type, request.Description.Resources.Layers, Math.Max(request.Description.Samples, 1u),
+            request.Role == ImageRole.StorageImage);
 
     private ResourceSlotIdentifier InsertImage(in ImageDescription description,
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")

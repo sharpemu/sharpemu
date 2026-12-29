@@ -69,11 +69,14 @@ internal sealed class DirectTableBuilder
     private string Run()
     {
         if (!ResourceMaterializer.CanMaterializeFast(_plan)) return "materialization";
-        if (_plan.WrittenRangeCount != 0) return "written_ranges";
-        SourceWords = new int[_plan.MaterializationSources.Count][];
+        if (_plan.WrittenRangeCount != 0 && (_plan.Stage != ShaderStage.Compute || _plan.ResourceBranches.Count != 0)) return "written_ranges";
+        var count = _plan.MaterializationSources.Count;
+        SourceWords = new int[count + _plan.HeapRecordSources.Count][];
         for (var index = 0; index < SourceWords.Length; index++)
         {
-            var words = _plan.DescriptorSources[(int)_plan.MaterializationSources[index]].Dwords;
+            var source = index < count ? _plan.MaterializationSources[index] : _plan.HeapRecordSources[index - count].Source;
+            var words = _plan.DescriptorSources[(int)source].Dwords;
+            if (index >= count && words.Length != 4) return "table_layout";
             SourceWords[index] = new int[words.Length];
             for (var word = 0; word < words.Length; word++)
             {
@@ -101,7 +104,14 @@ internal sealed class DirectTableBuilder
         for (var index = 0; index < _plan.DeviceAddressRanges.Count; index++)
         {
             var range = _plan.DeviceAddressRanges[index];
-            if (!range.Plannable || range.Written || range.Handle != index) return "unplanned_range";
+            if ((range.Written && !range.Plannable) || range.Handle != index) return "unplanned_range";
+            if (!range.Plannable)
+            {
+                Constant(0, out RangeWords[index * 2]);
+                RangeWords[index * 2 + 1] = RangeWords[index * 2];
+                continue;
+            }
+
             if (!Register(range.BaseLow, out RangeWords[index * 2]) || !Register(range.BaseHigh, out RangeWords[index * 2 + 1])) return Refusal;
         }
 

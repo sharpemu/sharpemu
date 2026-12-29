@@ -40,9 +40,11 @@ public sealed class ShaderStageRuntimeDataTests
         };
         var data = Enumerable.Repeat(0xA5A5A5A5u, (int)layout.ShaderDataDwordCount).ToArray();
         stage.WriteDispatchThreadLimits(data);
+        var before = GC.GetAllocatedBytesForCurrentThread();
         if (callsFirst) stage.WriteCallData(data);
         stage.WriteTessellationData(data);
         if (!callsFirst) stage.WriteCallData(data);
+        Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - before);
         Assert.All(data.Take(11), word => Assert.Equal(0xA5A5A5A5u, word));
         Assert.Equal(new uint[] { 17, 2, 1 }, data[11..14]);
         Assert.Equal(tessellation, data[14..36]);

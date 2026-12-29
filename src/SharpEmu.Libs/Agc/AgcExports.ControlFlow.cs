@@ -103,8 +103,9 @@ public static partial class AgcExports
 
         var body = (valid ? RewindValidBit : 0u) |
                    (offloadEnable ? RewindOffloadEnableBit : 0u);
-        if (!TryAllocateCommandDwords(ctx, dcb, 2, out var cmd) ||
-            !ctx.TryWriteUInt32(cmd, Pm4(2, ItRewind, RZero)) ||
+        if (!TryAllocateCommandDwords(ctx, dcb, 2, out var cmd)) return ReturnPointer(ctx, 0);
+        Gpu.GpuCommands.GpuCommandInterpreter.NoteRewind(cmd, valid);
+        if (!ctx.TryWriteUInt32(cmd, Pm4(2, ItRewind, RZero)) ||
             !ctx.TryWriteUInt32(cmd + 4, body))
         {
             return ReturnPointer(ctx, 0);
@@ -132,8 +133,9 @@ public static partial class AgcExports
 
         var body = (valid ? RewindValidBit : 0u) |
                    (offloadEnable ? RewindOffloadEnableBit : 0u);
-        if (!TryAllocateCommandDwords(ctx, acb, 2, out var cmd) ||
-            !ctx.TryWriteUInt32(cmd, Pm4(2, ItRewind, RZero)) ||
+        if (!TryAllocateCommandDwords(ctx, acb, 2, out var cmd)) return ReturnPointer(ctx, 0);
+        Gpu.GpuCommands.GpuCommandInterpreter.NoteRewind(cmd, valid);
+        if (!ctx.TryWriteUInt32(cmd, Pm4(2, ItRewind, RZero)) ||
             !ctx.TryWriteUInt32(cmd + 4, body))
         {
             return ReturnPointer(ctx, 0);
@@ -167,6 +169,7 @@ public static partial class AgcExports
             bodyAddress = packetAddress + sizeof(uint);
         }
 
+        Gpu.GpuCommands.GpuCommandInterpreter.NoteRewind(bodyAddress - sizeof(uint), valid);
         if (!TryReadUInt32(ctx, bodyAddress, out var body) ||
             !TryWriteUInt32(
                 ctx,

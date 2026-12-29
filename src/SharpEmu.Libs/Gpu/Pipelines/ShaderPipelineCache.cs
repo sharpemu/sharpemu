@@ -50,11 +50,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         _host = host;
         _registry = registry;
         _programs = new ShaderProgramCache(context, compiler, host) { DeferLinking = true };
+        if (host.TranslatesComputeOnCompiler)
+            _programs.ComputeTranslationFailed = (source, error) =>
+            {
+                if (_strictShaders) throw SubmissionScheduler.Fatal(error);
+                ReportShaderSkip(source, error);
+            };
         _programs.TryComputePipeline = (program, stage, input) =>
         {
             input.Stage = stage;
             return TryCreateComputePipeline(input, program, out _);
         };
+        _programs.SmallModuleCompile = SmallModuleCompile;
     }
 
     public ShaderProgramCache Programs => _programs;
@@ -342,6 +349,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return false;
         if (kept.Programs is not { } previous || kept.ProgramsStamp != programsStamp || kept.VertexUserDataStamp != vertexUserDataStamp ||
             kept.PixelUserDataStamp != pixelUserDataStamp || kept.InterfaceStamp != interfaceStamp || kept.PixelActive != pixelActive ||
+            previous.PixelInput.QuadDrop != banks.Context.QuadDrop ||
             kept.DepthBound != depthBound || kept.SampleShading != sampleShading || kept.StartInstanceUserData != startInstanceUserData || kept.BaseVertexUserData != baseVertexUserData ||
             kept.Registrations != ShaderHeaderRegistry.Registrations || kept.ExportMappingCount != targetExportMapping.Length ||
             !targetExportMapping.SequenceEqual(kept.ExportMapping.AsSpan(0, kept.ExportMappingCount)))
@@ -457,7 +465,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             tessellation = configuration;
         }
         var vertexLabel = tessellated ? "domain" : mesh is null ? "vertex" : "mesh";
-        var pair = PairOf(vertex.ExportAddress, pixelActive ? pixel.Address : 0);
+        // A pixel program that drops pixels keeps its own entries beside the plain one's.
+        var pair = PairOf(vertex.ExportAddress, (pixelActive ? pixel.Address : 0) | (ulong)context.QuadDrop << 56);
         var vertexUserData = KeptUserData(_vertexUserData = pair.VertexUserData, vertexUserDataStamp, programsStamp,
             vertex.GeometryUserScalars, vertex.GeometryResource2.UserScalarCount, vertex.ExportAddress, vertexLabel);
         var vertexSource = PrepareSource(vertex.ExportAddress, tessellated ? ShaderStage.TessellationEvaluation : mesh is null ? ShaderStage.Vertex : ShaderStage.Mesh, vertexLabel, vertexUserData,
@@ -467,13 +476,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
+        var vertexMode = new ShaderFloatMode(vertex.GeometryResource1.IeeeMode, vertex.GeometryResource1.FloatMode);
         bool borrowedVertex = false, borrowedPixel = false;
         var vertexInfo = tessellated ? new VertexInputInfo { PositionExportControl = shaderInterface.VertexOutputControl }
             : mesh is null
             ? PrepareVertexInput(vertexSource, vertexHeader, shaderInterface, context, _vertexInput = pair.VertexInput, startInstanceUserData,
-                baseVertexUserData, vertex.GeometryResource1.IeeeMode, out borrowedVertex)
+                baseVertexUserData, vertexMode, out borrowedVertex)
             : new VertexInputInfo();
-        if (!borrowedVertex) vertexInfo.IeeeMode = vertex.GeometryResource1.IeeeMode;
+        if (!borrowedVertex) vertexInfo.FloatMode = vertexMode;
         ShaderSource? pixelSource = null;
         PixelInputInfo? pixelInfo = null;
         Gen5PixelOutputBinding[] pixelOutputs = [];
@@ -490,9 +500,16 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 RenderTrace.Write($"PixelDrawState shader=0x{pixelSource.Address:X16} hash=0x{pixelSource.Hash:X16} " +
                     $"user_data=[{string.Join(",", pixelSource.UserData.Select(word => $"{word:X8}"))}]");
             using var pixelProfile = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PixelInputResolution);
+            var pixelMode = new ShaderFloatMode(pixel.Resource1.IeeeMode, pixel.Resource1.FloatMode);
             pixelInfo = PreparePixelInput(banks, pixelSource, pixelHeader, targetExportMapping, depthBound, pair.PixelInput,
-                out pixelOutputs, out attributeCount, out dropUnwritten, pixel.Resource1.IeeeMode, out borrowedPixel);
-            if (!borrowedPixel) pixelInfo.IeeeMode = pixel.Resource1.IeeeMode;
+                out pixelOutputs, out attributeCount, out dropUnwritten, pixelMode, out borrowedPixel);
+            if (!borrowedPixel) pixelInfo.FloatMode = pixelMode;
+        }
+        else if (context.QuadDrop != QuadDrop.None)
+        {
+            pixelSource = ShaderProgramCache.EmptyPixel;
+            pixelInfo = pair.PixelInput.Info ??= new PixelInputInfo { QuadDrop = context.QuadDrop };
+            borrowedPixel = true;
         }
 
         ShaderProgram vertexProgram;
@@ -504,7 +521,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (pixelSource is not null)
         {
             var provokingVertexLast = _context.TargetGeneration == Generation.Gen5 && context.RasterMode.ProvokingVertexLast;
-            var pixelOptions = pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast);
+            var pixelOptions = pixelActive
+                ? pair.PixelInput.OptionsFor(pixelInfo!, pixelOutputs, shaderInterface, borrowedPixel, sampleShading, provokingVertexLast)
+                : pair.PixelInput.CompileOptions ??= new StageCompileOptions { PixelInfo = pixelInfo };
             if (!TryPreparePairProgram(pixelSource, pixelOptions, pair.Pixel, pair.PixelInput.Info, 0, ref pushDataCursor, out pixelProgramHandle, out pixelStage))
                 return new GraphicsPrograms { Available = false };
         }
@@ -547,7 +566,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 vertexInfo = new VertexInputInfo
                 {
                     PositionExportControl = vertexInfo.PositionExportControl,
-                    IeeeMode = vertexInfo.IeeeMode,
+                    FloatMode = vertexInfo.FloatMode,
                     Stage = vertexStage,
                     Tessellation = new(bridge.Control, vertexProgram, tessellationPrograms.HullConfiguration.InputControlPoints),
                 };
@@ -558,12 +577,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         SolidColorClear? solidClear = null;
         var disableBlending = false;
         var blendDependent = false;
-        if (mesh is null && !tessellated && pixelInfo is not null && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
+        if (mesh is null && !tessellated && pixelActive && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
         {
             var vertexProgramWords = _programs.Decode(vertexSource);
             var pixelProgramWords = _programs.Decode(pixelSource!);
-            // Under alpha to mask the exported alpha decides the coverage, which a clear would ignore.
-            if (!shaderInterface.AlphaToMask &&
+            // Under alpha to mask the exported alpha decides the coverage, which a clear would ignore, as it would the quad's.
+            if (!shaderInterface.AlphaToMask && context.QuadDrop == QuadDrop.None &&
                 IsProceduralFullscreenClearPair(vertexProgramWords, vertexInfo, vertexStage, pixelProgramWords, pixelStage))
             {
                 var color = DecodeSolidClearColor(pixelStage.Resources.UserData);
@@ -633,7 +652,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             Execution = configuration.Execution,
             Geometry = configuration.Geometry with
             {
-                IeeeMode = vertex.GeometryResource1.IeeeMode,
+                FloatMode = new(vertex.GeometryResource1.IeeeMode, vertex.GeometryResource1.FloatMode),
                 ScratchDwords = Math.Max(registered.ScratchDwords, registered.ContinuationScratchDwords),
                 ClipSpace = ResolveClipSpace(context),
                 TaskLaunched = taskLaunch,
@@ -663,10 +682,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     {
         var startInstance = options.VertexInfo?.StartInstanceUserData ?? -1;
         var baseVertex = options.VertexInfo?.BaseVertexUserData ?? -1;
-        var ieeeMode = options.VertexInfo?.IeeeMode ?? options.PixelInfo?.IeeeMode ?? false;
+        var floatMode = options.VertexInfo?.FloatMode ?? options.PixelInfo?.FloatMode ?? default;
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
-            kept.IeeeMode == ieeeMode && kept.PackedParameterMask == options.PackedParameterMask &&
+            kept.FloatMode == floatMode && kept.PackedParameterMask == options.PackedParameterMask &&
             kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState &&
             kept.ProvokingVertexLast == options.PixelProvokingVertexLast && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
@@ -702,7 +721,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.PackedParameterMask = options.PackedParameterMask;
         kept.StartInstance = startInstance;
         kept.BaseVertex = baseVertex;
-        kept.IeeeMode = ieeeMode;
+        kept.FloatMode = floatMode;
         kept.PerPixelSamples = options.PixelPerPixelSampleInputs;
         kept.SampleZeroState = options.PixelSampleZeroState;
         kept.ProvokingVertexLast = options.PixelProvokingVertexLast;
@@ -713,7 +732,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // Borrow the pixel input template only when the program, interface and bound targets agree.
     private PixelInputInfo PreparePixelInput(RegisterBanks banks, ShaderSource source, ShaderHeaderEntry header,
         ReadOnlySpan<ColorComponentMap> targetExportMapping, bool depthBound, KeptPixelInput kept, out Gen5PixelOutputBinding[] outputs,
-        out uint attributeCount, out bool dropUnwritten, bool ieeeMode, out bool borrowed)
+        out uint attributeCount, out bool dropUnwritten, ShaderFloatMode floatMode, out bool borrowed)
     {
         borrowed = false;
         // Headerless frontends reread each draw's shader; that wrapper is not pixel input state.
@@ -728,13 +747,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             outputs = kept.Outputs;
             attributeCount = kept.AttributeCount;
             dropUnwritten = kept.DropUnwritten;
-            borrowed = info.IeeeMode == ieeeMode;
+            borrowed = info.FloatMode == floatMode;
             return borrowed ? info : info.WithoutStage();
         }
 
         // A changed interface stamp can describe the same static inputs. Resolve the targets again and
         // check the interpolators and controls before borrowing the kept template.
-        var prior = kept.Info?.IeeeMode == ieeeMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
+        var prior = kept.Info?.FloatMode == floatMode && kept.InputEnable == banks.Context.ShaderInterface.PixelInputEnable &&
             (kept.Key with { InterfaceStamp = key.InterfaceStamp }) == key ? kept.Info : null;
         var resolved = ResolvePixelInput(banks.Context, source, header, targetExportMapping, depthBound, stencilBound, out outputs, out attributeCount,
             out dropUnwritten, out kept.PackedParameterMask, kept.Outputs, prior);
@@ -776,9 +795,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         Span<ColorComponentMap> outputMappings = stackalloc ColorComponentMap[PixelInputInfo.TargetCount];
         outputs = ResolveBoundTargets(context, targetExportMapping, dropUnwritten ? pixelProgram.PixelColorExportMasks : null, outputModes, outputMappings, priorOutputs);
         var info = PixelStageInputResolver.ResolveWithPrior(_context, source.Registered, shaderInterface, outputModes, outputMappings, inputCount,
-            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null);
-        packedParameterMask = inputs.HasHalfInterpolation
-            ? Gen5PixelInputMapping.PackedLocations(pixelProgram, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
+            InputSemantics(header), stencilBound, ReferenceEquals(outputs, priorOutputs) ? prior : null, context.QuadDrop);
+        packedParameterMask = inputs.HalfInterpolations is { } halves
+            ? Gen5PixelInputMapping.PackedLocations(halves, info.InterpolatorSettings.AsSpan(0, (int)info.InputCount))
             : 0;
         // SPI_PS_INPUT_CNTL can map an input to any parameter export, beyond the input count;
         // the vertex program must declare every location the pixel program reads.
@@ -799,7 +818,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
 
     private VertexInputInfo PrepareVertexInput(ShaderSource source, ShaderHeaderEntry header, ShaderInterfaceRegisters shaderInterface,
         ContextRegisters context, KeptVertexInput kept, int startInstanceUserData, int baseVertexUserData,
-        bool ieeeMode, out bool borrowed)
+        ShaderFloatMode floatMode, out bool borrowed)
     {
         borrowed = false;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VertexInputResolution);
@@ -810,7 +829,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             SameBits(kept.ClipSpace, clipSpace) && SameVertexTables(kept, tables, source.UserData))
         {
             if (info.StartInstanceUserData == startInstanceUserData &&
-                info.BaseVertexUserData == baseVertexUserData && info.IeeeMode == ieeeMode)
+                info.BaseVertexUserData == baseVertexUserData && info.FloatMode == floatMode)
             {
                 borrowed = true;
                 return info;
@@ -834,20 +853,20 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     }
 
     // The decoded program fixes which attributes it reads; SPI_PS_INPUT_CNTL can still change their locations per draw.
-    private sealed record PixelInputs(uint[] Attributes, bool HasHalfInterpolation);
+    private sealed record PixelInputs(uint[] Attributes, Gen5ShaderProgram? HalfInterpolations);
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Gen5ShaderProgram, PixelInputs> InterpolatedAttributeCache = new();
 
     private static PixelInputs CollectPixelInputs(Gen5ShaderProgram program)
     {
         SortedSet<uint>? attributes = null;
-        var hasHalf = false;
+        List<Gen5ShaderInstruction>? halves = null;
         foreach (var instruction in program.Instructions)
         {
             if (instruction.Control is not Gen5InterpolationControl interpolation) continue;
             (attributes ??= new()).Add(interpolation.Attribute);
-            hasHalf |= Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode);
+            if (Gen5PixelInputMapping.IsHalfInterpolation(instruction.Opcode)) (halves ??= []).Add(instruction);
         }
-        return new(attributes?.ToArray() ?? [], hasHalf);
+        return new(attributes?.ToArray() ?? [], halves is null ? null : new(program.Address, halves));
     }
 
     internal uint[] GetPixelAttributes(Gen5ShaderProgram program) =>
@@ -1272,9 +1291,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
                 var rebound = (!indirect || ComputeTickets.CoversIndirect) && Tickets is { } tickets &&
                     tickets.TryTake(kept, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ) is { } ticket
                     ? TakeComputeTicket(tickets, ticket, kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ, indirect)
-                    : indirect && !ShaderProgramCache.SpeculativeResolve
-                        ? RebindIndirect(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ)
-                        : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+                    : RebindComputeProgram(kept, entry, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
                 KeepComputeProgram(kept, rebound, compute, dimensionX, dimensionY, dimensionZ);
                 return WithPrediction(rebound, kept.Kernel, kept.Stores, kept.Source, kept.SystemRegisters, compute, dimensionX, dimensionY, dimensionZ, indirect);
             }
@@ -1331,15 +1348,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.DimensionZ = dimensionZ;
     }
 
-    private ComputeProgram RebindIndirect(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute,
-        uint initiator, uint x, uint y, uint z)
-    {
-        var previous = MaterializationProgram.IndirectRebind;
-        MaterializationProgram.IndirectRebind = true;
-        try { return RebindComputeProgram(kept, entry, compute, initiator, x, y, z); }
-        finally { MaterializationProgram.IndirectRebind = previous; }
-    }
-
     private ComputeProgram RebindComputeProgram(KeptComputeProgram kept, ProgramSourceEntry entry, ComputeStageRegisters compute, uint dispatchInitiator,
         uint dimensionX, uint dimensionY, uint dimensionZ)
     {
@@ -1368,14 +1376,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ, out ComputeProgram program,
         out string rejection)
     {
-        var input = ComputeStageInputResolver.Resolve(compute, source.Registered, dispatchInitiator, !_host.ComputeWave64Supported, dimensionX, dimensionY, dimensionZ,
-            gpuThreadCounts);
+        var options = ComputeOptions(source, systemRegisters, gpuThreadCounts, compute, dispatchInitiator, dimensionX, dimensionY, dimensionZ);
+        var input = options.ComputeInfo!;
         var pushDataCursor = ComputePushDataCursor(input);
-        var options = new StageCompileOptions
-        {
-            ComputeInfo = input, ComputeSystemRegisters = systemRegisters,
-            ComputeDispatch = CountedDispatch(input, systemRegisters, dimensionX, dimensionY, dimensionZ, gpuThreadCounts),
-        };
         if (!_programs.TryGetProgramForEntryForOperation(entry, source, options, _strictShaders, ref pushDataCursor, out var handle, out var stage, out rejection))
         {
             program = null!;
@@ -1385,6 +1388,18 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         input.Stage = stage;
         program = new ComputeProgram { Program = handle, Input = input };
         return true;
+    }
+
+    private StageCompileOptions ComputeOptions(ShaderSource source, Gen5ComputeSystemRegisters systemRegisters, bool gpuThreadCounts,
+        ComputeStageRegisters compute, uint dispatchInitiator, uint dimensionX, uint dimensionY, uint dimensionZ)
+    {
+        var input = ComputeStageInputResolver.Resolve(compute, source.Registered, dispatchInitiator, !_host.ComputeWave64Supported, dimensionX, dimensionY, dimensionZ,
+            gpuThreadCounts);
+        return new StageCompileOptions
+        {
+            ComputeInfo = input, ComputeSystemRegisters = systemRegisters,
+            ComputeDispatch = CountedDispatch(input, systemRegisters, dimensionX, dimensionY, dimensionZ, gpuThreadCounts),
+        };
     }
 
     // On a ticket worker, between BeginWorkerResolve and EndWorkerResolve.
@@ -1402,14 +1417,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         ticket.Source = source;
     }
 
-    // On the command thread: the kept program a direct dispatch would rebind, when a deferred dispatch worker may rebind it
-    // (as a ticket worker could), or null.
-    internal KeptComputeProgram? FindDeferrableKept(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false) =>
-        FindWorkerRebind(compute, dispatchInitiator, forDeferral: true, gpuThreadCounts);
-
+    // On the command thread: the kept program a dispatch would rebind, when a ticket worker may rebind it, or null.
     // Tickets can supply the rebind of a predicted kernel. A deferred run must leave the kernel
-    // prediction itself on the command thread.
-    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool forDeferral, bool gpuThreadCounts = false)
+    // prediction itself on the command thread (CanDefer).
+    internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false)
     {
         if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
@@ -1429,7 +1440,6 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         if (kept is not { Entry: { } entry, Source: not null } || entry.HasShaderCalls ||
-            (forDeferral && !CanDefer(kept)) ||
             !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan))
         {
             return null;
@@ -1438,7 +1448,9 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         return kept;
     }
 
-    internal static bool CanDefer(KeptComputeProgram workerRebind) => workerRebind.Kernel is null && !workerRebind.WorkerRefused;
+    // A device-address store can escape the ranges checked against later tables and indirect operands.
+    internal static bool CanDefer(KeptComputeProgram kept) =>
+        kept.Kernel is not { CanDefer: false } && !kept.WorkerRefused && kept.Entry is { Plan.Info.WritesDeviceAddresses: false };
 
     internal Diagnostics.DispatchRunTally.Deferral DeferralBlocker(ComputeStageRegisters compute, uint dispatchInitiator)
     {
@@ -1474,12 +1486,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
 
         return entry.HasShaderCalls ? Diagnostics.DispatchRunTally.Deferral.ShaderCalls
-            : kept.Kernel is not null ? Diagnostics.DispatchRunTally.Deferral.Kernel
+            : kept.Kernel is { CanDefer: false } ? Diagnostics.DispatchRunTally.Deferral.Kernel
             : !SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.CanMaterializeFast(entry.Plan) ? Diagnostics.DispatchRunTally.Deferral.NotFast
             : Diagnostics.DispatchRunTally.Deferral.NoKept;
     }
 
-    // On the command thread: takes a direct dispatch for a deferred dispatch worker. The kept state is left as the rebind
+    // On the command thread: takes a dispatch for a deferred dispatch worker. The kept state is left as the rebind
     // path leaves it, but for the program, which the worker resolves: the program's next dispatch on the command thread
     // rebinds. A pending identity check covers the deferred uses up to the next boundary, which refuses the
     // deferral so that dispatch resolves on the command thread and runs the check.
@@ -1503,6 +1515,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             }
         }
 
+        // Count a deferred use toward the next kernel prediction.
+        if (kept.Kernel?.ShouldEvaluate() == true) return false;
         kept.Rebinds++;
         _computeRebound.Increment();
         inputs.Entry = kept.Entry;
@@ -2124,6 +2138,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         parameters.CullFront = !rectangleList && mode.CullFront;
         parameters.FrontFaceClockwise = mode.FrontFaceClockwise;
         parameters.PolygonMode = ResolvePolygonMode(in mode, topology, rectangleList);
+        parameters.OverRasterize = mode.OverRasterize && parameters.PolygonMode == PolygonMode.Fill &&
+            topology is not (PrimitiveTopology.PointList or PrimitiveTopology.LineList or PrimitiveTopology.LineStrip);
         for (var index = 0; index < colors.Length; index++)
         {
             var slot = colors[index].Slot;
@@ -2284,6 +2300,14 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         }
     }
 
+    public Task? SmallModuleCompile(ShaderProgram program)
+    {
+        lock (_pipelineGate)
+        {
+            return _host.SmallModuleCompile(program);
+        }
+    }
+
     public bool IsSlowLinkedCompile(ulong hash) => _host.ShaderPrewarm?.IsSlowLinkedCompile(hash) ?? false;
 
     public void RecordLinkedCompile(ulong hash, bool slow, long milliseconds) =>
@@ -2311,6 +2335,8 @@ internal sealed class KeptGraphicsPrograms
 
 internal sealed class KeptComputeProgram
 {
+    public ShaderResourcePlan? DirectPlan;
+    public Direct.DirectTable? Table;
     public ComputeProgram? Program;
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;
@@ -2343,7 +2369,7 @@ internal sealed class GraphicsPairStage
     public int RequiredOutputs;
     public int StartInstance;
     public int BaseVertex;
-    public bool IeeeMode;
+    public ShaderFloatMode FloatMode;
     public bool PerPixelSamples;
     public ulong SampleZeroState;
     public bool ProvokingVertexLast;
@@ -2387,7 +2413,7 @@ internal sealed class KeptVertexInput
             };
         if (CompileOptions is { VertexInfo: { } previous } options && options.RequiredVertexOutputCount == outputs &&
             previous.StartInstanceUserData == draw.StartInstanceUserData && previous.BaseVertexUserData == draw.BaseVertexUserData &&
-            previous.IeeeMode == draw.IeeeMode && options.PackedParameterMask == packedParameterMask)
+            previous.FloatMode == draw.FloatMode && options.PackedParameterMask == packedParameterMask)
             return options;
         return CompileOptions = new StageCompileOptions
         {
@@ -2411,7 +2437,7 @@ internal sealed class KeptPixelInput
         bool borrowed = false, DrawSampleShading sampleShading = default, bool provokingVertexLast = false)
     {
         var reuse = Info is not null && borrowed;
-        if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.IeeeMode == draw.IeeeMode &&
+        if (reuse && CompileOptions is { PixelInfo: { } previous } options && previous.FloatMode == draw.FloatMode &&
             ReferenceEquals(options.PixelOutputs, outputs) && options.PixelInputEnable == registers.PixelInputEnable &&
             options.PixelInputAddress == registers.PixelInputAddress && options.PixelPerPixelSampleInputs == sampleShading.Mixed &&
             options.PixelSampleZeroState == sampleShading.SampleZero && options.PixelProvokingVertexLast == provokingVertexLast)

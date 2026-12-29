@@ -76,7 +76,9 @@ internal sealed partial class Gen5WaveInterpreter
                 SetScc(result != 0);
                 break;
             case Gen5EvalOp.ScalarShiftLeftAdd:
-                result = (a << instruction.Parameter) + b;
+                var sum = ((ulong)a << instruction.Parameter) + b;
+                result = (uint)sum;
+                SetScc(sum > uint.MaxValue);
                 break;
             case Gen5EvalOp.ScalarBitfieldMask:
             {

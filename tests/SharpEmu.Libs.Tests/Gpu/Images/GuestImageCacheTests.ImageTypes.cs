@@ -404,6 +404,53 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The memory of a row of texels now holds a larger picture of the same width and height.
+    [Fact]
+    public void ALargerPictureOverRowsOfTexelsGetsAnImageOfItsOwn()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var rows = SingletonRequest(address, 1, twoDimensions: false);
+        var picture = SingletonRequest(address, 2, twoDimensions: true);
+        Assert.NotEqual(harness.Acquire(ref rows), harness.Acquire(ref picture));
+        harness.Shutdown();
+    }
+
+    // Whatever image holds the memory of a cube map's faces, the cube view gets one that serves it, and the same one each time.
+    [Theory]
+    [InlineData("color target")]
+    [InlineData("depth target")]
+    [InlineData("storage of eight layers")]
+    [InlineData("one face")]
+    [InlineData("row of texels")]
+    public void ACubeViewIsServedOverAnyImageOfItsMemory(string earlier)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var size = earlier == "row of texels" ? 1u : 4u;
+        ImageRequest Layers(uint layers) => LinearRequest(address, layers * 256ul, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(size, size, 1), layers, sizeof(uint), 1);
+        var cube = Layers(6);
+        var first = earlier switch
+        {
+            "color target" => AsColorTarget(Layers(6)),
+            "depth target" => AsDepthTarget(Layers(6), Format.D32Sfloat),
+            "storage of eight layers" => AsStorage(Layers(8)),
+            "one face" => Layers(1),
+            _ => SingletonRequest(address, 6, twoDimensions: false),
+        };
+        harness.Acquire(ref first);
+        cube.View = cube.View with { Type = ImageViewType.TypeCubeArray, LayerCount = 6 };
+        var again = cube;
+        var identifier = harness.Acquire(ref cube);
+        Assert.True(harness.Image(identifier).SupportsViewType(cube.View));
+        Assert.Equal(identifier, harness.Acquire(ref again));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     private static ImageRequest VolumeViewOfTexture(ulong address)
     {
         var request = LinearRequest(address, 64 * 64 * sizeof(uint), Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,

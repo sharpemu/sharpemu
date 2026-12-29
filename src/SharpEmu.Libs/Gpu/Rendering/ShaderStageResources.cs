@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
@@ -55,6 +56,10 @@ public class ShaderProgramInfo
     internal ShaderResourcePlan? Plan { get; init; }
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
+
+    internal volatile bool SpareCompile;
+    internal Lazy<ulong>? ComputeModule { get; set; }
+    internal bool TranslationRejected => ComputeModule?.IsValueCreated == true && ComputeModule.Value == 0;
     internal bool PixelProvokingVertexLast { get; init; }
     // Four component bits per color target (MRT0 in the low nibble) the pixel program exports.
     public uint PixelColorExportMasks { get; init; } = uint.MaxValue;
@@ -62,6 +67,10 @@ public class ShaderProgramInfo
     public int InstanceOffsetScalarRegister { get; init; } = NoScalarRegister;
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
+    public bool CountsThroughDeviceAddresses { get; init; }
+    public bool IsLinked { get; init; }
+    // A draw or dispatch of it has stored through addresses before.
+    internal bool HasStored { get; set; }
     public bool DeviceAddressReadsBounded { get; init; }
 
     // See ShaderResourcePlan.DeviceAddressReadsWindowed.
@@ -125,6 +134,9 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     // The draw's VGT_OBJECT_ID, for a pixel program that writes the ObjPrimID output.
     public uint ObjectId { get; init; }
 
+    // The draw's ContextRegisters.QuadCoverage, for a pixel program that drops the pixels it leaves out.
+    public uint QuadCoverage { get; init; }
+
     public uint[]? TessellationData { get; init; }
 
     internal TessellationBufferRanges? TessellationBuffers { get; init; }
@@ -180,11 +192,16 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
             throw SubmissionScheduler.Fatal("The linked shader call has invalid shader data.");
         }
 
-        var offset = (int)layout.CallArgumentsDword;
-        foreach (var address in (CallArguments ?? []).Concat(CallTargets ?? []))
+        WriteAddresses(shaderData, (int)layout.CallArgumentsDword, CallArguments);
+        WriteAddresses(shaderData, (int)layout.CallTargetsDword, CallTargets);
+
+        static void WriteAddresses(Span<uint> data, int offset, ReadOnlySpan<ulong> addresses)
         {
-            shaderData[offset++] = (uint)address;
-            shaderData[offset++] = (uint)(address >> 32);
+            foreach (var address in addresses)
+            {
+                data[offset++] = (uint)address;
+                data[offset++] = (uint)(address >> 32);
+            }
         }
     }
 
@@ -197,6 +214,11 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
         }
 
         shaderData[(int)layout.ObjectIdDword] = ObjectId;
+    }
+
+    public void WriteQuadCoverage(Span<uint> shaderData)
+    {
+        if (Program?.Bindings is { UsesQuadCoverage: true } layout) shaderData[(int)layout.QuadCoverageDword] = QuadCoverage;
     }
 
     public void WriteMeshDrawParameters(Span<uint> shaderData)
@@ -258,6 +280,15 @@ public readonly record struct ClipSpaceTransform(
     float HalfExtentX,
     float HalfExtentY);
 
+// Keep the old IEEE byte in prewarm records and static keys. Bit 1 distinguishes FP_DENORM32 = 3.
+internal readonly record struct ShaderFloatMode(bool Ieee, bool Preserve32)
+{
+    public ShaderFloatMode(bool ieee, byte floatMode) : this(ieee, (floatMode & 0x30) == 0x30) { }
+
+    public byte Packed => (byte)((Ieee ? 1 : 0) | (Preserve32 ? 2 : 0));
+    public static ShaderFloatMode Unpack(byte bits) => new((bits & 1) != 0, (bits & 2) != 0);
+}
+
 public sealed class VertexInputInfo
 {
     public Pipelines.TessellationPipelineStages? Tessellation { get; init; }
@@ -268,7 +299,8 @@ public sealed class VertexInputInfo
     public bool FetchEmbedded { get; init; }
     public int FetchAttributeRegister { get; init; }
     public int FetchBufferRegister { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public uint PositionExportControl { get; init; }
     public ClipSpaceTransform ClipSpace { get; init; }
@@ -289,7 +321,7 @@ public sealed class VertexInputInfo
     internal VertexInputInfo CopyWithStage(in ShaderStageResources stage, VertexInputBuffer[] buffers, VertexAttributeResource[] attributes) => new()
     {
         Tessellation = Tessellation, Buffers = buffers, Attributes = attributes, FetchEmbedded = FetchEmbedded,
-        FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, IeeeMode = IeeeMode,
+        FetchAttributeRegister = FetchAttributeRegister, FetchBufferRegister = FetchBufferRegister, FloatMode = FloatMode,
         ScratchDwords = ScratchDwords, PositionExportControl = PositionExportControl, ClipSpace = ClipSpace,
         StartInstanceUserData = StartInstanceUserData, BaseVertexUserData = BaseVertexUserData, Stage = stage,
     };
@@ -321,7 +353,8 @@ public readonly record struct GuestGeometryConfiguration
     public uint OutputPrimitiveCapacity { get; init; }
     public uint ProvokingVertex { get; init; }
     public uint WaveSize { get; init; }
-    public bool IeeeMode { get; init; }
+    internal ShaderFloatMode FloatMode { get; init; }
+    public bool IeeeMode { get => FloatMode.Ieee; init => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public uint LocalDataShareDwords { get; init; }
     public uint? ExportRingItemSize { get; init; }
@@ -353,7 +386,8 @@ public sealed class PixelInputInfo
     // SPI_SHADER_COL_FORMAT of each EXP target.
     public byte[] TargetExportFormats { get; init; }
     public ColorComponentMap[] TargetExportMappings { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public bool PositionX { get; init; }
     public bool PositionY { get; init; }
@@ -377,13 +411,16 @@ public sealed class PixelInputInfo
     public bool KillEnable { get; init; }
     public bool DepthExportEnable { get; init; }
     public bool StencilRefExportEnable { get; init; }
+    // Kept in the byte of the export enables, so saved records keep their form.
+    internal QuadDrop QuadDrop { get; init; }
     internal byte DepthStencilExportFlags
     {
-        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0));
+        get => (byte)((DepthExportEnable ? 1 : 0) | (StencilRefExportEnable ? 2 : 0) | (int)QuadDrop << 2);
         init
         {
             DepthExportEnable = (value & 1) != 0;
             StencilRefExportEnable = (value & 2) != 0;
+            QuadDrop = (QuadDrop)(value >> 2);
         }
     }
     public bool SampleMaskExportEnable { get; init; }
@@ -414,7 +451,7 @@ public sealed class PixelInputInfo
         TargetOutputModes = source.TargetOutputModes;
         TargetExportFormats = source.TargetExportFormats;
         TargetExportMappings = source.TargetExportMappings;
-        IeeeMode = source.IeeeMode;
+        FloatMode = source.FloatMode;
         ScratchDwords = source.ScratchDwords;
         PositionX = source.PositionX;
         PositionY = source.PositionY;
@@ -459,7 +496,8 @@ public sealed class ComputeInputInfo
     public bool ThreadGroupSizeEnabled { get; init; }
     public uint WaveSize { get; init; } = 64;
     public uint LocalDataShareDwords { get; init; }
-    public bool IeeeMode { get; set; }
+    internal ShaderFloatMode FloatMode { get; set; }
+    public bool IeeeMode { get => FloatMode.Ieee; set => FloatMode = FloatMode with { Ieee = value }; }
     public uint ScratchDwords { get; init; }
     public bool NeedsLocalDataShareBarriers { get; init; }
     public int WorkgroupRegister { get; init; }

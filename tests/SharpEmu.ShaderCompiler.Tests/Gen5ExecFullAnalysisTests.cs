@@ -94,16 +94,20 @@ public sealed class Gen5ExecFullAnalysisTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public void CompareIntoScalarDestination_InvalidatesSavedMask(bool wave32, bool useVop3)
+    [InlineData(false, Gen5ShaderEncoding.Vopc)]
+    [InlineData(false, Gen5ShaderEncoding.Vop3)]
+    [InlineData(false, Gen5ShaderEncoding.Vop2)]
+    [InlineData(true, Gen5ShaderEncoding.Vopc)]
+    [InlineData(true, Gen5ShaderEncoding.Vop3)]
+    [InlineData(true, Gen5ShaderEncoding.Vop2)]
+    public void WritingVcc_InvalidatesSavedMask(bool wave32, Gen5ShaderEncoding encoding)
     {
         Scalar("SMovB64", 106, Gen5Operand.Scalar(Exec));
-        Add("VCmpNltF32", useVop3 ? Gen5ShaderEncoding.Vop3 : Gen5ShaderEncoding.Vopc, [],
-            [Gen5Operand.Vector(20), new Gen5Operand(Gen5OperandKind.EncodedConstant, 244)],
-            control: CompareControl(useVop3, 106));
+        if (encoding == Gen5ShaderEncoding.Vop2)
+            Add("VAddcU32", encoding, [Gen5Operand.Vector(0)], [Gen5Operand.Vector(1), Gen5Operand.Vector(2)]);
+        else
+            Add("VCmpNltF32", encoding, [], [Gen5Operand.Vector(20), new Gen5Operand(Gen5OperandKind.EncodedConstant, 244)],
+                control: CompareControl(encoding == Gen5ShaderEncoding.Vop3, 106));
         var beforeRestore = VectorAdd();
         Scalar("SMovB64", Exec, Gen5Operand.Scalar(106));
         var afterRestore = VectorAdd();
@@ -111,6 +115,22 @@ public sealed class Gen5ExecFullAnalysisTests
         var full = Gen5ExecFullAnalysis.Analyze(new Gen5ShaderProgram(0x1000, _program), wave32);
         Assert.Contains(beforeRestore, full);
         Assert.DoesNotContain(afterRestore, full);
+    }
+
+    [Theory]
+    [InlineData("SMovB64")]
+    [InlineData("SOrSaveexecB64")]
+    public void TheSecondWordOfAWave32Copy_IsNoFullMask(string copy)
+    {
+        Scalar(copy, 20, copy == "SMovB64" ? Gen5Operand.Scalar(Exec) : Gen5Operand.Source(193));
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(21));
+        var masked = VectorAdd();
+        Scalar("SMovB32", Exec, Gen5Operand.Scalar(20));
+        var restored = VectorAdd();
+
+        var full = Gen5ExecFullAnalysis.Analyze(new Gen5ShaderProgram(0x1000, _program), wave32: true);
+        Assert.DoesNotContain(masked, full);
+        Assert.Contains(restored, full);
     }
 
     private static Gen5InstructionControl CompareControl(bool useVop3, uint scalarDestination) =>

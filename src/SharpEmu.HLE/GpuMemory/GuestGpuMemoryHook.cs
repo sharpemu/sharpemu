@@ -169,6 +169,11 @@ public static class GuestGpuMemoryHook
         _current.Unregister(address, size);
     }
 
+    public static void NoteUnseenStores(List<(ulong Address, byte[] Bytes)>? stores)
+    {
+        if (stores is not null) _current?.NoteUnseenStores(stores);
+    }
+
     public static bool TryResolveFault(FaultKind kind, ulong address)
     {
         if (_current == null && Traces(address, 8))

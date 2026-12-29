@@ -89,20 +89,23 @@ public sealed class Gen5DeviceBufferFormatStoreTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void RuntimeDescriptorDwordLoadPreservesGlc(bool glc)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void PhysicalBufferLoadsPreserveGlc(bool glc, bool formatted)
     {
-        var load = BufferLoad(16, 16);
+        var load = BufferLoad(16, 16, formatted: formatted);
         load = load with { Control = ((Gen5BufferMemoryControl)load.Control!) with { Glc = glc } };
-        var program = Program(
+        var program = formatted ? Program(load with { Pc = 0 }, EndProgram(8)) : Program(
             ReadFirstLane(0, 12, 0),
             MoveScalar(4, 13, 0),
             ScalarLoad(8, 12, 16, count: 4),
             load,
             EndProgram(24));
-        Assert.True(Extract(program).Memory.Find(16)!.DeviceDescriptor);
-        Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program), out var shader, out var error), error);
+        var request = Request(program, tableBlock: formatted);
+        if (formatted) request.Resources.Info.Buffers[0].DescriptorFormat = 22;
+        else Assert.True(request.Memory.Find(16)!.DeviceDescriptor);
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
 
         var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(shader.Spirv.AsSpan());

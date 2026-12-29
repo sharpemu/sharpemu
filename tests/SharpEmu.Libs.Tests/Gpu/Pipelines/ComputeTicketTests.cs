@@ -50,7 +50,7 @@ public sealed class ComputeTicketTests
         var (cache, tickets) = CreateCache(workers: -1);
         using var pool = tickets;
         var compute = KeptBanks(cache, out _).Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
         var clean = compute.Copy();
         compute.UserScalars.Set(31, 0xfeed, UserScalarKind.Region);
         for (var pass = 0; pass < 2; pass++)
@@ -84,7 +84,7 @@ public sealed class ComputeTicketTests
         var banks = Banks();
         var first = cache.GetComputeProgram(banks, threadDimensions, 1, 1, 1);
         var compute = banks.Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, threadDimensions));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, threadDimensions));
         var inputs = new DeferredDispatchInputs();
         compute.UserScalars.Set(0, 1, UserScalarKind.Unknown);
         Assert.True(cache.ClaimDeferral(kept, compute, 2, 1, 1, threadDimensions, inputs));
@@ -101,7 +101,7 @@ public sealed class ComputeTicketTests
     }
 
     [Fact]
-    public void AProgramAWorkerRefusedIsNotDeferredAgain()
+    public void ProgramsWithDeviceStoresOrWorkerRefusalsAreNotDeferred()
     {
         using var fatal = new FatalScope();
         var (cache, tickets) = CreateCache(workers: 0);
@@ -109,10 +109,15 @@ public sealed class ComputeTicketTests
         var banks = Banks();
         cache.GetComputeProgram(banks, Initiator, 1, 1, 1);
         var compute = banks.Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
+        var info = kept.Entry!.Plan.Info;
+        info.WritesDeviceAddresses = true;
+        Assert.False(ShaderPipelineCache.CanDefer(kept));
+        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator));
+        info.WritesDeviceAddresses = false;
         kept.WorkerRefused = true;
-        Assert.Null(cache.FindDeferrableKept(compute, Initiator));
-        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator, forDeferral: false));
+        Assert.False(ShaderPipelineCache.CanDefer(kept));
+        Assert.Same(kept, cache.FindWorkerRebind(compute, Initiator));
     }
 
     [Fact]
@@ -122,7 +127,7 @@ public sealed class ComputeTicketTests
         var (cache, tickets) = CreateCache(workers: 0);
         using var pool = tickets;
         var compute = KeptBanks(cache, out _).Shader.Compute;
-        var kept = Assert.IsType<KeptComputeProgram>(cache.FindDeferrableKept(compute, Initiator));
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindWorkerRebind(compute, Initiator));
         tickets.Request(Owner, PacketAddress, compute, 2, 1, 1, Initiator);
         tickets.BeginDispatch(Owner, PacketAddress);
         var ticket = Assert.IsType<ComputeTickets.Ticket>(tickets.TryTake(kept, compute, Initiator, 2, 1, 1));
@@ -232,6 +237,25 @@ public sealed class ComputeTicketTests
         Assert.Equal(1, tickets.Verified);
         Assert.Equal(0, tickets.Mismatches);
         Assert.Equal(0x1234u, program.Input.Stage.Resources.UserData[0]);
+    }
+
+    [Fact]
+    public void AnIndirectTicketLeavesThreadCountsOnTheGpu()
+    {
+        const uint initiator = Initiator | 0x20;
+        var (cache, tickets) = CreateCache(workers: 0);
+        var runner = new StreamRunner();
+        runner.Host.ComputeTickets = tickets;
+        runner.Host.ResolvesIndirectDispatchOnGpu = runner.Host.ResolvesIndirectThreadDispatchOnGpu = true;
+        var banks = runner.Interpreter.TypedRegisters;
+        Banks().Shader.Compute.CopyTo(banks.Shader.Compute);
+        ComputeProgram Resolve() => cache.GetComputeProgram(banks, initiator, 0, 0, 0, indirect: true, gpuThreadCounts: true);
+        Assert.True(Resolve().Available);
+        runner.Host.OnDispatch = () => Assert.True(Resolve().Input.IndirectThreadCounts);
+        var dispatch = StreamRunner.Packet(PacketOpcode.DispatchIndirect, 0x4000, 0, initiator);
+        runner.Run(dispatch, StreamRunner.Packet(PacketOpcode.SetShaderRegister, ShaderRegisterOffset.ComputeUserData0, 1), dispatch);
+        Assert.Equal(1, tickets.ServedIndirect);
+        Assert.DoesNotContain(0x4000UL, runner.Host.GuestReads);
     }
 
     [Fact]
@@ -442,8 +466,11 @@ public sealed class ComputeTicketTests
 
     // Guests set a dispatch's user data through register tables as often as through register writes; events and annotation
     // markers change no register.
-    [Fact]
-    public void TheScanFollowsShaderRegisterTablesAndPassesEventsAndMarkers()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void TheScanFollowsShaderRegisterTablesAndPassesEventsAndMarkers(bool pendingCommands, bool pendingTable)
     {
         var (_, tickets) = CreateCache(workers: 0);
         var requested = new List<string>();
@@ -452,6 +479,7 @@ public sealed class ComputeTicketTests
         runner.Host.ComputeTickets = tickets;
         const ulong nopTable = StreamRunner.TableAddress;
         const ulong indirectTable = StreamRunner.TableAddress + 0x100;
+        runner.Host.GpuWrittenCommandData = (address, _) => address == indirectTable ? pendingTable : pendingCommands;
         runner.Host.WriteWords(nopTable, new uint[] { ShaderRegisterOffset.ComputeUserData0, 0x22 });
         runner.Host.WriteWords(indirectTable, new uint[] { ShaderRegisterOffset.ComputeUserData0, 0x33 });
 
@@ -459,12 +487,13 @@ public sealed class ComputeTicketTests
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 1, 1, 1, 0x41),
             StreamRunner.CustomPacket(PacketOpcode.Nop, PacketCustomCode.ShaderRegisterTable, 1, StreamRunner.Low(nopTable), StreamRunner.High(nopTable)),
             StreamRunner.Packet(PacketOpcode.EventWrite, 0x0E),
+            StreamRunner.Packet(PacketOpcode.SetBase, 1, 0x1000, 0),
             StreamRunner.Packet(PacketOpcode.Nop, 0x6875_06ECu),
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 2, 1, 1, 0x41),
             StreamRunner.Packet(PacketOpcode.SetShaderRegisterIndirect, StreamRunner.Low(indirectTable), StreamRunner.High(indirectTable), 0, 1),
             StreamRunner.Packet(PacketOpcode.DispatchDirect, 3, 1, 1, 0x41));
 
-        Assert.Equal(new[] { "22 2", "33 3" }, requested);
+        Assert.Equal(pendingCommands ? [] : pendingTable ? ["22 2"] : new[] { "22 2", "33 3" }, requested);
         Assert.Equal(0x33u, runner.Interpreter.TypedRegisters.Shader.Compute.UserScalars.ValueSpan(1)[0]);
     }
 

@@ -29,6 +29,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private const string DepthClipControlExtensionName = "VK_EXT_depth_clip_control";
     private const string DepthClipEnableExtensionName = "VK_EXT_depth_clip_enable";
     private const string ProvokingVertexExtensionName = "VK_EXT_provoking_vertex";
+    private const string ConservativeRasterizationExtensionName = "VK_EXT_conservative_rasterization";
     private const string ShaderObjectExtensionName = "VK_EXT_shader_object";
     private const string DepthRangeUnrestrictedExtensionName = "VK_EXT_depth_range_unrestricted";
     private const int DrawsPerBatch = 64;
@@ -52,6 +53,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool _supportsDepthClipControl;
         internal bool _supportsDepthClipEnable;
         internal bool _supportsLastProvokingVertex;
+        internal bool _supportsConservativeRasterization;
         internal bool _supportsDepthRangeUnrestricted;
         internal bool _supportsGuestDepthClamp;
         internal ExtDepthClampControl? _depthClampControlApi;
@@ -166,7 +168,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             public List<PreparedStageBindings> Stages { get; } = new();
-            public List<(GpuBuffer Buffer, ulong Address, ulong Size)> WritableBuffers { get; } = [];
+            public List<(GpuBuffer Buffer, ulong Address, ulong Size, bool ReportsPages)> WritableBuffers { get; } = [];
             public ulong BindTick { get; set; }
 
             // Host buffers that took an upload the ring could not hold; the committed draw owns them.
@@ -277,6 +279,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private RenderPreparation? _preparation;
+        internal bool IsPreparing => _preparation is { CommandsRecorded: false };
         private RenderPreparation? _sparePreparation;
         private RenderPipelineEntry? _boundGraphicsPipeline;
         private ulong _profileComputePipeline;
@@ -636,6 +639,67 @@ internal static unsafe partial class VulkanVideoPresenter
         private static DepthTargetUse DepthUseOf(in DepthAttachmentState depth) =>
             new(depth.Target.State.AttachmentWriteAspects(depth.Target.Target.Format), depth.Target.State.StencilTestEnabled);
 
+        // The clear a pass loads covers every layer it renders, so none of them keeps an HTile clear for its next bind.
+        private void ConsumeHtileClears(ulong htile, uint firstLayer, uint layerCount)
+        {
+            for (var layer = firstLayer; layer < firstLayer + layerCount; layer++)
+            {
+                if (_imageCache.IsMetadataCleared(htile, layer) && !_imageCache.SetMetadataSlice(htile, layer, false))
+                {
+                    throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{htile:X16} layer={layer}.");
+                }
+            }
+        }
+
+        // A load clears every layer of its view. Layers that differ in their pending clears get them here, those with the same planes together.
+        private bool ClearPendingLayers(CachedImage image, ulong htile, ImageViewDescription view, Extent2D area, ClearDepthStencilValue value,
+            ImageAspectFlags planes, bool onlyMixed)
+        {
+            Span<ImageAspectFlags> layers = stackalloc ImageAspectFlags[(int)view.LayerCount];
+            var pending = _imageCache.PendingHtileClears(htile, view.BaseLayer, view.LayerCount, layers) & planes;
+            foreach (ref var layer in layers) layer &= planes;
+            if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return false;
+
+            EndRendering();
+            var command = BeginBatchedGuestCommands();
+            TransitionImage(image, AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit,
+                new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
+            NoteDepthAspectWrites(pending);
+            for (int first = 0, end; first < layers.Length; first = end)
+            {
+                var cleared = layers[first];
+                for (end = first + 1; end < layers.Length && layers[end] == cleared;) end++;
+                if (cleared == 0) continue;
+                var part = view with { BaseLayer = view.BaseLayer + (uint)first, LayerCount = (uint)(end - first) };
+                if ((cleared & ImageAspectFlags.DepthBit) != 0) ConsumeHtileClears(htile, part.BaseLayer, part.LayerCount);
+                if ((cleared & ImageAspectFlags.StencilBit) != 0) _imageCache.ConsumeStencilClear(htile, part.BaseLayer, part.LayerCount);
+                var attachment = new RenderingAttachmentInfo
+                {
+                    SType = StructureType.RenderingAttachmentInfo,
+                    ImageView = image.GetOrCreateView(part),
+                    ImageLayout = ImageLayout.General,
+                    LoadOp = AttachmentLoadOp.Clear,
+                    StoreOp = AttachmentStoreOp.Store,
+                    ClearValue = new ClearValue { DepthStencil = value },
+                };
+                var rendering = new RenderingInfo
+                {
+                    SType = StructureType.RenderingInfo,
+                    RenderArea = new Rect2D(new Offset2D(0, 0), area),
+                    LayerCount = part.LayerCount,
+                    PDepthAttachment = (cleared & ImageAspectFlags.DepthBit) != 0 ? &attachment : null,
+                    PStencilAttachment = (cleared & ImageAspectFlags.StencilBit) != 0 ? &attachment : null,
+                };
+                using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+                {
+                    _vk.CmdBeginRendering(command, &rendering);
+                    _vk.CmdEndRendering(command);
+                }
+            }
+
+            return true;
+        }
+
         DepthAttachmentAcquisition IRenderHost.AcquireDepthAttachment(in DepthAttachmentState depth)
         {
             if (_worker)
@@ -656,18 +720,21 @@ internal static unsafe partial class VulkanVideoPresenter
             var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
-            if (resolution.HasHtile && resolution.DepthClearEnabled && !_imageCache.ClearMetadata(resolution.HtileAddress))
-            {
-                throw SubmissionScheduler.Fatal($"The HTile metadata could not be acquired for a depth clear: htile=0x{resolution.HtileAddress:X16}.");
-            }
-
+            var layers = resolution.Request.View.LayerCount;
+            // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
+            var loadsStencil = LoadsHtileStencil(in depth);
+            var mixedClear = resolution.HasHtile && layers > 1 && ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
+                resolution.Request.View, new Extent2D(resolution.Width, resolution.Height),
+                new ClearDepthStencilValue(depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue),
+                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true);
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
-            if (metadataClear && !_imageCache.SetMetadataSlice(resolution.HtileAddress, layer, false))
+            if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
-                throw SubmissionScheduler.Fatal($"The HTile clear state could not be consumed: htile=0x{resolution.HtileAddress:X16} layer={layer}.");
+                ConsumeHtileClears(resolution.HtileAddress, layer, layers);
             }
 
-            if (metadataClear && !writes)
+            var stencilClear = loadsStencil && _imageCache.ConsumeStencilClear(resolution.HtileAddress, layer, layers);
+            if ((mixedClear || metadataClear || stencilClear) && !writes)
             {
                 _imageCache.MarkDepthTargetCleared(depth.Image);
             }
@@ -684,8 +751,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var image = _imageCache.GetImage(depth.Image);
-            return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear);
+            return new DepthAttachmentAcquisition(view, image.Backing.Samples, metadataClear, stencilClear);
         }
+
+        // Whether the bind reads stencil through an HTile that holds it (DB_STENCIL_INFO.TILE_STENCIL_DISABLE 0).
+        private static bool LoadsHtileStencil(in DepthAttachmentState depth) =>
+            depth.Target.Target is { HasHtile: true, Request.Description.Metadata.StencilCompressed: true } && DepthUseOf(in depth).UsesStencil;
 
         // The host keeps depth uncompressed and writes no HTile; the words of a depth target it renders to are generated from the
         // image when the guest reads them (GuestImageCache.PublishStaleHtiles). Multisampled targets and mips above 0 are not
@@ -841,7 +912,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker)
                 throw Serial("tessellation device addresses");
             var (buffer, offset) = _bufferCache.ObtainBuffer(address, size, isWritten, requiresDeviceAddress: true);
-            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size));
+            if (isWritten) _preparation?.WritableBuffers.Add((buffer, address, size, false));
             return checked(buffer.DeviceAddress + offset);
         }
 
@@ -1147,7 +1218,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 ref var imageBinding = ref BindingOf(image);
                 if (ImageDescription.IsEmptyRange(image.Description.Data))
                 {
-                    TransitionImage(image, storage || imageBinding.ShaderWrite ? AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit : AccessFlags.ShaderReadBit, range, command);
+                    var writes = storage || imageBinding.ShaderWrite;
+                    TransitionImage(image, writes ? ImageAccessState.GuestStorageAccess : AccessFlags.ShaderReadBit, range, command, guest: writes);
                 }
                 else if (depthImage is not null && ReferenceEquals(image, depthImage))
                 {
@@ -1611,6 +1683,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return _imageCache.MixedSamples.Begin(command, targets, state.Width, state.Height, state.Layers, state.Samples);
         }
 
+        private bool HoldsFewerTargets(in RenderingState state) =>
+            _presenter._supportsUnusedAttachments && !_packAfterDraw && _mixedScope is null &&
+            SameTargets(in _renderingState, in state, fewer: true);
+
         public void BeginRendering(in RenderingState state)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRenderingSetup);
@@ -1620,7 +1696,14 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var depthWrites = _hasBoundDepth ? _boundDepthLoadState.AttachmentWriteAspects(_boundDepth.Target.Target.Format) : ImageAspectFlags.None;
-            if (_renderingActive && _renderingState == state)
+            // A recipe inherits the draw's attachments even when the open scope has more.
+            if (_directCapturing is { } recipe)
+            {
+                recipe.Rendering = WithoutClears(in state, keepWords: true);
+                recipe.Targets = DirectId(_directTargetIds, WithoutClears(in state, keepWords: false));
+            }
+
+            if (_renderingActive && (_renderingState == state || HoldsFewerTargets(in state)))
             {
                 _scopeDepthWrites |= depthWrites;
                 _renderingWritesMemory |= _nextDrawWritesMemory;
@@ -1629,8 +1712,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            // A draw guard batch recorded for this draw (no scope open since) goes to the scope it begins.
-            var takesDrawBatch = _drawBatchPending && !_renderingActive;
             EndRendering();
             // A scope whose first draw writes memory never defers a guest flush: a flush inside it ends the scope
             // and orders all preceding draws. After the segment entry barrier it needs no speculative barrier.
@@ -1642,7 +1723,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 RequestGuestMemoryBarrier(GlobalMemoryBarrier);
             }
 
-            var command = BeginBatchedGuestCommands();
+            var command = BeginImageCommands();
             _commandBuffer = command;
             if (DeferGlobalBarriers && !BatchBarriers)
             {
@@ -1730,10 +1811,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 _vk.CmdBeginRendering(command, &rendering);
             }
             _renderingScopesBegun++;
-            if (takesDrawBatch)
-            {
-                _drawBatchScope = _renderingScopesBegun;
-            }
 
             _keptTextureSets[0] = null;
             _keptTextureSets[1] = null;
@@ -1760,8 +1837,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public void EndRendering()
         {
-            _drawBatchPending = false;
-            _drawBatchScope = -1;
             if (!_renderingActive)
             {
                 return;
@@ -1770,7 +1845,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _renderingActive = false;
             var completed = _renderingState;
             _renderingState = default;
-            var command = new CommandBuffer(CurrentRecording().Handle);
+            var command = new CommandBuffer(CurrentRecording().RenderingHandle);
             EndWorkerQuery(command);
             if (!_worker)
             {
@@ -1824,7 +1899,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 _afterRenderingDestinationStages = 0;
             }
 
-            if (_globalBarrierAfterRendering)
+            if (_renderingWritesMemory) _chain.NoteUnknownStore();
+            if (_globalBarrierAfterRendering || _renderingWritesMemory)
             {
                 _globalBarrierAfterRendering = false;
                 if (BatchBarriers)
@@ -1896,8 +1972,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (!_worker && _preparation is { } prepared && prepared.BindTick != _scheduler.CurrentTick)
             {
-                foreach (var (buffer, address, size) in prepared.WritableBuffers)
-                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size);
+                foreach (var (buffer, address, size, reportsPages) in prepared.WritableBuffers)
+                    _bufferCache.NoteShaderWriteAfterSubmit(buffer, address, size, reportsPages);
                 prepared.BindTick = _scheduler.CurrentTick;
             }
 
@@ -2393,15 +2469,15 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsMetadata(ulong address) => _imageCache.IsMetadata(address);
 
-        public bool ClearMetadata(ulong address)
+        public bool ClearMetadata(ulong address, uint? word, ulong size)
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? false : throw Serial("metadata clear");
+                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? false : throw HandBackMetadataWrite("metadata clear");
             }
 
             EnsureBatchedGuestCommands();
-            return _imageCache.ClearMetadata(address);
+            return _imageCache.ClearMetadata(address, word, size);
         }
 
         public bool ClearRewrittenHtile(ulong address, ulong size)
@@ -2455,7 +2531,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? throw Serial("dcc fill") : false;
+                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? throw HandBackMetadataWrite("dcc fill") : false;
             }
 
             return _imageCache.TryAbsorbDccFill(address, size, fillValue);
@@ -2470,7 +2546,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (_worker)
             {
-                throw Serial("metadata fill");
+                throw HandBackMetadataWrite("metadata fill");
             }
 
             _bufferCache.FillDccMetadata(address, size, fillValue);
@@ -2536,12 +2612,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _imageCache.PublishStaleHtiles(address, size);
         }
 
-        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth)
+        public void NoteMaskedHtileDepthClear(ulong address, ulong size, float depth, bool stencil)
         {
             if (_worker)
                 throw Serial("masked HTile clear");
 
-            _imageCache.NoteMaskedHtileDepthClear(address, size, depth);
+            _imageCache.NoteMaskedHtileDepthClear(address, size, depth, stencil);
         }
 
         public void NoteWholeWrite(ulong address, ulong size)

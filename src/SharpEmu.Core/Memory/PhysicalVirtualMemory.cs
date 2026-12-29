@@ -1559,8 +1559,9 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         GuestPageProtection protection, out HostViewFailure failure)
     {
         failure = HostViewFailure.AddressUnavailable;
+        // Keeps other changes out. The host call takes a while, and the region is listed after it, so the readers can go on.
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualMapWriteLockAcquisition))
-            _gate.EnterWriteLock();
+            _gate.EnterUpgradeableReadLock();
         try
         {
             bool held;
@@ -1578,90 +1579,135 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
 
             using var publicationProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualMapBookkeeping);
             var executable = (protection & GuestPageProtection.Execute) != 0;
-            InsertRegionSorted(new MemoryRegion
+            _gate.EnterWriteLock();
+            try
             {
-                VirtualAddress = address,
-                Size = size,
-                IsExecutable = executable,
-                IsBackedView = true,
-                Protection = executable ? HostMemory.PAGE_EXECUTE_READWRITE : HostMemory.PAGE_READWRITE,
-            });
-            Interlocked.Increment(ref _mappingGeneration);
+                InsertRegionSorted(new MemoryRegion
+                {
+                    VirtualAddress = address,
+                    Size = size,
+                    IsExecutable = executable,
+                    IsBackedView = true,
+                    Protection = executable ? HostMemory.PAGE_EXECUTE_READWRITE : HostMemory.PAGE_READWRITE,
+                });
+                Interlocked.Increment(ref _mappingGeneration);
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
+            }
+
             return true;
         }
         finally
         {
-            _gate.ExitWriteLock();
+            _gate.ExitUpgradeableReadLock();
         }
     }
 
     public bool TryUnmapBacked(ulong address, ulong size)
     {
+        if (_backedSpace is not { } space)
+        {
+            return false;
+        }
+
+        List<(ulong Address, byte[] Bytes)>? unseen = null;
+        // Keeps other changes out.
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualUnmapWriteLockAcquisition))
-            _gate.EnterWriteLock();
+            _gate.EnterUpgradeableReadLock();
         try
         {
-            if (_backedSpace?.UnmapShared(address, size) != true)
+            List<MemoryRegion> removed;
+            _gate.EnterWriteLock();
+            try
             {
-                return false;
-            }
-
-            using var bookkeepingProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualUnmapBookkeeping);
-            var end = address + size;
-            var searchStart = 0;
-            var searchEnd = _regions.Count;
-            while (searchStart < searchEnd)
-            {
-                var middle = searchStart + (searchEnd - searchStart) / 2;
-                if (_regions[middle].VirtualAddress < end)
-                    searchStart = middle + 1;
-                else
-                    searchEnd = middle;
-            }
-
-            // Reverse order keeps earlier indices valid when a region is split.
-            for (var index = searchStart - 1; index >= 0; index--)
-            {
-                var region = _regions[index];
-                var oldEnd = region.VirtualAddress + region.Size;
-                if (oldEnd <= address)
-                    break;
-                if (!region.IsBackedView)
-                    continue;
-                _allocationGaps.Remove(region.VirtualAddress);
-                _regions.RemoveAt(index);
-                if (region.VirtualAddress < address)
+                // The rest of a cut view is mapped again, and no reader may come in between.
+                if (!space.IsWholeViews(address, size))
                 {
-                    InsertRegionSorted(new MemoryRegion
-                    {
-                        VirtualAddress = region.VirtualAddress,
-                        Size = address - region.VirtualAddress,
-                        IsBackedView = true,
-                        IsExecutable = region.IsExecutable,
-                        Protection = region.Protection,
-                    });
+                    var unmapped = space.UnmapShared(address, size);
+                    unseen = space.TakeUnseenStores();
+                    if (unmapped) _ = RemoveBackedRegions(address, size);
+                    return unmapped;
                 }
 
-                if (end < oldEnd)
-                {
-                    InsertRegionSorted(new MemoryRegion
-                    {
-                        VirtualAddress = end,
-                        Size = oldEnd - end,
-                        IsBackedView = true,
-                        IsExecutable = region.IsExecutable,
-                        Protection = region.Protection,
-                    });
-                }
+                removed = RemoveBackedRegions(address, size);
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
             }
 
-            Interlocked.Increment(ref _mappingGeneration);
-            return true;
+            // The readers of the range have ended, and later ones do not find it. The others go on: the host call takes a while.
+            if (space.UnmapShared(address, size))
+            {
+                return true;
+            }
+
+            _gate.EnterWriteLock();
+            try
+            {
+                foreach (var region in removed) InsertRegionSorted(region);
+                Interlocked.Increment(ref _mappingGeneration);
+            }
+            finally
+            {
+                _gate.ExitWriteLock();
+            }
+
+            return false;
         }
         finally
         {
-            _gate.ExitWriteLock();
+            _gate.ExitUpgradeableReadLock();
+            GuestGpuMemoryHook.NoteUnseenStores(unseen);
         }
+    }
+
+    // Returns the parts it took off the list.
+    private List<MemoryRegion> RemoveBackedRegions(ulong address, ulong size)
+    {
+        using var bookkeepingProfile = GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.VirtualUnmapBookkeeping);
+        var removed = new List<MemoryRegion>();
+        var end = address + size;
+        var searchStart = 0;
+        var searchEnd = _regions.Count;
+        while (searchStart < searchEnd)
+        {
+            var middle = searchStart + (searchEnd - searchStart) / 2;
+            if (_regions[middle].VirtualAddress < end)
+                searchStart = middle + 1;
+            else
+                searchEnd = middle;
+        }
+
+        // Reverse order keeps earlier indices valid when a region is split.
+        for (var index = searchStart - 1; index >= 0; index--)
+        {
+            var region = _regions[index];
+            var oldEnd = region.VirtualAddress + region.Size;
+            if (oldEnd <= address)
+                break;
+            if (!region.IsBackedView)
+                continue;
+            _allocationGaps.Remove(region.VirtualAddress);
+            _regions.RemoveAt(index);
+            removed.Add(Part(Math.Max(address, region.VirtualAddress), Math.Min(end, oldEnd)));
+            if (region.VirtualAddress < address) InsertRegionSorted(Part(region.VirtualAddress, address));
+            if (end < oldEnd) InsertRegionSorted(Part(end, oldEnd));
+
+            MemoryRegion Part(ulong start, ulong stop) => new()
+            {
+                VirtualAddress = start,
+                Size = stop - start,
+                IsBackedView = true,
+                IsExecutable = region.IsExecutable,
+                Protection = region.Protection,
+            };
+        }
+
+        Interlocked.Increment(ref _mappingGeneration);
+        return removed;
     }
 
     public bool TryAllowExecute(ulong address, ulong size)
@@ -1709,7 +1755,9 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
         finally
         {
+            var unseen = _backedSpace?.TakeUnseenStores();
             _gate.ExitWriteLock();
+            GuestGpuMemoryHook.NoteUnseenStores(unseen);
         }
     }
 

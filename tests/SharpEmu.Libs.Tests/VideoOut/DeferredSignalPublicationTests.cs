@@ -126,6 +126,35 @@ public sealed class DeferredSignalPublicationTests
         Assert.Equal(SubmissionProgress.Complete, runner.Run());
     }
 
+    // The stream itself goes on with the value of the label. A thread that polls it sees the value with the interrupt, when the work in front of both has run.
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(0, true)]
+    [InlineData(33, false)]
+    [InlineData(33, true)]
+    public void ALabelWithAnInterruptLandsAtItsOwnCompletion(int queue, bool is64Bit)
+    {
+        using var harness = new DeferredSignalHarness();
+        var runner = new StreamRunner(queue, harness.Runner.Host);
+        var address = StreamRunner.DataAddress;
+        const ulong value = 0x1234567800000007;
+        var expected = is64Bit ? value : StreamRunner.Low(value);
+        var release = StreamRunner.Packet(PacketOpcode.ReleaseMemory, 0x528, ((is64Bit ? 2u : 1u) << 29) | (2u << 24),
+            StreamRunner.Low(address), StreamRunner.High(address), StreamRunner.Low(value), StreamRunner.High(value), 0);
+        var wait = StreamRunner.Packet(PacketOpcode.WaitRegisterMemory, 0x13,
+            StreamRunner.Low(address), StreamRunner.High(address), StreamRunner.Low(value), uint.MaxValue, 0);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(release, wait));
+        harness.Scheduler.Flush();
+        harness.Scheduler.RunCompletedOperations();
+        Assert.Equal(0UL, runner.Host.ReadQword(address));
+        Assert.Empty(harness.Observed);
+        harness.Device.Complete(1);
+        harness.Scheduler.RunCompletedOperations();
+        Assert.Equal(expected, runner.Host.ReadQword(address));
+        Assert.Equal([expected], harness.Observed);
+        Assert.Equal(0, harness.Pending.Count);
+    }
+
     [Fact]
     public void BatchedSignalsKeepOrderAroundLaterDump()
     {

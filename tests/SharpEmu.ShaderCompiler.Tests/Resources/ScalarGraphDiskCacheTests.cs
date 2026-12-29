@@ -151,6 +151,7 @@ public sealed class ScalarGraphDiskCacheTests
             restored.UnsignedMedianSources[8]);
         Assert.Equal(new[] { 1, 2 }, loop.PhiPredecessors);
         Assert.Same(restored.UserData(0), loop.Operands[0]);
+        Assert.Same(restored.UserData(0).Operands, restored.UserData(1).Operands);
         Assert.Same(restored.BranchConditions[4], restored.Undefined(ScalarValueType.U32));
         Assert.True(restored.TryGetUndefinedOrigin(restored.BranchConditions[4], out var origin));
         Assert.Equal((4u, "unsupported"), origin);
@@ -206,5 +207,12 @@ public sealed class ScalarGraphDiskCacheTests
         Assert.NotEqual(key, Key(Program(instruction with { Opcode = "SBufferLoadDword" }, EndProgram(8))));
         Assert.NotEqual(key, Key(Program(instruction with { Control = new Gen5ScalarMemoryControl(1, 32, null) }, EndProgram(8))));
         Assert.Equal(key, Key(program with { Address = program.Address + 4096 }));
+
+        const int length = 4096;
+        var large = Program([.. Enumerable.Range(0, length).Select(i => Nop((uint)i * 4)), EndProgram(length * 4)]);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var largeKey = Key(large);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, length * 96);
+        Assert.NotEqual(key, largeKey);
     }
 }

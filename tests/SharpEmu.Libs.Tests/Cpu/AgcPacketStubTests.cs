@@ -357,23 +357,24 @@ public sealed unsafe class AgcPacketStubTests
         Assert.True(stubRan > 100, $"{nid}: the stub took the fast path only {stubRan} times");
     }
 
-    [Fact]
-    public void TheInterpolantMappingStubWritesTheTableTheExportWrites()
+    [Theory]
+    [InlineData("HV4j+E0MBHE", 2000)]
+    [InlineData("dbOlWdppb4o", 1500)]
+    public void TheInterpolantMappingStubWritesTheTableTheExportWrites(string nid, int fastRuns)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
         {
             return;
         }
 
-        const string Nid = "HV4j+E0MBHE";
         const int Table = 0x100;
         const int PixelHeader = 0x300;
         const int GeometryHeader = 0x380;
         const int Inputs = 0x400;
         const int Outputs = 0x500;
-        Assert.True(DirectExecutionBackend.IsAgcStubImport(Nid));
-        Assert.True(DirectExecutionBackend.EmitGuestAgcStub(Nid, 0x10000).Count <= DirectExecutionBackend.GuestStubAllocationSize);
-        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcStub(Nid, fallback));
+        Assert.True(DirectExecutionBackend.IsAgcStubImport(nid));
+        Assert.True(DirectExecutionBackend.EmitGuestAgcStub(nid, 0x10000).Count <= DirectExecutionBackend.GuestStubAllocationSize);
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.EmitGuestAgcStub(nid, fallback));
         var manager = new ModuleManager();
         manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
         var random = new System.Random(0x1E7A);
@@ -415,7 +416,7 @@ public sealed unsafe class AgcPacketStubTests
             context[CpuRegister.Rdi] = (ulong)(managedBlock.Pointer + Table);
             context[CpuRegister.Rsi] = geometry ? (ulong)(managedBlock.Pointer + GeometryHeader) : 0;
             context[CpuRegister.Rdx] = pixel ? (ulong)(managedBlock.Pointer + PixelHeader) : 0;
-            manager.Dispatch(Nid, context);
+            manager.Dispatch(nid, context);
             var managedResult = context[CpuRegister.Rax];
             var pristine = new ReadOnlySpan<byte>(stubBlock.Pointer, BlockBytes).ToArray();
             var stubResult = harness.Call(
@@ -442,7 +443,7 @@ public sealed unsafe class AgcPacketStubTests
             Assert.Equal(pristine.AsSpan(Table + 256).ToArray(), stubBytes.AsSpan(Table + 256).ToArray());
         }
 
-        Assert.True(stubRan > 2000, $"the stub took the fast path only {stubRan} times");
+        Assert.True(stubRan > fastRuns, $"the stub took the fast path only {stubRan} times");
     }
 
     private const int ValuesOffset = 0xC00;

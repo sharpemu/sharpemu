@@ -15,11 +15,14 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     [Theory]
-    [InlineData(1u, false)]
-    [InlineData(4u, false)]
-    [InlineData(1u, true)]
-    [InlineData(4u, true)]
-    public void EquivalentReads_StoreBothResultsWithoutAPageTable(uint components, bool tableBlock)
+    [InlineData(1u, false, false)]
+    [InlineData(4u, false, false)]
+    [InlineData(1u, true, false)]
+    [InlineData(4u, true, false)]
+    [InlineData(1u, false, true)]
+    [InlineData(4u, false, true)]
+    [InlineData(4u, false, false, true)]
+    public void EquivalentReads_StoreBothResultsWithoutAPageTable(uint components, bool tableBlock, bool uniformTables, bool tableAddress = false)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan))
@@ -29,8 +32,11 @@ public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture)
 
         // This fixture exercises the host-flattened table without a guest page table, independent of the process policy.
         var request = Request(FlattenedReadReuseTests.RepeatedReadProgram(components), userDataCount: 9, scalarDataOnDevice: false,
-            tableBlock: tableBlock);
+            tableBlock: tableBlock, uniformTables: uniformTables, pushDataStartDword: uniformTables ? PushData.DwordCount : 0,
+            tableAddress: tableAddress);
+        Assert.Equal(!tableBlock && !tableAddress, request.Bindings.Find(DescriptorBindingKind.FlattenedResourceTable) is not null);
         Assert.Equal(tableBlock, request.Bindings.UsesTableBlock);
+        Assert.Equal(uniformTables ? 2 : 0, request.Bindings.Descriptors.Count(static binding => binding.Uniform));
         Assert.False(request.Resources.Info.UsesDeviceAddresses);
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         using var harness = new ImageTestHarness(vulkan);
@@ -49,6 +55,14 @@ public sealed class FlattenedReadReuseDeviceTests(HeadlessVulkanFixture fixture)
         for (uint index = 0; index < components * 2; index++)
         {
             Assert.Equal(flattenedTable[index % components], BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan((int)index * 4)));
+        }
+
+        if (uniformTables || tableAddress)
+        {
+            flattenedTable[0]++;
+            harness.Run(() => runner.Dispatch(registers, bindings, 1, flattenedTable: flattenedTable[..(int)components]));
+            harness.Finish();
+            Assert.Equal(flattenedTable[0], BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(result, 0, 4)));
         }
 
         harness.AssertNoValidationMessages();

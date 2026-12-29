@@ -16,12 +16,6 @@ namespace SharpEmu.Libs.Gpu.Images;
 
 public readonly record struct TilerBufferSpan(VkBuffer Buffer, ulong Offset, ulong Size);
 
-public enum DepthConversionDirection
-{
-    Widen,
-    Narrow,
-}
-
 public enum ColorChannelSwap
 {
     None,
@@ -34,7 +28,6 @@ public struct HtileGenerationLayout
     public uint Width;
     public uint Height;
     public uint Slice;
-    public uint StencilOffset;
     public uint ClearDepthStored;
     public uint ClearStencil;
     public uint ClearQuantized;
@@ -99,13 +92,13 @@ public sealed unsafe class GpuTiler : IDisposable
     private readonly SubmissionScheduler _scheduler;
     private readonly Func<ulong, GpuRingBuffer> _getStream;
     private readonly TickDescriptorPools _pools;
-    private readonly Pipeline[] _pipelines = new Pipeline[PipelineCount];
+    private readonly Pipeline[] _pipelines = new Pipeline[2 * PipelineCount];
     private DescriptorSetLayout _descriptorLayout;
     private PipelineLayout _pipelineLayout;
     private Pipeline _d16ToD24;
     private Pipeline _d16ToD32;
-    private Pipeline _d24ToD16;
-    private Pipeline _d32ToD16;
+    private Pipeline _sampleD24;
+    private Pipeline _sampleD32;
     private Pipeline _swapBgra16;
     private readonly Pipeline[] _htilePipelines = new Pipeline[6];
 
@@ -118,17 +111,20 @@ public sealed unsafe class GpuTiler : IDisposable
         _scheduler = scheduler;
         _getStream = getStream;
         var vk = device.Vk;
-        var bindings = stackalloc DescriptorSetLayoutBinding[3];
+        var bindings = stackalloc DescriptorSetLayoutBinding[6];
         for (uint index = 0; index < 2; index++)
         {
             bindings[index] = new DescriptorSetLayoutBinding(index, DescriptorType.StorageBuffer, 1, ShaderStageFlags.ComputeBit);
         }
 
         bindings[2] = new DescriptorSetLayoutBinding(2, DescriptorType.UniformBuffer, 1, ShaderStageFlags.ComputeBit);
+        bindings[3] = new DescriptorSetLayoutBinding(3, DescriptorType.SampledImage, 1, ShaderStageFlags.ComputeBit);
+        bindings[4] = new DescriptorSetLayoutBinding(4, DescriptorType.SampledImage, 1, ShaderStageFlags.ComputeBit);
+        bindings[5] = new DescriptorSetLayoutBinding(5, DescriptorType.StorageImage, 1, ShaderStageFlags.ComputeBit);
         var layoutInfo = new DescriptorSetLayoutCreateInfo
         {
             SType = StructureType.DescriptorSetLayoutCreateInfo,
-            BindingCount = 3,
+            BindingCount = 6,
             PBindings = bindings,
         };
         RequireSuccess(vk.CreateDescriptorSetLayout(device.Device, &layoutInfo, null, out _descriptorLayout), "vkCreateDescriptorSetLayout(tiler)");
@@ -150,6 +146,8 @@ public sealed unsafe class GpuTiler : IDisposable
         [
             new DescriptorPoolSize(DescriptorType.StorageBuffer, 2 * SetsPerPool),
             new DescriptorPoolSize(DescriptorType.UniformBuffer, SetsPerPool),
+            new DescriptorPoolSize(DescriptorType.SampledImage, 2 * SetsPerPool),
+            new DescriptorPoolSize(DescriptorType.StorageImage, SetsPerPool),
         ], SetsPerPool);
     }
 
@@ -163,8 +161,8 @@ public sealed unsafe class GpuTiler : IDisposable
 
         DestroyPipeline(_d16ToD24);
         DestroyPipeline(_d16ToD32);
-        DestroyPipeline(_d24ToD16);
-        DestroyPipeline(_d32ToD16);
+        DestroyPipeline(_sampleD24);
+        DestroyPipeline(_sampleD32);
         DestroyPipeline(_swapBgra16);
         foreach (var pipeline in _htilePipelines)
         {
@@ -185,6 +183,7 @@ public sealed unsafe class GpuTiler : IDisposable
 
             _scratchPool.Clear();
             _scratchPooledBytes = 0;
+            RetireTransferScratch();
             while (_scratchInUse.Count != 0)
             {
                 _scratchInUse.Dequeue().Buffer.Dispose();
@@ -235,10 +234,13 @@ public sealed unsafe class GpuTiler : IDisposable
     // slice cut so far to join, so a burst inside one slice kept them all, and running the scheduler's other actions
     // from the middle of an upload re-enters locks the upload holds.
     private ulong _scratchInFlightBytes;
-    private readonly Queue<(ulong Tick, int Shift, GpuBuffer Buffer)> _scratchInUse = new();
-    private ulong _uploadScratchTick;
-    private nint _uploadScratchCommand;
-    private TilerBufferSpan _uploadScratch;
+    // By the tick of their last use: the shared scratch of the transfers joins them long after it.
+    private readonly PriorityQueue<(int Shift, GpuBuffer Buffer), ulong> _scratchInUse = new();
+    // An immediate transfer records its last read of the scratch before the next one asks for a scratch, and its first write
+    // behind a barrier that waits for every earlier command of the queue (CachedImage.DownloadToBuffer, Record). The scheduler
+    // submits its command buffers in the order they are recorded, so one scratch, the largest asked for, serves all of these
+    // transfers, whichever command buffers they are in. Tick is that of its last use.
+    private (ulong Tick, int Shift, GpuBuffer? Buffer) _transferScratch;
 
     // Called between two uploads, when no scratch of the tick being recorded is still waiting to be read.
     public void RelieveScratchPressure()
@@ -261,7 +263,7 @@ public sealed unsafe class GpuTiler : IDisposable
                 return;
             }
 
-            currentHoldsScratch = _scratchInUse.Count != 0 && _scratchInUse.Last().Tick == _scheduler.CurrentTick;
+            currentHoldsScratch = _scratchInUse.UnorderedItems.Any(scratch => scratch.Priority == _scheduler.CurrentTick);
         }
 
         if (!_scheduler.Active || _scheduler.InsideTickCallback || SubmissionScheduler.ReadOnlyThread)
@@ -280,12 +282,10 @@ public sealed unsafe class GpuTiler : IDisposable
             ulong oldest;
             lock (_scratchGate)
             {
-                if (_scratchInFlightBytes <= ScratchInFlightBudget / 2 || _scratchInUse.Count == 0)
+                if (_scratchInFlightBytes <= ScratchInFlightBudget / 2 || !_scratchInUse.TryPeek(out _, out oldest))
                 {
                     return;
                 }
-
-                oldest = _scratchInUse.Peek().Tick;
             }
 
             if (oldest >= _scheduler.CurrentTick)
@@ -299,10 +299,10 @@ public sealed unsafe class GpuTiler : IDisposable
 
     private void ReclaimScratch(ulong completed)
     {
-        List<(ulong Tick, int Shift, GpuBuffer Buffer)>? done = null;
+        List<(int Shift, GpuBuffer Buffer)>? done = null;
         lock (_scratchGate)
         {
-            while (_scratchInUse.Count != 0 && _scratchInUse.Peek().Tick <= completed)
+            while (_scratchInUse.TryPeek(out _, out var tick) && tick <= completed)
             {
                 (done ??= []).Add(_scratchInUse.Dequeue());
             }
@@ -316,19 +316,25 @@ public sealed unsafe class GpuTiler : IDisposable
     }
 
     // The scratch stays alive through the current tick; the caller sees exactly `size` bytes.
-    private TilerBufferSpan AllocateScratch(ulong size, bool immediateUpload = false)
+    private TilerBufferSpan AllocateScratch(ulong size, bool immediate = false)
     {
         if (size == 0)
         {
             throw SubmissionScheduler.Fatal("The tiler scratch size is zero.");
         }
 
-        // Uploads record their last scratch read before the next detile. Its all-commands
-        // barrier orders the next fill after that read, even before the GPU completes the tick.
-        if (immediateUpload && size <= _uploadScratch.Size && _uploadScratchTick == _scheduler.CurrentTick &&
-            _uploadScratchCommand == _scheduler.Current.Handle)
+        var tick = _scheduler.CurrentTick;
+        if (immediate)
         {
-            return _uploadScratch with { Size = size };
+            lock (_scratchGate)
+            {
+                if (_transferScratch.Buffer is { } shared && size <= shared.Size)
+                {
+                    _transferScratch.Tick = tick;
+                    shared.Residency?.Use(GpuResidency.Role.Scratch);
+                    return new TilerBufferSpan(shared.Handle, 0, size);
+                }
+            }
         }
 
         var shift = Math.Max(ScratchMinimumShift, 64 - BitOperations.LeadingZeroCount(size - 1));
@@ -344,24 +350,45 @@ public sealed unsafe class GpuTiler : IDisposable
             }
         }
 
-        buffer ??= new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
-            BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit,
-            shift >= 63 ? size : 1UL << shift);
+        if (buffer is null)
+        {
+            // An idle one of another size goes for it before the device runs out of allocations.
+            if (AllocationsRunShort) TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1);
+            buffer = new GpuBuffer(_device, _scheduler, GpuBufferUsage.DeviceLocal, 0,
+                BufferUsageFlags.StorageBufferBit | BufferUsageFlags.TransferSrcBit | BufferUsageFlags.TransferDstBit,
+                shift >= 63 ? size : 1UL << shift);
+        }
+
         buffer.Residency?.Use(GpuResidency.Role.Scratch);
         lock (_scratchGate)
         {
             _scratchInFlightBytes += buffer.Size;
-            _scratchInUse.Enqueue((_scheduler.CurrentTick, shift, buffer));
+            if (immediate)
+            {
+                RetireTransferScratch();
+                _transferScratch = (tick, shift, buffer);
+            }
+            else
+            {
+                _scratchInUse.Enqueue((shift, buffer), tick);
+            }
         }
 
-        if (immediateUpload)
-        {
-            _uploadScratchTick = _scheduler.CurrentTick;
-            _uploadScratchCommand = _scheduler.Current.Handle;
-            _uploadScratch = new TilerBufferSpan(buffer.Handle, 0, buffer.Size);
-        }
         return new TilerBufferSpan(buffer.Handle, 0, size);
     }
+
+    // The scratch goes back to the pool once its last use completes. The caller holds the gate.
+    private void RetireTransferScratch()
+    {
+        if (_transferScratch is (var tick, var shift, { } buffer))
+        {
+            _scratchInUse.Enqueue((shift, buffer), tick);
+            _transferScratch = default;
+        }
+    }
+
+    // Each scratch is a device allocation of its own, and many devices allow only 4096 of these.
+    private bool AllocationsRunShort => _device.LiveAllocations >= _device.MaxMemoryAllocationCount / 4 * 3;
 
     private void ReturnScratch(int shift, GpuBuffer buffer)
     {
@@ -377,9 +404,9 @@ public sealed unsafe class GpuTiler : IDisposable
                     _scratchPool[shift] = pooled;
                 }
 
-                if (pooled.Count < ScratchBuffersPerSize)
+                // A few of each size stay then.
+                if (pooled.Count < ScratchBuffersPerSize || !AllocationsRunShort)
                 {
-                    buffer.Residency?.Use(GpuResidency.Role.IdleScratch);
                     pooled.Add((buffer, Environment.TickCount64));
                     _scratchPooledBytes += buffer.Size;
                     return;
@@ -394,11 +421,14 @@ public sealed unsafe class GpuTiler : IDisposable
     {
         if (target == 0 || limit <= 0)
             return 0;
+        // The next transfer takes the size it needs, so that small ones do not keep a large scratch.
+        lock (_scratchGate) RetireTransferScratch();
         ReclaimScratch(_scheduler.RefreshCompletedTick());
         ulong freed = 0;
         lock (_scratchGate)
         {
-            foreach (var pooled in _scratchPool.Values)
+            // The largest first: a sweep gives back only so many, whatever their size.
+            foreach (var (_, pooled) in _scratchPool.OrderByDescending(static size => size.Key))
             {
                 for (var i = 0; i < pooled.Count;)
                 {
@@ -468,24 +498,22 @@ public sealed unsafe class GpuTiler : IDisposable
         return pipeline;
     }
 
-    private Pipeline GetPipeline(uint slot)
+    private Pipeline GetPipeline(uint slot, bool image)
     {
         if (slot >= PipelineCount)
         {
             throw SubmissionScheduler.Fatal($"The tiler pipeline slot is out of range: slot={slot}.");
         }
 
-        if (_pipelines[slot].Handle != 0)
-        {
-            return _pipelines[slot];
-        }
+        ref var pipeline = ref _pipelines[image ? slot + PipelineCount : slot];
+        if (pipeline.Handle != 0) return pipeline;
 
         var elementIndex = slot % ElementSizeCount;
         var directionIndex = slot / (KindCount * ElementSizeCount);
         var kindIndex = (slot / ElementSizeCount) % KindCount;
-        var spirv = TilerShaders.CreateBlockCopy((TilerBlockShape)kindIndex, 1u << (int)elementIndex, directionIndex != 0);
-        _pipelines[slot] = CreateComputePipeline(spirv, $"tiler kind={kindIndex} bytes={1u << (int)elementIndex} tile={directionIndex}");
-        return _pipelines[slot];
+        var spirv = TilerShaders.CreateBlockCopy((TilerBlockShape)kindIndex, 1u << (int)elementIndex, directionIndex != 0, image);
+        pipeline = CreateComputePipeline(spirv, $"tiler kind={kindIndex} bytes={1u << (int)elementIndex} tile={directionIndex}");
+        return pipeline;
     }
 
     private static bool TryMultiply(ulong left, ulong right, out ulong result)
@@ -709,15 +737,19 @@ public sealed unsafe class GpuTiler : IDisposable
         Size = size,
     };
 
-    private DescriptorSet WriteDescriptorSet(ReadOnlySpan<DescriptorBufferInfo> infos, int uniformIndex)
+    private DescriptorSet WriteDescriptorSet(ReadOnlySpan<DescriptorBufferInfo> infos, int uniformIndex,
+        ReadOnlySpan<DescriptorImageInfo> planes = default, bool storage = false)
     {
         var set = _pools.Allocate(_descriptorLayout);
         var writes = stackalloc WriteDescriptorSet[3];
+        uint count = 0;
         fixed (DescriptorBufferInfo* pointer = infos)
+        fixed (DescriptorImageInfo* images = planes)
         {
             for (var index = 0; index < infos.Length; index++)
             {
-                writes[index] = new WriteDescriptorSet
+                if (infos[index].Buffer.Handle == 0) continue;
+                writes[count++] = new WriteDescriptorSet
                 {
                     SType = StructureType.WriteDescriptorSet,
                     DstSet = set,
@@ -728,7 +760,18 @@ public sealed unsafe class GpuTiler : IDisposable
                 };
             }
 
-            _device.Vk.UpdateDescriptorSets(_device.Device, (uint)infos.Length, writes, 0, null);
+            if (!planes.IsEmpty)
+            {
+                // Depth and stencil occupy consecutive sampled-image bindings.
+                writes[count++] = new WriteDescriptorSet
+                {
+                    SType = StructureType.WriteDescriptorSet, DstSet = set, DstBinding = storage ? 5u : 3u,
+                    DescriptorCount = (uint)planes.Length, PImageInfo = images,
+                    DescriptorType = storage ? DescriptorType.StorageImage : DescriptorType.SampledImage,
+                };
+            }
+
+            _device.Vk.UpdateDescriptorSets(_device.Device, count, writes, 0, null);
         }
 
         return set;
@@ -743,7 +786,7 @@ public sealed unsafe class GpuTiler : IDisposable
         Vulkan.NativeBindingEpoch.Advance();
     }
 
-    private void Record(bool tile, VkBuffer source, ulong sourceOffset, ulong sourceCapacity, VkBuffer target, ulong targetOffset, ulong targetCapacity, List<TransferDispatch> dispatches, bool clearTarget)
+    private void Record(bool tile, VkBuffer source, ulong sourceOffset, ulong sourceCapacity, VkBuffer target, ulong targetOffset, ulong targetCapacity, List<TransferDispatch> dispatches, bool clearTarget, CachedImage? image = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageTiling);
         var vk = _device.Vk;
@@ -763,23 +806,37 @@ public sealed unsafe class GpuTiler : IDisposable
         _scheduler.EndRendering();
         var command = new CommandBuffer(_scheduler.Current.Handle);
         var barriers = stackalloc BufferMemoryBarrier2[3];
-        barriers[0] = Barrier(source, sourceOffset, sourceCapacity, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit, AccessFlags.ShaderReadBit);
-        barriers[1] = Barrier(target, targetOffset, targetCapacity, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit,
-            clearTarget ? AccessFlags.TransferWriteBit : AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+        uint count = 0;
+        if (target.Handle != 0)
+        {
+            barriers[count++] = Barrier(target, targetOffset, targetCapacity, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit,
+                clearTarget ? AccessFlags.TransferWriteBit : AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
+        }
+        if (source.Handle != 0)
+        {
+            barriers[count++] = Barrier(source, sourceOffset, sourceCapacity, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit, AccessFlags.ShaderReadBit);
+        }
         var first = dispatches[0].ArgumentsOffset;
         var last = dispatches[^1].ArgumentsOffset;
-        barriers[2] = Barrier(dispatches[0].ArgumentsBuffer, first, last - first + TileTransferArguments.Size, AccessFlags.HostWriteBit, AccessFlags.UniformReadBit);
-        VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit,
-            PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, 0, 0, null, 3, barriers, 0, null, BarrierSource.Tiler);
+        barriers[count++] = Barrier(dispatches[0].ArgumentsBuffer, first, last - first + TileTransferArguments.Size, AccessFlags.HostWriteBit, AccessFlags.UniformReadBit);
+        Span<DescriptorImageInfo> planes = stackalloc DescriptorImageInfo[image == null ? 0 : 1];
+        if (image != null)
+        {
+            var view = image.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
+            image.Transition(tile ? AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit : AccessFlags.ShaderWriteBit, null, command);
+            planes[0] = new DescriptorImageInfo(default, view, ImageLayout.General);
+        }
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit,
+            PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, 0, 0, null, count, barriers, 0, null, BarrierSource.Tiler);
         if (clearTarget)
         {
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
                 vk.CmdFillBuffer(command, target, targetOffset, targetCapacity, 0);
             }
-            barriers[1].SrcAccessMask = AccessFlags2.TransferWriteBit;
-            barriers[1].DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit;
-            VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.TransferBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
+            barriers[0].SrcAccessMask = AccessFlags2.TransferWriteBit;
+            barriers[0].DstAccessMask = AccessFlags2.ShaderReadBit | AccessFlags2.ShaderWriteBit;
+            VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.TransferBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 1, barriers, 0, null, BarrierSource.Tiler);
         }
 
         Span<DescriptorBufferInfo> infos = stackalloc DescriptorBufferInfo[3];
@@ -788,10 +845,10 @@ public sealed unsafe class GpuTiler : IDisposable
         foreach (var dispatch in dispatches)
         {
             infos[2] = new DescriptorBufferInfo(dispatch.ArgumentsBuffer, dispatch.ArgumentsOffset, TileTransferArguments.Size);
-            BindDescriptorSet(command, WriteDescriptorSet(infos, 2));
+            BindDescriptorSet(command, WriteDescriptorSet(infos, 2, planes, storage: true));
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
-                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, GetPipeline(dispatch.PipelineSlot));
+                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, GetPipeline(dispatch.PipelineSlot, image != null));
             }
             Vulkan.NativeBindingEpoch.Advance();
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
@@ -800,9 +857,14 @@ public sealed unsafe class GpuTiler : IDisposable
             }
         }
 
-        barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
-        barriers[1].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit;
-        VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
+        if (image != null && !tile)
+        {
+            image.Transition(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, null, command);
+            return;
+        }
+        barriers[0].SrcAccessMask = AccessFlags2.ShaderWriteBit;
+        barriers[0].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit;
+        VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers, 0, null, BarrierSource.Tiler);
     }
 
     // Detiles into a scratch buffer that lives through the current tick.
@@ -839,7 +901,30 @@ public sealed unsafe class GpuTiler : IDisposable
         Record(true, linear, linearOffset, linearCapacity, tiled, tiledOffset, tiledCapacity, dispatches, false);
     }
 
-    // Downloads the image to a scratch, then tiles it; the arguments are reserved before the scratch exists.
+    // A whole 32-bit color plane can move its raw texel bits directly between the image and the tiled buffer.
+    private static bool CanTileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, ReadOnlySpan<TileTransfer> transfers)
+    {
+        var backing = image.Backing;
+        return backing.ImageType == ImageType.Type2D && backing.Samples == 1 && backing.Layers == 1 && backing.MipLevels == 1 &&
+            (backing.Usage & ImageUsageFlags.StorageBit) != 0 && ViewFormatRules.PackedStorageFormat(backing.Format) == Format.R32Uint &&
+            (backing.Format == Format.R32Uint || (backing.Flags & ImageCreateFlags.CreateMutableFormatBit) != 0) &&
+            regions is [{ BufferOffset: 0, ImageSubresource.AspectMask: ImageAspectFlags.ColorBit } region] &&
+            region.ImageOffset.Equals(default(Offset3D)) && region.ImageExtent.Equals(backing.Extent) &&
+            transfers is [{ BytesPerElement: 4, Depth: 1, LinearOffset: 0 } transfer] &&
+            transfer.Width == backing.Extent.Width && transfer.Height == backing.Extent.Height &&
+            (region.BufferRowLength == 0 ? transfer.Width : region.BufferRowLength) == transfer.Pitch;
+    }
+
+    internal bool TryDetileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, VkBuffer tiled, ulong tiledOffset,
+        ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, bool expandBlocks)
+    {
+        if (!CanTileImage(image, regions, transfers)) return false;
+        var dispatches = new List<TransferDispatch>();
+        Prepare(false, tiledCapacity, linearCapacity, transfers, tiledOffset & (StorageAlignment - 1), 0, dispatches, expandBlocks);
+        Record(false, tiled, tiledOffset, tiledCapacity, default, 0, 0, dispatches, false, image);
+        return true;
+    }
+
     public void TileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, VkBuffer tiled, ulong tiledOffset, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, ColorChannelSwap swap = ColorChannelSwap.None)
     {
         if (regions.IsEmpty)
@@ -850,7 +935,13 @@ public sealed unsafe class GpuTiler : IDisposable
         var targetBase = tiledOffset & (StorageAlignment - 1);
         var dispatches = new List<TransferDispatch>();
         Prepare(true, tiledCapacity, linearCapacity, transfers, 0, targetBase, dispatches);
-        var linear = AllocateScratch((linearCapacity + 3) & ~3UL);
+        if (swap == ColorChannelSwap.None && CanTileImage(image, regions, transfers))
+        {
+            Record(true, default, 0, 0, tiled, tiledOffset, tiledCapacity, dispatches, false, image);
+            return;
+        }
+
+        var linear = AllocateScratch((linearCapacity + 3) & ~3UL, immediate: true);
         image.DownloadToBuffer(regions, linear.Buffer, 0, linear.Size);
         var source = linear;
         if (swap == ColorChannelSwap.SwapBgra16)
@@ -940,19 +1031,14 @@ public sealed unsafe class GpuTiler : IDisposable
         }
     }
 
-    public void ConvertDepth16(TilerBufferSpan source, TilerBufferSpan target, DepthConversionDirection direction, bool useFloat32Depth, in DepthConversionLayout layout)
+    public void WidenDepth(TilerBufferSpan source, TilerBufferSpan target, bool useFloat32Depth, in DepthConversionLayout layout)
     {
-        ref var pipeline = ref (direction == DepthConversionDirection.Widen ? ref (useFloat32Depth ? ref _d16ToD32 : ref _d16ToD24) : ref (useFloat32Depth ? ref _d32ToD16 : ref _d24ToD16));
+        ref var pipeline = ref (useFloat32Depth ? ref _d16ToD32 : ref _d16ToD24);
         if (pipeline.Handle == 0)
-        {
-            var spirv = direction == DepthConversionDirection.Widen ? TilerShaders.CreateDepthWiden(useFloat32Depth) : TilerShaders.CreateDepthNarrow(useFloat32Depth);
-            pipeline = CreateComputePipeline(spirv, $"depth16 {direction} d32={useFloat32Depth}");
-        }
+            pipeline = CreateComputePipeline(TilerShaders.CreateDepthWiden(useFloat32Depth), $"widen depth16 d32={useFloat32Depth}");
 
-        var sourceElement = direction == DepthConversionDirection.Widen ? 2UL : 4UL;
-        var targetElement = direction == DepthConversionDirection.Widen ? 4UL : 2UL;
-        var sourceActive = layout.Width * sourceElement;
-        var targetActive = layout.Width * targetElement;
+        var sourceActive = layout.Width * 2UL;
+        var targetActive = layout.Width * 4UL;
         if (layout.Width == 0 || layout.SourceRowStride > uint.MaxValue || layout.TargetRowStride > uint.MaxValue)
         {
             throw SubmissionScheduler.Fatal($"The depth conversion layout is invalid: width={layout.Width} sourceRowStride={layout.SourceRowStride} targetRowStride={layout.TargetRowStride}.");
@@ -1051,9 +1137,7 @@ public sealed unsafe class GpuTiler : IDisposable
         VulkanSynchronization.PipelineBarrier(vk,command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
     }
 
-    // Writes the HTile words of the tiles of one depth slice (the dword per 8x8 pixels) from a linear copy of its depth, and of
-    // its stencil at layout.StencilOffset when the HTile holds stencil. Only the tiles of the extent are written.
-    public void GenerateHtile(TilerBufferSpan source, TilerBufferSpan htile, HtileDepthEncoding encoding, bool stencil, in HtileGenerationLayout layout)
+    public void GenerateHtile(CachedImage source, TilerBufferSpan htile, HtileDepthEncoding encoding, bool stencil, in HtileGenerationLayout layout)
     {
         var pipelineIndex = (int)encoding * 2 + (stencil ? 1 : 0);
         ref var pipeline = ref _htilePipelines[pipelineIndex];
@@ -1072,48 +1156,85 @@ public sealed unsafe class GpuTiler : IDisposable
             throw SubmissionScheduler.Fatal($"The HTile generation extent is invalid: width={layout.Width} height={layout.Height}.");
         }
 
-        var sourceBinding = BindStorage(source, source.Size);
-        var htileBinding = BindStorage(htile, htile.Size);
-        Span<DescriptorBufferInfo> infos = stackalloc DescriptorBufferInfo[2];
-        infos[0] = sourceBinding.Info;
-        infos[1] = htileBinding.Info;
+        ReadDepth(source, htile, pipeline, stencil, groupsX, groupsY, new TileTransferArguments
+        {
+            Width = layout.Width,
+            Height = layout.Height,
+            Depth = layout.Slice,
+            PitchBytes = layout.ClearDepthStored,
+            SliceBytes = layout.ClearStencil,
+            BlocksPerRow = layout.ClearQuantized,
+        });
+    }
+
+    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride)
+    {
+        ref var pipeline = ref (d32 ? ref _sampleD32 : ref _sampleD24);
+        if (pipeline.Handle == 0)
+            pipeline = CreateComputePipeline(TilerShaders.CreateDepthNarrow(d32), $"sample depth16 d32={d32}");
+
+        var extent = source.Description.Extent;
+        var layers = source.Description.Resources.Layers;
+        var stride = (ulong)pitch * sizeof(ushort);
+        var active = (ulong)extent.Width * sizeof(ushort);
+        var groups = (extent.Width + 63) / 64;
+        if (groups == 0 || groups > _device.MaxComputeWorkGroupCount.X || stride > uint.MaxValue ||
+            RequiredBytes(extent.Height, layers, stride, sliceStride, active) > target.Size)
+            throw SubmissionScheduler.Fatal("The sampled depth conversion exceeds its target or dispatch limits.");
+
+        for (uint layer = 0; layer < layers; layer++)
+        {
+            for (uint y = 0; y < extent.Height;)
+            {
+                var offset = target.Offset + layer * sliceStride + y * stride;
+                var rows = ConversionRows(offset, stride, active, extent.Height - y, StorageAlignment, _device.MaxStorageBufferRange, _device.MaxComputeWorkGroupCount.Y);
+                if (rows == 0) throw SubmissionScheduler.Fatal("A depth conversion row exceeds the storage buffer range.");
+                var range = new TilerBufferSpan(target.Buffer, offset, (rows - 1) * stride + active);
+                ReadDepth(source, range, pipeline, false, groups, rows, new TileTransferArguments
+                {
+                    Width = extent.Width, Height = rows, Depth = layer, SourceBase = y, SliceBytes = (uint)stride,
+                });
+                y += rows;
+            }
+        }
+    }
+
+    private void ReadDepth(CachedImage source, TilerBufferSpan target, Pipeline pipeline, bool stencil, uint groupsX, uint groupsY, TileTransferArguments arguments)
+    {
+        var binding = BindStorage(target, target.Size);
+        var info = binding.Info;
+        arguments.DestinationBase = binding.Base;
+        var view = ImageViewDescription.Default with { Format = source.Backing.Format, BaseLayer = arguments.Depth };
+        DescriptorImageInfo Plane(ImageAspectFlags aspect) =>
+            new(default, source.GetOrCreateView(view with { Aspect = aspect }), ImageLayout.General);
+        Span<DescriptorImageInfo> planes = stackalloc DescriptorImageInfo[stencil ? 2 : 1];
+        planes[0] = Plane(ImageAspectFlags.DepthBit);
+        if (stencil) planes[1] = Plane(ImageAspectFlags.StencilBit);
+
         var vk = _device.Vk;
         _scheduler.EndRendering();
         var command = new CommandBuffer(_scheduler.Current.Handle);
-        var barriers = stackalloc BufferMemoryBarrier2[2];
-        barriers[0] = Barrier(infos[0].Buffer, infos[0].Offset, infos[0].Range,
-            AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.TransferWriteBit | AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit);
-        barriers[1] = Barrier(infos[1].Buffer, infos[1].Offset, infos[1].Range,
+        source.Transition(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, new SubresourceRange(0, 1, arguments.Depth, 1), command);
+        var barrier = Barrier(info.Buffer, info.Offset, info.Range,
             AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.TransferWriteBit | AccessFlags.ShaderWriteBit,
             AccessFlags.ShaderReadBit | AccessFlags.ShaderWriteBit);
-        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 2, barriers, 0, null, BarrierSource.Tiler);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.Tiler);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             vk.CmdBindPipeline(command, PipelineBindPoint.Compute, pipeline);
         }
 
         Vulkan.NativeBindingEpoch.Advance();
-        BindDescriptorSet(command, WriteDescriptorSet(infos, -1));
-        PushArguments(command, new TileTransferArguments
-        {
-            SourceBase = sourceBinding.Base,
-            DestinationBase = htileBinding.Base,
-            Width = layout.Width,
-            Height = layout.Height,
-            Depth = layout.Slice,
-            SurfaceZ = sourceBinding.Base + layout.StencilOffset,
-            PitchBytes = layout.ClearDepthStored,
-            SliceBytes = layout.ClearStencil,
-            BlocksPerRow = layout.ClearQuantized,
-        });
+        BindDescriptorSet(command, WriteDescriptorSet([default, info], -1, planes));
+        PushArguments(command, arguments);
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             vk.CmdDispatch(command, groupsX, groupsY, 1);
         }
 
-        barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
-        barriers[1].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
-        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
+        barrier.SrcAccessMask = AccessFlags2.ShaderWriteBit;
+        barrier.DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.Tiler);
     }
 
     private void SwapBgra16(TilerBufferSpan input, TilerBufferSpan output, uint pixels)

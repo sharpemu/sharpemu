@@ -81,6 +81,41 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(9u, queue.GetInterpreter(0).InstanceCount);
     }
 
+    // The prepass can still read the capture of a submission that the queue drops. The queue has given its own share back by then.
+    [Theory]
+    [InlineData("discarded")]
+    [InlineData("cancelled")]
+    [InlineData("failed")]
+    public void ADroppedSubmissionGivesItsCaptureBack(string way)
+    {
+        var (host, queue) = NewQueue();
+        var words = WaitEqual(Label, 1);
+        var bytes = new byte[words.Length * sizeof(uint)];
+        Buffer.BlockCopy(words, 0, bytes, 0, bytes.Length);
+        host.WriteWords(Graphics, words);
+        host.WriteDword(Label, 0);
+        var capture = new SubmittedTableBlock(Graphics, bytes.Length);
+        capture.Reserve(8).Fill(1);
+        capture.Commit(0, 8);
+        capture.AddUser();
+        queue.EnqueueGraphics(Graphics, (uint)words.Length, 1, new SubmittedCommandBuffer(bytes, null) { TableBlock = capture });
+        if (way == "failed")
+        {
+            host.PendingCommands.Enqueue(static () => throw new CommandStreamFatalException("The command stream host failed."));
+            Assert.Throws<CommandStreamFatalException>(() => queue.ProcessOne());
+        }
+        else if (way == "cancelled")
+        {
+            queue.StopAccepting();
+            Assert.Equal(IdleOutcome.Cancelled, queue.DrainForShutdown(cancelBlockedOnNoProgress: true));
+        }
+        else queue.DiscardAll();
+
+        Assert.Equal(8, capture.Find(Graphics).Length);
+        capture.Dispose();
+        Assert.True(capture.Find(Graphics).IsEmpty);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -341,6 +376,85 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(IdleOutcome.Completed, queue.DrainForShutdown(cancelBlockedOnNoProgress: true));
         Assert.True(ran);
         Assert.False(queue.HasPending);
+    }
+
+    // The guest orders its stores against each submission and against a label it stored itself. One the stream stored is none of its
+    // points, until the guest has taken the value back.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWaitMetByALabelOfTheStreamIsNoPointOfTheGuest(bool retaken)
+    {
+        var (host, queue) = NewQueue();
+        host.WriteDword(Label, 0);
+        EnqueueCompute(host, queue, 0x20, Compute, 1, WaitEqual(Label, 1), CreateInstanceCountPacket(5));
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Enqueue(host, queue, Graphics, 2, WriteLabel(Label, 1));
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        if (retaken)
+        {
+            host.WriteDword(Label, 0);
+            queue.RetryBlocked();
+            Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+            host.WriteDword(Label, 1);
+        }
+
+        queue.RetryBlocked();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal((5u, retaken ? 3 : 2), (queue.GetInterpreter(1).InstanceCount, host.OrderPoints));
+
+        // Taken back before the next submission, stored by the guest after it.
+        var points = host.OrderPoints;
+        host.WriteDword(Label, 0);
+        EnqueueCompute(host, queue, 0x20, Compute, 3, WaitEqual(Label, 1));
+        host.WriteDword(Label, 1);
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(points + 2, host.OrderPoints);
+    }
+
+    // Since it saw the label, the guest can have taken it back and handed that over, though no wait has found another value there. A step it made before
+    // the stream stored the label changes nothing.
+    [Theory]
+    [InlineData("the same label", 3)]
+    [InlineData("another label", 3)]
+    [InlineData("a rewind", 3)]
+    [InlineData("an earlier rewind", 2)]
+    public void ALabelOfTheStreamIsForgottenOnceTheGuestHandsOver(string step, int points)
+    {
+        const ulong other = Label + 0x40;
+        var (host, queue) = NewQueue();
+        var (store, draw) = (WriteLabel(Label, 1), StreamRunner.Packet(PacketOpcode.DrawIndexAuto, 3, 0));
+        var rewind = Graphics + (ulong)(store.Length + draw.Length) * sizeof(uint);
+        void MakeValid()
+        {
+            GpuCommandInterpreter.NoteRewind(rewind, valid: true);
+            host.WriteWords(rewind, StreamRunner.Packet(PacketOpcode.Rewind, 0x8000_0000));
+        }
+
+        host.WriteDword(other, 0);
+        var draws = 0;
+        host.OnDraw = () =>
+        {
+            if (points == 2) return;
+            host.WriteDword(Label, draws++ == 0 ? 0u : 1);
+            host.WriteDword(other, 1);
+        };
+        Enqueue(host, queue, Graphics, 1, store, draw, step switch
+        {
+            "the same label" => WaitEqual(Label, 0),
+            "another label" => WaitEqual(other, 1),
+            _ => StreamRunner.Packet(PacketOpcode.Rewind, 0),
+        }, draw, WaitEqual(Label, 1));
+        if (step == "an earlier rewind") MakeValid();
+        if (step == "a rewind")
+        {
+            Assert.NotEqual(SliceResult.Completed, queue.ProcessOne());
+            MakeValid();
+            queue.RetryBlocked();
+        }
+
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal((2, points), (host.AutoDraws.Count, host.OrderPoints));
     }
 
     [Fact]

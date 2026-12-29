@@ -55,7 +55,8 @@ public static partial class AgcExports
 
         void NoteDeviceCopy(ulong destination, ulong source, ulong bytes, long sequence);
 
-        void NoteMetadataWrite(long sequence, ulong address, ulong size);
+        // fill: the word that the write leaves in all of the range, if it is known.
+        void NoteMetadataWrite(long sequence, ulong address, ulong size, uint? fill = null);
     }
 
     // The snapshots the submit-time prepass captured for one submission.
@@ -187,6 +188,7 @@ public static partial class AgcExports
         private readonly SubmittedGpuState _gpuState;
         private SubmittedDcbState? _current;
         private int _currentQueueId;
+        internal int QueueId => _currentQueueId;
         internal bool PostingGraphics => _currentQueueId == 0;
         private readonly ShaderPipelineCache? _pipelines;
         private readonly RenderExecutor? _executor;
@@ -342,17 +344,17 @@ public static partial class AgcExports
             {
                 if (record.ImageClear is { } clear)
                 {
-                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size);
+                    sink.NoteMetadataWrite(sequence, clear.Descriptor.Address, clear.Size, clear.PackedClear);
                 }
 
                 if (record.ConstantFill is { } fill)
                 {
-                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size);
+                    sink.NoteMetadataWrite(sequence, fill.Address, fill.Size, fill.Value);
                 }
 
                 if (record.BoundedFill is { } bounded)
                 {
-                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size);
+                    sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size, bounded.Value);
                 }
 
                 if (record.BoundedCopy is { } copy)
@@ -432,6 +434,7 @@ public static partial class AgcExports
             ResolvedDispatchWork dispatch => dispatch.Record.Sequence,
             DeferredDraw deferred => deferred.Record!.Sequence,
             DeferredDispatch dispatch => dispatch.Sequence,
+            Gpu.Direct.DirectBatch { IsPart: false } batch => batch.Sequence,
             _ => 0,
         };
 
@@ -455,6 +458,9 @@ public static partial class AgcExports
                     break;
                 case DeferredDispatch dispatch:
                     RecycleDeferredDispatch(dispatch);
+                    break;
+                case Gpu.Direct.DirectBatch { IsPart: false } batch:
+                    _directDraws?.Recycle(batch, batch.Published, _host.ReleaseDirectStrands(batch));
                     break;
             }
         }
@@ -769,6 +775,8 @@ public static partial class AgcExports
         }
 
         public void NoteGuestSync() => _executor?.NoteGuestSync();
+
+        internal long GuestSyncs => _executor?.GuestSyncs ?? 0;
 
         // The interpreter cleared its banks; the translation state drops what it derived from them.
         public void QueueReset(int queueId)

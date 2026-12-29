@@ -104,19 +104,19 @@ public static partial class Gen5SpirvTranslator
             return keys.Count == 0 || !LaneLdsSlotsApart(keys.Values) ? null : keys;
         }
 
-        private static bool LaneLdsSlotsApart(IEnumerable<uint> slots)
+        // The lanes of a wave spill to neighbouring dwords.
+        private bool LaneLdsSlotsApart(IEnumerable<uint> slots)
         {
-            const uint LaneSpanDwords = 64;
             var ordered = slots.Distinct().Order().ToArray();
             for (var index = 1; index < ordered.Length; index++)
             {
-                if (ordered[index] - ordered[index - 1] < LaneSpanDwords)
+                if (ordered[index] - ordered[index - 1] < _waveLaneCount)
                 {
                     return false;
                 }
             }
 
-            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= LaneSpanDwords;
+            return ordered.Length < 2 || ordered[0] + PrivateLdsDwordCount - ordered[^1] >= _waveLaneCount;
         }
 
         private static bool IsLaneLdsBranch(Gen5ShaderInstruction instruction) =>

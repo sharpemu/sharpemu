@@ -258,6 +258,8 @@ public sealed partial class GpuCommandInterpreter
 
         execution.Suspended = false;
         execution.MadeProgress = false;
+        _unmetWait = null;
+        HeldByHost = false;
         _suspendedForLanding = false;
         // A soft wait of a submission that will not run again (dropped, cancelled or discarded) ends here.
         if (_softWait is { } soft && !ReferenceEquals(soft.Execution, execution))
@@ -278,8 +280,9 @@ public sealed partial class GpuCommandInterpreter
         {
             var native = RunsNativeCommands;
             if (native) _commandStamps.Begin(TypedRegisters);
-            var direct = native && QueueId == 0 && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
-                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets) && !commandBytes.IsEmpty &&
+            _runsRegisterPackets = native && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+                !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets);
+            var direct = _runsRegisterPackets && !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
             RunPackets(execution, 0, direct ? MemoryMarshal.Cast<byte, uint>(commandBytes.Span) : default);
         }
@@ -350,6 +353,15 @@ public sealed partial class GpuCommandInterpreter
 
     public void Suspend() => RequireExecution().Suspended = true;
 
+    // Stops at a packet that the host lets pass later, whatever the guest does.
+    private void SuspendForHost()
+    {
+        HeldByHost = true;
+        Suspend();
+    }
+
+    internal bool HeldByHost { get; private set; }
+
     // A paired wait must still observe this queue's immediate label store when the CPU
     // resets the live address for the next frame between the two packets (Dead Cells).
     private bool TryReadOwnWrite(ulong address, bool is64Bit, out ulong value)
@@ -411,16 +423,17 @@ public sealed partial class GpuCommandInterpreter
             var packetAddress = cursor.Address + ((ulong)cursor.Offset * sizeof(uint));
             uint header;
             ReadOnlySpan<uint> words;
-            // Only the submitted root has immutable bytes. A chain can replace the cursor at the same depth.
+            // The submitted root has immutable bytes, a window its own copy. A chain can replace the cursor at the same depth.
             if (cursorIndex == 0 && cursor.DwordCount == submitted.Length && cursor.Address == _submittedCommandAddress &&
                 !cursor.FollowedChunkAdvance)
             {
                 words = submitted[(int)cursor.Offset..];
-                if (RunSubmittedPackets(execution, ref cursor, words)) continue;
+                if (RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words[0];
             }
             else if (!cursor.FollowedChunkAdvance && !(words = SubmittedWordsAt(packetAddress, cursor.Remaining)).IsEmpty)
             {
+                if (_runsRegisterPackets && RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words[0];
             }
             else
@@ -429,6 +442,7 @@ public sealed partial class GpuCommandInterpreter
                 var window = ObtainPacketWindow(cursorIndex, in cursor, packetAddress);
                 var index = window?.IndexOf(packetAddress) ?? 0;
                 words = window is null ? default : window.Words.AsSpan(index, (int)Math.Min(window.DwordCount - (uint)index, cursor.Remaining));
+                if (_runsRegisterPackets && RunRegisterPackets(execution, ref cursor, words)) continue;
                 header = words.IsEmpty ? ReadDword(packetAddress, RenderPhaseProfile.CommandReadKind.Header) : words[0];
             }
 
@@ -456,6 +470,8 @@ public sealed partial class GpuCommandInterpreter
                 return;
             }
 
+            // The guest appends to such a chunk without a submission, after it stored what the packet reads.
+            if (cursor.FollowedChunkAdvance) _host.NoteGuestOrderPoint(GuestClock.Step());
             if (remaining < 2)
             {
                 throw _host.Fatal($"The packet is shorter than two dwords: offset=0x{offset:X5} header=0x{header:X8} address=0x{packetAddress:X16}.");
@@ -581,9 +597,11 @@ public sealed partial class GpuCommandInterpreter
         _ => false,
     };
 
-    // These handlers cannot change the cursor stack or suspend. Leave predicate checks, run closure
+    private bool _runsRegisterPackets;
+
+    // These handlers cannot change the cursor stack or suspend, and keep the packet windows. Leave predicate checks, run closure
     // and malformed packets to the general loop, including table reads that could rewind an open run.
-    private bool RunSubmittedPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
+    private bool RunRegisterPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
     {
         var start = cursor.Offset;
         while (!words.IsEmpty)
@@ -639,7 +657,8 @@ public sealed partial class GpuCommandInterpreter
 
             cursor.Offset += consumed;
             execution.MadeProgress = true;
-            if (_pendingCommands.IsRaised) break;
+            // A handler can take more words than its header says, past the end of the window.
+            if (_pendingCommands.IsRaised || consumed >= words.Length) break;
             words = words[(int)consumed..];
         }
 
@@ -679,17 +698,20 @@ public sealed partial class GpuCommandInterpreter
         _ => false,
     };
 
-    private static bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
+    private bool EndsRunChain(uint header, ReadOnlySpan<uint> payload, bool argumentsHeld) =>
         !IsRunPacket(header, payload) || (argumentsHeld && PacketHeader.Opcode(header) == PacketOpcode.EventWrite &&
             (payload[0] & 0x3Fu) is 0x07 or 0x0F or 0x10);
 
     // The packets a deferred dispatch run may hold: shader register writes in the compute range only (a rollback restores
     // the compute registers), shader register tables (an entry outside the compute range closes the run first), the events
     // that only queue a GPU barrier in stream order or do nothing, inert NOPs and markers but flips, and direct dispatches.
-    private static bool IsRunPacket(uint header, ReadOnlySpan<uint> payload)
+    private bool IsRunPacket(uint header, ReadOnlySpan<uint> payload)
     {
         switch (PacketHeader.Opcode(header))
         {
+            case PacketOpcode.AcquireMemory:
+            case PacketOpcode.Nop when PacketHeader.CustomCode(header) == PacketCustomCode.AcquireMemory:
+                return RunsNativeCommands && !_indirectArguments.HasReads;
             case PacketOpcode.EventWrite:
                 return !payload.IsEmpty && IsRunEvent(payload[0]);
             case PacketOpcode.SetShaderRegister:
@@ -702,13 +724,7 @@ public sealed partial class GpuCommandInterpreter
                 return DeferredIndirectDispatch;
             case PacketOpcode.Nop:
                 var custom = PacketHeader.CustomCode(header);
-                if (custom is PacketCustomCode.ShaderRegisterTable or PacketCustomCode.PushMarker or PacketCustomCode.PopMarker)
-                {
-                    return true;
-                }
-
-                return custom == PacketCustomCode.Zero &&
-                    (payload.IsEmpty || (payload[0] & 0xFFFF_0000u) != MarkerMagic || !MarkerHasSideEffect(payload[0] & 0xFFFu));
+                return custom == PacketCustomCode.ShaderRegisterTable || IsInertNop(custom, PacketHeader.Length(header), payload);
             default:
                 return false;
         }
@@ -929,7 +945,7 @@ public sealed partial class GpuCommandInterpreter
 
     // bufferEnd, when nonzero, ends the command buffer the read starts into: the host may bring the rest of it in with this
     // read (ICommandStreamHost.TryReadCommandSpan).
-    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0)
+    private bool TryReadCommand(ulong address, Span<byte> destination, ulong bufferEnd = 0, bool lookAhead = false)
     {
         if (!_submittedCommands.IsEmpty && address >= _submittedCommandAddress)
         {
@@ -941,6 +957,8 @@ public sealed partial class GpuCommandInterpreter
             }
         }
 
+        // Only the packet being executed should wait for a queued writer.
+        if (lookAhead && _host.HasGpuWrittenCommandData(address, (ulong)destination.Length)) return false;
         var span = CommandSpan(address, bufferEnd);
         return span > (ulong)destination.Length
             ? _host.TryReadCommandSpan(address, destination, span, operand: false)
@@ -1081,6 +1099,12 @@ public sealed partial class GpuCommandInterpreter
     internal void WriteBytes(ulong address, ReadOnlySpan<byte> source, [CallerMemberName] string caller = "")
     {
         _host.IndirectArgumentWrites?.Invalidate(address, (ulong)source.Length);
+        var isLabel = source.Length is sizeof(uint) or sizeof(ulong);
+        var label = !isLabel ? 0 : source.Length == sizeof(uint)
+            ? BinaryPrimitives.ReadUInt32LittleEndian(source)
+            : BinaryPrimitives.ReadUInt64LittleEndian(source);
+        if (isLabel) Queues?.NoteStreamStore(address, label, source.Length == sizeof(ulong));
+        else Queues?.ForgetStreamStores(address, (ulong)source.Length);
         if (_host.TryDeferOrderedWrite(QueueId, address, source))
         {
             _lastWriteLength = 0;
@@ -1091,12 +1115,10 @@ public sealed partial class GpuCommandInterpreter
             throw _host.Fatal($"The command stream cannot write guest memory: address=0x{address:X16} size={source.Length}.");
         }
         _lastWriteLength = 0;
-        if (source.Length is sizeof(uint) or sizeof(ulong))
+        if (isLabel)
         {
             _lastWriteAddress = address;
-            _lastWriteValue = source.Length == sizeof(uint)
-                ? BinaryPrimitives.ReadUInt32LittleEndian(source)
-                : BinaryPrimitives.ReadUInt64LittleEndian(source);
+            _lastWriteValue = label;
             _lastWriteLength = source.Length;
             _lastWritePacket = _packetSerial;
             _lastWriteIsImmediate = null;

@@ -31,10 +31,12 @@ internal sealed class CacheWorker : IDisposable
     {
         Relay = new GpuWorkerRelay(Wake);
         Device = new LoggingTickDevice(vulkan.NewTickDevice());
-        Scheduler = new SubmissionScheduler(Device, hooks?.Rendering ?? new RecordingRenderingState(), hooks?.PrepareSubmit, hooks?.Submitted);
+        Scheduler = new SubmissionScheduler(Device, hooks?.Rendering ?? new RecordingRenderingState(), hooks?.PrepareSubmit ?? (_ => PrepareSubmit?.Invoke()), hooks?.Submitted);
         _thread = new Thread(Run) { IsBackground = true };
         _thread.Start();
     }
+
+    public Action? PrepareSubmit { get; set; }
 
     public GpuWorkerRelay Relay { get; }
 
@@ -152,7 +154,8 @@ internal sealed class CacheHarness : IDisposable
         SchedulerHooks? hooks = null,
         bool startScheduler = true,
         IHostViewMemory? viewHost = null,
-        PhysicalVirtualMemory? memory = null)
+        PhysicalVirtualMemory? memory = null,
+        ICpuMemory? guest = null)
     {
         _vulkan = vulkan;
         _views = viewHost ?? HostViewMemory.Create();
@@ -167,7 +170,8 @@ internal sealed class CacheHarness : IDisposable
         }
 
         var space = backing?.Invoke(Memory) ?? Memory;
-        Cache = new GuestBufferCache(vulkan.DeviceInfo, Worker.Scheduler, Worker.Relay, Gpu.Pages, Memory, space);
+        Cache = new GuestBufferCache(vulkan.DeviceInfo, Worker.Scheduler, Worker.Relay, Gpu.Pages, guest ?? Memory, space);
+        Worker.PrepareSubmit = Cache.CopyStoredPages;
         Images = new GuestImageCache(vulkan.DeviceInfo, Worker.Scheduler, Gpu.Pages, Cache, space, readbackLinearImages);
         Cache.ImageCache = Images;
         Cache.AllocatesMappedBuffers = false;
@@ -194,10 +198,10 @@ internal sealed class CacheHarness : IDisposable
     public SubmissionScheduler Scheduler => Worker.Scheduler;
 
     // A backed view inside the guest window, registered with the manager under the given protection.
-    public ulong MapBacked(ulong size, GuestPageProtection protection)
+    public ulong MapBacked(ulong size, GuestPageProtection protection, ulong from = GuestBase)
     {
         var hole = HostViewTestSupport.AlignUp(size, _views.Granularity);
-        Assert.True(Memory.TryHoldRangeAtOrAbove(GuestBase, hole, _views.Granularity, out var address));
+        Assert.True(Memory.TryHoldRangeAtOrAbove(from, hole, _views.Granularity, out var address));
         Assert.True(Memory.TryMapBacked(address, size, _nextBackingOffset, protection, out _));
         _nextBackingOffset += hole;
         Gpu.Register(address, size, protection);
@@ -205,15 +209,15 @@ internal sealed class CacheHarness : IDisposable
         return address;
     }
 
-    // Backed mappings that touch each other, each its own guest mapping.
-    public ulong MapBackedNeighbours(ulong size, int count)
+    // Backed mappings that touch each other, each its own guest mapping. gap: between their parts of the backing.
+    public ulong MapBackedNeighbours(ulong size, int count, ulong gap = 0)
     {
         size = HostViewTestSupport.AlignUp(size, _views.Granularity);
         Assert.True(Memory.TryHoldRangeAtOrAbove(GuestBase, size * (ulong)count, _views.Granularity, out var first));
         for (var index = 0UL; index < (ulong)count; index++)
         {
             Assert.True(Memory.TryMapBacked(first + index * size, size, _nextBackingOffset, GuestPageProtection.Read | GuestPageProtection.Write, out _));
-            _nextBackingOffset += size;
+            _nextBackingOffset += size + gap;
             Gpu.Register(first + index * size, size, GuestPageProtection.Read | GuestPageProtection.Write);
         }
 
@@ -281,6 +285,20 @@ internal sealed class CacheHarness : IDisposable
 
     public void Write(ulong address, byte[] bytes) => Assert.True(Memory.TryWriteBacking(address, bytes));
 
+    // For the worker: a store that the cache does not know of, as a shader makes it through a device address. GpuBuffer.Fill tells the cache of its write.
+    public unsafe void StoreUnnoticed(GpuBuffer buffer, ulong offset, uint value)
+    {
+        var (vk, command) = (_vulkan.DeviceInfo.Vk, new CommandBuffer(Scheduler.Current.Handle));
+        var barrier = new MemoryBarrier
+        {
+            SType = StructureType.MemoryBarrier, SrcAccessMask = AccessFlags.MemoryWriteBit, DstAccessMask = AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit,
+        };
+        vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        vk.CmdFillBuffer(command, buffer.Handle, offset, sizeof(uint), value);
+        vk.CmdPipelineBarrier(command, PipelineStageFlags.AllCommandsBit, PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
+        Cache.NoteDeviceAddressWriter();
+    }
+
     // Copies a device range into a fresh download buffer and waits for it.
     public byte[] ReadBack(GpuBuffer buffer, ulong offset, ulong size) => Worker.Run(() =>
     {
@@ -309,6 +327,8 @@ internal sealed class CacheHarness : IDisposable
         {
             Images.Shutdown();
             Cache.Shutdown();
+            Cache.AsyncReadback?.Dispose();
+            Cache.AsyncReadback = null;
         }
         catch (Exception)
         {

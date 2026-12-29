@@ -12,8 +12,15 @@ public sealed class AvlSpanSetTests
     public void ReadersSeeThePublishedTreeUntilTheWholeEditIsPublished()
     {
         var set = new AvlSpanSet();
+        set.Add(40, 4);
+        set.Add(80, 4);
         set.Add(100, 24);
         set.PublishChanges();
+        var start = GC.GetAllocatedBytesForCurrentThread();
+        set.Add(124, 4);
+        set.Remove(124, 4);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - start, 0, 256);
+        Assert.False(set.PublishedOverlaps(124, 4));
         set.Remove(102, 16);
         for (ulong address = 200; address < 600; address += 10) set.Add(address, 4);
         Assert.True(set.PublishedOverlaps(104, 1));
@@ -25,6 +32,32 @@ public sealed class AvlSpanSetTests
         Assert.True(set.PublishedOverlaps(220, 1));
         set.PublishChanges();
         Assert.False(set.PublishedOverlaps(220, 1));
+    }
+
+    [Fact]
+    public void AReadBesideAChangeSeesTheRangesOfBeforeOrAfter()
+    {
+        var set = new AvlSpanSet();
+        set.Add(0x1000, 0x10_0000);
+        var stop = false;
+        var missed = 0;
+        var reader = new Thread(() =>
+        {
+            while (!Volatile.Read(ref stop))
+                if (!set.Contains(0x1000, 0x1000) || !set.Overlaps(0x9_0000, 0x1000)) missed++;
+        });
+        reader.Start();
+        for (var change = 0; change < 200_000; change++)
+        {
+            set.Remove(0x5_0000, 0x1000);
+            set.PublishChanges();
+            set.Add(0x5_0000, 0x1000);
+            set.PublishChanges();
+        }
+
+        Volatile.Write(ref stop, true);
+        reader.Join();
+        Assert.Equal(0, missed);
     }
 
     [Fact]

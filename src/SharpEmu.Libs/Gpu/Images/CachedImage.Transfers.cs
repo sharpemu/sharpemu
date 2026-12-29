@@ -141,7 +141,7 @@ public sealed unsafe partial class CachedImage
                     var repeatedWrite = (state.Access & WriteAccess) != 0;
                     if (state.Layout != ReadyLayout || state.Access != access || repeatedWrite)
                     {
-                        if (state.ReadsAfterRead(access))
+                        if (state.ReadsAfterRead(access) || state.CoversRead(access, stage))
                         {
                             CountReadAfterRead(in state, access);
                             states[index] = state with { Stage = state.Stage | stage, Access = state.Access | access };
@@ -154,6 +154,11 @@ public sealed unsafe partial class CachedImage
                         ImageAccessState.Barriers.Increment();
                         sourceStages |= state.Stage;
                         states[index] = new ImageAccessState(stage, access, ReadyLayout, guest);
+                    }
+                    else if (state.Stage != stage)
+                    {
+                        states[index] = state with { Stage = state.Stage | stage };
+                        keptStages |= state.Stage;
                     }
                 }
             }
@@ -176,10 +181,11 @@ public sealed unsafe partial class CachedImage
             var repeatedWrite = (state.Access & WriteAccess) != 0;
             if (state.Layout == ReadyLayout && state.Access == access && !repeatedWrite)
             {
+                if (state.Stage != stage) Backing.State = state with { Stage = state.Stage | stage };
                 return (NoBarriers, sourceStages);
             }
 
-            if (state.ReadsAfterRead(access))
+            if (state.ReadsAfterRead(access) || state.CoversRead(access, stage))
             {
                 CountReadAfterRead(in state, access);
                 Backing.State = state with { Stage = state.Stage | stage, Access = state.Access | access };
@@ -229,7 +235,11 @@ public sealed unsafe partial class CachedImage
             return;
         }
 
-        HeapChanged?.Invoke(this);
+        // The bindless heap reads in these states itself, so an upload that ends in one is no change for it.
+        if (access is not (AccessFlags.ShaderReadBit or ReadyAccess))
+        {
+            HeapChanged?.Invoke(this);
+        }
 
         // Attachment accesses inside one rendering scope are already ordered by rasterization
         // order, so a barrier that only repeats an attachment write in the same layout matters

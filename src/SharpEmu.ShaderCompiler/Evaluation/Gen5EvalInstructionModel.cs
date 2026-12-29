@@ -97,7 +97,7 @@ public enum Gen5EvalOperandKind : byte
     ExecZero,
 }
 
-public readonly record struct Gen5EvalOperand(Gen5EvalOperandKind Kind, uint Register, uint Bits, uint FloatBits, ulong Bits64)
+public readonly record struct Gen5EvalOperand(Gen5EvalOperandKind Kind, uint Register, uint Bits, ulong Bits64)
 {
     public static Gen5EvalOperand None => default;
 }

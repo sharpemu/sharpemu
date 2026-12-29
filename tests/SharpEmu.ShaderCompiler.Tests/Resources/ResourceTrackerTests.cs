@@ -284,6 +284,54 @@ public sealed class ResourceTrackerTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(Request(program, userDataCount: 8), out _, out var error), error);
     }
 
+    // The immediate and the scalar offset name a word together. Its two low bits do not count: those of the sum in a buffer, those of each part at an address.
+    // One from user data (null) is left out.
+    [Theory]
+    [InlineData(16, 0u, 0, 16u, true)]
+    [InlineData(0, 0u, 0, 16u, false)]
+    [InlineData(0, 16u, 0, 0u, false)]
+    [InlineData(16, 0u, 16, 1u, true)]
+    [InlineData(16, 0u, 15, 1u, true)]
+    [InlineData(16, 0u, 15, 1u, false, true)]
+    [InlineData(16, 0u, 19, 3u, true, true)]
+    [InlineData(0, 16u, 0, 16u, true)]
+    [InlineData(0, null, 0, 0u, true)]
+    [InlineData(16, 0u, 16, null, true, true)]
+    public void AStoreIsFoundByTheWholeOffsetOfALaterLoad(int immediate, uint? storeOffset, int loadImmediate, uint? loadOffset, bool storedWord, bool address = false)
+    {
+        var program = Program(
+            BufferStore(0, 0, immediate) with { Sources = [Gen5Operand.Vector(0), Gen5Operand.Scalar(0), storeOffset is { } known ? Operand(known) : Gen5Operand.Scalar(4), Gen5Operand.Vector(4)] },
+            loadOffset is { } value ? MoveScalar(8, 20, value) : MoveScalarRegister(8, 20, 4), MoveScalar(16, 9, 0), MoveScalar(24, 10, 64), MoveScalar(32, 11, 0x16204),
+            address ? ScalarLoad(40, 0, 8, 1, loadImmediate, 20) : ScalarBufferLoad(40, 0, 8, 1, loadImmediate, 20),
+            BufferStore(48, 8),
+            EndProgram(56));
+
+        Assert.Equal(storedWord, Extract(program).Memory.Find(48)!.DeviceDescriptor);
+    }
+
+    [Fact]
+    public void AStoreAtAnOffsetFromUserDataLeavesAnImageDescriptorBehindIt()
+    {
+        var plan = Extract(Program(
+            BufferStore(0, 0) with { Sources = [Gen5Operand.Vector(0), Gen5Operand.Scalar(0), Gen5Operand.Scalar(4), Gen5Operand.Vector(4)] },
+            ScalarBufferLoad(8, 0, 8, 8, 64), Image(16, "ImageLoad", 8), EndProgram(24)));
+
+        Assert.DoesNotContain(plan.DescriptorSources[(int)Assert.Single(plan.Info.Images).Source].Dwords, word => word.IsConstant);
+    }
+
+    [Fact]
+    public void AConstantStrideDoesNotHideAStoreToTheDescriptor()
+    {
+        var program = Program(
+            MoveScalar(0, 1, 0), MoveScalarRegister(4, 4, 0), MoveScalar(8, 5, 0x40000),
+            BufferStore(16, 4, 16),
+            ScalarLoad(24, 0, 8, immediateOffset: 16),
+            BufferStore(32, 8),
+            EndProgram(40));
+
+        Assert.True(Extract(program).Memory.Find(32)!.DeviceDescriptor);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -1402,5 +1450,17 @@ public sealed class ResourceTrackerTests
 
         Assert.NotNull(layout.Find(DescriptorBindingKind.GlobalDataShare));
         Assert.Null(BindingLayout.Allocate(plan.Info, [], BindingLayout.UsesGlobalDataShare(Program(DataShareWrite(0, gds: false), EndProgram(8))), false, false).Find(DescriptorBindingKind.GlobalDataShare));
+    }
+
+    [Fact]
+    public void PointerChainsShareValidationOfEarlierLoads()
+    {
+        const int count = 64;
+        var program = Program([.. Enumerable.Range(0, count).Select(i => ScalarLoad((uint)i * 8, 0, 0, 2, i * 8)), EndProgram(count * 8)]);
+        var graph = ScalarValueGraph.Build(program, 0, 2);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var reads = ResourceTableReadPlanner.Plan(graph, ShaderStage.Compute, Hash);
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, count * 4096);
+        Assert.Equal(count * 2, reads.Reads.Count);
     }
 }

@@ -13,12 +13,23 @@ public sealed class DeviceRecordCountPlan
     private readonly Dictionary<int, ScalarValue> _handles;
     private readonly HashSet<ScalarValue> _skipCounts;
     private readonly HashSet<uint> _pcs;
+    private readonly UInt128 _countInputs;
     private readonly object _gate = new();
     private sealed class ProofEntry(uint[] userData, DispatchBufferFootprint.Dispatch dispatch)
     {
         public uint[] UserData { get; } = userData;
         public DispatchBufferFootprint.Dispatch Dispatch { get; } = dispatch;
         public Dictionary<uint, DispatchBufferFootprint.Span>? Spans { get; set; }
+        public UInt128 Ignored;
+
+        public bool Matches(DispatchBufferFootprint.Dispatch shape, IReadOnlyList<uint> words)
+        {
+            if (Dispatch != shape || UserData.Length != words.Count) return false;
+            if (Ignored == 0 && words is uint[] array) return UserData.AsSpan().SequenceEqual(array);
+            for (var index = 0; index < UserData.Length; index++)
+                if (UserData[index] != words[index] && (Ignored & (UInt128.One << index)) == 0) return false;
+            return true;
+        }
     }
     private readonly ProofEntry?[] _proofs = new ProofEntry[32];
     private uint[] _inputWords = [];
@@ -35,12 +46,8 @@ public sealed class DeviceRecordCountPlan
             {
                 foreach (var entry in _proofs)
                 {
-                    if (entry?.Spans is not { } spans || entry.Dispatch != dispatch ||
-                        entry.UserData.Length != inputs.UserData.Count) continue;
-                    var matches = true;
-                    for (var index = 0; index < entry.UserData.Length; index++)
-                        if (entry.UserData[index] != inputs.UserData[index]) { matches = false; break; }
-                    if (matches) return Mapped(spans, inputs) ? _proofRevision : -_proofRevision;
+                    if (entry?.Spans is { } spans && entry.Matches(dispatch, inputs.UserData))
+                        return Mapped(spans, inputs) ? _proofRevision : -_proofRevision;
                 }
                 // Eviction by pending/refused shapes need not publish a new proof. A previously proved
                 // materialization must still stop serving until this exact input is proved and mapped again.
@@ -57,11 +64,12 @@ public sealed class DeviceRecordCountPlan
         return true;
     }
 
-    private DeviceRecordCountPlan(ScalarValueGraph graph, Dictionary<int, ScalarValue> handles)
+    private DeviceRecordCountPlan(ScalarValueGraph graph, Dictionary<int, ScalarValue> handles, UInt128 countInputs)
     {
         _handles = handles;
         _skipCounts = handles.Values.ToHashSet();
         _pcs = handles.Keys.Select(index => graph.Memory[index].Pc).ToHashSet();
+        _countInputs = countInputs;
     }
 
     public bool Contains(int memoryIndex) => _handles.ContainsKey(memoryIndex);
@@ -86,6 +94,7 @@ public sealed class DeviceRecordCountPlan
             graph.Program.Instructions.Any(instruction => instruction.Opcode is "SSetpcB64" or "SSwappcB64" or "SRfeB64"))
             return null;
         var handles = new Dictionary<int, ScalarValue>();
+        var countInputs = UInt128.Zero;
         for (var index = 0; index < graph.Accesses.Length; index++)
         {
             var memory = graph.Memory[index];
@@ -99,8 +108,11 @@ public sealed class DeviceRecordCountPlan
                 count.Operands.Length != 2 || !count.Operands[1].IsConstant ||
                 !count.Operands[0].Operands.All(value => MemoryFree(graph, value, []))) continue;
             handles.Add(index, handle);
+            foreach (var word in count.Operands[0].Operands)
+                if (word.Kind == ScalarValueKind.UserData && word.UserDataRegister - graph.UserDataBase < 106)
+                    countInputs |= UInt128.One << (int)(word.UserDataRegister - graph.UserDataBase);
         }
-        return handles.Count == 0 ? null : new(graph, handles);
+        return handles.Count == 0 ? null : new(graph, handles, countInputs);
     }
 
     private static bool MemoryFree(ScalarValueGraph graph, ScalarValue value, HashSet<ScalarValue> visiting)
@@ -127,16 +139,14 @@ public sealed class DeviceRecordCountPlan
                 if (_inputWords.Length != inputs.UserData.Count) _inputWords = new uint[inputs.UserData.Count];
                 for (var index = 0; index < inputs.UserData.Count; index++)
                     _inputWords[index] = inputs.UserData[index];
-                bool Matches(ProofEntry? entry) => entry is not null && entry.Dispatch == dispatch &&
-                    _inputWords.AsSpan().SequenceEqual(entry.UserData);
                 var cached = _proofs[0];
-                if (!Matches(cached))
+                if (cached?.Matches(dispatch, _inputWords) != true)
                 {
                     cached = null;
                     for (var index = 1; index < _proofs.Length; index++)
                     {
                         var entry = _proofs[index];
-                        if (!Matches(entry)) continue;
+                        if (entry?.Matches(dispatch, _inputWords) != true) continue;
                         cached = entry;
                         Array.Copy(_proofs, 0, _proofs, 1, index);
                         _proofs[0] = entry;
@@ -155,7 +165,7 @@ public sealed class DeviceRecordCountPlan
                     // The closure owns only immutable analysis inputs, never readers, mappings or GPU state.
                     var program = plan.Graph.Program;
                     var userDataBase = plan.Graph.UserDataBase;
-                    if (!QueueProof(() => PrepareProof(program, userDataBase, pending)))
+                    if (!QueueProof(() => PrepareProof(program.Held(), userDataBase, pending)))
                     {
                         _proofs[0] = null; // Queue pressure is temporary: retry on a later dispatch.
                         // The cached fallback must retry admission too, even when its count word stays unchanged.
@@ -209,11 +219,17 @@ public sealed class DeviceRecordCountPlan
 
     private void PrepareProof(Gen5ShaderProgram program, uint userDataBase, ProofEntry pending)
     {
-        var proved = DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase,
-            pending.Dispatch, _pcs, out var spans);
+        // A moving count pointer can also feed an index. Ignore it only if every value gives a proven bound.
+        var ignored = _countInputs;
+        if (!DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase, pending.Dispatch, _pcs, ignored, out var spans))
+        {
+            if (ignored == 0 || !DispatchBufferFootprint.TryEvaluate(program, pending.UserData, userDataBase, pending.Dispatch, _pcs, out spans)) return;
+            ignored = 0;
+        }
         lock (_gate)
         {
-            if (!proved || !_proofs.Contains(pending)) return;
+            if (!_proofs.Contains(pending)) return;
+            pending.Ignored = ignored;
             pending.Spans = spans;
             // Previously cached exact-count snapshots must discover the new proof on their next use.
             Interlocked.Increment(ref _proofRevision);

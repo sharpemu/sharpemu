@@ -4,6 +4,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 
 namespace SharpEmu.ShaderCompiler.Resources;
@@ -327,6 +328,11 @@ public static partial class ResourceMaterializer
             return Fail();
         }
 
+        return FinishOutput(plan, output);
+    }
+
+    internal static bool FinishOutput(ShaderResourcePlan plan, MaterializationProgram.Output output)
+    {
         var table = output.TableWords;
         foreach (var range in output.RangeValues)
         {
@@ -372,13 +378,19 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    private static bool SameAsOutput(ShaderResourcePlan plan, ResourceSnapshot snapshot, MaterializationProgram.Output output)
+    internal static bool SameAsOutput(ShaderResourcePlan plan, ResourceSnapshot snapshot, MaterializationProgram.Output output)
     {
         var info = plan.Info;
         if (snapshot.Buffers.Length != info.Buffers.Count || snapshot.Images.Length != info.Images.Count || snapshot.Samplers.Length < info.Samplers.Count ||
-            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues))
+            !snapshot.FlattenedResourceTable.AsSpan().SequenceEqual(output.TableWords) || !snapshot.DeviceAddressRanges.AsSpan().SequenceEqual(output.RangeValues) ||
+            snapshot.Heaps.Length != plan.HeapRecordSources.Count)
         {
             return Fail();
+        }
+
+        for (var index = 0; index < snapshot.Heaps.Length; index++)
+        {
+            if (snapshot.Heaps[index] != HeapOf(plan, index, output.Source(plan.MaterializationSources.Count + index))) return Fail();
         }
 
         for (var index = 0; index < info.Buffers.Count; index++)
@@ -439,10 +451,9 @@ public static partial class ResourceMaterializer
         return true;
     }
 
-    // The fast path assembles no bindless heap descriptors and evaluates only the planned ranges, so a program that reads
-    // heap records, or whose ranges the planner extends, takes the full path.
+    // The fast path evaluates only the planned ranges, so a program whose ranges the planner extends takes the full path.
     public static bool CanMaterializeFast(ShaderResourcePlan plan) =>
-        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.HeapRecordSources.Count == 0 &&
+        plan.IndirectImages.Count == 0 && plan.BufferCandidateTables.Count == 0 &&
         !ExtendsPlannedRanges(plan) && plan.MaterializationProgram is not null;
 
     // DeviceAddressRangePlanner.Evaluate adds the ranges of the shader function buffers and of the device record counts
@@ -546,13 +557,7 @@ public static partial class ResourceMaterializer
             _programRuns.Increment();
             _fastMaterializations.Increment();
             _lastFastOutcome = MaterializationTally.Outcome.FastMiss;
-            var memo = FindMemo(plan, output, out var statisticsDiffer);
-            if (sampled)
-            {
-                MaterializationTally.Lap(MaterializationTally.FastPhase.Memo);
-            }
-
-            var materialized = MaterializeFromOutput(plan, inputs, output, memo, statisticsDiffer, ref snapshot, ref specialization, out failure);
+            var materialized = MaterializeFromOutput(plan, inputs, output, ref snapshot, ref specialization, out failure, sampled);
             if (sampled)
             {
                 MaterializationTally.Lap(MaterializationTally.FastPhase.Assemble);
@@ -585,31 +590,23 @@ public static partial class ResourceMaterializer
         var imageCount = info.Images.Count;
         var samplerCount = info.Samplers.Count;
         var recordPixelMipStatistics = RecordsPixelMipStatistics(plan);
-        var hash = OutputKeyHash(output, bufferCount, imageCount, samplerCount);
-        if (memos is not null)
+        // With a single specialization the word comparison alone decides the match.
+        ulong? hash = Volatile.Read(ref plan.NextSpecializationMemo) == 1 ? null : OutputKeyHash(output, bufferCount, imageCount, samplerCount);
+        foreach (var candidate in memos)
         {
-            foreach (var candidate in memos)
+            if (candidate is not SpecializationMemo entry || entry.RecordsPixelMipStatistics != recordPixelMipStatistics ||
+                (hash.HasValue && entry.KeyHash != hash.Value)) continue;
+
+            if (MatchesOutput(entry, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
+                (!statisticsDiffer || entry.StatisticsKeepGroups() ||
+                    SameImageGroups(entry.Specialization.ImageDescriptorGroups, output, bufferCount, imageCount, entry.Specialization.Images, info.Images)))
             {
-                if (candidate is SpecializationMemo entry &&
-                    ServesOutput(entry, output, hash, bufferCount, imageCount, samplerCount, recordPixelMipStatistics, info.Images, out statisticsDiffer))
-                {
-                    return entry;
-                }
+                return entry;
             }
         }
 
         statisticsDiffer = false;
         return null;
-    }
-
-    private static bool ServesOutput(SpecializationMemo memo, MaterializationProgram.Output output, ulong hash, int bufferCount, int imageCount,
-        int samplerCount, bool recordPixelMipStatistics, IReadOnlyList<ImageResource> uses, out bool statisticsDiffer)
-    {
-        statisticsDiffer = false;
-        return memo.KeyHash == hash && memo.RecordsPixelMipStatistics == recordPixelMipStatistics &&
-            MatchesOutput(memo, output, bufferCount, imageCount, samplerCount, out statisticsDiffer) &&
-            (!statisticsDiffer || memo.StatisticsKeepGroups() ||
-                SameImageGroups(memo.Specialization.ImageDescriptorGroups, output, bufferCount, imageCount, memo.Specialization.Images, uses));
     }
 
     private const ulong KeyHashSeed = 0xCBF2_9CE4_8422_2325ul;
@@ -645,7 +642,7 @@ public static partial class ResourceMaterializer
             var words = output.Source(index);
             if (words.Length == 4)
             {
-                hash = MixKey(MixKey(hash, words[1] >> 16), words[3]);
+                hash = MixKey(MixKey(hash, BufferMemoKey(words)), words[3]);
             }
         }
 
@@ -715,10 +712,15 @@ public static partial class ResourceMaterializer
         return distinct == imageCount ? groups.Count == 0 : matches;
     }
 
-    private static bool MaterializeFromOutput(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output,
-        SpecializationMemo? memo, bool statisticsDiffer, ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization,
-        out ResourceMaterializationFailure failure)
+    internal static bool MaterializeFromOutput(ShaderResourcePlan plan, ResourceRuntimeInputs inputs, MaterializationProgram.Output output,
+        ref ResourceSnapshot snapshot, ref ResourceSpecialization specialization, out ResourceMaterializationFailure failure, bool sampled = false)
     {
+        var memo = FindMemo(plan, output, out var statisticsDiffer);
+        if (sampled)
+        {
+            MaterializationTally.Lap(MaterializationTally.FastPhase.Memo);
+        }
+
         var info = plan.Info;
         var bufferCount = info.Buffers.Count;
         var imageCount = info.Images.Count;
@@ -788,6 +790,7 @@ public static partial class ResourceMaterializer
                 FlattenedResourceTable = table,
                 UserData = userData,
                 DeviceAddressRanges = ranges,
+                Heaps = HeapsOf(plan, output),
                 MipStatistics = statistics,
                 Origin = OriginOf(plan, inputs),
             };
@@ -808,7 +811,10 @@ public static partial class ResourceMaterializer
             samplers[index] = output.Source(bufferCount + imageCount + index).ToArray();
         }
 
-        var materialized = new MaterializedSnapshot { Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData };
+        var materialized = new MaterializedSnapshot
+        {
+            Buffers = buffers, Images = images, Samplers = samplers, FlattenedTable = table, UserData = userData, Heaps = HeapsOf(plan, output),
+        };
         return SpecializeAndRemember(plan, inputs, materialized, ranges, memos, recordPixelMipStatistics, ref snapshot, ref specialization, out failure);
     }
 
@@ -955,6 +961,7 @@ public static partial class ResourceMaterializer
                 FlattenedResourceTable = materialized.FlattenedTable,
                 UserData = materialized.UserData,
                 DeviceAddressRanges = ranges,
+                Heaps = materialized.Heaps,
                 MipStatistics = statistics,
                 Origin = OriginOf(plan, inputs),
             };
@@ -1029,6 +1036,7 @@ public static partial class ResourceMaterializer
             FlattenedResourceTable = nextSnapshot.FlattenedTable,
             UserData = nextSnapshot.UserData,
             DeviceAddressRanges = ranges,
+            Heaps = nextSnapshot.Heaps,
             Origin = OriginOf(plan, inputs),
         };
         specialization = nextSpecialization;
@@ -1169,7 +1177,7 @@ public static partial class ResourceMaterializer
             if (!RuntimeValueEvaluator.EvaluateSources(plan, plan.MaterializationSources, inputs, plan.CleanFlatSlots,
                 evaluateTable: true, out values, out table, out activeSources, additionalTableWords))
             {
-                SpecializationFailed(DiagnoseSnapshotEvaluationFailure(plan, inputs, activeSources));
+                SpecializationFailed($"hash=0x{plan.Hash:X16} stage={plan.Stage} {DiagnoseSnapshotEvaluationFailure(plan, inputs, activeSources)}");
                 return Fail();
             }
         }
@@ -1363,13 +1371,7 @@ public static partial class ResourceMaterializer
         {
             var offset = unchecked(table.MinOffset + (uint)index * table.CandidateSpacing);
             var words = new uint[4];
-            for (uint dword = 0; dword < 4; dword++)
-            {
-                if (!ReadScalarBufferWord(srt.Dwords, offset, dword * sizeof(uint), inputs, out words[dword]))
-                {
-                    return Fail();
-                }
-            }
+            if (!ReadScalarBuffer(srt.Dwords, offset, inputs, words)) return Fail();
 
             // A descriptor whose reserved bits are set is unbound and reads as zero.
             if ((words[3] >> 30) != 0)
@@ -1491,13 +1493,13 @@ public static partial class ResourceMaterializer
             {
                 var baseAddress = ((high << 32) | (uint)low) & AddressMask;
                 var relative = (long)(int)memory.Offset + (uint)dynamicOffset;
+                detail += $" base=0x{baseAddress:X16} dynamic=0x{dynamicOffset:X}";
                 if (relative >= 0 && baseAddress <= AddressMask - (ulong)relative)
                 {
                     var address = (baseAddress + (ulong)relative) & ~3ul;
                     var regular = inputs.ReadMemory is not null && inputs.ReadMemory(address, out _);
                     var clean = inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out _);
-                    detail += $" base=0x{baseAddress:X16} dynamic=0x{dynamicOffset:X} " +
-                        $"address=0x{address:X16} readable={regular} clean={clean}";
+                    detail += $" address=0x{address:X16} readable={regular} clean={clean}";
                 }
             }
 
@@ -1637,16 +1639,16 @@ public static partial class ResourceMaterializer
         var dimension = DescriptorDimension(descriptor, image);
         return dimension == image.Dimension ||
             image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray &&
-            dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
+            dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube;
     }
 
     private static bool CompatibleCandidates(ImageSpecialization image, ImageSpecialization exemplar, bool separateSampledDimensions)
     {
         // Each sampled candidate has its own binding and coordinate width.
         var compatibleDimensions = image.Dimension == exemplar.Dimension ||
-            separateSampledDimensions && !image.Cube && !exemplar.Cube &&
-            image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray &&
-            exemplar.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray;
+            separateSampledDimensions &&
+            image.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube &&
+            exemplar.Dimension is ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube;
         return image.NumericClass == exemplar.NumericClass && compatibleDimensions &&
             image.MipCount == exemplar.MipCount && image.ConversionFormat == exemplar.ConversionFormat &&
             image.ShaderSwizzle == exemplar.ShaderSwizzle && image.Cube == exemplar.Cube;
@@ -1684,15 +1686,27 @@ public static partial class ResourceMaterializer
                 return Fail();
             }
 
-            var view = plan.HeapRecordSources[index];
-            heaps[index] = BindlessHeapDescriptor.FromWords(view.Sampler, words[index].Dwords, view.Immediate, view.R128) with
-            {
-                Demand = HeapViewDemand(plan.Hash, index),
-                PointeeOffset = view.PointeeOffset,
-            };
+            heaps[index] = HeapOf(plan, index, words[index].Dwords);
         }
 
         return true;
+    }
+
+    internal static BindlessHeapDescriptor HeapOf(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words)
+    {
+        var view = plan.HeapRecordSources[index];
+        return BindlessHeapDescriptor.FromWords(view.Sampler, words, view.Immediate, view.R128) with
+        {
+            Demand = HeapViewDemand(plan.Hash, index),
+            PointeeOffset = view.PointeeOffset,
+        };
+    }
+
+    private static BindlessHeapDescriptor[] HeapsOf(ShaderResourcePlan plan, MaterializationProgram.Output output)
+    {
+        var heaps = plan.HeapRecordSources.Count == 0 ? [] : new BindlessHeapDescriptor[plan.HeapRecordSources.Count];
+        for (var index = 0; index < heaps.Length; index++) heaps[index] = HeapOf(plan, index, output.Source(plan.MaterializationSources.Count + index));
+        return heaps;
     }
 
     // The key of a program's heap view (BindlessHeapDescriptor.Demand): its program hash and view number, never 0.
@@ -1726,30 +1740,33 @@ public static partial class ResourceMaterializer
         return stride == 0 ? descriptor[2] : (ulong)stride * descriptor[2];
     }
 
-    private static bool ReadScalarBufferWord(ReadOnlySpan<uint> descriptor, uint dynamicOffset, uint immediateOffset, ResourceRuntimeInputs inputs, out uint word)
+    private static bool ReadScalarBuffer(ReadOnlySpan<uint> descriptor, ulong offset, ResourceRuntimeInputs inputs, Span<uint> words)
     {
-        word = 0;
-        var byteOffset = (ulong)dynamicOffset + immediateOffset;
-        var aligned = byteOffset & ~3ul;
+        offset &= ~3ul;
         var size = ScalarBufferSize(descriptor);
-        if (aligned > size || size - aligned < sizeof(uint))
+        var address = ((descriptor[0] | ((ulong)descriptor[1] << 32)) & AddressMask & ~3ul) + offset;
+        var bytes = (uint)words.Length * sizeof(uint);
+        if (words.Length > 1 && offset + bytes <= size && address + bytes - 1 <= AddressMask &&
+            BitConverter.IsLittleEndian && !SpeculativeReadActive && !inputs.ReadsClean && inputs.ReadCleanMemory is not null &&
+            inputs.ReadResidentMemory is { } resident && resident(address, MemoryMarshal.AsBytes(words), clean: true))
         {
             return true;
         }
 
-        var baseAddress = ((descriptor[0] | ((ulong)descriptor[1] << 32)) & AddressMask) & ~3ul;
-        if (aligned > AddressMask - baseAddress)
+        // A partial descriptor reads zero past its end. A refused range can still be read one word at a time.
+        for (var i = 0; i < words.Length; i++, offset += sizeof(uint), address += sizeof(uint))
         {
-            return Fail();
+            if (offset + sizeof(uint) > size)
+            {
+                words[i..].Clear();
+                break;
+            }
+            if (address > AddressMask) return Fail();
+            if (inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out words[i])) continue;
+            if (inputs.ReadMemory is null || !inputs.ReadMemory(address, out words[i])) return Fail();
         }
 
-        var address = baseAddress + aligned;
-        if (inputs.ReadCleanMemory is not null && inputs.ReadCleanMemory(address, out word))
-        {
-            return true;
-        }
-
-        return inputs.ReadMemory is not null && inputs.ReadMemory(address, out word);
+        return true;
     }
 
     // Enumerates every material key that can pass the table's bounds and reads the
@@ -1865,10 +1882,9 @@ public static partial class ResourceMaterializer
         var seen = new HashSet<uint> { 0 };
         foreach (var offset in offsets)
         {
-            if (!ReadScalarBufferWord(material.Dwords, (uint)offset, indirect.MaterialImmediate, inputs, out var key))
-            {
+            uint key = 0;
+            if (!ReadScalarBuffer(material.Dwords, offset + indirect.MaterialImmediate, inputs, new Span<uint>(ref key)))
                 return Fail();
-            }
 
             if (seen.Add(key))
             {
@@ -1882,14 +1898,7 @@ public static partial class ResourceMaterializer
         foreach (var key in keys)
         {
             var candidate = new uint[8];
-            var heapOffset = key << 5;
-            for (uint dword = 0; dword < 8; dword++)
-            {
-                if (!ReadScalarBufferWord(heap.Dwords, heapOffset, dword * sizeof(uint), inputs, out candidate[dword]))
-                {
-                    return Fail();
-                }
-            }
+            if (!ReadScalarBuffer(heap.Dwords, key << 5, inputs, candidate)) return Fail();
 
             candidate = NormalizeImage(plan, candidate, "indirect-heap");
             if (!UsableImageCandidate(candidate, image.R128) || (indirect.SharedSelector && !SamplesAs(candidate, image)))
@@ -2182,26 +2191,25 @@ public static partial class ResourceMaterializer
     private static bool SampledArrayRead(ImageResource image) =>
         image.ResourceClass != ImageResourceClass.Storage && image.Dimension == ImageDimension.Dim2DArray;
 
-    // A null texture reads zero through every component of its placeholder. Keep a volume sample's
-    // coordinate count and binding type when the descriptor is absent, including on an untaken branch.
-    // Queries can observe the shape, and a real 2D descriptor still needs its own view.
+    // A null volume reads zero and discards stores. A query can still observe the placeholder's shape.
     private static ImageDimension NullImageDimension(ShaderResourcePlan plan, uint index, ImageResource image)
     {
         if (SampledArrayRead(image)) return ImageDimension.Dim2DArray;
-        if (image.Dimension != ImageDimension.Dim3D || image.ResourceClass != ImageResourceClass.Sampled ||
+        if (image.Dimension != ImageDimension.Dim3D || image.ResourceClass is not (ImageResourceClass.Sampled or ImageResourceClass.Storage) ||
             image.DepthCompare || image.Cube || plan.DescriptorSources[(int)image.Source].IndirectImage is not null)
             return ImageDimension.Dim2D;
 
-        var sampled = false;
+        var operation = image.ResourceClass == ImageResourceClass.Storage ? "ImageStore" : "ImageSample";
+        var accessed = false;
         for (var i = 0; i < plan.Memory.Count; i++)
         {
             var access = plan.Memory[i];
             if (access.Kind != MemoryResourceKind.Image || access.Resource != index) continue;
-            if (access.ImageDimension != ImageDimension.Dim3D || !access.Opcode.StartsWith("ImageSample", StringComparison.Ordinal))
+            if (access.ImageDimension != ImageDimension.Dim3D || !access.Opcode.StartsWith(operation, StringComparison.Ordinal))
                 return ImageDimension.Dim2D;
-            sampled = true;
+            accessed = true;
         }
-        return sampled ? ImageDimension.Dim3D : ImageDimension.Dim2D;
+        return accessed ? ImageDimension.Dim3D : ImageDimension.Dim2D;
     }
 
     private static ImageDimension DescriptorDimension(ReadOnlySpan<uint> descriptor, ImageResource image)
@@ -2213,7 +2221,9 @@ public static partial class ResourceMaterializer
             GuestImageFormat.ImageType1D => ImageDimension.Dim1D,
             GuestImageFormat.ImageType1DArray => isArray ? ImageDimension.Dim1DArray : ImageDimension.Dim1D,
             GuestImageFormat.ImageType3D => ImageDimension.Dim3D,
-            GuestImageFormat.ImageTypeCube => ImageDimension.Dim2DArray,
+            // A descriptor of fewer than six faces has no cube view.
+            GuestImageFormat.ImageTypeCube => (descriptor[4] & 0x1FFF) >= ((descriptor[4] >> 16) & 0x1FFF) + 5
+                ? CubeDimension(image) : ImageDimension.Dim2DArray,
             GuestImageFormat.ImageType2DArray => isArray ? ImageDimension.Dim2DArray : ImageDimension.Dim2D,
             GuestImageFormat.ImageType2DMsaaArray => isArray ? ImageDimension.Dim2DMsaaArray : ImageDimension.Dim2DMsaa,
             GuestImageFormat.ImageType2D => SampledArrayRead(image) ? ImageDimension.Dim2DArray : ImageDimension.Dim2D,
@@ -2221,6 +2231,10 @@ public static partial class ResourceMaterializer
             _ => ImageDimension.Unknown,
         };
     }
+
+    // Only a cube view filters across the edges of the faces, and it serves plain samples alone.
+    private static ImageDimension CubeDimension(ImageResource image) =>
+        image.ReadsLayers ? ImageDimension.Dim2DArray : ImageDimension.Cube;
 
     private static uint ImageConversionFormat(uint format) =>
         GuestImageFormat.Remap(format) != format ? format : GuestImageFormat.Invalid;
@@ -2351,7 +2365,7 @@ public static partial class ResourceMaterializer
             var format = (words[3] >> 12) & 0x7F;
             buffers.Add(info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], format)
                 ? new BufferSpecialization(format, words[3] & 0xFFF)
-                : RuntimeBufferFormat);
+                : RuntimeBufferFormat with { ReportsPages = ReportsPages(plan, index, words) });
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -2384,7 +2398,8 @@ public static partial class ResourceMaterializer
             image = image with { MipCount = mipCount };
             if (index < info.Images.Count && plan.DescriptorSources[(int)baseImage.Source].CallRecord is { } callRecord)
             {
-                // A call record's image is resolved for each record by the host: the instruction names its class.
+                // A call record's image is resolved for each record by the host: the instruction names its class. The record
+                // may hold a flat texture, so a cube instruction reads its layers.
                 images[index] = image with
                 {
                     NumericClass = ImageNumericClass.Float,
@@ -2400,7 +2415,7 @@ public static partial class ResourceMaterializer
                 images[index] = image with
                 {
                     NumericClass = ImageNumericClass.Float,
-                    Dimension = baseImage.Dimension,
+                    Dimension = heap.Cube ? CubeDimension(baseImage) : baseImage.Dimension,
                     Cube = heap.Cube,
                 };
                 continue;
@@ -2463,7 +2478,8 @@ public static partial class ResourceMaterializer
             {
                 MipStatistics = recordPixelMipStatistics && !storage && (descriptor[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0,
             };
-            var conversionFormat = byteAtomic || (storage && !baseImage.Atomic && GuestImageFormat.IsPacked16Unorm(format))
+            var conversionFormat = byteAtomic || (storage && !baseImage.Atomic &&
+                (GuestImageFormat.IsPacked16Unorm(format) || GuestImageFormat.SignedStoreWidth(format) != 0))
                 ? format
                 : ImageConversionFormat(format);
             // A storage image with no conversion format takes its select from shader data (RuntimeImageSwizzle), so the
@@ -2473,10 +2489,7 @@ public static partial class ResourceMaterializer
             var shaderSwizzle = runtimeSwizzle ? DescriptorConstants.IdentityImageSwizzle
                 : storage || conversionFormat != GuestImageFormat.Invalid ? descriptor[3] & 0xFFF : image.ShaderSwizzle;
             var numericClass = GuestImageFormat.SampledNumericClass(format);
-            // A signed-integer storage image the program only writes stores the low bits of each register, which are the
-            // same bits as unsigned: it is compiled and viewed as the unsigned format of its width (ImageRequestBuilders).
-            // A compute shader can write a 16_SINT image. A 64-bit atomic views its texel as one unsigned integer whatever
-            // the number type (below).
+            // Write-only signed images use an unsigned view. Narrow stores convert to the signed range first.
             var rawSintStorage = storage && numericClass == ImageNumericClass.Sint && baseImage.Written && !baseImage.Read && !baseImage.Atomic;
             if (storage)
             {
@@ -2527,7 +2540,7 @@ public static partial class ResourceMaterializer
                 NumericClass = numericClass,
                 EmulatedCompareFunction = baseImage.NativeCompareView >= 0 ||
                     (!storage && baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format) &&
-                     (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray)))
+                     (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube)))
                     ? RuntimeDepthCompare.SamplerFunction : -1,
                 RawFormat = baseImage.RawLoad ? format : 0,
             };
@@ -2797,11 +2810,10 @@ public static partial class ResourceMaterializer
         // A record written with a run-time format baked in translates the module the session now uses.
         for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
         {
-            var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
-            if (canonical.Buffers[index] == unformatted || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
+            if (canonical.Buffers[index] == RuntimeBufferFormat || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
                 continue;
             if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
-            canonical.Buffers[index] = unformatted;
+            canonical.Buffers[index] = RuntimeBufferFormat;
         }
         if (CanUseIndependentBindings(plan, canonical))
         {
@@ -2824,11 +2836,10 @@ public static partial class ResourceMaterializer
             return false;
         }
 
-        var unformatted = new BufferSpecialization(DescriptorConstants.InvalidFormat, DescriptorConstants.IdentityDestinationSelect);
         for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, specialization.Buffers.Count); index++)
         {
             if (plan.Info.Buffers[index] is { Formatted: true, Written: false, FormatSlot: < 0 } &&
-                specialization.Buffers[index] == unformatted)
+                specialization.Buffers[index] == RuntimeBufferFormat)
             {
                 return true;
             }
@@ -2877,7 +2888,14 @@ public static partial class ResourceMaterializer
         PredictNullBufferFormats && NullBufferDescriptor(words);
 
     private static uint BufferMemoKey(ReadOnlySpan<uint> words) =>
-        (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u);
+        (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u) | (IsLarge(words) ? 1u << 17 : 0u);
+
+    // A compute program can bind a whole heap and store to a few pages of it: these it reports.
+    private static bool ReportsPages(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words) =>
+        plan.Stage == ShaderStage.Compute && plan.Info.Buffers[index] is { Written: true, Formatted: false } && IsLarge(words);
+
+    private static bool IsLarge(ReadOnlySpan<uint> words) =>
+        (words[0] & 3) == 0 && (ulong)words[2] * Math.Max(1, words[1] >> 16 & 0x3FFF) >= 1 << 20;
 
     private static void PredictNullFormattedBuffers(ShaderResourceInfo info, uint[][] descriptors, List<BufferSpecialization> buffers)
     {
@@ -2977,6 +2995,8 @@ public static partial class ResourceMaterializer
         {
             info.Buffers[index].DescriptorFormat = specialization.Buffers[index].DescriptorFormat;
             info.Buffers[index].DescriptorSwizzle = specialization.Buffers[index].DescriptorSwizzle;
+            if (specialization.Buffers[index].ReportsPages)
+                info.Buffers[index].FormatSlot = info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
         }
 
         // Candidate buffers follow the plan's buffers, one native binding each.
@@ -3030,7 +3050,7 @@ public static partial class ResourceMaterializer
             image.IndirectSearchIterations = specialized.IndirectSearchIterations;
             image.Cube = specialized.Cube;
             image.EmulatedCompareFunction = specialized.EmulatedCompareFunction;
-            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray))
+            if (image.Dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube))
             {
                 image.ColorCompareView = -1;
                 image.NativeCompareView = -1;

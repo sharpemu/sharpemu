@@ -5,6 +5,10 @@ using System.Collections;
 using System.Reflection;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.VideoOut;
@@ -68,11 +72,68 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         Assert.Equal(1, harness.Read(label, 1)[0]);
     }
 
+    [Fact]
+    public async Task ACommandReadOfGpuWrittenMemoryDownloadsPastTheQueuedItems()
+    {
+        if (_vulkan is null) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x100, isWritten: true);
+            buffer.Fill(offset, 0x100, 0x5A5A1234);
+        });
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        translation.PendingWrites!.Mark(0, 1, 1, PendingWriteKind.Unplaced);
+        Assert.True(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
+        Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL, VulkanVideoPresenter.RenderReadSource.Memory)!);
+        translation.PendingWrites.Release(1);
+        Assert.False(presenter.RenderHost.MayHoldGpuWrites(address + 0x4000, 12));
+        translation.PendingWrites.Mark(0, 1, 2, PendingWriteKind.Unreported);
+        Assert.False((bool)presenter.InvokeMethod("TryDownloadOnCommandThread", address, 4UL, VulkanVideoPresenter.RenderReadSource.Memory)!);
+        // The items of the thread count from one again.
+        translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var thread = NewCommandThread(presenter);
+        presenter.SetField("_commandThread", thread);
+
+        await Task.Run(() => PresenterUnderTest.AsCommandProducer(thread, () =>
+        {
+            var word = address + 0x40;
+            var bytes = new byte[4];
+            Assert.True(host.TryReadGuestWaitOperand(word, bytes));
+            Assert.Equal(0x5A5A1234u, BitConverter.ToUInt32(bytes));
+
+            harness.Write(address + 0x4040, [1, 2, 3, 4]);
+            host.CopyBuffer(address + 0x8000, address + 0x4000, 0x1000, destinationIsGds: false, sourceIsGds: false);
+            Assert.True(host.TryReadGuestWaitOperand(address + 0x8040, bytes));
+            Assert.Equal([1, 2, 3, 4], bytes);
+
+            var shader = (IShaderPipelineHost)host;
+            host.FillBuffer(word, 128, 0, false);
+            translation.PendingWrites!.Mark(word, 128, 2);
+            Assert.True(host.Memory.TryWrite(word, [5, 6, 7, 8]));
+            Assert.True(host.Memory.TryWrite(word + 1, [9]));
+            Assert.False(shader.TryPeekResidentGuestBytes(word, new byte[8]));
+            Assert.True(shader.TryPeekResidentGuestBytes(word, bytes));
+            Assert.Equal([5, 9, 7, 8], bytes);
+            Assert.True(shader.TryReadGuestWord(word, out var value));
+            Assert.Equal(0x08070905u, value);
+            translation.PendingWrites.Mark(word + 2, 1, 5);
+            Assert.False(shader.TryPeekResidentGuestBytes(word, bytes));
+        })).WaitAsync(TimeSpan.FromSeconds(20));
+    }
+
+    private static object NewCommandThread(PresenterUnderTest presenter) =>
+        Activator.CreateInstance(CommandThreadType, [presenter.Instance, null, presenter.Harness.Memory, null, null])!;
+
     private static void LandStore(PresenterUnderTest presenter, ulong label)
     {
         var harness = presenter.Harness;
-        var thread = Activator.CreateInstance(CommandThreadType, PresenterUnderTest.InstanceMembers, null,
-            [presenter.Instance, null, harness.Memory, null, null], null)!;
+        var thread = NewCommandThread(presenter);
         PresenterUnderTest.AsCommandProducer(thread, () =>
             CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [label, new byte[] { 1, 0, 0, 0 }, false]));
         var stores = (IEnumerable)CommandThreadType.GetField("_pendingWrites", PresenterUnderTest.InstanceMembers)!.GetValue(thread)!;

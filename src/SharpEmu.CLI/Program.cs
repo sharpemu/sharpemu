@@ -48,7 +48,6 @@ internal static partial class Program
         // Guest memory keeps the machine's memory load above the GC's high-memory thresholds, where it runs a blocking
         // compacting generation-2 collection of most of a second every few seconds. The value is hexadecimal (99 percent).
         ("DOTNET_GCHighMemPercent", "63"),
-        ("DOTNET_GCLOHThreshold", "400000"),
     ];
     private const int ATTACH_PARENT_PROCESS = -1;
     private const int STD_INPUT_HANDLE = -10;
@@ -465,6 +464,7 @@ internal static partial class Program
                         VideoOutExports.NotifyHostInterrupt();
                     });
 
+                using var heapWatch = new Timer(static _ => GcFootprint.CollectGrownHeap(), null, 5_000, 5_000);
                 Console.Error.WriteLine($"[DEBUG] Running: {ebootPath}");
                 result = runtime.Run(ebootPath);
                 Console.Error.WriteLine($"[DEBUG] Result: {result}");

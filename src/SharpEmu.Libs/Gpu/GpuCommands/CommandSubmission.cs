@@ -162,6 +162,9 @@ public sealed class CommandSubmission
 
     internal ulong AdmissionOrdinal { get; set; }
 
+    // When the guest made it (GuestClock).
+    internal long MadeAt { get; set; }
+
     // Snapshots captured at submit time; the processor never reads them.
     public object? GeometrySnapshots { get; }
 
@@ -196,4 +199,15 @@ public sealed class CommandSubmission
 
     // Address of the packet the blocked slice stopped on; diagnostics only.
     public ulong BlockedPacketAddress { get; internal set; }
+}
+
+// One order of the steps by which the guest hands over its stores (a submission, a wait it meets, a rewind it makes valid) and of
+// the looks the emulator takes at guest memory: a look at a time not before a step finds every store in front of that step.
+internal static class GuestClock
+{
+    private static long _now;
+
+    public static long Now => Volatile.Read(ref _now);
+
+    public static long Step() => Interlocked.Increment(ref _now);
 }

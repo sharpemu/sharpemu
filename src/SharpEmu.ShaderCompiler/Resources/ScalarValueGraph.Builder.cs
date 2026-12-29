@@ -794,10 +794,11 @@ public sealed partial class ScalarValueGraph
                     state.Scc = NotZero(magnitude);
                     return;
                 }
+                case "SSextI32I8":
                 case "SSextI32I16":
                     state.WriteScalar(destinationRegister, _graph.Operation(
                         ScalarOperation.BitFieldSExtract, ScalarValueType.U32, left,
-                        _graph.Constant(0u), _graph.Constant(16u)));
+                        _graph.Constant(0u), _graph.Constant(opcode == "SSextI32I8" ? 8u : 16u)));
                     return;
                 case "SWqmB32":
                     state.WriteScalar(destinationRegister, Unary(ScalarOperation.QuadMask32, left));
@@ -1847,7 +1848,8 @@ public sealed partial class ScalarValueGraph
                         _graph.Handle(ScalarValueKind.BufferHandle, state.Read(buffer.ScalarResource), state.Read(buffer.ScalarResource + 1),
                             state.Read(buffer.ScalarResource + 2), state.Read(buffer.ScalarResource + 3)),
                         null,
-                        null),
+                        null,
+                        instruction.Sources.Count > 2 ? Read(instruction.Sources[2], state) : null),
                     Gen5ImageControl image => new MemoryAccessBinding(
                         _graph.Handle(ScalarValueKind.ImageHandle, Enumerable.Range(0, 8).Select(index => state.Read(image.ScalarResource + (uint)index)).ToArray()),
                         _graph.Memory[memoryIndex].NeedsSampler

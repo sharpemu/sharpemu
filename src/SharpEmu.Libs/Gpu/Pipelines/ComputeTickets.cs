@@ -234,7 +234,7 @@ public sealed class ComputeTickets : IDisposable
         Request(owner, address, compute, groupsX, groupsY, groupsZ, initiator, FindProgram(compute, initiator));
 
     internal KeptComputeProgram? FindProgram(ComputeStageRegisters compute, uint initiator, bool gpuThreadCounts = false) =>
-        _pipelines.FindWorkerRebind(compute, initiator, forDeferral: false, gpuThreadCounts);
+        _pipelines.FindWorkerRebind(compute, initiator, gpuThreadCounts);
 
     internal void Request(object owner, ulong address, ComputeStageRegisters compute, uint groupsX, uint groupsY, uint groupsZ, uint initiator,
         KeptComputeProgram? kept)
