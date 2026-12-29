@@ -431,6 +431,49 @@ public sealed class DeviceWordSwitchTests(HeadlessVulkanFixture fixture) : IClas
         Assert.Equal(first.Id, Dispatch(later).Id);
     }
 
+    // The earlier session never made the permutation for which the version cannot be translated. The dispatch that needs it gets the words its host reads,
+    // as in the session that switched.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALaterSessionGoesBackToHostWordsWhereTheVersionCannotBeTranslated(bool onPipelineWorker)
+    {
+        using (var list = Open())
+        {
+            var guest = Guest(Words, list);
+            WaitForGpu(guest, address => address == Data);
+            DispatchUntil(guest, _ => guest.Compiler.Requests.Count == 2 && _pipelines.Count != 0);
+        }
+
+        using var reloaded = Open();
+        var later = Guest(Words, reloaded);
+        var failures = 0;
+        var programs = new ShaderProgramCache(later.Context, later.Compiler, later.Host)
+        {
+            DeferLinking = true,
+            ComputeTranslationFailed = onPipelineWorker ? (_, _) => failures++ : null,
+        };
+        ShaderStageResources Dispatch(uint cursor)
+        {
+            Assert.True(programs.TryGetProgramForOperation(
+                later.Source(Code, ShaderStage.Compute, [unchecked((uint)Srt), (uint)(Srt >> 32)]), PipelineTestGuest.ComputeOptions(32),
+                strictShaders: false, ref cursor, out var program, out var stage, out var rejection), rejection);
+            Assert.NotEqual(0ul, stage.Program!.ComputeModule?.Value ?? program.Module);
+            return stage;
+        }
+
+        Dispatch(0);
+        Assert.True(ReadsItsWords(Assert.Single(later.Compiler.Requests)));
+        (later.Compiler.Rejection, later.Compiler.Rejects) = ("no", ReadsItsWords);
+        Dispatch(4);
+        Assert.False(ReadsItsWords(later.Compiler.Requests[^1]));
+        Dispatch(0);
+        var requests = later.Compiler.Requests.Count;
+        for (var dispatch = 0; dispatch < 5; dispatch++) (_, _) = (Dispatch(0), Dispatch(4));
+        Assert.Equal(requests, later.Compiler.Requests.Count);
+        Assert.Equal(0, failures);
+    }
+
     [Fact]
     public void AListWithoutASwitchLoadsAndKeepsItsProgramsOnHostWords()
     {

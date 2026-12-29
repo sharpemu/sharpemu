@@ -949,7 +949,7 @@ internal sealed partial class ShaderProgramCache
 
     private ShaderProgram CompleteProgram(ProgramSourceEntry entry, bool sourceWasCached, ProgramKey? key, ShaderSource source, StageCompileOptions options,
         ref uint pushDataCursor, out ShaderStageResources stage, bool deferLinking, bool canRefuse, out bool refused, ProgramSourceEntry? runtimeFallback = null,
-        CallDispatchPreparation? preparation = null, bool replanRetry = false)
+        CallDispatchPreparation? preparation = null, bool replanRetry = false, bool mayRestoreHostWords = true)
     {
         refused = false;
         if (entry.DeviceWords is { IsCompletedSuccessfully: true, Result: { } deviceWords })
@@ -965,6 +965,22 @@ internal sealed partial class ShaderProgramCache
             {
                 Console.Error.WriteLine($"[GPU][WARN] A shader keeps the words its host reads: hash=0x{source.Hash:X16} reason={exception.Message}");
                 entry.DeviceWords = Task.FromResult<ProgramSourceEntry?>(null);
+            }
+        }
+
+        // Planned so from its first use on (CreateEntry), it has no host version beside it that could serve instead.
+        if (entry.Plan.DeviceWords && !entry.ServedByHostWords && mayRestoreHostWords)
+        {
+            var cursor = pushDataCursor;
+            try
+            {
+                return CompleteProgram(entry, sourceWasCached, key, source, options, ref pushDataCursor, out stage, deferLinking, canRefuse, out refused,
+                    runtimeFallback, preparation, replanRetry, mayRestoreHostWords: false);
+            }
+            catch (ShaderProgramRejectedException exception) when (!_speculative)
+            {
+                if (!RestoreHostWords(source, options, entry, exception.Message)) throw;
+                pushDataCursor = cursor;
             }
         }
 
@@ -1465,6 +1481,28 @@ internal sealed partial class ShaderProgramCache
                     return null;
                 }
             });
+        }
+    }
+
+    // An earlier session switched this program to device words, and a version of it that this one needs cannot be made with them. It goes back to the words
+    // its host reads, for all its versions; the host can switch it again (MakeDeviceWords). False when it cannot be planned that way either.
+    private bool RestoreHostWords(ShaderSource source, StageCompileOptions options, ProgramSourceEntry entry, string reason)
+    {
+        lock (GateOf(source.Hash))
+        {
+            if (!entry.Plan.DeviceWords) return true;
+            try
+            {
+                entry.Plan = ExtractPlan(source, options, entry.Program, null, entry.Plan.PreferredHeapRecords, dumpPlanning: false);
+            }
+            catch (ResourcePlanException)
+            {
+                return false;
+            }
+
+            entry.ClearPermutations();
+            Console.Error.WriteLine($"[GPU][WARN] A shader goes back to the words its host reads: hash=0x{source.Hash:X16} reason={reason}");
+            return true;
         }
     }
 
@@ -2232,11 +2270,12 @@ internal sealed partial class ShaderProgramCache
             exclusiveOr |= instruction.Opcode.Contains("Xor", StringComparison.Ordinal);
         }
 
-        return new ProgramSourceEntry
+        ProgramSourceEntry entry = null!;
+        return entry = new ProgramSourceEntry
         {
             Plan = plan,
             ReplanWithHeapRecords = (replanSource, replanOptions) =>
-                ExtractPlan(replanSource, replanOptions, program, fetch, preferHeapRecords: true, dumpPlanning: false, deviceWords),
+                ExtractPlan(replanSource, replanOptions, program, fetch, preferHeapRecords: true, dumpPlanning: false, entry.Plan.DeviceWords),
             Program = program,
             Prepared = prepared,
             HasBitwiseExclusiveOr = exclusiveOr,
@@ -2609,7 +2648,9 @@ internal sealed partial class ShaderProgramCache
             ? prepared.TakeTranslationKey(specialization, layout.AllocationCursor, options.ComputeSystemRegisters)
             : null;
         var id = Interlocked.Increment(ref _nextProgramId);
+        // A program that started with device words has no host version beside it: a refused translation must show before its dispatch is recorded (RestoreHostWords).
         var background = pipelineTranslation && source.Stage == ShaderStage.Compute && options.TessellationHull is null &&
+            (entry.ServedByHostWords || !plan.DeviceWords) &&
             ComputeTranslationFailed is not null && !CompiledShaderDump.ShouldWrite(source.Address, source.Hash);
         uint? inputMask = null;
         var module = background ? 0 : CompileModule(source, plan, request, key, specialization, translationKey, id,
