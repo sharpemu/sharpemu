@@ -79,6 +79,8 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                     {
                         var expected = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(516));
                         Assert.Equal((expected, expected), (a.Result[10], b.Result[10]));
+                        var start = BinaryPrimitives.ReadUInt32LittleEndian(page.AsSpan(512));
+                        Assert.Equal((0u, start, 0u, start), (a.Result[14], a.Result[15], b.Result[14], b.Result[15]));
                     }
                     if (format == 71 && select == selects[0] && dataBase == GuestBase + 512) AssertHalfFloats(page, b.Result, records);
                     dispatches++;
@@ -228,7 +230,7 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
             Vop2(24, "VMulU32U24", 5, Operand(7), Gen5Operand.Vector(0)),
         };
         uint pc = 32;
-        // Every stored register starts known: D16 reads keep the other half, and v22/v23 are not read into.
+        // Every stored register starts known: D16 reads keep the other half.
         for (uint register = 8; register < 48; register++, pc += 8)
         {
             instructions.Add(MoveVector(pc, register, HiPreset));
@@ -266,6 +268,13 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         {
             instructions.Add(MoveVectorFromScalar(pc, 31 + register, 32 + register));
         }
+
+        // Two dwords from -4 on: none, then the first of the buffer.
+        instructions.Add(MoveScalar(pc, 50, 0xFFFF_FFFCu));
+        instructions.Add(ScalarBufferLoad(pc + 8, 20, 48, count: 2, dynamicOffsetRegister: 50));
+        instructions.Add(MoveVectorFromScalar(pc + 16, 22, 48));
+        instructions.Add(MoveVectorFromScalar(pc + 20, 23, 49));
+        pc += 24;
 
         instructions.Add(Vop2(pc, "VLshlrevB32", 6, Operand(8), Gen5Operand.Vector(0)));
         pc += 4;

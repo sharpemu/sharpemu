@@ -1707,8 +1707,8 @@ public static partial class Gen5SpirvTranslator
             {
                 var dwordOffset = index == 0 ? alignedOffset : IAdd(alignedOffset, UInt((uint)index * sizeof(uint)));
                 var fits = _module.AddInstruction(SpirvOp.ULessThan, _boolType, dwordOffset, limit);
-                // If a lane's first word misses the view, only words wrapping past 2^32 can be in range.
-                if (index == 0 && !scalar)
+                // If the first word misses the view, only words wrapping past 2^32 can be in range.
+                if (index == 0)
                     address = _module.AddInstruction(SpirvOp.Select, _ulongType, fits, address, ISub64(address, ULong(1ul << 32)));
                 inRange[index] = elementEnd == 0 ? fits
                     : LogicalAnd(_module.AddInstruction(SpirvOp.ULessThan, _boolType, UInt((uint)index * sizeof(uint)), elementEnd), fits);
