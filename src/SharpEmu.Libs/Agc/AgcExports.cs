@@ -509,8 +509,7 @@ public static partial class AgcExports
     private static readonly object[] _commandBufferLocks = Enumerable.Range(0, CommandBufferLockStripes).Select(static _ => new object()).ToArray();
 
     // Inline guest stores and native builders bypass the lock and writer table. A missing entry can mean a packet
-    // is already being written at the cursor. Only an ordinary HLE reservation can establish or transfer ownership.
-    // Skip diagnostic markers (null packet pointer) unless the caller is the last known writer.
+    // is already being written at the cursor. Only an ordinary HLE reservation can transfer ownership.
     // Writers are scoped to the guest memory, and guest thread handles survive migration between host threads.
     private static readonly ConditionalWeakTable<object, ConcurrentDictionary<ulong, CommandBufferWriter>> _commandBufferWriters = new();
 
@@ -526,6 +525,22 @@ public static partial class AgcExports
     private static int CommandBufferStripe(ulong commandBufferAddress) =>
         (int)((commandBufferAddress * 0x9E3779B97F4A7C15UL) >> 58);
 
+    private static bool CanWriteMarker(CpuContext ctx, ulong address, ConcurrentDictionary<ulong, CommandBufferWriter> writers)
+    {
+        if (writers.TryGetValue(address, out var writer))
+        {
+            return writer.Matches(ctx);
+        }
+
+        // A stack-local command list can start with a marker. Its sizing pass and recording pass
+        // must advance by the same number of dwords, even before the first ordinary reservation.
+        var (stackBase, stackSize) = ctx.GuestStack;
+        var rsp = ctx[CpuRegister.Rsp];
+        const ulong descriptorSize = CommandBufferReservedDwOffset + sizeof(uint);
+        return rsp >= stackBase && address >= rsp && stackSize >= descriptorSize &&
+            address - stackBase <= stackSize - descriptorSize;
+    }
+
     private static bool TryPrepareCommandDwords(CpuContext ctx, ulong commandBufferAddress, uint sizeDwords, bool advanceCursor,
         out ulong commandAddress, bool isMarker = false, bool callBufferFull = true)
     {
@@ -533,7 +548,7 @@ public static partial class AgcExports
         lock (gate)
         {
             var writers = _commandBufferWriters.GetValue(CanonicalMemory(ctx.Memory), static _ => new());
-            if (isMarker && (!writers.TryGetValue(commandBufferAddress, out var writer) || !writer.Matches(ctx)))
+            if (isMarker && !CanWriteMarker(ctx, commandBufferAddress, writers))
             {
                 commandAddress = 0;
                 return false;
@@ -629,7 +644,7 @@ public static partial class AgcExports
             }
 
             // The callback ran with the lock released: an ordinary export may have taken the buffer over meanwhile.
-            if (isMarker && (!writers.TryGetValue(commandBufferAddress, out var currentWriter) || !currentWriter.Matches(ctx)))
+            if (isMarker && !CanWriteMarker(ctx, commandBufferAddress, writers))
             {
                 return false;
             }

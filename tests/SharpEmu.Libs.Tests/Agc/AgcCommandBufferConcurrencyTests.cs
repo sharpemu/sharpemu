@@ -70,6 +70,50 @@ public sealed class AgcCommandBufferConcurrencyTests
     }
 
     [Fact]
+    public void StackLocalList_FirstMarkerHasSameSizeDuringMeasurementAndRecording()
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        var ctx = new CpuContext(memory, Generation.Gen5) { GuestStack = (BaseAddress, 0x1000) };
+        ctx[CpuRegister.Rsp] = BaseAddress + 0x80;
+        Assert.True(memory.TryWrite(MarkerStringAddress, Encoding.ASCII.GetBytes("Draw\0")));
+
+        ulong Record(ulong capacity)
+        {
+            WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+            WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + capacity);
+            ctx[CpuRegister.Rdi] = CommandBufferAddress;
+            ctx[CpuRegister.Rsi] = MarkerStringAddress;
+            AgcExports.DcbPushMarker(ctx);
+            Assert.Equal(PacketAddress, ctx[CpuRegister.Rax]);
+            ctx[CpuRegister.Rsi] = 0x16;
+            ctx[CpuRegister.Rdx] = 0;
+            AgcExports.DcbEventWrite(ctx);
+            Assert.Equal(PacketAddress + 12, ctx[CpuRegister.Rax]);
+            return ReadUInt64(memory, CommandBufferAddress + 0x10) - PacketAddress;
+        }
+
+        var measured = Record(0x400);
+        Assert.Equal(20ul, measured);
+        Assert.Equal(measured, Record(measured));
+    }
+
+    [Theory]
+    [InlineData(0x104, 0x1000)]
+    [InlineData(0x80, 0x130)]
+    public void UnknownWriter_MarkerRequiresEntireDescriptorOnActiveStack(int rspOffset, int stackSize)
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x10000);
+        var ctx = new CpuContext(memory, Generation.Gen5) { GuestStack = (BaseAddress, (ulong)stackSize) };
+        ctx[CpuRegister.Rsp] = BaseAddress + (ulong)rspOffset;
+        ctx[CpuRegister.Rdi] = CommandBufferAddress;
+        WriteUInt64(memory, CommandBufferAddress + 0x10, PacketAddress);
+        WriteUInt64(memory, CommandBufferAddress + 0x18, PacketAddress + 0x400);
+        AgcExports.DcbPopMarker(ctx);
+        Assert.Equal(0ul, ctx[CpuRegister.Rax]);
+        Assert.Equal(PacketAddress, ReadUInt64(memory, CommandBufferAddress + 0x10));
+    }
+
+    [Fact]
     public void PopMarker_CannotClaimBufferDuringUnpublishedWriteData()
     {
         var memory = new FakeCpuMemory(BaseAddress, 0x10000);
