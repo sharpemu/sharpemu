@@ -608,6 +608,10 @@ public sealed unsafe partial class CachedImage : IDisposable
     // Orders GPU writes between images; bumped whenever an acquire lets the GPU write this image.
     public long GpuWriteSequence { get; private set; }
 
+    // For a copy of the source's contents that is to be as old as they are.
+    internal void TakeWriteOrder(CachedImage source) =>
+        (GpuWriteSequence, ContentSequence, GpuWriteTick) = (source.GpuWriteSequence, source.ContentSequence, source.GpuWriteTick);
+
     private ImageReadbackOwnership? _readbackOwnership;
     internal ImageReadbackOwnership ReadbackOwnership =>
         _readbackOwnership ??= new(Description.Data, GpuWriteSequence);

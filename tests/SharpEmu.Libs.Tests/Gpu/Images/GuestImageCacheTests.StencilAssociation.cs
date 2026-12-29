@@ -1097,6 +1097,60 @@ public sealed partial class GuestImageCacheTests
         }
     }
 
+    // The older of two depths over one plane is replaced. The image that keeps its stencil is as old as that stencil was.
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    public void AStencilViewAfterTheOlderDepthIsReplaced_ReadsThePlaneWrittenLast(bool split, bool nativeProxy)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var smallAddress = address + 0xb000;
+        var plane = address + 0xd000;
+        var large = PlaneDepth(address + 0xa000, plane, new Extent3D(8, 1, 1));
+        var small = PlaneDepth(smallAddress, plane);
+        if (nativeProxy) _ = ReadPlane(harness, plane);
+        var smallId = harness.Acquire(ref small);
+        ClearStencilPlane(harness, smallId, 0x11);
+        var largeId = harness.Acquire(ref large);
+        ClearStencilPlane(harness, largeId, 0x22);
+
+        if (split)
+        {
+            var plain = AsDepthTarget(LinearRequest(smallAddress, 16, Format.D32Sfloat,
+                GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1), Format.D32Sfloat);
+            harness.Acquire(ref plain, exactFormat: true);
+        }
+        else
+        {
+            var storage = AsStorage(LinearRequest(smallAddress, 16, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 4, 1));
+            harness.Acquire(ref storage);
+        }
+
+        Assert.False(harness.Images.Contains(smallId));
+        ImageRequest View() => LinearRequest(plane, 4, Format.R8Uint, GuestPixelFormat.Bits8UInt,
+            GuestImageType.Color2D, new Extent3D(4, 1, 1), 1, 1, 1);
+        var serial = View();
+        var found = harness.Images.FindImage(ref serial, false);
+        Assert.Equal(largeId, harness.Image(found).DepthOwner);
+        var slice = View();
+        Assert.True(harness.Images.TryFindImageForSlice(ref slice, false, out var foundForSlice));
+        Assert.Equal(found, foundForSlice);
+        Assert.Equal(Filled(0x22), Aspect(harness, largeId));
+
+        // Guest memory gets the newer plane as well.
+        harness.Worker.Run(() => harness.Images.PublishImagesUnderFormattedWrite(plane, 8));
+        harness.Finish();
+        Assert.True(harness.ReadFault(plane));
+        Assert.Equal(Filled(0x22), harness.Read(plane, 4));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // The depth written last is replaced (its memory becomes a depth without stencil or a colour image) while a depth of
     // another size, drawn before it, still has a record of the plane: the replaced depth's plane is the newer one.
     [Theory]

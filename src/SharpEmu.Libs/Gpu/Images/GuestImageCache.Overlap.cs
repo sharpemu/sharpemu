@@ -793,7 +793,9 @@ public sealed partial class GuestImageCache
             retained.HoldsSplitStencil = true;
             depth.CopyStencilStorage(retained, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, range.Size), writeBack: false);
             WatchImage(retainedId);
-            TakeGpuOwnership(retained);
+            TakeGpuOwnership(retained, advanceOrder: false);
+            // Another depth may have written the memory since: the copy is as old as the plane.
+            retained.TakeWriteOrder(plane);
             break;
         }
     }

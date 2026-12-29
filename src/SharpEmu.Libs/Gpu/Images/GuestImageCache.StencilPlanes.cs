@@ -303,8 +303,8 @@ public sealed partial class GuestImageCache
 
     // An overlap resolution replaces or drops a depth image under the lock, where no buffer can be obtained to save its
     // planes. The aspect's unsaved bytes move into each proxy's own R8 image instead, which becomes an ordinary
-    // GPU-written image of the plane: it publishes to guest memory like any other, and the next depth that takes the
-    // plane restores it natively. The caller holds the lock and records on the render thread.
+    // GPU-written image of the plane, as old as the aspect's last write: it publishes to guest memory like any other, and the next
+    // depth that takes the plane restores it natively. The caller holds the lock and records on the render thread.
     private void KeepStencilPlanesInProxies(ResourceSlotIdentifier depthIdentifier)
     {
         if (_slots.TryGet(depthIdentifier) is not { } depth || depth.DepthOwner.IsValid || !depth.Description.HasStencil)
@@ -324,7 +324,7 @@ public sealed partial class GuestImageCache
 
             depth.CopyStencilStorage(proxy, _bufferCache.GetUtilityBuffer(GpuBufferUsage.DeviceLocal), writeBack: false);
             proxy.DetachDepth();
-            TakeGpuOwnership(proxy);
+            TakeGpuOwnership(proxy, advanceOrder: false);
             // Older GPU-written images over the plane must not publish over what the proxy now holds.
             MarkOlderOverlappingImagesOverwritten(release.Proxy, proxy);
         }
