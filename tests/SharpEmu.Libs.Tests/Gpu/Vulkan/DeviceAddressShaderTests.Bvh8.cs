@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Agc;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Tests.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -72,6 +75,56 @@ public sealed partial class DeviceAddressShaderTests
         Assert.Equal(walksBvh ? uint.MaxValue : 0u, run.ResultWord(0));
         Assert.Equal(1u << (int)((GuestBase / PageSize) & 31), run.FaultWord(GuestBase));
         run.Finish(output, nameof(MissingPage_ReadsAllOnesOnlyInAProgramThatWalksABvh));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DeviceWords_NullScalarPointerReadsAsOnHostInBvhProgram(bool compact)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var program = Program(
+            ScalarLoad(0, AddressLow, 12, 2),
+            ScalarLoad(8, 12, 16),
+            ScalarLoad(16, 12, 18, 2, immediateOffset: 4),
+            MoveVectorFromScalar(24, 1, 16), MoveVectorFromScalar(28, 2, 18), MoveVectorFromScalar(32, 3, 19),
+            BufferAccess(36, "BufferStoreDwordx3", ResultRegister, dwords: 3, vectorData: 1),
+            DecodeBvh8(false) with { Pc = 44 }, EndProgram(52));
+        var registers = new uint[64];
+        registers[AddressLow] = (uint)GuestBase;
+        registers[ResultRegister + 2] = ResultBytes;
+        bool Read(ulong address, out uint word)
+        {
+            word = 0;
+            return address == GuestBase || address == GuestBase + 4;
+        }
+
+        foreach (var deviceWords in new[] { false, true })
+        {
+            var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64, scalarDataOnDevice: true, deviceWords: deviceWords);
+            Assert.Equal(deviceWords ? 2 : 5, plan.TableReads.Count);
+            var evaluator = new RuntimeValueEvaluator(plan, new ResourceRuntimeInputs { UserData = registers, ReadMemory = Read });
+            var table = new uint[plan.TableReads.Count];
+            foreach (var read in plan.TableReads) Assert.True(evaluator.Evaluate(read.Value, out table[read.FlatOffset]));
+            plan.Info.UsesDeviceAddressFallback = compact;
+            var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
+            var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64), false, true, false);
+            var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            using var harness = new ImageTestHarness(vulkan);
+            using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+            var result = runner.CreateBuffer(Enumerable.Repeat((byte)0xCC, (int)ResultBytes).ToArray());
+            harness.Run(() => runner.Dispatch(registers, new Dictionary<DescriptorBindingKind, GpuBuffer[]>
+            {
+                [DescriptorBindingKind.Buffers] = [result],
+                [DescriptorBindingKind.DeviceAddressPageTable] = [runner.CreatePageTable(TableEntries, [])],
+                [DescriptorBindingKind.FaultBuffer] = [runner.CreateBuffer(2048)],
+            }, 1, flattenedTable: table));
+            harness.Finish();
+            Assert.Equal(new byte[12], runner.ReadBack(result, 0, 12));
+            harness.AssertNoValidationMessages();
+        }
     }
 
     private static Gen5ShaderInstruction DecodeBvh8(bool nsa)
