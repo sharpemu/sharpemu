@@ -111,6 +111,8 @@ internal class FakePipelineHost(ICpuMemory memory) : IShaderPipelineHost
         return true;
     }
 
+    public long GuestFlips { get; set; }
+
     // Told the address of every word in front of its read.
     public Action<ulong>? WordRead { get; set; }
 
@@ -252,6 +254,9 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
 
     public string? Rejection { get; set; }
 
+    // The requests Rejection is for, or null for all.
+    public Func<ShaderCompileRequest, bool>? Rejects { get; set; }
+
     public List<FakeCompiledShader> Shaders { get; } = new();
 
     public int Compilations { get; private set; }
@@ -264,7 +269,7 @@ internal sealed class FakeShaderCompiler(Func<ShaderCompileRequest, byte[]>? com
     public bool TryCompileProgram(ShaderCompileRequest request, out IGuestCompiledShader? shader, out string error)
     {
         Requests.Add(request);
-        if (Rejection is { } rejection)
+        if (Rejection is { } rejection && Rejects?.Invoke(request) != false)
         {
             shader = null;
             error = rejection;
@@ -457,9 +462,9 @@ internal sealed class PipelineTestGuest
         return new ShaderSource(registered, hash, userData, userDataBase, stage);
     }
 
-    public static StageCompileOptions ComputeOptions(uint threadsX = 64) => new()
+    public static StageCompileOptions ComputeOptions(uint threadsX = 64, uint localDataShareDwords = 0) => new()
     {
-        ComputeInfo = new ComputeInputInfo { ThreadsX = threadsX, ThreadsY = 1, ThreadsZ = 1, WaveSize = 32, GroupIdX = true, ThreadIdCount = 1 },
+        ComputeInfo = new ComputeInputInfo { ThreadsX = threadsX, ThreadsY = 1, ThreadsZ = 1, WaveSize = 32, LocalDataShareDwords = localDataShareDwords, GroupIdX = true, ThreadIdCount = 1 },
     };
 
     // The four words of a raw buffer descriptor with the given format and record count.

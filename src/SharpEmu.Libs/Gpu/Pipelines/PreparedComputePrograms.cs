@@ -83,7 +83,8 @@ internal sealed class PreparedComputePrograms(long retainedByteLimit)
             }
         }
 
-        prepared.Add(specialization, pushDataCursor, systemRegisters, translationKey);
+        // The session can switch the program to device words between two of its records, and a key names a module of its own plan.
+        if (prepared.Plan.DeviceWords == plan.DeviceWords) prepared.Add(specialization, pushDataCursor, systemRegisters, translationKey);
     }
 
     public PreparedComputeProgram? Take(ProgramKey key, uint userDataBase, bool preferHeapRecords)
