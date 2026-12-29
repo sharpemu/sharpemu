@@ -19,9 +19,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     internal const int PageBytes = 4096;
     internal const int MaxShadows = 32768;
 
-    // What a page adds to the copies of an upload at most (ComputeRuns).
-    internal const int MaxRuns = 16;
-
     private const ulong PageMask = PageBytes - 1;
     private const byte Set = byte.MaxValue;
 
@@ -584,7 +581,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     }
 
     // The runs of changed dwords, cut to the first and the last byte that differ: right beside them, and between two of them, the buffer may hold what a
-    // shader stored and nobody has reported. A page with more than MaxRuns of them joins those with the smallest gaps.
+    // shader stored and nobody has reported. So none are joined, however many a page has: they are regions of the upload's one copy command.
     internal static void ComputeRuns(ReadOnlySpan<byte> shadow, ReadOnlySpan<byte> current, List<(int Offset, int Length)> runs)
     {
         runs.Clear();
@@ -620,18 +617,6 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
 
         runs.Add((start, End() - start));
-        for (var gap = 2 * sizeof(uint); runs.Count > MaxRuns; gap *= 2)
-        {
-            var kept = 0;
-            for (var index = 1; index < runs.Count; index++)
-            {
-                var (offset, length) = runs[index];
-                if (offset - (runs[kept].Offset + runs[kept].Length) < gap) runs[kept] = (runs[kept].Offset, offset + length - runs[kept].Offset);
-                else runs[++kept] = (offset, length);
-            }
-
-            runs.RemoveRange(kept + 1, runs.Count - kept - 1);
-        }
 
         int End() => last + sizeof(uint) - BitOperations.LeadingZeroCount(lastChange) / 8;
     }

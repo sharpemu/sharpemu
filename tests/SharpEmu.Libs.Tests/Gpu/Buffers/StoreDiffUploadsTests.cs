@@ -40,14 +40,39 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(new (int Offset, int Length)[] { (0, 1), (0x105, 6), (0x112, 1), (4095, 1) }, Runs(new byte[4096], current));
     }
 
-    // Every eighth dword changes in the first half, and a few that lie farther apart do in the second.
-    [Fact]
-    public void APageWithManyRunsJoinsTheNearOnes()
+    // However many there are, a dword that did not change is in none of them.
+    [Theory]
+    [InlineData(8)]
+    [InlineData(32)]
+    [InlineData(80)]
+    public void APageWithManyRunsKeepsThemApart(int stride)
     {
         var current = new byte[4096];
-        for (var at = 0; at < 0x800; at += 32) current[at] = 1;
-        for (var at = 0x900; at < 0x1000; at += 0x100) current[at] = 1;
-        Assert.Equal([(0, 0x7E1), .. Enumerable.Range(9, 7).Select(static at => (at * 0x100, 1))], Runs(new byte[4096], current));
+        for (var at = 0; at < 4096; at += stride) current[at] = 1;
+        Assert.Equal(Enumerable.Range(0, (4095 + stride) / stride).Select(at => (at * stride, 1)), Runs(new byte[4096], current));
+    }
+
+    // The CPU changes one field of many records, and a shader has stored a flag into one of them that nobody has reported.
+    [Fact]
+    public void AnUploadOfManyChangesLeavesAnUnreportedStoreBetweenThem()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong page = TrackerLayout.PageBytes;
+        const ulong record = 80;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var records = address + 9 * page;
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, page));
+        harness.Worker.Run(() => harness.StoreUnnoticed(buffer, offset + records - address + 40, 0x12345678));
+        Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, records));
+        for (var index = 0UL; index < 17; index++) harness.Write(records + index * record, [(byte)(index + 1)]);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+        var expected = new byte[17 * record];
+        for (var index = 0; index < 17; index++) expected[index * (int)record] = (byte)(index + 1);
+        BitConverter.TryWriteBytes(expected.AsSpan(40), 0x12345678);
+        Assert.Equal(expected, harness.ReadBack(buffer, offset + records - address, 17 * record));
+        harness.Shutdown();
     }
 
     // What the CPU changes may end right beside a flag that a shader stored, or lie on both sides of it.
@@ -100,9 +125,8 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
         Assert.Equal(readBack ? 4 : 1, harness.Cache.ShadowPages);
 
-        // A shader stores into the buffer; the CPU changes another dword of the same page. The diff promises to send only
-        // the 8-byte unit [0x100, 0x108) that holds the CPU's change (other changed units under 64 bytes away would join
-        // it; there are none): the shader's dwords at 0xFC and 0x108, the units on either side, must survive.
+        // A shader stores into the buffer; the CPU changes another dword of the same page. The diff sends only that one: the
+        // shader's dwords at 0xFC and 0x108 on either side must survive.
         harness.Worker.Run(() =>
         {
             var staging = harness.Cache.GetUtilityBuffer(GpuBufferUsage.Upload);
