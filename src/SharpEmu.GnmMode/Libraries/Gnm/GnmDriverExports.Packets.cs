@@ -123,7 +123,28 @@ public static partial class GnmDriverExports
         return context.SetReturn(context.Memory.TryWrite(context[CpuRegister.Rdi], MemoryMarshal.AsBytes(commands)) ? 0 : -1);
     }
 
-    public static int DrawIndirect(CpuContext context)
+    public static int DispatchIndirectOnMec(CpuContext context)
+    {
+        var destination = context[CpuRegister.Rdi];
+        var arguments = context[CpuRegister.Rdx];
+        if (destination == 0 || (uint)context[CpuRegister.Rsi] != 8 || arguments == 0 || (arguments & 3) != 0)
+            return context.SetReturn(-1);
+
+        var flags = (uint)context[CpuRegister.Rcx];
+        Span<uint> commands =
+        [
+            PacketHeader.Make(4, PacketOpcode.DispatchIndirect) | 2 | (flags & 1),
+            (uint)arguments, (uint)(arguments >> 32), (flags & 0x18) | 1,
+            PacketHeader.Make(4, PacketOpcode.Nop), 0, 0, 0,
+        ];
+        return context.SetReturn(context.Memory.TryWrite(destination, MemoryMarshal.AsBytes(commands)) ? 0 : -1);
+    }
+
+    public static int DrawIndirect(CpuContext context) => WriteIndirectDraw(context, indexed: false);
+
+    public static int DrawIndexIndirect(CpuContext context) => WriteIndirectDraw(context, indexed: true);
+
+    private static int WriteIndirectDraw(CpuContext context, bool indexed)
     {
         var stage = (uint)context[CpuRegister.Rcx];
         var vertexOffset = (uint)context[CpuRegister.R8];
@@ -135,11 +156,11 @@ public static partial class GnmDriverExports
         var scalarBase = stage switch { 2 => 0x4Cu, 4 => 0xCCu, 6 => 0x14Cu, _ => 0u };
         Span<uint> commands = stackalloc uint[9];
         commands.Clear();
-        commands[0] = PacketHeader.Make(5, PacketOpcode.DrawIndirect) | (flags & 1);
+        commands[0] = PacketHeader.Make(5, indexed ? PacketOpcode.DrawIndexIndirect : PacketOpcode.DrawIndirect) | (flags & 1);
         commands[1] = (uint)context[CpuRegister.Rdx];
         commands[2] = vertexOffset == 0 ? 0 : scalarBase + vertexOffset;
         commands[3] = instanceOffset == 0 ? 0 : scalarBase + instanceOffset;
-        commands[4] = 2;
+        commands[4] = indexed ? 0u : 2u;
         commands[5] = PacketHeader.Make(4, PacketOpcode.Nop);
         return context.SetReturn(context.Memory.TryWrite(context[CpuRegister.Rdi], MemoryMarshal.AsBytes(commands)) ? 0 : -1);
     }

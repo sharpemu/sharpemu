@@ -9,6 +9,7 @@ using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
+using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.GnmMode.Shaders;
 using SharpEmu.GnmMode.Libraries.VideoOut;
 using SharpEmu.Libs.Gpu.Images;
@@ -116,12 +117,15 @@ internal static class GnmCommandPackets
         handlers[PacketOpcode.ReleaseMemory] = ReleaseMemory;
         handlers[PacketOpcode.EventWriteEndOfPipe] = EventWriteEndOfPipe;
         handlers[PacketOpcode.EventWriteEndOfShader] = EventWriteEndOfShader;
+        handlers[PacketOpcode.MemorySemaphore] = MemorySemaphore;
         handlers[PacketOpcode.SetContextRegister] = SetContextRegisters;
+        handlers[SetConfigRegisterOpcode] = SetConfigRegisters;
         handlers[PacketOpcode.SetShaderRegister] = SetShaderRegisters;
         handlers[PacketOpcode.IndirectBuffer] = IndirectBuffer;
         handlers[PacketOpcode.DispatchDirect] = DispatchDirect;
         handlers[PacketOpcode.DispatchIndirect] = DispatchIndirect;
         handlers[PacketOpcode.DrawIndirect] = DrawIndirect;
+        handlers[PacketOpcode.DrawIndexIndirect] = DrawIndirect;
         handlers[PacketOpcode.DrawIndexOffset2] = DrawIndexOffset;
         handlers[PacketOpcode.WaitOnCeCounter] = WaitOnCeCounter;
         handlers[PacketOpcode.IncrementDeCounter] = IncrementDeCounter;
@@ -161,7 +165,20 @@ internal static class GnmCommandPackets
     private static uint EventWriteEndOfShader(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         var normalized = packet with { Header = packet.Header | 2u };
-        return PacketDispatchTable.Opcodes[PacketOpcode.EventWriteEndOfShader]!(interpreter, in normalized, payload);
+        var handler = PacketDispatchTable.Opcodes[PacketOpcode.EventWriteEndOfShader]!;
+        const uint PixelShaderDone = 0x30;
+        const uint ComputeShaderDone = 0x2F;
+        const uint EndOfShaderIndex = 6u << 8;
+        const uint SignalFence = 2u << 29;
+        if (payload.Length == 4 && payload[0] == (EndOfShaderIndex | PixelShaderDone) &&
+            (payload[2] & 0xFFFF_0000u) == SignalFence)
+        {
+            // The scheduled fence waits for prior GPU work for either shader stage.
+            return handler(interpreter, in normalized,
+                [EndOfShaderIndex | ComputeShaderDone, payload[1], payload[2], payload[3]]);
+        }
+
+        return handler(interpreter, in normalized, payload);
     }
 
     private static uint WaitOnCeCounter(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
@@ -192,17 +209,34 @@ internal static class GnmCommandPackets
         return PacketDispatchTable.Opcodes[PacketOpcode.DispatchIndirect]!(interpreter, in normalized, payload);
     }
 
+    private static uint MemorySemaphore(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        var handler = PacketDispatchTable.Opcodes[PacketOpcode.MemorySemaphore]!;
+        var normalized = packet with { Header = packet.Header & ~2u };
+        if (payload.Length != 2)
+            return handler(interpreter, in normalized, payload);
+
+        // GCN packs the operation and the upper eight address bits into the same dword.
+        var control = payload[1];
+        if ((control & ~0xE31000FFu) != 0 || ((control >> 24) & 3) == 3)
+            throw new InvalidDataException($"Unsupported GNM semaphore control 0x{control:X8} at 0x{packet.PacketAddress:X16}.");
+        normalized = normalized with { Header = PacketHeader.Make(4, PacketOpcode.MemorySemaphore) };
+        Span<uint> fields = [payload[0], control & 0xFF, control & 0xE0100000];
+        _ = handler(interpreter, in normalized, fields);
+        return 2;
+    }
+
     private static uint DrawIndirect(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         var normalized = packet with { Header = packet.Header & ~3u };
-        var handler = PacketDispatchTable.Opcodes[PacketOpcode.DrawIndirect]!;
+        var handler = PacketDispatchTable.Opcodes[packet.Opcode]!;
         if (packet.Length != 5)
             return handler(interpreter, in normalized, payload);
         Span<uint> fields = stackalloc uint[4];
         payload[..4].CopyTo(fields);
         for (var index = 1; index <= 2; index++)
-            if (fields[index] is >= 0x4C and < 0x5C)
-                fields[index] += 0x40;
+            if (fields[index] is >= ShaderRegisterOffset.SpiShaderUserDataVs0 and < ShaderRegisterOffset.SpiShaderUserDataVs0 + 16)
+                fields[index] += ShaderRegisterOffset.SpiShaderUserDataGs0 - ShaderRegisterOffset.SpiShaderUserDataVs0;
         return handler(interpreter, in normalized, fields);
     }
 
@@ -353,15 +387,19 @@ internal static class GnmCommandPackets
         var control = payload[0];
         var cachePolicy = (control >> 25) & 3u;
         var dataSource = (payload[2] >> 29) & 7u;
-        // PS4 titles (e.g. Signalis) emit a 32-bit CACHE_FLUSH_TS / BOTTOM_OF_PIPE_TS with a full cache
-        // write-back; it is mapped to the shared 32-bit write-back label here so AGC (PS5) streams keep
-        // their own validation.
         var eventType = control & 0x3Fu;
+        var cacheAction = (control >> 12) & 0x3Fu;
         var interruptSelector = (payload[2] >> 24) & 7u;
         var eventWriteDestination = ((control >> 23) & 0x10u) | ((payload[2] >> 16) & 1u);
+        // The volatile L1/L2 flush bits on GCN also require publication after prior GPU writes.
+        var writeBackLowDword = eventType switch
+        {
+            0x04 => cacheAction == 0x38,
+            0x28 => cacheAction is 0x03 or 0x38 && interruptSelector is 0 or 3,
+            _ => false,
+        };
         if (dataSource == 1 && eventWriteDestination == 0 &&
-            ((control >> 8) & 7u) == 5 && ((control >> 12) & 0x3Fu) == 0x38 &&
-            (eventType == 0x04 || eventType == 0x28 && interruptSelector is 0 or 3))
+            ((control >> 8) & 7u) == 5 && writeBackLowDword)
         {
             interpreter.WriteEndOfPipe(
                 is64Bit: false,
@@ -405,6 +443,25 @@ internal static class GnmCommandPackets
                 fields[0] &= ~(7u << 8);
         }
         return agcHandler(interpreter, in normalized, fields);
+    }
+
+    private const uint SetConfigRegisterOpcode = 0x68;
+    private const uint ConfigRegisterWindow = 0x2000;
+    private const uint ContextRegisterWindow = 0xA000;
+
+    private static uint SetConfigRegisters(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        var register = ConfigRegisterWindow + (payload[0] & 0xFFFFu);
+        var values = (uint)payload.Length - 1;
+        if (values == 0 || register < ContextRegisterWindow ||
+            register - ContextRegisterWindow + values > RegisterBankLayout.ContextRegisterCount)
+            throw new InvalidOperationException($"Unsupported GNM config register write at 0x{packet.PacketAddress:X16}: register=0x{register:X} values={values}.");
+        Span<uint> fields = payload.Length <= 16 ? stackalloc uint[16] : new uint[payload.Length];
+        fields = fields[..payload.Length];
+        payload.CopyTo(fields);
+        fields[0] = (payload[0] & ~0xFFFFu) | (register - ContextRegisterWindow);
+        var context = packet with { Header = PacketHeader.Make(packet.Length, PacketOpcode.SetContextRegister) | (packet.Header & 1u) };
+        return SetContextRegisters(interpreter, in context, fields);
     }
 
     private static uint SetContextRegisters(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
@@ -704,6 +761,12 @@ internal static class GnmCommandPackets
                 continue;
             }
 
+            if (IsMergedStageResourceLimit(offset))
+            {
+                interpreter.Registers.Shader[offset] = payload[index];
+                continue;
+            }
+
             if (TranslateTessellationRegister(interpreter, offset, payload[index], out var target, out var translated))
             {
                 if (target == 0) continue;
@@ -776,6 +839,9 @@ internal static class GnmCommandPackets
     private static bool IsGeometryStageShaderRegister(uint offset) =>
         offset is >= 0x88 and < 0x9C or >= 0xC8 and < 0xDC;
 
+    private static bool IsMergedStageResourceLimit(uint offset) =>
+        offset is 0x46 or 0x47 or 0xC7 or 0x147;
+
     private static bool IsUnmodeledContextRegister(uint offset) =>
         offset is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W or
             0x290 or >= 0x295 and <= 0x29B or 0x2AA or 0x2AC or >= 0x2B4 and <= 0x2C3 or
@@ -791,10 +857,23 @@ internal static class GnmCommandPackets
         payload.CopyTo(fields);
         if ((fields[0] & 0x3Fu) == 0x2F && ((fields[1] >> 29) & 7u) == 3)
             fields[0] = (fields[0] & ~0x73Fu) | 0x504u;
+        if (((fields[1] >> 29) & 7u) == GpuCoreClockDataSelection)
+        {
+            var counter = ReadGpuCoreClockCounter();
+            fields[1] = (fields[1] & ~(7u << 29)) | (2u << 29);
+            fields[4] = (uint)counter;
+            fields[5] = (uint)(counter >> 32);
+        }
         // PS4 has no trailing interrupt-context dword; keep the original packet's consumed length.
         fields[6] = 0;
         normalized = normalized with { Header = PacketHeader.Make(8, PacketOpcode.ReleaseMemory) };
         _ = agcHandler(interpreter, in normalized, fields);
         return 6;
     }
+
+    private const uint GpuCoreClockDataSelection = 4;
+    private const ulong GpuCoreClockFrequency = 800_000_000;
+
+    internal static ulong ReadGpuCoreClockCounter() =>
+        EndOfPipe.ReadReferenceClock() * (GpuCoreClockFrequency / EndOfPipe.ReferenceClockFrequency);
 }

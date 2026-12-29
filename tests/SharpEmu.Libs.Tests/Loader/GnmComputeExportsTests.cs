@@ -4,6 +4,7 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using SharpEmu.GnmMode;
+using SharpEmu.GnmMode.Gpu;
 using SharpEmu.GnmMode.Libraries.Gnm;
 using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE;
@@ -30,6 +31,25 @@ public sealed class GnmComputeExportsTests
     private const ulong Ring = Base + 0x1000;
     private const ulong ReadPointer = Base + 0x100;
     private const ulong Result = Base + 0x200;
+
+    [Fact]
+    public void MecIndirectDispatchRegistersAndUsesAnAbsoluteArgumentsAddress()
+    {
+        var context = Context();
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "wED4ZXCFJT0");
+        var arguments = Base + 0x300;
+        context[CpuRegister.Rdi] = Ring;
+        context[CpuRegister.Rsi] = 8;
+        context[CpuRegister.Rdx] = arguments;
+        context[CpuRegister.Rcx] = 0x19;
+        Assert.Equal(0, export.Function(context));
+
+        Span<uint> commands = stackalloc uint[8];
+        Assert.True(context.Memory.TryRead(Ring, MemoryMarshal.AsBytes(commands)));
+        Assert.Equal([0xC0021603u, (uint)arguments, 1u, 0x19u, 0xC0021000u, 0u, 0u, 0u], commands.ToArray());
+        context[CpuRegister.Rdx] = arguments + 2;
+        Assert.Equal(-1, export.Function(context));
+    }
 
     [Fact]
     public void RingCommandsExecuteOnTheSharedAgcComputeQueue()
@@ -368,6 +388,64 @@ public sealed class GnmComputeExportsTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void DrawIndexIndirectExportExecutesAnIndexedDrawAndHonorsPredication(bool gpuArguments)
+    {
+        var context = Context();
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "ED9-Fjr8Ta4");
+        Assert.Equal("sceGnmDrawIndexIndirect", export.Name);
+        context[CpuRegister.Rdi] = Ring;
+        context[CpuRegister.Rsi] = 9;
+        context[CpuRegister.Rdx] = 16;
+        context[CpuRegister.Rcx] = 2;
+        context[CpuRegister.R8] = 1;
+        context[CpuRegister.R9] = 2;
+        context[CpuRegister.Rsp] = Base + 0x8000;
+        Write(context, Base + 0x8008, 1);
+        Write(context, Ring + 36, 0x12345678);
+        Assert.Equal(0, export.Function(context));
+
+        var commands = new uint[10];
+        Assert.True(context.Memory.TryRead(Ring, MemoryMarshal.AsBytes(commands.AsSpan())));
+        const uint vertexData = ShaderRegisterOffset.SpiShaderUserDataVs0;
+        Assert.Equal([0xC0032501u, 16u, vertexData + 1, vertexData + 2, 0u, 0xC0021000u, 0u, 0u, 0u, 0x12345678u], commands);
+        context[CpuRegister.R8] = 16;
+        Assert.Equal(-1, export.Function(context));
+        Assert.True(context.TryReadUInt32(Ring, out var header));
+        Assert.Equal(commands[0], header);
+
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        runner.Host.ResolvesIndirectDrawOnGpu = gpuArguments;
+        const ulong args = StreamRunner.TableAddress;
+        const ulong indices = StreamRunner.DataAddress;
+        const ulong label = StreamRunner.LabelAddress;
+        runner.Host.WriteWords(args + 16, [6, 2, 4, unchecked((uint)-3), 5]);
+        runner.Host.WriteQword(label, 1);
+        var drawPacket = commands[..9];
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(
+            StreamRunner.Packet(PacketOpcode.SetShaderRegister, vertexData - 1, 4u << 1),
+            StreamRunner.Packet(PacketOpcode.SetBase, 1, StreamRunner.Low(args), StreamRunner.High(args)),
+            StreamRunner.Packet(PacketOpcode.IndexType, 1),
+            StreamRunner.Packet(PacketOpcode.IndexBase, StreamRunner.Low(indices), StreamRunner.High(indices)),
+            StreamRunner.Packet(PacketOpcode.IndexBufferSize, 32),
+            drawPacket,
+            StreamRunner.Packet(PacketOpcode.SetPredication, StreamRunner.Low(label), StreamRunner.High(label) | (3u << 16), 0),
+            drawPacket));
+
+        var draw = Assert.Single(runner.Host.IndexedDraws);
+        Assert.Equal(PacketOpcode.DrawIndexIndirect, draw.Opcode);
+        Assert.Equal(DrawOffsetSource.IndirectArguments, draw.OffsetSource);
+        Assert.Equal((1, 2), (draw.BaseVertexUserData, draw.StartInstanceUserData));
+        if (gpuArguments)
+            Assert.Equal((args + 16, indices, 32u), (draw.IndirectArgumentsAddress, draw.IndexAddress, draw.IndexCount));
+        else
+            Assert.Equal((indices + 16, 6u, 2u, -3, 5u),
+                (draw.IndexAddress, draw.IndexCount, draw.InstanceCount, draw.BaseVertex, draw.FirstInstance));
+    }
+
+    [Theory]
     [InlineData(0u)]
     [InlineData(1u)]
     [InlineData(0x18u)]
@@ -477,6 +555,45 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(7u, registers.UserConfig.IndexOffset);
         Assert.Equal(0xFFFFu, registers.Context.PrimitiveResetIndex);
         Assert.Equal(enabled, registers.UserConfig.PrimitiveResetControl);
+    }
+
+    [Fact]
+    public void GnmConfigRegisterWindowReachesTheContextIndexOffset()
+    {
+        var context = Context();
+        var id = Map(context);
+        Write(context, Ring, PacketHeader.Make(3, 0x68), 0x8102, 9);
+        Assert.Equal(0, Ding(context, id, 3));
+        Assert.Equal(9u, AgcExports.GetHeadlessCommandStreamForTests(context.Memory)
+            .Queue.GetInterpreter(1).TypedRegisters.UserConfig.IndexOffset);
+    }
+
+    [Fact]
+    public void GnmGraphicsResourceManagementRegistersAreAccepted()
+    {
+        var runner = new StreamRunner();
+        var packets = typeof(GnmRuntime).Assembly.GetType("SharpEmu.GnmMode.Gpu.GnmCommandPackets")!;
+        runner.Interpreter.SetPacketHandlers((PacketHandler?[])packets
+            .GetField("Handlers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!);
+        uint[] offsets = [0x07, 0x46, 0x87, 0xC7, 0x107, 0x147, 0x47];
+
+        runner.Run([.. offsets.Select((offset, index) => StreamRunner.Packet(PacketOpcode.SetShaderRegister, offset, 0xFFFF_0000u + (uint)index))]);
+
+        foreach (var (offset, index) in offsets.Select((offset, index) => (offset, index)).Where(entry => entry.offset is 0x46 or 0x47 or 0xC7 or 0x147))
+            Assert.Equal(0xFFFF_0000u + (uint)index, runner.Interpreter.Registers.Shader[offset]);
+    }
+
+    [Fact]
+    public void GnmConfigRegisterOutsideTheContextWindowIsRejected()
+    {
+        var runner = new StreamRunner();
+        var packets = typeof(GnmRuntime).Assembly.GetType("SharpEmu.GnmMode.Gpu.GnmCommandPackets")!;
+        runner.Interpreter.SetPacketHandlers((PacketHandler?[])packets
+            .GetField("Handlers", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!);
+
+        var error = Assert.Throws<InvalidOperationException>(() => runner.Run(StreamRunner.Packet(0x68, 0x100, 1)));
+
+        Assert.Contains("register=0x2100", error.Message);
     }
 
     [Fact]
@@ -967,6 +1084,8 @@ public sealed class GnmComputeExportsTests
         var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
         var sampled = frontend.ResolveTexture(converted, shape, 123, 0);
         var color = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value;
+        Assert.NotEqual(0u, color.Request.Description.GuestLayoutKey);
+        Assert.Equal(color.Request.Description.GuestLayoutKey, sampled.Request.Description.GuestLayoutKey);
         Assert.Equal(target.BaseAddress, sampled.Request.Description.Data.Address);
         Assert.Equal(color.Request.Description.TileMode, sampled.Request.Description.TileMode);
         Assert.Equal(color.Request.Description.Pitch, sampled.Request.Description.Pitch);
@@ -978,6 +1097,73 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(target.Height + 1, sampled.Request.Description.Extent.Height);
         Assert.Equal(color.Request.Description.Data, sampled.Request.Description.Data);
         Assert.Equal(0x00408080u, gcn[0]);
+    }
+
+    [Theory]
+    [InlineData(127u, 8703u)]
+    [InlineData(239u, 32639u)]
+    public void SampledColorTargetKeepsItsLayoutWhenTheAddressIsReusedAtAnotherSize(uint nextPitch, uint nextSlice)
+    {
+        var context = Context();
+        var id = Map(context);
+        const uint address = 0x00612300;
+        Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+            address, 239, 32639, 0, (12u << 2) | (7u << 8), 14, 0, 0, 0, 0, 0, 0, 0, 0,
+            PacketHeader.Make(2, PacketOpcode.Nop), 1920u | (1080u << 16));
+        Assert.Equal(0, Ding(context, id, 18));
+        var registers = AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters;
+        var original = registers.Context.ColorTargets[0];
+
+        Write(context, Ring + 18 * 4, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+            address, nextPitch, nextSlice, 0, (12u << 2) | (7u << 8), 14, 0, 0, 0, 0, 0, 0, 0, 0,
+            PacketHeader.Make(2, PacketOpcode.Nop), 960u | (540u << 16));
+        Assert.Equal(0, Ding(context, id, 36));
+        Assert.Equal(540u, registers.Context.ColorTargets[0].Height + 1);
+
+        var frontend = new GcnShaderFrontend();
+        uint[] gcn = [address, (12u << 20) | (7u << 26), 1919u | (1079u << 14),
+            (9u << 28) | (14u << 20) | 0xF2E, 1919u << 13, 0, 0, 0];
+        var converted = frontend.NormalizeImageDescriptor(gcn, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 123, "test-gpu-target");
+        Assert.Equal(8, converted.Length);
+        var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+        var sampled = frontend.ResolveTexture(converted, shape, 123, 0).Request.Description;
+        var target = ImageRequestBuilders.ColorTarget(in original, 15, 0, false)!.Value.Request.Description;
+        Assert.Equal(1080u, target.Extent.Height);
+        Assert.Equal(target.Extent.Height, sampled.Extent.Height);
+        Assert.Equal(target.Data, sampled.Data);
+        Assert.Equal(target.TileMode, sampled.TileMode);
+        Assert.Equal(target.GuestLayoutKey, sampled.GuestLayoutKey);
+
+        gcn[4] = 1951u << 13;
+        Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(gcn, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 123, "test-unobserved-pitch"));
+    }
+
+    [Fact]
+    public void ThinMicrotiledColorTargetAndTextureShareTheActualGuestSlice()
+    {
+        var context = Context();
+        var id = Map(context);
+        const uint address = 0x0040_A001;
+        Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+            address, 0, 0, 0, 10u << 2, 13, 0, 0, 0, 0, 0, 0, 0, 0,
+            PacketHeader.Make(2, PacketOpcode.Nop), 4u | (4u << 16));
+        Assert.Equal(0, Ding(context, id, 18));
+        var target = AgcExports.GetHeadlessCommandStreamForTests(context.Memory)
+            .Queue.GetInterpreter(1).TypedRegisters.Context.ColorTargets[0];
+        var attachment = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value.Request.Description;
+        Assert.Equal(4u, attachment.Extent.Width);
+        Assert.Equal(4u, attachment.Extent.Height);
+        Assert.Equal(8u, attachment.Pitch);
+        Assert.Equal(256UL, attachment.Data.Size);
+
+        var frontend = new GcnShaderFrontend();
+        uint[] descriptor = [address, 10u << 20, 3u | (3u << 14), (9u << 28) | (13u << 20) | 0xFAC, 7u << 13, 0, 0, 0];
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 0, "test");
+        var texture = frontend.ResolveTexture(normalized, new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float),
+            0, 0).Request.Description;
+        Assert.Equal(attachment.Data, texture.Data);
+        Assert.Equal(attachment.TileMode, texture.TileMode);
+        Assert.Equal(attachment.MipLayout[0], texture.MipLayout[0]);
     }
 
     [Theory]
@@ -1138,6 +1324,17 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(unchecked((int)0x80D13FFF), GnmDriverExports.ValidateCommandBuffers(Context()));
         Assert.Equal(0, GnmDriverExports.DriverCaptureInProgress(Context()));
         Assert.Equal(1, GnmDriverExports.AreSubmitsAllowed(Context()));
+    }
+
+    [Fact]
+    public void PriorityQueueMappingMapsTheSameRingAsTheBaseMapping()
+    {
+        var context = Context();
+        SetMapArguments(context, 256);
+        context[CpuRegister.R9] = 1;
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "A+uGq+3KFtQ");
+        Assert.Equal(1, export.Function(context));
+        Assert.Equal(unchecked((int)0x80D170FF), export.Function(context));
     }
 
     private static CpuContext Context()
