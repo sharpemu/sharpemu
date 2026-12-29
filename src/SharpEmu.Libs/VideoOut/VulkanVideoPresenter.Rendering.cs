@@ -1700,7 +1700,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         Uint32_2 = attachment.ClearWord2, Uint32_3 = attachment.ClearWord3 });
             }
 
-            return _imageCache.MixedSamples.Begin(command, targets.AsSpan(0, count), state.Width, state.Height, state.Layers, state.Samples);
+            return _imageCache.MixedSamples.Begin(command, targets.AsSpan(0, count), state.Width, state.Height, state.Layers, state.Samples,
+                allowLoadClear: true);
         }
 
         private bool HoldsFewerTargets(in RenderingState state) =>
@@ -1766,13 +1767,13 @@ internal static unsafe partial class VulkanVideoPresenter
                     _packAfterDraw = true;
                     ReportPackedStorageAlias(packed);
                 }
+                var temporary = attachment.Substituted ? mixed!.Items[temporaryIndex++] : null;
                 colors[index] = new RenderingAttachmentInfo
                 {
                     SType = StructureType.RenderingAttachmentInfo,
-                    ImageView = attachment.Substituted ? mixed!.Items[temporaryIndex++].Attachment : attachment.View,
+                    ImageView = temporary?.Attachment ?? attachment.View,
                     ImageLayout = ImageLayout.General,
-                    // A substituted attachment was cleared in its real image and broadcast into the temporary.
-                    LoadOp = attachment.IsClear && !attachment.Substituted ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
+                    LoadOp = (temporary?.ClearOnLoad ?? attachment.IsClear) ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
                     StoreOp = AttachmentStoreOp.Store,
                     ClearValue = new ClearValue
                     {

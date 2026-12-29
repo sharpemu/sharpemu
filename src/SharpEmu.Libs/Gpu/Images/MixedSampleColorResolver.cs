@@ -51,6 +51,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         public required ImageView Attachment;
         public required SubresourceRange Range;
         public required uint TexelBytes;
+        public bool ClearOnLoad;
     }
 
     // The open scope: its temporaries, in the order of the rendering's color attachments.
@@ -75,6 +76,7 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
 
     // Scopes begun and resolved; tests and the log read them.
     internal long Begins;
+    internal long Broadcasts;
     internal long Resolves;
 
     internal MixedSampleColorResolver(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace backing)
@@ -141,9 +143,9 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
         }
     }
 
-    // Records the broadcast of every real attachment into its temporary. The temporaries' attachment views are in
-    // Scope.Items[i].Attachment.
-    internal Scope Begin(CommandBuffer command, ReadOnlySpan<MixedSampleTarget> targets, uint width, uint height, uint layers, uint samples)
+    // Callers opting into attachment clears must use LOAD_OP_CLEAR for items marked ClearOnLoad.
+    internal Scope Begin(CommandBuffer command, ReadOnlySpan<MixedSampleTarget> targets, uint width, uint height, uint layers, uint samples,
+        bool allowLoadClear = false)
     {
         var items = new Substitution[targets.Length];
         for (var index = 0; index < targets.Length; index++)
@@ -183,16 +185,23 @@ internal sealed unsafe class MixedSampleColorResolver : IDisposable
             ref readonly var target = ref targets[index];
             if (target.Clear)
             {
-                // The attachment would have been cleared by its load operation; the temporary is loaded from the real image.
+                // Resolve still needs the cleared real image as its comparison baseline.
                 item.Real.Transition(AccessFlags.TransferWriteBit, item.Range, command);
                 var clear = target.ClearValue;
                 var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, item.Range.BaseLevel, 1, item.Range.BaseLayer, layers);
                 vk.CmdClearColorImage(command, item.Real.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+                // A reinterpreted view can encode the same clear value into different bits.
+                if (allowLoadClear && item.Real.Backing.Format == target.AttachmentFormat)
+                {
+                    item.ClearOnLoad = true;
+                    continue;
+                }
             }
 
             item.Real.Transition(AccessFlags.ShaderReadBit, item.Range, command);
             item.Temporary.Transition(AccessFlags.ShaderWriteBit, null, command);
             Dispatch(command, item, new PassKey(item.TexelBytes, samples, Resolve: false), width, height, layers);
+            Broadcasts++;
         }
 
         // The scope renders into the temporaries; the real images are left in the state a plain attachment has.
