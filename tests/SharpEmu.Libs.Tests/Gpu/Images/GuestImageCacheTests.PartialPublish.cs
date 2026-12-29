@@ -88,6 +88,61 @@ public sealed partial class GuestImageCacheTests
         }
     }
 
+    // A title keeps a small buffer in the memory of a large target. A read of it takes the rows under it, and the target stays as it is.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public unsafe void ARawReadOverPartOfAnImageTakesItsRowsAndLeavesTheImageItsContents(bool rows)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var saved = GuestImageCache.PartialPublishMode;
+        if (!rows) GuestImageCache.PartialPublishMode &= ~GuestImageCache.PartialPublishFeatures.RawReads;
+        try
+        {
+            using var harness = new CacheHarness(_vulkan);
+            var address = harness.MapBacked(4 * RowsBlockBytes, ReadWrite);
+            harness.Write(address, new byte[4 * RowsBlockBytes]);
+            var request = LinearRequest(address, 3 * RowsBlockBytes, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+                GuestImageType.Color2D, new Extent3D(128, 384, 1), 1, 4, 1);
+            request.Description.TileMode = GuestTileMode.RenderTarget;
+            var id = harness.Acquire(ref request);
+            harness.Worker.Run(() =>
+            {
+                var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+                harness.Image(id).Transition(AccessFlags.TransferWriteBit, null, command);
+                var clear = new ClearColorValue { Uint32_0 = 0x77777777 };
+                var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+                harness.Vulkan.Vk.CmdClearColorImage(command, harness.Image(id).Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            });
+            harness.MarkGpuWritten(id);
+            _ = GuestImageCache.TakeRowReport(1);
+            var window = address + RowsBlockBytes + 0x1000;
+            harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(window, 0x3000));
+
+            Assert.Equal(rows, harness.Image(id).IsGpuModified);
+            Assert.False(harness.Images.HasPendingRows);
+            Assert.StartsWith(rows ? "publishes:1,mb:0.06," : "publishes:0,", GuestImageCache.TakeRowReport(1));
+            var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 3 * RowsBlockBytes, isWritten: false));
+            var words = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(harness.ReadBufferBytes(buffer, offset, 3 * RowsBlockBytes)).ToArray();
+            Assert.All(words.AsSpan(0x11000 / 4, 0x3000 / 4).ToArray(), word => Assert.Equal(0x77777777u, word));
+            Assert.All(words.AsSpan(0, (int)RowsBlockBytes / 4).ToArray(), word => Assert.Equal(rows ? 0u : 0x77777777u, word));
+
+            // What the CPU stores there afterwards is newer than the image, which still owns its contents.
+            harness.Cache.InvalidateMemory(window, 0x3000);
+            harness.Images.InvalidateMemory(window, 0x3000);
+            harness.Write(window, Enumerable.Repeat((byte)0x21, 0x3000).ToArray());
+            harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(window, 0x3000));
+            (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(window, 0x3000, isWritten: false));
+            Assert.All(harness.ReadBufferBytes(buffer, offset, 0x3000), stored => Assert.Equal(0x21, stored));
+            harness.Shutdown();
+            _vulkan.AssertNoValidationMessages();
+        }
+        finally
+        {
+            GuestImageCache.PartialPublishMode = saved;
+        }
+    }
+
     [Fact]
     public unsafe void RepeatedFormattedWritesOverPartOfAnImageMoveItToTheBufferOnce()
     {

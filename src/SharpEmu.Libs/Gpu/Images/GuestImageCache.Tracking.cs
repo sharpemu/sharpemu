@@ -821,7 +821,7 @@ public sealed partial class GuestImageCache
     private static long _lastPublishedBytes;
 
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool rows = false,
-        (ulong Begin, ulong End) dense = default, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
+        (ulong Begin, ulong End) dense = default, bool isRead = false, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         if (!_pageOwners.MayHaveGpuWrites(address, size))
         {
@@ -881,7 +881,7 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (rows && partial && TryPublishRows(imageIdentifier, address, size, dense))
+            if (rows && partial && TryPublishRows(imageIdentifier, address, size, dense, isRead))
             {
                 published = true;
                 continue;
@@ -992,13 +992,15 @@ public sealed partial class GuestImageCache
     // A raw binding the shader only reads has the same need: the shader reads the image's bytes from the
     // buffer, so a binding over part of a GPU-modified image, or exactly its range, takes its GPU contents
     // first. A window covering the image whole and more (a heap binding) does not prove it reads the image,
-    // and publishing it would download the image every frame.
+    // and publishing it would download the image every frame. A read of a small part takes the rows it covers, and
+    // the image keeps its contents: a title can place a buffer in the memory of a large target it is done with.
     public void PublishImagesUnderRawRead(ulong address, ulong size)
     {
         PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
-            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            if (PublishPartlyWrittenImages(address, size, exactImages: true, rows: (PartialPublishMode & PartialPublishFeatures.RawReads) != 0, isRead: true) &&
+                SharpEmu.HLE.BranchPathCounters.Enabled)
             {
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishes);
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishBytes, _lastPublishedBytes);

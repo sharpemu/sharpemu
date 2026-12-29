@@ -21,11 +21,12 @@ public sealed partial class GuestImageCache
         DenseWrites = 8,
         DenseRows = 16,
         DenseFills = 32,
+        RawReads = 64,
     }
 
     private const PartialPublishFeatures AllPartialPublishFeatures =
         PartialPublishFeatures.Rows | PartialPublishFeatures.RangedRefresh | PartialPublishFeatures.Slices | PartialPublishFeatures.DenseWrites |
-        PartialPublishFeatures.DenseRows | PartialPublishFeatures.DenseFills;
+        PartialPublishFeatures.DenseRows | PartialPublishFeatures.DenseFills | PartialPublishFeatures.RawReads;
 
     [ThreadStatic]
     private static ulong t_denseWriteBegin;
@@ -325,7 +326,8 @@ public sealed partial class GuestImageCache
         return rebased;
     }
 
-    private bool TryPublishRows(ResourceSlotIdentifier imageIdentifier, ulong address, ulong size, (ulong Begin, ulong End) dense = default)
+    // The rows return to the image behind the access (CompletePendingRows), unless it only reads them.
+    private bool TryPublishRows(ResourceSlotIdentifier imageIdentifier, ulong address, ulong size, (ulong Begin, ulong End) dense = default, bool isRead = false)
     {
         CachedImage image;
         GuestSpan range;
@@ -386,7 +388,7 @@ public sealed partial class GuestImageCache
             }
 
             NoteBytesChangedUnderOtherImages(image, rowsAddress, rowsSize);
-            _pendingRows.Add(new PendingRows(imageIdentifier, begin, end));
+            if (!isRead) _pendingRows.Add(new PendingRows(imageIdentifier, begin, end));
             _rowPublishes.Increment();
             _rowBytes.Add((long)planned.TiledBytes);
             _rowAvoidedBytes.Add((long)(range.Size - planned.TiledBytes));
