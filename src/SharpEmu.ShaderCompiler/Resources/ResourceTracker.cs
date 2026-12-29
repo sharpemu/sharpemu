@@ -65,14 +65,17 @@ public sealed partial class ResourceTracker
         IReadOnlyList<HeapRecordAccess> HeapRecords,
         IReadOnlyList<CallRecordAccess> CallRecords);
 
+    private readonly bool _samplerSelectedImageViews;
+
     private ResourceTracker(ShaderResourcePlan plan, bool bindlessNullDescriptors, bool bindlessHeap, bool callRecords,
-        bool preferHeapRecords)
+        bool preferHeapRecords, bool samplerSelectedImageViews)
     {
         _plan = plan;
         _bindlessNullDescriptors = bindlessNullDescriptors;
         _bindlessHeap = bindlessHeap;
         _preferHeapRecords = preferHeapRecords && bindlessHeap;
         _callRecordsEnabled = callRecords;
+        _samplerSelectedImageViews = samplerSelectedImageViews;
         _graph = plan.Graph;
         _loopCarriedReads = new LoopCarriedReads(Dependencies);
         var roots = new List<ScalarValue>();
@@ -124,8 +127,8 @@ public sealed partial class ResourceTracker
     // indirect-image planner may claim it as a table: a table binds every image it can select, so one that selects more than
     // a draw may bind could not be materialized, while a heap record reads its descriptor at run time.
     public static Result Track(ShaderResourcePlan plan, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
-        bool callRecords = false, bool preferHeapRecords = false) =>
-        new ResourceTracker(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords).Run();
+        bool callRecords = false, bool preferHeapRecords = false, bool samplerSelectedImageViews = false) =>
+        new ResourceTracker(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords, samplerSelectedImageViews).Run();
 
     private Result Run()
     {
@@ -975,7 +978,7 @@ public sealed partial class ResourceTracker
         : opcode.EndsWith("Xy", StringComparison.Ordinal) ? 2u
         : 1u;
 
-    private uint AddImage(uint source, MemoryAccessInfo memory, uint pc)
+    private uint AddImage(uint source, MemoryAccessInfo memory, uint pc, int viewSampler = -1)
     {
         var resourceClass = memory.ImageClass;
         var mip = resourceClass == ImageResourceClass.Storage && memory.ImageHasMip ? ImageMipMode.DynamicStorage : ImageMipMode.None;
@@ -984,7 +987,7 @@ public sealed partial class ResourceTracker
         {
             var image = _info.Images[index];
             if (image.Source == source && image.ResourceClass == resourceClass && image.Dimension == memory.ImageDimension &&
-                image.MipMode == mip && image.DepthCompare == depth && image.R128 == memory.ImageR128)
+                image.MipMode == mip && image.DepthCompare == depth && image.R128 == memory.ImageR128 && image.ViewSampler == viewSampler)
             {
                 Merge(image, memory, pc);
                 return (uint)index;
@@ -999,6 +1002,7 @@ public sealed partial class ResourceTracker
             Dimension = memory.ImageDimension,
             MipMode = mip,
             DepthCompare = depth,
+            ViewSampler = viewSampler,
             R128 = memory.ImageR128,
         };
         Merge(added, memory, pc);
@@ -1346,13 +1350,8 @@ public sealed partial class ResourceTracker
                 GetHandleSource(access.Handle, ScalarValueKind.ImageHandle, 8, memory.Pc);
         }
 
-        var image = AddImage(imageSource, memory, memory.Pc);
-        if (image == DescriptorConstants.NoIndex)
-        {
-            throw Failure(memory.Pc, "image resource limit exceeded");
-        }
-
         uint sampler = 0;
+        var viewSampler = -1;
         if (memory.NeedsSampler)
         {
             if (access.SamplerHandle is null)
@@ -1370,8 +1369,22 @@ public sealed partial class ResourceTracker
                 throw Failure(memory.Pc, "sampler resource limit exceeded");
             }
 
-            AddSampledPair(image, sampler, memory.Pc);
+            if (_samplerSelectedImageViews && indirect is null &&
+                _sources[(int)imageSource] is { Heap: null, CallRecord: null } &&
+                _sources[(int)samplerSource] is { Heap: null, CallRecord: null })
+            {
+                viewSampler = (int)sampler;
+            }
         }
+
+        var image = AddImage(imageSource, memory, memory.Pc, viewSampler);
+        if (image == DescriptorConstants.NoIndex)
+        {
+            throw Failure(memory.Pc, "image resource limit exceeded");
+        }
+
+        if (memory.NeedsSampler)
+            AddSampledPair(image, sampler, memory.Pc);
 
         AddMemoryPatch(index, image, sampler, memory.NeedsSampler, memory.Pc);
     }

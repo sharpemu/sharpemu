@@ -2902,7 +2902,8 @@ public static partial class Gen5SpirvTranslator
             for (; end < elements.Count; end++)
             {
                 var image = info.Images[(int)elements[end].Resource];
-                if (ImageDescriptorBinding.ForImage(image) != kind || image.ConversionFormat != first.ConversionFormat ||
+                if (ImageDescriptorBinding.ForImage(image) != kind || image.Dimension != first.Dimension ||
+                    image.ConversionFormat != first.ConversionFormat ||
                     image.ShaderSwizzle != first.ShaderSwizzle || image.EmulatedCompareFunction != first.EmulatedCompareFunction ||
                     image.DepthCompare != first.DepthCompare || image.RawFormat != first.RawFormat)
                     break;
@@ -3141,7 +3142,8 @@ public static partial class Gen5SpirvTranslator
                 resourceIndex,
                 SwizzleSlot: fromHeap || request.Bindings.StorageImageSwizzleCount == 0 ? -1
                     : RuntimeImageSwizzle.Slot(info.Images, resourceIndex),
-                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || nonUniformElement);
+                CompareSampler: entry.Sampler, SamplerValue: sampler, NonUniformImage: fromHeap || nonUniformElement,
+                SingleRow: imageInfo.Dimension is ImageDimension.Dim1DOn2D or ImageDimension.Dim1DArrayOn2DArray);
             dstSelect = imageInfo.ShaderSwizzle;
             return true;
         }

@@ -321,7 +321,8 @@ public static partial class Gen5SpirvTranslator
             int SwizzleSlot = -1,
             uint CompareSampler = 0,
             uint SamplerValue = 0,
-            bool NonUniformImage = false);
+            bool NonUniformImage = false,
+            bool SingleRow = false);
 
         private readonly record struct SpirvVertexInput(
             uint Variable,
@@ -5679,7 +5680,10 @@ public static partial class Gen5SpirvTranslator
         {
             if (_module.TryGetConstantValue(descriptorWord3, out var descriptor))
             {
-                Gfx10UnifiedFormat.TryDecodeBuffer(descriptor >> 12 & 127, out var data, out var number);
+                var format = descriptor >> 12 & 127;
+                Gfx10UnifiedFormat.TryDecodeBuffer(format, out var data, out var number);
+                if (_request.DecodeAdditionalBufferFormat?.Invoke(format) is { } additional)
+                    (data, number) = additional;
                 uint Selector(int i) => descriptor >> (3 * i) & 7;
                 var mask = 0u;
                 for (var i = 0; i < componentCount; i++)
@@ -6436,7 +6440,19 @@ public static partial class Gen5SpirvTranslator
             var kind = BitwiseAnd(ShiftRightLogical(descriptor, UInt(12)), UInt(127));
             if (!splitFormat)
             {
-                var word = FormatWord(ref _formatKinds, BufferFormats.Kinds, "bufferFormatKinds", ShiftRightLogical(kind, UInt(2)));
+                var kinds = BufferFormats.Kinds;
+                if (_formatKinds == 0 && _request.DecodeAdditionalBufferFormat is { } decode)
+                {
+                    kinds = (uint[])kinds.Clone();
+                    for (uint format = 0; format < 128; format++)
+                    {
+                        if (decode(format) is not { } additional) continue;
+                        var shift = (int)(format % 4 * 8);
+                        kinds[format / 4] = (kinds[format / 4] & ~(255u << shift)) |
+                            ((additional.DataFormat << 3 | additional.NumberFormat) << shift);
+                    }
+                }
+                var word = FormatWord(ref _formatKinds, kinds, "bufferFormatKinds", ShiftRightLogical(kind, UInt(2)));
                 kind = ShiftRightLogical(word, ShiftLeftLogical(BitwiseAnd(kind, UInt(3)), UInt(3)));
             }
 
@@ -6455,8 +6471,16 @@ public static partial class Gen5SpirvTranslator
             if (_module.TryGetConstantValue(width, out var bits) && bits == 32) return packed;
 
             var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, packed, offset, width);
-            var value = SelectU(IsNotZero(BitwiseAnd(numberFormat, UInt(1))),
-                Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, packed), offset, width)), raw);
+            var signed = Bitcast(_uintType, _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, packed), offset, width));
+            var value = SelectU(IsNotZero(BitwiseAnd(numberFormat, UInt(1))), signed, raw);
+            if (_request.DecodeAdditionalBufferFormat is not null &&
+                (!_module.TryGetConstantValue(numberFormat, out var known) || known == 6))
+            {
+                // Full-range signed normalization uses (2 * signed + 1) / (2^width - 1).
+                var fullRange = Equal(numberFormat, 6);
+                value = SelectU(fullRange, BitwiseOr(ShiftLeftLogical(signed, UInt(1)), UInt(1)), value);
+                numberFormat = SelectU(fullRange, UInt(0), numberFormat);
+            }
 
             var pair = BitwiseAnd(BitwiseXor(width, ShiftRightLogical(width, UInt(1))), UInt(7));
             var row = SelectU(UCmp(SpirvOp.ULessThan, numberFormat, UInt(2)),
@@ -7120,12 +7144,13 @@ public static partial class Gen5SpirvTranslator
             if (instruction.Opcode == "ImageGetResinfo")
             {
                 var sizeComponentCount = ImageCoordinateComponentCount(resource);
+                var hostSizeComponentCount = sizeComponentCount + (resource.SingleRow ? 1u : 0u);
                 var queryImage = imageObject;
                 var size = _module.AddInstruction(
                     resource.IsStorage || resource.Multisampled
                         ? SpirvOp.ImageQuerySize
                         : SpirvOp.ImageQuerySizeLod,
-                    ImageIntegerCoordinateType(sizeComponentCount),
+                    ImageIntegerCoordinateType(hostSizeComponentCount),
                     resource.IsStorage || resource.Multisampled
                         ? [queryImage]
                         : [queryImage, LoadImageIntegerAddress(image, 0)]);
@@ -7147,13 +7172,13 @@ public static partial class Gen5SpirvTranslator
                     uint value;
                     if (component < sizeComponentCount)
                     {
-                        var signedValue = sizeComponentCount == 1
+                        var signedValue = hostSizeComponentCount == 1
                             ? size
                             : _module.AddInstruction(
                                 SpirvOp.CompositeExtract,
                                 _intType,
                                 size,
-                                component);
+                                resource.SingleRow && component == 1 ? 2u : component);
                         value = Bitcast(_uintType, signedValue);
                     }
                     else if (component == 3)
@@ -7179,6 +7204,8 @@ public static partial class Gen5SpirvTranslator
                     0,
                     coordinateComponentCount,
                     resource.Cube);
+                if (resource.SingleRow)
+                    coordinates = SingleRowCoordinates(coordinates, _floatType, Float(0.5f), arrayed: false);
                 var queried = _module.AddInstruction(
                     SpirvOp.ImageQueryLod,
                     _vec2Type,
@@ -7458,6 +7485,11 @@ public static partial class Gen5SpirvTranslator
                         image,
                         0,
                         coordinateComponentCount);
+                    if (resource.SingleRow)
+                    {
+                        coordinates = SingleRowCoordinates(coordinates, _intType, _module.Constant(_intType, 0), resource.Arrayed);
+                        coordinateComponentCount++;
+                    }
                     if (resource.Arrayed)
                     {
                         coordinates = ClampFetchLayer(resource, fetchedImage, coordinates, coordinateComponentCount);
@@ -7549,7 +7581,7 @@ public static partial class Gen5SpirvTranslator
                 if (hasOffset)
                 {
                     addressCursor = AlignFullImageAddress(image, addressCursor);
-                    constantOffset = ConstantSampleOffset(image, addressCursor, spatialComponentCount);
+                    constantOffset = ConstantSampleOffset(image, addressCursor, spatialComponentCount, resource.SingleRow);
                     if (constantOffset == 0)
                         offset = BuildImageOffset(image, addressCursor, spatialComponentCount);
                     addressCursor += ImageFullAddressSlots(image);
@@ -7597,6 +7629,19 @@ public static partial class Gen5SpirvTranslator
                 {
                     spatialComponentCount = 3;
                     TurnToCubeDirections(ref coordinates, ref gradientX, ref gradientY);
+                }
+
+                if (resource.SingleRow)
+                {
+                    spatialComponentCount = 2;
+                    coordinates = SingleRowCoordinates(coordinates, _floatType, Float(0.5f), resource.Arrayed);
+                    if (hasGradients)
+                    {
+                        gradientX = SingleRowCoordinates(gradientX, _floatType, Float(0), arrayed: false);
+                        gradientY = SingleRowCoordinates(gradientY, _floatType, Float(0), arrayed: false);
+                    }
+                    if (hasOffset && constantOffset == 0)
+                        offset = SingleRowCoordinates(offset, _intType, _module.Constant(_intType, 0), arrayed: false);
                 }
 
                 if (UseComputeQuad && !hasGradients && !hasZeroLod && !hasLod)
@@ -7699,7 +7744,7 @@ public static partial class Gen5SpirvTranslator
                     }
 
                     var depth = hasZeroLod && resource.Dimension == SpirvImageDim.Dim2D && !resource.Cube &&
-                        resource.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction
+                        resource.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction && !resource.SingleRow
                         ? CompareColorAtZeroLod(resource, coordinates, constantOffset, reference, CompareSample)
                         : CompareSample(imageObject);
                     sampled = _module.AddInstruction(
@@ -7800,7 +7845,7 @@ public static partial class Gen5SpirvTranslator
                     coordinateComponentCount,
                     resource.Cube);
 
-                if (resource.Dimension == SpirvImageDim.Dim1D)
+                if (resource.Dimension == SpirvImageDim.Dim1D || resource.SingleRow)
                 {
                     var levelZero =
                         instruction.Opcode.Contains("Lz", StringComparison.Ordinal);
@@ -8078,9 +8123,11 @@ public static partial class Gen5SpirvTranslator
         {
             var width = _module.AddInstruction(
                 SpirvOp.ImageQuerySizeLod,
-                _intType,
+                ImageIntegerCoordinateType(resource.SingleRow ? 2u : 1u),
                 resource.ImageValue,
                 _module.Constant(_intType, 0));
+            if (resource.SingleRow)
+                width = _module.AddInstruction(SpirvOp.CompositeExtract, _intType, width, 0u);
             var widthFloat = _module.AddInstruction(
                 SpirvOp.ConvertSToF,
                 _floatType,
@@ -8118,6 +8165,8 @@ public static partial class Gen5SpirvTranslator
                         left,
                         Float(index == 0 ? 0.5f : 1.5f)),
                     widthFloat);
+                if (resource.SingleRow)
+                    sampleCoordinate = SingleRowCoordinates(sampleCoordinate, _floatType, Float(0.5f), arrayed: false);
                 var texel = _module.AddInstruction(
                     SpirvOp.ImageSampleExplicitLod,
                     resource.VectorType,
@@ -8839,7 +8888,7 @@ public static partial class Gen5SpirvTranslator
 
         private static uint ImageSpatialComponentCount(
             SpirvImageResource resource) =>
-            ImageSpatialComponentCountOf(resource.Dimension);
+            resource.SingleRow ? 1u : ImageSpatialComponentCountOf(resource.Dimension);
 
         private static uint ImageCoordinateComponentCount(
             SpirvImageResource resource) =>
@@ -8855,6 +8904,16 @@ public static partial class Gen5SpirvTranslator
 
         private uint FloatTypeForComponents(uint componentCount) =>
             componentCount == 1 ? _floatType : _module.TypeVector(_floatType, componentCount);
+
+        private uint SingleRowCoordinates(uint coordinates, uint componentType, uint row, bool arrayed)
+        {
+            if (!arrayed)
+                return _module.AddInstruction(SpirvOp.CompositeConstruct, _module.TypeVector(componentType, 2), coordinates, row);
+
+            var x = _module.AddInstruction(SpirvOp.CompositeExtract, componentType, coordinates, 0u);
+            var layer = _module.AddInstruction(SpirvOp.CompositeExtract, componentType, coordinates, 1u);
+            return _module.AddInstruction(SpirvOp.CompositeConstruct, _module.TypeVector(componentType, 3), x, row, layer);
+        }
 
         private uint BuildFloatCoordinates(
             Gen5ImageControl image,
@@ -9158,7 +9217,7 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.CompositeInsert, vectorType, Bitcast(_intType, clamped), coordinates, layerComponent);
         }
 
-        private uint ConstantSampleOffset(Gen5ImageControl image, int component, uint count)
+        private uint ConstantSampleOffset(Gen5ImageControl image, int component, uint count, bool singleRow)
         {
             var packed = LoadV(image.GetAddressRegister(ImageAddressRegister(image, component)));
             if (!_module.TryGetConstantValue(packed, out var word)) return 0;
@@ -9169,6 +9228,8 @@ public static partial class Gen5SpirvTranslator
                 if (offset is < -8 or > 7) return 0; // Vulkan's guaranteed texel offset range.
                 values[i] = _module.Constant(_intType, unchecked((uint)offset));
             }
+            if (singleRow)
+                return _module.ConstantComposite(_module.TypeVector(_intType, 2), [values[0], _module.Constant(_intType, 0)]);
             return count == 1 ? values[0] : _module.ConstantComposite(_module.TypeVector(_intType, count), values);
         }
 
@@ -9206,8 +9267,8 @@ public static partial class Gen5SpirvTranslator
         private uint ApplyDynamicSampleOffset(SpirvImageResource resource, uint coordinates,
             uint texelOffset, uint lod, bool roundPoint)
         {
-            var spatial = ImageSpatialComponentCount(resource);
-            var count = ImageCoordinateComponentCount(resource);
+            var spatial = ImageSpatialComponentCountOf(resource.Dimension);
+            var count = spatial + (resource.Arrayed ? 1u : 0u);
             var type = FloatTypeForComponents(spatial);
             var image = resource.ImageValue;
             var level = _module.Constant(_intType, 0);

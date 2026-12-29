@@ -100,6 +100,8 @@ public sealed class ImageResource
     // The two sampled views of a direct compare use the same guest T#.
     public int ColorCompareView { get; set; } = -1;
     public int NativeCompareView { get; set; } = -1;
+    // A direct sampled view whose format can depend on the paired sampler.
+    public int ViewSampler { get; set; } = -1;
     public bool Cube { get; set; }
     public bool R128 { get; set; }
     public uint IndirectRoot { get; set; } = DescriptorConstants.NoIndex;

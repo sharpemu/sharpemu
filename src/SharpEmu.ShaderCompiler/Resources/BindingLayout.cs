@@ -219,9 +219,11 @@ public static class ImageDescriptorBinding
                 dimension = 1;
                 break;
             case ImageDimension.Dim2D:
+            case ImageDimension.Dim1DOn2D:
                 dimension = 2;
                 break;
             case ImageDimension.Dim2DArray:
+            case ImageDimension.Dim1DArrayOn2DArray:
                 dimension = 3;
                 break;
             case ImageDimension.Dim2DMsaa:

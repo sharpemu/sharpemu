@@ -1,8 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
@@ -14,13 +16,18 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 public interface IShaderFrontend
 {
     ulong CacheDomain { get; }
+    bool SupersedesCacheDomain(ulong domain) => false;
     uint VertexUserDataBase => 8;
     bool HasVertexTables => true;
     bool RequiresExplicitBufferLengths => false;
     bool RequiresOrderedImagePreparation => false;
     bool SupportsParallelResolution => true;
     bool RetainsTargetlessDraws => true;
+    bool SupportsPositionClipState(ClipControlRegisters clip, uint primitiveType) => false;
+    Vector4[]? PositionClipPlanes(ContextRegisters context) => null;
+    bool TryWritePositionClipPlanes(ContextRegisters context, Span<Vector4> planes) => false;
     BufferDescriptorNormalizer? NormalizeBufferDescriptor => null;
+    Func<uint, (uint DataFormat, uint NumberFormat)?>? DecodeAdditionalBufferFormat => null;
     bool TryNormalizeBuffer(Span<uint> words)
     {
         if (NormalizeBufferDescriptor is not { } normalize) return true;
@@ -34,6 +41,11 @@ public interface IShaderFrontend
         }
     }
     ImageDescriptorNormalizer? NormalizeImageDescriptor => null;
+    Func<ImageDimension, uint, ImageDimension>? SpecializeSampledImageDimension => null;
+    bool SamplerSelectedImageViews => false;
+    Silk.NET.Vulkan.Format SelectSampledViewFormat(ReadOnlySpan<uint> image, ReadOnlySpan<uint> sampler) =>
+        Silk.NET.Vulkan.Format.Undefined;
+    uint NormalizeSamplerForSelectedView(uint word0) => word0;
     uint[] NormalizeImageForResolution(ReadOnlySpan<uint> words, ShaderStage stage, ulong shaderHash, string source, bool allowPreparation)
     {
         if (!allowPreparation && RequiresOrderedImagePreparation)

@@ -1676,9 +1676,11 @@ internal sealed partial class ShaderProgramCache
                     beforeResourceTracking: beforeTracking, waveSize: waveSize, bindlessNullDescriptors: BindlessNullDescriptors,
                     bindlessHeap: bindlessHeap, callRecords: runtimeRecords, callMarks: callMarks,
                     normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                    decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                     normalizeImageDescriptor: ImageNormalizer(frontend),
                     imageNormalizationVersion: frontend?.ImageNormalizationVersion,
-                    preferHeapRecords: heapRecords);
+                    preferHeapRecords: heapRecords, specializeSampledImageDimension: frontend?.SpecializeSampledImageDimension,
+                    samplerSelectedImageViews: frontend?.SamplerSelectedImageViews == true);
             replan = (_, _) => Extract(heapRecords: true, beforeTracking: null);
             try
             {
@@ -2109,9 +2111,12 @@ internal sealed partial class ShaderProgramCache
             stableImageLimits: StableImageLimits(_host, source.Stage),
             deviceRecordCounts: DeviceRecordCountPlan.Enabled && options.DeviceRecordCounts,
             normalizeBufferDescriptor: source.Registered.Frontend?.NormalizeBufferDescriptor,
+            decodeAdditionalBufferFormat: source.Registered.Frontend?.DecodeAdditionalBufferFormat,
             normalizeImageDescriptor: ImageNormalizer(source.Registered.Frontend),
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
-            preferHeapRecords: preferHeapRecords, deviceWords: deviceWords);
+            preferHeapRecords: preferHeapRecords, deviceWords: deviceWords,
+            specializeSampledImageDimension: source.Registered.Frontend?.SpecializeSampledImageDimension,
+            samplerSelectedImageViews: source.Registered.Frontend?.SamplerSelectedImageViews == true);
         // An image table too large to enumerate is replanned with heap records (see PreferHeapRecords) before it reads as null.
         plan.ReplanOversizedImageTables = _host.SupportsBindlessHeap;
         plan.ReleaseAccesses();
@@ -3256,10 +3261,13 @@ internal sealed partial class ShaderProgramCache
                 callRecords: linked?.RuntimeRecords ?? false, callMarks: linked?.CallMarks ?? false,
                 deviceRecordCounts: record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
                 preferHeapRecords: record.PreferHeapRecords,
-                deviceWords: deviceWords && !SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes, hostWave64Supported, hostComputeSubgroup32));
+                deviceWords: deviceWords && !SpillsLocalDataShare(record.Info, null, maxComputeSharedMemoryBytes, hostWave64Supported, hostComputeSubgroup32),
+                specializeSampledImageDimension: frontend?.SpecializeSampledImageDimension,
+                samplerSelectedImageViews: frontend?.SamplerSelectedImageViews == true);
             // A record's storage image selects as the session keeps them (RuntimeImageSwizzle.Canonical).
             var specialization = ResourceMaterializer.CanonicalPrewarm(plan, record.Specialization);
             if (ResourceMaterializer.RecordsRetiredRuntimeFormat(plan, specialization))
@@ -3412,9 +3420,11 @@ internal sealed partial class ShaderProgramCache
                 stableImageLimits: host.GraphicsImageDescriptorLimits,
                 deviceRecordCounts: DeviceRecordCountPlan.Enabled && record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
-                preferHeapRecords: record.PreferHeapRecords);
+                preferHeapRecords: record.PreferHeapRecords, specializeSampledImageDimension: frontend?.SpecializeSampledImageDimension,
+                samplerSelectedImageViews: frontend?.SamplerSelectedImageViews == true);
             if (GraphicsPrewarmResources(plan, record.Specialization, out var specialization) is not { } resources)
             {
                 stale = true;
@@ -3500,9 +3510,11 @@ internal sealed partial class ShaderProgramCache
                 stableImageLimits: host.GraphicsImageDescriptorLimits,
                 deviceRecordCounts: DeviceRecordCountPlan.Enabled && record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
-                preferHeapRecords: record.PreferHeapRecords);
+                preferHeapRecords: record.PreferHeapRecords, specializeSampledImageDimension: frontend?.SpecializeSampledImageDimension,
+                samplerSelectedImageViews: frontend?.SamplerSelectedImageViews == true);
             if (GraphicsPrewarmResources(plan, record.Specialization, out var specialization) is not { } resources)
             {
                 stale = true;

@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using System.Numerics;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.GnmMode.Libraries.VideoOut;
+using Silk.NET.Vulkan;
 
 namespace SharpEmu.GnmMode.Shaders;
 
@@ -52,7 +55,8 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         }
     }
 
-    public ulong CacheDomain => 0x47434E31_0000001B;
+    public ulong CacheDomain => 0x47434E31_00000022;
+    public bool SupersedesCacheDomain(ulong domain) => domain >> 32 == CacheDomain >> 32 && domain < CacheDomain;
     public uint VertexUserDataBase => 0;
     public bool HasVertexTables => false;
     public bool RequiresExplicitBufferLengths => true;
@@ -60,9 +64,51 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;
     public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.Normalize;
+    public Func<uint, (uint DataFormat, uint NumberFormat)?> DecodeAdditionalBufferFormat => GcnBufferDescriptor.DecodeAdditionalFormat;
     public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalize(words);
     public Func<long> ImageNormalizationVersion => NormalizationVersion;
     public ImageDescriptorNormalizer NormalizeImageDescriptor => _normalizeImageDescriptor;
+    public Func<ImageDimension, uint, ImageDimension> SpecializeSampledImageDimension => SampledImageDimension;
+    public bool SamplerSelectedImageViews => true;
+
+    private const uint ForceDegamma = 1u << 20;
+
+    public uint NormalizeSamplerForSelectedView(uint word0) => word0 & ~ForceDegamma;
+
+    public Format SelectSampledViewFormat(ReadOnlySpan<uint> image, ReadOnlySpan<uint> sampler)
+    {
+        if ((sampler[0] & ForceDegamma) == 0)
+            return Format.Undefined;
+
+        // Vulkan's sRGB view decodes each texel before filtering and preserves alpha.
+        return GuestPixelFormats.HostFormat(new TextureDescriptorWords(image).Format) switch
+        {
+            Format.R8Unorm => Format.R8Srgb,
+            Format.R8G8Unorm => Format.R8G8Srgb,
+            Format.R8G8B8A8Unorm => Format.R8G8B8A8Srgb,
+            Format.B8G8R8A8Unorm => Format.B8G8R8A8Srgb,
+            Format.BC1RgbUnormBlock => Format.BC1RgbSrgbBlock,
+            Format.BC1RgbaUnormBlock => Format.BC1RgbaSrgbBlock,
+            Format.BC2UnormBlock => Format.BC2SrgbBlock,
+            Format.BC3UnormBlock => Format.BC3SrgbBlock,
+            Format.BC7UnormBlock => Format.BC7SrgbBlock,
+            _ => Format.Undefined,
+        };
+    }
+
+    private static ImageDimension SampledImageDimension(ImageDimension dimension, uint format)
+    {
+        // Keep native BC decoding and bind a single row on devices that lack compressed 1D images.
+        if (GuestPixelFormats.BlockCompressedBytes((GuestPixelFormat)format) == 0)
+            return dimension;
+
+        return dimension switch
+        {
+            ImageDimension.Dim1D => ImageDimension.Dim1DOn2D,
+            ImageDimension.Dim1DArray => ImageDimension.Dim1DArrayOn2DArray,
+            _ => dimension,
+        };
+    }
 
     public uint[] NormalizeImageForResolution(ReadOnlySpan<uint> words, ShaderStage stage, ulong shaderHash, string source, bool allowPreparation) =>
         GcnImageDescriptor.Normalize(words, stage, shaderHash, source, _imageDetiler, deferPreparation: true, allowPreparation);
