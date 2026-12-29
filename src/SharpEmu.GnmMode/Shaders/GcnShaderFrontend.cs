@@ -69,14 +69,38 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         (clip.UserClipPlanes == 0 || primitiveType != (uint)GuestPrimitiveType.PointList ||
             clip.UserClipPlaneMode == 0 && !clip.UserClipPlaneNegateY);
 
+    private Vector4[]? _positionClipPlanes;
+
     public Vector4[]? PositionClipPlanes(ContextRegisters context)
     {
         var enabled = context.Clip.UserClipPlanes;
         if (enabled == 0 || context.Clip.ClipDisable) return null;
 
-        var planes = new Vector4[BitOperations.PopCount(enabled)];
-        WritePositionClipPlanes(context, enabled, planes);
-        return planes;
+        var cached = Volatile.Read(ref _positionClipPlanes);
+        if (cached is not null && cached.Length == BitOperations.PopCount(enabled) && PositionClipPlanesMatch(context, enabled, cached))
+            return cached;
+
+        // Draw records retain their planes, so publish a new immutable array only when coefficients change.
+        var snapshot = new Vector4[BitOperations.PopCount(enabled)];
+        WritePositionClipPlanes(context, enabled, snapshot);
+        Volatile.Write(ref _positionClipPlanes, snapshot);
+        return snapshot;
+    }
+
+    private static bool PositionClipPlanesMatch(ContextRegisters context, uint enabled, Vector4[] planes)
+    {
+        var registers = context.UnmodeledTableRegisters;
+        var next = 0;
+        for (var mask = enabled; mask != 0; mask &= mask - 1)
+        {
+            var register = ContextRegisterOffset.PaClUserClipPlane0X + (uint)BitOperations.TrailingZeroCount(mask) * 4;
+            var plane = planes[next++];
+            if (BitConverter.SingleToUInt32Bits(plane.X) != registers.GetValueOrDefault(register) ||
+                BitConverter.SingleToUInt32Bits(plane.Y) != registers.GetValueOrDefault(register + 1) ||
+                BitConverter.SingleToUInt32Bits(plane.Z) != registers.GetValueOrDefault(register + 2) ||
+                BitConverter.SingleToUInt32Bits(plane.W) != registers.GetValueOrDefault(register + 3)) return false;
+        }
+        return true;
     }
 
     public bool TryWritePositionClipPlanes(ContextRegisters context, Span<Vector4> planes)
