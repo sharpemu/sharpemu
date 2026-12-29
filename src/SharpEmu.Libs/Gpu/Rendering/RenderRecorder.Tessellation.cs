@@ -137,10 +137,38 @@ internal sealed partial class RenderRecorder
     // Whether a second run of the draw's hull leaves what the first one left. The hull runs twice when a batch ends in front of the draw, and when a worker
     // hands the draw over to the render thread behind the hull.
     internal static bool HullRunsAgain(ResolvedDraw draw) =>
-        draw.State.Programs?.Tessellation?.Hull.Input.Stage.Program is not { } hull ||
-        (!hull.CountsThroughDeviceAddresses && !Array.Exists(hull.Buffers, static buffer => buffer.Atomic) &&
+        draw.State.Programs is not { Tessellation.Hull.Input.Stage: { Program: { } hull } stage, VertexInput.Stage: var domain } ||
+        (!hull.WritesDeviceAddresses && !Array.Exists(hull.Buffers, static buffer => buffer.Atomic) &&
             !Array.Exists(hull.Images, static image => image.Written) &&
-            hull.Bindings?.Find(SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is null);
+            hull.Bindings?.Find(SharpEmu.ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is null && !ReadsItsStores(in stage, in domain));
+
+    // Whether the hull reads what it stores, through one descriptor or two: its second run would go on from what the first one left. A group that reads
+    // its factors back has stored them before, and what the domain program reads are the off-chip outputs.
+    private static bool ReadsItsStores(in ShaderStageResources hull, in ShaderStageResources domain)
+    {
+        var buffers = hull.Program!.Buffers;
+        for (var index = 0; index < buffers.Length; index++)
+        {
+            if (!buffers[index].Written || index == hull.Program.TessellationFactorBuffer) continue;
+            if (buffers[index].Read) return true;
+            var stored = BufferDescriptorWords.From(hull.Resources.Buffers[index]);
+            if (!Reads(in domain, stored.Address, 1) && Reads(in hull, stored.Address, stored.Footprint() ?? uint.MaxValue)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool Reads(in ShaderStageResources stage, ulong address, ulong size)
+    {
+        for (var index = 0; index < (stage.Program?.Buffers.Length ?? 0); index++)
+        {
+            if (!stage.Program!.Buffers[index].Read) continue;
+            var read = BufferDescriptorWords.From(stage.Resources.Buffers[index]);
+            if (address < read.Address + (read.Footprint() ?? uint.MaxValue) && read.Address < address + size) return true;
+        }
+
+        return false;
+    }
 
     // Records the hulls of the first draws whose slots fit into the rings together, each to run before all of the draws.
     // The caller passes draws with nothing between them in the stream: the guest left their hulls unordered against the

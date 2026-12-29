@@ -215,19 +215,44 @@ public sealed class TessellationHullBatchTests : IDisposable
         Assert.Throws<SerialRequiredException>(() => _recorder.Record(draws[2]));
     }
 
-    // A counter would count the patches of a hull twice that runs again.
+    // A hull can run again behind its draws, so it must not start from what its first run left: a counter would count the patches twice, and a word that
+    // it reads and stores would step twice. The tessellation outputs are only stored; those that the domain program reads count as such whatever range the
+    // descriptors of the hull name.
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
-    public void AHullThatCountsRunsOnlyWithItsDraw(bool counts, bool joins)
+    [InlineData("outputs", true)]
+    [InlineData("outputs under a long descriptor", true)]
+    [InlineData("counter", false)]
+    [InlineData("word it reads", false)]
+    [InlineData("word it reads through another descriptor", false)]
+    [InlineData("factor it reads", true)]
+    [InlineData("word at an address", false)]
+    public void AHullThatReadsWhatItStoresRunsOnlyWithItsDraw(string stores, bool joins)
     {
+        const ulong output = VertexBase + 0x2000;
+        var input = VertexBase + 0x4000;
         var draw = Assert.Single(Resolve(1024, 4));
         var hull = draw.State.Programs.Tessellation!.Hull.Input;
+        var second = stores == "word it reads through another descriptor" ? input + 0x100 : output;
+        if (stores == "outputs under a long descriptor")
+        {
+            input = VertexBase + 0x1000;
+            draw.State.Programs.VertexInput.Stage = Stage(new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Vertex, Buffers = [new BufferResourceInfo(true, false, false, false, false, 4)],
+            }, buffers: [BufferDescriptor(output, 4, 1024)]);
+        }
+
         hull.Stage = Stage(new ShaderProgramInfo
         {
             Stage = ShaderStageKind.Compute, Hash = 0x77, TessellationFactorBuffer = 0,
-            Buffers = [new BufferResourceInfo(false, true, false, false, false, 4), new BufferResourceInfo(true, true, counts, false, false, 4)],
-        }, buffers: [BufferDescriptor(VertexBase, 4, 1024), BufferDescriptor(VertexBase, 4, 1024)]);
+            UsesDeviceAddresses = true, WritesDeviceAddresses = stores == "word at an address",
+            Buffers =
+            [
+                new BufferResourceInfo(stores == "factor it reads", true, false, false, false, 4),
+                new BufferResourceInfo(stores is "counter" or "word it reads", true, stores == "counter", false, false, 4),
+                new BufferResourceInfo(true, false, false, false, false, 4),
+            ],
+        }, buffers: [BufferDescriptor(VertexBase, 4, 1024), BufferDescriptor(second, 4, 1024), BufferDescriptor(input, 4, 0x1000)]);
         Assert.Equal(joins, _recorder.TryAddHull(draw));
     }
 
