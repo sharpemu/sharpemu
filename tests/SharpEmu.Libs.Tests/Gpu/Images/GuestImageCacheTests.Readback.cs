@@ -501,8 +501,10 @@ public sealed partial class GuestImageCacheTests
     }
 
     // Other data on the first page of an image: a page the guest gets to is open for the image's bytes on it, too, so they are the new ones by then.
-    [Fact]
-    public void LinearReadback_AnAccessBesideAnImageLeavesNoOlderBytesOpen()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinearReadback_AnAccessBesideAnImageLeavesNoOlderBytesOpen(bool store)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -513,7 +515,7 @@ public sealed partial class GuestImageCacheTests
         harness.Acquire(ref request);
         Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, request.Description.Data.Size, 0x55aa55aau)));
 
-        Assert.True(harness.ReadFault(address + 0x100));
+        Assert.True(store ? harness.WriteFault(address + 0x100) : harness.ReadFault(address + 0x100));
 
         Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(address));
         Assert.Equal(0x55aa55aau, harness.ReadUInt32(imageAddress));
@@ -523,6 +525,45 @@ public sealed partial class GuestImageCacheTests
             Assert.Equal(0x55aa55aau, harness.ReadUInt32(page));
         }
 
+        harness.Shutdown();
+    }
+
+    // One word stored into an image: the guest reads the bytes of the write everywhere else, on the stored page and on the others, and so does the GPU.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LinearReadback_AStoreIntoAnImageKeepsTheRestOfTheWrite(bool queued)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var request = AsStorage(Color32(address, 0x1000));
+        harness.Images.SetLinearReadback(true);
+        var image = harness.Acquire(ref request);
+        Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(address, request.Description.Data.Size, 0x55aa55aau)));
+        if (queued) harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
+
+        var stored = address + 0x1010;
+        Assert.True(harness.WriteFault(stored));
+        harness.Write(stored, Bytes(0x01020304u));
+
+        for (var landed = false; ; landed = true)
+        {
+            for (var word = address; word < request.Description.Data.End; word += 4)
+            {
+                if (harness.Protection(word) == HostPageProtection.NoAccess) Assert.True(harness.ReadFault(word));
+                Assert.Equal(word == stored ? 0x01020304u : 0x55aa55aau, harness.ReadUInt32(word));
+            }
+
+            if (landed) break;
+            harness.Finish();
+        }
+
+        Assert.Equal(image, harness.Acquire(ref request));
+        var texels = harness.ReadImageBytes(harness.Image(image));
+        Assert.Equal(0x01020304u, BitConverter.ToUInt32(texels, 0x1010));
+        Assert.Equal(0x55aa55aau, BitConverter.ToUInt32(texels, 0x1014));
+        Assert.Equal(0x55aa55aau, BitConverter.ToUInt32(texels, 0x3000));
         harness.Shutdown();
     }
 
@@ -607,10 +648,10 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a guest store lands beside it on
+    // A pyramid bank the guest CPU reads: the GPU writes it through a 32-bit color view, a store of the emulator lands beside it on
     // its first page (the bank starts inside a page), and the flush must still publish it.
     [Fact]
-    public void ScheduledReadback_PublishesAfterAGuestStoreBesideTheImageOnItsEdgePage()
+    public void ScheduledReadback_PublishesAfterAStoreBesideTheImageOnItsEdgePage()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -622,8 +663,7 @@ public sealed partial class GuestImageCacheTests
         var imageIdentifier = harness.Acquire(ref request);
         Assert.True(harness.Images.IsReadbackScheduled(imageIdentifier));
         Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
-        Assert.True(harness.WriteFault(address + 0x6000));
-        harness.Write(address + 0x6000, Bytes(0x5a5a5a5au));
+        using (harness.Gpu.BeginManagedWrite(address + 0x6000, 4, emulatorWrite: true)) harness.Write(address + 0x6000, Bytes(0x5a5a5a5au));
         Assert.True(harness.Image(imageIdentifier).IsMaybeCpuDirty);
 
         harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());
@@ -636,7 +676,7 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    // A publication that cannot run at one flush (here a guest store into the image not uploaded yet) is not forgotten:
+    // A publication that cannot run at one flush (here a store over the image not uploaded yet) is not forgotten:
     // once the GPU writes the image again, the next flush publishes it without a new storage bind.
     [Fact]
     public void ScheduledReadback_StaysScheduledWhileItCannotBePublished()
@@ -650,8 +690,7 @@ public sealed partial class GuestImageCacheTests
         var request = AsStorage(Color32(imageAddress, 2));
         var imageIdentifier = harness.Acquire(ref request);
         Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, 8, 0x13579bdfu)));
-        Assert.True(harness.WriteFault(imageAddress));
-        harness.Write(imageAddress, Bytes(0x33333333u));
+        using (harness.Gpu.BeginManagedWrite(imageAddress, 8, emulatorWrite: true)) harness.Write(imageAddress, Bytes(0x33333333u, 0x44444444u));
         Assert.False(harness.Image(imageIdentifier).SafeToDownload);
 
         harness.Worker.Run(() => harness.Images.FlushScheduledReadbacks());

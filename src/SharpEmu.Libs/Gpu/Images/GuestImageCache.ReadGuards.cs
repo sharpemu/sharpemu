@@ -142,7 +142,8 @@ public sealed partial class GuestImageCache
         return null;
     }
 
-    // A store opens the pages it goes to and waits for nothing: a readback that lands later leaves the stored pages alone.
+    // For the emulator's own stores: a store of the guest finds the pages open (GuestGpuMemory.TryResolveFault). It opens the pages it goes to and waits
+    // for nothing: a readback that lands later leaves the stored pages alone.
     private bool OpenReadsForStore(ulong address, ulong size)
     {
         if (FindClosedReads(Volatile.Read(ref _closedReads), address, size) is null) return false;

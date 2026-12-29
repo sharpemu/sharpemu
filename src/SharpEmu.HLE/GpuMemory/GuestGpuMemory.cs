@@ -111,6 +111,8 @@ public sealed class GuestGpuMemory : IDisposable
         bool handled;
         if (kind == FaultKind.Write)
         {
+            // The page opens for reads, too, and the store may leave some of the bytes an image has on it: they land first.
+            _ = images?.LandForCpuRead(address, faultSize);
             handled = (buffers?.MarkCpuStore(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
         }
         else
