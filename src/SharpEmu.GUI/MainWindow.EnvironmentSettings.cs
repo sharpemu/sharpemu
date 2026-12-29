@@ -341,10 +341,21 @@ public partial class MainWindow
             }
         }
 
-        if (!string.IsNullOrWhiteSpace(selected) &&
-            !device.Choices.Any(c => string.Equals(c.Value, selected, StringComparison.OrdinalIgnoreCase)))
+        var selectedIsKnown = string.IsNullOrWhiteSpace(selected) ||
+            string.Equals(selected, "auto", StringComparison.OrdinalIgnoreCase) ||
+            device.Choices.Any(c => string.Equals(c.Value, selected, StringComparison.OrdinalIgnoreCase));
+        if (!selectedIsKnown)
         {
-            device.Choices.Add(LocalizedChoice.Literal(selected, selected));
+            // Device names are backend-specific; keep an unknown stored value on load,
+            // but reset to default when the backend is changed interactively.
+            if (_isLoadingGameSettings)
+            {
+                device.Choices.Add(LocalizedChoice.Literal(selected!, selected!));
+            }
+            else
+            {
+                selected = "auto";
+            }
         }
 
         foreach (var choice in device.Choices)
