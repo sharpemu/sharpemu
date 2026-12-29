@@ -63,6 +63,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
     public static void EnsureStarted(uint width, uint height)
     {
+        // A headless command-stream fixture has no SDL window or presentation device.
+        if (TestCommandStreamFactory is not null) return;
         if (width == 0 || height == 0)
         {
             return;
@@ -136,6 +138,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
     internal static bool QueryHdrOutputSupport()
     {
+        if (TestCommandStreamFactory is not null) return false;
         // The guest can query HDR before registering its first display buffer.
         EnsureStarted((uint)_videoOptions.Width, (uint)_videoOptions.Height);
         lock (_gate)
