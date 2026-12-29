@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Reflection;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -70,6 +71,31 @@ public sealed partial class GuestImageCacheTests
         Assert.True(harness.Acquire(ref request).IsValid);
         harness.Worker.Run(() => cache.TilerForTest.GetScratchBuffer(8UL << 20));
         harness.Finish();
+    }
+
+    [Fact]
+    public void AnImageOutOfUseStaysWhileTheBudgetHasRoom()
+    {
+        Assert.True(GuestImageCache.HasRoom(8UL << 30, (8UL << 30) - (1536UL << 20) - 1));
+        Assert.False(GuestImageCache.HasRoom(8UL << 30, (8UL << 30) - (1536UL << 20)));
+        Assert.False(GuestImageCache.HasRoom(0, 0));
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x400000, ReadWrite);
+        var request = Color32(address + 0x330000);
+        ResourceSlotIdentifier[] images = [harness.Find(ref request)];
+        void PassFrames(bool keepsWithRoom) => harness.Worker.Run(() =>
+        {
+            harness.Images.SetCollectionThresholds(0, 0, 0, 1, keepsWithRoom);
+            harness.Images.ResetRecency(images, 1);
+            for (var frame = 0; frame < 200; frame++) harness.Images.RunGarbageCollector(endsFrame: true);
+        });
+
+        if (harness.Images.HasRoomForTest) PassFrames(keepsWithRoom: true);
+        Assert.True(harness.Images.Contains(images[0]));
+        PassFrames(keepsWithRoom: false);
+        Assert.False(harness.Images.Contains(images[0]));
+        harness.Shutdown();
     }
 
     [Theory]
