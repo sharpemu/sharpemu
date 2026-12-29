@@ -613,17 +613,30 @@ public sealed partial class GuestImageCacheTests
 
     // The same texture bound again by a memoized shader stage, which reuses the acquired view unless the cache says
     // the texture changed: an image of another shape that drew into its memory since is such a change.
-    [Fact]
-    public unsafe void AMemoizedTextureOverMemoryAnImageOfAnotherShapeDrawsLater_ReadsEachNewerWrite()
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void AMemoizedTextureOverMemoryAnImageOfAnotherLayoutDrawsLater_ReadsEachNewerWrite(bool textureAlreadyWritten, bool sameExtent)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
         var texture = LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(128, 32, 1), 1, 4, 1);
         var textureId = harness.Acquire(ref texture);
-        var target = AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var target = sameExtent
+            ? AsColorTarget(texture)
+            : AsColorTarget(LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        if (sameExtent)
+            target.Description.TileMode = GuestTileMode.Standard4KB;
         var targetId = harness.Acquire(ref target);
         Assert.NotEqual(textureId, targetId);
+        if (textureAlreadyWritten)
+        {
+            ClearColor(harness, textureId, 0x00000000u);
+            Assert.True(harness.Image(textureId).IsGpuModified);
+        }
+
         foreach (var value in new[] { 0x11111111u, 0x22222222u })
         {
             ClearColor(harness, targetId, value);
@@ -631,6 +644,57 @@ public sealed partial class GuestImageCacheTests
             Assert.All(harness.ReadImageBytes(harness.Image(textureId)).Chunk(4), word => Assert.Equal(Bytes(value), word));
         }
 
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public unsafe void ANewerWriteToTheSameGuestLayoutPreservesTexelPositionsAcrossTransferLayouts()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int width = 128, height = 32, bytesPerTexel = 4;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var texture = LinearRequest(address, width * height * bytesPerTexel, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(width, height, 1), 1, bytesPerTexel, 1);
+        texture.Description.GuestLayoutKey = 1;
+        var textureId = harness.Acquire(ref texture);
+        var target = AsColorTarget(texture);
+        target.Description.TileMode = GuestTileMode.Standard4KB;
+        var targetId = harness.Acquire(ref target);
+        Assert.NotEqual(textureId, targetId);
+        ClearColor(harness, textureId, 0xFFFFFFFFu);
+
+        var texels = new byte[width * height * bytesPerTexel];
+        for (var row = 0; row < height; row++)
+        {
+            for (var column = 0; column < width; column++)
+            {
+                var offset = (row * width + column) * bytesPerTexel;
+                texels[offset] = (byte)column;
+                texels[offset + 1] = (byte)row;
+            }
+        }
+
+        var image = harness.Image(targetId);
+        harness.Worker.Run(() =>
+        {
+            using var upload = new GpuBuffer(harness.Vulkan.DeviceInfo, harness.Scheduler, GpuBufferUsage.Upload, 0, GpuBuffer.AllFlags, (ulong)texels.Length);
+            upload.Write(0, texels);
+            upload.Flush(0, (ulong)texels.Length);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var region = new BufferImageCopy
+            {
+                ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 0, 0, 1),
+                ImageExtent = new Extent3D(width, height, 1),
+            };
+            harness.Vulkan.Vk.CmdCopyBufferToImage(command, upload.Handle, image.Backing.Handle, ImageLayout.General, 1, &region);
+            harness.Scheduler.Finish();
+        });
+        harness.MarkGpuWritten(targetId);
+
+        ReuseOrAcquireTexture(harness, textureId, texture);
+        Assert.Equal(texels, harness.ReadImageBytes(harness.Image(textureId)));
         harness.Shutdown();
     }
 

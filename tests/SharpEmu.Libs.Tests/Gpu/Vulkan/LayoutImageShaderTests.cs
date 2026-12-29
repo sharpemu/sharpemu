@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
@@ -151,9 +152,10 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint[] registers, uint threadCount, bool imageInt64Atomics = false,
             Func<ResourceSpecialization, ResourceSpecialization>? specialize = null, ImageTestHarness? harness = null,
-            StableImageDescriptorLimits imageLimits = default, bool computeQuad = false)
+            StableImageDescriptorLimits imageLimits = default, bool computeQuad = false, Func<ImageDimension, uint, ImageDimension>? specializeDimension = null)
         {
-            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64, stableImageLimits: imageLimits);
+            Plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x5348_4152_5045_4D55, 0, 64,
+                stableImageLimits: imageLimits, specializeSampledImageDimension: specializeDimension);
             var snapshot = new ResourceSnapshot();
             var specialization = new ResourceSpecialization();
             Assert.True(ResourceMaterializer.Materialize(Plan, Inputs(registers), ref snapshot, ref specialization));
@@ -272,6 +274,62 @@ public sealed class LayoutImageShaderTests(HeadlessVulkanFixture fixture, ITestO
             ImageView = image.GetOrCreateView(ImageViewDescription.Default with { Format = image.Backing.Format, Usage = ImageUsageFlags.StorageBit, BaseLevel = mip, LevelCount = 1 }),
             ImageLayout = ImageLayout.General,
         };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void CompressedOneDimensionalImagesKeepGuestMipLayerAndQueryOperands(bool arrayed)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+
+        var layers = arrayed ? 2u : 1u;
+        var dimension = arrayed ? 4u : 0u;
+        var registers = UserData();
+        var words = RegisterWords.Texture(FirstImageAddress << 8, GuestPixelFormat.Bc1UNorm, 8, 1,
+            arrayed ? GuestImageType.Color1DArray : GuestImageType.Color1D, lastLevel: 1, maxMip: 1, layers: layers);
+        words.CopyTo(registers, FirstImageRegister);
+        var program = Program(
+            MoveVector(0, 0, BitConverter.SingleToUInt32Bits(0.125f)),
+            MoveVector(8, 1, BitConverter.SingleToUInt32Bits(1f)),
+            MoveVector(16, 2, arrayed ? BitConverter.SingleToUInt32Bits(1f) : 0u),
+            MoveVector(24, 3, 0),
+            Image(32, "ImageSampleL", FirstImageRegister, SamplerRegister, dimension, dmask: 1),
+            BufferAccess(40, "BufferStoreDword", ResultRegister, vectorData: 4),
+            MoveVector(48, 0, 1),
+            Image(56, "ImageGetResinfo", FirstImageRegister, dimension: dimension, dmask: 15),
+            BufferAccess(64, "BufferStoreDwordx4", ResultRegister, offset: 4, vectorData: 4, dwords: 4),
+            EndProgram(72));
+        var frontend = new GcnShaderFrontend();
+        using var run = new Run(vulkan, program, registers, 1, specializeDimension: frontend.SpecializeSampledImageDimension);
+        var resource = Assert.Single(run.Resources.Info.Images);
+        Assert.Equal(arrayed ? ImageDimension.Dim1DArrayOn2DArray : ImageDimension.Dim1DOn2D, resource.Dimension);
+        var request = ImageRequestBuilders.Texture(words, ImageRequestBuilders.ShapeOf(resource)).Request;
+        var image = run.Harness.CreateImage(request.Description);
+        var copies = ImageTestHarness.WholeImageCopies(image.Description, 0);
+        var compressed = new byte[24 * layers];
+        ulong offset = 0;
+        for (var index = 0; index < copies.Length; index++)
+        {
+            var copy = copies[index];
+            copies[index].BufferOffset = offset;
+            if (copy.ImageSubresource.MipLevel == 1 && copy.ImageSubresource.BaseArrayLayer == layers - 1)
+                BinaryPrimitives.WriteUInt16LittleEndian(compressed.AsSpan((int)offset), 0xF800);
+            offset += (copy.ImageExtent.Width + 3) / 4 * 8;
+        }
+        run.Harness.UploadImage(image, compressed, copies);
+        var views = new Dictionary<int, DescriptorImageInfo[]> { [run.ResourceAt(FirstImageAddress)] =
+            [new() { ImageView = image.GetOrCreateView(request.View), ImageLayout = ImageLayout.General }] };
+        run.Dispatch(run.BindImages(views, [run.Runner.CreateSampler(Filter.Nearest, maxLod: 1)]),
+            command => image.Transition(AccessFlags.ShaderReadBit, null, command));
+
+        Assert.Equal(BitConverter.SingleToUInt32Bits(1f), run.ResultWord(0));
+        Assert.Equal(4u, run.ResultWord(1));
+        Assert.Equal(arrayed ? layers : 0u, run.ResultWord(2));
+        Assert.Equal(0u, run.ResultWord(3));
+        Assert.Equal(2u, run.ResultWord(4));
+        run.Harness.AssertNoValidationMessages();
+    }
 
     [Fact]
     public void SampledClassArray_SamplesEachElementThroughTheLayout()

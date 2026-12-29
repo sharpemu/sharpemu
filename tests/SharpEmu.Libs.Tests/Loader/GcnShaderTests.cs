@@ -22,6 +22,53 @@ public sealed class GcnShaderTests
     private const ulong Address = 0x100000000;
 
     [Fact]
+    public void GcnSampledViewsKeepForceDegammaSeparateForTheSameTexture()
+    {
+        var frontend = new GcnShaderFrontend();
+        var program = new Gen5ShaderProgram(Address,
+        [
+            ResourceTestProgram.Image(0, "ImageSample", 0, 8),
+            ResourceTestProgram.Image(8, "ImageSample", 0, 12),
+            ResourceTestProgram.EndProgram(16),
+        ]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 0x1239, 0, 16,
+            samplerSelectedImageViews: frontend.SamplerSelectedImageViews);
+        Assert.Equal(2, plan.Info.SampledPairs.Count);
+        Assert.Equal(2, plan.Info.Images.Count);
+        Assert.Equal(plan.Info.Images[0].Source, plan.Info.Images[1].Source);
+        Assert.Equal(0, plan.Info.Images[0].ViewSampler);
+        Assert.Equal(1, plan.Info.Images[1].ViewSampler);
+
+        uint[] guestImage = [0x123456, 10u << 20, 63, (9u << 28) | (8u << 20) | 0xFAC, 63u << 13, 0, 0, 0];
+        var normalized = GcnImageDescriptor.Normalize(guestImage, ShaderStage.Pixel, 0x1239, "test");
+        Assert.Equal(Silk.NET.Vulkan.Format.R8G8B8A8Srgb, frontend.SelectSampledViewFormat(normalized, [1u << 20, 0, 0, 0]));
+        Assert.Equal(Silk.NET.Vulkan.Format.Undefined, frontend.SelectSampledViewFormat(normalized, [0, 0, 0, 0]));
+
+        var nativePlan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 0x123A, 0, 16);
+        Assert.Equal(-1, Assert.Single(nativePlan.Info.Images).ViewSampler);
+    }
+
+    [Fact]
+    public void AluLoweringDoesNotReserveRegistersForCompareExecOrClampedReciprocal()
+    {
+        var compare = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vopc, GcnAluLowering.CompareExec + "EqF32",
+            [0], [Gen5Operand.Vector(3), Gen5Operand.Vector(4)], [], null);
+        var destination = Gen5Operand.Vector(5);
+        var clamp = new Gen5ShaderInstruction(4, Gen5ShaderEncoding.Vop1, GcnAluLowering.Prefix + "RcpClampF32",
+            [0], [destination], [destination], null);
+        var program = new Gen5ShaderProgram(Address, [compare, clamp]);
+        var occupied = new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Vop1, "VMovB32", [0],
+            [.. Enumerable.Range(0, 128).Select(index => Gen5Operand.Scalar((uint)index)),
+                .. Enumerable.Range(0, 256).Select(index => Gen5Operand.Vector((uint)index))], [], null);
+
+        Assert.True(GcnAluLowering.TryLower(program, [occupied], out var lowered, out var error), error);
+        Assert.Equal(["VCmpEqF32", "SMovB64", "VRcpF32", "VMinF32", "VMaxF32"],
+            lowered.Instructions.Select(instruction => instruction.Opcode));
+        Assert.Equal([Gen5Operand.Scalar(126)], lowered.Instructions[1].Destinations);
+        Assert.All(lowered.Instructions.Skip(2), instruction => Assert.Equal(destination, Assert.Single(instruction.Destinations)));
+    }
+
+    [Fact]
     public void ConcurrentDecodesKeepEachShadersCapturedUserData()
     {
         var memory = Binary(0xF0800F00, 0, 0xBF810000);
@@ -279,9 +326,10 @@ public sealed class GcnShaderTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LoweredImageProjectionsKeepTheirAddressPitchAndFormat(bool store)
+    [InlineData(false, 0u)]
+    [InlineData(true, 0u)]
+    [InlineData(true, 3u)]
+    public void LoweredImageProjectionsKeepTheirAddressPitchAndFormat(bool store, uint lastLevel)
     {
         var original = Decode(store ? 0xF0200F00u : 0xF0000F00u, 0x00020400, 0xBF810000);
         Assert.True(GcnStorageImageLowering.TryLower(original, out var program, out var error), error);
@@ -290,7 +338,7 @@ public sealed class GcnShaderTests
             normalizeImageDescriptor: GcnImageDescriptor.Normalize);
         uint[] userData = [0, 0, 0, 0, 0, 0, 0, 0,
             0x10, (4u << 20) | (7u << 26), 6u | (4u << 14),
-            (9u << 28) | (8u << 20) | 0xFAC, 15u << 13, 0, 0, 0];
+            (9u << 28) | (8u << 20) | (lastLevel << 16) | 0xFAC, 15u << 13, 0, 0, 0];
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = userData },
@@ -299,6 +347,14 @@ public sealed class GcnShaderTests
         Assert.Equal(0x1000UL, buffer.Address);
         Assert.Equal(16u * 5u * 4u, buffer.RecordCount);
         Assert.Equal(22u, buffer.Format);
+
+        if (lastLevel != 0)
+        {
+            userData[11] |= (lastLevel + 1) << 12;
+            Assert.Throws<InvalidDataException>(() => ResourceMaterializer.Materialize(plan,
+                new ResourceRuntimeInputs { UserData = userData }, ref snapshot, ref specialization, out _));
+            userData[11] &= ~(15u << 12);
+        }
 
         userData[9] = (44u << 20) | (7u << 26);
         if (store)
@@ -370,6 +426,20 @@ public sealed class GcnShaderTests
         Assert.Equal(original.Instructions.Select(instruction => instruction.Pc), program.Instructions.Select(instruction => instruction.Pc));
 
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Pixel, 0x1239, 0, 16);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.Equal(SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Sampled, Assert.Single(plan.Info.Images).ResourceClass);
+    }
+
+    [Fact]
+    public void ComputeImageLoadMipKeepsTheExplicitLodOnTheSampledImage()
+    {
+        var original = Decode(0xF0040F00, 0x00020400, 0xBF810000);
+        Assert.True(GcnStorageImageLowering.TryLower(original, out var program, out var error), error);
+        var load = Assert.Single(program.Instructions, instruction => instruction.Opcode == "ImageLoadMip");
+        var image = Assert.IsType<Gen5ImageControl>(load.Control);
+        Assert.Equal(0u, image.VectorAddress);
+        Assert.Equal(8u, image.ScalarResource);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0x123A, 0, 16);
         Assert.Empty(plan.Info.Buffers);
         Assert.Equal(SharpEmu.ShaderCompiler.Resources.ImageResourceClass.Sampled, Assert.Single(plan.Info.Images).ResourceClass);
     }
@@ -486,6 +556,35 @@ public sealed class GcnShaderTests
         uint[] descriptor = [0x1000, (4u << 20) | (7u << 26), 1024,
             (10u << 28) | (13u << 20) | (1u << 16) | 0xFAC, (1031u << 13), 0, 0, 0];
         Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBB, "test-3d"));
+    }
+
+    [Fact]
+    public void GcnLinearVolumeUsesGuestPitchForEveryDepthSlice()
+    {
+        const uint width = 4, height = 4, depth = 4, pitch = 16;
+        const ulong address = 0x100000;
+        uint[] descriptor = [(uint)(address >> 8), 10u << 20, (width - 1) | ((height - 1) << 14),
+            (10u << 28) | (8u << 20) | 0xFAC, ((pitch - 1) << 13) | (depth - 1), 0, 0, 0];
+        var frontend = new GcnShaderFrontend();
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xD521, "test-linear-volume");
+        var shape = new ShaderImageShape(true, false, false, false, false, TextureNumericClass.Float);
+        var request = frontend.ResolveTexture(normalized, shape, 0xD521, 0).Request;
+        var description = request.Description;
+        Assert.True(description.IsVolume);
+        Assert.Equal(pitch, description.Pitch);
+        Assert.Equal(depth, description.Extent.Depth);
+        const ulong sliceBytes = pitch * height * 4;
+        Assert.Equal((address, depth * sliceBytes), (description.Data.Address, description.Data.Size));
+        var transfer = TextureTransferLayout.Compute(description.GuestFormat, width, height, 1, depth,
+            description.TileMode, description.Data.Size, false, true, "test-linear-volume", description.Pitch);
+        var slices = transfer.BuildCopies();
+        Assert.Equal(depth, (uint)slices.Count);
+        for (var index = 0; index < slices.Count; index++)
+        {
+            Assert.Equal(pitch, slices[index].BufferRowLength);
+            Assert.Equal((ulong)index * sliceBytes, slices[index].BufferOffset);
+            Assert.Equal(index, slices[index].ImageOffset.Z);
+        }
     }
 
     [Theory]
