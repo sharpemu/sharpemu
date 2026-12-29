@@ -1187,7 +1187,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
                 // The prologue can wait for a label, which runs what else has completed, or give an image its source: both can merge a buffer the segment
                 // was recorded with. The old one is copied and retired in front of the segment, so what that writes would be lost.
-                if (_bufferCache.OwnerGeneration != owners && !_bufferCache.ValidateSliceBuffers(segment.Requests.Buffers))
+                // Its stores are commands of its own, which name their buffer without a use of it.
+                if (_bufferCache.OwnerGeneration != owners && !(_bufferCache.ValidateSliceBuffers(segment.Requests.Buffers) &&
+                    segment.Requests.Stores.TrueForAll(store => store.Buffer is not { } buffer || _bufferCache.HoldsSliceStore(buffer, store.Address, store.Size))))
                 {
                     _bufferCache.ReportsRunLater = false;
                     _slicesInvalid.Increment();

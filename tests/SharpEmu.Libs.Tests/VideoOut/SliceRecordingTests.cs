@@ -1083,9 +1083,12 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     // The join waits for a label over a binding of the segment. That runs what else has completed: a fault scan gives the pages next to the binding a
-    // buffer, which takes in the one the segment was recorded with. What the segment writes belongs in the new one.
-    [Fact]
-    public void ASegmentWhoseBufferIsMergedDuringItsJoinDoesNotWriteToTheOldOne()
+    // buffer, which takes in the one the segment was recorded with. What the segment writes belongs in the new one, also when it is a store of the
+    // command stream that nothing else of the segment binds.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASegmentWhoseBufferIsMergedDuringItsJoinDoesNotWriteToTheOldOne(bool store)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1095,21 +1098,30 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         const ulong window = GuestBufferCache.DeviceAddressFaultWindow, page = GuestBufferCache.CachingPageSize;
         var mapped = harness.MapBacked(2 * window, ImageCacheTestSupport.ReadWrite);
         var address = (mapped + window - 1) & ~(window - 1);
+        var binding = store ? harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite) : address;
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_scheduler", harness.Scheduler);
         SetHostField(host, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
         var (joined, merged) = presenter.Run(() =>
         {
             var old = cache.ObtainBuffer(address, 2 * page, isWritten: false, allowStream: false).Buffer;
+            var bound = cache.ObtainBuffer(binding, 2 * page, isWritten: false, allowStream: false).Buffer;
             var fault = (address + 8 * page) / page;
             cache.FaultBuffer.Fill(fault / 32 * 4, 4, 1u << (int)(fault % 32));
             cache.ProcessFaultBuffer();
             var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
-            var label = pending.AddAfterPending(0, address + 0x100, 4, 7, requireCompletion: true)!;
+            var label = pending.AddAfterPending(0, binding + 0x100, 4, 7, requireCompletion: true)!;
             pending.Register(label, harness.Scheduler.QueueMemoryPublication(() => pending.Publish(label, static () => { }), harness.Scheduler.CurrentTick));
             harness.Scheduler.Flush();
 
-            var (slice, segment) = NewSegment(presenter, cache.RefreshSnapshot().Serial, new BufferSliceUse(address, 0x200, Written: true, Texel: false, InvalidateImages: false, old));
+            var (slice, segment) = NewSegment(presenter, cache.RefreshSnapshot().Serial, new BufferSliceUse(binding, 0x200, Written: true, Texel: false, InvalidateImages: false, bound));
+            if (store)
+            {
+                var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+                var stores = (System.Collections.IList)requests.GetType().GetField("Stores")!.GetValue(requests)!;
+                stores.Add(Activator.CreateInstance(stores.GetType().GetGenericArguments()[0], address, 0x40ul, old));
+            }
+
             var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
             harness.Scheduler.BeginRecording(worker);
             _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), old.Handle, old.Offset(address), 0x40, 0xCAFEF00D);
