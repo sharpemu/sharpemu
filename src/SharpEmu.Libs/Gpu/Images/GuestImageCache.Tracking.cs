@@ -1040,14 +1040,20 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
         {
             var image = _slots[imageIdentifier];
-            if (image.DepthOwner.IsValid || !image.Overlaps(address, size))
+            if (!image.Overlaps(address, size))
             {
                 continue;
             }
 
+            // A stencil plane too: its depth hands the plane over when it lets go of it, by then behind this write.
             if (image.IsGpuModified)
             {
                 image.MarkRawWriteAfterGpuWrite();
+                continue;
+            }
+
+            if (image.DepthOwner.IsValid)
+            {
                 continue;
             }
 
