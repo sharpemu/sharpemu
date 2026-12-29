@@ -15,6 +15,28 @@ namespace SharpEmu.Libs.Tests.Memory.GuestMemory;
 public sealed unsafe class PhysicalVirtualMemoryBackedTests
 {
     [Fact]
+    public void LowFixedRangesExcludeHostAllocationsAndAcceptDirectMappingsAfterClear()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        const ulong size = 2UL << 20;
+        var host = HostViewMemory.Create();
+        using var memory = new PhysicalVirtualMemory(viewHost: host, backingBytes: size);
+        var address = memory.EnumerateFreeHostRanges(0x2_0000_0000, 0x7_0000_0000, 32UL << 20, size).First();
+        memory.HoldLowFixedAddresses();
+        memory.HoldLowFixedAddresses();
+        for (var pass = 0; pass < 2; pass++)
+        {
+            Assert.Equal(0UL, host.ReserveHole(address, host.Granularity));
+            Assert.True(memory.TryHoldRange(address, size));
+            Assert.True(memory.TryMapBacked(address, size, 0, GuestPageProtection.Read | GuestPageProtection.Write, out _));
+            *(ulong*)address = Marker;
+            Assert.True(memory.TryResolveBackingAlias(address, size, out var alias));
+            Assert.Equal(Marker, *(ulong*)alias);
+            memory.Clear();
+        }
+    }
+
+    [Fact]
     public void PhysicalBackingCommitsOnlyOffsetsMappedOrCleared()
     {
         if (!OperatingSystem.IsWindows()) return;

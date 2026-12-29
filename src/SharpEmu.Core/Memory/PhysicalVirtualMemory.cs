@@ -1420,6 +1420,8 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         return _backedSpace!.TryReserveFreeRange(address, size);
     }
 
+    internal void HoldLowFixedAddresses() => _backedSpace!.HoldLowFixedAddresses();
+
     public bool PrepareForNativeGpuInterop(ulong apertureAddress, ulong apertureSize)
     {
         if (!OperatingSystem.IsWindows())
