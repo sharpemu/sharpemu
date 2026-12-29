@@ -645,6 +645,8 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public void NoteWholeWrite(ulong address, ulong size) => Calls.Add($"whole_write {address:X} {size:X}");
 
+    public void NoteGpuFill(ulong address, ulong size, uint value) => Calls.Add($"gpu_fill {address:X} {size:X} {value:X8}");
+
     public Exception Fatal(string message) => new RenderExecutorFatalException(message);
 }
 

@@ -432,6 +432,16 @@ public unsafe class GpuBuffer : IDisposable
         }
     }
 
+    // By guest address.
+    private FilledRanges? _fills;
+
+    internal FilledRanges Fills => _fills ??= new();
+
+    internal void InheritFills(GpuBuffer from)
+    {
+        foreach (var (begin, end, value) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value);
+    }
+
     public void AddStreamScore(int score) => StreamScore += score;
 
     // The highest scheduler tick whose command buffer may write this buffer on the GPU.
@@ -482,6 +492,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         size = Math.Min(size, Size - offset);
+        _fills?.Remove(RangeBegin + offset - Offset(RangeBegin), size);
         _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
         if (alsoInGuestMemory)
         {

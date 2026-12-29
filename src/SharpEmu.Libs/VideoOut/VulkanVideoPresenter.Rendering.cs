@@ -2456,6 +2456,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.NoteKnownGpuContents(address, words);
         }
 
+        public void NoteGpuFill(ulong address, ulong size, uint value)
+        {
+            if (_worker) Requests.Fills.Add(address, size, value);
+            else _bufferCache.NoteGpuFill(address, size, value);
+        }
+
         public void ResolveImage(ResourceSlotIdentifier source, uint sourceMip, uint sourceLayer, ResourceSlotIdentifier destination, uint destinationMip, uint destinationLayer)
         {
             if (_worker)

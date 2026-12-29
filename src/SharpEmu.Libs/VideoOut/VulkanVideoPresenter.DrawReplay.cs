@@ -441,6 +441,12 @@ internal static unsafe partial class VulkanVideoPresenter
                     return DispatchHostMiss(6);
                 }
             }
+            else
+            {
+                // The segment has these buffers already. What the dispatch before this one filled them with is written over.
+                foreach (ref readonly var held in _dispatchStorage.AsSpan(0, _dispatchStorageCount))
+                    if (held.Resource.Written) Requests.Fills.Remove(held.Address, held.Size);
+            }
 
             // Only a pushed set can take one binding again. When the native state is shadowed, the shadow must still hold the
             // sealed set, so the new descriptor can replace its entry there.

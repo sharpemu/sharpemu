@@ -442,6 +442,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void ReadMemory(ulong guestAddress, ulong size, bool isWrite = false)
     {
+        if (!isWrite && _relay.IsGpuQueueThread && TryLandFills(guestAddress, size)) return;
         if (!ReadMemoryOrAwaitShutdown(guestAddress, size, isWrite))
         {
             throw SubmissionScheduler.Fatal($"Cannot download buffer data after a failed shutdown: addr=0x{guestAddress:X16} size=0x{size:X16}");
@@ -1632,6 +1633,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, destinationOffset) = ObtainBuffer(guestAddress, size, true, true, bufferIdentifier);
         destination.Fill(destinationOffset, size, value);
+        destination.Fills.Add(guestAddress, size, value);
         images.CompleteFilledRows();
         // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
         // later metadata inspection reads.
@@ -4686,6 +4688,35 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         });
     }
 
+    // The write of the GPU noted last fills the range with the word.
+    public void NoteGpuFill(ulong address, ulong size, uint value) => FindOwner(address, size)?.Fills.Add(address, size, value);
+
+    // A title clears the metadata of a surface on the GPU and uses the surface next. What it cleared is known, so the use need not wait for the GPU.
+    private bool TryLandFills(ulong address, ulong size)
+    {
+        LandReports();
+        if (FindOwner(address, size) is not { } owner || _faults.UnpublishedWriterTick != 0 || _storeDiff.AnyTracked(address, size) ||
+            HasGuestPublication?.Invoke(address, size) == true || ImageCache?.AwaitsGuestWrites(address, size) == true) return false;
+        using var gate = _reportGate.EnterScope();
+        foreach (var span in _gpuModifiedRanges.GetOverlappingRanges(address, size))
+        {
+            var last = Math.Min(span.End, address + size);
+            for (var next = Math.Max(span.Address, address); next < last;)
+            {
+                if (!owner.Fills.TryGet(next, out var end, out var value)) return false;
+                var length = Math.Min(end, last) - next;
+                if (((next | length) & 3) != 0 || !TryWriteFillToBacking(next, length, value)) return false;
+                using (WriteGpuModified())
+                    _gpuModifiedRanges.Remove(next, length);
+                BumpGpuModifiedVersion(next, length);
+                ClearGpuDirtyPagesOfRemovedRange(next, length);
+                next += length;
+            }
+        }
+
+        return true;
+    }
+
     // A store the command stream computed, over GPU-dirty pages: the GPU copy takes it behind the earlier GPU work
     // and the guest backing takes it as well, so its bytes leave GPU ownership while the bytes around them keep theirs.
     public bool TryWriteOverGpuBytes(ulong guestAddress, ReadOnlySpan<byte> data)
@@ -5244,6 +5275,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             newBuffer.CopyFrom(_scheduler.Current, overlap, overlap.Offset(overlap.RangeBegin), newBuffer.Offset(overlap.RangeBegin), overlap.RangeSize);
         }
 
+        newBuffer.InheritFills(overlap);
         DeleteBuffer(overlappingBufferIdentifier);
     }
 

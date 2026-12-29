@@ -301,10 +301,7 @@ internal sealed partial class RenderRecorder
             }
 
             _host.EndComputeImageSnapshot(imageSnapshot, bindings);
-            if (record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { } known)
-            {
-                _host.NoteKnownGpuContents(known.Address, known.Words);
-            }
+            NoteContents(record, computeProgram);
 
             if (DispatchReplayEnabled && record.IndirectArgumentsAddress == 0 && !record.GpuThreadCounts && threadDispatch is null && imageSnapshot == 0 &&
                 IsDispatchReplayable(program) && _host.CurrentItemSequence is var sequence and not 0)
@@ -414,10 +411,7 @@ internal sealed partial class RenderRecorder
         _host.Dispatch(groupsX, groupsY, groupsZ);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);
-        if (computeProgram.KnownWrite is { } known)
-        {
-            _host.NoteKnownGpuContents(known.Address, known.Words);
-        }
+        NoteContents(record, computeProgram);
 
         _dispatchReplayStage = stage;
         _dispatchReplaySequence = sequence;
@@ -425,6 +419,21 @@ internal sealed partial class RenderRecorder
         _host.SealDispatchReplay();
         _dispatchReplays.Increment();
         return true;
+    }
+
+    // What the dispatch leaves in memory, where its decode knows it.
+    private void NoteContents(ResolvedDispatch record, ComputeProgram program)
+    {
+        if (record.IndirectArgumentsAddress != 0) return;
+        if (program.KnownWrite is { } known)
+        {
+            _host.NoteKnownGpuContents(known.Address, known.Words);
+            if (known.Dense && known.Words.IndexOfAnyExcept(known.Words[0]) < 0) _host.NoteGpuFill(known.Address, (ulong)known.ByteCount, known.Words[0]);
+        }
+
+        var (x, y, z) = PhysicalGroups(program.Input, record);
+        if ((record.ConstantFill ?? record.BoundedFill) is { } fill && !ShaderCompiler.LocalDataShareSpill.ExceedsDevice(x, y, z, _host.MaxComputeWorkGroupCount))
+            _host.NoteGpuFill(fill.Address, fill.Size, fill.Value);
     }
 
     // A compute fill or copy the host did not take runs as a dispatch that writes every dword of its range. The images inside the

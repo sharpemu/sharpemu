@@ -402,6 +402,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int LeftImages;
         public ReadOnlySpan<ImageSliceUse> ItemImages => CollectionsMarshal.AsSpan(Images)[..^LeftImages];
         public List<GuestSpan>? GpuWordCopies;
+        // What the last write of the segment to a range filled it with.
+        public readonly FilledRanges Fills = new();
         public long BufferSerial;
         public long? CleanBufferEpoch;
         public bool Graphics;
@@ -562,6 +564,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PendingMetadataWriter = 0;
             LeftImages = 0;
             GpuWordCopies?.Clear();
+            Fills.Clear();
             BufferSerial = 0;
             CleanBufferEpoch = null;
             Graphics = false;
@@ -1199,6 +1202,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return RefuseSegment(13);
                 }
 
+                // Only a segment that runs leaves them: the items of a refused one run again from the first.
+                foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);
@@ -2156,6 +2161,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             Requests.Stores.Add(new SliceStore(address, size, backed ? buffer : null));
             _segmentStores.Add((address, address + size, backed));
+            Requests.Fills.Remove(address, size);
             _sliceStores.Increment();
         }
 
@@ -2444,9 +2450,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw Serial("pending publication", resumable: true);
             }
 
-            if (isWritten && _segmentStores.Count != 0 && OverlapsSegmentStore(address, size))
+            if (isWritten)
             {
-                throw Serial("slice store write", resumable: true);
+                if (_segmentStores.Count != 0 && OverlapsSegmentStore(address, size)) throw Serial("slice store write", resumable: true);
+                Requests.Fills.Remove(address, size);
             }
 
             ref var entry = ref SliceUse(address, size);

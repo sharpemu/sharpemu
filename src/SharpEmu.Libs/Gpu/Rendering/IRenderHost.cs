@@ -416,6 +416,11 @@ public interface IRenderHost
     {
     }
 
+    // The dispatch recorded last fills the range with the word.
+    void NoteGpuFill(ulong address, ulong size, uint value)
+    {
+    }
+
     // Clears the bound color targets to one colour in place of the draw.
     void ClearColorTargets(ReadOnlySpan<ColorTargetState> targets, SolidColorClear clear);
 
