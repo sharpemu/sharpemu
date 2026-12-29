@@ -409,6 +409,21 @@ public sealed class GcnShaderTests
         Assert.Equal(0u, descriptor.MaxMip);
     }
 
+    [Fact]
+    public void GatherWithOffsetReadsThePackedOffsetBeforeBothCoordinates()
+    {
+        var program = Decode(0xF1400800, 0x00410407, 0xBF810000);
+        var instruction = program.Instructions[0];
+        Assert.Equal("ImageGather4O", instruction.Opcode);
+        var image = Assert.IsType<Gen5ImageControl>(instruction.Control);
+        Assert.Equal(8u, image.Dmask);
+        Assert.Equal(new uint[] { 7, 8, 9 }, image.AddressRegisters);
+        Assert.Equal(4u, image.VectorData);
+        Assert.Equal(4u, image.ScalarResource);
+        Assert.Equal(8u, image.ScalarSampler);
+        Assert.Equal(8u, program.Instructions[1].Pc);
+    }
+
     [Theory]
     [InlineData(0u, "ImageLoad")]
     [InlineData(1u, "ImageLoadMip")]

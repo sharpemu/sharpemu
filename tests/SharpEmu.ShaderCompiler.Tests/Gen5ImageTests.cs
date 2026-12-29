@@ -221,6 +221,20 @@ public sealed class Gen5ImageTests
         Assert.Contains(instructions, item => item.Opcode == SpirvOp.ImageDrefGather);
     }
 
+    [Fact]
+    public void GatherWithOffsetUsesTheAlphaComponentAndDynamicOffset()
+    {
+        var module = CompileImageOperation("ImageGather4O", dimension: 1, dmask: 8, unifiedFormat: 22u);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(module);
+        var instructions = ReadSpirvInstructions(module);
+        var gather = Assert.Single(instructions, item => item.Opcode == SpirvOp.ImageGather);
+        var component = Assert.Single(instructions, item => item.Opcode == SpirvOp.Constant &&
+            item.Operands[1] == gather.Operands[4]);
+        Assert.Equal(3u, component.Operands[2]);
+        Assert.Equal(0x10u, gather.Operands[5]);
+        Assert.NotEqual(0u, gather.Operands[6]);
+    }
+
     [Theory]
     [InlineData("ImageGather4")]
     [InlineData("ImageGather4Lz")]

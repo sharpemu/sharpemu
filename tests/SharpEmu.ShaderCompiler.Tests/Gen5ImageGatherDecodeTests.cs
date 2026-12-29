@@ -14,6 +14,7 @@ public sealed class Gen5ImageGatherDecodeTests
     [InlineData(0x48u, "ImageGather4C")]
     [InlineData(0x4Cu, "ImageGather4CL")]
     [InlineData(0x4Fu, "ImageGather4CLz")]
+    [InlineData(0x50u, "ImageGather4O")]
     [InlineData(0x54u, "ImageGather4LO")]
     public void GatherOpcodesDecodeAsImageOperations(uint opcode, string expected)
     {
