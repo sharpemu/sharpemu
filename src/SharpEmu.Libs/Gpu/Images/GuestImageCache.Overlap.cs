@@ -644,6 +644,23 @@ public sealed partial class GuestImageCache
             return cachedImageIdentifier;
         }
 
+        // Colour bits are no depth. A depth target with HTile over them starts like one in unused memory, cleared by its HTile.
+        var startsCleared = role == ImageRole.DepthTarget && requested.Metadata.Kind == MetadataKind.Htile &&
+            !cachedInfo.IsDepth && !ViewFormatRules.IsDepthCompatible(cachedInfo.PixelFormat);
+        if (startsCleared && requested.Data.Size >= cachedInfo.Data.Size)
+        {
+            PublishScheduledReadbackBeforeReplacement(cachedImageIdentifier);
+            var cleared = InsertImage(requested);
+            if (cached.Binding.IsBound || cached.Binding.IsTarget)
+            {
+                cached.Binding.NeedsRebind = true;
+                BumpStateEpoch();
+            }
+
+            ReleaseImage(cachedImageIdentifier);
+            return cleared;
+        }
+
         // The surface keeps its one depth image, which takes the colour bits. A second one beside it would go on serving the reads
         // after the next depth write.
         if (role == ImageRole.Texture && requested.IsDepth && !cachedInfo.IsDepth && FindDepthImage(requested) is { IsValid: true } depthImage)
@@ -688,7 +705,8 @@ public sealed partial class GuestImageCache
             replacementInfo.Resources = merged;
         }
 
-        replacementInfo.HtileClearMask = 0;
+        // A partial depth bind leaves the other layers in guest memory intact.
+        replacementInfo.HtileClearMask = startsCleared ? requested.HtileClearMask & SliceBits(0, requested.Resources.Layers) : 0;
         var replacementImageIdentifier = InsertImage(replacementInfo);
         var replacement = _slots[replacementImageIdentifier];
         replacement.Uses = cached.Uses;

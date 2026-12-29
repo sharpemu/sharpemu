@@ -739,6 +739,43 @@ public sealed unsafe partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void AFirstLayerDepthBindPreservesTheOtherColorLayer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x30000, ReadWrite);
+        var color = AsColorTarget(LinearRequest(address, 0x20000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new Extent3D(128, 128, 1), 2, 4, 1));
+        color.Description.TileMode = GuestTileMode.Depth;
+        var id = harness.Acquire(ref color);
+        harness.Worker.Run(() =>
+        {
+            var image = harness.Image(id);
+            var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+            image.Transition(AccessFlags.TransferWriteBit, null, command);
+            var clear = new ClearColorValue(1f, 0f, 0f, 0f);
+            var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 1, 1);
+            harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+        });
+        harness.MarkGpuWritten(id);
+        for (var frame = 0; frame < 3; frame++) harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+
+        var depth = AsDepthTarget(LinearRequest(address, 0x10000, Format.R32Sfloat, GuestPixelFormat.Bits32Float,
+            GuestImageType.Color2D, new Extent3D(128, 128, 1), 1, 4, 1), Format.D32Sfloat);
+        depth.Description.TileMode = GuestTileMode.Depth;
+        depth.Description.Metadata.Kind = MetadataKind.Htile;
+        depth.Description.Metadata.Range = new GuestSpan(address + 0x20000, 0x8000);
+        harness.Acquire(ref depth);
+        var texture = color;
+        texture.Role = ImageRole.Texture;
+        texture.View = texture.View with { Usage = ImageUsageFlags.SampledBit };
+        var read = harness.Image(harness.Acquire(ref texture));
+        var second = BitConverter.ToUInt32(harness.ReadImageBytes(read, read.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit), 0x10000);
+        harness.Shutdown();
+        Assert.Equal(255u, second);
+    }
+
+    [Fact]
     public void PartialDepthWithHtile_PreservesTheLayeredBackingAndRefreshesEveryLayer()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

@@ -159,6 +159,28 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The bits of a color target are no depth. A depth target that a title places in its memory a picture later starts cleared
+    // by its HTile, as in unused memory, and does not test against them.
+    [Fact]
+    public void ADepthTargetInTheMemoryOfAnOlderColorTargetStartsCleared()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var color = AsColorTarget(LinearRequest(address, 64, Format.A2B10G10R10UnormPack32, GuestPixelFormat.Bits10_10_10_2UNorm,
+            GuestImageType.Color2D, new Extent3D(4, 4, 1), 1, 4, 1));
+        var colorId = harness.Acquire(ref color);
+        for (var picture = 0; picture < 3; picture++) harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+
+        var depth = HtileDepth(address, metadataAddress, 1);
+        var depthId = harness.Acquire(ref depth);
+        Assert.NotEqual(colorId, depthId);
+        Assert.False(harness.Images.Contains(colorId));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
     // A color image that takes the surface over writes its memory after the clear: the next depth bind loads those writes and
     // does not clear them.
     [Fact]
