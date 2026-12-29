@@ -325,11 +325,11 @@ public partial class MainWindow
         device.Choices.Add(autoChoice?.Label is { } label
             ? LocalizedChoice.Literal("auto", label)
             : LocalizedChoice.FromKey("auto", $"Setting.{device.Setting.Id}.auto"));
-        foreach (var name in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDeviceNames(backend))
+        foreach (var audioDevice in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDevices(backend))
         {
-            if (!device.Choices.Any(c => string.Equals(c.Value, name, StringComparison.OrdinalIgnoreCase)))
+            if (!device.Choices.Any(c => string.Equals(c.Value, audioDevice.Value, StringComparison.OrdinalIgnoreCase)))
             {
-                device.Choices.Add(LocalizedChoice.Literal(name, name));
+                device.Choices.Add(LocalizedChoice.Literal(audioDevice.Value, audioDevice.Label));
             }
         }
 

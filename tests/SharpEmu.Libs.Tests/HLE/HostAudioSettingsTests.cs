@@ -45,7 +45,7 @@ public sealed class HostAudioSettingsTests
             return;
         }
 
-        Assert.Empty(AudioDeviceCatalog.GetPlaybackDeviceNames("alsa"));
+        Assert.Empty(AudioDeviceCatalog.GetPlaybackDevices("alsa"));
     }
 
     [Fact]
@@ -56,8 +56,12 @@ public sealed class HostAudioSettingsTests
             return;
         }
 
-        var names = AudioDeviceCatalog.GetPlaybackDeviceNames("winmm");
-        Assert.All(names, name => Assert.False(string.IsNullOrWhiteSpace(name)));
+        var devices = AudioDeviceCatalog.GetPlaybackDevices("winmm");
+        Assert.All(devices, device =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(device.Value));
+            Assert.False(string.IsNullOrWhiteSpace(device.Label));
+        });
     }
 
     [Fact]

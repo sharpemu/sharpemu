@@ -13,22 +13,22 @@ namespace SharpEmu.HLE.Host;
 /// </summary>
 public static class AudioDeviceCatalog
 {
-    public static IReadOnlyList<string> GetPlaybackDeviceNames(string? backend = null)
+    public static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices(string? backend = null)
     {
         try
         {
             var normalized = HostAudioSettings.NormalizeBackendName(backend);
             if (normalized == "winmm" && OperatingSystem.IsWindows())
             {
-                return WindowsWaveOutAudio.GetPlaybackDeviceNames();
+                return WindowsWaveOutAudio.GetPlaybackDevices();
             }
 
             if (normalized == "alsa")
             {
-                return PosixHostAudio.GetPlaybackDeviceNames();
+                return PosixHostAudio.GetPlaybackDevices();
             }
 
-            return SdlHostAudio.GetPlaybackDeviceNames();
+            return SdlHostAudio.GetPlaybackDevices();
         }
         catch (Exception exception)
         {

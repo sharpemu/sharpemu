@@ -14,24 +14,26 @@ internal sealed partial class WindowsWaveOutAudio : IHostAudioOutput
             new WaveOutStream(sampleRate, maxQueuedPcmBytes),
             HostPcmFormat.Signed16);
 
-    internal static unsafe IReadOnlyList<string> GetPlaybackDeviceNames()
+    internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
     {
         if (!OperatingSystem.IsWindows())
         {
             return [];
         }
 
-        var names = new List<string>();
+        var devices = new List<AudioDeviceInfo>();
         foreach (var name in EnumeratePlaybackDeviceNames())
         {
-            if (!string.IsNullOrWhiteSpace(name) &&
-                !names.Contains(name, StringComparer.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(name) ||
+                devices.Any(device => string.Equals(device.Value, name, StringComparison.OrdinalIgnoreCase)))
             {
-                names.Add(name);
+                continue;
             }
+
+            devices.Add(new AudioDeviceInfo(name, name));
         }
 
-        return names;
+        return devices;
     }
 
     private static unsafe List<string> EnumeratePlaybackDeviceNames()

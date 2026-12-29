@@ -20,7 +20,7 @@ internal sealed class PosixHostAudio : IHostAudioOutput
             HostPcmFormat.Signed16);
     }
 
-    internal static IReadOnlyList<string> GetPlaybackDeviceNames()
+    internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
     {
         if (!OperatingSystem.IsLinux())
         {
@@ -29,17 +29,19 @@ internal sealed class PosixHostAudio : IHostAudioOutput
 
         try
         {
-            var names = new List<string>();
-            foreach (var name in EnumeratePlaybackDeviceNames())
+            var devices = new List<AudioDeviceInfo>();
+            foreach (var device in EnumeratePlaybackDevices())
             {
-                if (!string.IsNullOrWhiteSpace(name) &&
-                    !names.Contains(name, StringComparer.OrdinalIgnoreCase))
+                if (string.IsNullOrWhiteSpace(device.Value) ||
+                    devices.Any(existing => string.Equals(existing.Value, device.Value, StringComparison.OrdinalIgnoreCase)))
                 {
-                    names.Add(name);
+                    continue;
                 }
+
+                devices.Add(device);
             }
 
-            return names;
+            return devices;
         }
         catch (DllNotFoundException)
         {
@@ -51,12 +53,12 @@ internal sealed class PosixHostAudio : IHostAudioOutput
         }
     }
 
-    private static List<string> EnumeratePlaybackDeviceNames()
+    private static List<AudioDeviceInfo> EnumeratePlaybackDevices()
     {
-        var names = new List<string>();
+        var devices = new List<AudioDeviceInfo>();
         if (snd_device_name_hint(-1, "pcm", out var hints) != 0 || hints == nint.Zero)
         {
-            return names;
+            return devices;
         }
 
         try
@@ -75,10 +77,20 @@ internal sealed class PosixHostAudio : IHostAudioOutput
                     continue;
                 }
 
-                names.Add(GetHintString(hint, "NAME") ?? string.Empty);
+                var name = GetHintString(hint, "NAME");
+                if (string.IsNullOrWhiteSpace(name))
+                {
+                    continue;
+                }
+
+                var description = GetHintString(hint, "DESC");
+                var label = string.IsNullOrWhiteSpace(description)
+                    ? name
+                    : description.Replace('\n', ' ').Trim();
+                devices.Add(new AudioDeviceInfo(name, label));
             }
 
-            return names;
+            return devices;
         }
         finally
         {

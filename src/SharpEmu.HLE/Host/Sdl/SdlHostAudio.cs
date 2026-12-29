@@ -210,10 +210,16 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
         return HostAudioSettings.Wrap(stream, format);
     }
 
-    internal static IReadOnlyList<string> GetPlaybackDeviceNames()
+    internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
     {
         EnsureInitialized();
-        return EnumeratePlaybackDevices().Names;
+        var devices = new List<AudioDeviceInfo>();
+        foreach (var name in EnumeratePlaybackDevices().Names)
+        {
+            devices.Add(new AudioDeviceInfo(name, name));
+        }
+
+        return devices;
     }
 
     private static (List<string> Names, List<SDL_AudioDeviceID> Ids) EnumeratePlaybackDevices()
