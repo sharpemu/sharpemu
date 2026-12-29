@@ -33,9 +33,6 @@ public static partial class AgcExports
     }
     // This partial exposes the shader headers the create export registered.
 
-    internal static ulong GetShaderHeaderAddress(ulong codeAddress) =>
-        _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot.HeaderAddress : 0;
-
     internal static ShaderDescriptorSnapshot? GetShaderSnapshot(ulong codeAddress) =>
         _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot : null;
 

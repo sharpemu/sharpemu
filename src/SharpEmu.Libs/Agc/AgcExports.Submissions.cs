@@ -56,7 +56,7 @@ public static partial class AgcExports
             ? System.Diagnostics.Stopwatch.GetTimestamp()
             : 0L;
         var lockAcquiredTicks = 0L;
-        var snapshotEndTicks = 0L;
+        var captureEndTicks = 0L;
         var enqueueEndTicks = 0L;
         lock (gpuState.CommandSubmissionGate)
         lock (gpuState.Gate)
@@ -66,8 +66,7 @@ public static partial class AgcExports
                 lockAcquiredTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             }
 
-            // The prepass shadows geometry state in submit order; the worker owns the interpreter's banks.
-            SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureStarted,
+            SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.CaptureStarted,
                 0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
             if (dwordCount > 0xF_FFFF)
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
@@ -79,14 +78,13 @@ public static partial class AgcExports
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
             }
 
-            var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) { Commands = commandBytes } : null;
+            var block = commandLength >= 512 ? new SubmittedTableBlock(commandAddress, commandLength) : null;
             var registerTables = CaptureSubmittedTables(ctx, commandAddress, commandBytes.AsSpan(0, commandLength), block);
-            var snapshots = CaptureOrDeferSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, commandBytes.AsSpan(0, commandLength), commandBytes, block);
-            SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
+            SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.CaptureFinished,
                 0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
             if (profileEnabled)
             {
-                snapshotEndTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                captureEndTicks = System.Diagnostics.Stopwatch.GetTimestamp();
             }
 
             if (!TrySubmitCommandStream(
@@ -95,7 +93,7 @@ public static partial class AgcExports
                 commandAddress,
                 dwordCount,
                 ++gpuState.SubmissionSequence,
-                new SubmittedCommandBuffer(commandBytes, snapshots, registerTables) { Length = commandLength, Pooled = block is null, TableBlock = block }))
+                new SubmittedCommandBuffer(commandBytes, registerTables) { Length = commandLength, Pooled = true, TableBlock = block }))
             {
                 block?.Dispose();
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
@@ -111,9 +109,9 @@ public static partial class AgcExports
             DcbSubmissionProfile.Record(
                 dwordCount,
                 setupEndTicks - callStartTicks,
-                snapshotEndTicks - lockAcquiredTicks,
+                captureEndTicks - lockAcquiredTicks,
                 lockAcquiredTicks - setupEndTicks,
-                enqueueEndTicks - snapshotEndTicks,
+                enqueueEndTicks - captureEndTicks,
                 0,
                 enqueueEndTicks - callStartTicks);
         }
@@ -200,29 +198,10 @@ public static partial class AgcExports
                 TraceAgc($"agc.suspend_point_incomplete outcome={outcome}");
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
             }
-
-            // Match the next interpreter reset. Keep the persistent index base and instance count.
-            if (_orderedSuspendReset)
-            {
-                gpuState.Prepass.EnqueueReset(gpuState);
-            }
-            else
-            {
-                DrainDeferredPrepass(gpuState);
-                ResetGeometryCapture(gpuState.GeometryCapture);
-            }
         }
 
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-    }
-
-    private static void ResetGeometryCapture(SubmittedDcbState capture)
-    {
-        capture.ShRegisters.Clear();
-        capture.IndexSize = 0;
-        capture.IndexBufferCount = 0;
-        capture.IndirectArgsAddress = 0;
     }
 
     public static void WaitForAcceptedCommandStreams() =>
@@ -345,18 +324,13 @@ public static partial class AgcExports
                         $"addr=0x{commandAddress:X16} dwords={dwordCount}");
                 }
 
-                SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureStarted,
-                    0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
-                var snapshots = CaptureOrDeferSubmittedGeometry(ctx, gpuState, commandAddress, dwordCount, default);
-                SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.GeometryCaptureFinished,
-                    0, gpuState.SubmissionSequence + 1, commandAddress, dwordCount);
                 if (!TrySubmitCommandStream(
                     ctx.Memory,
                     0,
                     commandAddress,
                     dwordCount,
                     ++gpuState.SubmissionSequence,
-                    snapshots))
+                    null))
                 {
                     return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
                 }
@@ -465,7 +439,6 @@ public static partial class AgcExports
                             block.Commit(offset, size);
                             remainingBytes -= size;
                         }
-                        else block.OtherPackets.Add(offset);
                         offset += length;
                         continue;
                     }
@@ -503,9 +476,6 @@ public static partial class AgcExports
                     }
                 }
             }
-
-            if (block is not null && (opcode is ItSetShRegIndirect or ItSetUconfigRegIndirect or ItIndirectBuffer or ItDrawIndex2 or ItDrawIndexAuto ||
-                opcode == ItNop && PacketHeader.CustomCode(header) is RShRegsIndirect or RUcRegsIndirect)) block.OtherPackets.Add(offset);
             offset += length;
         }
         if (tables is null && matches != 0)
@@ -529,7 +499,7 @@ public static partial class AgcExports
         ulong address,
         uint dwordCount,
         ulong submissionId,
-        object? geometrySnapshots)
+        object? payload)
     {
         if (HostSessionControl.IsShutdownRequested)
         {
@@ -540,7 +510,7 @@ public static partial class AgcExports
         {
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendEntered,
                 queue, submissionId, address, dwordCount);
-            GuestGpu.Current.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, geometrySnapshots);
+            GuestGpu.Current.SubmitCommandStream(memory, queue, address, dwordCount, submissionId, payload);
             SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.BackendReturned,
                 queue, submissionId, address, dwordCount);
             return true;

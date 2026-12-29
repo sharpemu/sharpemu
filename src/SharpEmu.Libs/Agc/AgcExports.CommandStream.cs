@@ -59,123 +59,9 @@ public static partial class AgcExports
         void NoteMetadataWrite(long sequence, ulong address, ulong size, uint? fill = null);
     }
 
-    // The snapshots the submit-time prepass captured for one submission.
-    private sealed record SubmittedGeometrySnapshots(
-        Dictionary<ulong, SubmittedIndexSnapshot>? IndexSnapshots,
-        Dictionary<ulong, SubmittedVertexSnapshot>? VertexSnapshots);
-
     // The host that runs the current slice on this thread; the compute fast paths write through it.
     [ThreadStatic]
     private static ICommandStreamHost? _activeCommandStreamHost;
-
-    internal enum GeometrySnapshotDecision
-    {
-        None,
-        Accepted,
-        Rejected,
-    }
-
-    // What the last draw decided about its retained geometry; tests read it.
-    internal static GeometrySnapshotDecision LastGeometrySnapshotDecisionForTests { get; private set; }
-
-    internal static IReadOnlyDictionary<uint, uint> GetGeometryCaptureRegistersForTests(ICpuMemory memory)
-    {
-        var gpuState = _submittedGpuStates.GetValue(CanonicalMemory(memory), static _ => new SubmittedGpuState());
-        DrainDeferredPrepass(gpuState);
-        return new Dictionary<uint, uint>(gpuState.GeometryCapture.ShRegisters);
-    }
-
-    // Builds the snapshots of one draw as the prepass would, for tests of the execution-time check.
-    internal static object CreateGeometrySnapshotsForTests(
-        ulong packetAddress,
-        uint indexSize,
-        ulong indexAddress,
-        uint indexCount,
-        uint instanceCount,
-        (uint Offset, uint Value)[] shaderRegisters,
-        SubmittedVertexData? vertexData = null,
-        ulong exportShaderAddress = 0)
-    {
-        var capture = new GeometryCaptureFingerprint(
-            indexSize,
-            indexAddress,
-            indexCount,
-            0,
-            instanceCount,
-            RecordShaderRegisters(shaderRegisters.ToDictionary(static entry => entry.Offset, static entry => entry.Value)));
-        return new SubmittedGeometrySnapshots(
-            null,
-            new Dictionary<ulong, SubmittedVertexSnapshot>
-            {
-                [packetAddress] = new SubmittedVertexSnapshot(exportShaderAddress, vertexData, capture),
-            });
-    }
-
-    // A snapshot is used only when the state it was captured under is the state the draw runs with.
-    private static bool IsCaptureStateCurrent(
-        GeometryCaptureFingerprint capture,
-        SubmittedDcbState state,
-        bool indexed,
-        ulong indexAddress,
-        uint count,
-        uint instanceCount)
-    {
-        if (capture.IndexCount != count)
-        {
-            DcbSubmissionProfile.RecordCaptureRejection("count", capture.IndexCount, count);
-            return false;
-        }
-
-        if (capture.InstanceCount != instanceCount)
-        {
-            DcbSubmissionProfile.RecordCaptureRejection("instances", capture.InstanceCount, instanceCount);
-            return false;
-        }
-
-        if (indexed &&
-            (capture.IndexSize != state.IndexSize || capture.IndexAddress != indexAddress || capture.DrawIndexOffset != state.DrawIndexOffset))
-        {
-            if (capture.IndexSize != state.IndexSize)
-            {
-                DcbSubmissionProfile.RecordCaptureRejection("index_size", capture.IndexSize, state.IndexSize);
-            }
-            else if (capture.IndexAddress != indexAddress)
-            {
-                DcbSubmissionProfile.RecordCaptureRejection("index_address", capture.IndexAddress, indexAddress);
-            }
-            else
-            {
-                DcbSubmissionProfile.RecordCaptureRejection("index_offset", capture.DrawIndexOffset, state.DrawIndexOffset);
-            }
-            return false;
-        }
-
-        var live = RecordShaderRegisters(state.ShRegisters);
-        if (live.Length != capture.ShaderRegisters.Length)
-        {
-            DcbSubmissionProfile.RecordCaptureRejection("register_count", (ulong)capture.ShaderRegisters.Length, (ulong)live.Length);
-            return false;
-        }
-
-        for (var index = 0; index < live.Length; index++)
-        {
-            if (live[index].Key != capture.ShaderRegisters[index].Key || live[index].Value != capture.ShaderRegisters[index].Value)
-            {
-                if (live[index].Key != capture.ShaderRegisters[index].Key)
-                {
-                    DcbSubmissionProfile.RecordCaptureRejection("register_offset", capture.ShaderRegisters[index].Key, live[index].Key);
-                }
-                else
-                {
-                    DcbSubmissionProfile.RecordCaptureRejection($"register_{live[index].Key:X}", capture.ShaderRegisters[index].Value, live[index].Value);
-                }
-
-                return false;
-            }
-        }
-
-        return true;
-    }
 
     internal static CommandStreamTranslation CreateCommandStreamTranslation(ICpuMemory memory, ICommandStreamHost host) =>
         new(memory, host);
@@ -214,19 +100,6 @@ public static partial class AgcExports
 
         internal IndirectArgumentWindow? IndirectArguments => _executor?.IndirectArguments;
         internal PendingGpuWrites? PendingWrites => _executor?.PendingWrites;
-
-        internal SubmittedVertexData? FindSubmittedVertexData(VertexInputInfo input)
-        {
-            var snapshot = _current?.CurrentVertexSnapshot;
-            if (snapshot?.Data is not { } data || snapshot.ExportShaderAddress != input.Stage.ShaderBase || !data.Matches(input))
-            {
-                DcbSubmissionProfile.RecordVertexSnapshot(snapshot is not null, matched: false);
-                return null;
-            }
-
-            DcbSubmissionProfile.RecordVertexSnapshot(available: true, matched: true);
-            return data;
-        }
 
         private RegisterBanks RequireTypedRegisters(SubmittedDcbState state) =>
             state.TypedRegisters ?? throw _host.Fatal($"The queue state has no typed register banks: queue={state.QueueName} submission={state.ActiveSubmissionId}.");
@@ -477,12 +350,7 @@ public static partial class AgcExports
             RecordKnownColorTargets(state, banks);
             state.FrameDrawCount++;
             state.SawIndexedDraw |= indexed;
-            if (TryDirectDraw(submitId, banks, state, indexed, in indexedArguments, in autoArguments, null, out var candidate))
-            {
-                state.CurrentIndexSnapshot = null;
-                state.CurrentVertexSnapshot = null;
-                return true;
-            }
+            if (TryDirectDraw(submitId, banks, indexed, in indexedArguments, in autoArguments, null, out var candidate)) return true;
 
             PendingMark[]? predicted = null;
             HeldWriterTemplates.Template? template = null;
@@ -493,7 +361,7 @@ public static partial class AgcExports
                  !writer && (indexed || autoArguments.IndirectArgumentsAddress == 0) && (newPair = NewPairWithoutStores(banks)) is not null ||
                  writer && indexed && _currentQueueId == 0 && indexedArguments.Opcode == PacketOpcode.DrawIndexOffset2 &&
                  IndirectArguments is not null && indexedArguments.IndexCount != 0 && indexedArguments.InstanceCount != 0 &&
-                 indexedArguments.IndirectArgumentsAddress == 0 && state.CurrentIndexSnapshot is null && state.CurrentVertexSnapshot is null &&
+                 indexedArguments.IndirectArgumentsAddress == 0 &&
                  (predicted = HeldWriters.Predict((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address),
                      HeldWriterInputs(banks, indexedArguments.StartInstanceUserData, indexedArguments.BaseVertexUserData), banks, out template)) is not null))
             {
@@ -505,18 +373,16 @@ public static partial class AgcExports
                 DeferDraw(pool, submitId, banks, indexed, in indexedArguments, in autoArguments, predicted: predicted, template: template, candidate: candidate,
                     newPair: newPair);
                 DcbParseProfile.RecordDraw(deferStarted);
-                state.CurrentIndexSnapshot = null;
-                state.CurrentVertexSnapshot = null;
                 return true;
             }
 
             _directCandidate = candidate;
-            RunExecutorDraw(submitId, state, banks, indexed, in indexedArguments, in autoArguments);
+            RunExecutorDraw(submitId, banks, indexed, in indexedArguments, in autoArguments);
             _directCandidate = null;
             return true;
         }
 
-        private void RunExecutorDraw(ulong submitId, SubmittedDcbState state, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments)
+        private void RunExecutorDraw(ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments, in DrawAutoArguments autoArguments)
         {
             var executor = _executor!;
             var drawStarted = DcbParseProfile.Begin();
@@ -538,8 +404,6 @@ public static partial class AgcExports
                 _learningKey = default;
                 _learningBanks = null;
                 DcbParseProfile.RecordDraw(drawStarted);
-                state.CurrentIndexSnapshot = null;
-                state.CurrentVertexSnapshot = null;
             }
         }
 
@@ -557,16 +421,13 @@ public static partial class AgcExports
             return true;
         }
 
-        public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots, GpuCommandInterpreter interpreter)
+        public void BeginSubmission(int queueId, ulong submissionId, GpuCommandInterpreter interpreter)
         {
             _activeCommandStreamHost = _host;
             var state = GetQueueState(queueId);
             state.AttachInterpreter(interpreter);
             if (_executor is not null) _executor.IndirectArguments = interpreter.IndirectArguments;
             state.ActiveSubmissionId = submissionId;
-            var snapshots = geometrySnapshots as SubmittedGeometrySnapshots;
-            state.ActiveIndexSnapshots = snapshots?.IndexSnapshots;
-            state.ActiveVertexSnapshots = snapshots?.VertexSnapshots;
             _current = state;
             _currentQueueId = queueId;
             _directSubmissions++;
@@ -611,9 +472,6 @@ public static partial class AgcExports
             state.IndexBufferAddress = arguments.IndexAddress;
             state.IndexBufferCount = arguments.IndexCount;
             state.DrawIndexOffset = 0;
-            state.IndexSize = arguments.IndexTypeAndSize & 0x3u;
-            state.InstanceCount = Math.Max(arguments.InstanceCount, 1);
-            SelectSnapshots(state, arguments.PacketAddress, indexed: true, arguments.IndexAddress, arguments.IndexCount);
         }
 
         internal bool TryDrawIndexedRun(ulong submitId, in DrawIndexedArguments first, ReadOnlySpan<uint> offsets)
@@ -622,7 +480,6 @@ public static partial class AgcExports
             var banks = RequireTypedRegisters(state);
             if (TryDirectRun(submitId, banks, state, in first, offsets, out var candidate)) return true;
             if (_resolvePool is not { } pool || _executor is null || !Producing ||
-                state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
                 !_drawWrites.TryGetValue((banks.Shader.Vertex.ExportAddress, banks.Shader.Pixel.Address), out var known) ||
                 !known.Group || known.Registrations != ShaderHeaderRegistry.Registrations || !_executor.CanGroupIndexed(banks, in first) ||
                 !_executor.PrepareDeferredTargetWrites(banks, first.IndirectArgumentsAddress)) return false;
@@ -633,70 +490,14 @@ public static partial class AgcExports
             DeferDraw(pool, submitId, banks, true, in first, default, run, candidate: candidate);
             state.FrameDrawCount += (uint)run.Length;
             state.SawIndexedDraw = true;
-            state.CurrentIndexSnapshot = null;
-            state.CurrentVertexSnapshot = null;
             return true;
         }
 
         public void DrawAuto(ulong submitId, in DrawAutoArguments arguments)
         {
-            RecordAutoDrawState(in arguments);
             if (!TryRunExecutorDraw(submitId, RequireCurrent(), indexed: false, default, in arguments))
                 throw _host.Fatal("The command stream has no render executor.");
         }
-
-        internal void RecordAutoDrawState(in DrawAutoArguments arguments)
-        {
-            var state = RequireCurrent();
-            state.InstanceCount = Math.Max(arguments.InstanceCount, 1);
-            SelectSnapshots(state, arguments.PacketAddress, indexed: false, 0, arguments.VertexCount);
-        }
-
-        // Candidates are found by packet address; each is validated against the execution-time state.
-        private static void SelectSnapshots(SubmittedDcbState state, ulong packetAddress, bool indexed, ulong indexAddress, uint count)
-        {
-            using var validationScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.GeometrySnapshotValidation);
-            var decision = GeometrySnapshotDecision.None;
-            state.CurrentVertexSnapshot = null;
-            if (state.ActiveVertexSnapshots is not null &&
-                state.ActiveVertexSnapshots.TryGetValue(packetAddress, out var vertexSnapshot))
-            {
-                if (IsCaptureStateCurrent(vertexSnapshot.Capture, state, indexed, indexAddress, count, state.InstanceCount))
-                {
-                    state.CurrentVertexSnapshot = vertexSnapshot;
-                    decision = GeometrySnapshotDecision.Accepted;
-                }
-                else
-                {
-                    decision = GeometrySnapshotDecision.Rejected;
-                }
-            }
-
-            DcbSubmissionProfile.RecordCaptureSelection(decision);
-            state.CurrentIndexSnapshot = null;
-            if (indexed &&
-                state.ActiveIndexSnapshots is not null &&
-                state.ActiveIndexSnapshots.TryGetValue(packetAddress, out var indexSnapshot))
-            {
-                if (indexSnapshot.SourceAddress == indexAddress &&
-                    indexSnapshot.IndexCount == count &&
-                    IsCaptureStateCurrent(indexSnapshot.Capture, state, indexed, indexAddress, count, state.InstanceCount))
-                {
-                    state.CurrentIndexSnapshot = indexSnapshot;
-                    if (decision != GeometrySnapshotDecision.Rejected)
-                    {
-                        decision = GeometrySnapshotDecision.Accepted;
-                    }
-                }
-                else
-                {
-                    decision = GeometrySnapshotDecision.Rejected;
-                }
-            }
-
-            LastGeometrySnapshotDecisionForTests = decision;
-        }
-
 
         public void Dispatch(ulong submitId, uint endX, uint endY, uint endZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
         {
@@ -787,12 +588,9 @@ public static partial class AgcExports
         {
             var state = GetQueueState(queueId);
             state.GuestDrawKind = GuestDrawKind.None;
-            state.IndirectArgsAddress = 0;
             state.SawIndexedDraw = false;
             state.IndexBufferAddress = 0;
             state.IndexBufferCount = 0;
-            state.IndexSize = 0;
-            state.InstanceCount = 1;
             state.DrawIndexOffset = 0;
             TraceAgc($"agc.queue_reset queue={state.QueueName} submission={state.ActiveSubmissionId}");
         }
@@ -877,8 +675,8 @@ public static partial class AgcExports
 
         protected CommandStreamTranslation Translation => _translation ?? throw Fatal("The command stream translation is not attached.");
 
-        public override void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots) =>
-            Translation.BeginSubmission(queueId, submissionId, geometrySnapshots, Queue.GetInterpreter(queueId));
+        public override void BeginSubmission(int queueId, ulong submissionId) =>
+            Translation.BeginSubmission(queueId, submissionId, Queue.GetInterpreter(queueId));
 
         public override void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments) =>
             Translation.DrawIndexed(submitId, in arguments);
@@ -907,8 +705,9 @@ public static partial class AgcExports
             public override void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments) =>
                 Translation.RecordIndexedDrawState(in arguments);
 
-            public override void DrawAuto(ulong submitId, in DrawAutoArguments arguments) =>
-                Translation.RecordAutoDrawState(in arguments);
+            public override void DrawAuto(ulong submitId, in DrawAutoArguments arguments)
+            {
+            }
 
             public override void DispatchDirect(ulong submitId, uint groupsX, uint groupsY, uint groupsZ, uint dispatchInitiator, ulong indirectArgumentsAddress = 0)
             {
@@ -936,17 +735,17 @@ public static partial class AgcExports
 
 
         // Runs on the submitting thread until nothing runnable is left; blocked heads wait for the next submit.
-        public void Submit(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+        public void Submit(uint queue, ulong address, uint dwordCount, ulong submissionId, object? payload)
         {
             lock (_gate)
             {
                 if (queue == 0)
                 {
-                    Queue.EnqueueGraphics(address, dwordCount, submissionId, geometrySnapshots);
+                    Queue.EnqueueGraphics(address, dwordCount, submissionId, payload);
                 }
                 else
                 {
-                    Queue.EnqueueCompute(queue, address, dwordCount, submissionId, geometrySnapshots);
+                    Queue.EnqueueCompute(queue, address, dwordCount, submissionId, payload);
                 }
 
                 RunRunnable();

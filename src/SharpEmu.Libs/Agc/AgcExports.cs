@@ -27,8 +27,6 @@ public static partial class AgcExports
     private const uint ItDrawIndirect = 0x24;
     private const uint ItDrawIndexIndirect = 0x25;
     private const uint ItDrawIndex2 = 0x27;
-    private const uint ItIndexType = 0x2A;
-    private const uint ItDrawIndexAuto = 0x2D;
     private const uint ItNumInstances = 0x2F;
     private const uint ItDrawIndexMultiAuto = 0x30;
     private const uint ItDrawIndexOffset2 = 0x35;
@@ -83,7 +81,6 @@ public static partial class AgcExports
         address >= GpuLabelPoolBase &&
         address < GpuLabelPoolBase + GpuLabelPoolSize;
 
-    private const uint RIndexCount = 0x1C;
     private const uint SpiShaderPgmLoPs = 0x8;
     private const uint SpiShaderPgmHiPs = 0x9;
     private const uint SpiShaderPgmLoVs = 0x48;
@@ -162,12 +159,9 @@ public static partial class AgcExports
     private const uint PaScModeCntl0 = 0x292;
     // GFX10 DB context registers (register byte address minus 0x28000, / 4).
     private const uint DbRenderControl = 0x000;
-    private const uint DbDepthView = 0x002;
-    private const uint DbHtileDataBase = 0x005;
     private const uint DbDepthSizeXy = 0x007;
     private const uint DbStencilClear = 0x00A;
     private const uint DbDepthClear = 0x00B;
-    private const uint DbZInfo = 0x010;
     private const uint DbStencilInfo = 0x011;
     private const uint DbZReadBase = 0x012;
     private const uint DbStencilReadBase = 0x013;
@@ -178,15 +172,11 @@ public static partial class AgcExports
     private const uint DbZWriteBaseHi = 0x01C;
     private const uint DbStencilWriteBaseHi = 0x01D;
     private const uint DbHtileDataBaseHi = 0x01E;
-    private const uint DbHtileSurface = 0x2AF;
     private const uint DbStencilControl = 0x10B;
     private const uint DbStencilRefMask = 0x10C;
     private const uint DbStencilRefMaskBack = 0x10D;
     private const int ColorTargetCount = 8;
     private const uint PsTextureUserDataRegister = 0xC;
-    private const uint VsUserDataRegister = 0x4C;
-    private const uint GsUserDataRegister = 0x8C;
-    private const uint EsUserDataRegister = 0xCC;
     private const uint NggUserDataScalarRegisterBase = 8;
     internal const uint Gen5TextureFormatR8G8B8A8Unorm = 10;
     internal const uint Gen5TextureFormatR16G16B16A16Float = 12;
@@ -233,36 +223,10 @@ public static partial class AgcExports
 
     private sealed class SubmittedDcbState
     {
-        private uint? _compositeDepthSizeXy;
-        private RegisterBanks? _interpreterBanks;
-
         public ShaderRegisterMirror ShRegisters { get; private set; } = new();
-
-        // With an interpreter attached the banks and the composite extent are its own.
-        public uint? CompositeDepthSizeXy
-        {
-            get => _interpreterBanks is { } banks ? banks.CompositeDepthSizeXy : _compositeDepthSizeXy;
-            set
-            {
-                if (_interpreterBanks is { } banks)
-                {
-                    banks.CompositeDepthSizeXy = value;
-                }
-                else
-                {
-                    _compositeDepthSizeXy = value;
-                }
-            }
-        }
 
         public void AttachInterpreter(GpuCommandInterpreter interpreter)
         {
-            if (ReferenceEquals(_interpreterBanks, interpreter.TypedRegisters))
-            {
-                return;
-            }
-
-            _interpreterBanks = interpreter.TypedRegisters;
             TypedRegisters = interpreter.TypedRegisters;
             ShRegisters = interpreter.Registers.Shader;
         }
@@ -276,12 +240,9 @@ public static partial class AgcExports
         public RetainedTargetlessDraw? RetainedTargetlessDraw { get; set; }
 
         public GuestDrawKind GuestDrawKind { get; set; }
-        public ulong IndirectArgsAddress { get; set; }
         public bool SawIndexedDraw { get; set; }
         public ulong IndexBufferAddress { get; set; }
         public uint IndexBufferCount { get; set; }
-        public uint IndexSize { get; set; }
-        public uint InstanceCount { get; set; } = 1;
         public uint DrawIndexOffset { get; set; }
         public string QueueName { get; set; } = "graphics";
         // Ident this queue's end-of-pipe completion interrupt is published under.
@@ -290,10 +251,6 @@ public static partial class AgcExports
         // sceAgcDriverAddEqEvent.
         public ulong CompletionEventId { get; set; }
         public ulong ActiveSubmissionId { get; set; }
-        public Dictionary<ulong, SubmittedIndexSnapshot>? ActiveIndexSnapshots { get; set; }
-        public SubmittedIndexSnapshot? CurrentIndexSnapshot { get; set; }
-        public Dictionary<ulong, SubmittedVertexSnapshot>? ActiveVertexSnapshots { get; set; }
-        public SubmittedVertexSnapshot? CurrentVertexSnapshot { get; set; }
         public uint FrameDrawCount { get; set; }
         public uint FrameDispatchCount { get; set; }
         public ulong FlipCount { get; set; }
@@ -305,9 +262,6 @@ public static partial class AgcExports
         public ulong TessellationFactorRingAddress { get; set; }
         public object CommandSubmissionGate { get; } = new();
         public SubmittedDcbState Graphics { get; } = new();
-        // The submit-time geometry prepass shadow; only the prepass reads or writes it.
-        public SubmittedDcbState GeometryCapture { get; } = new();
-        public DeferredPrepassQueue Prepass { get; } = new();
         public Dictionary<uint, SubmittedDcbState> ComputeQueues { get; } = new();
         public Dictionary<uint, string> ResourceOwners { get; } = new();
         public Dictionary<uint, RegisteredAgcResource> RegisteredResources { get; } = new();
@@ -373,110 +327,6 @@ public static partial class AgcExports
         }
 
         return packed;
-    }
-
-
-
-
-    private static uint SelectExportUserDataRegister(
-        IReadOnlyDictionary<uint, uint> registers)
-    {
-        // RSRC2 is the authoritative stage selector: its USER_SGPR field
-        // describes the hardware SGPR window even when the shader has zero
-        // user-data dwords and therefore no USER_DATA register was written.
-        // GFX10 NGG export shaders use the GS user-data bank (RSRC2 at 0x8B),
-        // while their program address is carried in the ES/NGG registers.
-        // Looking only for a populated USER_DATA range made those shaders
-        // fall through to ES (0xCC) and reject every graphics draw because
-        // the unrelated ES RSRC2 register at 0xCB was legitimately absent.
-        if (HasShaderResource2(registers, GsUserDataRegister))
-        {
-            return GsUserDataRegister;
-        }
-
-        if (HasShaderResource2(registers, EsUserDataRegister))
-        {
-            return EsUserDataRegister;
-        }
-
-        if (HasShaderResource2(registers, VsUserDataRegister))
-        {
-            return VsUserDataRegister;
-        }
-
-        if (HasUserDataRange(registers, GsUserDataRegister))
-        {
-            return GsUserDataRegister;
-        }
-
-        if (HasUserDataRange(registers, EsUserDataRegister))
-        {
-            return EsUserDataRegister;
-        }
-
-        if (HasUserDataRange(registers, VsUserDataRegister))
-        {
-            return VsUserDataRegister;
-        }
-
-        var esValues = CountUserDataValues(registers, EsUserDataRegister);
-        var vsValues = CountUserDataValues(registers, VsUserDataRegister);
-        return esValues == 0 && vsValues != 0
-            ? VsUserDataRegister
-            : EsUserDataRegister;
-    }
-
-    private static bool HasShaderResource2(
-        IReadOnlyDictionary<uint, uint> registers,
-        uint userDataBaseRegister) =>
-        registers.ContainsKey(userDataBaseRegister - 1);
-
-    private static bool HasUserDataRange(
-        IReadOnlyDictionary<uint, uint> registers,
-        uint startRegister)
-    {
-        for (var index = 0u; index < 16; index++)
-        {
-            if (registers.ContainsKey(startRegister + index))
-            {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    private static int CountUserDataValues(
-        IReadOnlyDictionary<uint, uint> registers,
-        uint startRegister)
-    {
-        var count = 0;
-        for (var index = 0u; index < 16; index++)
-        {
-            count += registers.TryGetValue(startRegister + index, out var value) &&
-                     value != 0
-                ? 1
-                : 0;
-        }
-
-        return count;
-    }
-
-    private static bool TryGetShaderAddress(
-        IReadOnlyDictionary<uint, uint> registers,
-        uint loRegister,
-        uint hiRegister,
-        out ulong address)
-    {
-        address = 0;
-        if (!registers.TryGetValue(loRegister, out var lo) ||
-            !registers.TryGetValue(hiRegister, out var hi))
-        {
-            return false;
-        }
-
-        address = ((ulong)hi << 40) | ((ulong)lo << 8);
-        return address != 0;
     }
 
     private static ulong ComputeFingerprint(ReadOnlySpan<byte> bytes)
@@ -740,55 +590,8 @@ public static partial class AgcExports
         return true;
     }
 
-    // AgcPacketWrites: the submitted command buffer the capture scan walks on this thread. TryReadUInt32 serves its
-    // words from a copy that is loaded one 4 KiB page at a time, when a word there is first read, so the walk touches
-    // the pages its word reads would. A page that cannot be loaded leaves its words to the ordinary read.
-    private const int ScanPageBytes = 4096;
-    [ThreadStatic]
-    private static byte[]? _scanWindow;
-    [ThreadStatic]
-    private static ulong _scanWindowStart;
-    [ThreadStatic]
-    private static int _scanWindowLength;
-    // One bit per 4 KiB page the window overlaps, from the page that holds its start: set once the page is in the copy.
-    [ThreadStatic]
-    private static ulong[]? _scanLoaded;
-
-    private static bool TryLoadScanPages(CpuContext ctx, byte[] window, ulong address, int length)
-    {
-        var loaded = _scanLoaded!;
-        var firstPage = _scanWindowStart / ScanPageBytes;
-        var windowEnd = _scanWindowStart + (ulong)_scanWindowLength;
-        for (var page = address / ScanPageBytes; page <= (address + (ulong)length - 1) / ScanPageBytes; page++)
-        {
-            var index = (int)(page - firstPage);
-            if ((loaded[index >> 6] & (1UL << (index & 63))) != 0)
-            {
-                continue;
-            }
-
-            var begin = Math.Max(_scanWindowStart, page * ScanPageBytes);
-            var end = Math.Min(windowEnd, (page + 1) * ScanPageBytes);
-            if (!ctx.Memory.TryRead(begin, window.AsSpan((int)(begin - _scanWindowStart), (int)(end - begin))))
-            {
-                return false;
-            }
-
-            loaded[index >> 6] |= 1UL << (index & 63);
-        }
-
-        return true;
-    }
-
     private static bool TryReadUInt32(CpuContext ctx, ulong address, out uint value)
     {
-        if (_scanWindow is { } window && address >= _scanWindowStart && address - _scanWindowStart < (ulong)_scanWindowLength &&
-            _scanWindowLength - (int)(address - _scanWindowStart) >= sizeof(uint) && TryLoadScanPages(ctx, window, address, sizeof(uint)))
-        {
-            value = BinaryPrimitives.ReadUInt32LittleEndian(window.AsSpan((int)(address - _scanWindowStart)));
-            return true;
-        }
-
         Span<byte> buffer = stackalloc byte[sizeof(uint)];
         if (!ctx.Memory.TryRead(address, buffer))
         {
@@ -889,6 +692,7 @@ public static partial class AgcExports
         int maximumLength,
         out byte[] bytes)
     {
+        const int pageBytes = 4096;
         if (address == 0)
         {
             bytes = [];
@@ -901,7 +705,7 @@ public static partial class AgcExports
         while (index < maximumLength)
         {
             var at = address + (ulong)index;
-            var toPageEnd = ScanPageBytes - (int)(at % ScanPageBytes);
+            var toPageEnd = pageBytes - (int)(at % pageBytes);
             var piece = chunk[..Math.Min(Math.Min(chunk.Length, maximumLength - index), toPageEnd)];
             if (address > ulong.MaxValue - (ulong)maximumLength || !ctx.Memory.TryRead(at, piece))
             {

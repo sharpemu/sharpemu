@@ -46,7 +46,6 @@ internal static class RenderPhaseProfile
         CommandEndOfPipe,
         CommandDrawTranslation,
         CommandDispatchTranslation,
-        GeometrySnapshotValidation,
         CommandDrawStateCreation,
         VertexProgramSetup,
         VertexProgramEvaluation,

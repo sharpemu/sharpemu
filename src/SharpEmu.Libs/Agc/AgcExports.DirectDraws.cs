@@ -26,12 +26,11 @@ public static partial class AgcExports
         private DirectCandidate? _directCandidate;
         private long _directSubmissions;
 
-        private bool TryDirectDraw(ulong submitId, RegisterBanks banks, SubmittedDcbState state, bool indexed, in DrawIndexedArguments indexedArguments,
+        private bool TryDirectDraw(ulong submitId, RegisterBanks banks, bool indexed, in DrawIndexedArguments indexedArguments,
             in DrawAutoArguments autoArguments, uint[]? offsets, out DirectCandidate? candidate)
         {
             candidate = null;
-            if (!DirectDrawsEnabled || !Producing || _currentQueueId != 0 || state.CurrentIndexSnapshot is not null ||
-                state.CurrentVertexSnapshot is not null || LiveComparison.IsActive(LiveComparison.NoDirectDraws)) return false;
+            if (!DirectDrawsEnabled || !Producing || _currentQueueId != 0 || LiveComparison.IsActive(LiveComparison.NoDirectDraws)) return false;
             var producer = _directDraws ??= new DirectDrawProducer(this);
             return producer.TryDraw(submitId, banks, indexed, in indexedArguments, in autoArguments, offsets, out candidate);
         }
@@ -40,15 +39,12 @@ public static partial class AgcExports
             out DirectCandidate? candidate)
         {
             candidate = null;
-            if (!DirectDrawsEnabled || _executor is null || state.ActiveVertexSnapshots is { Count: > 0 } || state.ActiveIndexSnapshots is { Count: > 0 } ||
-                !TryDirectDraw(submitId, banks, state, true, in first, default, offsets.ToArray(), out candidate)) return false;
+            if (!DirectDrawsEnabled || _executor is null || !TryDirectDraw(submitId, banks, true, in first, default, offsets.ToArray(), out candidate)) return false;
             if (RenderPhaseProfile.Enabled) Diagnostics.DispatchRunTally.NoteDraw();
             RecordIndexedDrawState(in first);
             RecordKnownColorTargets(state, banks);
             state.FrameDrawCount += (uint)offsets.Length;
             state.SawIndexedDraw = true;
-            state.CurrentIndexSnapshot = null;
-            state.CurrentVertexSnapshot = null;
             return true;
         }
 

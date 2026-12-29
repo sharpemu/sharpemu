@@ -234,7 +234,7 @@ public sealed class NewProgramsTests : IDisposable
             Set("_recorder", new RenderRecorder(Host, pipelines, RenderExecutor.DefaultStrictDrawResources, executor.PendingWrites, pool));
             Translation.Sink = this;
             // A compute queue: only the graphics queue learns what a pair writes from its descriptors.
-            Translation.BeginSubmission(1, 1, null, new GpuCommandInterpreter(host, 1, GpuCommandInterpreter.ComputeQueueBase));
+            Translation.BeginSubmission(1, 1, new GpuCommandInterpreter(host, 1, GpuCommandInterpreter.ComputeQueueBase));
             var state = type.GetField("_current", Members)!.GetValue(Translation)!;
             state.GetType().GetProperty("TypedRegisters", Members)!.SetValue(state, Banks());
         }

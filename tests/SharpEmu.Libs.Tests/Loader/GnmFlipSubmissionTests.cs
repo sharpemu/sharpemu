@@ -73,7 +73,7 @@ public sealed class GnmFlipSubmissionTests
             AgcExports.SetShaderFrontend(host.Memory, new GcnShaderFrontend());
         var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
         var interpreter = new GpuCommandInterpreter(host, 0, 0);
-        translation.BeginSubmission(0, 1, null, interpreter);
+        translation.BeginSubmission(0, 1, interpreter);
         var draw = new TargetlessDrawArguments(1, false, default,
             new DrawAutoArguments(0, PacketOpcode.DrawIndexAuto, 3, 1, 0, 0, DrawOffsetSource.Packet));
 

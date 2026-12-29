@@ -52,10 +52,6 @@ public readonly record struct ShaderInputSemantic(uint Word)
 // The vertex tables of a draw: attributes from the header semantics, buffers merged by stream.
 public static class VertexInputResolver
 {
-    public static VertexInputInfo ResolveVertexInputs(CpuContext context, RegisteredShader shader, ReadOnlySpan<uint> userData,
-        uint positionExportControl = 0, ClipSpaceTransform clipSpace = default) =>
-        ResolveVertexInputs(context, shader, RequireTables(context, shader), userData, positionExportControl, clipSpace, out _);
-
     public static VertexTableMetadata RequireTables(CpuContext context, RegisteredShader shader)
     {
         // Direct programs and legacy fetches supply vertex data through shader instructions.

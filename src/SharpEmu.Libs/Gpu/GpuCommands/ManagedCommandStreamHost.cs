@@ -47,7 +47,7 @@ public class ManagedCommandStreamHost : ICommandStreamHost
     {
     }
 
-    public virtual void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
+    public virtual void BeginSubmission(int queueId, ulong submissionId)
     {
     }
 

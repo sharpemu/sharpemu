@@ -190,7 +190,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             var cp = new GpuCommandInterpreter(host, 1, GpuCommandInterpreter.ComputeQueueBase);
             cp.TypedRegisters.Shader.Compute.Address = 0x1000;
             cp.TypedRegisters.Shader.Compute.ThreadsX = cp.TypedRegisters.Shader.Compute.ThreadsY = cp.TypedRegisters.Shader.Compute.ThreadsZ = 1;
-            translation.BeginSubmission(1, 1, null, cp);
+            translation.BeginSubmission(1, 1, cp);
             uint mode = order == "threads" ? 0x61u : 0x41u;
             uint[] dispatch = [PacketHeader.Make(4, PacketOpcode.DispatchIndirect), (uint)args, (uint)(args >> 32), mode];
             uint[] between = order switch

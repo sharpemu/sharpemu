@@ -12,8 +12,8 @@ internal static class SubmissionFlowProfile
     internal enum EventKind
     {
         SubmitEntered,
-        GeometryCaptureStarted,
-        GeometryCaptureFinished,
+        CaptureStarted,
+        CaptureFinished,
         BackendEntered,
         PresenterEntered,
         Enqueued,

@@ -221,8 +221,8 @@ public interface ICommandStreamHost
 
     PendingCommandSignal CommandSignal => PendingCommandSignal.AlwaysRaised;
 
-    // Starts a slice of a submission; the geometry snapshots were captured when it was submitted.
-    void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots);
+    // Starts a slice of a submission.
+    void BeginSubmission(int queueId, ulong submissionId);
 
     // The stream passed a point the guest orders its stores against: a submission, a wait the guest can meet (a label it stored, a
     // semaphore, an atomic compare, a flip, a display buffer) or a rewind made valid. The commands after it must see what the guest
