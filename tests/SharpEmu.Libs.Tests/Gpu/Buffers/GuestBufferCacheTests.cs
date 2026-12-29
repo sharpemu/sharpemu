@@ -2441,6 +2441,19 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // Reading a count back takes the whole atom it lies in, and the submissions behind it may still write theirs.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(16)]
+    [InlineData(64)]
+    [InlineData(256)]
+    public void EveryCountOfKeptStoresHasItsOwnNonCoherentAtom(ulong atom)
+    {
+        var stride = BdaFaultProcessor.KeptCountStride(atom);
+        Assert.True(stride >= BdaFaultProcessor.KeptStoreHeaderBytes);
+        Assert.Equal((0UL, 0UL), (stride % atom, stride % sizeof(uint)));
+    }
+
     // Without a queue for readbacks as well, the stores that programs add behind the count of a scan come with a later one.
     [Fact]
     public void EveryStoreAddedSinceTheCountLandsWithoutAReadbackQueue()

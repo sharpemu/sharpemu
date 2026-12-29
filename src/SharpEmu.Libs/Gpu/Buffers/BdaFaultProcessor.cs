@@ -91,6 +91,9 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     // one has ended the guest may use the memory for something else.
     private const int MaxKeptCounts = 1024;
     private readonly GpuBuffer _keptCountBuffer;
+    // Reading a count back takes the whole atom it lies in, while the submissions behind it still write theirs.
+    private readonly ulong _keptCountStride;
+    internal static ulong KeptCountStride(ulong nonCoherentAtomSize) => Math.Max(KeptStoreHeaderBytes, nonCoherentAtomSize);
     private readonly Queue<(ulong Tick, int Slot, int List)> _keptCounts = new();
     private int _nextKeptCount;
     private bool _landsKeptStores;
@@ -148,7 +151,8 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _faultBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags,
             2 * _faultBufferSize + KeptStoreAreaSize + TraceRecordBytes);
         _traceDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * 256);
-        _keptCountBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxKeptCounts * KeptStoreHeaderBytes);
+        _keptCountStride = KeptCountStride(device.NonCoherentAtomSize);
+        _keptCountBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxKeptCounts * _keptCountStride);
         _downloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageFaultAreaSize);
         _writeDownloadBuffer = new GpuBuffer(device, scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, MaxPendingFaults * PageWriteAreaSize);
 
@@ -391,7 +395,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         if (!_writeScanRequested || _writerTick != tick || _keptCounts.Count == MaxKeptCounts) return;
         var slot = _nextKeptCount;
         _nextKeptCount = (slot + 1) % MaxKeptCounts;
-        _keptCountBuffer.CopyFrom(_scheduler.Current, FaultBuffer, KeptStoreOffset, (ulong)slot * KeptStoreHeaderBytes, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
+        _keptCountBuffer.CopyFrom(_scheduler.Current, FaultBuffer, KeptStoreOffset, (ulong)slot * _keptCountStride, KeptStoreHeaderBytes, destinationAfter: AccessFlags.HostReadBit);
         _keptCounts.Enqueue((tick, slot, _keptListEmptied));
         _scheduler.QueueCompletionAction(() => LandKeptStores(tick), releases: false);
     }
@@ -408,7 +412,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
                 _keptCounts.Dequeue();
                 // Of a list that was emptied since, the copy in front of that has the stores.
                 if (count.List != _keptListEmptied) continue;
-                var offset = (ulong)count.Slot * KeptStoreHeaderBytes;
+                var offset = (ulong)count.Slot * _keptCountStride;
                 _keptCountBuffer.Invalidate(offset, KeptStoreHeaderBytes);
                 ApplyCompletedKeptStores(MemoryMarshal.Read<uint>(_keptCountBuffer.Mapped[(int)offset..]), count.Tick, count.Tick);
                 NoteLanded(count.Tick);
