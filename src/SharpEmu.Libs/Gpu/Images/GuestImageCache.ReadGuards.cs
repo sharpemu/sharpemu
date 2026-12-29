@@ -154,21 +154,14 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    // A guest read of a closed page. Returns once the bytes of the newest write recorded so far are in guest memory.
+    // A guest read of a closed page. Returns once the bytes of the newest write recorded so far are in guest memory, also for other data on a page the
+    // image shares: the page opens for the image's bytes, too.
     bool IGuestImageStore.LandForCpuRead(ulong address, ulong size)
     {
         var handled = false;
         while (FindClosedReads(Volatile.Read(ref _closedReads), address, size) is { } guard)
         {
             handled = true;
-            // Other data on a page the image shares.
-            if (address >= guard.Bytes.End || address + size <= guard.Bytes.Address)
-            {
-                lock (_readGuardGate) OpenReads(guard, address & ~PageMask, (address + size + PageMask) & ~PageMask);
-
-                continue;
-            }
-
             AwaitLanding(guard);
         }
 

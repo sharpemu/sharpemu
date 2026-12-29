@@ -500,11 +500,9 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    // Other data on the first page of an image: the guest gets to it without a wait, and the image's other pages stay closed.
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void LinearReadback_DataBesideAnImageIsReachedWithoutItsReadback(bool store)
+    // Other data on the first page of an image: a page the guest gets to is open for the image's bytes on it, too, so they are the new ones by then.
+    [Fact]
+    public void LinearReadback_AnAccessBesideAnImageLeavesNoOlderBytesOpen()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -515,13 +513,16 @@ public sealed partial class GuestImageCacheTests
         harness.Acquire(ref request);
         Assert.True(harness.Worker.Run(() => harness.Images.TryClearImageFromBuffer(imageAddress, request.Description.Data.Size, 0x55aa55aau)));
 
-        Assert.True(store ? harness.WriteFault(address + 0x100) : harness.ReadFault(address + 0x100));
+        Assert.True(harness.ReadFault(address + 0x100));
 
         Assert.NotEqual(HostPageProtection.NoAccess, harness.Protection(address));
-        Assert.Equal(HostPageProtection.NoAccess, harness.Protection(address + 0x1000));
-        Assert.NotEqual(0x55aa55aau, harness.ReadUInt32(address + 0x1000));
-        Assert.True(harness.ReadFault(address + 0x1000));
-        Assert.Equal(0x55aa55aau, harness.ReadUInt32(address + 0x1000));
+        Assert.Equal(0x55aa55aau, harness.ReadUInt32(imageAddress));
+        for (var page = address + 0x1000; page < request.Description.Data.End; page += 0x1000)
+        {
+            if (harness.Protection(page) == HostPageProtection.NoAccess) Assert.True(harness.ReadFault(page));
+            Assert.Equal(0x55aa55aau, harness.ReadUInt32(page));
+        }
+
         harness.Shutdown();
     }
 
