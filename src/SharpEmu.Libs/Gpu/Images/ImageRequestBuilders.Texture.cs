@@ -59,7 +59,8 @@ public static partial class ImageRequestBuilders
         _rejectInvalidDescriptors > 0 ? new TextureDescriptorRejectedException(message) : SubmissionScheduler.Fatal(message);
     internal static ShaderImageShape ShapeOf(ImageResource image) => new(
         Volume: image.Dimension == ImageDimension.Dim3D,
-        Arrayed: image.Cube || image.Dimension is ImageDimension.Dim1DArray or ImageDimension.Dim2DArray or ImageDimension.Dim2DMsaaArray,
+        Arrayed: image.Cube || image.Dimension is ImageDimension.Dim1DArray or ImageDimension.Dim1DArrayOn2DArray or
+            ImageDimension.Dim2DArray or ImageDimension.Dim2DMsaaArray,
         Cube: image.Cube,
         Storage: image.ResourceClass == ImageResourceClass.Storage,
         DynamicMip: image.MipMode == ImageMipMode.DynamicStorage,
@@ -291,7 +292,8 @@ public static partial class ImageRequestBuilders
 
     private static bool IsMultisampledTexture(GuestImageType type) => type is GuestImageType.Color2DMsaa or GuestImageType.Color2DMsaaArray;
 
-    private readonly record struct TextureKey(uint W0, uint W1, uint W2, uint W3, uint W4, uint W5, uint W6, uint W7, ShaderImageShape Shape);
+    private readonly record struct TextureKey(uint W0, uint W1, uint W2, uint W3, uint W4, uint W5, uint W6, uint W7,
+        ShaderImageShape Shape, GuestTileMode? TileOverride = null);
 
     private const int TextureCacheLimit = 8192;
     // Null-binding warnings: one line per distinct shader, image slot and descriptor, with no total cap. TryAdd on a
@@ -312,18 +314,21 @@ public static partial class ImageRequestBuilders
 
     // Builds the request for a sampled or storage texture; the words are the eight T# dwords.
     public static TextureRequestResolution Texture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
-        ulong shaderHash = 0, int imageIndex = -1)
+        ulong shaderHash = 0, int imageIndex = -1) => Texture(words, shape, shaderHash, imageIndex, null);
+
+    internal static TextureRequestResolution Texture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
+        ulong shaderHash, int imageIndex, GuestTileMode? tileOverride)
     {
         Span<uint> key = stackalloc uint[8];
         words[..Math.Min(words.Length, 8)].CopyTo(key);
-        var cacheKey = new TextureKey(key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], shape);
+        var cacheKey = new TextureKey(key[0], key[1], key[2], key[3], key[4], key[5], key[6], key[7], shape, tileOverride);
         var cache = _textureCache ??= new Dictionary<TextureKey, TextureRequestResolution>();
         if (cache.TryGetValue(cacheKey, out var cached))
         {
             return cached;
         }
 
-        var resolution = BuildTexture(key, shape, shaderHash, imageIndex);
+        var resolution = BuildTexture(key, shape, shaderHash, imageIndex, tileOverride);
         if (cache.Count >= TextureCacheLimit)
         {
             cache.Clear();
@@ -334,7 +339,7 @@ public static partial class ImageRequestBuilders
     }
 
     private static TextureRequestResolution BuildTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
-        ulong shaderHash, int imageIndex)
+        ulong shaderHash, int imageIndex, GuestTileMode? tileOverride)
     {
         Span<uint> padded = stackalloc uint[8];
         words[..Math.Min(words.Length, 8)].CopyTo(padded);
@@ -377,7 +382,7 @@ public static partial class ImageRequestBuilders
         var levels = multisampled ? 1 : maxMip + 1;
         var dynamicStorage = storage && shape.DynamicMip;
         var viewLastLevel = !multisampled && !dynamicStorage ? Math.Min(lastLevel, maxMip) : lastLevel;
-        var tile = descriptor.TileMode;
+        var tile = tileOverride ?? descriptor.TileMode;
         address = ImageDescription.SplitPipeBankXor(tile, address, out var pipeBankXor);
         var depthTile = tile == GuestTileMode.Depth;
         var msaaTile = depthTile || tile == GuestTileMode.RenderTarget;

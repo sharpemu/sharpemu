@@ -226,12 +226,14 @@ public static partial class ImageRequestBuilders
         var standard64 = tileMode == GuestTileMode.Standard64KB;
         var depthTile = tileMode == GuestTileMode.Depth;
         var xorTile = tileMode is GuestTileMode.Display4KBXor or GuestTileMode.Display64KBXor or GuestTileMode.Standard4KBXor;
-        var textureTile = standard256 || standard4 || standard64 || depthTile || xorTile;
+        var explicitTile = TileGeometry.IsExplicitTileMode(tileMode);
+        var textureTile = standard256 || standard4 || standard64 || depthTile || xorTile || explicitTile;
         bool tiled;
         switch (tileMode)
         {
             case GuestTileMode.Linear:
             case GuestTileMode.Standard256B:
+            case var _ when explicitTile:
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
             case GuestTileMode.Display4KBXor:
@@ -344,7 +346,7 @@ public static partial class ImageRequestBuilders
             }
 
             size = layout.Size;
-            if (levels == 1)
+            if (levels == 1 && !explicitTile)
             {
                 mipSpans[0] = new TileLevelSpan { Size = (uint)size };
                 mipPadded[0] = new TilePaddedSize(pitch, height);
@@ -415,6 +417,7 @@ public static partial class ImageRequestBuilders
         description.Samples = samples;
         description.TileMode = tileMode;
         description.PipeBankXor = pipeBankXor;
+        description.GuestLayoutKey = words.GuestLayoutKey;
         var hasDcc = words.DccEnabled && words.DccAddress != 0;
         if (hasDcc)
         {

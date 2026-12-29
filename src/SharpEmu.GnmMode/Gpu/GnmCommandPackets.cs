@@ -632,13 +632,17 @@ internal static class GnmCommandPackets
             hostHeight = displayHeight;
         }
         else if (!linear)
-            hostTile = FittingHostTile(in target, width, hostHeight, sliceWord);
+            hostTile = FittingHostTile(in target, tileIndex, width, hostHeight, pitch, sliceWord);
         // GCN has no ATTRIB2/3: derive its allocated extent from pitch/slice,
         // and use the shared image cache's layout for GPU-generated targets.
         target = target with
         {
             Attrib2 = (hostHeight - 1) | ((width - 1) << 14),
-            Attrib3 = (1u << 24) | ((uint)hostTile << 14),
+            Attrib3 = (1u << 24) | (((uint)hostTile & 0x1F) << 14),
+            TileOverride = TileGeometry.IsExplicitTileMode(hostTile) ? hostTile : null,
+            GuestLayoutKey = target.SamplesLog2 == 0 && target.FragmentsLog2 == 0 &&
+                target.SliceStart == 0 && target.SliceMax == 0 && target.MipLevel == 0
+                ? GcnImageDescriptor.ColorLayoutKey(pitch, tileIndex, linear) : 0,
         };
         interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
         if (!linear && hostTile == GuestTileMode.Linear)
@@ -646,17 +650,26 @@ internal static class GnmCommandPackets
         GcnImageDescriptor.ObserveColorTarget(guestAddress, in target, pitch, height, tileIndex);
     }
 
-    private static GuestTileMode FittingHostTile(in ColorTargetWords target, uint width, uint height, uint sliceWord)
+    private static GuestTileMode FittingHostTile(in ColorTargetWords target, uint tileIndex, uint width, uint height, uint pitch, uint sliceWord)
     {
         var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(target.Layout, target.NumberType);
         var bytes = encoding.IsValid ? GuestPixelFormats.RenderTargetBytesPerElement(encoding.Format) : 0;
         if (bytes is not (1 or 2 or 4 or 8 or 16) || target.SamplesLog2 != 0 || target.FragmentsLog2 != 0)
             return GuestTileMode.RenderTarget;
         var allocated = ((ulong)(sliceWord & 0x3FFFFF) + 1) * 64 * bytes;
+        var format = ImageDescription.RenderTargetTransferFormat(bytes);
+        var thinMicrotile = TileGeometry.ExplicitTileMode(TileBlockKind.GcnThin1D);
+        if (tileIndex == 13 && !target.FastClear && !target.DccEnabled && !target.FmaskCompression &&
+            !target.FmaskCompressionDisabled && !target.FmaskOneFragment && target.DccAddress == 0 && !target.DataWriteOnDccClearToRegister &&
+            pitch == TileGeometry.TexturePitch(format, width, thinMicrotile) &&
+            TileGeometry.TryGetTextureSize(format, width, height, 1, thinMicrotile, out var microtiled, null, null) &&
+            microtiled.Size == allocated && target.BaseAddress % microtiled.Align == 0)
+            return thinMicrotile;
+
         if (TileGeometry.TryGetRenderTargetSize(width, height, TileGeometry.RenderTargetPitch(width, bytes), bytes, out var tiled) &&
             tiled.Size <= allocated)
             return GuestTileMode.RenderTarget;
-        var linearPitch = TileGeometry.TexturePitch(ImageDescription.RenderTargetTransferFormat(bytes), width, GuestTileMode.Linear);
+        var linearPitch = TileGeometry.TexturePitch(format, width, GuestTileMode.Linear);
         return linearPitch != 0 && (ulong)linearPitch * height * bytes <= allocated ? GuestTileMode.Linear : GuestTileMode.RenderTarget;
     }
 

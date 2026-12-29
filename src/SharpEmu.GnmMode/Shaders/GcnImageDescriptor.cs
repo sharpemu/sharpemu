@@ -18,6 +18,7 @@ namespace SharpEmu.GnmMode.Shaders;
 public static class GcnImageDescriptor
 {
     private const int MaxTraces = 192;
+    private const uint TranslatedColorLayoutMarker = 1u << 31;
     internal const uint NativeStorageMarker = 1u << 31;
     internal const uint VolumeImageType = 10;
     private static readonly uint[] UnifiedFormats = BuildFormats();
@@ -28,15 +29,22 @@ public static class GcnImageDescriptor
     private readonly record struct ColorLayout(uint Pitch, uint Height, uint GcnTile, GuestTileMode HostTile,
         ulong HostAddress, uint HostHeight, ColorTargetWords Words);
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
+    private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format);
+    private static readonly ConcurrentDictionary<ColorView, ColorLayout> ColorTargetViews = new();
     private readonly record struct LinearLayout(uint Pitch, uint Width, uint Height, GuestPixelFormat Format);
     private static readonly ConcurrentDictionary<ulong, LinearLayout> LinearPitches = new();
     private readonly record struct DepthLayout(ulong HostAddress, uint Width, uint Height, uint Layers, GuestPixelFormat Format,
         ulong GuestSize, ulong HostSize);
     private static readonly ConcurrentDictionary<ulong, DepthLayout> DepthTargets = new();
+    // Stencil has its own guest base and shadow. Depth copies must never resolve it as a Z plane.
+    private static readonly ConcurrentDictionary<ulong, DepthLayout> StencilTargets = new();
     private static readonly ConcurrentDictionary<string, byte> ReportedDepthCopies = new();
     private static long _normalizationVersion;
 
     internal static long NormalizationVersion => Volatile.Read(ref _normalizationVersion);
+
+    internal static uint ColorLayoutKey(uint pitch, uint tile, bool linear) =>
+        TranslatedColorLayoutMarker | (pitch << 6) | (tile << 1) | (linear ? 1u : 0u);
 
     internal static void InvalidateNormalizations(NormalizationInvalidation reason)
     {
@@ -45,6 +53,10 @@ public static class GcnImageDescriptor
     }
 
     internal static bool IsGpuDepthAddress(ulong address) => DepthTargets.ContainsKey(address);
+    internal static bool IsGpuStencilAddress(ulong address) => StencilTargets.ContainsKey(address);
+
+    private static ConcurrentDictionary<ulong, DepthLayout> PlaneTargets(uint format) =>
+        format == (uint)GuestPixelFormat.Bits8UInt ? StencilTargets : DepthTargets;
 
     internal static bool TryGetDepthShadow(ulong address, ulong size, out ulong hostAddress)
     {
@@ -59,7 +71,8 @@ public static class GcnImageDescriptor
     {
         var address = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
         var format = UnifiedFormats[((words[1] >> 20) & 63) * 16 + ((words[1] >> 26) & 15)];
-        return DepthTargets.TryGetValue(address, out var target) && words[3] >> 28 is 9 or 13 &&
+        return (format != (uint)GuestPixelFormat.Bits8UInt || ((words[3] >> 20) & 31) == 0) &&
+            PlaneTargets(format).TryGetValue(address, out var target) && words[3] >> 28 is 9 or 13 &&
             format == (uint)target.Format && (words[2] & 0x3FFF) < target.Width &&
             ((words[2] >> 14) & 0x3FFF) < target.Height && ((words[5] >> 13) & 0x1FFF) < target.Layers;
     }
@@ -67,9 +80,11 @@ public static class GcnImageDescriptor
     internal static void ResetLayouts()
     {
         ColorTargets.Clear();
+        ColorTargetViews.Clear();
         HostLayoutTargets.Reset();
         LinearPitches.Clear();
         DepthTargets.Clear();
+        StencilTargets.Clear();
         ReportedDepthCopies.Clear();
         InvalidateNormalizations(NormalizationInvalidation.Reset);
     }
@@ -78,11 +93,12 @@ public static class GcnImageDescriptor
         GuestPixelFormat format, ulong guestSize, ulong hostSize)
     {
         var layout = new DepthLayout(hostAddress, width, height, layers, format, guestSize, hostSize);
-        if (DepthTargets.TryGetValue(guestAddress, out var previous) && previous == layout)
+        var targets = PlaneTargets((uint)format);
+        if (targets.TryGetValue(guestAddress, out var previous) && previous == layout)
             return;
         if (GnmDiagnostics.Log && previous == default)
             Console.Error.WriteLine($"[GNMMODE][TRACE] GPU depth target address=0x{guestAddress:X} host=0x{hostAddress:X} extent={width}x{height} layers={layers} format={format} guestSize=0x{guestSize:X} hostSize=0x{hostSize:X}.");
-        DepthTargets[guestAddress] = layout;
+        targets[guestAddress] = layout;
         InvalidateNormalizations(NormalizationInvalidation.Depth);
     }
 
@@ -103,9 +119,26 @@ public static class GcnImageDescriptor
 
     private static bool StoreColorTarget(ulong address, in ColorLayout layout)
     {
-        var changed = !ColorTargets.TryGetValue(address, out var previous) || previous with { Words = layout.Words } != layout;
+        var changed = !ColorTargets.TryGetValue(address, out var previous) || previous with { Words = layout.Words } != layout ||
+            previous.Words.Width != layout.Words.Width || previous.Words.GuestLayoutKey != layout.Words.GuestLayoutKey ||
+            previous.Words.Layout != layout.Words.Layout || previous.Words.NumberType != layout.Words.NumberType;
+        if (changed)
+            RememberColorView(address, in layout);
         ColorTargets[address] = layout;
         return changed;
+    }
+
+    private static void RememberColorView(ulong address, in ColorLayout layout)
+    {
+        if (layout.GcnTile is not (10 or 14) || layout.Words.GuestLayoutKey == 0)
+            return;
+
+        var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(layout.Words.Layout, layout.Words.NumberType);
+        if (encoding.IsValid)
+        {
+            ColorTargetViews[new ColorView(address, layout.Pitch, layout.GcnTile, layout.Words.Width + 1,
+                layout.HostHeight, encoding.Format)] = layout;
+        }
     }
 
     internal static bool TryResolveColorCopy(ulong source, ulong destination, ulong size,
@@ -132,7 +165,10 @@ public static class GcnImageDescriptor
         sourceRequest = resolved.Request;
         destinationRequest = target.Request;
         if (ColorTargets.TryAdd(destination, to))
+        {
+            RememberColorView(destination, in to);
             InvalidateNormalizations(NormalizationInvalidation.ColorCopy);
+        }
         return true;
     }
 
@@ -181,29 +217,40 @@ public static class GcnImageDescriptor
 
     // A GCN texture is converted into a linear chain the translator writes whole, so every level
     // is there: it never takes the resident-levels image of a streamed texture.
-    private static TextureRequestResolution WholeChain(TextureRequestResolution resolution) =>
-        resolution with { Request = ImageRequestBuilders.WithWholeMipChain(resolution.Request) };
+    private static TextureRequestResolution WholeChain(TextureRequestResolution resolution, uint layoutKey = 0)
+    {
+        resolution.Request = ImageRequestBuilders.WithWholeMipChain(resolution.Request);
+        resolution.Request.Description.GuestLayoutKey = layoutKey;
+        return resolution;
+    }
 
     internal static TextureRequestResolution ResolveTexture(ReadOnlySpan<uint> words, in ShaderImageShape shape,
         ulong shaderHash, int imageIndex)
     {
         var descriptor = new TextureDescriptorWords(words);
+        // Normalized GCN color descriptors have no AGC metadata. Carry the source layout with the binding
+        // so deferred recording sees the layout that was observed when the descriptor was translated.
+        var layoutKey = (descriptor[7] & TranslatedColorLayoutMarker) != 0 ? descriptor[7] : 0u;
         if (descriptor.TileMode == GuestTileMode.Linear &&
             LinearPitches.TryGetValue(descriptor.BaseAddress, out var linear) &&
             linear.Width == descriptor.Width + 1 && linear.Height == descriptor.Height + 1 &&
             linear.Format == descriptor.Format && TileGeometry.TryGetElementLayout(linear.Format, out var element))
         {
-            var pitched = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
+            var pitched = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex), layoutKey);
             var pitchedRequest = pitched.Request;
             var size = (linear.Pitch + (ulong)element.TexelWidth - 1) / element.TexelWidth *
-                ((linear.Height + (ulong)element.TexelHeight - 1) / element.TexelHeight) * element.Bytes;
+                ((linear.Height + (ulong)element.TexelHeight - 1) / element.TexelHeight) * element.Bytes *
+                pitchedRequest.Description.TransferLayers;
             pitchedRequest.Description.Pitch = linear.Pitch;
             pitchedRequest.Description.Data = new GuestSpan(descriptor.BaseAddress, size);
             pitchedRequest.Description.MipLayout[0] = new MipLevelLayout { Offset = 0, Size = size, Pitch = linear.Pitch, Height = linear.Height };
             return pitched with { Request = pitchedRequest };
         }
         if (descriptor.TileMode != GuestTileMode.RenderTarget)
-            return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex));
+            return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex), layoutKey);
+        if (ColorTargets.TryGetValue(descriptor.BaseAddress, out var color) && TileGeometry.IsExplicitTileMode(color.HostTile) &&
+            (layoutKey == 0 || layoutKey == color.Words.GuestLayoutKey))
+            return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex, color.HostTile), layoutKey);
 
         // GNM placements can be 32 KiB aligned. Only known GPU attachments use the
         // shared host layout; CPU-resident GCN tiles still require a real detiler.
@@ -211,7 +258,7 @@ public static class GcnImageDescriptor
         var address = (descriptor.BaseAddress + 0xFFFFUL) & ~0xFFFFUL;
         aligned[0] = (uint)(address >> 8);
         aligned[1] = (aligned[1] & ~63u) | (uint)(address >> 40);
-        var resolution = WholeChain(ImageRequestBuilders.Texture(aligned, shape, shaderHash, imageIndex));
+        var resolution = WholeChain(ImageRequestBuilders.Texture(aligned, shape, shaderHash, imageIndex), layoutKey);
         var request = resolution.Request;
         request.Description.Data = request.Description.Data with { Address = descriptor.BaseAddress };
         return resolution with { Request = request };
@@ -267,11 +314,19 @@ public static class GcnImageDescriptor
         var bytes = BytesPerTexel(data);
         var addressBase = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
         var colorTarget = IsColorTarget(words, out var target);
-        var depthTarget = DepthTargets.TryGetValue(addressBase, out var depth) && !colorTarget &&
+        var depthTarget = PlaneTargets(format).TryGetValue(addressBase, out var depth) && !colorTarget &&
+            (format != (uint)GuestPixelFormat.Bits8UInt || tile == 0) &&
             type is 9 or 13 && format == (uint)depth.Format &&
             widthMinusOne < depth.Width && heightMinusOne < depth.Height && lastArray < depth.Layers;
         var rowTexels = bytes == 0 ? 0 : 256 / bytes * BlockWidth(data);
-        var linearRepack = !colorTarget && !depthTarget && !microTiled && rowTexels != 0 &&
+        // Tile 8 stores the largest level first. Repack it into the host's smallest-first chain.
+        var biasedPair = data == 5 && number == 10;
+        var linearChain = tile == 8 && type == 9 && !colorTarget && !depthTarget && detiler is not null &&
+            (lastLevel != 0 || biasedPair) && bytes is 4 or 8 or 16 && BlockWidth(data) == 1 &&
+            pitch > widthMinusOne && baseLevel <= lastLevel;
+        if (linearChain && biasedPair)
+            format = (uint)GuestPixelFormat.Bits16_16SNorm;
+        var linearRepack = !colorTarget && !depthTarget && !microTiled && !linearChain && rowTexels != 0 &&
             pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels;
 
         string? failure = null;
@@ -285,16 +340,17 @@ public static class GcnImageDescriptor
             failure = $"gcn-tile19-unsupported-shape:type={type}";
         else if (tile == 13 && (type is not (8 or 9 or 10 or 11 or 12 or 13) || (type is 8 or 12 && heightMinusOne != 0)))
             failure = $"gcn-tile13-unsupported-shape:type={type},height={heightMinusOne + 1},bytes={bytes}";
-        else if ((baseLevel != 0 || lastLevel != 0) &&
+        else if (!linearChain && (baseLevel != 0 || lastLevel != 0) &&
             (tile != 13 || type is not (8 or 9 or 11 or 12 or 13) || colorTarget || depthTarget || baseLevel > lastLevel))
             failure = $"gcn-mip-layout-unimplemented:{baseLevel}-{lastLevel}";
-        else if (((words[3] >> 25) & 1) != 0 && (!microTiled || colorTarget || depthTarget))
+        else if (((words[3] >> 25) & 1) != 0 && !linearChain && (!microTiled || colorTarget || depthTarget))
             failure = "gcn-pow2-padding-unimplemented";
         else if (((words[3] >> 27) & 1) != 0)
             failure = "gcn-atc-unimplemented";
         else if (((words[6] >> 21) & 1) != 0 && !depthTarget)
             failure = "gcn-compressed-metadata-unimplemented";
-        else if (linearRepack && (type != 9 || baseArray != 0 || lastArray != 0))
+        else if (linearRepack && (type is not (9 or 11 or VolumeImageType) || pitch <= widthMinusOne ||
+            baseArray != 0 || (type != 11 && lastArray != 0) || (type == 11 && (ulong)pitch * (heightMinusOne + 1) * bytes % 256 != 0)))
             failure = $"gcn-linear-pitch-mismatch:{pitch}";
         else if (type is 11 or 12 or 13 && baseArray > lastArray)
             failure = $"gcn-invalid-array-range:{baseArray}-{lastArray}";
@@ -307,7 +363,7 @@ public static class GcnImageDescriptor
         var tileAsLinear = tile == 13 && widthMinusOne == 0 && heightMinusOne == 0 && lastLevel == 0 &&
             bytes <= 4 && BlockWidth(data) == 1;
         ulong? detiledAddress = null;
-        if (microTiled && !colorTarget && !tileAsLinear)
+        if (linearChain || (microTiled && !colorTarget && !tileAsLinear))
         {
             var slices = type == VolumeImageType ? (words[4] & 0x1FFF) + 1 : lastArray + 1;
             var sourceSlices = type == 11 ? ((words[4] & 0x1FFF) + 1) * 6
@@ -354,17 +410,22 @@ public static class GcnImageDescriptor
         var fullColorSlice = colorTarget && widthMinusOne + 1 == target.Pitch &&
             target.Height - textureHeight < 64;
         var translatedHeight = fullColorSlice ? target.HostHeight - 1 : heightMinusOne;
+        var layoutKey = colorTarget && type == 9 && baseLevel == 0 && lastLevel == 0 &&
+            widthMinusOne == target.Words.Width && translatedHeight == target.Words.Height
+            ? target.Words.GuestLayoutKey : 0;
+        // A translated color target carries its internal layout in the target state, outside the AGC T# tile field.
+        var translatedTile = TileGeometry.IsExplicitTileMode(target.HostTile) ? GuestTileMode.RenderTarget : target.HostTile;
         uint[] normalized =
         [
             (uint)(translatedAddress >> 8),
             (words[1] & 0x000FFF00) | (uint)((translatedAddress >> 40) & 63)
                 | (format << 20) | ((widthMinusOne & 3) << 30),
             (widthMinusOne >> 2) | (translatedHeight << 14),
-            (words[3] & 0xF00FFFFF) | (colorTarget ? (uint)target.HostTile << 20 : depthTarget ? (uint)GuestTileMode.Depth << 20 : 0),
+            (words[3] & 0xF00FFFFF) | (colorTarget ? (uint)translatedTile << 20 : depthTarget ? (uint)GuestTileMode.Depth << 20 : 0),
             lastSlice | (baseArray << 16),
             (lastLevel << 4), // AGC MAX_MIP; other AGC-only fields stay zero
             0,
-            0,
+            layoutKey,
         ];
         if (!GnmDiagnostics.LogImages || !IsUntraced(words, shaderHash))
             return normalized;
@@ -380,14 +441,33 @@ public static class GcnImageDescriptor
     private static bool IsColorTarget(ReadOnlySpan<uint> words, out ColorLayout target)
     {
         var addressBase = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
-        if (ColorTargets.TryGetValue(addressBase, out target) &&
-            words[3] >> 28 == 9 && ((words[3] >> 20) & 31) == target.GcnTile &&
-            ((words[4] >> 13) & 0x3FFF) + 1 == target.Pitch &&
-            (words[2] & 0x3FFF) < target.Pitch && ((words[2] >> 14) & 0x3FFF) < target.Height)
-            return true;
+        var tile = (words[3] >> 20) & 31;
         var pitch = ((words[4] >> 13) & 0x3FFF) + 1;
+        var width = (words[2] & 0x3FFF) + 1;
         var height = ((words[2] >> 14) & 0x3FFF) + 1;
-        if (words[3] >> 28 != 9 || ((words[3] >> 20) & 31) != 10 || (words[2] & 0x3FFF) >= pitch ||
+        target = default;
+        if (words[3] >> 28 != 9 || width > pitch)
+            return false;
+        var matchesLatest = ColorTargets.TryGetValue(addressBase, out target) &&
+            tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
+        if (matchesLatest && width == target.Words.Width + 1 && height == target.HostHeight)
+            return true;
+
+        // Deferred draws can sample a surface after another extent was registered over the same address.
+        // Recover only a complete view of a previously translated target with this exact guest layout.
+        if (tile is 10 or 14 && (words[3] & 0xFF000) == 0 && (words[4] & 0x1FFF) == 0 && (words[5] & 0x3FFFFFF) == 0)
+        {
+            var format = (GuestPixelFormat)UnifiedFormats[(((words[1] >> 20) & 63) << 4) | ((words[1] >> 26) & 15)];
+            if (ColorTargetViews.TryGetValue(new ColorView(addressBase, pitch, tile, width, height, format), out var recorded))
+            {
+                target = recorded;
+                return true;
+            }
+        }
+
+        if (matchesLatest)
+            return true;
+        if (tile != 10 ||
             !GnmVideoOutExports.TryGetDisplayTarget(addressBase, pitch, height, out _, out var hostAddress, out var displayHeight))
             return false;
         target = new ColorLayout(pitch, height, 10, GuestTileMode.RenderTarget, hostAddress, displayHeight, default);

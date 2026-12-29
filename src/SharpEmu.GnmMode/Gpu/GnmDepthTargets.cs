@@ -114,6 +114,15 @@ internal static class GnmDepthTargets
                 hostStencilWrite = stencilWrite == stencilRead ? hostStencilRead
                     : Place(stencilWrite, Plane.Stencil, (ulong)stencilSize.Size * layers, stencilSize.Align, slicePixels);
             }
+            if (hasStencil && depth.SamplesLog2 == 0)
+            {
+                if (stencilRead != 0)
+                    GcnImageDescriptor.ObserveDepthTarget(stencilRead, hostStencilRead, width, height, layers,
+                        GuestPixelFormat.Bits8UInt, slicePixels, (ulong)stencilSize.Size * layers);
+                if (stencilWrite != 0 && stencilWrite != stencilRead)
+                    GcnImageDescriptor.ObserveDepthTarget(stencilWrite, hostStencilWrite, width, height, layers,
+                        GuestPixelFormat.Bits8UInt, slicePixels, (ulong)stencilSize.Size * layers);
+            }
             if (depth.HtileAcceleration)
                 hostHtile = Place(htile, Plane.Htile, (ulong)htileSize.Size * layers, htileSize.Align, 0);
             if (GnmDiagnostics.Log && ReportedBindings.Count < 128)
