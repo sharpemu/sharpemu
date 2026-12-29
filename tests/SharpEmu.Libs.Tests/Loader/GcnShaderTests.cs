@@ -147,6 +147,45 @@ public sealed class GcnShaderTests
     }
 
     [Fact]
+    public void LocatorlessShaderKeepsItsFirstInstructionsAndExcludesUsageTables()
+    {
+        var memory = Binary(0xBF810000);
+        memory.Write(0, 0x7E000280);
+        memory.Write(4, 0x7E020281);
+        memory.Write(12, 0x5362724F); // A partial signature inside the usage table.
+        var frontend = new GcnShaderFrontend();
+        var context = new CpuContext(memory, Generation.Gen4);
+        var shader = frontend.ReadShader(context, Address, "compute");
+        Assert.Equal(Address + 32, shader.HeaderAddress);
+        Assert.Equal(12u, shader.CodeSizeBytes);
+        Assert.True(frontend.TryDecode(context, shader, out var program, out var error), error);
+        Assert.Equal(["VMovB32", "VMovB32", "SEndpgm"], program.Instructions.Select(instruction => instruction.Opcode));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(6)]
+    [InlineData(7)]
+    public void LocatorlessShaderCanHaveADwordAlignedTrailerAcrossReadWindows(byte version)
+    {
+        const int offset = 1020;
+        var memory = new Bytes(new byte[offset + 28]);
+        memory.Write(996, 0xBF810000);
+        "OrbShdr"u8.CopyTo(memory.Data.AsSpan(offset));
+        memory.Data[offset + 7] = version;
+        memory.Write(offset + 8, (1000u << 8) | 0x11);
+        Assert.Equal(new GcnShaderBinary(Address + offset, 1000, 4), GcnShaderBinary.Read(memory, Address));
+
+        memory.Write(996, 0);
+        Assert.Throws<InvalidDataException>(() => GcnShaderBinary.Read(memory, Address));
+        memory.Write(996, 0xBF810000);
+        memory.Data[offset + 7] = 8;
+        Assert.Throws<InvalidDataException>(() => GcnShaderBinary.Read(memory, Address));
+        Assert.Throws<InvalidDataException>(() => GcnShaderBinary.Read(new Bytes(new byte[64]), Address));
+    }
+
+    [Fact]
     public void RegisteredAgcShadersKeepTheirExistingPathEvenWithALegacyFrontend()
     {
         var memory = new Bytes(new byte[256]);
