@@ -487,7 +487,9 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public uint QuadCoverageDword => ObjectIdDword + (UsesObjectId ? 1u : 0u);
 
     public uint TableAddressDword => QuadCoverageDword + (UsesQuadCoverage ? 1u : 0u);
-    public uint ShaderDataDwordCount => TableAddressDword + (UsesTableAddress ? 3u : 0u);
+    public uint PositionClipPlanesDword => TableAddressDword + (UsesTableAddress ? 3u : 0u);
+    public uint PositionClipPlaneCount { get; init; }
+    public uint ShaderDataDwordCount => PositionClipPlanesDword + PositionClipPlaneCount * 4;
 
     // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
     // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
@@ -773,7 +775,8 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         bool uniformShaderData = false,
         bool uniformFlattenedTable = false,
         bool tableAddress = false,
-        bool usesMeshLocalDataPool = false)
+        bool usesMeshLocalDataPool = false,
+        uint positionClipPlaneCount = 0)
     {
         var flattened = usesFlattenedTable || info.Images.Any(image => image.IndirectSearchIterations is not (0 or DescriptorConstants.DenseImageTable));
         var usesTableBlock = tableBlock && (info.Buffers.Count != 0 || flattened);
@@ -794,7 +797,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             (usesMeshLocalDataPool ? 1u : 0u) + (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +
             (bufferStrideCount + 1) / 2 + (storageImageSwizzleCount + 1) / 2 +
             (compareSamplerCount + 7) / 8 + (compareImageCount + 31) / 32 + bufferFormatCount + info.HeapViewCount * HeapView.DwordCount +
-            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u) + (tableAddress ? 3u : 0u);
+            (usesObjectId ? 1u : 0u) + (usesQuadCoverage ? 1u : 0u) + (tableAddress ? 3u : 0u) + positionClipPlaneCount * 4;
         var pushStart = usesTessellationData ? PushData.NoStart
             : pushDataAtTop ? PushData.TopFor(pushDataStartDword, shaderDataDwords)
             : PushData.StartFor(pushDataStartDword, shaderDataDwords);
@@ -924,6 +927,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             UsesMeshDrawParameters = usesMeshDrawParameters,
             UsesObjectId = usesObjectId,
             UsesQuadCoverage = usesQuadCoverage,
+            PositionClipPlaneCount = positionClipPlaneCount,
             UsesMeshLocalDataPool = usesMeshLocalDataPool,
             CallArgumentCount = callArgumentCount,
             CallTargetCount = callTargetCount,
@@ -958,6 +962,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         UsesMeshDrawParameters == other.UsesMeshDrawParameters &&
         UsesObjectId == other.UsesObjectId &&
         UsesQuadCoverage == other.UsesQuadCoverage &&
+        PositionClipPlaneCount == other.PositionClipPlaneCount &&
         UsesMeshLocalDataPool == other.UsesMeshLocalDataPool &&
         CallArgumentCount == other.CallArgumentCount &&
         CallTargetCount == other.CallTargetCount &&
@@ -1014,6 +1019,7 @@ public static class BindingLayoutValidator
             usesTessellationData: layout.UsesTessellationData, usesObjectId: layout.UsesObjectId, usesQuadCoverage: layout.UsesQuadCoverage,
             usesLocalDataShareSpill: layout.Find(DescriptorBindingKind.LocalDataShareSpill) is not null,
             usesMeshLocalDataPool: layout.UsesMeshLocalDataPool,
+            positionClipPlaneCount: layout.PositionClipPlaneCount,
             uniformShaderData: layout.Find(DescriptorBindingKind.ShaderData) is { Uniform: true },
             uniformFlattenedTable: layout.Find(DescriptorBindingKind.FlattenedResourceTable) is { Uniform: true });
         if (!expected.Equals(layout))

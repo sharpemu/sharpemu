@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Images;
@@ -29,7 +31,9 @@ internal sealed unsafe class DirectStage(DirectTable table, ShaderStageResources
     // The word of the draw's quad coverage, behind its user data, or -1.
     internal readonly int QuadCoverageWord = source.Program.Bindings is { UsesQuadCoverage: true } ? wordOffset + table.WordCount + userDataWords : -1;
     internal int UserDataOffset => WordOffset + Table.WordCount;
-    internal int EndOffset => UserDataOffset + UserDataWords + (QuadCoverageWord < 0 ? 0 : 1);
+    internal readonly int ClipPlaneWords = (int)source.Program.Bindings!.PositionClipPlaneCount * 4;
+    internal int ClipPlaneOffset => UserDataOffset + UserDataWords + (QuadCoverageWord < 0 ? 0 : 1);
+    internal int EndOffset => ClipPlaneOffset + ClipPlaneWords;
     private readonly int[] _sampledTextures = SampledTexturesOf(table, source.Program, wordOffset);
 
     private static int[] SampledTexturesOf(DirectTable table, ShaderProgramInfo program, int wordOffset)
@@ -476,6 +480,8 @@ internal static unsafe class DirectDraws
     {
         var table = stage.Table;
         var resources = expected.Resources;
+        if (!MemoryMarshal.Cast<Vector4, uint>(expected.PositionClipPlanes.AsSpan())
+            .SequenceEqual(new ReadOnlySpan<uint>(words + stage.ClipPlaneOffset, stage.ClipPlaneWords))) return "clip_planes";
         words += stage.WordOffset;
         if (expected.ShaderBase != stage.ShaderBase || resources.Buffers.Length != table.BufferCount || resources.Images.Length != table.ImageCount ||
             !HoldsSamplers(resources.Samplers, table.SamplerCount) || resources.FlattenedResourceTable.Length != table.TableWords ||
@@ -591,6 +597,8 @@ internal static unsafe class DirectDraws
         for (var index = 0; index < heaps.Length; index++) heaps[index] = stage.HeapOf(index, words);
         return template with
         {
+            PositionClipPlanes = stage.ClipPlaneWords == 0 ? null :
+                MemoryMarshal.Cast<uint, Vector4>(new ReadOnlySpan<uint>(words + (stage.ClipPlaneOffset - stage.WordOffset), stage.ClipPlaneWords)).ToArray(),
             Resources = new ResourceSnapshot
             {
                 DeviceAddressRanges = ranges,

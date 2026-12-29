@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
@@ -447,6 +448,11 @@ public static partial class AgcExports
                 var scalars = banks.Shader.Vertex.GeometryUserScalars.ValueSpan(vertex.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(vertex.Table, scalars, vertex.ShaderBase, words, _registers, state.VertexInput)) return false;
                 scalars.CopyTo(new Span<uint>(words + vertex.UserDataOffset, vertex.UserDataWords));
+                if (vertex.ClipPlaneWords != 0)
+                {
+                    var planes = MemoryMarshal.Cast<uint, Vector4>(new Span<uint>(words + vertex.ClipPlaneOffset, vertex.ClipPlaneWords));
+                    if (vertex.Frontend?.TryWritePositionClipPlanes(banks.Context, planes) != true) return false;
+                }
                 if (state.Pixel is not { } pixel) return true;
                 scalars = banks.Shader.Pixel.UserScalars.ValueSpan(pixel.UserDataWords);
                 if (!_owner._host.TryEvaluateDirect(pixel.Table, scalars, pixel.ShaderBase, words + pixel.WordOffset, _registers)) return false;

@@ -41,6 +41,7 @@ public sealed class StageCompileOptions
     public VertexInputInfo? VertexInfo { get; init; }
     public int RequiredVertexOutputCount { get; init; }
     public uint PackedParameterMask { get; init; }
+    public uint PositionClipPlaneCount { get; init; }
     public uint? MeshOutputLocationMask { get; init; }
     public PixelInputInfo? PixelInfo { get; init; }
     public IReadOnlyList<Gen5PixelOutputBinding> PixelOutputs { get; init; } = [];
@@ -2043,6 +2044,11 @@ internal sealed partial class ShaderProgramCache
             case ShaderStage.TessellationEvaluation:
                 StageStaticKey.Build(options.VertexInfo ?? throw new ArgumentException("The vertex lookup has no vertex input info."), options.RequiredVertexOutputCount, state);
                 if (options.PackedParameterMask != 0) state.Add(options.PackedParameterMask);
+                if (options.PositionClipPlaneCount != 0)
+                {
+                    state.Add(0x50434C50);
+                    state.Add(options.PositionClipPlaneCount);
+                }
                 break;
             case ShaderStage.Pixel:
                 StageStaticKey.Build(options.PixelInfo ?? throw new ArgumentException("The pixel lookup has no pixel input info."), state);
@@ -2569,7 +2575,7 @@ internal sealed partial class ShaderProgramCache
                     usesLocalDataShareSpill: source.Stage == ShaderStage.Compute &&
                         SpillsLocalDataShare(options.ComputeInfo!, options.TessellationHull, _host.MaxComputeSharedMemoryBytes,
                             _host.ComputeWave64SubgroupNative, _host.ComputeRunsOn32LaneSubgroups(options.ComputeInfo!)),
-                    usesMeshLocalDataPool: UsesMeshLocalDataPool(_host, options.MeshInfo));
+                    usesMeshLocalDataPool: UsesMeshLocalDataPool(_host, options.MeshInfo), positionClipPlaneCount: options.PositionClipPlaneCount);
             }
             catch (ResourcePlanException exception)
             {
@@ -2846,7 +2852,7 @@ internal sealed partial class ShaderProgramCache
 
         // Vertex and mesh programs, for the graphics prewarm; the host records their parts' states under the identity. The
         // part of a task-launched mesh program also takes the generic task stage, which its record determines (TaskLaunch).
-        if (source.Stage is ShaderStage.Vertex or ShaderStage.Mesh && _host.ShaderPrewarm is { } vertexPrewarm &&
+        if (source.Stage is ShaderStage.Vertex or ShaderStage.Mesh && options.PositionClipPlaneCount == 0 && _host.ShaderPrewarm is { } vertexPrewarm &&
             !entry.HasShaderCalls &&
             _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var vertexCapture))
         {
@@ -2872,7 +2878,7 @@ internal sealed partial class ShaderProgramCache
             _host.VertexProgramRecorded(module, identity);
         }
 
-        if (source.Stage is ShaderStage.Vertex or ShaderStage.Pixel && options.Tessellation is null && !entry.HasShaderCalls &&
+        if (source.Stage is ShaderStage.Vertex or ShaderStage.Pixel && options.Tessellation is null && options.PositionClipPlaneCount == 0 && !entry.HasShaderCalls &&
             _host.ShaderPrewarm is { } stagePrewarm &&
             _programs.TryGetValue(key, out var canonical) && ReferenceEquals(canonical, entry) &&
             _codeCaptures.TryGetValue((source.Hash, source.CodeSize, source.ContinuationAddressOffset), out var stageCapture))
@@ -3123,7 +3129,7 @@ internal sealed partial class ShaderProgramCache
     private static BindingLayout AllocateLayout(Gen5ShaderProgram program, ShaderResourcePlan plan, SpecializedResourceInfo resources,
         uint userDataBase, uint userDataCount, uint pushDataCursor, bool usesDispatchThreadLimits, bool usesMeshDrawParameters = false,
         bool pushDataAtTop = false, bool usesBufferLengths = false, bool usesTessellationData = false, bool tableBlocks = false,
-        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesQuadCoverage = false, bool usesMeshLocalDataPool = false)
+        bool usesObjectId = false, bool usesLocalDataShareSpill = false, bool usesQuadCoverage = false, bool usesMeshLocalDataPool = false, uint positionClipPlaneCount = 0)
     {
         // On large or linked programs the driver can lower uniform reads to more loads than storage reads.
         var uniformTables = plan.Stage is ShaderStage.Compute or ShaderStage.Mesh &&
@@ -3146,6 +3152,7 @@ internal sealed partial class ShaderProgramCache
             tableAddress: tableBlocks && plan.Stage == ShaderStage.Compute && plan.NormalizeBufferDescriptor is null && resources.Info.UsesDeviceAddresses,
             usesLocalDataShareSpill: usesLocalDataShareSpill, usesQuadCoverage: usesQuadCoverage,
             usesMeshLocalDataPool: usesMeshLocalDataPool,
+            positionClipPlaneCount: positionClipPlaneCount,
             uniformShaderData: uniformTables,
             uniformFlattenedTable: uniformTables && plan.FlattenedTableReservedCount <= BindingLayout.UniformWordLimit &&
                 ShaderCompileRequest.NamesFlattenedWords(plan, resources));

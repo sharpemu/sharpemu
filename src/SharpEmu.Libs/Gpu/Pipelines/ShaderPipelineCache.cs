@@ -67,6 +67,8 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     public ShaderProgramCache Programs => _programs;
 
     public bool MeshShadersSupported => _host.MeshShadersSupported;
+    public bool SupportsPositionClipState(ClipControlRegisters clip, uint primitiveType) =>
+        _host.ClipDistanceEnabled && _registry.Frontend?.SupportsPositionClipState(clip, primitiveType) == true;
 
     public int GraphicsPipelineCount => _graphicsPipelines.Count;
 
@@ -495,6 +497,10 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             allowRawCode: !tessellated && RawScratchKnown(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize) &&
                 (mesh is null || RenderExecutor.IsNggExportPrimitiveShader(context.ShaderStages)),
             rawScratchDwords: RawScratchDwords(vertex.GeometryResource2.ScratchEnable, shaderInterface.ScratchRingSize));
+        var clipPlanes = vertexSource.Registered.Frontend?.PositionClipPlanes(context);
+        var clipPlaneCount = (uint)(clipPlanes?.Length ?? 0);
+        if (clipPlaneCount != 0 && mesh is not null)
+            throw SubmissionScheduler.Fatal("Fixed-function user clip planes are not supported on mesh draws.");
         if (mesh is { Geometry.TaskLaunched: true } && !MeshTaskPayloadFits(mesh.Geometry, vertexSource))
             mesh = mesh with { Geometry = mesh.Geometry with { TaskLaunched = false, TaskIndexed = false } };
         var vertexMode = new ShaderFloatMode(vertex.GeometryResource1.IeeeMode, vertex.GeometryResource1.FloatMode);
@@ -553,7 +559,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             vertexSource,
             mesh is null
                 ? pair.VertexInput.OptionsFor(vertexInfo, (int)attributeCount, tessellation, borrowedVertex,
-                    pixelSource is null ? 0u : pair.PixelInput.PackedParameterMask)
+                    pixelSource is null ? 0u : pair.PixelInput.PackedParameterMask, clipPlaneCount)
                 : new StageCompileOptions
                 {
                     MeshInfo = mesh, RequiredVertexOutputCount = (int)attributeCount,
@@ -569,6 +575,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
             return new GraphicsPrograms { Available = false };
 
         // Workers can refuse either stage. Only a successful draw needs writable wrappers.
+        if (clipPlanes is not null) vertexStage = vertexStage with { PositionClipPlanes = clipPlanes };
         if (borrowedVertex) vertexInfo = vertexInfo.CopyWithStage(in vertexStage);
         else vertexInfo.Stage = vertexStage;
         if (pixelInfo is not null)
@@ -602,7 +609,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         SolidColorClear? solidClear = null;
         var disableBlending = false;
         var blendDependent = false;
-        if (mesh is null && !tessellated && pixelActive && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
+        if (mesh is null && !tessellated && clipPlaneCount == 0 && pixelActive && vertexInfo.Attributes.Length == 0 && HasNoImagesOrBuffers(vertexStage) && HasNoImagesOrBuffers(pixelStage))
         {
             var vertexProgramWords = _programs.Decode(vertexSource);
             var pixelProgramWords = _programs.Decode(pixelSource!);
@@ -710,7 +717,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         var floatMode = options.VertexInfo?.FloatMode ?? options.PixelInfo?.FloatMode ?? default;
         if (kept.Entry is { } entry && staticInputs is not null && ReferenceEquals(kept.StaticInputs, staticInputs) && kept.Hash == source.Hash &&
             kept.UserDataCount == source.UserData.Length && kept.RequiredOutputs == requiredOutputs && kept.StartInstance == startInstance && kept.BaseVertex == baseVertex &&
-            kept.FloatMode == floatMode && kept.PackedParameterMask == options.PackedParameterMask &&
+            kept.FloatMode == floatMode && kept.PackedParameterMask == options.PackedParameterMask && kept.PositionClipPlaneCount == options.PositionClipPlaneCount &&
             kept.PerPixelSamples == options.PixelPerPixelSampleInputs && kept.SampleZeroState == options.PixelSampleZeroState &&
             kept.ProvokingVertexLast == options.PixelProvokingVertexLast && kept.Registrations == ShaderHeaderRegistry.Registrations)
         {
@@ -744,6 +751,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         kept.UserDataCount = source.UserData.Length;
         kept.RequiredOutputs = requiredOutputs;
         kept.PackedParameterMask = options.PackedParameterMask;
+        kept.PositionClipPlaneCount = options.PositionClipPlaneCount;
         kept.StartInstance = startInstance;
         kept.BaseVertex = baseVertex;
         kept.FloatMode = floatMode;
@@ -2419,6 +2427,7 @@ internal sealed class KeptComputeProgram
 internal sealed class GraphicsPairStage
 {
     public uint PackedParameterMask;
+    public uint PositionClipPlaneCount;
     public ProgramSourceEntry? Entry;
     public object? StaticInputs;
     public ulong Hash;
@@ -2458,7 +2467,7 @@ internal sealed class KeptVertexInput
     internal StageCompileOptions? CompileOptions;
 
     internal StageCompileOptions OptionsFor(VertexInputInfo draw, int outputs, Gen5TessellationInfo? tessellation,
-        bool borrowed = false, uint packedParameterMask = 0)
+        bool borrowed = false, uint packedParameterMask = 0, uint positionClipPlaneCount = 0)
     {
         // A table or clip change invalidates CompileOptions. A borrowed input is read-only
         // and can already carry a stage from a completed draw.
@@ -2466,15 +2475,17 @@ internal sealed class KeptVertexInput
             return new StageCompileOptions
             {
                 VertexInfo = draw, RequiredVertexOutputCount = outputs, Tessellation = tessellation,
-                PackedParameterMask = packedParameterMask,
+                PackedParameterMask = packedParameterMask, PositionClipPlaneCount = positionClipPlaneCount,
             };
         if (CompileOptions is { VertexInfo: { } previous } options && options.RequiredVertexOutputCount == outputs &&
             previous.StartInstanceUserData == draw.StartInstanceUserData && previous.BaseVertexUserData == draw.BaseVertexUserData &&
-            previous.FloatMode == draw.FloatMode && options.PackedParameterMask == packedParameterMask)
+            previous.FloatMode == draw.FloatMode && options.PackedParameterMask == packedParameterMask &&
+            options.PositionClipPlaneCount == positionClipPlaneCount)
             return options;
         return CompileOptions = new StageCompileOptions
         {
             VertexInfo = draw.WithoutStage(), RequiredVertexOutputCount = outputs, PackedParameterMask = packedParameterMask,
+            PositionClipPlaneCount = positionClipPlaneCount,
         };
     }
 

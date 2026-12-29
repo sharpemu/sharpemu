@@ -270,6 +270,7 @@ public static partial class Gen5SpirvTranslator
         private uint _viewportIndexOutput;
         private uint _clipDistanceCount;
         private uint _invalidPositionClipDistance = uint.MaxValue;
+        private uint _firstPositionClipDistance;
         private uint _cullDistanceCount;
         private uint _vertexIndexInput;
         private uint _instanceIndexInput;
@@ -9607,6 +9608,8 @@ public static partial class Gen5SpirvTranslator
                 SpirvOp.CompositeConstruct,
                 _vec4Type,
                 components);
+            if (export.Target == 12 && _request.Bindings.PositionClipPlaneCount != 0)
+                EmitPositionClipDistances(outputValue);
             if (export.Target == 12 && _request.ClipSpace.Enabled)
             {
                 outputValue = ConvertPositionToClipSpace(outputValue);
@@ -9717,6 +9720,10 @@ public static partial class Gen5SpirvTranslator
         private void DeclareAuxPositionOutputs()
         {
             var (needPointSize, needLayer, needViewport, clipCount, cullCount) = ScanAuxPositionOutputs(_request.Program, _request.PositionExportControl);
+            _firstPositionClipDistance = clipCount;
+            clipCount += _request.Bindings.PositionClipPlaneCount;
+            if (_request.Bindings.PositionClipPlaneCount != 0 && (!_request.SupportsClipDistance || clipCount + cullCount > 8))
+                throw new InvalidOperationException($"The vertex stage cannot export {clipCount} clip and {cullCount} cull distances.");
             if (_request.SupportsClipDistance && clipCount + cullCount < 8 &&
                 _request.Program.Instructions.Any(static instruction =>
                     instruction.Control is Gen5ExportControl { Target: 12, EnableMask: not 0 }))
@@ -9768,6 +9775,21 @@ public static partial class Gen5SpirvTranslator
                     _module.TypeArray(_floatType, cullCount),
                     SpirvBuiltIn.CullDistance,
                     "gl_CullDistance");
+            }
+        }
+
+        private void EmitPositionClipDistances(uint position)
+        {
+            for (var plane = 0u; plane < _request.Bindings.PositionClipPlaneCount; plane++)
+            {
+                var first = _request.Bindings.PositionClipPlanesDword + plane * 4;
+                var coefficients = _module.AddInstruction(SpirvOp.CompositeConstruct, _vec4Type,
+                    Bitcast(_floatType, LoadShaderDataDwordAtEntry(first)),
+                    Bitcast(_floatType, LoadShaderDataDwordAtEntry(first + 1)),
+                    Bitcast(_floatType, LoadShaderDataDwordAtEntry(first + 2)),
+                    Bitcast(_floatType, LoadShaderDataDwordAtEntry(first + 3)));
+                var distance = _module.AddInstruction(SpirvOp.Dot, _floatType, position, coefficients);
+                StoreDistanceConditional(_clipDistanceOutput, _firstPositionClipDistance + plane, distance);
             }
         }
 

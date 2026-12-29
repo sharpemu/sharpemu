@@ -63,6 +63,43 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
     public bool RequiresOrderedImagePreparation => _imageDetiler is not null;
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;
+    public bool SupportsPositionClipState(ClipControlRegisters clip, uint primitiveType) =>
+        !clip.UserClipPlaneCullOnly &&
+        // Point-sprite expansion modes do not change clipping for lines or triangles.
+        (clip.UserClipPlanes == 0 || primitiveType != (uint)GuestPrimitiveType.PointList ||
+            clip.UserClipPlaneMode == 0 && !clip.UserClipPlaneNegateY);
+
+    public Vector4[]? PositionClipPlanes(ContextRegisters context)
+    {
+        var enabled = context.Clip.UserClipPlanes;
+        if (enabled == 0 || context.Clip.ClipDisable) return null;
+
+        var planes = new Vector4[BitOperations.PopCount(enabled)];
+        WritePositionClipPlanes(context, enabled, planes);
+        return planes;
+    }
+
+    public bool TryWritePositionClipPlanes(ContextRegisters context, Span<Vector4> planes)
+    {
+        var enabled = context.Clip.UserClipPlanes;
+        if (context.Clip.ClipDisable || planes.Length != BitOperations.PopCount(enabled)) return false;
+        WritePositionClipPlanes(context, enabled, planes);
+        return true;
+    }
+
+    private static void WritePositionClipPlanes(ContextRegisters context, uint enabled, Span<Vector4> planes)
+    {
+        var next = 0;
+        var registers = context.UnmodeledTableRegisters;
+        float Coefficient(uint offset) => BitConverter.UInt32BitsToSingle(registers.GetValueOrDefault(offset));
+        for (var mask = enabled; mask != 0; mask &= mask - 1)
+        {
+            var register = ContextRegisterOffset.PaClUserClipPlane0X + (uint)BitOperations.TrailingZeroCount(mask) * 4;
+            planes[next++] = new Vector4(Coefficient(register), Coefficient(register + 1), Coefficient(register + 2), Coefficient(register + 3));
+        }
+
+    }
+
     public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.Normalize;
     public Func<uint, (uint DataFormat, uint NumberFormat)?> DecodeAdditionalBufferFormat => GcnBufferDescriptor.DecodeAdditionalFormat;
     public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalize(words);

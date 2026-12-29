@@ -1134,6 +1134,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             : layout.UsesTessellationData ? "tessellation"
             : layout.UsesObjectId ? "object_id"
             : layout.UsesQuadCoverage ? "quad_coverage"
+            : layout.PositionClipPlaneCount != 0 ? "clip_planes"
             : program.Frontend is { RequiresOrderedImagePreparation: true } ? "frontend"
             : layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.ShaderData) is not null ? "shader_data"
             : !ignoreFlattenedTable && layout.Find(ShaderCompiler.Resources.DescriptorBindingKind.FlattenedResourceTable) is not null ? "flattened_table"

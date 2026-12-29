@@ -601,6 +601,7 @@ internal static unsafe partial class VulkanVideoPresenter
             stage.WriteMeshDrawParameters(shaderData);
             stage.WriteObjectId(shaderData);
             stage.WriteQuadCoverage(shaderData);
+            stage.WritePositionClipPlanes(shaderData);
             stage.WriteTessellationData(shaderData);
             stage.WriteCallData(shaderData);
             return shaderData;

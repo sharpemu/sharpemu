@@ -1,6 +1,8 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
@@ -138,6 +140,17 @@ public readonly record struct ShaderStageResources(ShaderProgramInfo? Program, R
     public uint QuadCoverage { get; init; }
 
     public uint[]? TessellationData { get; init; }
+    public Vector4[]? PositionClipPlanes { get; init; }
+
+    public void WritePositionClipPlanes(Span<uint> shaderData)
+    {
+        if (Program?.Bindings is not { PositionClipPlaneCount: > 0 } layout) return;
+        if (PositionClipPlanes is not { } planes || planes.Length != layout.PositionClipPlaneCount ||
+            shaderData.Length != layout.ShaderDataDwordCount)
+            throw SubmissionScheduler.Fatal("The vertex stage has missing clip planes or invalid shader data.");
+
+        MemoryMarshal.Cast<Vector4, uint>(planes.AsSpan()).CopyTo(shaderData[(int)layout.PositionClipPlanesDword..]);
+    }
 
     internal TessellationBufferRanges? TessellationBuffers { get; init; }
 

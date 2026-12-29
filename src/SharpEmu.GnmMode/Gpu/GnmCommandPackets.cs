@@ -476,6 +476,8 @@ internal static class GnmCommandPackets
             if (IsUnmodeledContextRegister(offset))
             {
                 interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
+                if (offset is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W)
+                    interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
                 continue;
             }
 
@@ -762,7 +764,8 @@ internal static class GnmCommandPackets
         offset is >= 0x88 and < 0x9C or >= 0xC8 and < 0xDC;
 
     private static bool IsUnmodeledContextRegister(uint offset) =>
-        offset is 0x290 or >= 0x295 and <= 0x29B or 0x2AA or 0x2AC or >= 0x2B4 and <= 0x2C3 or
+        offset is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W or
+            0x290 or >= 0x295 and <= 0x29B or 0x2AA or 0x2AC or >= 0x2B4 and <= 0x2C3 or
             >= 0x2CA and <= 0x2CE or >= 0x2D7 and <= 0x2DA or 0x2E5 or 0x2E6;
 
     private static uint ReleaseMemory(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
