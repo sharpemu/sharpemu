@@ -5,6 +5,7 @@ using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.VideoOut;
@@ -32,6 +33,14 @@ public static class GnmVideoOutExports
     private static readonly ConcurrentDictionary<ulong, DisplayTarget> _displayTargets = new();
     private static readonly Dictionary<(int Handle, int Index), ulong> _registeredSources = new();
     private static readonly object _registrationGate = new();
+
+    public static int SubmitFlip(CpuContext context)
+    {
+        // Match the ordering of SubmitAndFlipCommandBuffers. A CPU flip can release
+        // the frame's descriptor tables while accepted draws still reference them.
+        AgcExports.WaitForAcceptedCommandStreams();
+        return VideoOutExports.VideoOutSubmitFlip(context);
+    }
 
     public static int SetFlipRate(CpuContext context)
     {

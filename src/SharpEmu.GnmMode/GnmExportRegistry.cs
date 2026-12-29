@@ -124,6 +124,8 @@ public static class GnmExportRegistry
                 Videodec2Exports.Videodec2DeleteDecoder),
             new("libSceVideodec2", "NtXRa3dRzU0", "sceVideodec2GetPictureInfo", Generation.Gen4,
                 GnmVideodec2Exports.GetPictureInfo),
+            new("libSceVideoOut", "U46NwOiJpys", "sceVideoOutSubmitFlip", Generation.Gen4,
+                GnmVideoOutExports.SubmitFlip),
             new("libSceVideoOut", "SbU3dwp80lQ", "sceVideoOutGetFlipStatus", Generation.Gen4,
                 GnmVideoOutExports.GetFlipStatus),
             new("libSceVideoOut", "6kPnj51T62Y", "sceVideoOutGetResolutionStatus", Generation.Gen4,

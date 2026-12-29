@@ -25,6 +25,17 @@ namespace SharpEmu.Libs.Tests.Loader;
 [Collection(KernelMemoryCompatStateCollection.Name)]
 public sealed class GnmFlipSubmissionTests
 {
+    [Fact]
+    public void DirectFlipUsesTheGnmSubmissionPathAndPreservesInvalidHandleErrors()
+    {
+        using var test = new BackedKernelMemory();
+        var context = new CpuContext(test.Memory, Generation.Gen4);
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "U46NwOiJpys");
+        Assert.Equal(typeof(GnmVideoOutExports), export.Function.Method.DeclaringType);
+        context[CpuRegister.Rdi] = uint.MaxValue;
+        Assert.Equal(unchecked((int)0x8029000B), export.Function(context));
+    }
+
     [Theory]
     [InlineData(false, 1080u)]
     [InlineData(false, 1088u)]
