@@ -1714,7 +1714,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             }
             else if (attachmentSamples != samples)
             {
-                throw _host.Fatal($"Mixed color attachment sample counts are not supported: first={attachmentSamples} next={samples}.");
+                throw _host.Fatal($"Mixed color attachment sample counts are not supported: first={attachmentSamples} next={samples} " +
+                    $"firstSlot={state.Colors[0].Slot} firstAddress=0x{state.Colors[0].Resolution.BaseAddress:X16} " +
+                    $"nextSlot={target.Slot} nextAddress=0x{target.Resolution.BaseAddress:X16}.");
             }
 
             if (substitute && acquired.Packed is not null)

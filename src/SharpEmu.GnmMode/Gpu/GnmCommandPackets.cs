@@ -512,7 +512,8 @@ internal static class GnmCommandPackets
         for (var index = 1; index < payload.Length; index++)
         {
             var fieldOffset = offset + (uint)index - 1;
-            if (fieldOffset is >= 0x318 and < 0x390 or 0x08E or 0x16 or 0x102 or 0x2A5 or 0x2A8 or 0x2A9 or ShaderStages ||
+            if (fieldOffset is >= 0x318 and < 0x390 or ContextRegisterOffset.CbTargetMask or ContextRegisterOffset.CbShaderMask or
+                ContextRegisterOffset.CbColorControl or 0x16 or 0x102 or 0x2A5 or 0x2A8 or 0x2A9 or ShaderStages ||
                 IsUnmodeledContextRegister(fieldOffset))
             {
                 hasLegacyFields = true;
@@ -586,13 +587,15 @@ internal static class GnmCommandPackets
                 continue;
             }
 
-            if (IsColorInfo(offset))
+            if (IsColorInfo(offset) || offset is ContextRegisterOffset.CbShaderMask or ContextRegisterOffset.CbColorControl)
             {
+                if (offset == ContextRegisterOffset.CbShaderMask)
+                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
                 fields[0] = offset;
                 fields[1] = payload[index];
                 _ = agcHandler(interpreter, in normalized, fields);
 
-                // GCN COLOR_INVALID disables an attachment even if the write mask is still set.
+                // Re-evaluate the guest mask when the bound targets, exports or color mode change.
                 var context = interpreter.TypedRegisters.Context;
                 var requested = context.UnmodeledTableRegisters.TryGetValue(GcnRequestedColorMaskKey, out var raw)
                     ? raw : context.RenderTargetMask;
@@ -770,7 +773,13 @@ internal static class GnmCommandPackets
 
     private static uint ActiveColorMask(GpuCommandInterpreter interpreter, uint requested)
     {
-        var targets = interpreter.TypedRegisters.Context.ColorTargets;
+        var context = interpreter.TypedRegisters.Context;
+        var targets = context.ColorTargets;
+        // A normal draw can leave earlier MRTs bound with different sample counts.
+        // Only exported channels are writable. Resolves and metadata operations use the raw mask.
+        if (context.ColorControl.Mode == 1 &&
+            context.UnmodeledTableRegisters.TryGetValue(ContextRegisterOffset.CbShaderMask, out var exports))
+            requested &= exports;
         for (var slot = 0; slot < targets.Length; slot++)
             if (((targets[slot].Info >> 2) & 0x1Fu) == 0)
                 requested &= ~(0xFu << (slot * 4));

@@ -889,6 +889,36 @@ public sealed class GnmComputeExportsTests
     }
 
     [Fact]
+    public void GnmShaderExportsSelectWritableTargetsAndRestoreTheGuestMask()
+    {
+        var context = Context();
+        var id = Map(context);
+        var packet = PacketHeader.Make(3, PacketOpcode.SetContextRegister);
+        Write(context, Ring,
+            packet, ContextRegisterOffset.CbColor0Info, 10u << 2,
+            packet, ContextRegisterOffset.CbColor0Info + 15, 10u << 2,
+            packet, ContextRegisterOffset.CbColor0Attrib + 15, (1u << 12) | (1u << 15),
+            packet, ContextRegisterOffset.CbTargetMask, 0x7F,
+            packet, ContextRegisterOffset.CbShaderMask, 0xF,
+            packet, ContextRegisterOffset.CbShaderMask, 0xF0,
+            packet, ContextRegisterOffset.CbColorControl, 3u << 4,
+            packet, ContextRegisterOffset.CbColorControl, 1u << 4,
+            packet, ContextRegisterOffset.CbShaderMask, 0xFF);
+        Assert.Equal(0, Ding(context, id, 15));
+        var interpreter = AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1);
+        Assert.Equal(0xFu, interpreter.TypedRegisters.Context.RenderTargetMask);
+        Assert.Equal(1u, interpreter.TypedRegisters.Context.ColorTargets[1].SamplesLog2);
+        Assert.Equal(0, Ding(context, id, 18));
+        Assert.Equal(0x70u, interpreter.TypedRegisters.Context.RenderTargetMask);
+        Assert.Equal(0, Ding(context, id, 21));
+        Assert.Equal(0x7Fu, interpreter.TypedRegisters.Context.RenderTargetMask);
+        Assert.Equal(0, Ding(context, id, 24));
+        Assert.Equal(0x70u, interpreter.TypedRegisters.Context.RenderTargetMask);
+        Assert.Equal(0, Ding(context, id, 27));
+        Assert.Equal(0x7Fu, interpreter.TypedRegisters.Context.RenderTargetMask);
+    }
+
+    [Fact]
     public void ContextInit400IsExecutableAndPreservesShaderRegisters()
     {
         var context = Context();
