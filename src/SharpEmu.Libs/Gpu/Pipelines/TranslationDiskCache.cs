@@ -293,6 +293,18 @@ internal static class TranslationDiskCache
             var value = property.GetValue(request);
             writer.Write(property.Name);
             if (value is null) writer.Write("null");
+            else if (value is Func<uint, (uint DataFormat, uint NumberFormat)?> decode)
+            {
+                // The translator indexes a 7-bit format table. Key its contents, not the delegate.
+                for (uint format = 0; format < 128; format++)
+                {
+                    if (decode(format) is not { } entry) continue;
+                    writer.Write((byte)format);
+                    writer.Write(entry.DataFormat);
+                    writer.Write(entry.NumberFormat);
+                }
+                writer.Write(byte.MaxValue);
+            }
             else WriteJson(writer, value, value.GetType());
         }
     }
