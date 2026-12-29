@@ -23,9 +23,15 @@ public sealed class GnmVideoOutResolutionTests : IDisposable
     private readonly FakeCpuMemory _memory = new(MemoryBase, 0x1000);
     private readonly CpuContext _context;
     private readonly int _handle;
+    private readonly FieldInfo _videoConfiguredField = typeof(HostVideoHost).GetField("_videoConfigured", BindingFlags.Static | BindingFlags.NonPublic)!;
+    private readonly object? _previousVideoConfigured;
 
     public GnmVideoOutResolutionTests()
     {
+        // Capability tests have no live display. Keep video options configured by other tests
+        // from starting a real SDL presenter when these exports query HDR support.
+        _previousVideoConfigured = _videoConfiguredField.GetValue(null);
+        _videoConfiguredField.SetValue(null, false);
         _context = new CpuContext(_memory, Generation.Gen4);
         _handle = VideoOutExports.VideoOutOpen(_context);
         Assert.True(_handle > 0);
@@ -35,6 +41,7 @@ public sealed class GnmVideoOutResolutionTests : IDisposable
     {
         _context[CpuRegister.Rdi] = unchecked((ulong)_handle);
         _ = VideoOutExports.VideoOutClose(_context);
+        _videoConfiguredField.SetValue(null, _previousVideoConfigured);
     }
 
     [Fact]

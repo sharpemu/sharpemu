@@ -41,7 +41,7 @@ public sealed class GnmFlipSubmissionTests
         var targetType = exports.GetNestedType("DisplayTarget", BindingFlags.NonPublic)!;
         try
         {
-            targets[source] = Activator.CreateInstance(targetType, [source, destination, 1920u, 1080u]);
+            targets[source] = Activator.CreateInstance(targetType, [source, destination, 1920u, 1080u, 1920UL * allocatedHeight * 4]);
             uint[] gcn = [(uint)(source >> 8), 10u << 20, 1919u | ((allocatedHeight - 1) << 14),
                 (9u << 28) | (10u << 20) | 0xFAC, 1919u << 13, 1u << 31, 0, 0];
             var frontend = new GcnShaderFrontend();

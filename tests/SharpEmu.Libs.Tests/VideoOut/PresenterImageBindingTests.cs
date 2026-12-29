@@ -243,6 +243,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     {
         var info = new ShaderResourceInfo
         {
+            Images = Enumerable.Range(0, 3).Select(_ => new ImageResource()).ToList(),
             Samplers = Enumerable.Range(0, 5).Select(_ => new SamplerResource()).ToList(),
             SampledPairs =
             [
@@ -268,15 +269,15 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         var method = RecordingHostType.GetMethod("ClassifySamplerViews", BindingFlags.Static | BindingFlags.NonPublic)!;
         Func<Format, bool> allFilterable = _ => true;
         method.Invoke(null, [info, images, classes, allFilterable]);
-        Assert.Equal(new byte[] { 1, 3, 0, 0, 0 }, classes);
+        Assert.Equal(new byte[] { 1 | 16, 3 | 16, 0, 0, 0 }, classes);
         // A paired view whose format cannot be min/max filtered marks its sampler (bit 4).
         Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
         method.Invoke(null, [info, images, classes, floatOnly]);
-        Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
+        Assert.Equal(new byte[] { 1 | 4 | 16, 3 | 4 | 16, 0, 0, 0 }, classes);
         SetRequest(images.GetValue(0),
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
         method.Invoke(null, [info, images, classes, floatOnly]);
-        Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
+        Assert.Equal(new byte[] { 2 | 16, 2 | 16, 0, 0, 0 }, classes);
         info.SampledPairs.Clear();
         method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.All(classes, value => Assert.Equal(0, value));
