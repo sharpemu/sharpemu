@@ -817,6 +817,32 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(shadow, depth.ZWriteBase);
     }
 
+    [Fact]
+    public void UnversionedDrawInitReturnsTheDwordCountForTheNextPacket()
+    {
+        var context = Context();
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "Idffwf3yh8s");
+        Assert.Equal("sceGnmDrawInitDefaultHardwareState", export.Name);
+        var id = Map(context, 512);
+        context[CpuRegister.Rdi] = Ring;
+        context[CpuRegister.Rsi] = 255;
+        Write(context, Ring, 0x12345678);
+        Assert.Equal(0, export.Function(context));
+        Assert.True(context.TryReadUInt32(Ring, out var untouched));
+        Assert.Equal(0x12345678u, untouched);
+
+        context[CpuRegister.Rsi] = 0x2000;
+        Assert.Equal(256, export.Function(context));
+        var count = context[CpuRegister.Rax];
+        Assert.Equal(256UL, count);
+        Assert.True(context.TryReadUInt32(Ring, out var header));
+        Assert.Equal(PacketHeader.Make(2, PacketOpcode.Nop, PacketCustomCode.DrawReset), header);
+        Write(context, Ring + count * sizeof(uint), PacketHeader.Make(2, PacketOpcode.NumInstances), 3);
+        Assert.Equal(0, Ding(context, id, 258));
+        var interpreter = AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1);
+        Assert.Equal(3u, interpreter.InstanceCount);
+    }
+
     [Theory]
     [InlineData(false, 200)]
     [InlineData(false, 350)]

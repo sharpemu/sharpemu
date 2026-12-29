@@ -190,6 +190,8 @@ public static class GnmExportRegistry
             new("libSceGnmDriver", "cFCp0NX8wf0", "sceGnmSetVgtControl", Generation.Gen4, GnmDriverExports.SetVgtControl),
             new("libSceGnmDriver", "nF6bFRUBRAU", "sceGnmDispatchInitDefaultHardwareState", Generation.Gen4,
                 GnmDriverExports.DispatchInitDefaultHardwareState),
+            new("libSceGnmDriver", "Idffwf3yh8s", "sceGnmDrawInitDefaultHardwareState", Generation.Gen4,
+                GnmDriverExports.DrawInitDefaultHardwareState),
             new("libSceGnmDriver", "0H2vBYbTLHI", "sceGnmDrawInitDefaultHardwareState200", Generation.Gen4,
                 GnmDriverExports.DrawInitDefaultHardwareState200),
             new("libSceGnmDriver", "yb2cRhagD1I", "sceGnmDrawInitDefaultHardwareState350", Generation.Gen4,

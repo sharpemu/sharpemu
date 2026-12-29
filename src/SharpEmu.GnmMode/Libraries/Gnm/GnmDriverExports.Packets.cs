@@ -30,6 +30,7 @@ public static partial class GnmDriverExports
     }
 
     public static int DispatchInitDefaultHardwareState(CpuContext context) => WriteDefaultState(context, compute: true);
+    public static int DrawInitDefaultHardwareState(CpuContext context) => WriteDefaultState(context, compute: false);
     public static int DrawInitDefaultHardwareState200(CpuContext context) => WriteDefaultState(context, compute: false);
     public static int DrawInitDefaultHardwareState350(CpuContext context) => WriteDefaultState(context, compute: false);
     public static int DrawInitToDefaultContextState400(CpuContext context) => (uint)context[CpuRegister.Rsi] == 0x100
