@@ -63,6 +63,8 @@ public static partial class GcnShaderDecoder
         }
         if (opcode is 0x161 or 0x162)
             sources = [sources[1], sources[0]];
+        if (name == "VMovB32" && ((word & (1u << 8)) != 0 || (extra & (1u << 29)) != 0))
+            name = GcnAluLowering.Prefix + "MovB32";
         uint? scalarDestination = compare ? word & 255 : vop3b ? (word >> 8) & 127 : null;
         var destinations = compare ? new[] { Gen5Operand.Scalar(scalarDestination!.Value) }
             : new[] { Gen5Operand.Vector(word & 255) };
