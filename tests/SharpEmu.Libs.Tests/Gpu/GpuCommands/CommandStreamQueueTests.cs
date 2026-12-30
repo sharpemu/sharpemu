@@ -73,7 +73,7 @@ public sealed class CommandStreamQueueTests
         var bytes = new byte[root.Length * sizeof(uint)];
         Buffer.BlockCopy(root, 0, bytes, 0, bytes.Length);
         host.WriteWords(Graphics, root);
-        queue.EnqueueGraphics(Graphics, (uint)root.Length, 7, new SubmittedCommandBuffer(bytes, null));
+        queue.EnqueueGraphics(Graphics, (uint)root.Length, 7, new SubmittedCommandBuffer(bytes));
         host.WriteWords(Graphics, new uint[root.Length]);
         host.WriteWords(Compute, CreateInstanceCountPacket(9));
 
@@ -81,7 +81,6 @@ public sealed class CommandStreamQueueTests
         Assert.Equal(9u, queue.GetInterpreter(0).InstanceCount);
     }
 
-    // The prepass can still read the capture of a submission that the queue drops. The queue has given its own share back by then.
     [Theory]
     [InlineData("discarded")]
     [InlineData("cancelled")]
@@ -97,8 +96,7 @@ public sealed class CommandStreamQueueTests
         var capture = new SubmittedTableBlock(Graphics, bytes.Length);
         capture.Reserve(8).Fill(1);
         capture.Commit(0, 8);
-        capture.AddUser();
-        queue.EnqueueGraphics(Graphics, (uint)words.Length, 1, new SubmittedCommandBuffer(bytes, null) { TableBlock = capture });
+        queue.EnqueueGraphics(Graphics, (uint)words.Length, 1, new SubmittedCommandBuffer(bytes) { TableBlock = capture });
         if (way == "failed")
         {
             host.PendingCommands.Enqueue(static () => throw new CommandStreamFatalException("The command stream host failed."));
@@ -111,8 +109,6 @@ public sealed class CommandStreamQueueTests
         }
         else queue.DiscardAll();
 
-        Assert.Equal(8, capture.Find(Graphics).Length);
-        capture.Dispose();
         Assert.True(capture.Find(Graphics).IsEmpty);
     }
 
@@ -132,7 +128,7 @@ public sealed class CommandStreamQueueTests
         var bytes = new byte[values.Length * sizeof(uint)];
         Buffer.BlockCopy(values, 0, bytes, 0, bytes.Length);
         host.WriteWords(Graphics, values);
-        queue.EnqueueGraphics(Graphics, (uint)values.Length, 7, new SubmittedCommandBuffer(bytes, null));
+        queue.EnqueueGraphics(Graphics, (uint)values.Length, 7, new SubmittedCommandBuffer(bytes));
         host.WriteWords(Graphics, new uint[values.Length]);
         host.GpuWrittenCommandData = (_, _) => gpuProduced;
         if (gpuProduced)
@@ -157,7 +153,7 @@ public sealed class CommandStreamQueueTests
         var tableBytes = new byte[registers.Length * sizeof(uint)];
         Buffer.BlockCopy(registers, 0, tableBytes, 0, tableBytes.Length);
         queue.EnqueueGraphics(Graphics, (uint)root.Length, 7,
-            new SubmittedCommandBuffer(bytes, null, new Dictionary<ulong, byte[]> { [Graphics] = tableBytes }));
+            new SubmittedCommandBuffer(bytes, new Dictionary<ulong, byte[]> { [Graphics] = tableBytes }));
         host.WriteWords(table, [0x1B3, 2]);
         host.GpuWrittenCommandData = (_, _) => gpuProduced;
         if (gpuProduced)
@@ -188,7 +184,7 @@ public sealed class CommandStreamQueueTests
         Assert.True(block.Find(offset + 1).IsEmpty);
         Assert.True(block.Find(Graphics + (ulong)bytes.Length).IsEmpty);
         host.WriteDword(Label, 0);
-        queue.EnqueueGraphics(Graphics, (uint)(bytes.Length / sizeof(uint)), 8, new SubmittedCommandBuffer(bytes, null) { TableBlock = block });
+        queue.EnqueueGraphics(Graphics, (uint)(bytes.Length / sizeof(uint)), 8, new SubmittedCommandBuffer(bytes) { TableBlock = block });
         Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
         host.WriteDword(Label, 1);
         queue.RetryBlocked();

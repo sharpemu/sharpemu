@@ -110,6 +110,8 @@ public sealed partial class GpuCommandInterpreter
         else
         {
             WriteQword(destination, clock);
+            // The guest takes the difference to a time of the end of the pipe, so both are the GPU's.
+            _host.TakeTime(QueueId, destination, clock);
         }
     }
 

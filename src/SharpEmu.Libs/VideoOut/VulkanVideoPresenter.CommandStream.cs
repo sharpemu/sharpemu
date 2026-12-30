@@ -22,7 +22,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static Exception? _presenterStartupFailure;
     internal static Func<ICpuMemory, AgcExports.HeadlessCommandStream>? TestCommandStreamFactory { get; set; }
 
-    public static void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public static void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? payload)
     {
         SubmissionFlowProfile.RecordGuest(SubmissionFlowProfile.EventKind.PresenterEntered,
             queue, submissionId, address, dwordCount);
@@ -37,7 +37,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
         if (TestCommandStreamFactory?.Invoke(memory) is { } testStream)
         {
-            testStream.Submit(queue, address, dwordCount, submissionId, geometrySnapshots);
+            testStream.Submit(queue, address, dwordCount, submissionId, payload);
             return;
         }
 
@@ -60,7 +60,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 throw new OperationCanceledException("The graphics session is shutting down.");
             }
-            _activePresenter!.EnqueueCommandStream(queue, address, dwordCount, submissionId, geometrySnapshots);
+            _activePresenter!.EnqueueCommandStream(queue, address, dwordCount, submissionId, payload);
             Presenter.WakeRenderThread();
         }
     }
@@ -191,16 +191,16 @@ internal static unsafe partial class VulkanVideoPresenter
             CreateRenderWorkers();
         }
 
-        public void EnqueueCommandStream(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+        public void EnqueueCommandStream(uint queue, ulong address, uint dwordCount, ulong submissionId, object? payload)
         {
             RenderPhaseProfile.RecordSubmissionArrival();
             if (queue == 0)
             {
-                _commandStream.EnqueueGraphics(address, dwordCount, submissionId, geometrySnapshots);
+                _commandStream.EnqueueGraphics(address, dwordCount, submissionId, payload);
             }
             else
             {
-                _commandStream.EnqueueCompute(queue, address, dwordCount, submissionId, geometrySnapshots);
+                _commandStream.EnqueueCompute(queue, address, dwordCount, submissionId, payload);
             }
         }
 
@@ -1213,19 +1213,19 @@ internal static unsafe partial class VulkanVideoPresenter
             _relay.RunPendingCommands();
         }
 
-        public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots)
+        public void BeginSubmission(int queueId, ulong submissionId)
         {
             if (OnCommandThread)
             {
                 // The translation state belongs to this thread; the queue context to the render thread.
-                _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
+                _translation.BeginSubmission(queueId, submissionId, _commandStream.GetInterpreter(queueId));
                 // Workers use queue-independent recording buffers. The join binds their
                 // submission context and adopts occlusion queries on the render thread.
                 _commandThread!.PostSubmissionContext(() => BeginSubmissionContext(queueId, submissionId));
                 return;
             }
             BeginSubmissionContext(queueId, submissionId);
-            _translation.BeginSubmission(queueId, submissionId, geometrySnapshots, _commandStream.GetInterpreter(queueId));
+            _translation.BeginSubmission(queueId, submissionId, _commandStream.GetInterpreter(queueId));
         }
 
         private void BeginSubmissionContext(int queueId, ulong submissionId)
@@ -1416,8 +1416,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (OnCommandThread)
             {
                 uint[]? words = null;
-                // The words of an HTile are generated when the render thread gets to the copy, so nothing stands in for them before.
-                var known = !sourceIsGds && !_imageCache.OverlapsRegisteredHtile(source, size);
+                // The words of an HTile are generated when the render thread gets to the copy, and the time of a clock is known by then, so nothing
+                // stands in for them before.
+                var known = !sourceIsGds && !NoteTimeRead(source, size) && !_imageCache.OverlapsRegisteredHtile(source, size);
                 if (known && !destinationIsGds && size != 0 && size <= CommandThread.SmallTransferBytes && ((destination | size) & 3) == 0)
                 {
                     var settled = new uint[size / sizeof(uint)];

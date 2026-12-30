@@ -767,6 +767,19 @@ public sealed class BindlessHeapTests
         Assert.Equal([48u], plan.NullBindlessDescriptorPcs);
     }
 
+    [Theory]
+    [InlineData("ImageLoad")]
+    [InlineData("ImageLoadMip")]
+    [InlineData("ImageGetResinfo")]
+    public void NumericClassesShareTheHeapRecordLookup(string opcode)
+    {
+        var program = ResourceTrackerTests.LaneIndexedImageProgram(opcode: opcode);
+        var module = Compile(Request(program, ShaderStage.Compute, bindlessHeap: true));
+
+        Assert.Single(module.Opcodes, op => op == SpirvOp.UDiv);
+        Assert.Single(module.Opcodes, op => op == SpirvOp.AtomicUMax);
+    }
+
     // A load of a heap record reads the texel's bits whatever the texture's format, so it has a float, an unsigned and a
     // signed declaration of its array, all at the array's binding. Each reads the record's element only when the host
     // says the element holds a view of its numeric class (the class words after the mark bitsets), and the null element

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -220,6 +221,56 @@ public sealed class GuestBufferArenaTests : IClassFixture<HeadlessVulkanFixture>
         var again = harness.Worker.Run(() => cache.ObtainBuffer(address, Large, isWritten: false, allowStream: false).Buffer);
         Assert.True(again.IsArenaBacked);
         Assert.Equal(pattern[..4096], harness.ReadBack(again, again.Offset(address), 4096));
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARangeAcrossSmallMappingsMovesToOneArenaAndGivesItsMemoryBack()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        const ulong piece = 2 * Mib;
+        var first = harness.MapBackedNeighbours(piece, 4);
+        cache.PiecedRangeSize = piece;
+        cache.JoinRegions = (_, _, _) => new GuestSpan(first, 4 * piece);
+        var pattern = Pattern(4 * piece);
+        harness.Write(first, pattern);
+        var bound = SparseGuestArena.BoundBytes;
+
+        harness.Worker.Run(() =>
+        {
+            // Growth covers a range inside one mapping, so it stays standalone.
+            Assert.False(cache.ObtainBuffer(first, piece, isWritten: false, allowStream: false).Buffer.IsArenaBacked);
+            var crossing = cache.ObtainBuffer(first + Mib, piece, isWritten: false, allowStream: false).Buffer;
+            Assert.True(crossing.IsArenaBacked);
+            for (var begin = 2 * Mib; begin + piece <= 4 * piece; begin += Mib)
+                Assert.Equal(crossing.Handle.Handle, cache.ObtainBuffer(first + begin, piece, isWritten: false, allowStream: false).Buffer.Handle.Handle);
+        });
+        foreach (var probe in new[] { 0UL, Mib, 2 * piece - 4096, 4 * piece - 4096 })
+        {
+            var owner = harness.Worker.Run(() => Owner(cache, first + probe));
+            Assert.Equal(pattern[(int)probe..(int)(probe + 4096)], harness.ReadBack(owner, owner.Offset(first + probe), 4096));
+        }
+
+        Assert.True(SparseGuestArena.BoundBytes >= bound + 4 * (long)piece);
+        cache.SetCollectionThresholds(1, ulong.MaxValue);
+        harness.Worker.Run(() =>
+        {
+            for (var tick = 0; tick < 400 && cache.IsRegionRegistered(first, 0x1000); tick++)
+            {
+                cache.RunGarbageCollector();
+                harness.Scheduler.Finish();
+            }
+
+            harness.Scheduler.Finish();
+            cache.RunGarbageCollector();
+        });
+        Assert.False(cache.IsRegionRegistered(first, 0x1000));
+        Assert.Equal(bound, SparseGuestArena.BoundBytes);
+        var again = harness.Worker.Run(() => cache.ObtainBuffer(first + Mib, piece, isWritten: false, allowStream: false).Buffer);
+        Assert.True(again.IsArenaBacked);
+        Assert.Equal(pattern[(int)Mib..(int)(Mib + 4096)], harness.ReadBack(again, again.Offset(first + Mib), 4096));
         harness.Shutdown();
     }
 

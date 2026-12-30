@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Scheduling;
+using SharpEmu.Libs.Gpu.Vulkan;
 
 namespace SharpEmu.Libs.VideoOut;
 
@@ -46,6 +47,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 stores.Clear();
                 foreach (var (entry, signal) in Publications)
                 {
+                    // Resolve queries in GPU order, even when the guest reads the labels in reverse.
+                    if (entry.Time)
+                    {
+                        if (!entry.Completed) entry.Reached = presenter._endOfPipeClock!.Read(entry.Query);
+                        continue;
+                    }
+                    if (entry.Clock) Volatile.Write(ref entry.Value, presenter._endOfPipeClock!.Read(entry.Query));
                     if (signal is null)
                     {
                         stores.Add(entry);
@@ -342,12 +350,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 else _scheduler.Finish();
             }
             // A label with an interrupt lands together with it, once the work in front of both has run: a guest thread that polls the label must not go on before.
-            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value, write.WaitForGpu || (size != 0 && HasSignal(write.Kind)));
+            // The time of a clock is known by then.
+            var clock = write.IsClock ? _endOfPipeClock : null;
+            var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value,
+                write.WaitForGpu || (size != 0 && HasSignal(write.Kind)), clock: clock is not null);
             if (entry is null) return false;
             var captured = write;
             try
             {
-                if (OnCommandThread && captured.FlipRequestId == 0) _commandThread!.PostInSlice(() => RecordDeferredSignal(entry, captured));
+                if (clock is not null) entry.Query = clock.Take();
+                if (OnCommandThread && captured.FlipRequestId == 0) _commandThread!.PostInSlice(() => RecordDeferredSignal(entry, captured), clock is not null ? entry : null);
                 else if (OnCommandThread) _commandThread!.Post(() => RecordDeferredSignal(entry, captured));
                 else RecordDeferredSignal(entry, captured);
             }
@@ -357,6 +369,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw;
             }
             return true;
+        }
+
+        // The label holds the time of the read of the packet. The GPU's takes its place when a program or a copy of the GPU reads the label, from the second time it does.
+        public void TakeTime(int queueId, ulong address, ulong read)
+        {
+            if (_endOfPipeClock is not { } clock || _guestPublications.AddTime(queueId, address, read) is not { } entry) return;
+            entry.Query = clock.Take();
+            if (OnCommandThread) _commandThread!.PostInSlice(() => RecordTime(entry), entry);
+            else RecordTime(entry);
+        }
+
+        private void RecordTime(PendingGuestPublications.Entry entry)
+        {
+            _ = CurrentRecording();
+            if (!entry.Stamped)
+            {
+                EnsureBatchedGuestCommands();
+                _endOfPipeClock!.Record(_scheduler.Current, entry.Query);
+            }
+            // The slice that has the time is submitted.
+            var tick = entry.Stamped ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
+            _guestPublications.Register(entry, QueueBatchedPublication(entry, tick));
+        }
+
+        // A label that the guest has written since stays as it is.
+        private void LandTimes(ulong address, ulong size)
+        {
+            Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+            foreach (var entry in _guestPublications.TakeTimes(address, size))
+            {
+                if (!(TryReadAliasBytes(entry.Address, bytes) || _guestMemory.TryRead(entry.Address, bytes)) || BinaryPrimitives.ReadUInt64LittleEndian(bytes) != entry.Value) continue;
+                BinaryPrimitives.WriteUInt64LittleEndian(bytes, entry.Reached);
+                if (!TryWritePublication(entry.Address, bytes)) throw SubmissionScheduler.Fatal("Cannot write the time of an end-of-pipe clock.");
+                NoteStreamWrite(entry.Address, entry.Size);
+            }
         }
 
         private static bool HasSignal(EndOfPipeWriteKind kind) => kind is EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or
@@ -371,13 +418,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 var hasSignal = HasSignal(write.Kind);
                 _ = CurrentRecording();
                 var dependency = _guestPublications.PredecessorTick(entry);
-                if (hasSignal || write.WaitForGpu)
+                if (hasSignal || write.WaitForGpu || entry.Clock)
                 {
                     EnsureBatchedGuestCommands();
-                    // Include scheduled image readbacks in this completion before publishing its label.
-                    _imageCache?.FlushScheduledReadbacks();
-                    dependency = _scheduler.CurrentTick;
+                    // Include scheduled image readbacks in this completion before publishing its label. Without any, a slice that has
+                    // the time is submitted.
+                    var readbacks = _imageCache?.FlushScheduledReadbacks() == true;
+                    dependency = entry.Stamped && !readbacks ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
                 }
+                if (entry is { Clock: true, Stamped: false }) _endOfPipeClock!.Record(_scheduler.Current, entry.Query);
                 var isFlip = write.FlipRequestId != 0;
                 Action? publication = !hasSignal && !isFlip && entry.Size != 0 ? null : () => PublishDeferredSignal(entry, isFlip, () =>
                 {
@@ -386,7 +435,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (entry.Size != 0)
                         {
                             Span<byte> bytes = stackalloc byte[8];
-                            BinaryPrimitives.WriteUInt64LittleEndian(bytes, write.Value);
+                            BinaryPrimitives.WriteUInt64LittleEndian(bytes, entry.Value);
                             if (!TryWritePublication(write.Destination, bytes[..(int)entry.Size]))
                                 throw SubmissionScheduler.Fatal("Cannot publish a deferred end-of-pipe label.");
                         }

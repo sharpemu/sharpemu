@@ -130,12 +130,13 @@ public sealed partial class GuestImageCache
         _scheduledReadbacks.Remove(imageIdentifier);
         DropReads(image);
         // A color image that took over a depth holds its HTile record without describing it (MoveHtileRegistration).
-        var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : image.MetadataRegistration?.DepthDescription.Range ?? default;
-        // A depth made beside this image at the same address shares the record, which stays with the one bound last.
-        if (_surfaceMetadata.TryGetValue(metadata.Address, out var registeredMetadata) &&
-            ReferenceEquals(registeredMetadata, image.MetadataRegistration) &&
-            !(registeredMetadata.StaleImage != imageIdentifier && _slots.TryGet(registeredMetadata.StaleImage) is { Registered: true } heir &&
-                ReferenceEquals(heir.MetadataRegistration, registeredMetadata)))
+        var registration = image.MetadataRegistration;
+        var metadata = image.Description.HasMetadata ? image.Description.Metadata.Range : registration?.DepthDescription.Range ?? default;
+        image.MetadataRegistration = null;
+        // Another size of the surface, or a depth made beside this image, goes on with the record: without it, its next bind
+        // would clear what it has drawn.
+        if (registration is { ImageCount: 0 } && _surfaceMetadata.TryGetValue(metadata.Address, out var registeredMetadata) &&
+            ReferenceEquals(registeredMetadata, registration))
         {
             RecordMetadataEvent("remove-image-metadata", metadata.Address, metadata.Size);
             _surfaceMetadata.Remove(metadata.Address);
@@ -820,7 +821,7 @@ public sealed partial class GuestImageCache
     private static long _lastPublishedBytes;
 
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool rows = false,
-        (ulong Begin, ulong End) dense = default, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
+        (ulong Begin, ulong End) dense = default, bool isRead = false, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
         if (!_pageOwners.MayHaveGpuWrites(address, size))
         {
@@ -880,7 +881,7 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (rows && partial && TryPublishRows(imageIdentifier, address, size, dense))
+            if (rows && partial && TryPublishRows(imageIdentifier, address, size, dense, isRead))
             {
                 published = true;
                 continue;
@@ -991,13 +992,15 @@ public sealed partial class GuestImageCache
     // A raw binding the shader only reads has the same need: the shader reads the image's bytes from the
     // buffer, so a binding over part of a GPU-modified image, or exactly its range, takes its GPU contents
     // first. A window covering the image whole and more (a heap binding) does not prove it reads the image,
-    // and publishing it would download the image every frame.
+    // and publishing it would download the image every frame. A read of a small part takes the rows it covers, and
+    // the image keeps its contents: a title can place a buffer in the memory of a large target it is done with.
     public void PublishImagesUnderRawRead(ulong address, ulong size)
     {
         PublishStaleHtiles(address, size);
         if (IsValidRange(address, size))
         {
-            if (PublishPartlyWrittenImages(address, size, exactImages: true) && SharpEmu.HLE.BranchPathCounters.Enabled)
+            if (PublishPartlyWrittenImages(address, size, exactImages: true, rows: (PartialPublishMode & PartialPublishFeatures.RawReads) != 0, isRead: true) &&
+                SharpEmu.HLE.BranchPathCounters.Enabled)
             {
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishes);
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.RawReadPublishBytes, _lastPublishedBytes);
@@ -1039,14 +1042,20 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
         {
             var image = _slots[imageIdentifier];
-            if (image.DepthOwner.IsValid || !image.Overlaps(address, size))
+            if (!image.Overlaps(address, size))
             {
                 continue;
             }
 
+            // A stencil plane too: its depth hands the plane over when it lets go of it, by then behind this write.
             if (image.IsGpuModified)
             {
                 image.MarkRawWriteAfterGpuWrite();
+                continue;
+            }
+
+            if (image.DepthOwner.IsValid)
+            {
                 continue;
             }
 
@@ -1195,7 +1204,7 @@ public sealed partial class GuestImageCache
         return false;
     }
 
-    bool IGuestImageStore.AwaitsGuestWrites(ulong address, ulong size) =>
+    public bool AwaitsGuestWrites(ulong address, ulong size) =>
         Array.Exists(_readbackLandings.Pending, landing => landing.Overlaps(address, size));
 
     bool IGuestImageStore.IsRangeUncached(ulong address, ulong size)

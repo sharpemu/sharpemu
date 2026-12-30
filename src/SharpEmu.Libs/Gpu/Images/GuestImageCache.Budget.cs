@@ -40,6 +40,7 @@ public sealed partial class GuestImageCache
             _hasBudget = budget != 0;
             _hasRoom = HasRoom(budget, usage);
             var target = BudgetReclaimTarget(budget, usage, ref _nearBudget);
+            _device.ReleaseMemoryAtOnce = _nearBudget;
             var heap = _device.LocalBudgetHeap;
             // Without a shortage no more unused targets move out.
             _idleTargetShortfall = 0;

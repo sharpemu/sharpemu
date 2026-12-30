@@ -295,6 +295,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
+        // The bytes of the images its items write.
+        public readonly List<GuestSpan> ImageWrites = [];
         public SliceImageValidationProof ImageProof;
         private const int BufferSlotBits = 8;
         private readonly byte[] _bufferSlots = new byte[1 << BufferSlotBits];
@@ -374,6 +376,31 @@ internal static unsafe partial class VulkanVideoPresenter
             _previousImageUses.Add(previous);
             ImageProof.Add(image, expected);
             Images.Add(new ImageSliceUse(image, expected, request, depth));
+            if (request.Role == ImageRole.Texture) return;
+            NoteImageWrite(expected.Description.Data);
+            if (depth is { WritesStencil: true }) NoteImageWrite(expected.Description.Stencil);
+        }
+
+        private void NoteImageWrite(GuestSpan image)
+        {
+            if (image.Size != 0 && !ImageWrites.Contains(image)) ImageWrites.Add(image);
+        }
+
+        // Whether a buffer access takes the bytes of an image its items wrote, or their ownership. The join applies the image writes
+        // behind the segment's buffer accesses, so such an access has to follow it. A read of more than the image takes its bytes
+        // only as a texel buffer that begins with it (TrySynchronizeBufferFromImage).
+        public bool WritesImageUnder(GuestSpan access, bool written, bool formatted)
+        {
+            foreach (var image in ImageWrites)
+            {
+                if (RangesOverlap(access, image) && (written || access.Address > image.Address || access.End < image.End ||
+                    (access.Address == image.Address && (formatted || access.Size == image.Size))))
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         internal static bool SameRequest(in ImageRequest left, in ImageRequest right) =>
@@ -402,6 +429,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public int LeftImages;
         public ReadOnlySpan<ImageSliceUse> ItemImages => CollectionsMarshal.AsSpan(Images)[..^LeftImages];
         public List<GuestSpan>? GpuWordCopies;
+        // What the last write of the segment to a range filled it with.
+        public readonly FilledRanges Fills = new();
         public long BufferSerial;
         public long? CleanBufferEpoch;
         public bool Graphics;
@@ -542,6 +571,7 @@ internal static unsafe partial class VulkanVideoPresenter
             SyncRanges.Clear();
             Stores.Clear();
             Images.Clear();
+            ImageWrites.Clear();
             ImageProof = default;
             Array.Clear(_bufferSlots);
             _bufferSet?.Clear();
@@ -562,6 +592,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PendingMetadataWriter = 0;
             LeftImages = 0;
             GpuWordCopies?.Clear();
+            Fills.Clear();
             BufferSerial = 0;
             CleanBufferEpoch = null;
             Graphics = false;
@@ -1199,6 +1230,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return RefuseSegment(13);
                 }
 
+                // Only a segment that runs leaves them: the items of a refused one run again from the first.
+                foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);
@@ -1958,6 +1991,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         if (work is null)
                         {
                             if (isStore) RecordSliceStore(slice.Items[index]);
+                            else if (slice.Items[index].Dump is { Clock: true } clock) _presenter._endOfPipeClock!.Record(_workerBuffer!, clock.Query);
                             else if (slice.Items[index].Dump is not null) RecordSliceDump(segment, index);
                             segment.Attached++;
                             segment.Count++;
@@ -2155,6 +2189,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             Requests.Stores.Add(new SliceStore(address, size, backed ? buffer : null));
             _segmentStores.Add((address, address + size, backed));
+            Requests.Fills.Remove(address, size);
             _sliceStores.Increment();
         }
 
@@ -2437,14 +2472,16 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var publicationOrdinal = _presenter.GuestPublicationOrdinal;
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true))
+            // The time of a clock is not known yet: not to a copy of the bytes, and not to the slice that has the clock itself.
+            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true) || _presenter.NoteTimeRead(address, size))
             {
                 throw Serial("pending publication", resumable: true);
             }
 
-            if (isWritten && _segmentStores.Count != 0 && OverlapsSegmentStore(address, size))
+            if (isWritten)
             {
-                throw Serial("slice store write", resumable: true);
+                if (_segmentStores.Count != 0 && OverlapsSegmentStore(address, size)) throw Serial("slice store write", resumable: true);
+                Requests.Fills.Remove(address, size);
             }
 
             ref var entry = ref SliceUse(address, size);
@@ -2693,18 +2730,24 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer)
         {
-            // The last segment that holds the use, and the last that looked for images over it.
+            // The last segment that holds the use, and the last that looked for images over it: the number it had written by then,
+            // or -1 where no image lies on the pages.
             public long NotedIn;
             public long LookedIn;
+            public int LookedImages;
             public bool ReportsPages;
 
             public readonly bool IsOf(ulong address, ulong size, bool written, bool texel) => Address == address && Size == size && Written == written && Texel == texel;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool LookedForImages(in SliceUseEntry use) =>
+            use.LookedIn == SegmentSerial && (use.LookedImages < 0 || use.LookedImages == Requests.ImageWrites.Count);
+
         private bool HoldsUse(ulong address, ulong size, BufferResource resource)
         {
             ref readonly var use = ref SliceUse(address, size);
-            return use.NotedIn == SegmentSerial && use.LookedIn == SegmentSerial && use.IsOf(address, size, resource.Written, resource.Formatted) &&
+            return use.NotedIn == SegmentSerial && LookedForImages(use) && use.IsOf(address, size, resource.Written, resource.Formatted) &&
                 !(resource.Written && FormattedWriteExact.Bounded);
         }
 

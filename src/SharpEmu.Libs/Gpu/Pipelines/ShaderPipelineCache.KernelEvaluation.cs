@@ -399,6 +399,6 @@ internal sealed partial class ShaderPipelineCache
 
     private sealed class PeekMemory(IShaderPipelineHost host) : IGen5EvaluationMemory
     {
-        public bool TryRead(ulong address, Span<byte> destination) => host.TryPeekResidentGuestBytes(address, destination);
+        public bool TryRead(ulong address, Span<byte> destination) => host.TryPeekKernelInput(address, destination);
     }
 }

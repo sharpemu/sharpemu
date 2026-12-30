@@ -526,6 +526,21 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void TouchingRegionsJoinPiecesAndTheReservationUpToTheReach()
+    {
+        using var test = new BackedKernelMemory();
+        const ulong size = 0x400000;
+        var start = test.Reserve(size);
+        test.Allocate(0, 0x20000);
+        Assert.Equal(start + 0x100000, test.Map(0, 0x10000, start + 0x100000));
+        Assert.Equal(start + 0x110000, test.Map(0x10000, 0x10000, start + 0x110000));
+
+        var whole = KernelMemoryCompatExports.JoinTouchingRegions(start + 0x100000, start + 0x120000, 1UL << 34);
+        Assert.True(whole.Address <= start && whole.End >= start + size);
+        Assert.Equal(new GuestSpan(start + 0xF0000, 0x40000), KernelMemoryCompatExports.JoinTouchingRegions(start + 0x100000, start + 0x120000, 0x10000));
+    }
+
+    [Fact]
     public void AddressSearchUsesTheFullReservationExtent()
     {
         using var test = new BackedKernelMemory();

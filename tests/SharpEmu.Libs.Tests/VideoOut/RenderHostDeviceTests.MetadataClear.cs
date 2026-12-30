@@ -26,11 +26,15 @@ public sealed unsafe partial class RenderHostDeviceTests
     // whatever the buffer's size: a title can clear HTILE through a buffer longer or shorter than the HTILE size of the
     // depth bind. Running the kernel instead stores HTILE words nothing reads, the depth attachment never loads a clear,
     // and every later frame tests against the old depth. So does a fill of a known word and size after a pass over the surface.
+    // Values that differ, in a smaller or a larger buffer, are the title's own in memory where the HTILE of an older size lay.
     [Theory]
-    [InlineData(0x200u)]
-    [InlineData(0x400u)]
-    [InlineData(0x80u)]
-    public void AComputeStoreAtABoundSurfacesHtileIsTakenAsItsClearAtAnySize(uint bytes)
+    [InlineData(0x200u, true, true)]
+    [InlineData(0x400u, true, true)]
+    [InlineData(0x80u, true, true)]
+    [InlineData(0x200u, false, true)]
+    [InlineData(0x80u, false, false)]
+    [InlineData(0x400u, false, false)]
+    public void AComputeStoreAtABoundSurfacesHtileIsTakenAsItsClearAtAnySize(uint bytes, bool storesOneValue, bool isClear)
     {
         if (!Ready()) return;
         using var fatal = new FatalScope();
@@ -52,16 +56,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         var pipelines = new FakePipelineProvider
         {
             Compute = RenderExecutorFixtures.ComputeProgram(RenderExecutorFixtures.Stage(
-                RenderExecutorFixtures.Program(ShaderStageKind.Compute, buffers: [written]),
+                new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 1, Buffers = [written], StoresUniformValues = storesOneValue },
                 buffers: [RenderExecutorFixtures.BufferDescriptor(metadataAddress, 4, bytes / 4)])),
         };
         var executor = new RenderExecutor(host, pipelines);
         presenter.Run(() => executor.Dispatch(1, RenderExecutorFixtures.Banks(), 4, 1, 1, 0x41));
 
-        Assert.Contains($"clear_metadata {metadataAddress:X}", host.Calls);
-        Assert.DoesNotContain(host.Calls, call => call.StartsWith("dispatch", StringComparison.Ordinal));
-        Assert.DoesNotContain("create_compute_pipeline", pipelines.Calls);
-        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        Assert.Equal(isClear, host.Calls.Contains($"clear_metadata {metadataAddress:X}"));
+        Assert.Equal(!isClear, host.Calls.Exists(call => call.StartsWith("dispatch", StringComparison.Ordinal)));
+        Assert.Equal(isClear, harness.Images.IsMetadataCleared(metadataAddress, 0));
 
         harness.Images.SetMetadataSlice(metadataAddress, 0, false);
         harness.Images.MarkHtileStale(metadataAddress, 0, 1, image, 0x200, 0x200, 1f, 0);

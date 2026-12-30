@@ -26,6 +26,7 @@ public sealed class SurfaceMetadata
     private uint _staleMask;
     private readonly HashSet<uint> _upperSliceExceptions = new();
     internal uint SliceCount = 32;
+    internal int ImageCount;
 
     public uint ClearMask
     {

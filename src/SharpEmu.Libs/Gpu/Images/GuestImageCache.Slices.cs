@@ -1139,6 +1139,7 @@ public sealed partial class GuestImageCache
     public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        PublishHtilesPartlyUnder(in request);
         _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
         if (request.Role == ImageRole.Texture)
         {

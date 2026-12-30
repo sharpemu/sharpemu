@@ -209,6 +209,30 @@ public sealed class Wave64Subgroup32DeviceTests(HeadlessVulkanFixture fixture) :
         Assert.All(Run(sizeX: 8, sizeY: 6, laneLocal: false), value => Assert.Equal(48u, value));
     }
 
+    [Theory]
+    [InlineData("DsAppend", 17u, 81u, 0u)]
+    [InlineData("DsConsume", 145u, 81u, 0u)]
+    [InlineData("DsAppend", 17u, 81u, 16u)]
+    [InlineData("DsConsume", 145u, 81u, 16u)]
+    public void TwoWavesReserveDistinctRangesInOneLocalCounter(string opcode, uint initial, uint next, uint m0)
+    {
+        if (!Ready()) return;
+        Lane(rowShift: 4);
+        Add(MoveScalar(0, 124, m0));
+        Add(MoveVector(0, 3, initial));
+        Add(MoveVector(0, 6, m0 + 4));
+        Add(Vopc(0, "VCmpxEqU32", Operand(0), 2));
+        Add(DataShare(0, "DsWriteB32", false, [Gen5Operand.Vector(6), Gen5Operand.Vector(3)], []));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+        Add(new Gen5ShaderInstruction(0, Gen5ShaderEncoding.Sopp, "SBarrier", [0u], [], [], null));
+        Add(DataShare(0, opcode, false, [Gen5Operand.Scalar(124)], [4], offset0: 5));
+
+        var lanes = Run(localDataShareDwords: 16, sizeX: 16, sizeY: 8);
+        Assert.Equal(new[] { initial, next }.Order(), new[] { lanes[0], lanes[64] }.Order());
+        Assert.All(lanes[..64], value => Assert.Equal(lanes[0], value));
+        Assert.All(lanes[64..], value => Assert.Equal(lanes[64], value));
+    }
+
     [Fact]
     public void TwoWaves_ExchangeThroughSharedMemoryAfterABarrier()
     {

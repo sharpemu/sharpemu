@@ -204,8 +204,8 @@ public sealed partial class ShortSliceTests
             var seen = new List<ulong>();
             cutter.AsProducer(() =>
             {
-                host.BeginSubmission(1, 17, null);
-                host.BeginSubmission(2, 18, null);
+                host.BeginSubmission(1, 17);
+                host.BeginSubmission(2, 18);
                 cutter.BetweenSegments(() => seen.Add(presenter.GetField<SubmissionContext>("_submissionContext").SubmissionId));
             });
 
@@ -276,8 +276,8 @@ public sealed partial class ShortSliceTests
             cutter.Write(args, 7);
             cutter.AsProducer(() =>
             {
-                host.BeginSubmission(0, 16, null);
-                host.BeginSubmission(1, 17, null);
+                host.BeginSubmission(0, 16);
+                host.BeginSubmission(1, 17);
                 cutter.BetweenSegments(Observe);
             });
             for (var i = 0; i < 7; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);

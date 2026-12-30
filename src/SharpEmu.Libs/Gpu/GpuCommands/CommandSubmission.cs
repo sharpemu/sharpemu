@@ -100,8 +100,7 @@ public sealed class PacketCursorStack
 
 public sealed record CommandStreamCompletion(Action Consumed, PacketHandler?[]? PacketHandlers = null);
 
-internal sealed record SubmittedCommandBuffer(byte[] Commands, object? GeometrySnapshots,
-    IReadOnlyDictionary<ulong, byte[]>? RegisterTables = null)
+internal sealed record SubmittedCommandBuffer(byte[] Commands, IReadOnlyDictionary<ulong, byte[]>? RegisterTables = null)
 {
     public int Length { get; init; } = Commands.Length;
 
@@ -111,23 +110,21 @@ internal sealed record SubmittedCommandBuffer(byte[] Commands, object? GeometryS
 
 public sealed class CommandSubmission
 {
-    public CommandSubmission(CommandSubmissionKind kind, int queueId, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public CommandSubmission(CommandSubmissionKind kind, int queueId, ulong address, uint dwordCount, ulong submissionId, object? payload)
     {
         Kind = kind;
         QueueId = queueId;
         Address = address;
         DwordCount = dwordCount;
         SubmissionId = submissionId;
-        if (geometrySnapshots is SubmittedCommandBuffer submitted)
+        if (payload is SubmittedCommandBuffer submitted)
         {
             CommandBytes = submitted.Commands.AsMemory(0, submitted.Length);
             _pooledCommands = submitted.Pooled ? submitted.Commands : null;
             RegisterTables = submitted.RegisterTables;
             Commands.TableBlock = submitted.TableBlock;
-            geometrySnapshots = submitted.GeometrySnapshots;
         }
-        GeometrySnapshots = geometrySnapshots is CommandStreamCompletion ? null : geometrySnapshots;
-        Completion = geometrySnapshots as CommandStreamCompletion;
+        Completion = payload as CommandStreamCompletion;
     }
 
     public CommandSubmissionKind Kind { get; }
@@ -174,9 +171,6 @@ public sealed class CommandSubmission
 
     // When the guest made it (GuestClock).
     internal long MadeAt { get; set; }
-
-    // Snapshots captured at submit time; the processor never reads them.
-    public object? GeometrySnapshots { get; }
 
     internal CommandStreamCompletion? Completion { get; }
 

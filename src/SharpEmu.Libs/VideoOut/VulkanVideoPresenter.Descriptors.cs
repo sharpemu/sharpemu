@@ -1586,7 +1586,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 ref var use = ref SliceUse(address, size);
                 var known = use.IsOf(address, size, written, formatted);
-                if (known && use.LookedIn == SegmentSerial) return;
+                if (known && LookedForImages(use)) return;
 
                 // Whether its words are stale is the render thread's to decide in stream order, as are the binds before this one.
                 if (_imageCache.OverlapsRegisteredHtile(address, size))
@@ -1594,7 +1594,15 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw Serial("htile read", resumable: true);
                 }
 
-                if (_imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
+                // The join refuses a segment that uses an image registered here after it began.
+                if (!_imageCache.MayHaveImageBytes(address, size))
+                {
+                    if (known) (use.LookedIn, use.LookedImages) = (SegmentSerial, -1);
+                    return;
+                }
+
+                if (Requests.WritesImageUnder(new GuestSpan(address, size), written, formatted) ||
+                    _imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
                     caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead"))
                 {
                     if (SharpEmu.HLE.BranchPathCounters.Enabled)
@@ -1603,7 +1611,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 // The join does not look for images again, and work in front of the segment can still write one.
-                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) use.LookedIn = SegmentSerial;
+                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, Requests.ImageWrites.Count);
             }
             else if (wholeImages)
             {
@@ -2537,7 +2545,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
                 else
                 {
-                    // A held command write or a pending dump lands before the shader reads the range.
+                    // A held command write, a pending dump or the time of a clock lands before the shader reads the range.
+                    _presenter.NoteTimeRead(range.Base, size);
                     CompleteOverlappingPublications(range.Base, size, includeLabels: false);
                     // Stream buffers do not populate the device-address page table.
                     _ = FindBuffer(range.Base, size);

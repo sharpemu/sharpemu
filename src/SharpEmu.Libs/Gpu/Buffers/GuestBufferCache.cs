@@ -151,7 +151,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public IGuestImageCache? ImageCache { get; set; }
 
     // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write }
+    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write, Overwrite }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
@@ -442,6 +442,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void ReadMemory(ulong guestAddress, ulong size, bool isWrite = false)
     {
+        if (!isWrite && _relay.IsGpuQueueThread && TryLandFills(guestAddress, size)) return;
         if (!ReadMemoryOrAwaitShutdown(guestAddress, size, isWrite))
         {
             throw SubmissionScheduler.Fatal($"Cannot download buffer data after a failed shutdown: addr=0x{guestAddress:X16} size=0x{size:X16}");
@@ -1517,7 +1518,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void WriteHostMemory(ulong guestAddress, ReadOnlySpan<byte> data)
     {
-        CompleteGuestPublications?.Invoke(guestAddress, (ulong)data.Length, PublicationAccess.Write);
+        CompleteGuestPublications?.Invoke(guestAddress, (ulong)data.Length, PublicationAccess.Overwrite);
         if (guestAddress == 0 || data.IsEmpty || (ulong)data.Length > ulong.MaxValue - guestAddress)
         {
             throw SubmissionScheduler.Fatal("The host DMA write range is invalid.");
@@ -1572,7 +1573,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private void FillBufferCore(ulong guestAddress, ulong size, uint value, bool isGds, bool publishFill)
     {
-        if (!isGds) CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        if (!isGds) CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Overwrite);
         if ((guestAddress & 3) != 0 || size == 0 || (size & 3) != 0 || size > ulong.MaxValue - guestAddress)
         {
             throw SubmissionScheduler.Fatal("The fill range must be aligned to four bytes.");
@@ -1594,8 +1595,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal("The fill memory address is invalid.");
         }
 
-        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
         var images = RequireImageCache();
+        // HTile words the host has not written yet are older than the fill. Before the claim: they take one over the whole slice.
+        images.PublishStaleHtiles(guestAddress, size, rewrites: true);
+        using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
         if (ImageClearTrace.Enabled) images.TraceGuestWrite("command-fill", guestAddress, size, value);
         images.TraceMetadataFill(guestAddress, size, value);
         _ = images.ClearMetadata(guestAddress, value, size);
@@ -1630,6 +1633,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, destinationOffset) = ObtainBuffer(guestAddress, size, true, true, bufferIdentifier);
         destination.Fill(destinationOffset, size, value);
+        destination.Fills.Add(guestAddress, size, value);
         images.CompleteFilledRows();
         // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
         // later metadata inspection reads.
@@ -1726,6 +1730,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // The fill is a write: earlier GPU writes over the range publish before it, as for any fill, or one landing
         // later would put older keys back over the ones written here.
         CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        // So do the HTile words the host has not written yet: the next kernel that binds the range would put them over the fill.
+        RequireImageCache().PublishStaleHtiles(guestAddress, size, rewrites: true);
         if (HasGpuDirtyBytes(guestAddress, size))
         {
             FillBuffer(guestAddress, size, value, false, publishFill: true);
@@ -2007,7 +2013,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds, bool onGpu = false)
     {
-        if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Write);
+        if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Overwrite);
         if (!srcGds) CompleteGuestPublications?.Invoke(srcVaddr, size, PublicationAccess.HostRead);
         var dstMemory = !dstGds;
         var srcMemory = !srcGds;
@@ -2021,8 +2027,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 $"The buffer copy range is invalid: src=0x{srcVaddr:X16} dst=0x{dstVaddr:X16} size=0x{size:X16} src_gds={(srcGds ? 1 : 0)} dst_gds={(dstGds ? 1 : 0)}");
         }
 
-        // HTile words the host has not written yet (GuestImageCache.PublishStaleHtiles) are what a copy out of them reads.
+        // HTile words the host has not written yet (GuestImageCache.PublishStaleHtiles) are what a copy out of them reads, and
+        // older than a copy over them.
         if (srcMemory) RequireImageCache().PublishStaleHtiles(srcVaddr, size);
+        if (dstMemory) RequireImageCache().PublishStaleHtiles(dstVaddr, size, rewrites: true);
         using var managedWriteClaim = dstMemory ? ReserveGpuWrite(dstVaddr, size) : default;
         var images = RequireImageCache();
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);
@@ -4680,6 +4688,35 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         });
     }
 
+    // The write of the GPU noted last fills the range with the word.
+    public void NoteGpuFill(ulong address, ulong size, uint value) => FindOwner(address, size)?.Fills.Add(address, size, value);
+
+    // A title clears the metadata of a surface on the GPU and uses the surface next. What it cleared is known, so the use need not wait for the GPU.
+    private bool TryLandFills(ulong address, ulong size)
+    {
+        LandReports();
+        if (FindOwner(address, size) is not { } owner || _faults.UnpublishedWriterTick != 0 || _storeDiff.AnyTracked(address, size) ||
+            HasGuestPublication?.Invoke(address, size) == true || ImageCache?.AwaitsGuestWrites(address, size) == true) return false;
+        using var gate = _reportGate.EnterScope();
+        foreach (var span in _gpuModifiedRanges.GetOverlappingRanges(address, size))
+        {
+            var last = Math.Min(span.End, address + size);
+            for (var next = Math.Max(span.Address, address); next < last;)
+            {
+                if (!owner.Fills.TryGet(next, out var end, out var value)) return false;
+                var length = Math.Min(end, last) - next;
+                if (((next | length) & 3) != 0 || !TryWriteFillToBacking(next, length, value)) return false;
+                using (WriteGpuModified())
+                    _gpuModifiedRanges.Remove(next, length);
+                BumpGpuModifiedVersion(next, length);
+                ClearGpuDirtyPagesOfRemovedRange(next, length);
+                next += length;
+            }
+        }
+
+        return true;
+    }
+
     // A store the command stream computed, over GPU-dirty pages: the GPU copy takes it behind the earlier GPU work
     // and the guest backing takes it as well, so its bytes leave GPU ownership while the bytes around them keep theirs.
     public bool TryWriteOverGpuBytes(ulong guestAddress, ReadOnlySpan<byte> data)
@@ -5238,6 +5275,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             newBuffer.CopyFrom(_scheduler.Current, overlap, overlap.Offset(overlap.RangeBegin), newBuffer.Offset(overlap.RangeBegin), overlap.RangeSize);
         }
 
+        newBuffer.InheritFills(overlap);
         DeleteBuffer(overlappingBufferIdentifier);
     }
 
@@ -5261,18 +5299,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Only a large range goes to the arena. A small one that overlaps an arena buffer already merged to its size; one that
         // does not stays a standalone buffer, which can be host-mapped and whose memory is freed on eviction.
         // The arena may be the mapping's or the one over a partly mapped span that holds the mapping (see SparseSpans).
+        var pieced = end - begin >= PiecedRangeSize && (begin + CachingPageSize <= mappingBegin || end >= mappingEnd + CachingPageSize);
+        var large = pieced || end - begin >= ArenaBufferSize;
         if (FindArena(begin, end) is { } existing)
         {
-            return end - begin >= ArenaBufferSize ? existing : null;
+            return large ? existing : null;
         }
 
-        if (end - begin < ArenaBufferSize || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
+        if (!large || _arenasRefused.Contains(mappingBegin) || _arenas.ContainsKey(mappingBegin) ||
             OverlapsArena(mappingBegin, mappingEnd))
         {
             return null;
         }
 
-        var span = ArenaSpan(begin, end, mappingBegin, mappingEnd);
+        var span = pieced ? PiecedSpan(begin, end) : ArenaSpan(begin, end, mappingBegin, mappingEnd);
         var created = SparseGuestArena.TryCreate(_device, _scheduler, span.Begin, span.End);
         if (created is null || !created.Contains(begin, end) || OverlapsArena(created.Base, created.Base + created.Size))
         {
@@ -5299,6 +5339,27 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _arenas.Remove(begin);
             arena.Release();
         }
+    }
+
+    // A range of this size that runs across guest mappings goes to an arena too. Growth ends with the mapping (see
+    // BufferMergeRange), so a heap the title maps in small pieces would be made anew, copied and freed for every piece.
+    internal ulong PiecedRangeSize { get; set; } = 16 * MiB;
+
+    private const ulong PiecedArenaReach = 1UL << 30;
+
+    internal Func<ulong, ulong, ulong, GuestSpan> JoinRegions { get; set; } = KernelMemoryCompatExports.JoinTouchingRegions;
+
+    private (ulong Begin, ulong End) PiecedSpan(ulong begin, ulong end)
+    {
+        var joined = JoinRegions(begin, end, PiecedArenaReach);
+        var (first, last) = (joined.Address, joined.Address + joined.Size);
+        foreach (var arena in _arenas.Values)
+        {
+            if (arena.Base + arena.Size <= begin) first = Math.Max(first, arena.Base + arena.Size);
+            if (arena.Base >= end) last = Math.Min(last, arena.Base);
+        }
+
+        return (first, last);
     }
 
     private const ulong LargeBufferTraceSize = 1UL << 30;

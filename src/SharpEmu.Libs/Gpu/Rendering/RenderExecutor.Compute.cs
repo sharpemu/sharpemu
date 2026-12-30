@@ -905,7 +905,7 @@ public sealed partial class RenderExecutor
         var source = BufferDescriptorWords.From(userData.AsSpan((int)fill.SourceScalarResource, 4).ToArray());
         Span<byte> valueBytes = stackalloc byte[sizeof(uint)];
         if (destination.Format != Format32UInt || destination.Stride != sizeof(uint) || destination.SwizzleEnabled || destination.AddThreadId ||
-            (ulong)groupsX * input.ThreadsX != destination.RecordCount || source.RecordCount == 0 ||
+            (input.DispatchThreadDimensions ? groupsX : (ulong)groupsX * input.ThreadsX) != destination.RecordCount || source.RecordCount == 0 ||
             !_host.TryReadGuest(source.Address, valueBytes))
         {
             return null;

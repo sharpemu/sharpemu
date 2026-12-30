@@ -1085,7 +1085,7 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
             Translation = AgcExports.CreateCommandStreamTranslation(Host.Memory, Host);
             Presenter.SetField("_translation", Translation);
             Presenter.SetField("_endOfPipe", new EndOfPipe(this, (IFlipSubmitter)Presenter.Instance));
-            Translation.BeginSubmission(queueId, 1, null, Interpreter);
+            Translation.BeginSubmission(queueId, 1, Interpreter);
         }
 
         internal bool SawIndexedDraw

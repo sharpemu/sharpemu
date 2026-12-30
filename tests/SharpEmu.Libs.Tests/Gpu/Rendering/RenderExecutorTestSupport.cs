@@ -600,7 +600,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         return MetadataHost?.IsMetadata(address) ?? MetadataAddresses.Contains(address);
     }
 
-    public bool CoversMetadata(ulong address, ulong size) => MetadataHost?.CoversMetadata(address, size) ?? IsMetadata(address);
+    public bool IsWholeMetadata(ulong address, ulong size) => MetadataHost?.IsWholeMetadata(address, size) ?? IsMetadata(address);
 
     public readonly List<(uint? Word, ulong Size)> MetadataClearWords = [];
 
@@ -644,6 +644,8 @@ internal sealed class RecordingRenderHost : IRenderHost
     }
 
     public void NoteWholeWrite(ulong address, ulong size) => Calls.Add($"whole_write {address:X} {size:X}");
+
+    public void NoteGpuFill(ulong address, ulong size, uint value) => Calls.Add($"gpu_fill {address:X} {size:X} {value:X8}");
 
     public Exception Fatal(string message) => new RenderExecutorFatalException(message);
 }

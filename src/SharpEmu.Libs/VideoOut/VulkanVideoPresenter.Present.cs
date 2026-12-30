@@ -42,6 +42,8 @@ internal static unsafe partial class VulkanVideoPresenter
     private static bool _hdrOutputSupported;
 
     private static bool _splashHidden;
+    // The flip of the title that the start-up picture was shown instead of last, by its sequence.
+    private static long _splashCoveredSequence;
     private static (byte[] Pixels, uint Width, uint Height)? _splashFrame;
 
     private static bool ShouldSamplePresentedGuestImageForDiagnostics(long frame)
@@ -154,6 +156,7 @@ internal static unsafe partial class VulkanVideoPresenter
     {
         _latestPresentation = null;
         _splashHidden = false;
+        _splashCoveredSequence = 0;
         _pendingGuestImagePresentations.Clear();
         _pendingVideoPresentations.Clear();
         _knownDisplayBuffers.Clear();
@@ -337,6 +340,13 @@ internal static unsafe partial class VulkanVideoPresenter
         lock (_gate)
         {
             _splashHidden = true;
+            if (!_closed && _latestPresentation is { IsSplash: false } covered && covered.Sequence == _splashCoveredSequence)
+            {
+                // The title's picture lies behind the start-up picture, and its next flip can be a long way off.
+                _latestPresentation = covered with { Sequence = covered.Sequence + 1, FlipRequestId = 0 };
+                return;
+            }
+
             if (_closed || _latestPresentation is not { IsSplash: true } latest)
             {
                 return;
@@ -593,6 +603,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return;
         }
 
+        _splashCoveredSequence = presentation.Sequence;
         presentation = new Presentation(
             splash.Pixels,
             splash.Width,

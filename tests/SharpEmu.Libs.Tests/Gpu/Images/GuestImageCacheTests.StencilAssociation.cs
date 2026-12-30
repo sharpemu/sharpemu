@@ -841,6 +841,61 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A shader writes a buffer over the plane and more, as when the guest gives the memory of a finished depth to a table. The table is
+    // newer than the stencil: neither the release of the plane nor a later publication under a window may put the stencil over it.
+    [Theory]
+    [InlineData(true, false)] // The depth names another plane.
+    [InlineData(false, false)] // Another raw write takes a part of the plane.
+    [InlineData(true, true)] // The same behind a compute fill or copy known to write every byte.
+    [InlineData(false, true)]
+    public void StencilRelease_KeepsARawWriteOverTheWholePlane(bool release, bool wholeWrite)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        const uint size = 0x1000;
+        const ulong tableSize = 0x4000;
+        var table = address + 0x8000;
+        var plane = table + 0x1000;
+        var depth = PlaneDepth(address + 0x20000, plane, new Extent3D(64, 64, 1));
+        var depthId = harness.Acquire(ref depth);
+        ClearStencilPlane(harness, depthId, 0x80);
+        Assert.True(harness.Image(harness.ProxyAt(plane, size)).IsGpuModified);
+
+        harness.Worker.Run(() =>
+        {
+            if (wholeWrite) harness.Images.TakeImagesInsideWholeWrite(table, tableSize);
+            harness.Images.PublishImagesUnderRawWrite(table, tableSize);
+            var (bound, offset) = harness.Cache.ObtainBuffer(table, tableSize, isWritten: true);
+            harness.Images.InvalidateMemoryCopiesFromGpu(table, tableSize);
+            bound.Fill(offset, tableSize, 3);
+        });
+
+        if (release)
+        {
+            depth.Description.Stencil = new GuestSpan(address + 0x30000, size);
+            Assert.Equal(depthId, harness.Acquire(ref depth));
+        }
+        else
+        {
+            harness.Worker.Run(() =>
+            {
+                harness.Images.PublishImagesUnderRawWrite(plane + 0x800, 0x100);
+                var (bound, offset) = harness.Cache.ObtainBuffer(plane + 0x800, 0x100, isWritten: true);
+                harness.Images.InvalidateMemoryCopiesFromGpu(plane + 0x800, 0x100);
+                bound.Fill(offset, 0x100, 4);
+            });
+        }
+
+        Assert.True(harness.Cache.DownloadToCpu(table, tableSize));
+        Assert.Equal(3u, harness.ReadUInt32(plane - 4));
+        Assert.Equal(3u, harness.ReadUInt32(plane));
+        Assert.Equal(release ? 3u : 4u, harness.ReadUInt32(plane + 0x800));
+        Assert.Equal(3u, harness.ReadUInt32(plane + size - 4));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void StencilRelease_DoesNotDownloadAnAspectThatWasPublished()
     {

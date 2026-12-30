@@ -347,6 +347,23 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
+    // The table entries (mappings and reservations) that touch each other around [begin, end), at most reach past either
+    // end: where a title that maps a reserved range piece by piece puts the pieces to come.
+    internal static GuestSpan JoinTouchingRegions(ulong begin, ulong end, ulong reach)
+    {
+        var floor = begin > reach ? begin - reach : 0;
+        var ceiling = end + reach;
+        lock (_memoryGate)
+        {
+            while (begin > floor && _mappedRegions.TryFindAtOrBelow(begin - 1, out var previous) && previous.Address + previous.Length >= begin)
+                begin = Math.Max(previous.Address, floor);
+            while (end < ceiling && _mappedRegions.TryFindAtOrBelow(end, out var next) && next.Address + next.Length > end)
+                end = Math.Min(next.Address + next.Length, ceiling);
+        }
+
+        return new GuestSpan(begin, end - begin);
+    }
+
     private static bool MappingsCoverRange(MappedRegion[] regions, ulong address, ulong size)
     {
         var current = address;

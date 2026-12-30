@@ -989,6 +989,36 @@ public sealed class RenderExecutorComputeTests : IDisposable
         AssertDispatched(16, 1, 1);
         var note = _host.Calls.IndexOf($"whole_write {MetadataAddress + 0x40:X} C00");
         Assert.InRange(note, 0, _host.Calls.IndexOf("dispatch 16 1 1"));
+        Assert.True(_host.Calls.IndexOf($"gpu_fill {MetadataAddress + 0x40:X} C00 00000000") > _host.Calls.IndexOf("dispatch 16 1 1"));
+    }
+
+    // A dispatch can count threads instead of groups.
+    [Theory]
+    [InlineData(0x41u, 4096u, true)]
+    [InlineData(0x61u, 64u, true)]
+    [InlineData(0x61u, 4096u, false)]
+    public void AConstantFill_WritesOneWordForEachThread(uint initiator, uint records, bool fills)
+    {
+        const ulong value = RecordingRenderHost.MemoryBase + 0x70_0000;
+        _host.WriteGuest(value, BitConverter.GetBytes(0x44332211u));
+        var target = BufferDescriptor(MetadataAddress, 4, records, format: BufferDescriptorWords.Format32UInt);
+        var source = BufferDescriptor(value, 4, 1, format: BufferDescriptorWords.Format32UInt);
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, UserDataCount = 8, ConstantFill = new(8, 0, 4),
+            Buffers = [new(false, true, false, true, false, 4), new(true, false, false, false, true, 4)],
+        };
+        _pipelines.Compute = new ComputeProgram
+        {
+            Program = new ShaderProgram(0x33),
+            Input = new ComputeInputInfo
+            {
+                ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1, GroupIdX = true, ThreadIdCount = 1, WaveSize = 64, WorkgroupRegister = 8,
+                DispatchThreadDimensions = initiator == 0x61, Stage = Stage(program, [target, source], [.. target, .. source]),
+            },
+        };
+        _executor.Dispatch(1, Banks(), 64, 1, 1, initiator);
+        Assert.Equal(fills, _host.Calls.Contains($"gpu_fill {MetadataAddress:X} {records * 4:X} 44332211"));
     }
 
     [Fact]
@@ -1000,6 +1030,7 @@ public sealed class RenderExecutorComputeTests : IDisposable
 
         var note = _host.Calls.IndexOf($"whole_write {MetadataAddress:X} 100");
         Assert.InRange(note, 0, _host.Calls.IndexOf("dispatch 1 1 1"));
+        Assert.DoesNotContain(_host.Calls, call => call.StartsWith("gpu_fill", StringComparison.Ordinal));
     }
 
     [Fact]

@@ -211,7 +211,7 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
         }
     }
 
-    public void BeginSubmission(int queueId, ulong submissionId, object? geometrySnapshots) => Calls.Add($"begin {queueId} {submissionId}");
+    public void BeginSubmission(int queueId, ulong submissionId) => Calls.Add($"begin {queueId} {submissionId}");
 
     public void Flush() => Calls.Add("flush");
 

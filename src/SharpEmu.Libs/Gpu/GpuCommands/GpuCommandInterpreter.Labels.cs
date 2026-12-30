@@ -293,7 +293,8 @@ public sealed partial class GpuCommandInterpreter
         var kind = withInterrupt
             ? (withWriteBack ? EndOfPipeWriteKind.InterruptWriteBack64 : EndOfPipeWriteKind.Interrupt64)
             : (withWriteBack ? EndOfPipeWriteKind.ClockWriteBack : EndOfPipeWriteKind.ClockWrite);
-        PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, clock, eventId, contextId), true);
+        PublishLabel(new EndOfPipeWrite(kind, SubmitId, destination, clock, eventId, contextId, IsClock: withInterrupt), true);
+        if (!withInterrupt) _host.TakeTime(QueueId, destination, clock);
     }
 
     // One-based while the interpreter posts the label store on this thread.

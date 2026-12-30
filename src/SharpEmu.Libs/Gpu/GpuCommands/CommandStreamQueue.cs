@@ -166,7 +166,7 @@ public sealed partial class CommandStreamQueue
         }
     }
 
-    public void EnqueueGraphics(ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public void EnqueueGraphics(ulong address, uint dwordCount, ulong submissionId, object? payload)
     {
         if (dwordCount == 0)
         {
@@ -175,7 +175,7 @@ public sealed partial class CommandStreamQueue
 
         lock (_gate)
         {
-            var submission = new CommandSubmission(CommandSubmissionKind.Graphics, 0, address, dwordCount, submissionId, geometrySnapshots)
+            var submission = new CommandSubmission(CommandSubmissionKind.Graphics, 0, address, dwordCount, submissionId, payload)
             {
                 ResetInterpreter = _graphicsDone,
             };
@@ -185,7 +185,7 @@ public sealed partial class CommandStreamQueue
     }
 
     // Compute queues are addressed 0x20 to 0x57; queue id 1 is the first of them.
-    public void EnqueueCompute(uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots)
+    public void EnqueueCompute(uint queue, ulong address, uint dwordCount, ulong submissionId, object? payload)
     {
         if (queue < GpuCommandInterpreter.ComputeQueueBase || queue >= GpuCommandInterpreter.ComputeQueueBase + ComputeQueueCount)
         {
@@ -199,7 +199,7 @@ public sealed partial class CommandStreamQueue
 
         lock (_gate)
         {
-            EnqueueLocked(new CommandSubmission(CommandSubmissionKind.Compute, (int)(queue - GpuCommandInterpreter.ComputeQueueBase) + 1, address, dwordCount, submissionId, geometrySnapshots));
+            EnqueueLocked(new CommandSubmission(CommandSubmissionKind.Compute, (int)(queue - GpuCommandInterpreter.ComputeQueueBase) + 1, address, dwordCount, submissionId, payload));
         }
     }
 
@@ -781,7 +781,7 @@ public sealed partial class CommandStreamQueue
         processor.Queues = this;
         _running = submission;
         processor.AdmissionOrdinal = submission.AdmissionOrdinal;
-        _host.BeginSubmission(submission.QueueId, submission.SubmissionId, submission.GeometrySnapshots);
+        _host.BeginSubmission(submission.QueueId, submission.SubmissionId);
         processor.ConstantEngineComplete = true;
         var complete = processor.Process(submission.Commands, submission.Address, submission.DwordCount,
             submission.CommandBytes, submission.RegisterTables) == SubmissionProgress.Complete;

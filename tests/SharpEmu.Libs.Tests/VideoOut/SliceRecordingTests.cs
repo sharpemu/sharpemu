@@ -1141,6 +1141,49 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The join marks the writes of the segment, then what the last of them filled.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AFillOfAWorkerIsKnownUntilItsSegmentWritesThereAgain(bool writtenAgain)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        SetUpArenaCommandThread(presenter);
+        var joiner = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(joiner, "_scheduler", harness.Scheduler);
+        SetHostField(joiner, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
+        presenter.Run(() =>
+        {
+            var buffer = cache.ObtainBuffer(address, 0x4000, isWritten: true).Buffer;
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial, new BufferSliceUse(address, 0x4000, Written: true, Texel: false, InvalidateImages: false, buffer, false));
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize));
+            SetHostField(host, "_segmentStores", new List<(ulong, ulong, bool)>());
+            ((IRenderHost)host).NoteGpuFill(address, 0x4000, 0x80808080);
+            if (writtenAgain) _ = ObtainForSlice(host, address + 0x1000);
+            var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+            harness.Scheduler.BeginRecording(worker);
+            _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), buffer.Handle, buffer.Offset(address), 0x4000, 0x80808080);
+            harness.Scheduler.EndRecording(worker);
+            SliceType.GetField("Host")!.SetValue(slice, joiner);
+            SegmentType.GetField("Count")!.SetValue(segment, 1);
+            SegmentType.GetField("Buffer")!.SetValue(segment, worker);
+            Assert.True((bool)presenter.InvokeMethod("JoinSegment", slice, segment)!);
+
+            var tick = harness.Scheduler.CurrentTick;
+            cache.ReadMemory(address + 0x2000, 0x1000);
+            Assert.Equal(tick, harness.Scheduler.CurrentTick);
+            Assert.Equal(!writtenAgain, buffer.Fills.TryGet(address + 0x1000, out _, out _));
+        });
+        Assert.All(harness.ReadBacking(address + 0x2000, 0x1000), value => Assert.Equal(0x80, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ABoundedWriteLeavesTheWorkerOnlyWhenAnImageMayLieUnderItsBinding()
     {
@@ -1232,6 +1275,70 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         string? Look() => Record.Exception(() => PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess",
             PresenterUnderTest.InstanceMembers, [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!
             .Invoke(host, [false, true, address, 4UL, false]))?.InnerException?.Message;
+    }
+
+    // The join applies a segment's image uses behind its buffer uses, so an access that takes the bytes or the ownership of an image
+    // the segment wrote waits for the join. Super Meat Boy 3D writes a volume and then counts in the same memory.
+    [Theory]
+    [InlineData(ImageRole.StorageImage, true, true, 0x0000UL, 0x0004UL, true)]
+    [InlineData(ImageRole.StorageImage, false, true, 0x1000UL, 0x0004UL, true)]
+    [InlineData(ImageRole.StorageImage, false, false, 0x0000UL, 0x4000UL, true)]
+    [InlineData(ImageRole.ColorTarget, false, false, 0x3000UL, 0x4000UL, true)]
+    [InlineData(ImageRole.StorageImage, true, false, 0x0000UL, 0x8000UL, true)]
+    [InlineData(ImageRole.StorageImage, false, true, 0x0000UL, 0x8000UL, true)]
+    [InlineData(ImageRole.StorageImage, false, false, 0x0000UL, 0x8000UL, false)]
+    [InlineData(ImageRole.StorageImage, true, true, 0x8000UL, 0x0004UL, false)]
+    [InlineData(ImageRole.Texture, true, true, 0x0000UL, 0x0004UL, false)]
+    public void ABufferAccessWaitsForTheJoinOfAnImageItsSegmentWrote(ImageRole role, bool formatted, bool written, ulong offset, ulong size, bool waits)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var request = ImageCacheTestSupport.LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+        var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(host, "_worker", true);
+        SetHostField(host, "_bufferCache", harness.Cache);
+        SetHostField(host, "_presenter", presenter.Instance);
+        SetHostField(host, "_segmentStores", new List<(ulong, ulong, bool)>());
+        SetHostField(host, "_imageCache", harness.Images);
+        presenter.Run(() =>
+        {
+            var requests = SegmentType.GetField("Requests")!.GetValue(Begin(Activator.CreateInstance(SegmentType, nonPublic: true)!))!;
+            var image = harness.Images.FindImage(ref request);
+            _ = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false);
+            SetHostField(host, "_buffers", harness.Cache.RefreshSnapshot());
+            Assert.Null(Access());
+            Assert.Null(Access());
+            request.Role = role;
+            var add = requests.GetType().GetMethod("AddImageUse")!;
+            // An image without guest memory lies under no buffer.
+            add.Invoke(requests, [new ResourceSlotIdentifier(7, 1), (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage)), request, null]);
+            Assert.Null(Access());
+            add.Invoke(requests, [image, harness.Image(image), request, null]);
+            Assert.Equal(waits ? "image publication" : null, Access());
+
+            // The next segment takes the emptied lists over.
+            requests.GetType().GetMethod("Reset")!.Invoke(requests, null);
+            _ = Begin(Activator.CreateInstance(SegmentType, requests)!);
+            Assert.Null(Access());
+        });
+        harness.Shutdown();
+
+        object Begin(object segment)
+        {
+            SetHostField(host, "_segment", segment);
+            return segment;
+        }
+
+        string? Access() => Record.Exception(() =>
+        {
+            PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess", PresenterUnderTest.InstanceMembers,
+                [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!.Invoke(host, [formatted, written, address + offset, size, true]);
+            _ = PresenterUnderTest.RecordingHostType.GetMethod("ObtainBufferRangeForSlice", PresenterUnderTest.InstanceMembers)!
+                .Invoke(host, [address + offset, size, written, formatted, formatted && written, false, false]);
+        })?.InnerException?.Message;
     }
 
     // A worker passes a native color clear whose only change would be its registration; the join applies it after every
@@ -1643,12 +1750,13 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var cleared = TracedColorTarget("descriptor");
         cleared.Description.Metadata.DccClearWord = 1;
 
+        var cached = (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage));
         var segment = Activator.CreateInstance(SegmentType, nonPublic: true)!;
         var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
         var addImage = requests.GetType().GetMethod("AddImage")!;
         foreach (var use in new[] { request, equal, cleared, cleared, request, equal, cleared })
         {
-            addImage.Invoke(requests, [new ImageSliceUse(image, null!, use)]);
+            addImage.Invoke(requests, [new ImageSliceUse(image, cached, use)]);
         }
 
         Assert.Equal(2, ((List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!).Count);

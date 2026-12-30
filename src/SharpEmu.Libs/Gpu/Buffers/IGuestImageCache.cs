@@ -32,6 +32,9 @@ public interface IGuestImageCache
     // Before the GPU thread writes a stream store into guest memory itself, over bytes no image in use holds.
     void NoteStoreIntoBacking(ulong address, ulong size) { }
 
+    // Whether the contents of an image are still on their way to these bytes.
+    bool AwaitsGuestWrites(ulong address, ulong size) => false;
+
     void InvalidateMemoryFromGpu(ulong address, ulong size);
 
     void InvalidateMemoryFromGpuFill(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size);
@@ -40,8 +43,8 @@ public interface IGuestImageCache
 
     void PublishImagesUnderRead(ulong address, ulong size) { }
 
-    // HTile words of depth the host rendered to are written when something reads them.
-    void PublishStaleHtiles(ulong address, ulong size) { }
+    // HTile words of depth the host rendered to are written when something reads them, or rewrites a part of them.
+    void PublishStaleHtiles(ulong address, ulong size, bool rewrites = false) { }
 
     // A raw binding a shader only reads: images it covers in part, or exactly, hand their GPU contents to memory first.
     void PublishImagesUnderRawRead(ulong address, ulong size) { }
