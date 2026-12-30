@@ -76,7 +76,7 @@ public sealed partial class GuestBufferCache
         return tracked && !_tracker.HasGpuDirtyPages(address, size);
     }
 
-    // Only reserved tickets are shared. A read-ahead joins this set when a guest takes it or when it is handed over to land.
+    // Only reserved demand tickets are shared. A read-ahead joins this set when a guest takes it.
     private PendingDownload? FindSharedTransfer(ulong address, ulong size, VulkanAsyncReadback readback)
     {
         var firstPage = address & ~(TrackerLayout.PageBytes - 1);
@@ -87,7 +87,6 @@ public sealed partial class GuestBufferCache
             var hint = Volatile.Read(ref slot);
             if (hint is null || !ReferenceEquals(hint.SharedQueue, readback) || address < hint.WindowBegin ||
                 address >= hint.WindowEnd || size > hint.WindowEnd - address) continue;
-            if (hint.HandedOver && MayLackStore(hint.Ticket.WaitTick, address, size)) continue;
             foreach (var copy in hint.Copies)
                 if (copy.Address < lastPage + TrackerLayout.PageBytes && firstPage < copy.Address + copy.Size && HoldsEveryStoreSoFar(hint))
                     return hint;

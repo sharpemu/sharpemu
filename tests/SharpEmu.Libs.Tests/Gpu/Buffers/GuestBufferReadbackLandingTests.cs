@@ -459,7 +459,7 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
     });
 
     [Fact]
-    public void AFaultJoinsTheReadAheadBeingCopied() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    public void AFaultWaitsForTheReadAheadBeingCopied() => Run(_vulkan, eager: true, (harness, backing, address) =>
     {
         using var go = HandOver(harness, backing, address, [], 2);
         var store = OnThread(() =>
@@ -477,15 +477,21 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         Assert.Equal(2u, Word(harness, address + 0x2004));
     });
 
-    // A read-ahead can be older than what has run when a reader joins it. A demand read starts behind all of that, so only it may
-    // hand out a page that lacks a store no report has told of.
+    // A read-ahead can be older than what has run when a reader comes, so nobody joins it.
     [Fact]
-    public void AJoinedReadAheadKeepsAPageThatLacksAnUnreportedStore() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    public void AFaultGetsAStoreThatRanBehindTheReadAhead() => Run(_vulkan, eager: true, (harness, backing, address) =>
     {
         var page = address + 0x2000;
         GpuWrite(harness, address, Size, 1);
         harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(page, 0x1000));
         using var go = HandOver(harness, backing, address, [], 2);
+        // A program stores to the page through an address, runs, and no scan has told of it yet.
+        harness.Worker.Run(() =>
+        {
+            var (owner, offset) = harness.Cache.ObtainBuffer(address, Size, false);
+            harness.StoreUnnoticed(owner, offset + 0x2008, 9);
+            harness.Scheduler.Finish();
+        });
         var store = OnThread(() =>
         {
             Assert.True(harness.Store.MarkCpuStore(page, 4));
@@ -494,13 +500,6 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
             return beside;
         });
         Assert.False(store.Wait(50));
-        // A program stores to the page through an address, runs, and no scan has told of it yet.
-        harness.Worker.Run(() =>
-        {
-            var (owner, offset) = harness.Cache.ObtainBuffer(address, Size, false);
-            harness.StoreUnnoticed(owner, offset + 0x2008, 9);
-            harness.Scheduler.Finish();
-        });
         backing.BeforeWrite = null;
         go.Set();
         Assert.True(Ends(store));

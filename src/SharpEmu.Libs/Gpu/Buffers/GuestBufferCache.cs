@@ -4261,9 +4261,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // The parts of each piece that are still GPU-owned.
             var owned = new List<GuestSpan>[copies.Count];
             var published = 0;
-            GuestSpan[] asked = [];
-            // A read-ahead can be older than what has run when a reader joins it, and then lacks stores that the reader's thread may know of.
-            if (!pending.HandedOver) lock (pending.Joined) asked = consumed ? [new GuestSpan(pending.GuestAddress, pending.Size), .. pending.Joined] : [.. pending.Joined];
+            GuestSpan[] asked;
+            lock (pending.Joined) asked = consumed ? [new GuestSpan(pending.GuestAddress, pending.Size), .. pending.Joined] : [.. pending.Joined];
             for (var index = 0; index < copies.Count; index++)
             {
                 var copy = copies[index];

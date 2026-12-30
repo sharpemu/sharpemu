@@ -31,13 +31,12 @@ public sealed unsafe partial class GuestBufferCache
     private readonly LandingWorker _landingWorker = new();
 
     // The transfer of a read-ahead is through. Nobody waits for it, so the worker copies, and PumpFaultReadbacks publishes.
-    // Until then a fault on its pages joins it (FindSharedTransfer).
+    // No fault joins it: it can be older than what has run by then. A reader comes to the queue as before, which ends it first (FinishHandedLandings).
     private bool TryHandOverLanding(PendingDownload pending, VulkanAsyncReadback readback)
     {
         var bytes = 0UL;
         foreach (var copy in pending.Copies) bytes += copy.Size;
         if (bytes < HandedLandingBytes) return false;
-        pending.SharedQueue = readback;
         pending.HandedOver = true;
         pending.FaultState = FaultReadbackState.Pending;
         ReserveLanding(pending, asked: []);
@@ -65,7 +64,7 @@ public sealed unsafe partial class GuestBufferCache
         {
             var pending = _faultReadbacks[index];
             if (!pending.Eager || address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
-            CopyLanding(pending, pending.SharedQueue!);
+            CopyLanding(pending, AsyncReadback!);
             CompleteFaultReadback(pending);
         }
     }
