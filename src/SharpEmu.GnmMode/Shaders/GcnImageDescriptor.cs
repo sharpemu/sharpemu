@@ -55,6 +55,8 @@ public static class GcnImageDescriptor
     // Stencil has its own guest base and shadow. Depth copies must never resolve it as a Z plane.
     private static readonly ConcurrentDictionary<ulong, DepthLayout> StencilTargets = new();
     private static readonly ConcurrentDictionary<string, byte> ReportedDepthCopies = new();
+    private static readonly ConcurrentDictionary<(ulong From, ulong To, string Result), byte> ReportedColorCopies = new();
+    private static int _colorCopyReports;
     private static long _normalizationVersion;
 
     internal static long NormalizationVersion => Volatile.Read(ref _normalizationVersion);
@@ -111,6 +113,8 @@ public static class GcnImageDescriptor
         DepthTargets.Clear();
         StencilTargets.Clear();
         ReportedDepthCopies.Clear();
+        ReportedColorCopies.Clear();
+        _colorCopyReports = 0;
         InvalidateNormalizations(NormalizationInvalidation.Reset);
     }
 
@@ -167,6 +171,19 @@ public static class GcnImageDescriptor
             ColorTargetViews[new ColorView(address, layout.Pitch, layout.GcnTile, layout.Words.Width + 1,
                 layout.HostHeight, encoding.Format, layout.Words.FragmentsLog2)] = layout;
         }
+    }
+
+    internal static void ReportColorCopy(ulong source, ulong destination, ulong size, string result)
+    {
+        if (Volatile.Read(ref _colorCopyReports) >= 32 ||
+            ReportedColorCopies.ContainsKey((source, destination, result))) return;
+        var hasSource = ColorTargets.TryGetValue(source, out var from);
+        var hasDestination = ColorTargets.TryGetValue(destination, out var to);
+        if ((!hasSource && !hasDestination) || !ReportedColorCopies.TryAdd((source, destination, result), 0)) return;
+        Interlocked.Increment(ref _colorCopyReports);
+        static string Describe(ColorLayout layout) => layout.Pitch == 0 ? "unknown" :
+            $"{layout.Pitch}x{layout.Height}/{layout.HostHeight},tile={layout.GcnTile},info=0x{layout.Words.Info:X},samples={layout.Words.SamplesLog2}";
+        Console.Error.WriteLine($"[GNMMODE][INFO] Color copy {result} bytes=0x{size:X} from=0x{source:X} ({Describe(from)}) to=0x{destination:X} ({Describe(to)}).");
     }
 
     internal static bool TryResolveColorCopy(ulong source, ulong destination, ulong size,
@@ -657,6 +674,9 @@ public static class GcnImageDescriptor
         var w4 = original.Length > 4 ? original[4] : 0;
         var w5 = original.Length > 5 ? original[5] : 0;
         var gcnTile = (w3 >> 20) & 31;
+        if (!converted && gcnTile == 14 && w3 >> 28 == 9 &&
+            ColorTargets.TryGetValue(((ulong)w0 | ((ulong)(w1 & 63) << 32)) << 8, out var known))
+            outcome += $" observed={known.Pitch}x{known.Height}/{known.HostHeight},tile={known.GcnTile},info=0x{known.Words.Info:X},samples={known.Words.SamplesLog2}";
         if (!GnmDiagnostics.LogImages)
         {
             Console.Error.WriteLine($"[GNMMODE][WARN] GCN T# -> AGC stage={stage} shader=0x{shaderHash:X16} source={source} " +

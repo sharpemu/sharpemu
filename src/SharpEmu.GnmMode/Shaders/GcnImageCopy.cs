@@ -65,7 +65,11 @@ internal static class GcnImageCopy
         var threads = input.DispatchThreadDimensions ? x : (ulong)x * 64;
         if (!IsWordBuffer(from) || !IsWordBuffer(to) || from.RecordCount != to.RecordCount ||
             threads != from.RecordCount || from.Address == to.Address)
+        {
+            GcnImageDescriptor.ReportColorCopy(from.Address, to.Address, (ulong)from.RecordCount * 4,
+                threads != from.RecordCount ? "dispatch-count-mismatch" : "incompatible-buffers");
             return false;
+        }
 
         // The GCN allocation and the shared host tile layout need not have the same
         // footprint. A full surface copy must preserve texels, not copy a prefix of host tiles.
@@ -73,8 +77,9 @@ internal static class GcnImageCopy
         if (from.Address > ulong.MaxValue - size || to.Address > ulong.MaxValue - size ||
             from.Address < to.Address + size && to.Address < from.Address + size)
             return false;
-        return GcnImageDescriptor.TryResolveColorCopy(from.Address, to.Address, size, out source, out destination) ||
-            GcnImageDescriptor.TryResolveDepthCopy(from.Address, to.Address, size, allocate, out source, out destination);
+        var color = GcnImageDescriptor.TryResolveColorCopy(from.Address, to.Address, size, out source, out destination);
+        GcnImageDescriptor.ReportColorCopy(from.Address, to.Address, size, color ? "resolved" : "layout-miss");
+        return color || GcnImageDescriptor.TryResolveDepthCopy(from.Address, to.Address, size, allocate, out source, out destination);
     }
 
     // Full dispatch coverage and equal record counts above prove every index in bounds.
