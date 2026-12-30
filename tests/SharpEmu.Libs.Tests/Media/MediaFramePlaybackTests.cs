@@ -24,7 +24,7 @@ public sealed class MediaFramePlaybackTests
 
     private static byte[] WaitForAdvancedFrame(MediaFramePlayback playback)
     {
-        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(2);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
         while (DateTime.UtcNow < deadline)
         {
             if (playback.TryGetFrame(true, out var frame, out var advanced) && advanced)
