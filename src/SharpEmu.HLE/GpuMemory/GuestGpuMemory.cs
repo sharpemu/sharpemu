@@ -35,8 +35,11 @@ public sealed class GuestGpuMemory : IDisposable
 
     private readonly PageGuard _pages;
     private readonly ReaderWriterLockSlim _spansLock = new();
-    private readonly SpanSet _spans = new();
+    private readonly AvlSpanSet _spans = new();
+    // The published spans as arrays. Null while a mapping change runs that has changed them: readers walk the published tree, and
+    // the change makes the arrays once at its end, not for each range it maps or unmaps.
     private SpanSnapshot? _spanSnapshot = SpanSnapshot.Empty;
+    private volatile bool _disposed;
     private readonly SpanSet _lazySpans = new();
     private SpanSnapshot _lazySnapshot = SpanSnapshot.Empty;
     private static long _lazyCoveredWrites;
@@ -58,6 +61,33 @@ public sealed class GuestGpuMemory : IDisposable
     }
 
     public long UnmapVersion => Interlocked.Read(ref _unmapVersion);
+
+    private SpanSnapshot? ReadSpans()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        return Volatile.Read(ref _spanSnapshot);
+    }
+
+    // The caller holds the write lock.
+    private void PublishSpans()
+    {
+        _spans.PublishChanges();
+        Volatile.Write(ref _spanSnapshot, _changingMappings ? null : _spans.Snapshot());
+    }
+
+    private void PublishSpanArrays()
+    {
+        if (Volatile.Read(ref _spanSnapshot) is not null) return;
+        _spansLock.EnterWriteLock();
+        try
+        {
+            Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
+        }
+        finally
+        {
+            _spansLock.ExitWriteLock();
+        }
+    }
     private sealed record GpuAttachment(IGpuQueueRelay? Gpu, IGpuTickScheduler? Scheduler);
 
     private readonly object _attachGate = new();
@@ -359,9 +389,9 @@ public sealed class GuestGpuMemory : IDisposable
     private void MarkManagedWriteParts(ulong address, ulong size, bool landed, bool emulatorWrite)
     {
         if (size == 0 || !new GuestSpan(address, size).IsValid) return;
-        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
+        var snapshot = ReadSpans();
         var lazy = Volatile.Read(ref _lazySnapshot);
-        if (snapshot.Contains(address, size) || lazy.Contains(address, size))
+        if ((snapshot is null ? _spans.PublishedContains(address, size) : snapshot.Contains(address, size)) || lazy.Contains(address, size))
         {
             MarkManagedWritePart(address, size, landed, emulatorWrite);
             return;
@@ -390,9 +420,16 @@ public sealed class GuestGpuMemory : IDisposable
 
     // Keep the callback closure off the common full-span path. Every intersection with a registered span or a lazily backed
     // range matters; a part both cover is marked twice, which repeats the same conservative mark.
-    private void MarkPartialManagedWrite(SpanSnapshot snapshot, SpanSnapshot lazy, ulong address, ulong size, bool landed,
+    private void MarkPartialManagedWrite(SpanSnapshot? snapshot, SpanSnapshot lazy, ulong address, ulong size, bool landed,
         bool emulatorWrite)
     {
+        if (snapshot is null)
+        {
+            foreach (var part in _spans.GetPublishedOverlappingRanges(address, size))
+                MarkManagedWritePart(part.Address, part.Size, landed, emulatorWrite);
+            snapshot = SpanSnapshot.Empty;
+        }
+
         // HostCallTrims.MarkClosureFree: the same overlap walk, its state passed in by value instead of a closure allocated
         // for each call.
         if (HostCallTrims.MarkClosureFree)
@@ -510,15 +547,14 @@ public sealed class GuestGpuMemory : IDisposable
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
-        return snapshot.Contains(address, size);
+        return ReadSpans() is { } snapshot ? snapshot.Contains(address, size) : _spans.PublishedContains(address, size);
     }
 
     // The registered span that holds the address.
     public bool TryGetSpan(ulong address, out ulong start, out ulong end)
     {
-        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
-        return snapshot.TryGetContaining(address, out start, out end);
+        return ReadSpans() is { } snapshot ? snapshot.TryGetContaining(address, out start, out end)
+            : _spans.PublishedTryGetContaining(address, out start, out end);
     }
 
     // Lazily backed guest ranges (the PRT aperture) hold GPU cache entries without a registered span.
@@ -585,8 +621,7 @@ public sealed class GuestGpuMemory : IDisposable
             return false;
         }
 
-        var snapshot = Volatile.Read(ref _spanSnapshot) ?? throw new ObjectDisposedException(nameof(GuestGpuMemory));
-        return snapshot.Overlaps(address, size);
+        return ReadSpans() is { } snapshot ? snapshot.Overlaps(address, size) : _spans.PublishedOverlaps(address, size);
     }
 
     private List<GuestSpan> RegisteredParts(ulong address, ulong size)
@@ -620,7 +655,7 @@ public sealed class GuestGpuMemory : IDisposable
             {
                 _spans.Add(address, size);
                 NoteMappedGroups(address, size);
-                Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
+                PublishSpans();
                 Interlocked.Increment(ref _spanVersion);
             }
             finally
@@ -872,7 +907,7 @@ public sealed class GuestGpuMemory : IDisposable
                 try
                 {
                     _spans.Remove(address, size);
-                    Volatile.Write(ref _spanSnapshot, _spans.Snapshot());
+                    PublishSpans();
                     Interlocked.Increment(ref _spanVersion);
                     Interlocked.Increment(ref _unmapVersion);
                 }
@@ -955,7 +990,11 @@ public sealed class GuestGpuMemory : IDisposable
                 var unmaps = UnmapVersion;
                 _changingMappings = true;
                 try { change(); }
-                finally { _changingMappings = _takesSettledPages = false; }
+                finally
+                {
+                    _changingMappings = _takesSettledPages = false;
+                    PublishSpanArrays();
+                }
 
                 // An unmap publishes its spans before the host views go. A reader that took the version in between saw the old
                 // views; a second version tells it that the change has finished since.
@@ -1062,6 +1101,6 @@ public sealed class GuestGpuMemory : IDisposable
     {
         _pages.Dispose();
         _spansLock.Dispose();
-        Volatile.Write(ref _spanSnapshot, null);
+        _disposed = true;
     }
 }

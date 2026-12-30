@@ -343,6 +343,55 @@ public sealed class GuestGpuMemoryTests
     // An unmap publishes its spans before the host views go. A reader that took the version during the change must see a
     // newer version once the change has finished; a change that leaves the spans alone keeps the version.
     [Fact]
+    public void ReadersSeeEachStepOfAMappingChange()
+    {
+        const ulong Block = 0x4000;
+        const int Blocks = 64;
+        using var memory = new GuestGpuMemory(new RecordingAddressSpace());
+        var expected = new SpanSet();
+        var random = new System.Random(1230);
+        for (var round = 0; round < 40; round++)
+        {
+            memory.RunMappingChange(() =>
+            {
+                for (var step = 0; step < 8; step++) Step();
+            });
+            Compare();
+        }
+
+        void Step()
+        {
+            var first = random.Next(Blocks);
+            var (address, size) = (Block * (ulong)(1 + first), Block * (ulong)random.Next(1, Blocks - first + 1));
+            if (random.Next(2) == 0)
+            {
+                memory.Register(address, size, ReadWrite);
+                expected.Add(address, size);
+            }
+            else
+            {
+                memory.Unregister(address, size);
+                expected.Remove(address, size);
+            }
+
+            Compare();
+        }
+
+        void Compare()
+        {
+            for (var block = 0; block < Blocks; block++)
+            {
+                var address = Block * (ulong)(1 + block);
+                Assert.Equal(expected.Contains(address, Block), memory.Covers(address, Block));
+                Assert.Equal(expected.Overlaps(address, Block * 3), memory.OverlapsRegistered(address, Block * 3));
+                var holds = memory.TryGetSpan(address + 8, out var start, out var end);
+                Assert.Equal(expected.Contains(address + 8, 1), holds);
+                if (holds) Assert.True(start <= address && end >= address + Block && expected.Contains(start, end - start));
+            }
+        }
+    }
+
+    [Fact]
     public void AMappingChangePublishesANewVersionAfterItFinishes()
     {
         using var memory = new GuestGpuMemory(new RecordingAddressSpace());
