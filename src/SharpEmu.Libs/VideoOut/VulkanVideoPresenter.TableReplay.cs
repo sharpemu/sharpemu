@@ -29,7 +29,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (vertexTable) FindBuffers(vertexStage = RentStage(vertex, vertex.Program!));
                 if (pixelTable) FindBuffers(pixelStage = RentStage(pixel, pixel.Program!));
-                if (_preparationBoundUnreadableBuffer)
+                if (_preparationBoundUnreadable)
                 {
                     return false;
                 }

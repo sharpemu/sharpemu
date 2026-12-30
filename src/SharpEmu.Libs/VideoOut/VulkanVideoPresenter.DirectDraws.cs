@@ -562,7 +562,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (_preparation is not { StencilStorageImages: null } preparation || preparation.FeedbackSnapshots is { Count: > 0 } || preparation.OverflowBuffers.Count != 0 ||
-                _preparationBoundUnreadableBuffer || _depthClearRecordedSeparately || stages.Length != (state.Pixel is null ? 1 : 2))
+                _preparationBoundUnreadable || _depthClearRecordedSeparately || stages.Length != (state.Pixel is null ? 1 : 2))
             {
                 RefuseDirect(variant, "preparation", always: false);
                 return;

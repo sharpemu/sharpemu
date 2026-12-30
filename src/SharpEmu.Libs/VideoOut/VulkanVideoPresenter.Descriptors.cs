@@ -682,7 +682,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 memo.SharedSources = prepared.SharedSources = true;
                 if (memo.BindsUnreadable)
                 {
-                    NoteUnreadableBufferBinding();
+                    NoteUnreadableBinding();
                 }
             }
 
@@ -1449,13 +1449,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private static int _unresidentPrtBufferLines;
 
         // The open preparation bound a buffer with a nonzero address and footprint as a null buffer, because the guest could
-        // not read its start. A replay checks buffer owners, not mappings, so it would keep that null binding after the page
-        // is mapped: such a preparation is not kept for replay. A stage memo finds its buffers again when mappings change.
-        private bool _preparationBoundUnreadableBuffer;
+        // not read its start, or a texture as a null image, because its memory is not mapped. A replay checks owners, not
+        // mappings, so it would keep that null binding after the page is mapped: such a preparation is not kept for replay.
+        // A stage memo finds its buffers again when mappings change, and it keeps the texture's own image.
+        private bool _preparationBoundUnreadable;
 
-        private void NoteUnreadableBufferBinding()
+        private void NoteUnreadableBinding()
         {
-            _preparationBoundUnreadableBuffer = true;
+            _preparationBoundUnreadable = true;
             NoteUnmappedRead();
         }
 
@@ -1680,7 +1681,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (size == 0)
                     {
                         NoteUnmappedBufferStart(prepared, index, descriptor.Address);
-                        NoteUnreadableBufferBinding();
+                        NoteUnreadableBinding();
                     }
                 }
                 if (size == 0)
@@ -2156,7 +2157,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!(_worker && HoldsUse(address, size, resource)) && !_guestMemory.CanRead(address, 1))
             {
                 _ = IsUnresidentPrtPage(address);
-                NoteUnreadableBufferBinding();
+                NoteUnreadableBinding();
                 return NullStorageBuffer();
             }
 
@@ -2692,6 +2693,17 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var image = Image(binding.ImageIdentifier);
+                // As in the bindless heap (AcquireHeapImage), the T# of a texture the guest has unloaded is no image until its memory is
+                // mapped again: the GPU reads a T# only when a shader samples it.
+                if (!binding.IsStorage && _imageCache.AwaitsUnmappedTexels(image))
+                {
+                    NoteUnreadableBinding();
+                    ReportSkippedTexture(program, index, prepared.Stage.Resources.Images[index], "its memory is not mapped");
+                    images[index] = binding = ResolveImageBinding(resource, NullImageWords, program, index);
+                    view = binding.Request.View;
+                    image = Image(binding.ImageIdentifier);
+                }
+
                 if (binding.IsStorage && image.Description.HasStencil && ViewFormatRules.IsStencilViewFormat(view.Format))
                 {
                     image = AcquireStencilStorage(binding, image);

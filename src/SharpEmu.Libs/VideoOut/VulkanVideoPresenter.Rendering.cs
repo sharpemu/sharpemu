@@ -1014,7 +1014,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _preparationStreamCopied = false;
-            _preparationBoundUnreadableBuffer = false;
+            _preparationBoundUnreadable = false;
             if (_worker)
             {
                 _preparation = (_sparePreparation ??= new RenderPreparation(this)).Open(null);
