@@ -143,6 +143,11 @@ public static class DepthTargetResolver
             return null;
         }
 
+        if (target.Request.View.LayerCount > 1 && !context.ShaderInterface.SelectsTargetSlice)
+        {
+            target.Request.ReachedLayers = target.Request.View.BaseLayer + 1;
+        }
+
         return new DepthTargetState(target, ResolveState(context, target.HasStencil, fatal, shaderStencilExport));
     }
 

@@ -497,6 +497,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
         {
+            _imageCache.LeaveOutUnreachedLayers(ref request);
             var id = FindImage(ref request, exactFormat);
             var image = Image(id);
             var backing = image.Backing;
