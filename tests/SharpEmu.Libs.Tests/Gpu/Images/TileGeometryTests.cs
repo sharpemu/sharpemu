@@ -342,6 +342,15 @@ public sealed class TileGeometryTests
         Assert.Equal(new TilePaddedSize(64, 32), padded[1]);
     }
 
+    // 100 texels of three 32-bit channels are 1200 bytes, padded to 1280.
+    [Fact]
+    public void ThreeChannelTextureSize_PadsRowsTo256BytesAndIsOnlyLinear()
+    {
+        Assert.True(TileGeometry.TryGetTextureSize(GuestPixelFormat.Bits32_32_32Float, 100, 4, 1, GuestTileMode.Linear, out var total, null, null));
+        Assert.Equal(new TileSizeAndAlignment(4 * 1280, 256), total);
+        Assert.False(TileGeometry.TryGetTextureSize(GuestPixelFormat.Bits32_32_32Float, 100, 4, 1, GuestTileMode.Standard4KB, out _, null, null));
+    }
+
     [Fact]
     public void TiledTextureSize_Exposes32BitLevelSpans()
     {

@@ -429,6 +429,26 @@ public sealed unsafe partial class GuestImageCache
         return true;
     }
 
+    // Vulkan copies whole texels from an offset that is a multiple of one. The 256-byte rows of a 96-bit texture promise neither.
+    private TilerBufferSpan PackRows(TilerBufferSpan source, ColorTransferPlan plan)
+    {
+        var rows = new List<BufferCopy>();
+        var packed = 0UL;
+        foreach (ref var region in System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions))
+        {
+            ref readonly var mip = ref plan.Layout.Mips[region.ImageSubresource.MipLevel];
+            var rowBytes = (ulong)region.ImageExtent.Width * plan.Layout.Element.Bytes;
+            var first = source.Offset + region.BufferOffset;
+            (region.BufferOffset, region.BufferRowLength, region.BufferImageHeight) = (packed, 0, 0);
+            for (var row = 0u; row < region.ImageExtent.Height; row++, packed += rowBytes)
+            {
+                rows.Add(new BufferCopy(first + row * (mip.Size / mip.ImageHeight), packed, rowBytes));
+            }
+        }
+
+        return _tiler.Pack(source, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rows), packed);
+    }
+
     private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset,
         bool expandBlocks = false, byte[]? backingBytes = null)
     {
@@ -445,6 +465,11 @@ public sealed unsafe partial class GuestImageCache
         if (plan.SwapBgra16)
         {
             linear = _tiler.SwapBgra16(linear);
+        }
+
+        if (image.Description.BytesPerBlock == 12)
+        {
+            linear = PackRows(linear, plan);
         }
 
         DumpVolumeUpload(image, source, sourceOffset, linear, plan, backingBytes);
