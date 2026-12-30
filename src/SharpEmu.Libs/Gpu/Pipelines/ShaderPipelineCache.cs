@@ -2145,14 +2145,13 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
         if (colorCount == 0 && !withDepth)
         {
             samples = 1u << context.AntialiasingConfig.SampleCountLog2;
-            var flag = ImageDescription.VulkanSampleCount(samples);
+            var flag = PipelineStaticParameters.VulkanRasterizationSamples(samples);
             if (flag == 0 || (noAttachmentSampleCounts & flag) == 0)
             {
                 throw SubmissionScheduler.Fatal($"The device cannot rasterize without attachments at the draw's sample count: samples={samples}.");
             }
         }
-
-        if (samples == 0 || ImageDescription.VulkanSampleCount(samples) == 0)
+        else if (samples == 0 || ImageDescription.VulkanSampleCount(samples) == 0)
         {
             throw SubmissionScheduler.Fatal($"The draw's sample count is invalid: samples={samples}.");
         }

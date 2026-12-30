@@ -108,6 +108,9 @@ public sealed class PipelineStaticParameters : IEquatable<PipelineStaticParamete
     // The sample count sits in the low byte of its word; the color attachments' count, when mixed with a larger depth
     // count, sits in the next byte (0 otherwise). The third byte records the provoking vertex mode, the fourth over-rasterization. Older lists read first and off.
     public uint Samples { get => GetUInt(SamplesOffset) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFFu) | (value & 0xFF)); }
+    // Rasterization without attachments can support 16 coverage samples even when images cannot.
+    internal static SampleCountFlags VulkanRasterizationSamples(uint samples) =>
+        samples == 16 ? SampleCountFlags.Count16Bit : ImageDescription.VulkanSampleCount(samples);
     internal uint ColorSamples { get => (GetUInt(SamplesOffset) >> 8) & 0xFF; set => SetUInt(SamplesOffset, (GetUInt(SamplesOffset) & ~0xFF00u) | ((value & 0xFF) << 8)); }
     public bool SampleShadingEnable { get => GetBool(SampleShadingOffset); set => SetBool(SampleShadingOffset, value); }
     public bool AlphaToCoverageEnable { get => GetBool(AlphaToCoverageOffset); set => SetBool(AlphaToCoverageOffset, value); }
