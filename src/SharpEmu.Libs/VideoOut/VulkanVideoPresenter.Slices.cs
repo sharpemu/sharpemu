@@ -280,8 +280,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return _arenaCopies.AsSpan(offset, size);
         }
 
-        public ReadOnlySpan<byte> ArenaCopy(in SliceArenaRead read) =>
-            read.CopySize != 0 ? _arenaCopies.AsSpan(read.CopyOffset, read.CopySize) : read.Reservation.Destination;
+        public bool HoldsArenaCopy(in SliceArenaRead read, ReadOnlySpan<byte> bytes) =>
+            read.CopySize != 0 ? _arenaCopies.AsSpan(read.CopyOffset, read.CopySize).SequenceEqual(bytes) : read.Reservation.Holds(bytes);
 
         private void ReturnArenaCopies()
         {
@@ -1525,12 +1525,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 // A write may already have landed in guest backing, or a remap replaced it. Compare the bytes at the draw's
                 // stream position.
                 _arenaReadsCompared.Increment();
-                var bytes = requests.ArenaCopy(read);
-                var rented = bytes.Length > scratch.Length ? ArrayPool<byte>.Shared.Rent(bytes.Length) : null;
+                var rented = size > (ulong)scratch.Length ? ArrayPool<byte>.Shared.Rent((int)size) : null;
                 try
                 {
-                    var current = rented is null ? scratch[..bytes.Length] : rented.AsSpan(0, bytes.Length);
-                    if (!_commandThread!.ReadOverlayBefore(address, current, read.Sequence) || !current.SequenceEqual(bytes))
+                    var current = (rented ?? scratch)[..(int)size];
+                    if (!_commandThread!.ReadOverlayBefore(address, current, read.Sequence) || !requests.HoldsArenaCopy(read, current))
                     {
                         return false;
                     }
