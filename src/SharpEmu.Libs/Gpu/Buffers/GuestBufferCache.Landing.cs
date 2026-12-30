@@ -26,11 +26,59 @@ public sealed unsafe partial class GuestBufferCache
     private readonly PendingDownload?[] _landings = new PendingDownload?[VulkanAsyncReadback.SlotCount];
     private int _landingCount;
 
-    private void ReserveLanding(PendingDownload pending)
+    // A read-ahead with fewer bytes is copied where its end is noticed: a hand-over costs more.
+    internal const ulong HandedLandingBytes = 32 * 1024;
+    private readonly LandingWorker _landingWorker = new();
+
+    // The transfer of a read-ahead is through. Nobody waits for it, so the worker copies, and PumpFaultReadbacks publishes.
+    // Until then a fault on its pages joins it (FindSharedTransfer).
+    private bool TryHandOverLanding(PendingDownload pending, VulkanAsyncReadback readback)
+    {
+        var bytes = 0UL;
+        foreach (var copy in pending.Copies) bytes += copy.Size;
+        if (bytes < HandedLandingBytes) return false;
+        pending.SharedQueue = readback;
+        pending.HandedOver = true;
+        pending.FaultState = FaultReadbackState.Pending;
+        ReserveLanding(pending, asked: []);
+        _faultReadbacks.Add(pending);
+        if (!_landingWorker.TryPost(() => CopyHandedLanding(pending, readback))) CopyLanding(pending, readback);
+        return true;
+    }
+
+    private void CopyHandedLanding(PendingDownload pending, VulkanAsyncReadback readback)
+    {
+        try
+        {
+            CopyLanding(pending, readback);
+        }
+        catch (Exception)
+        {
+            // The device is lost: the render thread meets the same error, and the drain ends the landing.
+        }
+    }
+
+    // For a reader on the GPU queue, which cannot join: the read-ahead over the range ends now.
+    private void FinishHandedLandings(ulong address, ulong size)
+    {
+        for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
+        {
+            var pending = _faultReadbacks[index];
+            if (!pending.Eager || address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
+            CopyLanding(pending, pending.SharedQueue!);
+            CompleteFaultReadback(pending);
+        }
+    }
+
+    private bool OverlapsHandedLanding(ulong address, ulong size) =>
+        _faultReadbacks.Exists(pending => pending.Eager && address < pending.WindowEnd && pending.WindowBegin < address + size);
+
+    private void ReserveLanding(PendingDownload pending) => ReserveLanding(pending, [new(pending.GuestAddress, pending.Size)]);
+
+    private void ReserveLanding(PendingDownload pending, GuestSpan[] asked)
     {
         using var gate = _reportGate.EnterScope();
         var landing = pending.Landing = new Landing(pending.Copies.Count);
-        GuestSpan[] asked = [new(pending.GuestAddress, pending.Size)];
         for (var index = 0; index < pending.Copies.Count; index++)
         {
             var copy = pending.Copies[index];
@@ -68,7 +116,8 @@ public sealed unsafe partial class GuestBufferCache
     private void CopyLanding(PendingDownload pending, VulkanAsyncReadback readback)
     {
         var landing = pending.Landing!;
-        // Only guest threads take this lock. Joined faults can do the work for a descheduled reader.
+        // Guest threads and the landing worker take this lock. Joined faults can do the work for a descheduled reader. The render
+        // thread takes it only for a range it reads itself, where the copy is the rest of a download it needs.
         lock (landing)
         {
             if (landing.Copied || !readback.TryAcquireCopy(pending.Ticket)) return;

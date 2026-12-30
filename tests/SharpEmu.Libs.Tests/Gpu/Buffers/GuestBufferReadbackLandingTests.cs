@@ -410,6 +410,111 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         Assert.Equal(new uint[] { 1, 2, 3, 4 }, seen);
     });
 
+    // A read-ahead whose transfer is through and whose copy the landing worker has begun. The worker stands still until go is set.
+    private static ManualResetEventSlim HandOver(CacheHarness harness, WatchedBacking backing, ulong address, ConcurrentBag<int> writers, uint value)
+    {
+        GpuWrite(harness, address, Size, value - 1);
+        Assert.True(harness.Cache.DownloadToCpu(address, 4));
+        var (go, copying) = (new ManualResetEventSlim(), new ManualResetEventSlim());
+        backing.BeforeWrite = (_, _) =>
+        {
+            writers.Add(Environment.CurrentManagedThreadId);
+            copying.Set();
+            Assert.True(go.Wait(15_000));
+        };
+        GpuWrite(harness, address, Size, value);
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            harness.Cache.OnBatchSubmitted();
+        });
+        Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+        Assert.True(SpinWait.SpinUntil(() =>
+        {
+            harness.Worker.Run(harness.Cache.PumpEagerReadbacks);
+            return copying.IsSet;
+        }, 10_000));
+        return go;
+    }
+
+    private static bool PumpUntil(CacheHarness harness, Func<bool> done) => SpinWait.SpinUntil(() =>
+    {
+        harness.Worker.Run(harness.Cache.PumpEagerReadbacks);
+        return done();
+    }, 10_000);
+
+    [Fact]
+    public void AReadAheadIsCopiedByAThreadOfItsOwn() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        var writers = new ConcurrentBag<int>();
+        using var go = HandOver(harness, backing, address, writers, 2);
+        // The render thread goes on, and the pages stay closed.
+        harness.Worker.Run(harness.Cache.PumpEagerReadbacks);
+        Assert.True(harness.Cache.HasGpuDirtyPages(address, Size));
+        go.Set();
+        Assert.True(PumpUntil(harness, () => !harness.Cache.HasGpuDirtyPages(address, Size)));
+        for (var word = address; word < address + Size; word += 0x1000) Assert.Equal(2u, Word(harness, word));
+        Assert.DoesNotContain(harness.Worker.Run(() => Environment.CurrentManagedThreadId), writers);
+        Assert.DoesNotContain(Environment.CurrentManagedThreadId, writers);
+    });
+
+    [Fact]
+    public void AFaultJoinsTheReadAheadBeingCopied() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        using var go = HandOver(harness, backing, address, [], 2);
+        var store = OnThread(() =>
+        {
+            Assert.True(harness.Store.MarkCpuStore(address + 0x2000, 4));
+            harness.Write(address + 0x2000, BitConverter.GetBytes(7u));
+            return true;
+        });
+        Assert.False(store.Wait(50));
+        backing.BeforeWrite = null;
+        go.Set();
+        Assert.True(Ends(store) && store.Result);
+        harness.Worker.Run(harness.Cache.PumpEagerReadbacks);
+        Assert.Equal(7u, Word(harness, address + 0x2000));
+        Assert.Equal(2u, Word(harness, address + 0x2004));
+    });
+
+    [Fact]
+    public void AGpuWriteDuringTheCopyOfAReadAheadIsTheNewerOne() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        using var go = HandOver(harness, backing, address, [], 2);
+        // Does not wait for the worker.
+        GpuWrite(harness, address, Size, 3);
+        backing.BeforeWrite = null;
+        go.Set();
+        Assert.True(harness.Cache.DownloadToCpu(address + 0x3000, 4));
+        Assert.Equal(3u, Word(harness, address + 0x3000));
+    });
+
+    [Fact]
+    public void AReadOnTheGpuQueueEndsTheReadAheadOverItsRange() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        using var go = HandOver(harness, backing, address, [], 2);
+        backing.BeforeWrite = null;
+        go.Set();
+        Assert.True(harness.Worker.Run(() => harness.Cache.TrySynchronizeCpuRead(address + 0x4000, 4)));
+        Assert.Equal(2u, Word(harness, address + 0x4000));
+        Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+    });
+
+    [Fact]
+    public void ShutdownEndsBehindTheCopyOfAReadAhead() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        using var go = HandOver(harness, backing, address, [], 2);
+        var shutdown = OnThread(() =>
+        {
+            harness.Shutdown();
+            return true;
+        });
+        Assert.False(shutdown.Wait(50));
+        go.Set();
+        Assert.True(Ends(shutdown));
+        harness.Cache.AsyncReadback = null;
+    });
+
     // Threads read and write one window while the render thread writes it on the GPU, pumps read-aheads and stores into it.
     [Fact]
     public void ReadersWritersAndGpuWritesOfOneWindowKeepEveryByte() => Run(_vulkan, eager: true, (harness, _, address) =>

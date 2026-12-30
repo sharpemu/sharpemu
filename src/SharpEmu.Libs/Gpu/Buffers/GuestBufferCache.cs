@@ -3384,6 +3384,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         StopCopyWorkers();
         _scheduler.Submitting -= FinishSweepCopy;
         WithdrawLandings(0, ulong.MaxValue);
+        _landingWorker.Dispose();
         _disposed = true;
         _tracker.ApplyPendingGpuProtections();
         _registry.Dispose();
@@ -3817,6 +3818,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (readback.IsComplete(pending.Ticket))
             {
                 _eagerDownloads.RemoveAt(index);
+                if (TryHandOverLanding(pending, readback)) continue;
                 _ = CompleteReadMemoryOnGpu(pending, consumed: false);
                 landed = true;
             }
@@ -3906,7 +3908,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return EagerStart.Nothing;
         }
 
-        if (OverlapsEagerReadback(hot.Address, hot.Size))
+        if (OverlapsEagerReadback(hot.Address, hot.Size) || OverlapsHandedLanding(hot.Address, hot.Size))
         {
             return EagerStart.Deferred;
         }
@@ -4074,6 +4076,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public VulkanAsyncReadback? SharedQueue;
         public volatile FaultReadbackState FaultState;
         public Landing? Landing;
+        public bool HandedOver; // A read-ahead that lands without a reader.
         public required VulkanAsyncReadback.Ticket Ticket { get; init; }
         public required List<DownloadPiece> Copies { get; init; }
         public required ulong[] WriteTicks { get; init; }
@@ -4104,6 +4107,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         LandReports();
+        FinishHandedLandings(guestAddress, size);
         if (ReleaseUnstored(guestAddress & ~(ReadbackWindowBytes - 1))) NoteHotReadback(guestAddress, size);
         var buffer = _registry.GetBuffer(FindBuffer(guestAddress, size));
         var copies = CollectReadbackWindow(buffer, guestAddress, size, out var windowBegin, out var windowEnd);

@@ -104,7 +104,10 @@ public sealed partial class GuestBufferCache
         for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
         {
             var pending = _faultReadbacks[index];
-            if (pending.Landing!.Copied) CompleteFaultReadback(pending);
+            if (!pending.Landing!.Copied) continue;
+            CompleteFaultReadback(pending);
+            // Its window may have a newer writer by now.
+            if (pending.Eager) _nextEagerTick = 0;
         }
     }
 
@@ -113,7 +116,7 @@ public sealed partial class GuestBufferCache
         var state = pending.FaultState;
         if (state != FaultReadbackState.Pending) return state == FaultReadbackState.Landed;
         _faultReadbacks.Remove(pending);
-        var landed = CompleteReadMemoryOnGpu(pending, consumed: true);
+        var landed = CompleteReadMemoryOnGpu(pending, consumed: !pending.HandedOver);
         pending.FaultState = landed ? FaultReadbackState.Landed : FaultReadbackState.Retry;
         return landed;
     }
