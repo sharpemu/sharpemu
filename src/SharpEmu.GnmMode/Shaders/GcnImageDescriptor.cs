@@ -587,9 +587,6 @@ public static class GcnImageDescriptor
         var address = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
         var layers = type == 13 ? (words[4] & 0x1FFF) + 1 : 0;
         var view = new ColorView(address, pitch, 14, width, height, format, ArrayLayers: layers);
-        if (!allowPreparation)
-            throw new SerialResolveRequiredException("gcn storage image layout");
-
         // Without CB_COLOR_SLICE only the visible rows are guaranteed to fit.
         var hostTile = GuestTileMode.RenderTarget;
         if (!TileGeometry.TryGetRenderTargetSize(width, height, TileGeometry.RenderTargetPitch(width, element.Bytes),
@@ -599,6 +596,9 @@ public static class GcnImageDescriptor
             if (linearPitch == 0 || linearPitch > pitch) return false;
             hostTile = GuestTileMode.Linear;
         }
+        if (!allowPreparation)
+            throw new SerialResolveRequiredException("gcn storage image layout");
+
         var target = new ColorTargetWords
         {
             BaseAddress = address,
