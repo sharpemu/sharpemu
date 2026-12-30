@@ -1136,7 +1136,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
             {
                 _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
-                _device.FreeMemory(Backing.Memory);
+                _device.FreeMemory(Backing.Memory, Backing.AllocationSize);
             }
 
             Backing.Handle = default;

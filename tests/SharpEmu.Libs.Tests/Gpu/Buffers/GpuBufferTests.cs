@@ -79,6 +79,34 @@ public sealed class GpuBufferTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void NearTheBudgetOnlyALittleMemoryIsFreedLate()
+    {
+        if (_vulkan is null) return;
+        var info = _vulkan.DeviceInfo;
+        var request = new MemoryAllocateInfo { SType = StructureType.MemoryAllocateInfo, AllocationSize = 0x10000 };
+        info.FinishReleases();
+        var memories = new DeviceMemory[3];
+        for (var index = 0; index < memories.Length; index++) Assert.Equal(Result.Success, info.AllocateMemory(request, out memories[index]));
+        info.ReleaseMemoryAtOnce = true;
+        try
+        {
+            info.FreeMemory(memories[0], 1UL << 30);
+            Assert.False(info.FinishReleases());
+            var releases = typeof(GpuDeviceInfo).GetField("_releases", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(info)!;
+            lock (releases)
+            {
+                info.FreeMemory(memories[1], 200UL << 20);
+                info.FreeMemory(memories[2], 200UL << 20);
+                Assert.Equal(1, ((System.Collections.ICollection)releases).Count);
+            }
+        }
+        finally { info.ReleaseMemoryAtOnce = false; }
+
+        info.FinishReleases();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void AllocationRetriesWhenTheReleaseFinishesDuringTheFailedCall()
     {
         if (_vulkan is null) return;
