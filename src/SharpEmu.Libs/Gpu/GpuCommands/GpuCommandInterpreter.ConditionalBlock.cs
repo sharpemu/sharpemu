@@ -22,7 +22,8 @@ public sealed partial class GpuCommandInterpreter
     private uint SettleConditionalBlock(ulong address, uint dwords, uint settled, out bool waits)
     {
         waits = false;
-        if (dwords is 0 or > MaxSettledBlockDwords)
+        // A soft wait (EndOfPipeLandings) can delay a wait that is met.
+        if (dwords is 0 or > MaxSettledBlockDwords || Landings is not null)
         {
             return settled;
         }
@@ -75,8 +76,7 @@ public sealed partial class GpuCommandInterpreter
         IsInertNop(PacketHeader.CustomCode(header), length, body) &&
         (PacketHeader.CustomCode(header) != PacketCustomCode.Zero || (body[0] & 0xFFFF_0000u) != MarkerMagic);
 
-    // Whether the label meets the wait now, seen without waiting for the GPU. A soft wait (EndOfPipeLandings) would only let other queues run first,
-    // and the predicate it spares costs more. It then orders this queue as WaitOnMemory does, which
+    // Whether the label meets the wait now, seen without waiting for the GPU. It then orders this queue as WaitOnMemory does, which
     // changes no result when the block turns out to be skipped. Whether the list follows whoever wrote the label (NoteMetWait) stays
     // open: the guest may have skipped the wait.
     private bool PassesWait(in LabelWait wait)

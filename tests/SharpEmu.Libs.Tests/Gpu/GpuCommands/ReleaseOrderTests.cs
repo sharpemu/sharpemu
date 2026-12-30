@@ -121,12 +121,10 @@ public sealed class ReleaseOrderTests
         return readback;
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void OlderComputeSubmissionMeetsAConditionalWaitBeforeItsPredicateArrives(bool softWaits)
+    [Fact]
+    public void OlderComputeSubmissionMeetsAConditionalWaitBeforeItsPredicateArrives()
     {
-        var (host, queue) = NewQueue(softWaits);
+        var (host, queue) = NewQueue();
         RunOnFirstCompute(host, queue);
         Enqueue(host, queue, FirstCompute, Compute, 1, Release32(Label, 1));
         EnqueueConditionalWait(host, queue, Label);
@@ -141,13 +139,11 @@ public sealed class ReleaseOrderTests
         Assert.Equal(SliceResult.NoWork, queue.ProcessOne());
     }
 
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void YoungerComputeSubmissionDoesNotOvertakeAPauseForAPredicate(bool softWaits)
+    [Fact]
+    public void YoungerComputeSubmissionDoesNotOvertakeAPauseForAPredicate()
     {
         // The GPU would have run on past the block, whose predicate is zero.
-        var (host, queue) = NewQueue(softWaits);
+        var (host, queue) = NewQueue();
         RunOnFirstCompute(host, queue);
         var readback = EnqueueConditionalWait(host, queue, Label);
         Enqueue(host, queue, FirstCompute + 1, Compute + 0x100, 3, Instances(7));

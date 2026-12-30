@@ -273,14 +273,11 @@ public sealed class GpuCommandInterpreterWaitTests
     }
 
     [Theory]
-    [InlineData(0u, false)]
-    [InlineData(1u, false)]
-    [InlineData(0u, true)]
-    [InlineData(1u, true)]
-    public void ConditionalExecute_ABlockOfWaitsMemoryMeetsNeedsNoPredicate(uint predicate, bool softWaits)
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void ConditionalExecute_ABlockOfWaitsMemoryMeetsNeedsNoPredicate(uint predicate)
     {
         var runner = RunnerWithGpuWrittenPredicate(predicate);
-        runner.Interpreter.Landings = softWaits ? new EndOfPipeLandings() : null;
         runner.Host.WriteDword(Label, 1);
         runner.Host.WriteDword(Label + 8, 0x541);
 
