@@ -2239,6 +2239,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SparseQueue = sparseTable ? _queue : default,
             };
             _deviceInfo.ConfigureResidency(usePriority);
+            _deviceInfo.Residency?.Start();
             if (_readbackQueueFamilyIndex is { } readbackQueueFamily)
             {
                 _vk.GetDeviceQueue(_device, readbackQueueFamily, 0, out _readbackQueue);
