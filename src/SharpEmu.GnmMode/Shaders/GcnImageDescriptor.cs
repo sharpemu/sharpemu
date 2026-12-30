@@ -202,9 +202,22 @@ public static class GcnImageDescriptor
         NoteColorLookup(destination);
         var registered = ColorTargets.TryGetValue(destination, out var known);
         var replace = false;
-        if (registered)
+        var multisampleAlias = registered && known.Words.SamplesLog2 != 0;
+        if (multisampleAlias)
         {
-            if (known.GcnTile != sourceLayout.GcnTile || known.Words.SamplesLog2 != 0)
+            // A single-sample copy can share the base of an MSAA attachment.
+            // Keep the attachment and its remaining samples intact in the layout
+            // table, and expose the copied range only through an exact 2D view.
+            if (known.HostAddress != destination || known.GcnTile != sourceLayout.GcnTile ||
+                known.Words.Dimension != 1 || known.Words.SliceStart != 0 || known.Words.SliceMax != 0 ||
+                known.Words.MaxMip != 0 || known.Words.MipLevel != 0 || known.Words.DccEnabled ||
+                known.Pitch != sourceLayout.Pitch || known.Words.Width != sourceLayout.Words.Width ||
+                known.HostHeight != sourceLayout.HostHeight || to.Words.GuestLayoutKey == 0)
+                return false;
+        }
+        else if (registered)
+        {
+            if (known.GcnTile != sourceLayout.GcnTile)
                 return false;
             if (known.Pitch == sourceLayout.Pitch && known.Height == sourceLayout.Height &&
                 known.HostHeight == sourceLayout.HostHeight && known.Words.Info == sourceLayout.Words.Info)
@@ -228,7 +241,17 @@ public static class GcnImageDescriptor
             return false;
         sourceRequest = resolved.Request;
         destinationRequest = target.Request;
-        if (!registered || replace)
+        if (multisampleAlias)
+        {
+            var view = new ColorView(destination, to.Pitch, to.GcnTile, to.Words.Width + 1,
+                to.HostHeight, target.Request.Description.GuestFormat);
+            if (!ColorTargetViews.TryAdd(view, to))
+                return ColorTargetViews.TryGetValue(view, out var existing) && existing.HostAddress == destination &&
+                    existing.HostTile == to.HostTile && existing.Words.GuestLayoutKey == to.Words.GuestLayoutKey;
+            if (to.HostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(destination);
+            InvalidateNormalizations(NormalizationInvalidation.ColorCopy);
+        }
+        else if (!registered || replace)
         {
             if (!(replace ? ColorTargets.TryUpdate(destination, to, known) : ColorTargets.TryAdd(destination, to)))
                 return false;

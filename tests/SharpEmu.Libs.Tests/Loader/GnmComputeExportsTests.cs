@@ -1358,6 +1358,49 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(attachment.MipLayout[0], texture.MipLayout[0]);
     }
 
+    [Fact]
+    public void FullColorCopyCanReuseAMultisampleAttachmentForASingleSampleView()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong source = 0x1_1000_0000;
+            const ulong destination = 0x1_1400_0000;
+            const ulong size = 1920 * 832 * 8;
+            uint[] words = [(uint)(source >> 8), 0x1CC00000, 1919 | (799 << 14), 0x94E00FAC, 1919 << 13,
+                GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
+            var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
+            var attachment = new ColorTargetWords
+            {
+                BaseAddress = destination, Info = 0x2E024, Attrib = 14 | (2 << 12) | (2 << 15),
+                Attrib2 = 799 | (1919 << 14), Attrib3 = (1u << 24) | ((uint)GuestTileMode.RenderTarget << 14),
+            };
+            GcnImageDescriptor.ObserveColorTarget(destination, attachment, 1920, 832, 14);
+            uint[] msaa = [(uint)(destination >> 8), 9 << 20, words[2], 0xE4E20FAC, words[4], 0, 0, 0];
+            var original = GcnImageDescriptor.Normalize(msaa, ShaderStage.Compute, 1, "test");
+            Assert.Equal(destination, new TextureDescriptorWords(original).BaseAddress);
+            words[0] = (uint)(destination >> 8);
+            words[5] = 0;
+            Assert.False(GcnImageDescriptor.TryResolveColorCopy(source, destination, size - 4, out _, out _));
+            Assert.Equal(new uint[8], GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 2, "test"));
+            var before = GcnImageDescriptor.NormalizationVersion;
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, destination, size, out var from, out var to));
+            Assert.True(GcnImageDescriptor.NormalizationVersion > before);
+            Assert.Equal(1u, to.Description.Samples);
+            Assert.Equal(from.Description.PixelFormat, to.Description.PixelFormat);
+            stored[0] = words[0];
+            Assert.Equal(stored, GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 2, "test"));
+            Assert.Equal(original, GcnImageDescriptor.Normalize(msaa, ShaderStage.Compute, 1, "test"));
+            var version = GcnImageDescriptor.NormalizationVersion;
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, destination, size, out _, out _));
+            Assert.Equal(version, GcnImageDescriptor.NormalizationVersion);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Theory]
     [InlineData(0u)]
     [InlineData(0x60730u)]
