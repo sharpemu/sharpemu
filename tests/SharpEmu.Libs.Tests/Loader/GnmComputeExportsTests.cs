@@ -1358,6 +1358,42 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(attachment.MipLayout[0], texture.MipLayout[0]);
     }
 
+    [Fact]
+    public void PaddedCopiesOfComputeOutputPreserveTheVisibleSurfaceAcrossCopies()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong source = 0x1_1000_0000;
+            const ulong first = 0x1_1200_0000;
+            const ulong second = 0x1_1400_0000;
+            const ulong size = 1920 * 832 * 8;
+            uint[] words = [(uint)(source >> 8), 0x1CC00000, 1919 | (799 << 14), 0x94E00FAC, 1919 << 13,
+                GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
+            var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
+            Assert.False(GcnImageDescriptor.TryResolveColorCopy(source, first, size - 4, out _, out _));
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, first, size, out var from, out var middle));
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(first, second, size, out var next, out var to));
+            Assert.Equal(middle.Description.Data, next.Description.Data);
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+            var original = GcnImageDescriptor.ResolveTexture(stored, shape with { Storage = true }, 1, 0).Request.Description;
+            Assert.Equal(original.Data, from.Description.Data);
+            Assert.Equal(original.TileMode, from.Description.TileMode);
+            words[0] = (uint)(second >> 8);
+            words[5] = 0;
+            var sampled = GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 2, "test");
+            var texture = GcnImageDescriptor.ResolveTexture(sampled, shape, 2, 0).Request.Description;
+            Assert.Equal(second, texture.Data.Address);
+            Assert.Equal(to.Description.Data, texture.Data);
+            Assert.Equal(800u, texture.Extent.Height);
+            Assert.Equal(to.Description.GuestLayoutKey, texture.GuestLayoutKey);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Theory]
     [InlineData(1u, 1u)]
     [InlineData(120u, 50u)]

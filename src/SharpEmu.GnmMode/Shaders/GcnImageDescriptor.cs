@@ -28,7 +28,7 @@ public static class GcnImageDescriptor
     private static int _traceCount;
     private static int _warningCount;
     private readonly record struct ColorLayout(uint Pitch, uint Height, uint GcnTile, GuestTileMode HostTile,
-        ulong HostAddress, uint HostHeight, ColorTargetWords Words);
+        ulong HostAddress, uint HostHeight, ColorTargetWords Words, bool Storage = false);
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
     private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format,
         uint FragmentsLog2 = 0);
@@ -178,7 +178,7 @@ public static class GcnImageDescriptor
             sourceLayout.Words.Dimension != 1 || sourceLayout.Words.MaxMip != 0 || sourceLayout.Words.SliceStart != 0 ||
             sourceLayout.Words.SliceMax != 0 || sourceLayout.Words.SamplesLog2 != 0 ||
             ImageRequestBuilders.ColorTarget(sourceLayout.Words, 15, 0, false) is not { } resolved ||
-            size != (ulong)sourceLayout.Pitch * sourceLayout.Height * resolved.Request.Description.BytesPerBlock)
+            !CoversColorSurface(sourceLayout, resolved.Request.Description.BytesPerBlock, size))
             return false;
 
         var to = sourceLayout with { HostAddress = destination, Words = sourceLayout.Words with { BaseAddress = destination } };
@@ -186,6 +186,7 @@ public static class GcnImageDescriptor
         if (ColorTargets.TryGetValue(destination, out var known))
         {
             if (known.Pitch != sourceLayout.Pitch || known.Height != sourceLayout.Height || known.GcnTile != sourceLayout.GcnTile ||
+                known.Words.FragmentsLog2 != 0 ||
                 known.HostHeight != sourceLayout.HostHeight || known.Words.Info != sourceLayout.Words.Info)
                 return false;
             to = known;
@@ -197,9 +198,20 @@ public static class GcnImageDescriptor
         if (ColorTargets.TryAdd(destination, to))
         {
             RememberColorView(destination, in to);
+            if (to.Storage && to.HostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(destination);
             InvalidateNormalizations(NormalizationInvalidation.ColorCopy);
         }
         return true;
+    }
+
+    private static bool CoversColorSurface(in ColorLayout layout, uint bytes, ulong size)
+    {
+        if (size == (ulong)layout.Pitch * layout.Height * bytes) return true;
+        // Storage T# has no CB_COLOR_SLICE. A full tiled copy can include the
+        // trailing rows even when the host image stores only visible texels.
+        return layout.Storage && layout.Pitch == TileGeometry.RenderTargetPitch(layout.Words.Width + 1, bytes) &&
+            TileGeometry.TryGetRenderTargetSize(layout.Words.Width + 1, layout.Height, layout.Pitch, bytes, out var tiled) &&
+            tiled.Size == size;
     }
 
     internal static bool TryResolveDepthCopy(ulong source, ulong destination, ulong size, Func<ulong, ulong?>? allocate,
@@ -514,11 +526,18 @@ public static class GcnImageDescriptor
         var target = new ColorTargetWords
         {
             BaseAddress = address,
+            Info = (data << 2) | (number << 8),
             Attrib2 = (height - 1) | ((width - 1) << 14),
+            Attrib3 = (1u << 24) | ((uint)hostTile << 14),
             GuestLayoutKey = ColorLayoutKey(pitch, 14, false),
         };
-        if (ColorTargetViews.TryAdd(view, new ColorLayout(pitch, height, 14, hostTile, address, height, target)))
+        var layout = new ColorLayout(pitch, height, 14, hostTile, address, height, target, Storage: true);
+        if (ColorTargetViews.TryAdd(view, layout))
         {
+            // Expose only formats with an equivalent CB encoding to full-surface copies.
+            var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(target.Layout, target.NumberType);
+            if (number <= 7 && encoding.IsValid && encoding.Format == format)
+                ColorTargets.TryAdd(address, layout);
             if (hostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(address);
             InvalidateNormalizations(NormalizationInvalidation.Color);
         }
@@ -552,7 +571,7 @@ public static class GcnImageDescriptor
                 GuestPixelFormats.ResolveRenderTargetEncoding(target.Words.Layout, target.Words.NumberType).Format == format;
         }
         var matchesLatest = ColorTargets.TryGetValue(addressBase, out target) &&
-            target.Words.FragmentsLog2 == 0 && tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
+            !target.Storage && target.Words.FragmentsLog2 == 0 && tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
         if (matchesLatest && width == target.Words.Width + 1 && height == target.HostHeight)
             return true;
 
