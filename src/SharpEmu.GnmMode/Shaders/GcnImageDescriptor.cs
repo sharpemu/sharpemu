@@ -20,6 +20,7 @@ public static class GcnImageDescriptor
     private const int MaxTraces = 192;
     private const uint TranslatedColorLayoutMarker = 1u << 31;
     internal const uint NativeStorageMarker = 1u << 31;
+    internal const uint NativeStoreMarker = 1u << 30;
     internal const uint VolumeImageType = 10;
     private static readonly uint[] UnifiedFormats = BuildFormats();
     private static readonly ConcurrentDictionary<ulong, byte> TracedLayouts = new();
@@ -319,8 +320,10 @@ public static class GcnImageDescriptor
         if ((words[5] & NativeStorageMarker) != 0)
         {
             var unmarked = words.ToArray();
-            unmarked[5] &= ~NativeStorageMarker;
-            return IsColorTarget(unmarked, out _) || IsDepthTarget(unmarked)
+            unmarked[5] &= ~(NativeStorageMarker | NativeStoreMarker);
+            var store = (words[5] & NativeStoreMarker) != 0;
+            return IsColorTarget(unmarked, out _) || IsDepthTarget(unmarked) ||
+                (store && TryRegisterStorageView(unmarked, allowPreparation))
                 ? NormalizeCore(unmarked, stage, shaderHash, source, detiler, deferPreparation, allowPreparation) : new uint[8];
         }
 
@@ -464,6 +467,52 @@ public static class GcnImageDescriptor
                 microTiled ? $"converted-tile{tile}-detiled:srcPitch={pitch},layers={lastArray + 1},levels={lastLevel + 1}" :
                 linearRepack ? $"converted-linear-pitched:pitch={pitch}" : "converted-linear",
             normalized);
+    }
+
+    // A compute pass can produce a tiled surface without ever binding it as a color attachment.
+    // Only a store establishes a GPU view. Reads must match the full view, including format and pitch.
+    private static bool TryRegisterStorageView(ReadOnlySpan<uint> words, bool allowPreparation)
+    {
+        if (words[3] >> 28 != 9 || ((words[3] >> 20) & 31) != 14 || (words[3] & 0x0A0FF000) != 0 ||
+            (words[4] & 0x1FFF) != 0 || words[5] != 0 || (words[6] & (1u << 21)) != 0)
+            return false;
+
+        var width = (words[2] & 0x3FFF) + 1;
+        var height = ((words[2] >> 14) & 0x3FFF) + 1;
+        var pitch = ((words[4] >> 13) & 0x3FFF) + 1;
+        var data = (words[1] >> 20) & 63;
+        var number = (words[1] >> 26) & 15;
+        var format = (GuestPixelFormat)UnifiedFormats[(data << 4) | number];
+        if (width > pitch || data is < 1 or > 14 or 13 || (uint)format == uint.MaxValue ||
+            !TileGeometry.TryGetElementLayout(format, out var element) || element.TexelWidth != 1 || element.TexelHeight != 1)
+            return false;
+
+        var address = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
+        var view = new ColorView(address, pitch, 14, width, height, format);
+        if (!allowPreparation)
+            throw new SerialResolveRequiredException("gcn storage image layout");
+
+        // Without CB_COLOR_SLICE only the visible rows are guaranteed to fit.
+        var hostTile = GuestTileMode.RenderTarget;
+        if (!TileGeometry.TryGetRenderTargetSize(width, height, TileGeometry.RenderTargetPitch(width, element.Bytes),
+                element.Bytes, out var tiled) || tiled.Size > (ulong)pitch * height * element.Bytes)
+        {
+            var linearPitch = TileGeometry.TexturePitch(format, width, GuestTileMode.Linear);
+            if (linearPitch == 0 || linearPitch > pitch) return false;
+            hostTile = GuestTileMode.Linear;
+        }
+        var target = new ColorTargetWords
+        {
+            BaseAddress = address,
+            Attrib2 = (height - 1) | ((width - 1) << 14),
+            GuestLayoutKey = ColorLayoutKey(pitch, 14, false),
+        };
+        if (ColorTargetViews.TryAdd(view, new ColorLayout(pitch, height, 14, hostTile, address, height, target)))
+        {
+            if (hostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(address);
+            InvalidateNormalizations(NormalizationInvalidation.Color);
+        }
+        return true;
     }
 
     private static bool IsColorTarget(ReadOnlySpan<uint> words, out ColorLayout target)

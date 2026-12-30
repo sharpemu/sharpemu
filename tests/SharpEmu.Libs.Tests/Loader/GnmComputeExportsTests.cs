@@ -1320,6 +1320,43 @@ public sealed class GnmComputeExportsTests
     }
 
     [Theory]
+    [InlineData(1u, 1u)]
+    [InlineData(120u, 50u)]
+    [InlineData(128u, 128u)]
+    public void ComputeStoreEstablishesOnlyItsExactTiledView(uint width, uint height)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            var context = Context();
+            Write(context, Base + 0x800, 0xF0200100, 0x00020400, 0xBF810000);
+            Assert.True(GcnShaderDecoder.TryDecode(context.Memory, Base + 0x800, 12, out var raw, out var error), error);
+            Assert.True(GcnStorageImageLowering.TryLower(raw, out var program, out error), error);
+            var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0xD533, 0, 16,
+                normalizeBufferDescriptor: GcnBufferDescriptor.Normalize,
+                normalizeImageDescriptor: GcnImageDescriptor.Normalize);
+            uint[] image = [0x01100000, 0x1C400000, (width - 1) | ((height - 1) << 14), 0x94E00204, 127 << 13, 0, 0, 0];
+            uint[] Sample() => GcnImageDescriptor.Normalize(image, ShaderStage.Pixel, 1, "test");
+            Assert.Equal(new uint[8], Sample());
+            var version = GcnImageDescriptor.NormalizationVersion;
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            var inputs = new ResourceRuntimeInputs { UserData = [0, 0, 0, 0, 0, 0, 0, 0, .. image] };
+            Assert.True(ResourceMaterializer.Materialize(plan, inputs, ref snapshot, ref specialization, out var failure), failure.ToString());
+            var stored = Assert.Single(snapshot.Images);
+            Assert.Equal(0x1_1000_0000UL, new TextureDescriptorWords(stored).BaseAddress);
+            Assert.True(GcnImageDescriptor.NormalizationVersion > version);
+            Assert.Equal(stored, Sample());
+            image[4] = 255 << 13;
+            Assert.Equal(new uint[8], Sample());
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Theory]
     [InlineData(10u, false)]
     [InlineData(10u, true)]
     [InlineData(14u, false)]

@@ -595,7 +595,8 @@ public static class GcnStorageImageLowering
                     add(Op(Gen5ShaderEncoding.Vop1, "VMovB32", [V(10 + channel)], [Gen5Operand.Vector(image.Data + component++)]));
         for (var word = 0u; word < DescriptorScalars; word++)
             Move(word, T(word));
-        S2("SOrB32", 5, S(5), C(GcnImageDescriptor.NativeStorageMarker));
+        var marker = GcnImageDescriptor.NativeStorageMarker | (load ? 0 : GcnImageDescriptor.NativeStoreMarker);
+        S2("SOrB32", 5, S(5), C(marker));
         CompareNativeTile();
         add(Op(Gen5ShaderEncoding.Sop2, "SCselectB64", [S(26), C(0)], [Gen5Operand.Scalar(106)]));
         add(Op(Gen5ShaderEncoding.Sop1, "SMovB64", [Gen5Operand.Scalar(106)], [Gen5Operand.Scalar(126)]));
