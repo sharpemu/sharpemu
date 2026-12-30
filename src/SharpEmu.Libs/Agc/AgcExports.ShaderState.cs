@@ -133,8 +133,7 @@ public static partial class AgcExports
         {
             TraceAgcShader($"agc.fused_shader_retired code=0x{codeAddress:X16} replacement_header=0x{headerAddress:X16}");
         }
-        _shaderHeadersByCode[codeAddress] = snapshot;
-        Gpu.Pipelines.ShaderHeaderRegistry.NoteRegistration();
+        Gpu.Pipelines.ShaderHeaderRegistry.WriteHeader(_shaderHeadersByCode, codeAddress, snapshot);
 
         TryRegisterEmbeddedFusedProgram(ctx, codeAddress, headerAddress);
 

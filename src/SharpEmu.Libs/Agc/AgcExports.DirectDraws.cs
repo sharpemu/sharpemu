@@ -123,7 +123,7 @@ public static partial class AgcExports
             }
 
             private readonly CommandStreamTranslation _owner;
-            private readonly Dictionary<DirectKey, DirectState> _states = new();
+            private readonly AgingMap<DirectKey, DirectState> _states = new(MaximumStates);
             private readonly ConcurrentQueue<DirectBatch> _spare = new();
             private readonly ConcurrentQueue<DirectBatch> _spareSmall = new();
             private readonly DirectPrograms? _programs;
@@ -142,6 +142,7 @@ public static partial class AgcExports
             private uint? _depthSize;
             private bool _hasContext;
             private DirectState? _last;
+            private DirectKey _lastKey;
             private ulong _lastClass;
             private ulong _lastUserData;
 
@@ -177,8 +178,6 @@ public static partial class AgcExports
                 var registrations = ShaderHeaderRegistry.Registrations;
                 if (registrations != _registrations)
                 {
-                    _states.Clear();
-                    DirectDraws.Forget();
                     _registrations = registrations;
                     _stamps[(int)RegisterStamp.ShaderPrograms] = 0;
                 }
@@ -199,7 +198,7 @@ public static partial class AgcExports
                 if (banks.Stamp(RegisterStamp.ShaderPrograms) != _stamps[(int)RegisterStamp.ShaderPrograms])
                 {
                     _stamps[(int)RegisterStamp.ShaderPrograms] = banks.Stamp(RegisterStamp.ShaderPrograms);
-                    _programKey = DirectDigest.OfPrograms(banks.Shader, registrations);
+                    _programKey = DirectDigest.OfPrograms(banks.Shader, ShaderHeaderRegistry.VersionOf(banks.Shader));
                     changed = true;
                 }
 
@@ -229,20 +228,29 @@ public static partial class AgcExports
                 digest.Add(drawClass, userData);
                 if (_programs is not null) digest.Add(_programs.VertexHash, _programs.PixelHash);
                 var key = digest.Key;
-                if (_states.Count >= MaximumStates) _states.Clear();
-                ref var state = ref CollectionsMarshal.GetValueRefOrAddDefault(_states, key, out var known);
-                if (!known)
+                if (!_states.TryGet(key, out var state))
                 {
                     state = new DirectState(key, (drawClass & (1ul << 26)) != 0)
                     {
                         VertexProgram = _programs?.VertexHash ?? 0,
                         PixelProgram = _programs?.PixelHash ?? 0,
                     };
+                    _states.Add(key, state);
                 }
 
                 _lastClass = drawClass;
                 _lastUserData = userData;
-                return _last = state!;
+                _lastKey = key;
+                return _last = state;
+            }
+
+            private void NoteRefused(DirectState state)
+            {
+                DirectDrawTally.Refused.Increment();
+                if (!state.RetriesRefusal()) return;
+                _last = state.Renewed();
+                _states.Replace(_lastKey, _last);
+                DirectDrawTally.Retried.Increment();
             }
 
             private bool IndicesMapped(ulong address, ulong size)
@@ -356,7 +364,7 @@ public static partial class AgcExports
                         DirectDrawTally.Unlearned.Increment();
                         candidate = new DirectCandidate(state, default, null);
                     }
-                    else DirectDrawTally.Refused.Increment();
+                    else NoteRefused(state);
                     return false;
                 }
 
@@ -411,7 +419,7 @@ public static partial class AgcExports
 
                 if (variant.Refused)
                 {
-                    DirectDrawTally.Refused.Increment();
+                    NoteRefused(state);
                     return false;
                 }
 
