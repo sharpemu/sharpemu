@@ -316,7 +316,7 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
             var submit = new SubmitInfo2 { SType = StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold };
             Assert.Equal(Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
             var before = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
-            var blocked = Task.Run(() => harness.Worker.Run(() => release.Wait()));
+            var blocked = TestThread.Run(() => harness.Worker.Run(() => release.Wait()));
             var threads = new Thread[faults];
             var results = new bool[faults];
             for (var index = 0; index < faults; index++)
@@ -332,7 +332,7 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
 
             Thread.Sleep(200);
             release.Set();
-            blocked.Wait();
+            blocked.Join();
             Thread.Sleep(200);
             var signal = new SemaphoreSignalInfo { SType = StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
             Assert.Equal(Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));

@@ -741,10 +741,16 @@ public sealed partial class CommandStreamQueue
     {
         if (submission.Kind == CommandSubmissionKind.FlipPreparation)
         {
-            SlicesRun++;
-            _host.PrepareCpuFlip(submission.FlipHandle, submission.FlipIndex, submission.FlipRequestId);
-            _host.Flush();
-            return true;
+            if (!submission.Started)
+            {
+                if (!_host.HasCpuFlipSlot()) return false;
+                submission.Started = true;
+                SlicesRun++;
+                _host.PrepareCpuFlip(submission.FlipHandle, submission.FlipIndex, submission.FlipRequestId);
+                _host.Flush();
+            }
+
+            return IsStopping || !_host.IsFlipPictureWaiting(submission.FlipRequestId);
         }
 
         // A suspend point drains the graphics pipe: submit what the frame recorded.

@@ -97,6 +97,23 @@ public sealed class TickTimelineTests
     }
 
     [Fact]
+    public async Task TryWaitEndsWithTheTickAndReportsADeviceFailureWithoutStopping()
+    {
+        using var fatal = new FatalScope();
+        var timeline = new TickTimeline(_device);
+        var waiter = Task.Run(() => timeline.TryWait(1));
+        Assert.False(await SchedulingTestSupport.CompletesWithin(waiter, 50));
+        _device.Complete(1);
+        Assert.True(await waiter.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(1UL, timeline.CompletedTick);
+
+        _device.FailWait = true;
+        Assert.True(timeline.TryWait(1));
+        Assert.False(timeline.TryWait(2));
+        Assert.Empty(fatal.Messages);
+    }
+
+    [Fact]
     public void RejectedReadbackBatchLeavesOnlyAcceptedSignalsWaitable()
     {
         using var fatal = new FatalScope();

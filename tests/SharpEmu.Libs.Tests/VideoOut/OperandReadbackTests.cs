@@ -57,7 +57,8 @@ public sealed class OperandReadbackTests(HeadlessVulkanFixture fixture) : IClass
             var request = Assert.Single(((IEnumerable)CommandThreadType.GetField("_draining", Members)!.GetValue(thread)!).Cast<object>());
             harness.Worker.Run(() => CommandThreadType.GetMethod("Execute", Members)!.Invoke(thread, [request]));
 
-            Assert.True(read.Wait(20_000));
+            Assert.True(SpinWait.SpinUntil(() => read.IsCompleted, 20_000));
+            Assert.True(read.IsCompletedSuccessfully, read.Exception?.ToString());
             Assert.False(harness.Cache.HasGpuDirtyBytes(address, 4));
             Assert.Equal(5u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
         }

@@ -24,28 +24,47 @@ public static class GcnAluLowering
     {
         program = original;
         error = "";
-        if (!original.Instructions.Any(instruction => IsLowered(instruction.Opcode)))
+        var lowered = original.Instructions.Where(instruction => IsLowered(instruction.Opcode)).ToArray();
+        if (lowered.Length == 0)
             return true;
-        var (scalarUsed, vectorUsed) = GcnProgramRewriter.UsedRegisters(registerContext);
-        var scalar = GcnProgramRewriter.FindFree(scalarUsed, 2);
-        var vector = GcnProgramRewriter.FindFree(vectorUsed, 2);
-        if (scalar < 0 || vector < 0)
+
+        var needsMask = lowered.Any(instruction => instruction.Opcode is
+            Prefix + "MulLegacyF32" or Prefix + "MacLegacyF32" or Prefix + "MadLegacyF32" or
+            Prefix + "MinLegacyF32" or Prefix + "MaxLegacyF32" or Prefix + "RcpLegacyF32" or Prefix + "RsqLegacyF32");
+        var needsTwoVectors = lowered.Any(instruction => instruction.Opcode is Prefix + "MulHiI32I24" or
+            Prefix + "MinLegacyF32" or Prefix + "MaxLegacyF32" or Prefix + "RcpLegacyF32" or Prefix + "RsqLegacyF32");
+        var mask = 0;
+        var vector0 = 0;
+        var vector1 = 0;
+        if (needsMask || needsTwoVectors)
         {
-            error = "gcn-alu-lowering-has-no-free-registers";
-            return false;
+            var (scalarUsed, vectorUsed) = GcnProgramRewriter.UsedRegisters(registerContext, spareHighScalars: true);
+            if (needsMask) mask = GcnProgramRewriter.FindFree(scalarUsed, 2, alignment: 2);
+            vector0 = GcnProgramRewriter.FindFree(vectorUsed, 1, alignment: 1);
+            if (needsTwoVectors && vector0 >= 0)
+            {
+                vectorUsed[vector0] = true;
+                vector1 = GcnProgramRewriter.FindFree(vectorUsed, 1, alignment: 1);
+            }
+            if (mask < 0 || vector0 < 0 || vector1 < 0)
+            {
+                error = $"gcn-alu-lowering-has-no-free-registers mask={mask} vector0={vector0} vector1={vector1} " +
+                    $"opcodes={string.Join(',', lowered.Select(instruction => instruction.Opcode).Distinct())}";
+                return false;
+            }
         }
         return GcnProgramRewriter.TryRewrite(original,
             (Gen5ShaderInstruction instruction, Action<Gen5ShaderInstruction> add, out string failure) =>
             {
                 failure = "";
                 if (!IsLowered(instruction.Opcode)) return false;
-                if (!Expand(instruction, (uint)scalar, (uint)vector, add))
+                if (!Expand(instruction, (uint)mask, (uint)vector0, (uint)vector1, add))
                     failure = $"unsupported-gcn-lowering {instruction.Opcode} pc=0x{instruction.Pc:X}";
                 return true;
             }, "gcn-alu-lowering-branch-overflow", out program, out error);
     }
 
-    private static bool Expand(Gen5ShaderInstruction original, uint mask, uint temporary, Action<Gen5ShaderInstruction> add)
+    private static bool Expand(Gen5ShaderInstruction original, uint mask, uint vector0, uint vector1, Action<Gen5ShaderInstruction> add)
     {
         var control = original.Control as Gen5Vop3Control;
         var abs = control?.AbsoluteMask ?? 0;
@@ -55,8 +74,8 @@ public static class GcnAluLowering
         var finish = omod != 0 || clamp;
         var sources = original.Sources;
         var destination = original.Destinations.Count != 0 ? original.Destinations[0] : default;
-        var t0 = Gen5Operand.Vector(temporary);
-        var t1 = Gen5Operand.Vector(temporary + 1);
+        var t0 = Gen5Operand.Vector(vector0);
+        var t1 = Gen5Operand.Vector(vector1);
         var selector = Gen5Operand.Scalar(mask);
 
         Gen5ShaderInstruction Op(Gen5ShaderEncoding encoding, string name, Gen5Operand[] inputs, Gen5Operand[] outputs,
@@ -82,6 +101,15 @@ public static class GcnAluLowering
 
         switch (original.Opcode)
         {
+            case Prefix + "MovB32":
+                // GCN applies ABS before NEG. Change only the sign bit, preserving NaN payloads and denormals.
+                if ((abs & 1) == 0)
+                    Vop2("VXorB32", 0x80000000, sources[0], destination);
+                else if ((neg & 1) == 0)
+                    Vop2("VAndB32", 0x7FFFFFFF, sources[0], destination);
+                else
+                    Vop2("VOrB32", 0x80000000, sources[0], destination);
+                return true;
             case Prefix + "MulLegacyF32":
             case Prefix + "MacLegacyF32":
             case Prefix + "MadLegacyF32":
@@ -132,10 +160,10 @@ public static class GcnAluLowering
                     Prefix + "RsqClampF32" => "VRsqF32",
                     _ => "VLogF32",
                 };
-                Vop3(operation, [sources[0]], t0, abs & 1, neg & 1);
-                if (operation != "VLogF32") Vop2("VMinF32", FloatMax, t0, t0);
-                Vop2("VMaxF32", NegativeFloatMax, t0, finish ? t0 : destination);
-                if (finish) Finish(t0);
+                Vop3(operation, [sources[0]], destination, abs & 1, neg & 1);
+                if (operation != "VLogF32") Vop2("VMinF32", FloatMax, destination, destination);
+                Vop2("VMaxF32", NegativeFloatMax, destination, destination);
+                if (finish) Finish(destination);
                 return true;
             }
             case Prefix + "MulHiI32I24":

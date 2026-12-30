@@ -39,6 +39,7 @@ public static partial class VideoOutExports
         public int FlipMode;
         public long FlipArg;
         public ulong SubmitProcessTimeCounter;
+        public long SubmittedAt;
         public bool GpuQueued;
         public long? ReadyTimestamp;
         // When a queued flip could first be presented, once the presenter has taken it; -1 before.
@@ -183,6 +184,7 @@ public static partial class VideoOutExports
                 FlipMode = flipMode,
                 FlipArg = flipArg,
                 SubmitProcessTimeCounter = port.SubmitProcessTimeCounter,
+                SubmittedAt = submittedAt,
                 GpuQueued = gpuQueued,
                 EventHint = SceVideoOutInternalEventFlip |
                     ((unchecked((ulong)flipArg) & 0x0000_FFFF_FFFF_FFFFUL) << 16),
@@ -365,6 +367,10 @@ public static partial class VideoOutExports
             }
 
             request.Outcome = outcome;
+            if (outcome == FlipOutcome.Presented)
+            {
+                RecordFlipDelay(request.SubmittedAt);
+            }
             if (_ports.TryGetValue(request.Handle, out var owner))
             {
                 RefreshLabelLocked(owner, request.BufferIndex);

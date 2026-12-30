@@ -94,6 +94,14 @@ internal static unsafe partial class VulkanVideoPresenter
         work();
     }
 
+    public static void WaitForCapturedFlip()
+    {
+        if (TryGetActivePresenter(out var presenter))
+        {
+            presenter.WaitForCapturedCpuFlip();
+        }
+    }
+
     // The blocked heads of the stream this memory submits to; null when no stream exists for it.
     internal static BlockedSnapshot? SnapshotBlockedCommandStream(ICpuMemory? memory)
     {
@@ -755,7 +763,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     break;
                 }
             }
-            _scheduler.SubmitDeferred();
+            if (_scheduler.SubmissionsHeld) _scheduler.HandOff(_scheduler.CurrentTick - 1);
+            else _scheduler.SubmitDeferred();
         }
 
         private SliceResult RunCommandSlice() => _commandStream.ProcessOne();
@@ -1647,6 +1656,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        public bool HasCpuFlipSlot() => HasFlipSlot() || _deviceLost || _window.IsMinimized;
+
+        public bool IsFlipPictureWaiting(ulong requestId)
+        {
+            var waiting = false;
+            lock (_gate)
+            {
+                foreach (var presentation in _pendingGuestImagePresentations)
+                {
+                    waiting |= presentation.FlipRequestId == requestId;
+                }
+            }
+
+            return waiting && !_deviceLost && !_window.IsMinimized;
+        }
+
         public ulong PrepareFlip(int handle, int index, int flipMode, long flipArgument) =>
             PrepareFlip(0, handle, index, flipMode, flipArgument);
 
@@ -1769,7 +1794,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 _commandThread!.Run(() => PrepareCpuFlip(handle, index, requestId));
                 return;
             }
-            CaptureFlip(handle, index, requestId, flipMode: 0, flipArg: 0);
+            Volatile.Write(ref _cpuFlipTick, CaptureFlip(handle, index, requestId, flipMode: 0, flipArg: 0, presentWhenRendered: false));
+        }
+
+        private ulong _cpuFlipTick;
+
+        internal void WaitForCapturedCpuFlip()
+        {
+            var tick = Volatile.Read(ref _cpuFlipTick);
+            if (tick != 0 && !_deviceLost)
+            {
+                _scheduler.Timeline.TryWait(tick);
+            }
         }
 
         public void DrawIndexed(ulong submitId, in DrawIndexedArguments arguments)
@@ -1911,7 +1947,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal Action? FlipCaptureStartedForTest = null;
 
         // Copies the display surface through the store; presentation shows the copy once its tick retires.
-        internal void CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg)
+        internal ulong CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg, bool presentWhenRendered = true)
         {
             var publication = _capturePublication ?? _guestPublications.LastRecorded(0);
             FlipCaptureStartedForTest?.Invoke();
@@ -1919,10 +1955,10 @@ internal static unsafe partial class VulkanVideoPresenter
             if (index is -1 or -2)
             {
                 _framePacer?.OnGuestFlip();
-                if (_capturePublication is not null) return;
+                if (_capturePublication is not null) return 0;
                 if (publication is null) PresentSpecialFlip(index, requestId);
                 else _scheduler.QueueMemoryPublication(() => PresentSpecialFlip(index, requestId), publication.Tick);
-                return;
+                return 0;
             }
             if (!VideoOutExports.TryGetDisplayBufferInfo(handle, index, out var displayBuffer))
             {
@@ -1932,7 +1968,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_deviceLost)
             {
                 VideoOutExports.DiscardFlip(requestId);
-                return;
+                return 0;
             }
 
             FlushBatchedGuestCommands();
@@ -2025,9 +2061,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         GuestImageAddress: displayBuffer.Address,
                         GuestImageVersion: version,
                         IsHdr: VideoOutExports.IsHdrPixelFormat(displayBuffer.PixelFormat),
-                        RequiredTick: captureTick,
+                        RequiredTick: presentWhenRendered ? captureTick : 0,
                         FlipRequestId: requestId,
-                        Publication: publication);
+                        Publication: presentWhenRendered ? publication : null);
                     _latestPresentation = presentation;
                     _pendingGuestImagePresentations.Enqueue(presentation);
                     _uncapturedGpuFlips?.Remove(requestId);
@@ -2047,6 +2083,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 VisibilityResultTrace.OnFlip(version);
                 RenderDocCapture.OnGuestFlipBoundary(version);
                 VideoOutExports.TraceGpuFlip(_guestMemory, handle, index, flipMode, flipArg, displayBuffer.Address, VideoOutExports.GetFlipEventCount(requestId));
+                return captureTick;
             }
             finally
             {
@@ -2124,6 +2161,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (IsPresentationReadyLocked(in pending))
                     {
                         presentation = _pendingGuestImagePresentations.Dequeue();
+                        if (presentation.RequiredTick == 0) _commandStream.RetryBlocked();
                         TryReplaceWithHostMovieFrame(ref presentation);
                         TryReplaceWithHeldSplash(ref presentation);
                         return true;

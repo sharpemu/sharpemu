@@ -5,6 +5,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using SharpEmu.GnmMode.Gpu;
+using SharpEmu.GnmMode.Libraries.VideoOut;
 using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
@@ -272,7 +273,7 @@ public static partial class GnmDriverExports
         }
         if (!flip)
             return context.SetReturn(0);
-        AgcExports.WaitForAcceptedCommandStreams();
+        GnmVideoOutExports.WaitForFlipTurn();
         var labels = new uint[flipLabels!.Count * 5];
         var cursor = 0;
         foreach (var label in flipLabels)

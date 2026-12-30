@@ -505,7 +505,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             _frameGuestImageVersions[frameSlot] = null;
-            DestroyGuestImage(presentedGuestImage);
+            _deferredGuestImageVersionDestroys.Enqueue((presentedGuestImage, _submitTimeline));
         }
 
         // No swapchain image within the acquire timeout: the taken frame is dropped as after ErrorOutOfDateKhr.

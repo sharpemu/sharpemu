@@ -40,7 +40,7 @@ internal static partial class Program
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const string MitigatedChildEnvironment = "SHARPEMU_MITIGATED_CHILD";
-    private static readonly (string Name, string Value)[] ServerGarbageCollector =
+    private static readonly (string Name, string Value)[] RuntimeDefaults =
     [
         ("DOTNET_gcServer", "1"),
         ("DOTNET_GCDynamicAdaptationMode", "1"),
@@ -48,6 +48,7 @@ internal static partial class Program
         // Guest memory keeps the machine's memory load above the GC's high-memory thresholds, where it runs a blocking
         // compacting generation-2 collection of most of a second every few seconds. The value is hexadecimal (99 percent).
         ("DOTNET_GCHighMemPercent", "63"),
+        ("DOTNET_TC_CallCountingDelayMs", "0"),
     ];
     private const int ATTACH_PARENT_PROCESS = -1;
     private const int STD_INPUT_HANDLE = -10;
@@ -83,7 +84,7 @@ internal static partial class Program
             args[0] != SharpEmu.Core.Diagnostics.WindowsCrashCapture.HelperArgument &&
             args[0] != Updater.ApplyArgument)
         {
-            var launchArgs = NormalizeInternalArguments(args, out _)
+            var launchArgs = NormalizeInternalArguments(args, out _, out _)
                 .Where(argument => !argument.StartsWith(GnmLoadExecSession.ArgumentPrefix, StringComparison.Ordinal))
                 .ToArray();
             if (TryParseArguments(launchArgs, out var path, out var runtime, out var video, out var level, out var logFile))
@@ -97,7 +98,7 @@ internal static partial class Program
 
         if (startupGc is not null && _preparedLaunch is not null)
         {
-            ApplyGcDefaults(gameLaunch: true);
+            ApplyRuntimeDefaults(gameLaunch: true);
             if (!startupGc.SequenceEqual(LinuxGcEnvironment())) RelaunchWithGcEnvironment();
         }
 
@@ -191,7 +192,7 @@ internal static partial class Program
         };
     }
 
-    private static void ApplyGcDefaults(bool gameLaunch)
+    private static void ApplyRuntimeDefaults(bool gameLaunch)
     {
         if (gameLaunch)
         {
@@ -199,7 +200,7 @@ internal static partial class Program
                 Environment.SetEnvironmentVariable(name, value);
         }
 
-        foreach (var (name, value) in ServerGarbageCollector)
+        foreach (var (name, value) in RuntimeDefaults)
         {
             if (Environment.GetEnvironmentVariable(name) is null &&
                 Environment.GetEnvironmentVariable("COMPlus_" + name["DOTNET_".Length..]) is null)
@@ -216,9 +217,9 @@ internal static partial class Program
             return updateExitCode;
         }
 
-        args = NormalizeInternalArguments(args, out var isMitigatedChild);
+        args = NormalizeInternalArguments(args, out var isMitigatedChild, out var fixedAddressChild);
         if (!isMitigatedChild && !(OperatingSystem.IsLinux() && _preparedLaunch is not null))
-            ApplyGcDefaults(args.Length != 0);
+            ApplyRuntimeDefaults(args.Length != 0);
 
         if (args.Length == 0)
         {
@@ -263,7 +264,7 @@ internal static partial class Program
             {
                 try
                 {
-                    exitCode = RunEmulator(args, isMitigatedChild);
+                    exitCode = RunEmulator(args, isMitigatedChild, fixedAddressChild);
                 }
                 finally
                 {
@@ -279,7 +280,7 @@ internal static partial class Program
             return exitCode;
         }
 
-        return RunEmulator(args, isMitigatedChild);
+        return RunEmulator(args, isMitigatedChild, fixedAddressChild);
     }
 
     /// <summary>
@@ -303,7 +304,7 @@ internal static partial class Program
         return false;
     }
 
-    private static int RunEmulator(string[] args, bool isMitigatedChild)
+    private static int RunEmulator(string[] args, bool isMitigatedChild, bool fixedAddressChild)
     {
         Console.Error.WriteLine($"[DEBUG] SharpEmu starting with {args.Length} args");
         // The sandboxed launcher hands the child its launch report: the profile, SID and every granted folder go
@@ -428,15 +429,13 @@ internal static partial class Program
             var gameLoader = GnmRuntime.CreateLoader(ebootPath);
             using var loadExecSession = sessionArgument is null ? null :
                 GnmLoadExecSession.Open(sessionArgument[GnmLoadExecSession.ArgumentPrefix.Length..], ebootPath);
+            runtimeOptions = runtimeOptions with
+            {
+                AdoptStartupAddressReservations = OperatingSystem.IsWindows() && isMitigatedChild && !fixedAddressChild,
+            };
             using var runtime = gameLoader is not null
-                ? GnmRuntime.CreateDefault(runtimeOptions with
-                {
-                    AdoptStartupAddressReservations = OperatingSystem.IsWindows() && isMitigatedChild,
-                }, gameLoader, loadExecSession)
-                : SharpEmuRuntime.CreateDefault(runtimeOptions with
-                {
-                    AdoptStartupAddressReservations = OperatingSystem.IsWindows() && isMitigatedChild,
-                });
+                ? GnmRuntime.CreateDefault(runtimeOptions, gameLoader, loadExecSession)
+                : SharpEmuRuntime.CreateDefault(runtimeOptions);
             if (isMitigatedChild && OperatingSystem.IsWindows())
             {
                 // SHARPEMU_SANDBOX_SELFTEST=spawn: shows the launcher's blocked-launch warning (ignored outside the sandbox).
@@ -633,8 +632,9 @@ internal static partial class Program
 
     private static string[] NormalizeInternalArguments(
         string[] args,
-        out bool isMitigatedChild)
+        out bool isMitigatedChild, out bool fixedAddressChild)
     {
+        fixedAddressChild = false;
         isMitigatedChild = false;
         var trustedMitigatedChild = string.Equals(
             Environment.GetEnvironmentVariable(MitigatedChildEnvironment),
@@ -648,8 +648,9 @@ internal static partial class Program
         var list = new List<string>(args.Length);
         foreach (var arg in args)
         {
-            if (string.Equals(arg, MitigatedChildFlag, StringComparison.Ordinal))
+            if (arg is MitigatedChildFlag or GuestProcessMitigationPolicy.FixedAddressChildFlag)
             {
+                fixedAddressChild = trustedMitigatedChild && arg == GuestProcessMitigationPolicy.FixedAddressChildFlag;
                 isMitigatedChild = trustedMitigatedChild;
                 continue;
             }
@@ -660,7 +661,7 @@ internal static partial class Program
         return list.ToArray();
     }
 
-    private static bool TryRunMitigatedChild(string[] args, out int childExitCode)
+    private static bool TryRunMitigatedChild(string[] args, out int childExitCode, bool fixedAddress = false)
     {
         childExitCode = 0;
         var sandboxRequested = string.Equals(
@@ -704,11 +705,12 @@ internal static partial class Program
 
         var commandLineArguments = Environment.GetCommandLineArgs();
         var entryAssemblyPath = commandLineArguments.Length > 0 ? commandLineArguments[0] : null;
+        var childFlag = fixedAddress ? GuestProcessMitigationPolicy.FixedAddressChildFlag : MitigatedChildFlag;
         string[] childArguments =
             Path.GetFileNameWithoutExtension(processPath).Equals("dotnet", StringComparison.OrdinalIgnoreCase) &&
             !string.IsNullOrWhiteSpace(entryAssemblyPath)
-                ? [entryAssemblyPath, MitigatedChildFlag, .. args]
-                : [MitigatedChildFlag, .. args];
+                ? [entryAssemblyPath, childFlag, .. args]
+                : [childFlag, .. args];
 
         // SHARPEMU_SANDBOX=1: the child runs in an AppContainer limited to the folders of this launch, with its output
         // read through a pipe (a console handle of the launcher is not given to it). Failing to set that up fails the
@@ -781,7 +783,7 @@ internal static partial class Program
             startupInfoEx.lpAttributeList = attributeList;
 
             mitigationPolicies = Marshal.AllocHGlobal(sizeof(ulong) * 2);
-            Marshal.WriteInt64(mitigationPolicies, unchecked((long)GuestProcessMitigationPolicy.Primary));
+            Marshal.WriteInt64(mitigationPolicies, unchecked((long)GuestProcessMitigationPolicy.PrimaryForImage(fixedAddress)));
             Marshal.WriteInt64(nint.Add(mitigationPolicies, sizeof(long)), unchecked((long)GuestProcessMitigationPolicy.Secondary));
 
             if (!UpdateProcThreadAttribute(
@@ -914,7 +916,7 @@ internal static partial class Program
                     }
                 }
 
-                WindowsGuestAddressReservation.PrepareAndResume(processInfo.hProcess, processInfo.hThread);
+                WindowsGuestAddressReservation.PrepareAndResume(processInfo.hProcess, processInfo.hThread, fixedAddress);
                 ConsoleCancelEventHandler? cancelHandler = null;
                 EventHandler? processExitHandler = null;
                 cancelHandler = (_, eventArgs) =>

@@ -540,7 +540,7 @@ public sealed partial class GuestImageCacheTests
             owner.Transition(AccessFlags.TransferWriteBit, null, command);
             var clear = new ClearDepthStencilValue(0f, value);
             var range = new ImageSubresourceRange(ImageAspectFlags.StencilBit, 0, 1, 0, 1);
-            _vulkan.Vk.CmdClearDepthStencilImage(command, owner.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            _vulkan!.Vk.CmdClearDepthStencilImage(command, owner.Backing.Handle, ImageLayout.General, &clear, 1, &range);
             harness.Images.MarkGpuWritten(depthId);
         });
     }

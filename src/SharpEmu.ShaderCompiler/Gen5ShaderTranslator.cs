@@ -2220,6 +2220,7 @@ public static partial class Gen5ShaderTranslator
             0x4C => "ImageGather4CL",
             0x4E => "ImageGather4CBCl",
             0x4F => "ImageGather4CLz",
+            0x50 => "ImageGather4O",
             0x54 => "ImageGather4LO",
             0x57 => "ImageGather4LzO",
             0x58 => "ImageGather4CO",

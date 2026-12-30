@@ -55,6 +55,7 @@ public sealed partial class GnmSelfLoader : ISelfLoader
             Libraries.Np.GnmMatching2Exports.Reset();
             Libraries.Np.GnmNpTusExports.Reset();
             Libraries.SaveData.GnmSaveDataDialogExports.Reset(memory);
+            Libraries.Codec.GnmVideodecExports.Reset(memory);
             Libraries.Codec.GnmVideodec2Exports.Reset(memory);
             GuestTlsTemplate.Reset();
             _nextTlsModule = 1;
@@ -65,7 +66,11 @@ public sealed partial class GnmSelfLoader : ISelfLoader
 
         var imageSize = headers.Where(IsLoad).Select(header => checked(header.VirtualAddress + header.MemorySize))
             .DefaultIfEmpty().Max();
-        var imageBase = AllocateImage(memory, imageSize, main);
+        var fixedAddress = layout.IsFixedAddress
+            ? headers.Where(header => IsLoad(header) && header.MemorySize != 0)
+                .Select(header => header.VirtualAddress).DefaultIfEmpty(imageSize).Min()
+            : (ulong?)null;
+        var imageBase = AllocateImage(memory, imageSize, main, fixedAddress);
         for (var i = 0; i < headers.Count; i++)
         {
             var header = headers[i];
@@ -108,12 +113,16 @@ public sealed partial class GnmSelfLoader : ISelfLoader
             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         var executable = imageName ?? (main ? "eboot.bin" : string.Empty);
         var appliedPatchIds = new List<string>();
+        uint additionalDmemMiB = 0;
         foreach (var patch in _patches.Where(patch => string.Equals(patch.Executable, executable, StringComparison.OrdinalIgnoreCase)))
         {
             if (!patch.TryApply(memory, headers, imageBase, out var error))
                 Console.Error.WriteLine($"[GNM][PATCH] Could not apply '{patch.Name}': {error}");
             else
+            {
                 appliedPatchIds.Add(patch.Id);
+                additionalDmemMiB = Math.Max(additionalDmemMiB, patch.AdditionalDmemMiB);
+            }
         }
         if (tlsId != 0)
             GuestTlsTemplate.UpdateInitializationImage(tlsId, ReadTlsImage(memory, imageBase, tls));
@@ -127,13 +136,18 @@ public sealed partial class GnmSelfLoader : ISelfLoader
         if (memory is PhysicalVirtualMemory physical)
             _ = GuestRedZonePatcher.Patch(memory, physical, headers, imageBase, imageSize, data, appliedPatchIds);
         var proc = headers.FirstOrDefault(header => header.HeaderType == ProgramHeaderType.SceProcParam);
+        var procParamAddress = proc.MemorySize == 0 ? 0 : checked(imageBase + proc.VirtualAddress);
+        var wiredBytes = WiredImageBytes(headers);
+        if (!main && !KernelMemoryCompatExports.TryWireFlexibleImage(wiredBytes))
+            Console.Error.WriteLine($"[GNM][LOADER] {executable}: its 0x{wiredBytes:X} image bytes exceed the flexible memory left; they are not charged.");
 
         Console.Error.WriteLine($"[GNM][LOADER] {executable}: base=0x{imageBase:X} entry=0x{imageBase + layout.ElfHeader.EntryPoint:X} " +
             $"relocations={relocations.Count} imports={stubs.Count} exports={runtimeSymbols.Count} tls={tlsId}");
         return new SelfImage(layout.IsSelf, layout.ElfHeader, headers, memory.SnapshotRegions(), stubs,
             runtimeSymbols, imported, preInitializers, initializers, initEntry, imageBase,
-            proc.MemorySize == 0 ? 0 : checked(imageBase + proc.VirtualAddress), info.Title, info.TitleId, info.Version,
-            tlsId, tls.MemorySize, tlsOffset, importedModules);
+            procParamAddress, info.Title, info.TitleId, info.Version,
+            tlsId, tls.MemorySize, tlsOffset, importedModules,
+            memoryBudget: main ? ReadPs4MemoryBudget(memory, procParamAddress, wiredBytes, additionalDmemMiB) : null);
     }
 
     private static bool IsLoad(ProgramHeader header) =>
@@ -167,12 +181,31 @@ public sealed partial class GnmSelfLoader : ISelfLoader
         Console.Error.WriteLine("[GNM][LOADER] Warning: could not reserve a module arena below 2 GiB.");
     }
 
-    private static ulong AllocateImage(IVirtualMemory memory, ulong size, bool main)
+    private static ulong AllocateImage(IVirtualMemory memory, ulong size, bool main, ulong? fixedAddress = null)
     {
         if (main)
         {
             _moduleArenaStart = 0;
             _moduleArenaEnd = 0;
+        }
+
+        if (fixedAddress is { } required)
+        {
+            if (size <= required)
+                throw new InvalidDataException("The fixed-address PS4 image has no loadable memory.");
+            var span = size - required;
+            if (memory.SnapshotRegions().Any(region => region.VirtualAddress < size &&
+                checked(region.VirtualAddress + region.MemorySize) > required))
+                throw new InvalidOperationException($"The fixed-address PS4 image overlaps guest memory: address=0x{required:X} size=0x{span:X}.");
+            if (memory is PhysicalVirtualMemory fixedMemory)
+            {
+                if (!fixedMemory.TryAllocateAtExact(required, span, true, out var allocated) || allocated != required)
+                    throw new InvalidOperationException($"Cannot allocate fixed-address PS4 image: address=0x{required:X} size=0x{span:X}; this ELF cannot be relocated.");
+                if (main)
+                    ReserveModuleArena(fixedMemory, required, span);
+            }
+            // Segment, symbol, relocation and entry-point addresses already include the executable's base.
+            return 0;
         }
 
         var regionLimit = _moduleArenaEnd != 0 ? _moduleArenaEnd : 0x40000000UL;

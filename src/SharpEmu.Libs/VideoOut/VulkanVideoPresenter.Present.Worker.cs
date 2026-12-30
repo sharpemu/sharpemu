@@ -45,7 +45,9 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             present.OnRenderThread = _streamline is { HasSwapchainProxies: true };
             _queuedPresent = present;
-            (_presentWorker ??= new PresentWorker(this)).Start(present);
+            var worker = _presentWorker ??= new PresentWorker(this);
+            if (!present.OnRenderThread && present.Frame.RequiredTick == 0) _scheduler.HoldSubmissions();
+            worker.Start(present);
         }
 
         private void RunQueuedPresent(QueuedPresent present)
@@ -73,6 +75,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 present.Failure = ExceptionDispatchInfo.Capture(exception);
             }
 
+            _scheduler.ReleaseSubmissions();
             present.Finished.SetResult();
             _relay.TryPost(() => CompleteQueuedPresent(present));
         }

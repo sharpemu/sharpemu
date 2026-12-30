@@ -13,13 +13,13 @@ internal static partial class Program
     {
         exitCode = 0;
         if (!TryParseArguments(args, out var applicationPath, out _, out _, out _, out _) ||
-            !GnmRuntime.UsesCompatibilityMode(applicationPath))
+            !GnmRuntime.UsesCompatibilityMode(applicationPath, out var fixedAddress))
             return false;
         using var session = GnmLoadExecSession.Create(applicationPath);
         string[] childArgs = [.. args, GnmLoadExecSession.ArgumentPrefix + session.FilePath];
         while (true)
         {
-            if (!TryRunMitigatedChild(childArgs, out exitCode))
+            if (!TryRunMitigatedChild(childArgs, out exitCode, fixedAddress))
                 exitCode = RunGnmChild(childArgs);
             if (!session.TryTakeRequest(exitCode, out var request))
                 return true;

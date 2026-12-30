@@ -7,7 +7,11 @@ namespace SharpEmu.GnmMode.Shaders;
 
 public static class GcnBufferDescriptor
 {
+    private const uint SignedNormalized16x4WithoutZero = 127;
     private static readonly uint[] Formats = BuildFormats();
+
+    internal static (uint DataFormat, uint NumberFormat)? DecodeAdditionalFormat(uint format) =>
+        format == SignedNormalized16x4WithoutZero ? (12u, 6u) : null;
 
     internal static bool TryNormalizeFormat(uint legacy, out uint unified)
     {
@@ -60,7 +64,11 @@ public static class GcnBufferDescriptor
             return true;
         }
         // Untyped byte buffers do not give NUM_FORMAT a meaning when DATA_FORMAT is zero.
-        if (IsSwizzled(words) || !TryNormalizeFormat((words[3] >> 12) & 127, out var unified))
+        if (IsSwizzled(words))
+            return false;
+        var legacy = (words[3] >> 12) & 127;
+        var unified = SignedNormalized16x4WithoutZero;
+        if (legacy != ((12u << 3) | 6u) && !TryNormalizeFormat(legacy, out unified))
             return false;
         // GCN V# addresses are 40-bit; bits 40..47 are not RDNA's address extension.
         words[1] &= 0xFFFF00FF;

@@ -312,6 +312,11 @@ public static partial class TileGeometry
         return false;
     }
 
+    // Native descriptors can only encode the low five bits. Frontends can supply a block layout directly.
+    private const uint ExplicitTileModeBase = 1u << 5;
+    internal static GuestTileMode ExplicitTileMode(TileBlockKind block) => (GuestTileMode)(ExplicitTileModeBase + (uint)block);
+    internal static bool IsExplicitTileMode(GuestTileMode tile) => (uint)tile >= ExplicitTileModeBase;
+
     public static bool TryGetTextureBlockLayout(GuestPixelFormat format, GuestTileMode tile, bool volume, out TileTextureBlockLayout layout)
     {
         layout = default;
@@ -344,6 +349,9 @@ public static partial class TileGeometry
                 break;
             case GuestTileMode.RenderTarget:
                 kind = TileBlockKind.RenderTarget64KBGen5;
+                break;
+            case var _ when !volume && IsExplicitTileMode(tile):
+                kind = (TileBlockKind)((uint)tile - ExplicitTileModeBase);
                 break;
             default:
                 return false;
@@ -827,6 +835,7 @@ public static partial class TileGeometry
                 }
 
                 break;
+            case var _ when IsExplicitTileMode(tile):
             case GuestTileMode.Standard4KB:
             case GuestTileMode.Standard64KB:
             case GuestTileMode.Prt:

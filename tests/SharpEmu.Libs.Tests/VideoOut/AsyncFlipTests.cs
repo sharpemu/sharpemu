@@ -3,6 +3,7 @@
 
 using System.Collections;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
@@ -788,6 +789,37 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         VideoOutExports.CompleteFlip(request);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OnlyACpuFlipShowsItsPictureWithoutWaitingForTheCapture(bool gpuQueued)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        using var surface = new FlipSurface(stream);
+        ulong request = 0;
+        stream.Run(() =>
+        {
+            if (gpuQueued)
+            {
+                request = stream.Host.PrepareFlip(0, stream.Handle, 0, 0, 5);
+                stream.Host.RecordEndOfPipe(new(EndOfPipeWriteKind.Flip, 1, FlipIndex: 0, FlipRequestId: request));
+                stream.Host.Flush();
+                return;
+            }
+
+            Assert.Equal(0, VideoOutExports.TryReserveFlipRequest(stream.Handle, 0, 0, 5, false, out request));
+            stream.Host.PrepareCpuFlip(stream.Handle, 0, request);
+        }, _ => { });
+        Assert.Equal(gpuQueued, surface.PeekRequiredTick() != 0);
+        Assert.Equal(gpuQueued, stream.Presenter.GetField<ulong>("_cpuFlipTick") == 0);
+        stream.Presenter.SetField("_window", RuntimeHelpers.GetUninitializedObject(typeof(SdlHostWindow)));
+        Assert.True(stream.Host.IsFlipPictureWaiting(request));
+        Assert.Equal(request, surface.Dequeue());
+        Assert.False(stream.Host.IsFlipPictureWaiting(request));
+        VideoOutExports.MarkFlipPresented(request);
+    }
+
     [Fact]
     public void OrderedPortChangeWaitsForAnAdmittedFlip()
     {
@@ -847,6 +879,12 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         {
             var frame = _queue.GetType().GetMethod("Peek")!.Invoke(_queue, null)!;
             return (PendingGuestPublications.Entry?)frame.GetType().GetProperty("Publication")!.GetValue(frame);
+        }
+
+        internal ulong PeekRequiredTick()
+        {
+            var frame = _queue.GetType().GetMethod("Peek")!.Invoke(_queue, null)!;
+            return (ulong)frame.GetType().GetProperty("RequiredTick")!.GetValue(frame)!;
         }
 
         internal ulong Dequeue()

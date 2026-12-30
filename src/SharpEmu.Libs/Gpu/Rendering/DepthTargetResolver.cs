@@ -213,6 +213,16 @@ public static class DepthTargetResolver
         ReadOnlySpan<byte> operations = [fail, pass, depthFail];
         Span<StencilOp> converted = stackalloc StencilOp[3];
         var reference = masks.Reference;
+        // Equal and NotEqual over one bit can use either reference by inverting the comparison.
+        // This leaves Vulkan's shared reference free to carry the guest's replacement value.
+        if (!exportedReference && compare is CompareOp.Equal or CompareOp.NotEqual &&
+            masks.CompareMask != 0 && (masks.CompareMask & (masks.CompareMask - 1)) == 0 &&
+            ((reference ^ operationValue) & masks.CompareMask & masks.WriteMask) != 0 &&
+            operations.Contains(ReplaceWithOperationValue))
+        {
+            reference ^= masks.CompareMask;
+            compare = compare == CompareOp.Equal ? CompareOp.NotEqual : CompareOp.Equal;
+        }
         var requiredBits = compare is CompareOp.Always or CompareOp.Never ? 0u : masks.CompareMask;
         for (var index = 0; index < operations.Length; index++)
         {

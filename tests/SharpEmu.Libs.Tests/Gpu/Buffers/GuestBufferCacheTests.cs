@@ -1402,6 +1402,33 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    [Theory]
+    [InlineData(false, 0, 37)]
+    [InlineData(false, 37, 0)]
+    [InlineData(true, 0, 37)]
+    [InlineData(true, 37, 0)]
+    [InlineData(true, 37, 37)]
+    public void CopyBuffer_OverlappingRangesPreserveUnreadBytes(bool onGpu, int source, int destination)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int size = 1024 * 1024 + 123;
+        var address = harness.MapBacked(0x110000, ReadWrite);
+        var expected = new byte[size + 64];
+        new System.Random(42).NextBytes(expected);
+        harness.Write(address, expected);
+        Array.Copy(expected, source, expected, destination, size);
+
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(address + (ulong)destination, address + (ulong)source,
+            size, dstGds: false, srcGds: false, onGpu: onGpu));
+        if (onGpu)
+        {
+            Assert.True(harness.Store.DownloadToCpu(address, (ulong)expected.Length));
+        }
+        Assert.Equal(expected, harness.Read(address, expected.Length));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FillAndCopy_InvalidateImageBytesAndTexelObtainsReadTheImage()
     {

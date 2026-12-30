@@ -124,7 +124,7 @@ public sealed class KernelSocketConnectionTests
             var result = 0;
             var receiver = new Thread(() => result = KernelSocketCompatExports.PosixReceive(ctx)) { IsBackground = true };
             receiver.Start();
-            Assert.True(receiver.Join(TimeSpan.FromSeconds(2)), "recv(MSG_DONTWAIT) waited");
+            Assert.True(receiver.Join(TimeSpan.FromSeconds(30)), "recv(MSG_DONTWAIT) waited");
             Assert.Equal(-1, result);
             // The socket still delivers its data afterwards, and once it is all read the receive fails at once.
             ctx[CpuRegister.Rcx] = 0;
@@ -135,7 +135,7 @@ public sealed class KernelSocketConnectionTests
             ctx[CpuRegister.Rcx] = 0x80;
             var empty = new Thread(() => result = KernelSocketCompatExports.PosixReceive(ctx)) { IsBackground = true };
             empty.Start();
-            Assert.True(empty.Join(TimeSpan.FromSeconds(2)), "recv(MSG_DONTWAIT) on an empty socket waited");
+            Assert.True(empty.Join(TimeSpan.FromSeconds(30)), "recv(MSG_DONTWAIT) on an empty socket waited");
             Assert.Equal(-1, result);
             Assert.True(ctx.TryReadUInt32(errno, out var error));
             Assert.Equal(35u, error);

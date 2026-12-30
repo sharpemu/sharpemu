@@ -18,7 +18,6 @@ internal static class FormattedWriteExact
     }
 
     private const Features All = Features.Extents | Features.ConsumeFill | Features.ClearFilledImages;
-    private const int ReportedPublishers = 4;
 
     private static readonly string? Setting = Environment.GetEnvironmentVariable("SHARPEMU_FORMATTED_WRITE_EXACT");
 
@@ -111,16 +110,6 @@ internal static class FormattedWriteExact
         return true;
     }
 
-    private sealed class Publisher
-    {
-        public long Count;
-        public long Bytes;
-        public (uint X, uint Y, uint Z) Groups;
-        public ulong Address;
-        public ulong Size;
-    }
-
-    private static readonly Dictionary<(ulong Program, string Reason), Publisher> _publishers = [];
     private static readonly ThreadCounter _dense = new();
     private static readonly ThreadCounter _lossy = new();
     private static readonly ThreadCounter _empty = new();
@@ -191,30 +180,6 @@ internal static class FormattedWriteExact
         return parts.Count == 0 ? "none" : string.Join(",", parts);
     }
 
-    private static string TakePublishers(double frames)
-    {
-        List<KeyValuePair<(ulong Program, string Reason), Publisher>> top;
-        lock (_publishers)
-        {
-            top = [.. _publishers];
-            _publishers.Clear();
-        }
-
-        top.Sort(static (left, right) => right.Value.Bytes.CompareTo(left.Value.Bytes));
-        var parts = new List<string>();
-        for (var index = 0; index < Math.Min(top.Count, ReportedPublishers); index++)
-        {
-            var ((program, reason), publisher) = top[index];
-            parts.Add(FormattableString.Invariant($"{program:X16}/{reason}/") +
-                FormattableString.Invariant($"{publisher.Count / frames:F1}x/") +
-                FormattableString.Invariant($"{publisher.Bytes / frames / (1 << 20):F2}mb/") +
-                FormattableString.Invariant($"{publisher.Groups.X}x{publisher.Groups.Y}x{publisher.Groups.Z}/") +
-                FormattableString.Invariant($"0x{publisher.Address:X}+0x{publisher.Size:X}"));
-        }
-
-        return parts.Count == 0 ? "none" : string.Join(";", parts);
-    }
-
     internal static string TakeReport(long frameCount)
     {
         var frames = (double)Math.Max(frameCount, 1);
@@ -229,6 +194,6 @@ internal static class FormattedWriteExact
             FormattableString.Invariant($"fills_consumed:{_fillsConsumed.Take() / frames:F1},") +
             FormattableString.Invariant($"images_cleared:{_imagesCleared.Take() / frames:F1},") +
             FormattableString.Invariant($"cleared_mb:{_imageBytesCleared.Take() / frames / (1 << 20):F2},") +
-            FormattableString.Invariant($"verified:{_verified.Take()},publishers:") + TakePublishers(frames);
+            FormattableString.Invariant($"verified:{_verified.Take()},publishers:none");
     }
 }

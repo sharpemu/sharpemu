@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using SharpEmu.GnmMode.Shaders;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -32,11 +33,11 @@ public sealed class ProgramInputDependenciesTests : IDisposable
 
     private static RegisteredShader Shader() => new(Code, MemoryBase, 16, 0, 1, 0, 0) { InputSemantics = [0] };
 
-    private PixelInputInfo ResolvePixel(RegisterBanks banks, RegisteredShader shader)
+    private PixelInputInfo ResolvePixel(RegisterBanks banks, RegisteredShader shader, CpuContext? context = null)
     {
         var mappings = new ColorComponentMap[PixelInputInfo.TargetCount];
         Array.Fill(mappings, ColorComponentMap.Identity);
-        return PixelStageInputResolver.Resolve(_context, shader, banks.Context.ShaderInterface,
+        return PixelStageInputResolver.Resolve(context ?? _context, shader, banks.Context.ShaderInterface,
             new byte[PixelInputInfo.TargetCount], mappings, 1);
     }
 
@@ -201,6 +202,36 @@ public sealed class ProgramInputDependenciesTests : IDisposable
     }
 
     [Theory]
+    [InlineData(0x2u, 0u, false)]
+    [InlineData(0x302u, 0x300u, true)]
+    public void GcnDummyPerspectiveCenterDoesNotAllocateRegisters(uint enable, uint address, bool position)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.PixelInputEnable = enable;
+        banks.Context.ShaderInterface.PixelInputAddress = address;
+        var shader = Shader() with { Frontend = new GcnShaderFrontend() };
+        var info = ResolvePixel(banks, shader, new CpuContext(_memory, Generation.Gen4));
+        Assert.Equal(0u, info.SystemInputBase);
+        Assert.Equal(PixelInputInfo.NoPerspectiveCenterRegister, info.PerspectiveCenterRegister);
+        Assert.Equal(position, info.PositionX);
+        Assert.Equal(position, info.PositionY);
+    }
+
+    [Theory]
+    [InlineData(0x2u, 0x1u)]
+    [InlineData(0x302u, 0u)]
+    public void GcnRejectsOtherUnaddressedInputs(uint enable, uint address)
+    {
+        var banks = Banks();
+        banks.Context.ShaderInterface.PixelInputEnable = enable;
+        banks.Context.ShaderInterface.PixelInputAddress = address;
+        var shader = Shader() with { Frontend = new GcnShaderFrontend() };
+        Assert.Throws<SchedulerFatalException>(() => ResolvePixel(banks, shader, new CpuContext(_memory, Generation.Gen4)));
+    }
+
+    [Theory]
+    [InlineData(0x0002u, 0x0000u)]
+    [InlineData(0x0302u, 0x0300u)]
     [InlineData(0x0001u, 0x0000u)]
     [InlineData(0x0000u, 0x10000u)]
     [InlineData(0x10000u, 0x10000u)]

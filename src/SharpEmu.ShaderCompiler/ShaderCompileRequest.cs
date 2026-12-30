@@ -140,6 +140,7 @@ public sealed class ShaderCompileRequest
     public const uint UnboundedThreadCount = uint.MaxValue;
     public const int WrittenRangeDwordCount = 3;
     public bool TraceDeviceAddressFaults { get; init; }
+    public Func<uint, (uint DataFormat, uint NumberFormat)?>? DecodeAdditionalBufferFormat { get; }
 
     // When the host binds a fixed page table, the shader need not query its length at each access.
     public uint? DeviceAddressPageCount { get; init; }
@@ -152,6 +153,7 @@ public sealed class ShaderCompileRequest
         Memory = plan.Memory;
         Resources = resources;
         Bindings = bindings;
+        DecodeAdditionalBufferFormat = plan.DecodeAdditionalBufferFormat;
         UserDataBase = plan.UserDataBase;
         UserDataCount = plan.UserDataCount;
         ExcludedUserDataRegisters = plan.Graph.ExcludedUserDataRegisters;

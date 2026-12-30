@@ -80,8 +80,7 @@ public sealed unsafe class IdleLoopTests : IDisposable
         }, ReadWork, out var labels, out var reason);
 
         Assert.Equal("", reason);
-        Assert.Equal(1, loop!.WaitCalls.Length);
-        Assert.Equal(labels.Second, loop.WaitCalls[0]);
+        Assert.Equal(labels.Second, Assert.Single(loop!.WaitCalls));
     }
 
     [Fact]

@@ -20,6 +20,11 @@ internal sealed record Videodec2DecodedFrame(
     public bool KeyFrame { get; init; }
     public uint Profile { get; init; }
     public uint Level { get; init; }
+    public byte ColorPrimaries { get; init; }
+    public byte ColorTransfer { get; init; }
+    public byte ColorMatrix { get; init; }
+    public bool FullRange { get; init; }
+    public (int Width, int Height) SampleAspectRatio { get; init; }
 }
 
 /// <summary>
@@ -81,8 +86,8 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
             SingleWriter = true,
         });
 
-    private readonly Thread _worker;
-    private readonly Thread _scheduler;
+    private readonly Thread? _worker;
+    private readonly Thread? _scheduler;
 
     // Cancelled on Dispose so both loops stop within one access unit; disposed only after both have joined.
     private readonly CancellationTokenSource _workerCts = new();
@@ -97,11 +102,17 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
     private long _workerFrameCount;
     private static readonly bool TraceEnabled = IsTraceEnabled();
 
-    private Videodec2Decoder(AVCodecContext* codecContext, AVFrame* frame, AVPacket* packet)
+    private Videodec2Decoder(AVCodecContext* codecContext, AVFrame* frame, AVPacket* packet, bool hostPresentation)
     {
         _codecContext = codecContext;
         _frame = frame;
         _packet = packet;
+        if (!hostPresentation)
+        {
+            _codecChosen = true;
+            return;
+        }
+
         _worker = new Thread(WorkerLoop)
         {
             IsBackground = true,
@@ -120,7 +131,11 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
     public static Videodec2Decoder? TryCreate() => TryCreate(AVCodecID.AV_CODEC_ID_H264);
 
     // A session for one elementary-stream codec; an H.264 session still switches to VP9 on a VP9 key frame.
-    public static Videodec2Decoder? TryCreate(AVCodecID codecId)
+    public static Videodec2Decoder? TryCreate(AVCodecID codecId) => TryCreate(codecId, hostPresentation: true);
+
+    internal static Videodec2Decoder? TryCreateGuestOutput() => TryCreate(AVCodecID.AV_CODEC_ID_H264, hostPresentation: false);
+
+    private static Videodec2Decoder? TryCreate(AVCodecID codecId, bool hostPresentation)
     {
         EnsureRootPathInitialized();
 
@@ -170,8 +185,8 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
                 return null;
             }
 
-            var decoder = new Videodec2Decoder(codecContext, frame, packet);
-            Trace($"create succeeded: FFmpeg {codecId} worker and scheduler started");
+            var decoder = new Videodec2Decoder(codecContext, frame, packet, hostPresentation);
+            Trace($"create succeeded: FFmpeg {codecId}, host presentation={hostPresentation}");
             return decoder;
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or TypeInitializationException)
@@ -316,6 +331,7 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
 
                 _packet->pts = ToAvTimestamp(pts);
                 _packet->dts = ToAvTimestamp(dts);
+                _packet->opaque = (void*)attachedData;
 
                 var havePendingFrame = false;
                 var sendResult = ffmpeg.avcodec_send_packet(_codecContext, _packet);
@@ -526,10 +542,15 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         {
             Pts = FromAvTimestamp(_frame->pts, fallbackPts),
             Dts = FromAvTimestamp(_frame->pkt_dts, fallbackDts),
-            AttachedData = attachedData,
+            AttachedData = _worker is null ? (ulong)_frame->opaque : attachedData,
             KeyFrame = (_frame->flags & ffmpeg.AV_FRAME_FLAG_KEY) != 0,
             Profile = _codecContext->profile > 0 ? (uint)_codecContext->profile : 0,
             Level = _codecContext->level > 0 ? (uint)_codecContext->level : 0,
+            ColorPrimaries = (byte)_frame->color_primaries,
+            ColorTransfer = (byte)_frame->color_trc,
+            ColorMatrix = (byte)_frame->colorspace,
+            FullRange = _frame->color_range == AVColorRange.AVCOL_RANGE_JPEG,
+            SampleAspectRatio = (_frame->sample_aspect_ratio.num, _frame->sample_aspect_ratio.den),
         };
     }
 
@@ -900,8 +921,8 @@ internal sealed unsafe class Videodec2Decoder : IDisposable
         _workChannel.Writer.TryComplete();
         _frameQueue.Writer.TryComplete();
         _workerCts.Cancel();
-        _worker.Join();
-        _scheduler.Join();
+        _worker?.Join();
+        _scheduler?.Join();
         _workerCts.Dispose();
 
         lock (_gate)

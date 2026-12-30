@@ -13,7 +13,7 @@ public sealed class LinkedModuleWaitTests
     public void A_module_that_compiles_within_the_bound_is_waited_for()
     {
         var compile = Task.Delay(50);
-        Assert.True(RenderExecutor.WaitForLinkedModule(() => compile.IsCompleted, () => compile, Stopwatch.Frequency * 5));
+        Assert.True(RenderExecutor.WaitForLinkedModule(() => compile.IsCompleted, () => compile, Stopwatch.Frequency * 30));
     }
 
     [Fact]

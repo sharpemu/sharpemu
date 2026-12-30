@@ -14,6 +14,7 @@ using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
+using BufferDescriptorWords = SharpEmu.Libs.Gpu.Rendering.BufferDescriptorWords;
 
 namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 
@@ -336,7 +337,8 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
     [InlineData(13u, 11u, 7u)]
     [InlineData(13u, 12u, 7u)]
     [InlineData(13u, 14u, 7u)]
-    public void StorageImageStoreUsesLegacyPitchAndMicrotilesAndPreservesBufferGuards(uint tile, uint format, uint number)
+    [InlineData(8u, 12u, 7u, 2u)]
+    public void StorageImageStoreUsesLegacyPitchAndMicrotilesAndPreservesBufferGuards(uint tile, uint format, uint number, uint baseLevel = 0)
     {
         var vulkan = fixture.Vulkan;
         if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
@@ -345,7 +347,8 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         Assert.True(GcnShaderDecoder.TryDecode(new CodeMemory(words), CodeMemory.Address, (uint)words.Length * 4,
             out var raw, out var error), error);
         Assert.True(GcnStorageImageLowering.TryLower(raw, out var program, out error), error);
-        const uint width = 7, height = 5, pitch = 16;
+        const uint width = 7, height = 5;
+        uint pitch = baseLevel == 0 ? 16u : 64u;
         byte[] pixel = format switch
         {
             4 => [0, 0, 128, 63],
@@ -358,9 +361,9 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         uint[] userData = new uint[16];
         userData[8] = 0x1000;
         userData[9] = (format << 20) | (number << 26);
-        userData[10] = (width - 1) | ((height - 1) << 14);
-        userData[11] = (9u << 28) | (tile << 20) | 0xFAC;
-        userData[12] = (pitch - 1) << 13;
+        userData[10] = ((width << (int)baseLevel) - 1) | (((height << (int)baseLevel) - 1) << 14);
+        userData[11] = (9u << 28) | (tile << 20) | (baseLevel << 16) | (baseLevel << 12) | 0xFAC;
+        userData[12] = ((baseLevel == 0 ? pitch : 32u) - 1) << 13;
         var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 5678, 0, 16,
             normalizeBufferDescriptor: GcnBufferDescriptor.Normalize,
             normalizeImageDescriptor: GcnImageDescriptor.Normalize);
@@ -368,7 +371,10 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         var specialization = new ResourceSpecialization();
         Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = userData },
             ref snapshot, ref specialization, out var failure), failure.ToString());
-        Assert.Equal(size, Assert.Single(snapshot.Buffers)[2]);
+        var projected = BufferDescriptorWords.From(Assert.Single(snapshot.Buffers));
+        // Mip 0 has pitch 32 and 20 rows. Mip 1 also has pitch 32, for 10 rows at 64-texel slice alignment.
+        Assert.Equal(0x100000UL + (baseLevel == 0 ? 0UL : 32 * (20 + 10) * 8UL), projected.Address);
+        Assert.Equal(size, projected.RecordCount);
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 16),
             false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);

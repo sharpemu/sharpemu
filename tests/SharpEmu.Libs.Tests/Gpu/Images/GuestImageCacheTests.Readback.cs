@@ -453,7 +453,7 @@ public sealed partial class GuestImageCacheTests
         var request = AsStorage(Color32(address, 0x1000));
         harness.Images.SetLinearReadback(true);
         var (told, older, stop) = (0u, 0, false);
-        var readers = Enumerable.Range(0, 4).Select(_ => Task.Run(() =>
+        var readers = Enumerable.Range(0, 4).Select(_ => TestThread.Run(() =>
         {
             while (!Volatile.Read(ref stop))
             {
@@ -473,7 +473,7 @@ public sealed partial class GuestImageCacheTests
         }
 
         Volatile.Write(ref stop, true);
-        Assert.True(Task.WaitAll(readers, TimeSpan.FromSeconds(30)));
+        Assert.All(readers, reader => Assert.True(reader.Join(TimeSpan.FromSeconds(30))));
         Assert.Equal(0, older);
         harness.Shutdown();
     }
@@ -634,20 +634,20 @@ public sealed partial class GuestImageCacheTests
         var texture = request;
         var image = harness.Acquire(ref texture);
         Assert.False(harness.Store.DownloadToCpu(page, 8));
-        Task<bool>? read = null;
+        TestThread<bool>? read = null;
         host.BeforeChangeAccess = (changed, _) =>
         {
             if (changed != page) return;
             host.BeforeChangeAccess = null;
-            read = Task.Run(() => harness.ReadFault(page));
-            read.Wait(TimeSpan.FromMilliseconds(200));
+            read = TestThread.Run(() => harness.ReadFault(page));
+            read.Join(TimeSpan.FromMilliseconds(200));
         };
 
         var storage = AsStorage(request);
         Assert.Equal(image, harness.Acquire(ref storage));
 
         Assert.NotNull(read);
-        Assert.True(read.Wait(TimeSpan.FromSeconds(30)));
+        Assert.True(read.Join(TimeSpan.FromSeconds(30)));
         Assert.True(read.Result);
         harness.Shutdown();
     }
@@ -704,12 +704,12 @@ public sealed partial class GuestImageCacheTests
                 go.Wait();
             });
             busy.Wait();
-            var read = Task.Run(() => harness.ReadFault(address));
+            var read = TestThread.Run(() => harness.ReadFault(address));
             var asked = SpinWait.SpinUntil(() => harness.Worker.Relay.HasPendingCommands, TimeSpan.FromSeconds(10));
             harness.Worker.Post(() => Write(round + 100));
             go.Set();
             Assert.True(asked);
-            Assert.True(read.Wait(TimeSpan.FromSeconds(10)), $"The read of round {round} still waits.");
+            Assert.True(read.Join(TimeSpan.FromSeconds(10)), $"The read of round {round} still waits.");
             Assert.True(read.Result);
         }
 

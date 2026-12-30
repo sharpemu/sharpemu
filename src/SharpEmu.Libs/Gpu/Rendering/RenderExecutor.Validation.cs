@@ -34,8 +34,10 @@ public sealed partial class RenderExecutor
         }
 
         var clip = context.Clip;
-        if (clip.UserClipPlanes != 0 || clip.UserClipPlaneMode != 0 || clip.VertexKillAny || clip.UserClipPlaneNegateY ||
-            clip.UserClipPlaneCullOnly || clip.CullOnClippingErrorDisable || clip.ForceViewportIndexFromVertexShader)
+        var userClipState = clip.UserClipPlanes != 0 || clip.UserClipPlaneMode != 0 ||
+            clip.UserClipPlaneNegateY || clip.UserClipPlaneCullOnly;
+        if (userClipState && !_pipelines.SupportsPositionClipState(clip, banks.UserConfig.PrimitiveType) ||
+            clip.VertexKillAny || clip.CullOnClippingErrorDisable || clip.ForceViewportIndexFromVertexShader)
         {
             throw _host.Fatal(
                 $"The clip control state is not supported: planes={clip.UserClipPlanes} mode={clip.UserClipPlaneMode} killAny={clip.VertexKillAny} " +

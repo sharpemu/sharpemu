@@ -99,7 +99,7 @@ public static class GnmVideodec2Exports
         return 0;
     }
 
-    private static void CopyPlane(ReadOnlySpan<byte> source, Span<byte> destination, uint width, uint sourceRows,
+    internal static void CopyPlane(ReadOnlySpan<byte> source, Span<byte> destination, uint width, uint sourceRows,
         uint targetRows, uint sourcePitch, uint targetPitch, int elementBytes)
     {
         for (var row = 0u; row < targetRows; row++)

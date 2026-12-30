@@ -27,7 +27,8 @@ internal sealed class FlexibleBackingPool
 
     public ulong Capacity => _size;
     public ulong Used { get; private set; }
-    public ulong Available => _size - Used;
+    public ulong Wired { get; private set; }
+    public ulong Available => _size - Used - Wired;
 
     public void Reset()
     {
@@ -35,6 +36,15 @@ internal sealed class FlexibleBackingPool
         _free.Add(_offset, _size);
         _blocks.Clear();
         Used = 0;
+        Wired = 0;
+    }
+
+    public bool TryWire(ulong size)
+    {
+        if (size > Available)
+            return false;
+        Wired += size;
+        return true;
     }
 
     public bool TryMap(IGuestBackedSpace space, ulong address, ulong size,

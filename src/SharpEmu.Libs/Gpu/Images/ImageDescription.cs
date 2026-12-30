@@ -106,6 +106,8 @@ public struct ImageDescription
     public uint Samples;
     public GuestTileMode TileMode;
     public uint PipeBankXor;
+    // A frontend may represent one guest layout with multiple host transfer layouts.
+    public uint GuestLayoutKey;
     public bool Bgra16;
     public MipLevelLayouts MipLayout;
 
