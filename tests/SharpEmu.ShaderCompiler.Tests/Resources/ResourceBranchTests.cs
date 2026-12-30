@@ -56,6 +56,25 @@ public class ResourceBranchTests
 
     private protected static uint[] UserData(uint condition) => [0x1000, 0, 256, 0, 0x2000, 0, 256, 0, condition];
 
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(1u)]
+    public void UniformGateCanOnlyProveAnEmptyDivergentExec(uint enabled)
+    {
+        var program = Program(
+            Sopc(0, "SCmpEqU32", Gen5Operand.Scalar(8), Operand(1)),
+            Vopc(4, "VCmpLtF32", Operand(0), 1),
+            Sop2(8, "SCselectB64", 10, Gen5Operand.Scalar(126), Operand(0)),
+            Sop2(12, "SAndB64", 106, Gen5Operand.Scalar(106), Gen5Operand.Scalar(10)),
+            Sop1(16, "SAndSaveexecB64", 12, Gen5Operand.Scalar(106)),
+            Branch(20, "SCbranchExecz", 3), BufferLoad(24, 0), Branch(32, "SBranch", 2),
+            BufferLoad(36, 4), EndProgram(44));
+        var plan = Extract(program, userDataCount: 9);
+        var snapshot = Materialize(plan, UserData(enabled), CleanRead);
+        Assert.Equal(enabled == 0 ? 0u : 0x1000u, snapshot.Buffers[0][0]);
+        Assert.Equal(0x2000u, snapshot.Buffers[1][0]);
+    }
+
     // A wave64 shader keeps lane 0 alone after a loop, EXEC = ~((count < 0 ? EXEC : 0) | -2), and skips a scalar load
     // with S_CBRANCH_EXECZ when that leaves no lane. -2 sets every lane but one, which is no single mask value: read as
     // "nonzero", the NOR looked like an empty EXEC and the branch like it always skipped, so the load's descriptor went
