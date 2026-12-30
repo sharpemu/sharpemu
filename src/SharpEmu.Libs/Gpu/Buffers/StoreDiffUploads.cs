@@ -183,6 +183,33 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // Apply packs the runs of each diffed page together. Replaced bytes can come last,
+    // so offsets need not increase. A copy crossing a page always takes the ordinary path.
+    private static bool FitsPage(ulong bufferAddress, in BufferCopy copy, ulong page)
+    {
+        var offset = bufferAddress + copy.DstOffset - page;
+        return offset < PageBytes && copy.Size <= PageBytes - offset;
+    }
+
+    // The report gate stays held across the upload. Removing a tracked page once
+    // covers every run on it, but untracked pages still need byte-exact coverage.
+    internal int AddReadBack(ReadBackSet readBack, ulong bufferAddress, ReadOnlySpan<BufferCopy> copies)
+    {
+        var address = bufferAddress + copies[0].DstOffset;
+        var page = address & ~PageMask;
+        if (copies.Length > 1 && FitsPage(bufferAddress, copies[0], page) &&
+            FitsPage(bufferAddress, copies[1], page) && AnyTracked(page, PageBytes))
+        {
+            readBack.Remove(page, PageBytes);
+            var count = 2;
+            while (count < copies.Length && FitsPage(bufferAddress, copies[count], page)) count++;
+            return count;
+        }
+
+        AddReadBack(readBack, address, copies[0].Size);
+        return 1;
+    }
+
     // Add only gaps between tracked runs. Even a partial copy of a tracked page takes
     // the whole page out of the ranges that guest memory and the buffer hold alike.
     internal void AddReadBack(ReadBackSet readBack, ulong address, ulong size)
@@ -430,6 +457,32 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                     Array.Clear(shadow.Replaced = ArrayPool<byte>.Shared.Rent(PageBytes));
                 shadow.Replaced.AsSpan(from, length).Fill(Set);
             }
+        }
+    }
+
+    // Copy one page's runs under one lock. Unlocking after each short store drains
+    // write-combined staging memory before the next run can fill the same cache line.
+    internal int StageSweepRuns(ulong bufferAddress, ReadOnlySpan<BufferCopy> copies, Span<byte> destination)
+    {
+        var page = (bufferAddress + copies[0].DstOffset) & ~PageMask;
+        if (copies.Length < 2 || !FitsPage(bufferAddress, copies[0], page) || !FitsPage(bufferAddress, copies[1], page)) return 0;
+
+        lock (_lock)
+        {
+            if (!_shadows.TryGetValue(page, out var shadow)) return 0;
+            var count = 0;
+            var to = 0;
+            foreach (ref readonly var copy in copies)
+            {
+                if (!FitsPage(bufferAddress, copy, page) || copy.SrcOffset != copies[0].SrcOffset + (ulong)to ||
+                    copy.Size > (ulong)(destination.Length - to)) break;
+                var from = (int)(bufferAddress + copy.DstOffset - page);
+                shadow.Bytes.AsSpan(from, (int)copy.Size).CopyTo(destination[to..]);
+                to += (int)copy.Size;
+                count++;
+            }
+
+            return count;
         }
     }
 

@@ -9,6 +9,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using Xunit;
+using BufferCopy = Silk.NET.Vulkan.BufferCopy;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -20,6 +21,53 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     private readonly HeadlessVulkan? _vulkan;
 
     public StoreDiffUploadsTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
+
+    [Fact]
+    public void SweepPacksAllRunsOfOneShadowWithoutReadingTheGapsOrTheNextPage()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 3 * page));
+        uploads.Track(page, 2 * page);
+        var snapshot = new byte[2 * page];
+        new System.Random(903).NextBytes(snapshot);
+        uploads.NoteDownloaded(page, snapshot);
+        // Replacements can follow ordinary differences in reverse address order.
+        BufferCopy[] copies =
+        [
+            new(37, 2 * page - 3, 3),
+            new(40, page + 5, 2),
+            new(42, page + 97, 1),
+            new(43, 2 * page, 1)
+        ];
+        var staged = new byte[7];
+        Assert.Equal(3, uploads.StageSweepRuns(0, copies, staged));
+        Assert.Equal([.. snapshot[(page - 3)..page], snapshot[5], snapshot[6], snapshot[97], (byte)0], staged);
+        Assert.Equal(0, uploads.StageSweepRuns(0, [new(0, 1, 2), new(2, page - 1, 2)], staged));
+        Assert.Equal(0, uploads.StageSweepRuns(page, [new(0, 1, 2), new(2, page - 1, 2)], staged));
+        uploads.DropShadows(page, page);
+        Assert.Equal(0, uploads.StageSweepRuns(0, copies, staged));
+    }
+
+    [Fact]
+    public void ReadBackRemovesATrackedPageOnceButKeepsSeparateRunsOnAnUntrackedPage()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 3 * page));
+        uploads.Track(page, page);
+        var set = new ReadBackSet();
+        set.Add(page, page);
+        BufferCopy[] copies = [new(0, 10, 1), new(1, 7, 2), new(3, page - 1, 2), new(5, page + 4, 1), new(6, page + 9, 3)];
+        Assert.Equal(2, uploads.AddReadBack(set, page, copies));
+        Assert.False(set.Overlaps(page, page));
+        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(2)));
+        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(3)));
+        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(4)));
+        Assert.True(set.Contains(2 * page, 1));
+        Assert.False(set.Overlaps(2 * page + 1, 3));
+        Assert.True(set.Contains(2 * page + 4, 1));
+        Assert.False(set.Overlaps(2 * page + 5, 4));
+        Assert.True(set.Contains(2 * page + 9, 3));
+    }
 
     [Fact]
     public void SweepReadsOnlyTheGapsAroundASnapshotEvenIfGuestBytesChange()

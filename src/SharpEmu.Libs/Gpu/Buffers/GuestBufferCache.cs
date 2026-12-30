@@ -3030,10 +3030,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             foreach (var upload in _sweepUploads)
             {
-                foreach (var copy in copies.Slice(upload.FirstCopy, upload.CopyCount))
+                var regions = copies.Slice(upload.FirstCopy, upload.CopyCount);
+                for (var index = 0; index < regions.Length; index++)
                 {
+                    var copy = regions[index];
                     var guestAddress = upload.Buffer.CpuAddress + copy.DstOffset;
                     var staged = mapped + uploadBase + copy.SrcOffset;
+                    if (copy.Size < StoreDiffUploads.PageBytes && index + 1 < regions.Length && _storeDiff.ExpectsStores(guestAddress))
+                    {
+                        var available = (int)Math.Min(upload.TotalSize - copy.SrcOffset, StoreDiffUploads.PageBytes);
+                        var runs = _storeDiff.StageSweepRuns(upload.Buffer.CpuAddress, regions[index..], new Span<byte>(staged, available));
+                        if (runs != 0)
+                        {
+                            index += runs - 1;
+                            total -= regions[index].SrcOffset + regions[index].Size - copy.SrcOffset;
+                            continue;
+                        }
+                    }
+
                     for (ulong done = 0; done < copy.Size; done += SweepPieceBytes)
                     {
                         var address = guestAddress + done;
@@ -5837,8 +5851,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (!inRegions)
         {
             using var gate = _reportGate.EnterScope();
-            foreach (var copy in regions)
-                _storeDiff.AddReadBack(_readBack, buffer.CpuAddress + copy.DstOffset, copy.Size);
+            for (var index = 0; index < regions.Length;)
+                index += _storeDiff.AddReadBack(_readBack, buffer.CpuAddress, regions[index..]);
         }
 
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-upload", guestAddress, size, $"bytes={totalSize} copies={regions.Length}");
