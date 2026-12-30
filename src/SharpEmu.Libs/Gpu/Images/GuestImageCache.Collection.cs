@@ -42,7 +42,7 @@ public sealed partial class GuestImageCache
              (_device.MemoryBudgetSupported && _device.LocalBudgetHeap != uint.MaxValue))
             && !ShouldScanImages(tick, endsFrame))
             return;
-        if ((_hasRoom && _keepsWithRoom) || _totalUsedMemory < _collectionStartBytes)
+        if ((FollowsBudget && _roomShortfall == 0) || _totalUsedMemory < _collectionStartBytes)
         {
             return;
         }
@@ -54,8 +54,11 @@ public sealed partial class GuestImageCache
         }
     }
 
+    private bool FollowsBudget => _hasBudget && _keepsWithRoom;
+
     private void Collect(ulong tick, bool allowAggressive)
     {
+        var followsBudget = FollowsBudget;
         var pressured = _totalUsedMemory >= _memoryPressureBytes;
         var aggressive = allowAggressive && _totalUsedMemory >= _criticalMemoryBytes;
         var profile = SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled;
@@ -72,7 +75,7 @@ public sealed partial class GuestImageCache
         _recencyQueue.CollectNextAtOrBeforeTick(tick - age, deletions, candidates);
         foreach (var imageIdentifier in candidates)
         {
-            if (deletions == 0 || _totalUsedMemory < _collectionStartBytes)
+            if (deletions == 0 || _totalUsedMemory < _collectionStartBytes || (followsBudget && _roomShortfall == 0))
             {
                 break;
             }
@@ -139,7 +142,8 @@ public sealed partial class GuestImageCache
                 ReportImageLifetime(owner, "collect-no-gpu-ownership", deletion: true);
             }
 
-            DeleteImage(imageIdentifier);
+            _roomShortfall -= Math.Min(_roomShortfall, owner.Backing.AllocationSize);
+            DeleteImage(imageIdentifier, discardBacking: followsBudget);
             if (profile) _collectionDeletions++;
             if (_totalUsedMemory < _criticalMemoryBytes && aggressive)
             {
@@ -268,6 +272,13 @@ public sealed partial class GuestImageCache
             var (budget, usage) = SelectBudget(_device.ReadLocalBudget(), _device.DxgiBudget?.Read() ?? default);
             return HasRoom(budget, usage);
         }
+    }
+
+    internal void CollectForBudgetForTest(ulong shortfall, ulong tick)
+    {
+        using var held = _lock.Hold();
+        (_hasBudget, _roomShortfall) = (true, shortfall);
+        Collect(tick, allowAggressive: true);
     }
 
     internal void SetCollectionThresholds(ulong trigger, ulong pressure, ulong critical, ulong tick, bool keepsWithRoom = false)

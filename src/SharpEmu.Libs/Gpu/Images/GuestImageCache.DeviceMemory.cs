@@ -15,6 +15,7 @@ public sealed partial class GuestImageCache
     private const ulong MigrationRetryFrames = 30;
     private const int MaxDeviceMemoryReports = 24;
     private const ulong IdleTargetFrames = 30;
+    private const ulong IdleTargetFramesWithoutShortage = 600;
     private const ulong IdleTargetBytesPerFrame = 256 * MiB;
 
     private enum MigrationOutcome
@@ -38,6 +39,7 @@ public sealed partial class GuestImageCache
     private ulong _budget;
     private ulong _migratedSinceBudget;
     private ulong _idleTargetShortfall;
+    private ulong _idleTargetFrames = IdleTargetFrames;
     private ulong _movedOutBytes;
 
     public int SystemMemoryImageCount => _systemMemoryImages.Count;
@@ -240,13 +242,13 @@ public sealed partial class GuestImageCache
     private void MoveIdleTargetsOut(ulong tick)
     {
         var shortfall = Math.Min(_idleTargetShortfall, IdleTargetBytesPerFrame);
-        if (shortfall == 0 || tick < IdleTargetFrames || !_scheduler.Active || _scheduler.Current.IsInvalid)
+        if (shortfall == 0 || !_scheduler.Active || _scheduler.Current.IsInvalid)
         {
             return;
         }
 
         var moved = 0UL;
-        _recencyQueue.ForEachItemAtOrBeforeTick(tick - IdleTargetFrames, imageIdentifier =>
+        if (tick >= _idleTargetFrames) _recencyQueue.ForEachItemAtOrBeforeTick(tick - _idleTargetFrames, imageIdentifier =>
         {
             var image = _slots.TryGet(imageIdentifier);
             if (image is not { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } || image.Backing.InSystemMemory ||
@@ -258,6 +260,11 @@ public sealed partial class GuestImageCache
             moved += MoveOut(image);
             return moved >= shortfall;
         });
+
+        if (moved == 0 && !_nearBudget)
+        {
+            _roomShortfall = _idleTargetShortfall;
+        }
 
         _idleTargetShortfall -= Math.Min(_idleTargetShortfall, moved == 0 ? _idleTargetShortfall : moved);
         if (moved != 0)

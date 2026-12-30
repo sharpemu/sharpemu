@@ -91,6 +91,8 @@ public sealed partial class GuestImageCache
             $"device_allocations={_device.LiveAllocations} device_allocation_limit={_device.MaxMemoryAllocationCount} " +
             $"collection_start_bytes={_collectionStartBytes} collection_enabled={_totalUsedMemory >= _collectionStartBytes} " +
             $"pressure_bytes={_memoryPressureBytes} critical_bytes={_criticalMemoryBytes} " +
+            $"has_budget={_hasBudget} near_budget={_nearBudget} sampled_budget={_sampledBudget} sampled_usage={_sampledUsage} " +
+            $"room_shortfall={_roomShortfall} buffer_bytes={_bufferCache.TotalUsedMemory} moved_out_bytes={_movedOutBytes} " +
             $"destroy_pending_bytes={Volatile.Read(ref _pendingDestroyBytes)} destroy_reclaims={Interlocked.Read(ref _destroyedImageReclaims)}");
         Console.Error.WriteLine($"[GPU][INFO] ImageMemoryPaths exact_matches={_exactImageMatches} overlap_matches={_overlapImageMatches} " +
             $"empty_searches={_emptyImageSearches} unmatched_overlaps={_unmatchedImageOverlaps} candidates={_collectionCandidates} " +
