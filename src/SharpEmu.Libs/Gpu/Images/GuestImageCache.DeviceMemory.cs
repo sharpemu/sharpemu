@@ -41,6 +41,21 @@ public sealed partial class GuestImageCache
     private ulong _idleTargetShortfall;
     private ulong _idleTargetFrames = IdleTargetFrames;
     private ulong _movedOutBytes;
+    private StagedMove? _stagedMove;
+    internal ulong StagedMoveBytes = 32 * MiB;
+
+    private sealed class StagedMove(ResourceSlotIdentifier slot, CachedImage image, CachedImage replacement, ulong lastUse)
+    {
+        internal readonly ResourceSlotIdentifier Slot = slot;
+        internal readonly CachedImage Image = image;
+        internal readonly CachedImage Replacement = replacement;
+        internal readonly ulong LastUse = lastUse;
+        internal readonly ulong LastWrite = image.GpuWriteTick;
+        internal readonly int Generation = image.BackingGeneration;
+        internal readonly ulong Size = image.Backing.AllocationSize;
+        internal ImageAccessState State = image.Backing.State;
+        internal uint Row;
+    }
 
     public int SystemMemoryImageCount => _systemMemoryImages.Count;
 
@@ -49,6 +64,7 @@ public sealed partial class GuestImageCache
 
     private void ManageDeviceMemory(ulong tick)
     {
+        ContinueStagedMove();
         MoveIdleTargetsOut(tick);
         var exhaustions = _device.DeviceLocalExhaustions;
         if (exhaustions != _observedExhaustions)
@@ -242,7 +258,7 @@ public sealed partial class GuestImageCache
     private void MoveIdleTargetsOut(ulong tick)
     {
         var shortfall = Math.Min(_idleTargetShortfall, IdleTargetBytesPerFrame);
-        if (shortfall == 0 || !_scheduler.Active || _scheduler.Current.IsInvalid)
+        if (shortfall == 0 || !_scheduler.Active || _scheduler.Current.IsInvalid || (_stagedMove is not null && !_nearBudget))
         {
             return;
         }
@@ -252,13 +268,20 @@ public sealed partial class GuestImageCache
         {
             var image = _slots.TryGet(imageIdentifier);
             if (image is not { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } || image.Backing.InSystemMemory ||
-                image.Binding.IsBound || image.Binding.IsTarget || image.Uses.VideoOut || !CanMoveBacking(image))
+                image.Binding.IsBound || image.Binding.IsTarget || image.Uses.VideoOut || !CanMoveBacking(image) || ReferenceEquals(_stagedMove?.Image, image))
             {
                 return false;
             }
 
+            if (!_nearBudget && image.Backing.AllocationSize > 2 * StagedMoveBytes)
+            {
+                if (moved != 0) return true;
+                moved = StartStagedMove(imageIdentifier, image);
+                return moved != 0;
+            }
+
             moved += MoveOut(image);
-            return moved >= shortfall;
+            return moved >= (_nearBudget ? shortfall : Math.Min(shortfall, 2 * StagedMoveBytes));
         });
 
         if (moved == 0 && !_nearBudget)
@@ -274,6 +297,65 @@ public sealed partial class GuestImageCache
         }
     }
 
+    private static bool CanStage(CachedImage image) =>
+        image.Backing is { ImageType: ImageType.Type2D, MipLevels: 1, Layers: 1, Samples: 1, SubresourceStates: null or { Count: 0 } } &&
+        CachedImage.CompressedBlockSide(image.Backing.Format) == 1;
+
+    private ulong StartStagedMove(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        if (!CanStage(image)) return 0;
+        var replacement = new CachedImage(_device, _scheduler, _backing, image.Description, systemMemoryOnly: true);
+        if (!replacement.Backing.Exists)
+        {
+            replacement.Dispose();
+            return 0;
+        }
+
+        _stagedMove = new StagedMove(imageIdentifier, image, replacement, _recencyQueue.GetLastUseTick(image.RecencyEntryIndex));
+        Interlocked.Add(ref _pendingBudgetBytes, (long)_stagedMove.Size);
+        ContinueStagedMove();
+        return image.Backing.AllocationSize;
+    }
+
+    private void ContinueStagedMove()
+    {
+        if (_stagedMove is not { } move || !_scheduler.Active || _scheduler.Current.IsInvalid) return;
+        var image = move.Image;
+        if (!IsUntouched(move))
+        {
+            _stagedMove = null;
+            Interlocked.Add(ref _pendingBudgetBytes, -(long)move.Size);
+            RetireAfterCurrentTick(move.Replacement);
+            if (image.Registered && ReferenceEquals(_slots.TryGet(move.Slot), image)) _recencyQueue.Touch(image.RecencyEntryIndex, _collectionTick);
+            return;
+        }
+
+        var height = image.Backing.Extent.Height;
+        var rows = (uint)Math.Clamp(StagedMoveBytes * height / move.Size, 1, height - move.Row);
+        move.Replacement.CopyRowsFrom(image, move.Row, rows);
+        move.Row += rows;
+        move.State = image.Backing.State;
+        if (move.Row < height) return;
+        _stagedMove = null;
+        FinishMoveOut(image, move.Replacement, move.Size);
+    }
+
+    private bool IsUntouched(StagedMove move)
+    {
+        var image = move.Image;
+        return ReferenceEquals(_slots.TryGet(move.Slot), image) && image is { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } &&
+            !image.Binding.IsBound && !image.Binding.IsTarget && !image.Uses.VideoOut && image.Backing.SubresourceStates is null or { Count: 0 } &&
+            image.BackingGeneration == move.Generation && image.GpuWriteTick == move.LastWrite && image.Backing.State == move.State &&
+            _recencyQueue.GetLastUseTick(image.RecencyEntryIndex) == move.LastUse;
+    }
+
+    private void DisposeStagedMove()
+    {
+        if (_stagedMove is not { } move) return;
+        _stagedMove = null;
+        move.Replacement.Dispose();
+    }
+
     // Returns the device-local bytes that are free once the GPU has copied the contents.
     private ulong MoveOut(CachedImage image)
     {
@@ -286,17 +368,22 @@ public sealed partial class GuestImageCache
 
         var size = image.Backing.AllocationSize;
         replacement.CopyFrom(image);
+        // A sample of the budget counts them as on their way until the GPU is done with them (ShouldScanImages).
+        Interlocked.Add(ref _pendingBudgetBytes, (long)size);
+        FinishMoveOut(image, replacement, size);
+        return size;
+    }
+
+    private void FinishMoveOut(CachedImage image, CachedImage replacement, ulong size)
+    {
         image.ExchangeBacking(replacement);
         image.MovedOutIdle = true;
         InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-        // A sample of the budget counts them as on their way until the GPU is done with them (ShouldScanImages).
-        Interlocked.Add(ref _pendingBudgetBytes, (long)size);
         _scheduler.QueueCompletionAction(() =>
         {
             replacement.Dispose();
             Interlocked.Add(ref _pendingBudgetBytes, -(long)size);
         });
-        return size;
     }
 
     // Moves the image to a new device-local backing as the budget moves an image placed in system memory.
@@ -313,6 +400,13 @@ public sealed partial class GuestImageCache
         using var held = _lock.Hold();
         _idleTargetShortfall = shortfall;
         MoveIdleTargetsOut(tick);
+    }
+
+    internal bool ContinueStagedMoveForTest()
+    {
+        using var held = _lock.Hold();
+        ContinueStagedMove();
+        return _stagedMove is not null;
     }
 
     internal void ManageDeviceMemoryForTest(ulong tick)
