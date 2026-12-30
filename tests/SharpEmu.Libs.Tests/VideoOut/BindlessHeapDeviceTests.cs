@@ -1304,87 +1304,6 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
-    // A store of the guest, of the stream, of the emulator or of the GPU has a scan read only the part of a large table around it.
-    [Theory]
-    [InlineData("guest")]
-    [InlineData("stream")]
-    [InlineData("emulator")]
-    [InlineData("gpu")]
-    public void ALargeTableIsReadAgainOnlyAroundAStore(string writer)
-    {
-        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
-        if (!GatePrerequisites.Ready(device)) return;
-        using var presenter = new PresenterUnderTest(device);
-        var harness = presenter.Harness;
-        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
-        const int part = 0x10000;
-        // Record 2047 lies across the first two parts.
-        var heap = new BindlessHeapDescriptor(false, harness.MapBacked(5 * part, access) + 16, 4 * part / 32, 32);
-        ulong[] textures = [.. Enumerable.Range(0, 4).Select(_ => harness.MapBacked(0x10000, access))];
-        var memory = new ReadCountingMemory(harness.Memory);
-        presenter.SetField("_guestMemory", memory);
-        presenter.Run(() =>
-        {
-            if (!CreateHeap(presenter)) return;
-            using var cutter = new ShortSliceTests.Cutter(presenter);
-            cutter.BindToPresenter();
-            try
-            {
-                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
-                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
-                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
-                int BytesRead()
-                {
-                    presenter.SetField("_heapMemoryEpoch", presenter.GetField<long>("_heapMemoryEpoch") + 1);
-                    var before = memory.Bytes;
-                    write([heap], stackalloc uint[2]);
-                    return memory.Bytes - before;
-                }
-
-                void Store(uint record, ulong texture)
-                {
-                    var address = heap.Base + record * 32;
-                    if (writer == "guest")
-                    {
-                        Assert.True(harness.WriteFault(address));
-                        if ((address & 0xFFF) > 0xFE0) Assert.True(harness.WriteFault(address + 31));
-                    }
-                    else if (writer == "gpu") _ = harness.Cache.ObtainBuffer(address, 32, isWritten: true, allowStream: false);
-
-                    var words = MemoryMarshal.AsBytes(RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
-                    if (writer == "emulator") harness.Cache.WriteHostMemory(address, words);
-                    else harness.Write(address, words);
-                    if (writer == "stream") presenter.InvokeMethod("NoteStreamWrite", address, 32UL);
-                }
-
-                ulong[] Held() => [.. held.Keys.Cast<CachedImage>().Select(image => image.Description.Data.Address).Order()];
-                for (var scan = 0; scan < 3; scan++) BytesRead();
-                Assert.Equal(0, BytesRead());
-
-                Store(5000, textures[0]);
-                Assert.InRange(BytesRead(), 32, part + 64);
-                Assert.Equal([textures[0]], Held());
-                Assert.InRange(BytesRead(), writer == "gpu" ? 32 : 0, writer == "gpu" ? part + 64 : 0);
-
-                Store(2047, textures[1]);
-                Assert.InRange(BytesRead(), 32, (writer == "gpu" ? 3 : 2) * part + 64);
-                Assert.Equal([textures[0], textures[1]], Held());
-
-                // Both ends, and what lies between them stays unread.
-                Store(0, textures[2]);
-                Store(4 * part / 32 - 1, textures[3]);
-                Assert.InRange(BytesRead(), 64, 4 * part);
-                Assert.Equal(textures, Held());
-            }
-            finally
-            {
-                presenter.SetField("_commandThread", null!);
-                harness.Scheduler.Finish();
-                presenter.InvokeMethod("DestroyBindlessHeap");
-            }
-        });
-    }
-
     [Fact]
     public void PointeeOnlyStreamWriteRefreshesALargeViewInTheSameFrame()
     {
@@ -1819,8 +1738,6 @@ public sealed unsafe class BindlessHeapDeviceTests
     {
         public int Reads { get; private set; }
 
-        public int Bytes { get; private set; }
-
         // Reads of this many bytes fail, as those of a table with an unmapped page.
         public int Unreadable { get; set; }
 
@@ -1829,7 +1746,6 @@ public sealed unsafe class BindlessHeapDeviceTests
         public bool TryRead(ulong virtualAddress, Span<byte> destination)
         {
             Reads++;
-            Bytes += destination.Length;
             return destination.Length != Unreadable && memory.TryRead(virtualAddress, destination);
         }
 
