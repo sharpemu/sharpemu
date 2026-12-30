@@ -699,6 +699,33 @@ public sealed class PresenterSubmissionTests
         Assert.NotSame(standalone, Next(0));
     }
 
+    // Only a staging buffer must outlive the draw's preparation. A stage memo reuses its bindings for later draws, on a
+    // worker too: a packet that held them would reset them under it.
+    [Fact]
+    public void ARetirementPacketHoldsOnlyTheBindingsWithStagingBuffers()
+    {
+        var type = NewNested("SubmissionUploadResources").GetType();
+        var batch = (IList)Activator.CreateInstance(typeof(List<>).MakeGenericType(type))!;
+        var packet = type.GetMethod("BeginPacket")!.Invoke(null, [batch, null, "draw", 1, true, false])!;
+        object Texture(string? field = null, object? value = null)
+        {
+            var texture = NewNested("TextureResource");
+            if (field is not null) Set(texture, field, value!);
+            return texture;
+        }
+
+        var pooled = Texture("Pooled", true);
+        var movie = Texture("StagingBuffer", new Silk.NET.Vulkan.Buffer(7));
+        var memoized = Texture("Preparation", NewNested("StagePreparationMemo"));
+        var bindings = Array.CreateInstance(pooled.GetType(), 3);
+        bindings.SetValue(memoized, 0);
+        bindings.SetValue(pooled, 1);
+        bindings.SetValue(movie, 2);
+        packet.GetType().GetMethod("Retire")!.Invoke(packet, [bindings]);
+        Assert.Equal(1, Get(packet, "TextureCount"));
+        Assert.Same(movie, ((Array)Get(packet, "Textures")).GetValue(0));
+    }
+
     [Fact]
     public void CollectingCompletedSubmissionsReadsTheTimelineOnce()
     {

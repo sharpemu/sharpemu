@@ -148,6 +148,49 @@ public sealed class RenderExecutorDrawTests : IDisposable
     }
 
     [Fact]
+    public void DrawsOfOneScopeKeepTheirOwnTargetsWhenOneBetweenThemDropsATarget()
+    {
+        static GraphicsPrograms Exporting(uint masks) =>
+            Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = masks }));
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        var banks = Banks(withDepth: true);
+        banks.Context.ColorTargets[1] = RegisterWords.Color(SecondColorBase, 64, 64);
+        banks.Context.RenderTargetMask = 0xFF;
+        banks.Context.ShaderInterface.ColorShaderMask = 0xFF;
+        foreach (var masks in (uint[])[0xFF, 0xFF, 0xF0, 0xFF, 0xFF, 0x0F, 0x0F, 0xFF])
+        {
+            _pipelines.Graphics = Exporting(masks);
+            _executor.DrawIndexed(7, banks, Indexed(6));
+        }
+
+        var both = _host.BegunRenderings[0];
+        Assert.Equal(2u, both.ColorAttachmentCount);
+        Assert.NotEqual(both.ColorAttachments[0].View.Handle, both.ColorAttachments[1].View.Handle);
+        foreach (var index in (int[])[1, 3, 4, 7]) Assert.Equal(both, _host.BegunRenderings[index]);
+        Assert.Equal((1u, both.ColorAttachments[1].View.Handle), (_host.BegunRenderings[2].ColorAttachmentCount, _host.BegunRenderings[2].ColorAttachments[0].View.Handle));
+        foreach (var index in (int[])[5, 6])
+            Assert.Equal((1u, both.ColorAttachments[0].View.Handle), (_host.BegunRenderings[index].ColorAttachmentCount, _host.BegunRenderings[index].ColorAttachments[0].View.Handle));
+        Assert.Equal(3, _host.Calls.Count(static call => call.StartsWith("find_image", StringComparison.Ordinal)));
+        Assert.Equal(8, _host.Calls.Count(static call => call.StartsWith("bind_target 2", StringComparison.Ordinal)));
+    }
+
+    [Fact]
+    public void DroppingTheOnlyColorRestoresTheFullDepthView()
+    {
+        _host.Scope = new DrawScopeToken(1, 1, 1);
+        var banks = Banks(withDepth: true);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthView = 1u << 13 };
+        foreach (var mask in (uint[])[0xF, 0])
+        {
+            _pipelines.Graphics = Programs(pixelStage: Stage(new ShaderProgramInfo { Stage = ShaderStageKind.Pixel, PixelColorExportMasks = mask }));
+            _executor.DrawIndexed(7, banks, Indexed(6));
+        }
+
+        Assert.Equal((1u, 1u), (_host.BegunRenderings[0].ColorAttachmentCount, _host.BegunRenderings[0].Layers));
+        Assert.Equal((0u, 2u), (_host.BegunRenderings[1].ColorAttachmentCount, _host.BegunRenderings[1].Layers));
+    }
+
+    [Fact]
     public void ADrawAcquiresItsTargetsAgainOnceTheScopeOrTheTargetChanges()
     {
         _pipelines.Graphics = Programs(vertexBuffers: [new VertexInputBuffer(VertexBase, 16, 4)]);

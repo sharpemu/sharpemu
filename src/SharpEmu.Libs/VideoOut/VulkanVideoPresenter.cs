@@ -284,6 +284,16 @@ internal static unsafe partial class VulkanVideoPresenter
             return packet;
         }
 
+        // The GPU needs the movie upload buffers until completion. Stage memos and preparation-local bindings
+        // stay with their recording host, which can already be preparing another draw when this packet retires.
+        public void Retire(TextureResource[] textures)
+        {
+            foreach (var texture in textures)
+            {
+                if (texture.StagingBuffer.Handle != 0) Textures[TextureCount++] = texture;
+            }
+        }
+
         public string DebugName = "SharpEmu translated";
         public TextureResource[] Textures = [];
         public int TextureCount;

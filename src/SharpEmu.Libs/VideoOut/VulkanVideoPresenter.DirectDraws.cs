@@ -682,7 +682,7 @@ internal static unsafe partial class VulkanVideoPresenter
             recipe.ReadsAddresses = recipe.Vertex.Program.UsesDeviceAddresses || recipe.Pixel is { Program.UsesDeviceAddresses: true };
             recipe.TextureCount = remembered.Count;
             var colorImages = new List<CachedImage>();
-            foreach (var identifier in _trackedImageBindings)
+            foreach (var (identifier, _) in _trackedImageBindings)
             {
                 if (!_imageCache.TryGetImage(identifier, out var target) || !target.Binding.IsTarget) continue;
                 var data = target.Description.Data;
@@ -951,7 +951,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var targets = new List<GuestImageCache.RememberedTexture>();
             var colors = new List<CachedImage>();
             var depthImage = _hasBoundDepth ? Image(_boundDepth.Image) : null;
-            foreach (var id in _trackedImageBindings)
+            foreach (var (id, _) in _trackedImageBindings)
             {
                 if (!_imageCache.TryGetImage(id, out var target) || !target.Binding.IsTarget) continue;
                 if (recipe.ReadsTarget(target)) return false;

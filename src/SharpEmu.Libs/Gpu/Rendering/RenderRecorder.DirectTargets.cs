@@ -39,7 +39,7 @@ internal sealed partial class RenderRecorder
             (kept.AdjustedTargets & (1u << index)) == 0 && SameColorTarget(in target.Resolution, in kept.RequestedColors[index]);
     }
 
-    internal void KeepDirectTargets(ResolvedDraw template) => KeepTargets(template, ref _directTargets);
+    internal void KeepDirectTargets(ResolvedDraw template) => KeepTargets(template, ref _directTargets, reusedAttachments: false);
 
     // The targets a draw writes as its registers name them: its depth target with the shape of the pass, then its colors. Draws of equal names find the
     // same images, whatever images those are.

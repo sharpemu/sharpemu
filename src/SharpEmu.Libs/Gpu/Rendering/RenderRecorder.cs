@@ -30,6 +30,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private readonly KeptPipeline _pipeline = new();
     private readonly InPlaceDraw _inPlace = new();
     private DrawState _scratchState = DrawState.Create();
+    // Direct draws can replace the kept targets without updating the scratch draw.
+    private bool _scratchHasFoundTargets;
+    private bool _scratchHasRendering;
     private long _sequence;
     private static int _meshDrawsOverLimits;
     private static readonly ThreadCounter _inPlaceDraws = new();
@@ -281,13 +284,15 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             _host.KeepDepthAttachment(in state.Depth);
         }
 
-        state.Rendering = kept.Rendering;
+        if (!_scratchHasRendering) state.Rendering = kept.Rendering;
+        _scratchHasRendering = true;
         return true;
     }
 
     private void NoteFoundTargets(in DrawState requested, ref DrawState state)
     {
         var kept = _inPlace;
+        _scratchHasFoundTargets = false;
         kept.FoundCount = state.ColorCount;
         kept.FoundLayout = requested.Targets;
         kept.AdjustedTargets = 0;
@@ -331,7 +336,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
     private static bool IdenticalBytes<T>(in T left, in T right) where T : unmanaged =>
         MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in left)).SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<T>(in right)));
 
-    private void KeepTargets(ResolvedDraw record, ref DrawState state)
+    private void KeepTargets(ResolvedDraw record, ref DrawState state, bool reusedAttachments)
     {
         var kept = _inPlace;
         var token = _host.DrawScope;
@@ -343,6 +348,8 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         kept.VertexProgram = state.Programs.Vertex.Id;
         kept.PixelProgram = state.Programs.Pixel.Id;
         kept.PixelActive = state.PixelActive;
+        if (reusedAttachments) return;
+
         kept.AcquiredCount = state.ColorCount;
         for (var index = 0; index < state.ColorCount; index++)
         {
@@ -352,6 +359,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
         kept.DepthView = state.Depth.View;
         kept.Rendering = state.Rendering;
+        _scratchHasRendering = Unsafe.AreSame(ref state, ref _scratchState);
     }
 
     private bool HoldsFoundTargets()
@@ -379,6 +387,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
 
             ref var depth = ref state.Rendering.DepthStencilAttachment;
             depth = depth with { DepthClear = state.Depth.Target.State.DepthClearEnabled, StencilClear = state.Depth.Target.State.StencilClearEnabled };
+            _inPlace.Rendering = state.Rendering;
         }
 
         _host.BeginRendering(in state.Rendering);
@@ -472,7 +481,23 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
 
         ref var state = ref _scratchState;
-        DrawState.CopyBound(ref state, in record.State);
+        var restoreMask = 0u;
+        var inPlace = record.Kind == ResolvedDrawKind.Draw && RepeatsPreviousTargets(record, in record.State, _host.DrawScope, out restoreMask);
+        if (inPlace && _scratchHasFoundTargets && InPlaceByTargets && record.State.Targets.Matches(_inPlace.FoundLayout))
+        {
+            // RestoreFoundTargets will bind the images again. The next acquisition supplies views and pending clears.
+            DrawState.CopyPrograms(ref state, in record.State);
+            for (var index = 0; index < state.ColorCount; index++) state.Colors[index].View = default;
+            state.Depth.View = default;
+            state.Depth.MetadataClear = state.Depth.StencilMetadataClear = false;
+            restoreMask = 0;
+        }
+        else
+        {
+            DrawState.CopyBound(ref state, in record.State);
+        }
+
+        _scratchHasFoundTargets = false;
         if (record.Kind != ResolvedDrawKind.Draw)
         {
             _inPlace.Valid = false;
@@ -508,7 +533,6 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 break;
             case ResolvedDrawKind.Draw:
             {
-                var inPlace = RepeatsPreviousTargets(record, in state, _host.DrawScope, out var restoreMask);
                 if (inPlace)
                 {
                     RestoreFoundTargets(ref state, restoreMask);
@@ -521,6 +545,9 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 }
 
                 RecordDrawCommands(record, ref state, inPlace, out issuedRun);
+                // Dropping a color compacts the slots. Acquiring depth can also narrow its view to the color layers.
+                _scratchHasFoundTargets = state.ColorCount == _inPlace.FoundCount && record.State.Targets.Matches(_inPlace.FoundLayout) &&
+                    (!state.DepthResolved || state.Depth.Target.Target.Request.View.LayerCount == _inPlace.FoundDepthState.Target.Request.View.LayerCount);
                 break;
             }
         }
@@ -836,6 +863,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
                 _inPlaceRefused.Increment();
             }
 
+            _scratchHasRendering = false;
             state.Rendering = AcquireAttachments(ref state);
         }
 
@@ -1059,7 +1087,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
         }
         else
         {
-            KeepTargets(record, ref state);
+            KeepTargets(record, ref state, reusedAttachments);
             if (meshInput is null && indirectMesh is null && imageSnapshot == 0)
             {
                 var canShareRun = issuedRun || (record.IndirectOffsets is null && _host.IsRecordingWorker &&
@@ -1431,7 +1459,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             SetDrawDebugPhase(submitId, in draw, 0x600);
         }
 
-        KeepTargets(record, ref state);
+        KeepTargets(record, ref state, reusedAttachments: true);
         if (record.SetAutoDebug)
         {
             SetDrawDebugPhase(submitId, in draw, 0x700);
@@ -1863,7 +1891,7 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             record.PrimitiveRestart,
             state.Programs.DisableBlending);
         var kept = _pipeline;
-        if (kept.Valid && kept.Key == key && kept.Rendering.Equals(state.Rendering))
+        if (kept.Valid && kept.Key == key && kept.Rendering.Matches(in state.Rendering))
         {
             return kept.Handle;
         }

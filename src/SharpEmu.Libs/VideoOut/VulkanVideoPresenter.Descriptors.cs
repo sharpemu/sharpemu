@@ -1013,24 +1013,12 @@ internal static unsafe partial class VulkanVideoPresenter
             return texture;
         }
 
-        // Binding descriptions are large (an image request carries its whole mip layout) and one is made
-        // per shader image per draw, so they are reused once the submission that read them has retired.
-        // Sized for the bindings of every draw still in flight (a few frames of a thousand draws each);
-        // a smaller cap drops returns during busy scenes and the pool allocates again.
-        private const int MaxPooledTextureResources = 32768;
-        private const int TextureResourceBatch = 64;
-        private static readonly SharedObjectPool<TextureResource> SharedTextureResources = new(MaxPooledTextureResources, TextureResourceBatch);
+        // Each recording host rents and returns its own CPU binding descriptions within a preparation.
         private Stack<TextureResource>? _texturePool;
 
         private TextureResource RentTextureResource()
         {
-            var local = _texturePool ??= new Stack<TextureResource>(TextureResourceBatch);
-            if (local.Count == 0)
-            {
-                SharedTextureResources.TakeBatch(local);
-            }
-
-            if (local.TryPop(out var texture))
+            if (_texturePool is { } pool && pool.TryPop(out var texture))
             {
                 texture.InPool = false;
                 return texture;
@@ -1058,10 +1046,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             texture.Reset();
             texture.InPool = true;
-            if (!SharedTextureResources.Return(texture))
-            {
-                texture.InPool = false;
-            }
+            (_texturePool ??= new Stack<TextureResource>()).Push(texture);
         }
 
         // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
@@ -2759,8 +2744,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void ReturnStageScratch(PreparedStageBindings stage)
         {
-            // CommitBindings copies texture references into submission-owned
-            // storage. These CPU descriptions are no longer referenced by GPU work.
+            // GPU work references the views and the staging buffers CommitBindings kept, not these CPU descriptions.
+            // A preparation that failed halfway leaves empty slots.
+            foreach (var texture in stage.Descriptors.Images)
+            {
+                if (texture is { Pooled: true }) ReturnTextureResource(texture);
+            }
+
             Scratch.Images.Return(stage.Descriptors.Images);
             if (!stage.SharesMemoInputs)
                 Scratch.Samplers.Return(stage.Descriptors.Samplers);
@@ -2871,7 +2861,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var writeCount = 0;
             var bufferCount = 0;
             var imageCount = 0;
-            var textureCount = 0;
+            var stagingCount = 0;
             var maxStageImages = 0;
             foreach (var prepared in stages)
             {
@@ -2900,9 +2890,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 }
 
-                // A memo keeps its own.
-                foreach (var texture in stage.Textures)
-                    if (texture.Preparation is null) textureCount++;
                 maxStageImages = Math.Max(maxStageImages, stage.Textures.Length);
             }
 
@@ -2945,7 +2932,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var writeIndex = 0;
             var pixelWriteStart = -1;
             var uploadStage = bindPoint == PipelineBindPoint.Compute ? PipelineStageFlags.ComputeShaderBit : PipelineStageFlags.FragmentShaderBit;
-            var pack = textureCount <= 64 && preparation.FeedbackSnapshots is not { Count: > 0 } && preparation.OverflowBuffers.Count == 0;
+            var pack = preparation.FeedbackSnapshots is not { Count: > 0 } && preparation.OverflowBuffers.Count == 0;
             fixed (DescriptorBufferInfo* bufferInfoPointer = bufferInfos)
             fixed (DescriptorImageInfo* imageInfoPointer = imageInfos)
             {
@@ -2975,14 +2962,15 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         _committedTextureSets[textureSlot] = stage.Memoized && stage.Memo is { Valid: true } committedMemo ? committedMemo : null;
                     }
+
+                    // Only host movie uploads have staging buffers. Count them while checking for transfers.
+                    var beforeUploads = stagingCount;
                     foreach (var texture in stage.Textures)
                     {
-                        if (texture.IsHostMovie && texture.NeedsUpload)
-                        {
-                            EndRendering();
-                            break;
-                        }
+                        if (texture.StagingBuffer.Handle != 0) stagingCount++;
                     }
+
+                    if (stagingCount != beforeUploads) EndRendering();
 
                     if (!_worker)
                     {
@@ -3205,8 +3193,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var spare = _worker ? null : _presenter._spareSubmissionResources ??= new Stack<SubmissionUploadResources>();
             var batch = _worker ? Requests.Resources : _presenter._batchResources;
             var uploads = SubmissionUploadResources.BeginPacket(batch, spare,
-                bindPoint == PipelineBindPoint.Compute ? "SharpEmu dispatch" : "SharpEmu draw", textureCount, pack, _worker);
-            if (pack)
+                bindPoint == PipelineBindPoint.Compute ? "SharpEmu dispatch" : "SharpEmu draw", stagingCount, pack, _worker);
+            if (uploads.Packed)
             {
                 // Recording the stage textures above can add depth feedback snapshots and overflow buffers after `pack`
                 // was decided; they retire with the packet like an unpacked draw's, or each snapshot image leaks.
@@ -3222,14 +3210,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
-                uploads.Textures = textureCount == 0 ? [] : System.Buffers.ArrayPool<TextureResource>.Shared.Rent(textureCount);
+                uploads.Textures = stagingCount == 0 ? [] : System.Buffers.ArrayPool<TextureResource>.Shared.Rent(stagingCount);
                 uploads.FeedbackSnapshots = preparation.FeedbackSnapshots?.ToArray() ?? [];
                 uploads.OverflowBuffers = preparation.OverflowBuffers.Count == 0 ? null : preparation.OverflowBuffers.ToArray();
             }
 
-            foreach (var prepared in stages)
-                foreach (var texture in ((PreparedStageBindings)prepared).Textures)
-                    if (texture.Preparation is null) uploads.Textures[uploads.TextureCount++] = texture;
+            if (stagingCount != 0)
+            {
+                foreach (var prepared in stages) uploads.Retire(((PreparedStageBindings)prepared).Textures);
+            }
 
             preparation.OverflowBuffers.Clear();
             preparation.Committed = true;
