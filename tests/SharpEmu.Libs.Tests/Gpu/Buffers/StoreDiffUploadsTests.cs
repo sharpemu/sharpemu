@@ -49,6 +49,42 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         Assert.False(uploads.StageSweepPiece(page - 8, staged, static (_, _) => false));
     }
 
+    // Pages prepared by the landing thread give the same shadows as copies made at the publication, also where a readback starts and ends inside a
+    // page, where a page is tracked only afterwards and where one no longer is.
+    [Theory]
+    [InlineData(0, 6)]
+    [InlineData(100, 5)]
+    [InlineData(4096, 3)]
+    public void PreparedPagesMakeTheSameShadows(int from, int pages)
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var size = pages * page - from % page;
+        var bytes = new byte[size];
+        new System.Random(from + pages).NextBytes(bytes);
+        byte[] Staged(bool prepare)
+        {
+            var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 8 * page));
+            uploads.Track(page, 2 * page);
+            uploads.NoteDownloaded(0, new byte[8 * page]);
+            List<(ulong Page, byte[] Bytes)>? prepared = prepare ? [] : null;
+            if (prepare) uploads.PrepareDownloaded((ulong)from, bytes, prepared!);
+            uploads.Track(4 * page, page);
+            uploads.DropShadows(2 * page, page);
+            uploads.NoteDownloaded((ulong)from, bytes, prepared);
+            uploads.ReturnPrepared(prepared);
+            // A page without a shadow comes from the guest.
+            var staged = new byte[8 * page];
+            Assert.True(uploads.StageSweepPiece(0, staged, static (_, destination) =>
+            {
+                destination.Fill(0x5A);
+                return true;
+            }));
+            return staged;
+        }
+
+        Assert.Equal(Staged(false), Staged(true));
+    }
+
     [Fact]
     public void SweepRechecksAShadowCreatedDuringTheGuestRead()
     {
