@@ -64,6 +64,8 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
     // no barycentric VGPRs are allocated. Position inputs still start at v0.
     public bool IsDummyPixelInput(uint enable, uint address) =>
         (address & 0x7F) == 0 && (enable & ~address) == 0x2;
+    // SPI_PS_INPUT_CNTL with OFFSET[5] and FLAT_SHADE passes P0, P1 and P2 unchanged.
+    public uint CustomInterpolationControlMask => (1u << 5) | (1u << 10);
     public bool RequiresOrderedImagePreparation => _imageDetiler is not null;
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;

@@ -113,12 +113,15 @@ public static class PixelStageInputResolver
         }
 
         Span<uint> interpolators = stackalloc uint[PixelInputInfo.InterpolatorCount];
+        var customControl = shader.Frontend?.CustomInterpolationControlMask ?? 0;
         for (var index = 0u; index < inputCount; index++)
         {
             // An unwritten slot maps attribute n to parameter n.
             interpolators[(int)index] = (shaderInterface.PixelInterpolatorWritten & (1u << (int)index)) != 0
                 ? shaderInterface.PixelInterpolatorSettings[index]
                 : index;
+            if (customControl != 0 && (interpolators[(int)index] & customControl) == customControl)
+                customMask |= 1u << (int)index;
             if ((interpolators[(int)index] & PointSpriteTextureBit) != 0 && Interlocked.Exchange(ref _pointSpriteReported, 1) == 0)
             {
                 Console.Error.WriteLine(

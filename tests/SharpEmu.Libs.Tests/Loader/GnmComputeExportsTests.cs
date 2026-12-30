@@ -33,6 +33,27 @@ public sealed class GnmComputeExportsTests
     private const ulong Result = Base + 0x200;
 
     [Fact]
+    public void GcnParameterPassthroughRequiresBothOffsetHighBitAndFlatShade()
+    {
+        var context = Context();
+        var shader = new RegisteredShader(Base, 0, 4, 0, 0, 0, 0);
+        var registers = new ShaderInterfaceRegisters { PixelInterpolatorWritten = 0xF };
+        registers.PixelInterpolatorSettings[0] = 0;
+        registers.PixelInterpolatorSettings[1] = 0x421;
+        registers.PixelInterpolatorSettings[2] = 0x422;
+        registers.PixelInterpolatorSettings[3] = 0x403;
+        registers.PixelInterpolatorSettings[4] = 0x424;
+        PixelInputInfo Resolve(RegisteredShader program) => PixelStageInputResolver.Resolve(context, program,
+            registers, new byte[PixelInputInfo.TargetCount], new ColorComponentMap[PixelInputInfo.TargetCount], 5);
+
+        var gcn = shader with { Frontend = new GcnShaderFrontend() };
+        Assert.Equal(6u, Resolve(gcn).CustomInterpolationMask);
+        Assert.Equal(0u, Resolve(shader).CustomInterpolationMask);
+        registers.PixelInterpolatorSettings[2] = 0x22;
+        Assert.Equal(2u, Resolve(gcn).CustomInterpolationMask);
+    }
+
+    [Fact]
     public void DmaL2PrefetchDoesNotPublishACopyOrConsumeTheNextPacket()
     {
         var runner = new StreamRunner();

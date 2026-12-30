@@ -21,6 +21,7 @@ public interface IShaderFrontend
     bool HasVertexTables => true;
     bool RequiresExplicitBufferLengths => false;
     bool IsDummyPixelInput(uint enable, uint address) => false;
+    uint CustomInterpolationControlMask => 0;
     bool RequiresOrderedImagePreparation => false;
     bool SupportsParallelResolution => true;
     bool RetainsTargetlessDraws => true;
