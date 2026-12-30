@@ -1394,6 +1394,25 @@ public sealed class GnmComputeExportsTests
             var version = GcnImageDescriptor.NormalizationVersion;
             Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, destination, size, out _, out _));
             Assert.Equal(version, GcnImageDescriptor.NormalizationVersion);
+
+            // A later CB binding supplies the padded allocation missing from the storage descriptor.
+            var rendered = attachment with
+            {
+                BaseAddress = source, Info = 0x60730, Attrib = 14,
+                GuestLayoutKey = GcnImageDescriptor.ColorLayoutKey(1920, 14, false),
+            };
+            GcnImageDescriptor.ObserveColorTarget(source, rendered, 1920, 832, 14);
+            version = GcnImageDescriptor.NormalizationVersion;
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, destination, size, out _, out to));
+            Assert.True(GcnImageDescriptor.NormalizationVersion > version);
+            var sampled = new TextureDescriptorWords(GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 2, "test"));
+            Assert.Equal(destination, sampled.BaseAddress);
+            Assert.Equal(GuestTileMode.RenderTarget, sampled.TileMode);
+            Assert.Equal(to.Description.TileMode, sampled.TileMode);
+            Assert.Equal(original, GcnImageDescriptor.Normalize(msaa, ShaderStage.Compute, 1, "test"));
+            version = GcnImageDescriptor.NormalizationVersion;
+            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, destination, size, out _, out _));
+            Assert.Equal(version, GcnImageDescriptor.NormalizationVersion);
         }
         finally
         {

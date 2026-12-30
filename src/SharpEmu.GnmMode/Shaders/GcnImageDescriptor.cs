@@ -246,8 +246,17 @@ public static class GcnImageDescriptor
             var view = new ColorView(destination, to.Pitch, to.GcnTile, to.Words.Width + 1,
                 to.HostHeight, target.Request.Description.GuestFormat);
             if (!ColorTargetViews.TryAdd(view, to))
-                return ColorTargetViews.TryGetValue(view, out var existing) && existing.HostAddress == destination &&
-                    existing.HostTile == to.HostTile && existing.Words.GuestLayoutKey == to.Words.GuestLayoutKey;
+            {
+                if (!ColorTargetViews.TryGetValue(view, out var existing) || existing.HostAddress != destination ||
+                    existing.Words.GuestLayoutKey != to.Words.GuestLayoutKey)
+                    return false;
+                if (existing.HostTile == to.HostTile)
+                    return true;
+                // A later CB binding can reveal enough padded rows for a tiled host image.
+                // Refresh only the copied view, leaving the MSAA attachment registered.
+                if (!ColorTargetViews.TryUpdate(view, to, existing))
+                    return false;
+            }
             if (to.HostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(destination);
             InvalidateNormalizations(NormalizationInvalidation.ColorCopy);
         }
