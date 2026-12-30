@@ -133,6 +133,13 @@ internal sealed class PendingGuestPublications
         return false;
     }
 
+    // A single-page read must account for both pending entries and additions that already retired.
+    internal bool MayTouchPageSince(ulong address, long ordinal)
+    {
+        var slot = FilterSlot(address >> PageShift);
+        return _failure is not null || Volatile.Read(ref _pageFilter[slot]) != 0 || Volatile.Read(ref _pageAdded[slot]) > ordinal;
+    }
+
     // Descriptor and buffer lookups call this often; a range with no pending page skips the lock.
     private bool MayOverlap(ulong address, ulong size)
     {

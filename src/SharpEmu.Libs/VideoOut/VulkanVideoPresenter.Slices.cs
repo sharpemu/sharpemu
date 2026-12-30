@@ -412,6 +412,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public long ReadHostWrites;
         public long ReadFrontendVersion;
         public readonly HashSet<ulong> ReadPieces = [];
+        public readonly List<(ResolveReadLog Reads, long Sequence, long FrontendVersion)> DeferredReads = [];
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorUses = new();
         // Native color clears the worker passed because only their registration was not current; the join applies them.
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorEntries = new();
@@ -571,6 +572,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ReadHostWrites = 0;
             ReadFrontendVersion = 0;
             ReadPieces.Clear();
+            DeferredReads.Clear();
             NativeColorUses.Clear();
             NativeColorEntries.Clear();
             NativeColorClears.Clear();
@@ -1383,7 +1385,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
-                valid = ValidateDeferredItems(slice, segment);
+                valid = ValidateDeferredItems(requests);
             }
 
             if (valid && requests.ItemReads.Count != 0)
@@ -1687,18 +1689,19 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
-        private bool ValidateDeferredItems(RenderSlice slice, SliceSegment segment)
+        private bool ValidateDeferredItems(SliceRequests requests)
         {
-            var end = segment.First + segment.Count;
-            for (var position = segment.First; position < end; position++)
+            var frontendVersion = _translation.KnownFrontendImageVersion ?? 0;
+            foreach (ref readonly var item in CollectionsMarshal.AsSpan(requests.DeferredReads))
             {
-                if (slice.Items[position].Work is { } work && !_translation.ValidateDeferred(work))
+                if (item.FrontendVersion != frontendVersion || !ValidateWorkerReads(item.Reads, item.Sequence))
                 {
                     return false;
                 }
             }
 
-            return true;
+            // A guest thread can invalidate image normalization while the join checks the reads.
+            return frontendVersion == (_translation.KnownFrontendImageVersion ?? 0);
         }
 
         internal void FinishSlice(RenderSlice slice)
@@ -2282,14 +2285,17 @@ internal static unsafe partial class VulkanVideoPresenter
         private static void NoteReadsVersion(SliceRequests requests, AgcExports.DeferredWork work)
         {
             ResolveReadLog reads;
+            long sequence;
             long frontendVersion;
             if (work is AgcExports.DeferredDraw draw)
             {
+                sequence = draw.Sequence;
                 reads = draw.Reads;
                 frontendVersion = draw.FrontendImageVersion;
             }
             else if (work is AgcExports.DeferredDispatch { Cancelled: false } dispatch)
             {
+                sequence = dispatch.Sequence;
                 reads = dispatch.Reads;
                 frontendVersion = dispatch.FrontendImageVersion;
             }
@@ -2298,6 +2304,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
+            requests.DeferredReads.Add((reads, sequence, frontendVersion));
             reads.CollectPieces(requests.ReadPieces);
             var first = requests.ReadsVersion is null;
             requests.ReadsVersion = Math.Min(requests.ReadsVersion ?? reads.Version, reads.Version);

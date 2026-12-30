@@ -5,6 +5,7 @@ using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Direct;
+using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.Libs.Gpu.GpuCommands;
 
@@ -170,6 +171,27 @@ public sealed class ResolveReadLog
     public bool IsClean(int index) => _clean[index];
 
     internal GuestSpan Range(int index) => new(_addresses[index], (ulong)_lengths[index]);
+
+    // Publication and GPU history cover a page, and the write stamps cover at least that much.
+    // Keep the proof only for consecutive reads wholly inside that page.
+    internal int SkipUntouchedPages(int start, PendingGuestPublications publications, HostWriteStamps hostWrites,
+        HostWriteStamps gpuChanges, GuestPageTracker tracker)
+    {
+        var untouched = ulong.MaxValue;
+        for (var index = start; index < Count; index++)
+        {
+            var address = _addresses[index];
+            var size = (ulong)_lengths[index];
+            if (address == 0 || address >= TrackerLayout.SpaceBytes || size == 0 ||
+                address % TrackerLayout.PageBytes + size > TrackerLayout.PageBytes) return index;
+            var page = address / TrackerLayout.PageBytes;
+            if (page == untouched) continue;
+            if (publications.MayTouchPageSince(address, Publications) || hostWrites.WrittenSince(address, size, HostWrites) ||
+                (gpuChanges.WrittenSince(address, size, Version) && tracker.MayHaveGpuWrittenPages(address, size))) return index;
+            untouched = page;
+        }
+        return Count;
+    }
 
     // The granules of guest memory the reads touch (HostWriteStamps).
     internal void CollectPieces(HashSet<ulong> pieces)
