@@ -763,7 +763,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     break;
                 }
             }
-            _scheduler.SubmitDeferred();
+            if (_scheduler.SubmissionsHeld) _scheduler.HandOff(_scheduler.CurrentTick - 1);
+            else _scheduler.SubmitDeferred();
         }
 
         private SliceResult RunCommandSlice() => _commandStream.ProcessOne();
