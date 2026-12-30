@@ -132,7 +132,7 @@ public sealed class KernelBatchMapCarveTests
             memory.AttachGpuQueue(relay, null);
             using var stop = new CancellationTokenSource();
             var readFailures = 0;
-            var reader = Task.Run(() =>
+            var reader = TestThread.Run(() =>
             {
                 var context = new CpuContext(test.Memory, Generation.Gen5);
                 while (!stop.IsCancellationRequested)
@@ -140,7 +140,7 @@ public sealed class KernelBatchMapCarveTests
                         if (!context.TryReadUInt64(address + (ulong)page * Page + 8, out var value) || value != 0xA000UL + (ulong)page)
                             Interlocked.Increment(ref readFailures);
             });
-            var mapper = Task.Run(() =>
+            var mapper = TestThread.Run(() =>
             {
                 var mapping = new GuestMapper(test);
                 for (var round = 0; round < 20 && !stop.IsCancellationRequested; round++)
@@ -153,14 +153,14 @@ public sealed class KernelBatchMapCarveTests
             for (var round = 0; round < 4; round++)
             {
                 var entries = Enumerable.Range(0, 16).Select(index => (16 + index, (index + round) % 32)).ToArray();
-                var batch = Task.Run(() => Batch(test, address, entries));
-                Assert.True(batch.Wait(TimeSpan.FromSeconds(30)), "the batch did not finish");
+                var batch = TestThread.Run(() => Batch(test, address, entries));
+                Assert.True(batch.Join(TimeSpan.FromSeconds(30)), "the batch did not finish");
                 Assert.Equal((0, entries.Length), batch.Result);
             }
 
-            Assert.True(mapper.Wait(TimeSpan.FromSeconds(30)), "the guest mapper did not finish");
+            Assert.True(mapper.Join(TimeSpan.FromSeconds(30)), "the guest mapper did not finish");
             stop.Cancel();
-            Assert.True(reader.Wait(TimeSpan.FromSeconds(30)));
+            Assert.True(reader.Join(TimeSpan.FromSeconds(30)));
             Assert.Equal(0, readFailures);
         }
         finally

@@ -266,7 +266,7 @@ public sealed class KernelBatchMapGroupTests
             memory.AttachGpuQueue(relay, null);
             using var stop = new CancellationTokenSource();
             var failures = 0;
-            var guest = Task.Run(() =>
+            var guest = TestThread.Run(() =>
             {
                 var context = new CpuContext(test.Memory, Generation.Gen5);
                 var output = test.Output + 0x3000;
@@ -298,13 +298,13 @@ public sealed class KernelBatchMapGroupTests
             for (var round = 0; round < 8; round++)
             {
                 var entries = Enumerable.Range(0, 8).Select(index => (MapDirect, 48 + index, 8 + round + index)).ToArray();
-                var batch = Task.Run(() => Batch(test, address, entries));
-                Assert.True(batch.Wait(TimeSpan.FromSeconds(30)), "the batch did not finish");
+                var batch = TestThread.Run(() => Batch(test, address, entries));
+                Assert.True(batch.Join(TimeSpan.FromSeconds(30)), "the batch did not finish");
                 Assert.Equal(0, batch.Result.Result);
             }
 
             stop.Cancel();
-            Assert.True(guest.Wait(TimeSpan.FromSeconds(30)), "the guest thread did not finish");
+            Assert.True(guest.Join(TimeSpan.FromSeconds(30)), "the guest thread did not finish");
             Assert.Equal(0, failures);
         }
         finally

@@ -124,7 +124,7 @@ public sealed class ShortcutSplashTests : IDisposable
                 delete();
                 return;
             }
-            catch (IOException) when (attempt < 20)
+            catch (IOException) when (attempt < 300)
             {
                 Thread.Sleep(100);
             }

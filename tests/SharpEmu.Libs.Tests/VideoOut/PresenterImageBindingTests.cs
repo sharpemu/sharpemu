@@ -243,6 +243,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
     {
         var info = new ShaderResourceInfo
         {
+            Images = Enumerable.Range(0, 3).Select(_ => new ImageResource()).ToList(),
             Samplers = Enumerable.Range(0, 5).Select(_ => new SamplerResource()).ToList(),
             SampledPairs =
             [
@@ -268,15 +269,15 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         var method = RecordingHostType.GetMethod("ClassifySamplerViews", BindingFlags.Static | BindingFlags.NonPublic)!;
         Func<Format, bool> allFilterable = _ => true;
         method.Invoke(null, [info, images, classes, allFilterable]);
-        Assert.Equal(new byte[] { 1, 3, 0, 0, 0 }, classes);
+        Assert.Equal(new byte[] { 1 | 16, 3 | 16, 0, 0, 0 }, classes);
         // A paired view whose format cannot be min/max filtered marks its sampler (bit 4).
         Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
         method.Invoke(null, [info, images, classes, floatOnly]);
-        Assert.Equal(new byte[] { 1 | 4, 3 | 4, 0, 0, 0 }, classes);
-        SetRequest(images.GetValue(0),
+        Assert.Equal(new byte[] { 1 | 4 | 16, 3 | 4 | 16, 0, 0, 0 }, classes);
+        SetRequest(images.GetValue(0)!,
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
         method.Invoke(null, [info, images, classes, floatOnly]);
-        Assert.Equal(new byte[] { 2, 2, 0, 0, 0 }, classes);
+        Assert.Equal(new byte[] { 2 | 16, 2 | 16, 0, 0, 0 }, classes);
         info.SampledPairs.Clear();
         method.Invoke(null, [info, images, classes, allFilterable]);
         Assert.All(classes, value => Assert.Equal(0, value));
@@ -312,7 +313,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             };
             var words = RegisterWords.Texture(address, guestFormat, 48, 24);
             words[3] = (words[3] & ~0xFFFu) | ViewFormatRules.PackDestinationSelect(4, 0, 0, 1);
-            var binding = presenter.InvokeMethod("ResolveImageBinding", resource, words, new ShaderProgramInfo(), 0)!;
+            var binding = presenter.InvokeMethod("ResolveImageBinding", resource, words, new ShaderProgramInfo(), 0, Array.Empty<uint[]>())!;
             var identifier = (ResourceSlotIdentifier)GetFieldValue(binding, "ImageIdentifier");
             var request = RequestOf(binding);
             var image = harness.Images.GetImage(identifier);
@@ -349,13 +350,13 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             };
             var program = new ShaderProgramInfo();
             var words = RegisterWords.Texture(address, GuestPixelFormat.Bits32Float, 48, 24);
-            var first = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
-            var second = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+            var first = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
+            var second = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
             Assert.Equal(first, second);
 
             // A removed image is not served again: the binding looks the descriptor up afresh.
             harness.Images.DeleteImageForTest(first);
-            var third = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+            var third = (ResourceSlotIdentifier)GetFieldValue(presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
             Assert.True(harness.Images.TryGetImage(third, out var image) && image.Registered);
             presenter.RenderHost.ResetBindings();
         });
@@ -402,7 +403,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             presenter.Run(() =>
             {
                 var found = (ResourceSlotIdentifier)GetFieldValue(
-                    presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0)!, "ImageIdentifier");
+                    presenter.InvokeMethod("ResolveImageBinding", resource, words, program, 0, Array.Empty<uint[]>())!, "ImageIdentifier");
                 if (identifier.IsValid) Assert.Equal(identifier, found);
                 identifier = found;
                 presenter.RenderHost.ResetBindings();
@@ -1096,6 +1097,41 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
 
     // A null descriptor's destination selects are all SEL_0, so a sampled read is 0 in every channel. A store through a null
     // storage descriptor goes to a placeholder of its own and never reaches what a null texture reads.
+    [Fact]
+    public void MixedSampleScopeIgnoresNullTexturesButDetectsItsRealAttachment()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || !_vulkan.DeviceInfo.StorageImageMultisampleSupported) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, new byte[0x10000]);
+        presenter.Run(() =>
+        {
+            var empty = AcquireTexture(presenter, new GuestDrawTexture(0, 1, 1, 0, 0, [], false, false, Descriptor: [], Shape: Sampled2D));
+            var real = AcquireTexture(presenter, Texture(address));
+            var image = (CachedImage)GetFieldValue(real, "CachedImage");
+            var target = new MixedSampleTarget(image, image.Backing.Format, new SubresourceRange(0, 1, 0, 1), false, default);
+            var scope = harness.Images.MixedSamples.Begin(presenter.Command, [target], 64, 64, 1, 4);
+            presenter.SetField("_mixedScope", scope);
+            try
+            {
+                var bindings = Array.CreateInstance(TextureResourceType, 1);
+                bindings.SetValue(empty, 0);
+                Assert.False((bool)presenter.InvokeMethod("ReadsPackedAttachment", bindings)!);
+                bindings.SetValue(real, 0);
+                Assert.True((bool)presenter.InvokeMethod("ReadsPackedAttachment", bindings)!);
+            }
+            finally
+            {
+                presenter.SetField("_mixedScope", null!);
+                harness.Images.MixedSamples.End(presenter.Command, scope);
+            }
+        });
+        harness.Finish();
+        harness.Shutdown();
+    }
+
     [Fact]
     public void NullTexture_ReadsZeroAndStaysApartFromNullStorage()
     {

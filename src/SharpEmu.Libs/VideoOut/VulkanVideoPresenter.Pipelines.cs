@@ -2084,7 +2084,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         SType = StructureType.PipelineMultisampleStateCreateInfo,
                         SampleShadingEnable = parameters.SampleShadingEnable,
-                        RasterizationSamples = ImageDescription.VulkanSampleCount(parameters.Samples),
+                        RasterizationSamples = PipelineStaticParameters.VulkanRasterizationSamples(parameters.Samples),
                         MinSampleShading = 1f,
                         AlphaToCoverageEnable = parameters.AlphaToCoverageEnable,
                     };

@@ -22,7 +22,7 @@ public sealed class Gen5WriteExtentTests
         Assert.True(Gen5WriteExtentAnalysis.MayBound(program));
         Assert.Equal(Gen5WriteExtentRefusal.None, extent.Refusal);
         Assert.Equal((DestinationAddress, (ulong)count * sizeof(uint)), (extent.Address, extent.ByteCount));
-        Assert.Equal([0x3C000000u, 0x3C003C00u], extent.Fill);
+        Assert.Equal([0x3C000000u, 0x3C003C00u], extent.Fill!);
     }
 
     [Theory]

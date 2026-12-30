@@ -282,6 +282,10 @@ internal sealed class RecordingCommandStreamHost : ICommandStreamHost
 
     public bool HasFlipSlot() => FlipSlot;
 
+    public ulong WaitingPicture { get; set; }
+
+    public bool IsFlipPictureWaiting(ulong requestId) => requestId == WaitingPicture;
+
     public ulong PrepareFlip(int handle, int index, int flipMode, long flipArgument)
     {
         Calls.Add($"prepare_flip {handle} {index} {flipMode} {flipArgument}");

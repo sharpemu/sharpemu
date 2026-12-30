@@ -575,6 +575,33 @@ public sealed class RenderExecutorStateTests : IDisposable
         Assert.Contains("imageSamples=4 targetSamples=1", fatal.Message);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void Attachments_OnlySingleSampleColorsUseTemporaries(bool reverse, bool withDepth)
+    {
+        _host.SupportsMixedAttachmentSamples = withDepth;
+        var banks = Banks(withDepth: withDepth);
+        if (withDepth) banks.Context.DepthTarget = RegisterWords.Depth(DepthBase, 64, 64, samplesLog2: 1);
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, GuestTileMode.RenderTarget,
+            samplesLog2: reverse ? 1u : 0u, fragmentsLog2: reverse ? 1u : 0u);
+        banks.Context.ColorTargets[1] = RegisterWords.Color(SecondColorBase, 64, 64, GuestTileMode.RenderTarget,
+            samplesLog2: reverse ? 0u : 1u, fragmentsLog2: reverse ? 0u : 1u);
+        banks.Context.RenderTargetMask = 0xFF;
+        _executor.DrawIndexed(1, banks, Indexed(3));
+
+        var rendering = Assert.Single(_host.BegunRenderings);
+        Assert.Equal(1, _host.MixedSampleFallbackPreparations);
+        Assert.Equal(2u, rendering.ColorAttachmentCount);
+        Assert.Equal(2u, rendering.Samples);
+        Assert.Equal(1u, rendering.SubstitutedColorSamples);
+        Assert.Equal(0u, rendering.ColorSamples);
+        Assert.Equal(!reverse, rendering.ColorAttachments[0].Substituted);
+        Assert.Equal(reverse, rendering.ColorAttachments[1].Substituted);
+    }
+
     [Fact]
     public void Attachments_ADepthSampleMismatchIsFatal()
     {

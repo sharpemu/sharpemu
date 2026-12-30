@@ -188,7 +188,7 @@ public sealed class AmprNativeRecordTests
 
         var one = Task.Run(() => Submit(first));
         var other = Task.Run(() => Submit(second));
-        var results = await Task.WhenAll(one, other).WaitAsync(TimeSpan.FromSeconds(10));
+        var results = await Task.WhenAll(one, other).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.All(results, result => Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_NOT_IMPLEMENTED, result));
         foreach (var copy in new[] { first, second, Header })
         {

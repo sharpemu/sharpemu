@@ -6,6 +6,7 @@ using System.Text;
 using SharpEmu.Core;
 using SharpEmu.Core.Loader;
 using SharpEmu.Core.Memory;
+using SharpEmu.HLE.Host.Windows;
 using SharpEmu.GnmMode.Loader;
 using SharpEmu.GnmMode;
 using SharpEmu.HLE;
@@ -40,6 +41,37 @@ public sealed class GnmLoaderTests : IDisposable
         Assert.Equal(Assert.Single(image.ImportStubs).Key, Read64(memory, 0x400200));
         Assert.Equal(0x400240UL, Read64(memory, 0x400208));
         Assert.Equal(0x20UL, image.TlsMemorySize);
+        Assert.Equal(0x12345678UL, Read64(memory, 0x400300));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FixedAddressExecutablesKeepSegmentsEntrySymbolsRelocationsAndTls(bool self)
+    {
+        var bytes = CreateImage(self, fixedAddress: true);
+        Assert.True(GnmLoader.Open(bytes).IsFixedAddress);
+        var memory = new VirtualMemory();
+        var image = new GnmSelfLoader().Load(bytes, memory);
+        Assert.Equal(0x4000A0UL, image.EntryPoint);
+        Assert.Equal(0x400240UL, image.RuntimeSymbols["BBBBBBBBBBB"]);
+        Assert.Equal(0x400260UL, image.InitFunctionEntryPoint);
+        Assert.Equal(Assert.Single(image.ImportStubs).Key, Read64(memory, 0x400200));
+        Assert.Equal(0x400240UL, Read64(memory, 0x400208));
+        Assert.Equal(0x12345678UL, Read64(memory, 0x400300));
+        Assert.Equal(0x20UL, image.TlsMemorySize);
+        Assert.DoesNotContain(memory.SnapshotRegions(), region => region.VirtualAddress == 0x800000);
+    }
+
+    [Fact]
+    public void FixedAddressExecutablesRejectAnOccupiedRange()
+    {
+        var memory = new VirtualMemory();
+        var loader = new GnmSelfLoader();
+        _ = loader.Load(CreateImage(false, fixedAddress: true), memory);
+        var failure = Assert.Throws<InvalidOperationException>(() => loader.LoadAdditional(
+            CreateImage(false, fixedAddress: true), memory, new ModuleManager(), null, null));
+        Assert.Contains("overlaps guest memory", failure.Message);
         Assert.Equal(0x12345678UL, Read64(memory, 0x400300));
     }
 
@@ -342,6 +374,25 @@ public sealed class GnmLoaderTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public void LaunchProbeDistinguishesFixedAndRelocatableImages(bool self, bool fixedAddress)
+    {
+        using var stream = new MemoryStream(CreateImage(self, fixedAddress));
+        stream.Position = 7;
+        Assert.True(GnmLoader.IsGnmExecutable(stream, out var detected));
+        Assert.Equal(fixedAddress, detected);
+        const ulong highEntropyAlwaysOff = 2UL << 20;
+        var expectedPolicy = fixedAddress
+            ? GuestProcessMitigationPolicy.Primary & ~highEntropyAlwaysOff
+            : GuestProcessMitigationPolicy.Primary;
+        Assert.Equal(expectedPolicy, GuestProcessMitigationPolicy.PrimaryForImage(detected));
+        Assert.Equal(7, stream.Position);
+    }
+
     [Fact]
     public void LaunchProbeRecognizesPs4SelfAndElfWithoutConsumingTheStream()
     {
@@ -352,10 +403,11 @@ public sealed class GnmLoaderTests : IDisposable
             Assert.True(GnmLoader.IsGnmExecutable(stream));
             Assert.Equal(7, stream.Position);
         }
-        var ps5 = CreateImage(false);
+        var ps5 = CreateImage(false, fixedAddress: true);
         ps5[8] = 2;
         using var ps5Stream = new MemoryStream(ps5);
-        Assert.False(GnmLoader.IsGnmExecutable(ps5Stream));
+        Assert.False(GnmLoader.IsGnmExecutable(ps5Stream, out var fixedAddress));
+        Assert.False(fixedAddress);
         using var truncatedStream = new MemoryStream(new byte[12]);
         Assert.False(GnmLoader.IsGnmExecutable(truncatedStream));
     }
@@ -378,7 +430,7 @@ public sealed class GnmLoaderTests : IDisposable
         }
     }
 
-    internal static byte[] CreateImage(bool self)
+    internal static byte[] CreateImage(bool self, bool fixedAddress = false)
     {
         var elf = new byte[0x1400];
         "\u007fELF"u8.CopyTo(elf);
@@ -421,6 +473,12 @@ public sealed class GnmLoaderTests : IDisposable
         Dynamic(elf, 5, 0x6100002D, 48);
         Dynamic(elf, 6, 0x6100000F, 33);
         Dynamic(elf, 7, 12, 0x260);
+        if (fixedAddress)
+        {
+            Write16(elf, 16, 0xFE00);
+            foreach (var offset in new[] { 24, 64 + 16, 64 + 3 * 56 + 16, 0x1038, 0x10D0, 0x10E8, 0x10F8, 0x1178 })
+                Write64(elf, offset, BinaryPrimitives.ReadUInt64LittleEndian(elf.AsSpan(offset)) + 0x400000);
+        }
         if (!self)
             return elf;
 

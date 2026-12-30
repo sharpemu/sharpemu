@@ -25,6 +25,17 @@ namespace SharpEmu.Libs.Tests.Loader;
 [Collection(KernelMemoryCompatStateCollection.Name)]
 public sealed class GnmFlipSubmissionTests
 {
+    [Fact]
+    public void DirectFlipUsesTheGnmSubmissionPathAndPreservesInvalidHandleErrors()
+    {
+        using var test = new BackedKernelMemory();
+        var context = new CpuContext(test.Memory, Generation.Gen4);
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "U46NwOiJpys");
+        Assert.Equal(typeof(GnmVideoOutExports), export.Function.Method.DeclaringType);
+        context[CpuRegister.Rdi] = uint.MaxValue;
+        Assert.Equal(unchecked((int)0x8029000B), export.Function(context));
+    }
+
     [Theory]
     [InlineData(false, 1080u)]
     [InlineData(false, 1088u)]
@@ -41,7 +52,7 @@ public sealed class GnmFlipSubmissionTests
         var targetType = exports.GetNestedType("DisplayTarget", BindingFlags.NonPublic)!;
         try
         {
-            targets[source] = Activator.CreateInstance(targetType, [source, destination, 1920u, 1080u]);
+            targets[source] = Activator.CreateInstance(targetType, [source, destination, 1920u, 1080u, 1920UL * allocatedHeight * 4]);
             uint[] gcn = [(uint)(source >> 8), 10u << 20, 1919u | ((allocatedHeight - 1) << 14),
                 (9u << 28) | (10u << 20) | 0xFAC, 1919u << 13, 1u << 31, 0, 0];
             var frontend = new GcnShaderFrontend();

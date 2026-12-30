@@ -139,6 +139,26 @@ public sealed class TranslationKeyTests : IDisposable
         Assert.Equal(Path.Combine(_directory, folder), TranslationDiskCache.Folder);
     }
 
+    [Fact]
+    public void AdditionalBufferFormatsAreKeyedByTheirMapping()
+    {
+        var (key, request) = RecordedRequest();
+        string? FormatKey(uint format, uint number)
+        {
+            var plan = ShaderResourcePlan.Extract(request.Program, request.Stage, request.Hash,
+                request.UserDataBase, request.UserDataCount,
+                decodeAdditionalBufferFormat: value => value == format ? (12u, number) : null);
+            return KeyIn(TranslationDiskCache.Translator, With(Boot), key,
+                new ShaderCompileRequest(plan, request.Resources, request.Bindings));
+        }
+
+        var original = FormatKey(127, 6);
+        Assert.NotNull(original);
+        Assert.Equal(original, FormatKey(127, 6));
+        Assert.NotEqual(original, FormatKey(126, 6));
+        Assert.NotEqual(original, FormatKey(127, 5));
+    }
+
     private string? KeyIn(IReadOnlyList<string> translator, Func<string, string?> variables, ProgramKey key, ShaderCompileRequest request)
     {
         TranslationDiskCache.UseGameFolder(_directory, "backend", translator, variables);

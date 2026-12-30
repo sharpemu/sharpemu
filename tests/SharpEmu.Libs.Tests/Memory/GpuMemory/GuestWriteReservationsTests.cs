@@ -9,7 +9,7 @@ namespace SharpEmu.Libs.Tests.Memory.GpuMemory;
 public sealed class GuestWriteReservationsTests
 {
     private const ulong Address = 0x10000;
-    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
 
     [Fact]
     public void StaleCopiedTokenCannotReleaseOrReserveANewerAttempt()

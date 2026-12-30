@@ -67,7 +67,7 @@ public sealed class StructuredBlockOrderDeviceTests(HeadlessVulkanFixture fixtur
         var (plan, resources, layout) = Prepare(program);
         var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 1, ThreadCountX = 1 };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        using var harness = new ImageTestHarness(vulkan);
+        using var harness = new ImageTestHarness(vulkan!);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var outputs = inputs.Select(input =>
         {

@@ -14,7 +14,7 @@ using SharpEmu.Libs.Gpu.Scheduling;
 
 namespace SharpEmu.GnmMode.Shaders;
 
-// A PS4-only bridge for GCN thin-1D microtiles. AGC's linear texture cache
+// A PS4-only bridge for GCN microtiles and linear-aligned mip chains. AGC's linear texture cache
 // must see the result in guest-backed memory, not an ordinary private mapping.
 internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulong?> allocate)
 {
@@ -38,7 +38,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private ulong _reservedBytes;
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
-        bool Pow2, GuestPixelFormat Format, bool Thick);
+        bool Pow2, GuestPixelFormat Format, bool Thick, bool Linear, bool BiasedPair);
 
     private readonly record struct Shadow(ulong Address, ulong Sample, ulong Content, long Epoch, long Verified, int Interval);
 
@@ -61,8 +61,9 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             failure = $"gcn-tile13-invalid-footprint:width={width},pitch={pitch},layers={layers},levels={levels}";
             return false;
         }
+        var tile = (words[3] >> 20) & 31;
         var key = new ShadowKey(baseAddress, width, height, pitch, layers, sourceLayers == 0 ? layers : sourceLayers, levels, pow2, format,
-            ((words[3] >> 20) & 31) == 19);
+            tile == 19, tile == 8, tile == 8 && ((words[1] >> 20) & 1023) == (5 | (10 << 6)));
         var geometry = GeometryOf(key);
         if (geometry.Failure is { } invalid)
         {
@@ -192,7 +193,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     }
 
     private Geometry GeometryOf(in ShadowKey key) => _geometries.GetOrAdd(
-        new GeometryKey(key.Width, key.Height, key.Pitch, key.Layers, key.SourceLayers, key.Levels, key.Pow2, key.Format, key.Thick), BuildGeometry);
+        new GeometryKey(key.Width, key.Height, key.Pitch, key.Layers, key.SourceLayers, key.Levels, key.Pow2, key.Format, key.Thick, key.Linear), BuildGeometry);
 
     private bool Resolve(ShadowKey key, Geometry geometry, out ulong destination, out string failure, ulong preparedAddress = 0)
     {
@@ -285,6 +286,20 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         var tileElements = key.Thick ? 256u : 64u;
         foreach (var transfer in geometry.Transfers)
         {
+            if (key.Linear)
+            {
+                for (var row = 0u; row < transfer.Height; row++)
+                {
+                    var from = (int)(transfer.TiledOffset + row * transfer.TiledWidth * elementBytes);
+                    var to = (int)(transfer.LinearOffset + row * transfer.Pitch * elementBytes);
+                    var output = linear.AsSpan(to, (int)(transfer.Width * elementBytes));
+                    source.Slice(from, output.Length).CopyTo(output);
+                    // UBNORM stores each signed 16-bit channel with a bias of 32768.
+                    if (key.BiasedPair)
+                        for (var i = 1; i < output.Length; i += 2) output[i] ^= 0x80;
+                }
+                continue;
+            }
             // BC addressing counts 4x4 blocks, not individual texels. Thin microtiles
             // contain 8x8 elements in Morton order, independently of element size.
             for (var y = 0u; y < transfer.Height; y++)
@@ -315,7 +330,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     }
 
     private readonly record struct GeometryKey(uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels, bool Pow2,
-        GuestPixelFormat Format, bool Thick);
+        GuestPixelFormat Format, bool Thick, bool Linear);
 
     private sealed record Geometry(ulong SourceBytes, ulong DestinationBytes, TileTransfer[] Transfers, uint ElementBytes,
         string? Failure);
@@ -326,7 +341,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
 
     private static Geometry BuildGeometry(GeometryKey geometryKey)
     {
-        var (width, height, pitch, layers, sourceLayers, levels, pow2, format, thick) = geometryKey;
+        var (width, height, pitch, layers, sourceLayers, levels, pow2, format, thick, linear) = geometryKey;
         if (!TileGeometry.TryGetElementLayout(format, out var element))
             return Invalid($"gcn-tile13-unsupported-format:{format}");
         if (width == 0 || height == 0 || pitch < width || layers == 0 || sourceLayers < layers ||
@@ -351,9 +366,20 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
                 levelHeight = BitOperations.RoundUpToPowerOf2(levelHeight);
             }
             var alignedPitch = (levelPitch + 7) & ~7u;
-            var alignedHeight = (levelHeight + 7) & ~7u;
-            while ((ulong)alignedPitch * alignedHeight * element.Bytes * (thick ? 4u : 1u) % 256 != 0)
-                alignedPitch += 8;
+            var alignedHeight = linear ? levelHeight : (levelHeight + 7) & ~7u;
+            if (linear)
+            {
+                // Match the guest storage-image address calculation in GcnStorageImageLowering.
+                var rowAlignment = Math.Max(8u, 64u / element.Bytes);
+                var sliceAlignment = Math.Max(64u, 256u / element.Bytes) >> BitOperations.TrailingZeroCount(levelHeight);
+                var alignment = Math.Max(rowAlignment, sliceAlignment);
+                alignedPitch = level == 0 ? pitch : (levelPitch + alignment - 1) & ~(alignment - 1);
+            }
+            else
+            {
+                while ((ulong)alignedPitch * alignedHeight * element.Bytes * (thick ? 4u : 1u) % 256 != 0)
+                    alignedPitch += 8;
+            }
             sourceOffsets[level] = sourceBytes;
             sourcePitches[level] = alignedPitch;
             sourceHeights[level] = alignedHeight;
@@ -452,7 +478,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private bool TryDetileOnGpu(ShadowKey key, Geometry geometry, out ulong destination, ulong preparedAddress = 0)
     {
         destination = 0;
-        if (key.Thick || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
+        if (key.Thick || key.BiasedPair || GnmGpuWrites.Buffers is not { ImageCache: { } images } buffers)
             return false;
         ulong address;
         lock (_gate)
@@ -473,7 +499,22 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             }
             _gpuShadows[key] = new GpuShadow(address, geometry, default);
         }
-        if (!images.TryDetileMemory(key.Source, geometry.SourceBytes, address, (geometry.DestinationBytes + 3) & ~3UL,
+        if (key.Linear)
+        {
+            foreach (var transfer in geometry.Transfers)
+            {
+                var src = key.Source + transfer.TiledOffset;
+                var dst = address + transfer.LinearOffset;
+                if (transfer.TiledWidth == transfer.Pitch)
+                    buffers.CopyBuffer(dst, src, transfer.LinearSize, false, false, onGpu: true);
+                else
+                    for (var row = 0u; row < transfer.Height; row++)
+                        buffers.CopyBuffer(dst + row * transfer.Pitch * geometry.ElementBytes,
+                            src + row * transfer.TiledWidth * geometry.ElementBytes, transfer.Width * geometry.ElementBytes,
+                            false, false, onGpu: true);
+            }
+        }
+        else if (!images.TryDetileMemory(key.Source, geometry.SourceBytes, address, (geometry.DestinationBytes + 3) & ~3UL,
                 geometry.Transfers))
             return false;
         lock (_gate)

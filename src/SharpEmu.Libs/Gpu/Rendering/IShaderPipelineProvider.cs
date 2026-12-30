@@ -139,6 +139,7 @@ public sealed class ComputeProgram
 // The shader and pipeline caches behind the executor.
 public interface IShaderPipelineProvider
 {
+    bool SupportsPositionClipState(ClipControlRegisters clip, uint primitiveType) => false;
     bool MeshShadersSupported => false;
 
     void DumpRejectedGraphics(RegisterBanks banks, bool autoDraw) { }

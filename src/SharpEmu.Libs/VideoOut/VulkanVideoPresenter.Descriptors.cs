@@ -298,15 +298,16 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private readonly record struct ImageBindingKey(ulong Words01, ulong Words23, ulong Words45, ulong Words67, int Length, ShaderImageShape Shape)
+        private readonly record struct ImageBindingKey(ulong Words01, ulong Words23, ulong Words45, ulong Words67, int Length,
+            ShaderImageShape Shape, Format SelectedView)
         {
-            public static ImageBindingKey Of(uint[] words, ShaderImageShape shape)
+            public static ImageBindingKey Of(uint[] words, ShaderImageShape shape, Format selectedView = Format.Undefined)
             {
                 Span<uint> padded = stackalloc uint[8];
                 words.AsSpan(0, Math.Min(words.Length, 8)).CopyTo(padded);
                 return new ImageBindingKey(
                     padded[0] | ((ulong)padded[1] << 32), padded[2] | ((ulong)padded[3] << 32),
-                    padded[4] | ((ulong)padded[5] << 32), padded[6] | ((ulong)padded[7] << 32), words.Length, shape);
+                    padded[4] | ((ulong)padded[5] << 32), padded[6] | ((ulong)padded[7] << 32), words.Length, shape, selectedView);
             }
         }
 
@@ -600,6 +601,7 @@ internal static unsafe partial class VulkanVideoPresenter
             stage.WriteMeshDrawParameters(shaderData);
             stage.WriteObjectId(shaderData);
             stage.WriteQuadCoverage(shaderData);
+            stage.WritePositionClipPlanes(shaderData);
             stage.WriteTessellationData(shaderData);
             stage.WriteCallData(shaderData);
             return shaderData;
@@ -849,7 +851,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"image={index} words={text} reason={reason}");
         }
 
-        private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index)
+        private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index, uint[][] samplers)
         {
             if (words.Length < 4)
             {
@@ -862,7 +864,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker && program.Frontend?.PrepareTexture(words) == false)
                 words = new uint[8];
             var shape = ImageRequestBuilders.ShapeOf(image);
-            var key = ImageBindingKey.Of(words, shape);
+            var selectedView = image.ViewSampler >= 0 && program.Frontend is { } frontend &&
+                samplers[image.ViewSampler] is { Length: >= 4 } sampler &&
+                new TextureDescriptorWords(words).BaseAddress != 0
+                ? frontend.SelectSampledViewFormat(words, sampler)
+                : Format.Undefined;
+            var key = ImageBindingKey.Of(words, shape, selectedView);
             var memos = _imageBindingMemos ??= new Dictionary<ImageBindingKey, ImageBindingMemo>();
             ref var memo = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(memos, key);
             var known = !System.Runtime.CompilerServices.Unsafe.IsNullRef(ref memo);
@@ -877,6 +884,12 @@ internal static unsafe partial class VulkanVideoPresenter
             if (originalSource is null)
             {
                 built = ResolveDirectTexture(words, shape, program, index);
+                if (selectedView != Format.Undefined && !ImageDescription.IsEmptyRange(built.Request.Description.Data) &&
+                    !built.Request.Description.IsDepth)
+                {
+                    built.Request.View = built.Request.View with { Format = selectedView };
+                    built.ViewFormat = selectedView;
+                }
             }
 
             ref readonly var originalResolution = ref (originalSource is not null ? ref originalSource.Value : ref built);
@@ -993,7 +1006,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     $"image=0x{description.Data.Address:X16} size=0x{description.Data.Size:X} " +
                     $"extent={description.Extent.Width}x{description.Extent.Height} pitch={description.Pitch} " +
                     $"guestFormat={(uint)description.GuestFormat} imageTile={(uint)description.TileMode} " +
-                    $"backing={cached.Backing.Extent.Width}x{cached.Backing.Extent.Height} format={cached.Backing.Format} " +
+                    $"backing={cached.Backing.Extent.Width}x{cached.Backing.Extent.Height} format={cached.Backing.Format} view={resolution.Request.View.Format} " +
                     $"depth={descriptor.Depth + 1} type={descriptor.Type} dcc={descriptor.MetadataCompress} " +
                     $"metadata=0x{descriptor.MetadataAddress << 8:X} metaKind={description.Metadata.Kind} " +
                     $"words={string.Join(',', words.Select(static word => word.ToString("X8")))}";
@@ -1067,6 +1080,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // A float view overrides integer views (bit 1 integer, bit 2 float); bit 4 marks a paired view whose format cannot be
         // min/max filtered. Unpaired and movie-only samplers stay unclassified.
         internal const byte UnfilterableMinmaxView = 4;
+        private const byte SelectedImageView = 8;
+        private const byte IndependentImageView = 16;
 
         private static void ClassifySamplerViews(ShaderResourceInfo info, TextureResource[] images, byte[] classes,
             Func<Format, bool> minmaxFilterable)
@@ -1082,6 +1097,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var format = images[pair.Image].Request.View.Format;
                 classes[pair.Sampler] |= ViewFormatRules.IsIntegerFormat(format) ? (byte)1 : (byte)2;
+                classes[pair.Sampler] |= info.Images[(int)pair.Image].ViewSampler == pair.Sampler
+                    ? SelectedImageView : IndependentImageView;
                 if (!minmaxFilterable(format))
                 {
                     classes[pair.Sampler] |= UnfilterableMinmaxView;
@@ -1090,7 +1107,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private Sampler ResolveSampler(SamplerResource sampler, uint[] words, ShaderProgramInfo program, int index, ShaderStageResources stage,
-            bool integerView, bool minmaxFilterable)
+            bool integerView, bool minmaxFilterable, bool imageViewSelected)
         {
             if (words.Length < 4)
             {
@@ -1098,6 +1115,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             Span<uint> native = stackalloc uint[4] { words[0], words[1], words[2], words[3] };
+            if (imageViewSelected && program.Frontend is { } frontend)
+                native[0] = frontend.NormalizeSamplerForSelectedView(native[0]);
             if (!sampler.DepthCompare)
             {
                 native[0] &= ~(0x7u << 12);
@@ -1285,7 +1304,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     ? _presenter.CreateHostMovieTextureResource(movieCandidates![index], plane: 0)
                     : index == hostMovie.Chroma
                         ? _presenter.CreateHostMovieTextureResource(movieCandidates![index], plane: 1)
-                        : ResolveImageBinding(info.Images[index], snapshot.Images[index], program, index);
+                        : ResolveImageBinding(info.Images[index], snapshot.Images[index], program, index, snapshot.Samplers);
             }
 
             prepared.Repeats = repeats;
@@ -1300,7 +1319,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     var classes = samplerClasses[index];
                     descriptors.Samplers[index] = ResolveSampler(info.Samplers[index], snapshot.Samplers[index], program, index, stage,
-                        (classes & 3) == 1, (classes & UnfilterableMinmaxView) == 0);
+                        (classes & 3) == 1, (classes & UnfilterableMinmaxView) == 0,
+                        (classes & (SelectedImageView | IndependentImageView)) == SelectedImageView);
                 }
             }
             finally
@@ -2626,7 +2646,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         BindingOf(stale) = default;
                     }
 
-                    images[index] = ResolveImageBinding(info.Images[index], asNull ? NullImageWords : snapshot.Images[index], program, index);
+                    images[index] = ResolveImageBinding(info.Images[index], asNull ? NullImageWords : snapshot.Images[index], program, index,
+                        snapshot.Samplers);
                     prepared.Memo?.Invalidate();
                 });
         }
@@ -2699,7 +2720,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     NoteUnreadableBinding();
                     ReportSkippedTexture(program, index, prepared.Stage.Resources.Images[index], "its memory is not mapped");
-                    images[index] = binding = ResolveImageBinding(resource, NullImageWords, program, index);
+                    images[index] = binding = ResolveImageBinding(resource, NullImageWords, program, index, prepared.Stage.Resources.Samplers);
                     view = binding.Request.View;
                     image = Image(binding.ImageIdentifier);
                 }

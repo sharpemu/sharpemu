@@ -203,7 +203,7 @@ internal static partial class VulkanVideoPresenter
                     var end = StorePageEnd(address, data.Length, to);
                     var length = end - to;
                     var pageAddress = address + (ulong)to;
-                    ReadOnlySpan<byte> bytes;
+                    scoped ReadOnlySpan<byte> bytes;
                     if (aliased && backing!.TryResolveBackingAlias(pageAddress, (ulong)length, out var alias) && alias != 0)
                     {
                         bytes = new ReadOnlySpan<byte>((void*)alias, length);

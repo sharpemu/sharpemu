@@ -72,6 +72,10 @@ internal interface IGuestGpuBackend
         work();
     }
 
+    void WaitForCapturedFlip()
+    {
+    }
+
     /// <summary>Registers a display buffer with its guest texture format tag.</summary>
     void RegisterKnownDisplayBuffer(ulong address, uint guestFormat);
 

@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
@@ -15,8 +16,10 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed unsafe partial class RenderHostDeviceTests
 {
-    [Fact]
-    public void FullscreenStrip_DoesNotRasterizeTheVertexBeyondTheGuestDescriptor()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FullscreenStrip_ClipsInvalidVerticesAndAppliesPositionPlane(bool positionClip)
     {
         if (!Ready() || !_vulkan.SupportsClipDistance) return;
         using var presenter = new PresenterUnderTest(_vulkan);
@@ -44,7 +47,10 @@ public sealed unsafe partial class RenderHostDeviceTests
         var end = new Gen5ShaderInstruction(24, Gen5ShaderEncoding.Sopp, "SEndpgm", [], [], [], null);
         var plan = ShaderResourcePlan.Extract(new Gen5ShaderProgram(0, [fetch, export, parameter, end]), ShaderStage.Vertex, 1, 0, 0, new HashSet<uint> { 0 });
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
-        var request = new ShaderCompileRequest(plan, resources, BindingLayout.Allocate(resources.Info, [], false, false, false, 0))
+        var clipPlaneCount = positionClip ? 1u : 0u;
+        var layout = BindingLayout.Allocate(resources.Info, [], false, false, false, pushDataStartDword: 2,
+            positionClipPlaneCount: clipPlaneCount);
+        var request = new ShaderCompileRequest(plan, resources, layout)
         {
             EnableGraphicsSubgroupOperations = false,
             VertexInputs = [new ShaderVertexInput(0, 0, 4, 7, false, [])],
@@ -67,9 +73,13 @@ public sealed unsafe partial class RenderHostDeviceTests
         fragment.EndFunction();
         fragment.AddEntryPoint(SpirvExecutionModel.Fragment, main, "main", [input, output]);
         fragment.AddExecutionMode(main, SpirvExecutionMode.OriginUpperLeft);
-        var executor = new RenderExecutor(presenter.RenderHost,
-            new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
-                interpolationShader: fragment.Build(), vertexShader: shader.Spirv, vertexComponents: 4, vertexStride: 24));
+        var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices,
+            interpolationShader: fragment.Build(), vertexShader: shader.Spirv, vertexComponents: 4, vertexStride: 24,
+            positionClipPlaneCount: clipPlaneCount)
+        {
+            PositionClipPlanes = positionClip ? [Vector4.UnitX] : null,
+        };
+        var executor = new RenderExecutor(presenter.RenderHost, provider);
         var banks = Banks(words);
         banks.UserConfig.PrimitiveType = 5;
         presenter.Run(() => executor.DrawAuto(1, banks,
@@ -77,8 +87,11 @@ public sealed unsafe partial class RenderHostDeviceTests
         presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
         harness.Finish();
         var pixels = harness.ReadImageBytes(TargetImage(presenter, words));
-        Assert.All(Enumerable.Range(0, (int)(Size * Size)),
-            index => Assert.Equal(uint.MaxValue, BitConverter.ToUInt32(pixels, index * 4)));
+        for (var index = 0; index < Size * Size; index++)
+        {
+            var expected = positionClip && index % Size < Size / 2 ? 0u : uint.MaxValue;
+            Assert.Equal(expected, BitConverter.ToUInt32(pixels, index * 4));
+        }
         harness.Shutdown();
     }
 }

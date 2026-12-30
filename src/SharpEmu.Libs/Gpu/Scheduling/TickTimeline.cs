@@ -68,4 +68,20 @@ public sealed class TickTimeline
 
         RefreshCompletedTick();
     }
+
+    internal bool TryWait(ulong tick)
+    {
+        if (IsTickComplete(tick))
+        {
+            return true;
+        }
+
+        if (!_device.TryWaitTimeline(tick, out _))
+        {
+            return false;
+        }
+
+        RefreshCompletedTick();
+        return true;
+    }
 }

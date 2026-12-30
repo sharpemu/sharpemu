@@ -326,6 +326,10 @@ public interface ICommandStreamHost
 
     bool HasFlipSlot();
 
+    bool HasCpuFlipSlot() => HasFlipSlot();
+
+    bool IsFlipPictureWaiting(ulong requestId) => false;
+
     // Capture and choose the publication path at the flip's stream position. For a label,
     // the returned predicate says whether it took the ordinary immediate-store path.
     bool TryPostPublicationFlip(int queueId, in EndOfPipeWrite write, out Func<bool>? immediateLabel)

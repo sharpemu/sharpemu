@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using System.Numerics;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.GnmMode.Libraries.VideoOut;
+using Silk.NET.Vulkan;
 
 namespace SharpEmu.GnmMode.Shaders;
 
@@ -52,17 +55,127 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         }
     }
 
-    public ulong CacheDomain => 0x47434E31_0000001B;
+    public ulong CacheDomain => 0x47434E31_00000024;
+    public bool SupersedesCacheDomain(ulong domain) => domain >> 32 == CacheDomain >> 32 && domain < CacheDomain;
     public uint VertexUserDataBase => 0;
     public bool HasVertexTables => false;
     public bool RequiresExplicitBufferLengths => true;
+    // GCN can enable perspective center to keep interpolation running even when
+    // no barycentric VGPRs are allocated. Position inputs still start at v0.
+    public bool IsDummyPixelInput(uint enable, uint address) =>
+        (address & 0x7F) == 0 && (enable & ~address) == 0x2;
+    // SPI_PS_INPUT_CNTL with OFFSET[5] and FLAT_SHADE passes P0, P1 and P2 unchanged.
+    public uint CustomInterpolationControlMask => (1u << 5) | (1u << 10);
     public bool RequiresOrderedImagePreparation => _imageDetiler is not null;
     public bool SupportsParallelResolution => true;
     public bool RetainsTargetlessDraws => false;
+    public bool SupportsPositionClipState(ClipControlRegisters clip, uint primitiveType) =>
+        !clip.UserClipPlaneCullOnly &&
+        // Point-sprite expansion modes do not change clipping for lines or triangles.
+        (clip.UserClipPlanes == 0 || primitiveType != (uint)GuestPrimitiveType.PointList ||
+            clip.UserClipPlaneMode == 0 && !clip.UserClipPlaneNegateY);
+
+    private Vector4[]? _positionClipPlanes;
+
+    public Vector4[]? PositionClipPlanes(ContextRegisters context)
+    {
+        var enabled = context.Clip.UserClipPlanes;
+        if (enabled == 0 || context.Clip.ClipDisable) return null;
+
+        var cached = Volatile.Read(ref _positionClipPlanes);
+        if (cached is not null && cached.Length == BitOperations.PopCount(enabled) && PositionClipPlanesMatch(context, enabled, cached))
+            return cached;
+
+        // Draw records retain their planes, so publish a new immutable array only when coefficients change.
+        var snapshot = new Vector4[BitOperations.PopCount(enabled)];
+        WritePositionClipPlanes(context, enabled, snapshot);
+        Volatile.Write(ref _positionClipPlanes, snapshot);
+        return snapshot;
+    }
+
+    private static bool PositionClipPlanesMatch(ContextRegisters context, uint enabled, Vector4[] planes)
+    {
+        var registers = context.UnmodeledTableRegisters;
+        var next = 0;
+        for (var mask = enabled; mask != 0; mask &= mask - 1)
+        {
+            var register = ContextRegisterOffset.PaClUserClipPlane0X + (uint)BitOperations.TrailingZeroCount(mask) * 4;
+            var plane = planes[next++];
+            if (BitConverter.SingleToUInt32Bits(plane.X) != registers.GetValueOrDefault(register) ||
+                BitConverter.SingleToUInt32Bits(plane.Y) != registers.GetValueOrDefault(register + 1) ||
+                BitConverter.SingleToUInt32Bits(plane.Z) != registers.GetValueOrDefault(register + 2) ||
+                BitConverter.SingleToUInt32Bits(plane.W) != registers.GetValueOrDefault(register + 3)) return false;
+        }
+        return true;
+    }
+
+    public bool TryWritePositionClipPlanes(ContextRegisters context, Span<Vector4> planes)
+    {
+        var enabled = context.Clip.UserClipPlanes;
+        if (context.Clip.ClipDisable || planes.Length != BitOperations.PopCount(enabled)) return false;
+        WritePositionClipPlanes(context, enabled, planes);
+        return true;
+    }
+
+    private static void WritePositionClipPlanes(ContextRegisters context, uint enabled, Span<Vector4> planes)
+    {
+        var next = 0;
+        var registers = context.UnmodeledTableRegisters;
+        float Coefficient(uint offset) => BitConverter.UInt32BitsToSingle(registers.GetValueOrDefault(offset));
+        for (var mask = enabled; mask != 0; mask &= mask - 1)
+        {
+            var register = ContextRegisterOffset.PaClUserClipPlane0X + (uint)BitOperations.TrailingZeroCount(mask) * 4;
+            planes[next++] = new Vector4(Coefficient(register), Coefficient(register + 1), Coefficient(register + 2), Coefficient(register + 3));
+        }
+
+    }
+
     public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.Normalize;
+    public Func<uint, (uint DataFormat, uint NumberFormat)?> DecodeAdditionalBufferFormat => GcnBufferDescriptor.DecodeAdditionalFormat;
     public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalize(words);
     public Func<long> ImageNormalizationVersion => NormalizationVersion;
     public ImageDescriptorNormalizer NormalizeImageDescriptor => _normalizeImageDescriptor;
+    public Func<ImageDimension, uint, ImageDimension> SpecializeSampledImageDimension => SampledImageDimension;
+    public bool SamplerSelectedImageViews => true;
+
+    private const uint ForceDegamma = 1u << 20;
+
+    public uint NormalizeSamplerForSelectedView(uint word0) => word0 & ~ForceDegamma;
+
+    public Format SelectSampledViewFormat(ReadOnlySpan<uint> image, ReadOnlySpan<uint> sampler)
+    {
+        if ((sampler[0] & ForceDegamma) == 0)
+            return Format.Undefined;
+
+        // Vulkan's sRGB view decodes each texel before filtering and preserves alpha.
+        return GuestPixelFormats.HostFormat(new TextureDescriptorWords(image).Format) switch
+        {
+            Format.R8Unorm => Format.R8Srgb,
+            Format.R8G8Unorm => Format.R8G8Srgb,
+            Format.R8G8B8A8Unorm => Format.R8G8B8A8Srgb,
+            Format.B8G8R8A8Unorm => Format.B8G8R8A8Srgb,
+            Format.BC1RgbUnormBlock => Format.BC1RgbSrgbBlock,
+            Format.BC1RgbaUnormBlock => Format.BC1RgbaSrgbBlock,
+            Format.BC2UnormBlock => Format.BC2SrgbBlock,
+            Format.BC3UnormBlock => Format.BC3SrgbBlock,
+            Format.BC7UnormBlock => Format.BC7SrgbBlock,
+            _ => Format.Undefined,
+        };
+    }
+
+    private static ImageDimension SampledImageDimension(ImageDimension dimension, uint format)
+    {
+        // Keep native BC decoding and bind a single row on devices that lack compressed 1D images.
+        if (GuestPixelFormats.BlockCompressedBytes((GuestPixelFormat)format) == 0)
+            return dimension;
+
+        return dimension switch
+        {
+            ImageDimension.Dim1D => ImageDimension.Dim1DOn2D,
+            ImageDimension.Dim1DArray => ImageDimension.Dim1DArrayOn2DArray,
+            _ => dimension,
+        };
+    }
 
     public uint[] NormalizeImageForResolution(ReadOnlySpan<uint> words, ShaderStage stage, ulong shaderHash, string source, bool allowPreparation) =>
         GcnImageDescriptor.Normalize(words, stage, shaderHash, source, _imageDetiler, deferPreparation: true, allowPreparation);

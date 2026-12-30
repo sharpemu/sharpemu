@@ -27,6 +27,7 @@ public sealed record ResourceBranchBlock(ScalarValue? Condition, int[] Successor
 
         var flow = plan.Graph.ControlFlow;
         var blocks = new ResourceBranchBlock[flow.Blocks.Count];
+        List<ResourceBranchBlock>? uncertain = null;
         var hasCondition = false;
         var lastByBlock = new Gen5ShaderInstruction?[blocks.Length];
         var instructionPcs = new HashSet<uint>();
@@ -57,6 +58,17 @@ public sealed record ResourceBranchBlock(ScalarValue? Condition, int[] Successor
                     {
                         var candidate = rewrite(original);
                         if (plan.ValidateRuntimeValue(candidate)) condition = candidate;
+                        else if (last.Opcode == "SCbranchExecz" &&
+                            candidate is { Operation: ScalarOperation.LogicalNot, Operands: [var exec] } &&
+                            UniformMaskGate(exec, 2) is { } gate && plan.ValidateRuntimeValue(gate))
+                        {
+                            // A false scalar gate clears every lane. A true gate still leaves
+                            // a lane-dependent EXEC, so explore both original edges in that case.
+                            uncertain ??= [];
+                            condition = gate;
+                            uncertain.Add(new ResourceBranchBlock(null, successors, []));
+                            successors = [blocks.Length + uncertain.Count - 1, successors[0]];
+                        }
                     }
                 }
             }
@@ -79,7 +91,17 @@ public sealed record ResourceBranchBlock(ScalarValue? Condition, int[] Successor
             hasCondition |= condition is not null;
         }
 
+        if (uncertain is not null) return [.. blocks, .. uncertain];
         return hasCondition ? blocks : [];
+    }
+
+    // S_AND_SAVEEXEC with a mask gated by S_CSELECT and optionally ANDed with VCC.
+    private static ScalarValue? UniformMaskGate(ScalarValue mask, int depth)
+    {
+        if (mask is { Kind: ScalarValueKind.Select, Operands: [var gate, _, { IsConstant: true, Payload: 0 }] })
+            return gate;
+        if (depth == 0 || mask.Operation != ScalarOperation.LogicalAnd) return null;
+        return UniformMaskGate(mask.Operands[1], depth - 1) ?? UniformMaskGate(mask.Operands[0], depth - 1);
     }
 
     // The static buffers a shader writes through, when writes are allowed and every write and atomic goes through one of

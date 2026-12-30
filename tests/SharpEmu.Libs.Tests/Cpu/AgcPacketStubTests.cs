@@ -60,7 +60,7 @@ public sealed unsafe class AgcPacketStubTests
         manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
         var random = new System.Random(unchecked(StableSeed(nid) ^ 0x3C71));
         ulong Garbage(int bits) => random.Next(3) == 0 ? (ulong)random.NextInt64() << bits : 0;
-        ulong Small(int limit, int bits) => (ulong)random.Next(limit) | Garbage(bits);
+        ulong Small(int limit, int bits) => (uint)random.Next(limit) | Garbage(bits);
         ulong Wide() => random.Next(4) switch
         {
             0 => 0,
@@ -105,9 +105,9 @@ public sealed unsafe class AgcPacketStubTests
                 case AgcBuilderStub.CbNop:
                     registers[1] = random.Next(5) switch
                     {
-                        0 => (ulong)random.Next(0, 4) | Garbage(32),
+                        0 => (uint)random.Next(0, 4) | Garbage(32),
                         1 when room >= 0 => AgcExports.BuilderMaximumNopDwords + (ulong)random.Next(2),
-                        _ => (ulong)random.Next(1, 0x60) | Garbage(32),
+                        _ => (uint)random.Next(1, 0x60) | Garbage(32),
                     };
                     break;
                 case AgcBuilderStub.CbReleaseMem:
@@ -125,13 +125,13 @@ public sealed unsafe class AgcPacketStubTests
                     break;
                 case AgcBuilderStub.DcbEventWrite:
                 case AgcBuilderStub.AcbEventWrite:
-                    registers[1] = random.Next(4) == 0 ? 0x38 + (ulong)random.Next(2) | Garbage(8) : Small(0x48, 8);
+                    registers[1] = random.Next(4) == 0 ? 0x38 + (ulong)(uint)random.Next(2) | Garbage(8) : Small(0x48, 8);
                     registers[2] = Wide();
                     break;
                 case AgcBuilderStub.DcbWaitRegMem:
                     registers[1] = Small(3, 8);
                     registers[2] = Small(9, 8);
-                    registers[3] = (ulong)(random.Next(3) == 0 ? random.Next(6) : new[] { 0, 1, 4 }[random.Next(3)]) | Garbage(8);
+                    registers[3] = (uint)(random.Next(3) == 0 ? random.Next(6) : new[] { 0, 1, 4 }[random.Next(3)]) | Garbage(8);
                     registers[4] = Small(5, 8);
                     registers[5] = Wide();
                     stack[0] = (ulong)random.NextInt64();
@@ -168,13 +168,13 @@ public sealed unsafe class AgcPacketStubTests
                     dataPointer = random.Next(12) != 0;
                     registers[4] = random.Next(2) == 0 ? 0 : (ulong)random.Next(1, 0x10000);
                     registers[5] = random.Next(8) == 0
-                        ? AgcExports.BuilderWriteDataMaximumDwords + (ulong)random.Next(1, 3) | Garbage(32)
-                        : (ulong)random.Next(0, 41) | Garbage(32);
+                        ? AgcExports.BuilderWriteDataMaximumDwords + (ulong)(uint)random.Next(1, 3) | Garbage(32)
+                        : (uint)random.Next(0, 41) | Garbage(32);
                     stack[0] = (ulong)random.NextInt64();
                     stack[1] = (ulong)random.NextInt64();
                     break;
                 case AgcBuilderStub.ContextState:
-                    registers[1] = (ulong)random.Next(6) | Garbage(32);
+                    registers[1] = (uint)random.Next(6) | Garbage(32);
                     break;
             }
 

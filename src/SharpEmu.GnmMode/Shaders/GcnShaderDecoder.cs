@@ -278,6 +278,8 @@ public static partial class GcnShaderDecoder
                 24 => "BufferStoreByte", 26 => "BufferStoreShort", 28 => "BufferStoreDword",
                 29 => "BufferStoreDwordx2", 30 => "BufferStoreDwordx4", 31 => "BufferStoreDwordx3",
                 >= 0x30 and <= 0x3D and not 0x34 and var atomic => Gen5ShaderTranslator.MubufOpcodeName(atomic),
+                0x3F => "BufferAtomicFmin",
+                0x40 => "BufferAtomicFmax",
                 _ => string.Empty,
             };
             if ((word & (1u << 15)) != 0 &&

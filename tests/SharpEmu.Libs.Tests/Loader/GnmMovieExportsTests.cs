@@ -15,6 +15,48 @@ public sealed class GnmMovieExportsTests
     private const ulong Base = 0x1_0000_0000;
 
     [Fact]
+    public void LegacyVideoResourceQueryWritesPitchedFrameAndWorkBufferRequirements()
+    {
+        var memory = new FakeCpuMemory(Base, 0x1000);
+        var context = new CpuContext(memory, Generation.Gen4);
+        var query = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "leCAscipfFY");
+        Assert.Equal("sceVideodecQueryResourceInfo", query.Name);
+        Assert.Equal("libSceVideodec", query.LibraryName);
+        Assert.Equal(Generation.Gen4, query.Target);
+        Assert.DoesNotContain(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5),
+            export => export.Nid == query.Nid);
+
+        var config = Base + 0x100;
+        var output = Base + 0x200;
+        Assert.True(context.TryWriteUInt64(config, 40));
+        Assert.True(context.TryWriteUInt32(config + 20, 1281));
+        Assert.True(context.TryWriteUInt32(config + 24, 721));
+        Assert.True(context.TryWriteUInt32(config + 28, 4));
+        Assert.True(memory.TryWrite(output, Enumerable.Repeat((byte)0xAB, 64).ToArray()));
+        Assert.True(context.TryWriteUInt64(output, 56));
+        context[CpuRegister.Rdi] = config;
+        context[CpuRegister.Rsi] = output;
+
+        const ulong frameBytes = 1536UL * 736 * 3 / 2 + 16 * 1024;
+        Assert.Equal(0, query.Function(context));
+        Assert.Equal(0UL, context[CpuRegister.Rax]);
+        Assert.Equal(56UL, Read64(context, output));
+        Assert.Equal(16UL * 1024 * 1024, Read64(context, output + 8));
+        Assert.Equal(0UL, Read64(context, output + 16));
+        Assert.Equal(6 * frameBytes + 8UL * 1024 * 1024, Read64(context, output + 24));
+        Assert.Equal(0UL, Read64(context, output + 32));
+        Assert.Equal(frameBytes, Read64(context, output + 40));
+        Assert.Equal(0xABABABAB00000100UL, Read64(context, output + 48));
+        Assert.Equal(0xABABABABABABABABUL, Read64(context, output + 56));
+
+        Assert.True(context.TryWriteUInt64(output, 48));
+        Assert.Equal(unchecked((int)0x80C10002), query.Function(context));
+        Assert.Equal(48UL, Read64(context, output));
+        context[CpuRegister.Rsi] = 0;
+        Assert.Equal(unchecked((int)0x80C1000F), query.Function(context));
+    }
+
+    [Fact]
     public void Ps4ComputeQueueMemorySetupMatchesTheMoviePlayerCallingConvention()
     {
         var memory = new FakeCpuMemory(Base, 0x1000);

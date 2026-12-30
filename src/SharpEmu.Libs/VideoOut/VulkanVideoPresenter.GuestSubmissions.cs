@@ -137,7 +137,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             using var profile = RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueueSubmit);
-            var tick = deferSubmit ? _scheduler.FlushDeferred([]) : _scheduler.Flush();
+            var held = _scheduler.SubmissionsHeld;
+            var tick = deferSubmit || held ? _scheduler.FlushDeferred([]) : _scheduler.Flush();
+            if (held && !deferSubmit) _scheduler.HandOff(tick);
             _bufferCache?.OnBatchSubmitted();
             return tick;
         }

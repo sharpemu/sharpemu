@@ -141,6 +141,54 @@ public sealed class SubmissionSchedulerTests
     }
 
     [Fact]
+    public void HeldBatchesReachTheQueueInOrderAfterTheRelease()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        scheduler.HoldSubmissions();
+        var recorder = new Thread(() =>
+        {
+            for (var batch = 0; batch < 8; batch++)
+            {
+                scheduler.FlushDeferred([]);
+                scheduler.HandOff(ulong.MaxValue);
+            }
+        }) { IsBackground = true };
+        recorder.Start();
+        var passed = recorder.Join(5000);
+        var early = _device.Submits.Count;
+        scheduler.ReleaseSubmissions();
+        recorder.Join();
+        scheduler.Timeline.Wait(16);
+        Assert.True(passed);
+        Assert.Equal(0, early);
+        Assert.False(scheduler.SubmissionsHeld);
+        Assert.Equal(Enumerable.Range(1, 8).Select(static batch => 2 * (ulong)batch), _device.Submits.Select(static submit => submit.Tick));
+    }
+
+    [Fact]
+    public void WorkNeededAtOnceEndsTheHold()
+    {
+        _device.CompleteOnSubmit = true;
+        using var scheduler = NewActiveScheduler(_device, _rendering);
+        scheduler.HoldSubmissions();
+        var held = scheduler.FlushDeferred([]);
+        scheduler.HandOff(held);
+        Assert.Empty(_device.Submits);
+        scheduler.EnsureSubmitted(held);
+        Assert.False(scheduler.SubmissionsHeld);
+
+        scheduler.HoldSubmissions();
+        scheduler.EnsureSubmitted(held);
+        Assert.True(scheduler.SubmissionsHeld);
+        scheduler.HandOff(scheduler.FlushDeferred([]));
+        var direct = scheduler.Flush();
+        Assert.False(scheduler.SubmissionsHeld);
+        Assert.Equal(new[] { 1UL, 2UL, 3UL }, _device.Submits.Select(static submit => submit.Tick));
+        Assert.Equal(3UL, direct);
+    }
+
+    [Fact]
     public void FailedHandoffNeverWaitsOnTheRejectedTick()
     {
         using var fatal = new FatalScope();
