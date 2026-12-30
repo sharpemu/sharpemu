@@ -4,6 +4,7 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using Silk.NET.Vulkan;
@@ -363,6 +364,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         if (!_shadows.TryGetValue(page, out var shadow) && !_tracked.Contains(page))
             return false;
 
+        if (shadow is not null) Prefetch(shadow.Bytes);
         // Snapshot from guest memory, never from staging, which may be write-combined. The staged bytes are read
         // after this and so are as new; a CPU write in between marks the page dirty again for the next diff.
         if (!guest.TryRead(page, _snapshot))
@@ -396,12 +398,24 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             shadow.Replaced = null;
         }
 
-        _snapshot.CopyTo(shadow.Bytes, 0);
+        // Outside the runs the shadow holds these bytes already. Most pages are rewritten with what they held.
         foreach (var (offset, length) in _runs)
+        {
+            _snapshot.AsSpan(offset, length).CopyTo(shadow.Bytes.AsSpan(offset));
             shadow.Sent?.AsSpan(offset, length).Fill(Set);
+        }
+
         // No copy brings it to StageFromShadows.
         if (_runs.Count == 0) ReleaseKept(page);
         return true;
+    }
+
+    // Neither page is in a cache as a rule: the shadow comes in while the guest page is read.
+    private static unsafe void Prefetch(byte[] bytes)
+    {
+        if (!Sse.IsSupported) return;
+        fixed (byte* first = bytes)
+            for (var line = 0; line < PageBytes; line += 64) Sse.Prefetch0(first + line);
     }
 
     // The replaced bytes outside the runs. They equal the old ones, and what lies between them may be a shader's: only they go.

@@ -232,6 +232,49 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         return runs;
     }
 
+    // Over random stores of the guest, of the emulator and of the queue: a shadow holds the guest's bytes of its last upload, and the copies hold every
+    // byte that differs from the upload before and every one the emulator replaced.
+    [Fact]
+    public void AShadowHoldsThePageOfItsLastUpload()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        const int space = 8 * page;
+        var random = new System.Random(1230);
+        var guest = new FakeCpuMemory(0, space);
+        var uploads = new StoreDiffUploads(guest);
+        uploads.Track(0, space);
+        var held = new byte[space];
+        uploads.NoteDownloaded(0, held);
+        for (var round = 0; round < 400; round++)
+        {
+            var bytes = (byte[])held.Clone();
+            var replaced = new bool[space];
+            for (var store = random.Next(8); store > 0; store--)
+            {
+                var length = random.Next(1, random.Next(3) == 0 ? 3000 : 40);
+                var at = random.Next(space - length);
+                // Often some of the bytes stay as they were.
+                for (var index = at; index < at + length; index++)
+                    if (random.Next(3) != 0) bytes[index] = (byte)random.Next(4);
+                if (random.Next(4) != 0) continue;
+                uploads.NoteReplaced((ulong)at, (ulong)length);
+                Array.Fill(replaced, true, at, length);
+            }
+
+            Assert.True(guest.TryWrite(0, bytes));
+            var copies = new List<BufferCopy> { new(0, 0, space) };
+            ulong total = space;
+            uploads.Apply(0, copies, ref total);
+            var sent = new bool[space];
+            foreach (var copy in copies) Array.Fill(sent, true, (int)copy.DstOffset, (int)copy.Size);
+            for (var index = 0; index < space; index++) Assert.True(sent[index] || (bytes[index] == held[index] && !replaced[index]));
+            var shadows = new byte[space];
+            Assert.True(uploads.StageSweepPiece(0, shadows, static (_, _) => false));
+            Assert.Equal(bytes, shadows);
+            held = bytes;
+        }
+    }
+
     [Fact]
     public void AnIdenticalPageHasNoRuns() =>
         Assert.Empty(Runs(new byte[4096], new byte[4096]));
