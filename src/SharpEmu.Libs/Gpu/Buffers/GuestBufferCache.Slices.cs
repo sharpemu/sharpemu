@@ -280,6 +280,7 @@ public sealed unsafe partial class GuestBufferCache
 
         CompleteGuestPublications?.Invoke(address, size, PublicationAccess.Write);
         using var claim = ReserveGpuWrite(address, size);
+        WithdrawLandings(address, size);
         RequireImageCache().NoteStoreIntoBacking(address, size);
         if (!_backing.TryWriteBacking(address, data))
         {

@@ -316,6 +316,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         IndirectArgumentWrites.Invalidate(address, size);
         if (_tracker.MayHaveGpuDirtyPages(address, size) && _tracker.HasGpuDirtyPages(address, size))
         {
+            WithdrawLandings(address, size);
             using (WriteGpuModified())
             {
                 _gpuModifiedRanges.Remove(address, size);
@@ -335,6 +336,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // The buffer holds other bytes than guest memory, and no download will tell: the next upload of a page is whole.
     internal void NoteBufferDiffers(ulong address, ulong size)
     {
+        WithdrawLandings(address, size);
         ForgetReadBack(address, size);
         _storeDiff.DropShadows(address, size);
     }
@@ -342,6 +344,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // For bytes that the buffer holds, too, or takes in the same step of the queue.
     private bool TryWriteBacking(ulong address, ReadOnlySpan<byte> bytes)
     {
+        WithdrawLandings(address, (ulong)bytes.Length);
         if (!_backing.TryWriteBacking(address, bytes)) return false;
         _storeDiff.NoteDownloaded(address, bytes);
         return true;
@@ -883,6 +886,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 readback.Complete(ticket, abandon ? null : (piece, bytes) =>
                 {
                     var (_, page, shadow, begin) = pages[piece];
+                    WithdrawLandings(page, StoreDiffUploads.PageBytes);
                     if (!_storeDiff.TryMergeShaderBytes(page, shadow, begin, bytes, _backing)) _waitingMerges.Add(page);
                     BumpGpuModifiedVersion(page, StoreDiffUploads.PageBytes);
                 });
@@ -1110,6 +1114,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             var (first, end) = ((span.Address + mask) & ~mask, span.End & ~mask);
             if (first >= end || !_gpuModifiedRanges.Overlaps(first, end - first)) continue;
+            WithdrawLandings(first, end - first);
             using (WriteGpuModified())
             {
                 _gpuModifiedRanges.Remove(first, end - first);
@@ -1169,6 +1174,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // alsoInGuestMemory: the caller writes the bytes there too, so no readback or read-ahead has to wait for this write.
     private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported, bool alsoInGuestMemory = false)
     {
+        if (!alsoInGuestMemory) WithdrawLandings(address, size, wait: false);
         WrittenRangeMarks++;
         if (!_gpuModifiedRanges.Contains(address, size))
         {
@@ -1524,6 +1530,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         using var managedWriteClaim = ReserveGpuWrite(guestAddress, (ulong)data.Length);
+        WithdrawLandings(guestAddress, (ulong)data.Length);
         if (!_backing.TryWriteBacking(guestAddress, data))
         {
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
@@ -1764,6 +1771,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
     {
+        WithdrawLandings(guestAddress, size);
         NoteWrittenBehindStores(guestAddress, size);
         if (size <= int.MaxValue && _backing.TryEnterBackingAliasAccess(out var lease))
         {
@@ -1940,6 +1948,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
         using var managedWriteClaim = ReserveGpuWrite(destination, size);
+        WithdrawLandings(destination, size);
         if (!TryMirrorAliases(destination, source, size) && !TryMirrorBounced(destination, source, size))
         {
             return;
@@ -3264,6 +3273,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
         finally
         {
+            // A failed device wait can interrupt the drain with other readers still in flight.
+            if (!drained) WithdrawLandings(0, ulong.MaxValue);
             lock (_shutdownGate)
             {
                 _outcome = drained ? ShutdownOutcome.Drained : ShutdownOutcome.Failed;
@@ -3280,6 +3291,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         StopProtectionThread();
+        WithdrawLandings(0, ulong.MaxValue);
         _disposed = true;
         _tracker.ApplyPendingGpuProtections();
         _registry.Dispose();
@@ -3345,28 +3357,23 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     {
                         beginStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                         // Threads that fault on one window together all get here: the first one's transfer serves the rest.
-                        // A read-ahead is taken below, where it can land at once.
-                        if (guestFault && allowPending && FindSharedTransfer(guestAddress, size, readback) is { } started &&
-                            started.FaultState != FaultReadbackState.Unowned)
+                        // A read-ahead is taken below and reserved for its first reader.
+                        if (guestFault && allowPending && FindSharedTransfer(guestAddress, size, readback) is { } started)
                         {
                             joined = started;
                             return;
                         }
 
                         pending = BeginReadMemoryOnGpu(guestAddress, size, isWrite, source, allowPending, markHot, waitForSlot, out slotsBusy);
-                        if (guestFault && pending is not null)
+                        if (pending is not null)
                         {
-                            if (pending.Eager && readback.TryAcquireReady(pending.Ticket.Value, out _))
+                            pending.FaultState = FaultReadbackState.Pending;
+                            if (guestFault)
                             {
-                                if (CompleteReadMemoryOnGpu(pending, consumed: true)) pending = null;
-                                else pending.FaultState = FaultReadbackState.Retry;
+                                _faultReadbacks.Add(pending);
+                                pending.SharedQueue = readback;
                             }
-                            else
-                            {
-                                pending.FaultState = FaultReadbackState.Pending;
-                                if (!pending.Eager) _faultReadbacks.Add(pending);
-                                ShareTransfer(pending, readback);
-                            }
+                            ReserveLanding(pending);
                         }
                         completedAtBegin = _scheduler.CompletedTick;
                         frameAtBegin = FrameTicks.LatestSubmittedFrame + 1;
@@ -3406,6 +3413,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     System.Diagnostics.Stopwatch.GetTimestamp() - gpuWaitStarted, beginStarted);
                 if (pending.FaultState == FaultReadbackState.Landed) return true;
                 if (pending.FaultState == FaultReadbackState.Retry) continue;
+                CopyLanding(pending, readback);
                 var complete = false;
                 var completePosted = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (!_relay.TryRunOnGpuQueue(() => complete = CompleteFaultReadback(pending)))
@@ -3718,7 +3726,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (readback.IsComplete(pending.Ticket))
             {
                 _eagerDownloads.RemoveAt(index);
-                ForgetTransfer(pending);
                 _ = CompleteReadMemoryOnGpu(pending, consumed: false);
                 landed = true;
             }
@@ -3855,7 +3862,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Started = System.Diagnostics.Stopwatch.GetTimestamp(),
         };
         _eagerDownloads.Add(pending);
-        if (AsyncReadback is { } readback) ShareTransfer(pending, readback);
         EagerReadbacksStarted++;
         Interlocked.Increment(ref _reportedEagerStarted);
         return EagerStart.Started;
@@ -3896,7 +3902,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 !MayLackStore(pending.Ticket.WaitTick, guestAddress, size))
             {
                 _eagerDownloads.RemoveAt(index);
-                ForgetTransfer(pending);
                 NoteHotReadback(guestAddress, size, guestFault);
                 return pending;
             }
@@ -3926,7 +3931,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         LandShaderByteMerges(readback, abandon: true);
         foreach (var pending in _eagerDownloads)
         {
-            ForgetTransfer(pending);
             readback.Wait(pending.Ticket);
             readback.Complete(pending.Ticket, null);
             foreach (var copy in pending.Copies)
@@ -3978,6 +3982,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         public VulkanAsyncReadback? SharedQueue;
         public volatile FaultReadbackState FaultState;
+        public Landing? Landing;
         public required VulkanAsyncReadback.Ticket Ticket { get; init; }
         public required List<DownloadPiece> Copies { get; init; }
         public required ulong[] WriteTicks { get; init; }
@@ -4051,7 +4056,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var busy = false;
         if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
-            streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead &&
+            submitOnWait: true, streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead &&
                 !_readBack.PublishedContains(guestAddress, size)))
         {
             foreach (var copy in copies)
@@ -4147,11 +4152,17 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         var readback = AsyncReadback ?? throw SubmissionScheduler.Fatal("The pending readback lost its queue.");
         try
         {
-            // The programs this readback waited for have run. Their reports are older than its bytes, so they land first, and what
-            // they release needs no copy.
+            // Publish earlier reports first. A guest may have copied already, but the pages stay
+            // protected and only the surviving ranges update the shadow and return to the CPU.
             _ = _scheduler.RefreshCompletedTick();
             LandReports();
             var copies = pending.Copies;
+            var landing = pending.Landing;
+            if (landing is not null)
+            {
+                Volatile.Write(ref _landings[pending.Ticket.Slot.Index], null);
+                _landingCount--;
+            }
             // The parts of each piece that are still GPU-owned.
             var owned = new List<GuestSpan>[copies.Count];
             var published = 0;
@@ -4159,9 +4170,24 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             lock (pending.Joined) asked = consumed ? [new GuestSpan(pending.GuestAddress, pending.Size), .. pending.Joined] : [.. pending.Joined];
             for (var index = 0; index < copies.Count; index++)
             {
-                owned[index] = IsPieceCurrent(pending, index)
-                    ? LandingRanges(copies[index].Address, copies[index].Size, pending.Ticket.WaitTick, asked)
-                    : [];
+                var copy = copies[index];
+                if (!IsPieceCurrent(pending, index) || landing is not null && (!landing.Copied || Volatile.Read(ref landing.Withdrawn[index])))
+                    owned[index] = [];
+                else if (landing is null)
+                    owned[index] = LandingRanges(copy.Address, copy.Size, pending.Ticket.WaitTick, asked);
+                else
+                {
+                    // No ownership change can pass a live claim. A new unreported writer can narrow
+                    // what may be released, but a later join or report must never widen what was copied.
+                    var reserved = landing.Ranges[index];
+                    if (!MayLackStore(pending.Ticket.WaitTick, copy.Address, copy.Size)) owned[index] = reserved;
+                    else
+                    {
+                        owned[index] = [];
+                        foreach (var span in reserved)
+                            owned[index].AddRange(LandingRanges(span.Address, span.Size, pending.Ticket.WaitTick, asked));
+                    }
+                }
                 if (owned[index].Count != 0)
                 {
                     published++;
@@ -4173,7 +4199,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 foreach (var span in owned[index])
                 {
                     var part = bytes.Slice((int)(span.Address - copies[index].Address), (int)span.Size);
-                    if (!TryWriteBacking(span.Address, part))
+                    if (landing is not null) _storeDiff.NoteDownloaded(span.Address, part);
+                    else if (!TryWriteBacking(span.Address, part))
                     {
                         throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{span.Address:X16} size=0x{span.Size:X16}");
                     }
@@ -4210,7 +4237,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             }
 
             Interlocked.Add(ref _reportedPublishedPieces, published);
-            var clean = pending.IsWrite
+            var clean = pending.IsWrite || pending.Source == GuestMemoryProfile.ReadbackSource.StoreDownload
                 ? !_tracker.HasGpuDirtyPages(pending.GuestAddress, pending.Size)
                 : !HasGpuDirtyBytes(pending.GuestAddress, pending.Size);
             if (!consumed)
@@ -4455,6 +4482,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
         else
         {
+            WithdrawLandings(buffer.RangeBegin, buffer.RangeSize, wait: false);
             _bufferPages.Set(buffer.RangeBegin, buffer.RangeSize, covered: false);
             _registry.BeginRetirement(bufferIdentifier);
             buffer.CacheIdentifier = ResourceSlotIdentifier.Invalid;
@@ -4791,6 +4819,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             staging.CopyFrom(_scheduler.Current, owners[index], owners[index].Offset(span.Address), stagingOffset + (span.Address - guestAddress), span.Size);
         }
 
+        WithdrawLandings(guestAddress, size);
         using (WriteGpuModified())
         {
             _gpuModifiedRanges.Remove(guestAddress, size);
@@ -4878,7 +4907,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     private bool TryBeginDownloadAsync(List<DownloadPiece> copies, out VulkanAsyncReadback.Ticket ticket, out ulong[] writeTicks,
-        out bool busy, bool streamRead = false)
+        out bool busy, bool submitOnWait = false, bool streamRead = false)
     {
         ticket = null!;
         writeTicks = [];
@@ -4919,7 +4948,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             pieces[index] = new ReadbackPiece(copies[index].Buffer, copies[index].SourceOffset, copies[index].Size);
         }
 
-        if (!readback.TryBegin(pieces, waitTick, out var started) || started is null)
+        if (!readback.TryBegin(pieces, waitTick, out var started, submitOnWait) || started is null)
         {
             Interlocked.Increment(ref ReadbacksBusy);
             busy = true;
