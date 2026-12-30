@@ -25,6 +25,13 @@ internal static class GcnImageCopy
         0xBEEB03FF, 9, 0x936AC008, 0xD2BA0000, 0x0401006A, 0xE0002000, 0x80000100,
         0xD1A80000, 0x00020006, 0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000,
     ];
+    // Headerless variant: s8 * 64 + v0, load from s[0:3], compare with s6
+    // using V_CMPX_GT_U32, then store the same dword through s[4:7].
+    private static readonly uint[] CompactCopyFromS0 =
+    [
+        0x936AC008, 0x4A00006A, 0xE0002000, 0x80000100, 0x7DA80006,
+        0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000,
+    ];
 
     public static bool TryResolve(ICpuMemory memory, RegisteredShader shader, ReadOnlySpan<uint> userData,
         ComputeInputInfo input, Gen5ComputeSystemRegisters system, uint x, uint y, uint z,
@@ -32,7 +39,8 @@ internal static class GcnImageCopy
     {
         source = destination = default;
         var sourceRegister = shader.CodeSizeBytes == CopyCode.Length * sizeof(uint) ? 4 : 0;
-        var expectedCode = sourceRegister == 4 ? CopyCode : CopyCodeFromS0;
+        var expectedCode = sourceRegister == 4 ? CopyCode :
+            shader.CodeSizeBytes == CompactCopyFromS0.Length * sizeof(uint) ? CompactCopyFromS0 : CopyCodeFromS0;
         if (shader.CodeSizeBytes != expectedCode.Length * sizeof(uint) || userData.Length < sourceRegister + 8)
             return false;
         Span<uint> code = stackalloc uint[expectedCode.Length];
@@ -69,8 +77,10 @@ internal static class GcnImageCopy
             GcnImageDescriptor.TryResolveDepthCopy(from.Address, to.Address, size, allocate, out source, out destination);
     }
 
+    // Full dispatch coverage and equal record counts above prove every index in bounds.
+    // GCN word 3 bits 28:29 are not the RDNA out-of-bounds selection.
     private static bool IsWordBuffer(BufferDescriptorWords buffer) =>
         buffer.Address != 0 && (buffer.Address & 255) == 0 && buffer.Stride == 4 &&
-        !buffer.SwizzleEnabled && !buffer.AddThreadId && buffer.Type == 0 && buffer.OutOfBounds == 0 &&
+        !buffer.SwizzleEnabled && !buffer.AddThreadId && buffer.Type == 0 &&
         buffer.Format == BufferDescriptorWords.Format32UInt && buffer.DestinationSelectX == 4;
 }

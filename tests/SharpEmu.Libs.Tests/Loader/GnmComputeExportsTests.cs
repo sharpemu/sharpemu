@@ -1368,12 +1368,32 @@ public sealed class GnmComputeExportsTests
             const ulong first = 0x1_1200_0000;
             const ulong second = 0x1_1400_0000;
             const ulong size = 1920 * 832 * 8;
+            var context = Context();
+            var frontend = new GcnShaderFrontend();
+            const ulong codeAddress = Base + 0x4000;
+            uint[] code = [0x936AC008, 0x4A00006A, 0xE0002000, 0x80000100, 0x7DA80006,
+                0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000];
+            Write(context, codeAddress, code);
+            var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0);
+            var input = new ComputeInputInfo { ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1 };
+            var system = new Gen5ComputeSystemRegisters(8, null, null, null);
+            const uint records = (uint)(size / 4);
+            bool Copy(ulong src, ulong dst, uint groups, out ImageRequest read, out ImageRequest write)
+            {
+                uint[] user = [(uint)src, (uint)(src >> 32) | 0x40000, records, 0x20024004,
+                    (uint)dst, (uint)(dst >> 32) | 0x43000, records, 0x24004];
+                return frontend.TryResolveImageCopy(context, shader, user, input, system, groups, 1, 1, out read, out write);
+            }
             uint[] words = [(uint)(source >> 8), 0x1CC00000, 1919 | (799 << 14), 0x94E00FAC, 1919 << 13,
                 GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
             var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
             Assert.False(GcnImageDescriptor.TryResolveColorCopy(source, first, size - 4, out _, out _));
-            Assert.True(GcnImageDescriptor.TryResolveColorCopy(source, first, size, out var from, out var middle));
-            Assert.True(GcnImageDescriptor.TryResolveColorCopy(first, second, size, out var next, out var to));
+            Assert.False(Copy(source, first, records / 64 - 1, out _, out _));
+            Assert.True(Copy(source, first, records / 64, out var from, out var middle));
+            Assert.True(Copy(first, second, records / 64, out var next, out var to));
+            code[4] ^= 1;
+            Write(context, codeAddress, code);
+            Assert.False(Copy(first, second, records / 64, out _, out _));
             Assert.Equal(middle.Description.Data, next.Description.Data);
             var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
             var original = GcnImageDescriptor.ResolveTexture(stored, shape with { Storage = true }, 1, 0).Request.Description;
