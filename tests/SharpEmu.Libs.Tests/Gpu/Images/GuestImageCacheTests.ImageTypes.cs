@@ -4,6 +4,7 @@
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Buffers;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -447,6 +448,30 @@ public sealed partial class GuestImageCacheTests
         var identifier = harness.Acquire(ref cube);
         Assert.True(harness.Image(identifier).SupportsViewType(cube.View));
         Assert.Equal(identifier, harness.Acquire(ref again));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // Three 32-bit floats per texel, as in a curve a particle shader reads. The rows of 100 texels are padded from 1200 to 1280 bytes.
+    [Theory]
+    [InlineData(256, 1)]
+    [InlineData(100, 4)]
+    public void ThreeChannelFloatTexture_HoldsTheGuestTexels(int width, int height)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var rowBytes = (width * 12 + 255) / 256 * 256;
+        var guest = new byte[rowBytes * height];
+        new System.Random(1).NextBytes(guest);
+        harness.Write(address, guest);
+        var request = ImageRequestBuilders.Texture(
+            RegisterWords.Texture(address, GuestPixelFormat.Bits32_32_32Float, (uint)width, (uint)height), StreamedShape).Request;
+
+        var image = harness.Image(harness.Acquire(ref request));
+
+        Assert.Equal(Enumerable.Range(0, height).SelectMany(row => guest.Skip(row * rowBytes).Take(width * 12)), harness.ReadImageBytes(image));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }

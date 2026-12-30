@@ -60,6 +60,14 @@ public sealed partial class GuestImageCache
         (description.FirstLevel != 0 || _backing.IsBackedRange(description.Data.Address, description.Data.Size) ||
          HoldsStreamedOutLevels(description));
 
+    // Whether the image still needs guest bytes that are not mapped: the guest has unloaded the texture its T# names.
+    public bool AwaitsUnmappedTexels(CachedImage image) => (image.IsCpuDirty || image.IsBufferModified) && LacksTexels(image.Description);
+
+    // Whether reading the texels would fail: they are not all mapped. A partly resident range may have gaps.
+    private bool LacksTexels(in ImageDescription description) =>
+        !ImageDescription.IsEmptyRange(description.Data) && !HoldsMappedTexels(description) &&
+        !Kernel.KernelMemoryCompatExports.IsPrtBacking(_backing, description.Data.Address, description.Data.Size);
+
     // Gives the image the DCC of the request. False when no key can hold a clear for the request to consume.
     private bool DescribeDcc(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {

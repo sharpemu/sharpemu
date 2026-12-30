@@ -966,6 +966,26 @@ public sealed unsafe class GpuTiler : IDisposable
         return scratch;
     }
 
+    // Copies the ranges into a new scratch buffer. Their offsets count from the start of the source buffer and of the scratch span.
+    public TilerBufferSpan Pack(TilerBufferSpan source, Span<BufferCopy> copies, ulong size)
+    {
+        var scratch = GetScratchBuffer(size);
+        foreach (ref var copy in copies) copy.DstOffset += scratch.Offset;
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        var barriers = stackalloc BufferMemoryBarrier2[2];
+        barriers[0] = Barrier(source.Buffer, source.Offset, source.Size, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit, AccessFlags.TransferReadBit);
+        barriers[1] = Barrier(scratch.Buffer, scratch.Offset, scratch.Size, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit, AccessFlags.TransferWriteBit);
+        VulkanSynchronization.PipelineBarrier(_device.Vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.TransferBit,
+            0, 0, null, 2, barriers, 0, null, BarrierSource.Tiler);
+        fixed (BufferCopy* regions = copies)
+        {
+            _device.Vk.CmdCopyBuffer(command, source.Buffer, scratch.Buffer, (uint)copies.Length, regions);
+        }
+
+        return scratch;
+    }
+
     private StorageBinding BindStorage(TilerBufferSpan buffer, ulong size)
     {
         var alignment = StorageAlignment;

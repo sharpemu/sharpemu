@@ -4,6 +4,7 @@
 using System.Collections;
 using System.Reflection;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -131,6 +132,33 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal(1, HostCounter(presenter, "NullImageHits"));
         Assert.Empty(fatal.Messages);
         presenter.Harness.Shutdown();
+    }
+
+    // A shader can still bind the T# of a texture the guest has unmapped, as long as it does not sample it. The same binding
+    // names the texture again once its memory is mapped again.
+    [Fact]
+    public void AnUnloadedTextureIsANullImageUntilItsMemoryIsMappedAgain()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        using var fatal = new FatalScope();
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xB6, new ShaderResourceInfo { Images = [SampledImage] });
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 128, 128);
+        var placeholder = BindOneImage(presenter, program, new uint[8], 0x1000);
+        Assert.NotEqual(placeholder, BindOneImage(presenter, program, words, 0x1000));
+
+        harness.Gpu.Unregister(address, 0x10000);
+        Assert.True(harness.Memory.TryUnmapBacked(address, 0x10000));
+        for (var use = 0; use < 4; use++) Assert.Equal(placeholder, BindOneImage(presenter, program, words, 0x1000));
+
+        Assert.True(harness.Memory.TryMapBacked(address, 0x10000, 0, ImageCacheTestSupport.ReadWrite, out _));
+        harness.Gpu.Register(address, 0x10000, ImageCacheTestSupport.ReadWrite);
+        Assert.NotEqual(placeholder, BindOneImage(presenter, program, words, 0x1000));
+        Assert.Empty(fatal.Messages);
+        harness.Shutdown();
     }
 
     // A kept placeholder that differs from the lookup's image is counted in verify mode, and the lookup's image is bound.

@@ -548,7 +548,10 @@ internal sealed partial class RenderRecorder : IResolvedCommandSink
             var request = target.Request;
             var extent = new Extent2D(target.Width, target.Height);
             depth.Image = _host.FindAttachment(ref request, ref extent, exactFormat: false);
-            depth.Target = depth.Target with { Target = target with { Request = request, Width = extent.Width, Height = extent.Height } };
+            depth.Target = depth.Target with
+            {
+                Target = target with { Request = request, Width = extent.Width, Height = extent.Height, HtileSize = request.Description.Metadata.Range.Size },
+            };
             _host.BindRenderTarget(depth.Image);
         }
     }

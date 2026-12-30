@@ -198,7 +198,8 @@ public static partial class TileGeometry
 
     private static uint ShiftCeil(uint value, uint shift) => (uint)(((ulong)value + (1UL << (int)shift) - 1) >> (int)shift);
 
-    private static uint LinearBlockWidth(uint bytesPerElement) => 256 / bytesPerElement;
+    // A linear row is padded to 256 bytes, which is not a whole number of texels for every 96-bit texture.
+    private static uint LinearRowBytes(uint width, uint bytesPerElement) => AlignUp(width * bytesPerElement, 256);
 
     private static int Log2(uint value) => BitOperations.TrailingZeroCount(value);
 
@@ -206,8 +207,8 @@ public static partial class TileGeometry
     {
         var levelWidth = ShiftCeil(baseWidth, level);
         var levelHeight = ShiftCeil(baseHeight, level);
-        var paddedWidth = AlignUp(Math.Max(levelWidth, 1), LinearBlockWidth(bytesPerElement));
-        var size = (ulong)paddedWidth * Math.Max(levelHeight, 1) * bytesPerElement;
+        var rowBytes = LinearRowBytes(Math.Max(levelWidth, 1), bytesPerElement);
+        var size = (ulong)rowBytes * Math.Max(levelHeight, 1);
         if (size > uint.MaxValue)
         {
             throw ImageRequestBuilders.InvalidDescriptor($"A linear mip level is too large: level={level} size={size}.");
@@ -215,7 +216,7 @@ public static partial class TileGeometry
 
         paddedHeight = Math.Max(levelHeight, 1);
         levelSize = (uint)size;
-        return paddedWidth;
+        return rowBytes / bytesPerElement;
     }
 
     // Smaller mip records come first; mip 0 is last in the block slice.
@@ -295,7 +296,8 @@ public static partial class TileGeometry
     public static bool TryGetElementLayout(GuestPixelFormat format, out TileElementLayout layout)
     {
         var bytes = GuestPixelFormats.BytesPerElement(format);
-        if (BitOperations.IsPow2(bytes))
+        // 96-bit texels exist in linear textures only; TryGetBlockLayout has no block of them.
+        if (BitOperations.IsPow2(bytes) || bytes == 12)
         {
             layout = new TileElementLayout(bytes, 1, 1);
             return true;
@@ -831,7 +833,7 @@ public static partial class TileGeometry
             case GuestTileMode.Linear:
                 if (TryGetElementLayout(format, out var element) && element.TexelWidth == 1 && element.TexelHeight == 1)
                 {
-                    pitch = AlignUp(pitch, LinearBlockWidth(element.Bytes));
+                    pitch = LinearRowBytes(pitch, element.Bytes) / element.Bytes;
                 }
 
                 break;

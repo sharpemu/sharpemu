@@ -29,6 +29,14 @@ public static class ColorTargetResolver
     public static ColorTargetResolution? Resolve(ContextRegisters context, uint slot, uint drawLayerOffset, bool ignoreTargetMask, out uint resolvedSlot)
     {
         resolvedSlot = slot == FirstBoundSlot ? FirstBound(context) : slot;
-        return ImageRequestBuilders.ColorTarget(in context.ColorTargets[resolvedSlot], context.RenderTargetMaskForSlot(resolvedSlot), drawLayerOffset, ignoreTargetMask);
+        ref readonly var words = ref context.ColorTargets[resolvedSlot];
+        var resolution = ImageRequestBuilders.ColorTarget(in words, context.RenderTargetMaskForSlot(resolvedSlot), drawLayerOffset, ignoreTargetMask);
+        if (words.SliceMax == words.SliceStart || context.ShaderInterface.SelectsTargetSlice || resolution is not { } target)
+        {
+            return resolution;
+        }
+
+        target.Request.ReachedLayers = target.Request.View.BaseLayer + 1;
+        return target;
     }
 }
