@@ -2849,6 +2849,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly List<SweepUpload> _sweepUploads = [];
     private readonly List<BufferCopy> _sweepCopies = [];
     private ParallelGuestCopy.Piece[] _sweepPieces = [];
+    private readonly List<ParallelGuestCopy.Piece> _shadowPieces = [];
     private bool _sweepActive;
 
     internal const ulong HandedSweepCopyBytes = 64 * 1024;
@@ -3049,29 +3050,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _sweepPieces = new ParallelGuestCopy.Piece[Math.Max(pieces, _sweepPieces.Length * 2)];
 
         var count = 0;
+        _shadowPieces.Clear();
         var uploadBase = baseOffset;
         fixed (byte* mapped = staging.Mapped)
         {
             foreach (var upload in _sweepUploads)
             {
-                var regions = copies.Slice(upload.FirstCopy, upload.CopyCount);
-                for (var index = 0; index < regions.Length; index++)
+                foreach (var copy in copies.Slice(upload.FirstCopy, upload.CopyCount))
                 {
-                    var copy = regions[index];
                     var guestAddress = upload.Buffer.CpuAddress + copy.DstOffset;
                     var staged = mapped + uploadBase + copy.SrcOffset;
-                    if (copy.Size < StoreDiffUploads.PageBytes && index + 1 < regions.Length && _storeDiff.ExpectsStores(guestAddress))
-                    {
-                        var available = (int)Math.Min(upload.TotalSize - copy.SrcOffset, StoreDiffUploads.PageBytes);
-                        var runs = _storeDiff.StageSweepRuns(upload.Buffer.CpuAddress, regions[index..], new Span<byte>(staged, available));
-                        if (runs != 0)
-                        {
-                            index += runs - 1;
-                            total -= regions[index].SrcOffset + regions[index].Size - copy.SrcOffset;
-                            continue;
-                        }
-                    }
-
                     for (ulong done = 0; done < copy.Size; done += SweepPieceBytes)
                     {
                         var address = guestAddress + done;
@@ -3080,7 +3068,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                         // report. A piece is smaller than an expected-store block, so check both ends.
                         if (_storeDiff.ExpectsStores(address) || _storeDiff.ExpectsStores(address + (ulong)length - 1))
                         {
-                            if (!_storeDiff.StageSweepPiece(address, new Span<byte>(staged + done, length), _stagePiece ??= StagePiece))
+                            if (length < StoreDiffUploads.PageBytes)
+                                _shadowPieces.Add(new ParallelGuestCopy.Piece(address, (nint)(staged + done), length));
+                            else if (!_storeDiff.StageSweepPiece(address, new Span<byte>(staged + done, length), _stagePiece ??= StagePiece))
                                 return false;
                             total -= (ulong)length;
                             continue;
@@ -3091,6 +3081,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
 
                 uploadBase += upload.TotalSize;
+            }
+
+            var shadowed = CollectionsMarshal.AsSpan(_shadowPieces);
+            foreach (var piece in shadowed[.._storeDiff.StageShadows(shadowed)])
+            {
+                if (!_storeDiff.StageSweepPiece(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length), _stagePiece ??= StagePiece))
+                    return false;
             }
 
             if (count == 0) return true;

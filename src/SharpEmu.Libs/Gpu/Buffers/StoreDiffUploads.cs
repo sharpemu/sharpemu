@@ -460,30 +460,35 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // Copy one page's runs under one lock. Unlocking after each short store drains
-    // write-combined staging memory before the next run can fill the same cache line.
-    internal int StageSweepRuns(ulong bufferAddress, ReadOnlySpan<BufferCopy> copies, Span<byte> destination)
+    // Stages the pieces whose pages all have a shadow and returns how many it left, in front of the others. One lock covers them
+    // all: unlocking after each short store drains write-combined staging memory before the next one can fill the same cache line.
+    internal unsafe int StageShadows(Span<ParallelGuestCopy.Piece> pieces)
     {
-        var page = (bufferAddress + copies[0].DstOffset) & ~PageMask;
-        if (copies.Length < 2 || !FitsPage(bufferAddress, copies[0], page) || !FitsPage(bufferAddress, copies[1], page)) return 0;
-
+        var left = 0;
         lock (_lock)
         {
-            if (!_shadows.TryGetValue(page, out var shadow)) return 0;
-            var count = 0;
-            var to = 0;
-            foreach (ref readonly var copy in copies)
+            foreach (var piece in pieces)
             {
-                if (!FitsPage(bufferAddress, copy, page) || copy.SrcOffset != copies[0].SrcOffset + (ulong)to ||
-                    copy.Size > (ulong)(destination.Length - to)) break;
-                var from = (int)(bufferAddress + copy.DstOffset - page);
-                shadow.Bytes.AsSpan(from, (int)copy.Size).CopyTo(destination[to..]);
-                to += (int)copy.Size;
-                count++;
+                if (!StageShadow(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length))) pieces[left++] = piece;
             }
-
-            return count;
         }
+
+        return left;
+    }
+
+    private bool StageShadow(ulong address, Span<byte> destination)
+    {
+        while (!destination.IsEmpty)
+        {
+            if (!_shadows.TryGetValue(address & ~PageMask, out var shadow)) return false;
+            var from = (int)(address & PageMask);
+            var length = Math.Min(PageBytes - from, destination.Length);
+            shadow.Bytes.AsSpan(from, length).CopyTo(destination);
+            destination = destination[length..];
+            address += (ulong)length;
+        }
+
+        return true;
     }
 
     // The sweep ring flushes this whole reservation at Commit. Read only the gaps between

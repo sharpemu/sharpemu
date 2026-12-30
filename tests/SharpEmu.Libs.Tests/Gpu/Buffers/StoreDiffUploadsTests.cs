@@ -22,30 +22,46 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
     public StoreDiffUploadsTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
+    // The same bytes as one piece at a time. A piece with a page that has no shadow stays for the read of the guest.
     [Fact]
-    public void SweepPacksAllRunsOfOneShadowWithoutReadingTheGapsOrTheNextPage()
+    public unsafe void SweepStagesThePiecesOfAllShadowsAsOneByOneAndLeavesTheOthers()
     {
         const int page = StoreDiffUploads.PageBytes;
-        var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 3 * page));
-        uploads.Track(page, 2 * page);
-        var snapshot = new byte[2 * page];
-        new System.Random(903).NextBytes(snapshot);
-        uploads.NoteDownloaded(page, snapshot);
-        // Replacements can follow ordinary differences in reverse address order.
-        BufferCopy[] copies =
-        [
-            new(37, 2 * page - 3, 3),
-            new(40, page + 5, 2),
-            new(42, page + 97, 1),
-            new(43, 2 * page, 1)
-        ];
-        var staged = new byte[7];
-        Assert.Equal(3, uploads.StageSweepRuns(0, copies, staged));
-        Assert.Equal([.. snapshot[(page - 3)..page], snapshot[5], snapshot[6], snapshot[97], (byte)0], staged);
-        Assert.Equal(0, uploads.StageSweepRuns(0, [new(0, 1, 2), new(2, page - 1, 2)], staged));
-        Assert.Equal(0, uploads.StageSweepRuns(page, [new(0, 1, 2), new(2, page - 1, 2)], staged));
-        uploads.DropShadows(page, page);
-        Assert.Equal(0, uploads.StageSweepRuns(0, copies, staged));
+        const int pages = 24;
+        var random = new System.Random(903);
+        for (var round = 0; round < 50; round++)
+        {
+            var uploads = new StoreDiffUploads(new FakeCpuMemory(0, pages * page));
+            uploads.Track(0, pages * page);
+            var snapshot = new byte[pages * page];
+            random.NextBytes(snapshot);
+            uploads.NoteDownloaded(0, snapshot);
+            var bare = Enumerable.Range(0, pages).Where(_ => random.Next(6) == 0).ToArray();
+            foreach (var index in bare) uploads.DropShadows((ulong)index * page, page);
+            var expected = new byte[64 * page];
+            var staged = new byte[64 * page];
+            fixed (byte* to = staged)
+            {
+                var pieces = new List<ParallelGuestCopy.Piece>();
+                var left = new List<ParallelGuestCopy.Piece>();
+                for (int count = random.Next(0, 60), offset = 0; count > 0; count--)
+                {
+                    var length = random.Next(1, page);
+                    var address = random.Next(pages * page - length);
+                    var piece = new ParallelGuestCopy.Piece((ulong)address, (nint)(to + offset), length);
+                    pieces.Add(piece);
+                    if (bare.Contains(address / page) || bare.Contains((address + length - 1) / page)) left.Add(piece);
+                    else Assert.True(uploads.StageSweepPiece((ulong)address, expected.AsSpan(offset, length), static (_, _) => false));
+                    offset += length;
+                }
+
+                var all = pieces.ToArray();
+                Assert.Equal(left, all[..uploads.StageShadows(all)]);
+                foreach (var piece in left) new Span<byte>((void*)piece.Destination, piece.Length).Clear();
+            }
+
+            Assert.Equal(expected, staged);
+        }
     }
 
     [Fact]
