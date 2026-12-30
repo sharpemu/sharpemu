@@ -34,14 +34,23 @@ internal static class PresenterProbeHost
         return host;
     }
 
+    // Even a bare command stream ends pending copies at stream order points.
+    internal static GuestBufferCache BareCache()
+    {
+        var cache = (GuestBufferCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache));
+        Set(cache, "_sweepCopy", new ParallelGuestCopy(new Gpu.Buffers.ParallelGuestCopyTests.PatternMemory(), 0));
+        return cache;
+    }
+
     // A buffer cache without a device, over a real page tracker.
     internal static GuestBufferCache NewCache(GuestPageTracker pages, AvlSpanSet ranges)
     {
-        var cache = (GuestBufferCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache));
+        var cache = BareCache();
         Set(cache, "_tracker", pages);
         Set(cache, "_gpuModifiedRanges", ranges);
         Set(cache, "_faults", RuntimeHelpers.GetUninitializedObject(typeof(BdaFaultProcessor)));
-        Set(cache, "_readBack", new AvlSpanSet());
+        Set(cache, "_readBack", new ReadBackSet());
+        Set(cache, "_reportGate", new Lock());
         Set(cache, "_awaitedReports", Array.Empty<GuestSpan>());
         Set(cache, "<IndirectArgumentWrites>k__BackingField", new IndirectArgumentWrites());
         Set(cache, "<HostWrites>k__BackingField", new HostWriteStamps());

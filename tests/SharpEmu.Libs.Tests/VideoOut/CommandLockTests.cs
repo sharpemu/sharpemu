@@ -28,7 +28,7 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         PresenterUnderTest.PresenterType.GetField("_bufferCache", PresenterUnderTest.InstanceMembers)!.SetValue(
-            presenter, RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+            presenter, PresenterProbeHost.BareCache());
         var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
         var seen = new List<int>();
         var thread = Activator.CreateInstance(type, [presenter, null, null,
@@ -85,7 +85,7 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         PresenterUnderTest.PresenterType.GetField("_bufferCache", PresenterUnderTest.InstanceMembers)!.SetValue(
-            presenter, RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+            presenter, PresenterProbeHost.BareCache());
         var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
         var thread = Activator.CreateInstance(type, [presenter, null, null, (Action<AgcExports.DeferredWork>)(_ => { }), null])!;
         var sink = (AgcExports.IDeferredWorkSink)thread;
@@ -107,7 +107,7 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         PresenterUnderTest.PresenterType.GetField("_bufferCache", PresenterUnderTest.InstanceMembers)!.SetValue(
-            presenter, RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+            presenter, PresenterProbeHost.BareCache());
         var queue = new CommandStreamQueue((ICommandStreamHost)presenter);
         var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
         var thread = Activator.CreateInstance(type, [presenter, queue, null,

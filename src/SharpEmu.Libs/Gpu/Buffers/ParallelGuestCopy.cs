@@ -31,6 +31,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     private readonly object _gate = new();
     private Thread[]? _helpers;
     private Job? _job;
+    private Job? _started;
     private long _jobs;
     private bool _stopping;
 
@@ -40,7 +41,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null)
     {
         var job = new Job(pieces, count, read ?? _readGuest);
-        if (parallel && helperCount > 0 && count > 1)
+        if (parallel && helperCount > 0 && count > 1 && !Volatile.Read(ref _stopping))
         {
             lock (_gate)
             {
@@ -52,6 +53,38 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
         }
 
         Copy(job, helper: false);
+        return Wait(job);
+    }
+
+    // The caller keeps the pieces and their destinations alive through Finish. Wake one helper for a sweep.
+    public bool TryStart(Piece[] pieces, int count, Reader read)
+    {
+        if (helperCount == 0) return false;
+        lock (_gate)
+        {
+            if (_stopping) return false;
+            StartHelpers();
+            _job = new Job(pieces, count, read);
+            Volatile.Write(ref _started, _job);
+            _jobs++;
+            Monitor.Pulse(_gate);
+            return true;
+        }
+    }
+
+    // Any waiter can take pieces the helper has not reached. A failed job stays failed for every later submission.
+    public bool Finish()
+    {
+        if (Volatile.Read(ref _started) is not { } job) return true;
+        Copy(job, helper: true);
+        if (!Wait(job)) return false;
+        Interlocked.CompareExchange(ref _started, null, job);
+        return true;
+    }
+
+    private bool Wait(Job job)
+    {
+        var count = job.Count;
         if (Volatile.Read(ref job.Done) != count)
         {
             var spinner = new SpinWait();
@@ -151,5 +184,9 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             _stopping = true;
             Monitor.PulseAll(_gate);
         }
+
+        _ = Finish();
+        if (_helpers is not null)
+            foreach (var thread in _helpers) thread.Join();
     }
 }

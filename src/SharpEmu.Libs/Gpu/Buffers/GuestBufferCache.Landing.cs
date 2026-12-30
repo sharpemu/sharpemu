@@ -12,6 +12,9 @@ public sealed unsafe partial class GuestBufferCache
     // Any handoff of those bytes (including TryTakeUnstored on another guest thread) or write into their
     // backing first withdraws the piece. A new GPU writer alone needs no wait: its bytes are in the buffer,
     // and the old copy cannot publish against its tick. A later download withdraws the old one before writing.
+    // A landing cannot write under a sweep helper. Its reservation keeps the pages GPU-dirty, so no sweep
+    // can take them. A GPU write after a sweep must itself be submitted before its readback lands, and
+    // submission ends the sweep copy first.
     private sealed class Landing(int count)
     {
         public readonly List<GuestSpan>[] Ranges = new List<GuestSpan>[count];

@@ -167,7 +167,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         PresenterUnderTest.PresenterType.GetField("_translation", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, translation);
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_presenter", presenter);
-        SetHostField(host, "_bufferCache", RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+        SetHostField(host, "_bufferCache", PresenterProbeHost.BareCache());
         SetHostField(host, "_failedSliceLookups", new List<(ulong, long)>());
         SetHostField(host, "_arena", new SliceArena(null!, 1));
         SetHostField(host, "_sliceDescriptors", new SharpEmu.Libs.Gpu.Pipelines.SliceDescriptorHeap(null!, null!));
@@ -213,7 +213,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         PresenterUnderTest.PresenterType.GetField("_translation", PresenterUnderTest.InstanceMembers)!.SetValue(presenter, translation);
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_presenter", presenter);
-        SetHostField(host, "_bufferCache", RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+        SetHostField(host, "_bufferCache", PresenterProbeHost.BareCache());
         SetHostField(host, "_failedSliceLookups", new List<(ulong, long)>());
         SetHostField(host, "_arena", new SliceArena(null!, 1));
         SetHostField(host, "_sliceDescriptors", new SharpEmu.Libs.Gpu.Pipelines.SliceDescriptorHeap(null!, null!));
@@ -1500,7 +1500,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     {
         var presenter = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.PresenterType);
         PresenterUnderTest.PresenterType.GetField("_bufferCache", PresenterUnderTest.InstanceMembers)!.SetValue(
-            presenter, RuntimeHelpers.GetUninitializedObject(typeof(GuestBufferCache)));
+            presenter, PresenterProbeHost.BareCache());
         var type = typeof(VulkanVideoPresenter).GetNestedType("CommandThread", BindingFlags.NonPublic)!;
         var thread = Activator.CreateInstance(type, [presenter, null, null, null, null])!;
         var post = type.GetMethod("Post")!.CreateDelegate<Action<Action, string>>(thread);

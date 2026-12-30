@@ -343,6 +343,9 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public event Action? RecordingStarted;
 
+    // Complete outstanding host writes before either queue submission or handoff to the submit worker.
+    internal event Action? Submitting;
+
     public void Begin(SubmissionContext context)
     {
         ThrowIfDeferredSubmitFailed();
@@ -562,6 +565,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _hostReadTail = false;
         }
 
+        Submitting?.Invoke();
         worker.HandOff(readbackEnd, readbackTick);
     }
 
@@ -988,6 +992,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
 
         _prepareSubmit?.Invoke(submit);
+        Submitting?.Invoke();
         var readback = AsyncReadback;
         var waitsForReadback = readback is { HasWriteWait: true };
         if (waitsForReadback)

@@ -110,7 +110,7 @@ internal sealed class GuestBufferUploader(
     private const int MaxUnmappedReports = 8;
     private static int _unmappedReports;
 
-    private void ReadGuestBytes(ulong address, Span<byte> destination, ulong requestedAddress, ulong requestedSize)
+    internal void ReadGuestBytes(ulong address, Span<byte> destination, ulong requestedAddress, ulong requestedSize)
     {
         if (guest.TryRead(address, destination))
         {
