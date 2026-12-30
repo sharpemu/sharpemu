@@ -94,6 +94,9 @@ public sealed class GuiSettings
     /// </summary>
     public string DefaultProfile { get; set; } = "Sharp";
 
+    /// <summary>Last selected audio output device per backend (sdl/winmm/alsa).</summary>
+    public Dictionary<string, string> AudioDeviceByBackend { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Publish launcher/game status to Discord Rich Presence.</summary>
     public bool DiscordRichPresence { get; set; } = true;
 
