@@ -408,7 +408,11 @@ internal static unsafe partial class VulkanVideoPresenter
             _heapMemoryEpoch++;
             _heapPointerEpoch++;
             // Only the command thread's items tell of the stream's own stores.
-            if (_commandThread is null) _heapTableStores++;
+            if (_commandThread is null)
+            {
+                _firstHeapTableStore = HeapTableStores + 1;
+                _heapTableStores?.Clear();
+            }
         }
 
         // Render thread: a command write or transfer of the stream landed on these bytes.
@@ -424,7 +428,14 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_commandThread is not null) _bufferCache.NoteOwnStore(address, size);
             if (OverlapsHeapRecords(address, size))
             {
-                _heapTableStores++;
+                var stores = _heapTableStores ??= [];
+                if (stores.Count == MaxHeapTableStores)
+                {
+                    _firstHeapTableStore += stores.Count;
+                    stores.Clear();
+                }
+
+                stores.Add(new GuestSpan(address, size));
                 NoteHeapMemoryChanged();
                 return;
             }
@@ -560,8 +571,11 @@ internal static unsafe partial class VulkanVideoPresenter
             public byte[] Scratch = [];
             public ulong[] Pointees = [];
             public long PointerEpoch;
-            // The CPU-dirty epoch and the stream's stores into tables from before the words were read out of clean pages.
-            public (long Dirtied, long Stores) Clean = (-1, 0);
+            // For each part of a watched table the CPU-dirty epoch from before its words were read out of clean pages, or -1.
+            public long[] Clean = [];
+            // The stream's stores into tables, and the emulator's own into guest memory, that Clean has seen.
+            public long Stores;
+            public long HostWrites;
             // Scans in a row that found records rewritten.
             public int Rewritten = RewrittenScans;
             // The table could not be read as a whole since, so the elements can hold newer words than these.
@@ -579,7 +593,91 @@ internal static unsafe partial class VulkanVideoPresenter
         // Scanning a smaller table costs less than keeping its pages clean.
         private const ulong WatchedHeapBytes = 64 * 1024;
         private const int RewrittenScans = 4;
-        private long _heapTableStores;
+        // The tracker stamps the stores of the guest by as much. A scan reads a watched table again only where it can have changed: the guest
+        // streams a few records of its texture heap at a time, and the GPU can have written next to them.
+        private const ulong HeapPartBytes = 64 * 1024;
+        // The stream's stores into tables, numbered from the first one kept. A scan from before that one reads its table whole.
+        private const int MaxHeapTableStores = 256;
+        private List<GuestSpan>? _heapTableStores;
+        private long _firstHeapTableStore;
+
+        private long HeapTableStores => _firstHeapTableStore + (_heapTableStores?.Count ?? 0);
+
+        private static int HeapParts(ulong start, ulong reach) => (int)((start + reach - 1) / HeapPartBytes - start / HeapPartBytes) + 1;
+
+        private static GuestSpan HeapPart(ulong start, ulong reach, int part)
+        {
+            var from = (start / HeapPartBytes + (ulong)part) * HeapPartBytes;
+            var first = Math.Max(start, from);
+            return new GuestSpan(first, Math.Min(start + reach, from + HeapPartBytes) - first);
+        }
+
+        // Takes the epoch from each part of the table that can hold other bytes than the scan has read there. True when there is one.
+        private bool FindChangedHeapParts(HeapRecordScan scan, ulong start, ulong reach)
+        {
+            if (scan.Stores < _firstHeapTableStore)
+            {
+                Array.Fill(scan.Clean, -1);
+            }
+            else
+            {
+                foreach (var store in CollectionsMarshal.AsSpan(_heapTableStores)[(int)(scan.Stores - _firstHeapTableStore)..])
+                {
+                    if (!RangesOverlap(store, new GuestSpan(start, reach))) continue;
+                    var last = (Math.Min(store.End, start + reach) - 1) / HeapPartBytes - start / HeapPartBytes;
+                    for (var part = Math.Max(store.Address, start) / HeapPartBytes - start / HeapPartBytes; part <= last; part++) scan.Clean[part] = -1;
+                }
+            }
+
+            scan.Stores = HeapTableStores;
+            // The emulator writes a fill that a dispatch makes into guest memory, for one, and the pages stay clean.
+            var hostWrites = _bufferCache.HostWrites.Ordinal;
+            var changed = false;
+            for (var index = 0; index < scan.Clean.Length; index++)
+            {
+                var part = HeapPart(start, reach, index);
+                if (scan.Clean[index] >= 0 && (!_bufferCache.HistoryTracker.IsUnchangedSince(part.Address, part.Size, scan.Clean[index]) ||
+                    _bufferCache.HostWrites.WrittenSince(part.Address, part.Size, scan.HostWrites))) scan.Clean[index] = -1;
+                changed |= scan.Clean[index] < 0;
+            }
+
+            scan.HostWrites = hostWrites;
+            return changed;
+        }
+
+        // The records of the parts without an epoch, which are read next, in runs. A part whose pages are clean by now gets its epoch.
+        private List<(int First, int End)> TakeChangedHeapParts(HeapRecordScan scan, ulong start, ulong reach, int size)
+        {
+            var runs = new List<(int First, int End)>();
+            var dirtied = _bufferCache.CpuDirtyEpoch;
+            for (var index = 0; index < scan.Clean.Length; index++)
+            {
+                if (scan.Clean[index] >= 0) continue;
+                var part = HeapPart(start, reach, index);
+                if (!_bufferCache.MayHaveCpuDirtyPages(part.Address, part.Size)) scan.Clean[index] = dirtied;
+                // A record can lie across two parts.
+                var first = (int)((part.Address - start) / (ulong)size);
+                var end = (int)((part.End - start + (ulong)size - 1) / (ulong)size);
+                if (runs.Count != 0 && runs[^1].End >= first) runs[^1] = (runs[^1].First, end);
+                else runs.Add((first, end));
+            }
+
+            return runs;
+        }
+
+        // The next record, from this one on, that the scan has read with other words than it held.
+        private static int NextRewrittenRecord(ReadOnlySpan<byte> last, ReadOnlySpan<byte> next, int size, ReadOnlySpan<(int First, int End)> runs, int record)
+        {
+            foreach (var (first, end) in runs)
+            {
+                if (record >= end) continue;
+                var from = Math.Max(record, first);
+                var rewritten = from + last[(from * size)..(end * size)].CommonPrefixLength(next[(from * size)..(end * size)]) / size;
+                if (rewritten < end) return rewritten;
+            }
+
+            return int.MaxValue;
+        }
 
         private Dictionary<BindlessHeapViewTable.Region, HeapRecordScan>? _heapRecordScans;
         private int _heapRequestReports;
@@ -1059,12 +1157,21 @@ internal static unsafe partial class VulkanVideoPresenter
             var bytes = records * size;
             var start = view.DescriptorAddress(heap, 0);
             var reach = (ulong)(records - 1) * view.Stride + (ulong)size;
-            var clean = (Dirtied: -1L, _heapTableStores);
-            if (heap.PointeeOffset is null && reach >= WatchedHeapBytes &&
-                ImageDescription.IsValidRange(new(start, reach)) && _guestMemory.CanRead(start, reach))
+            ReadOnlySpan<(int First, int End)> runs = [(0, records)];
+            if (heap.PointeeOffset is not null || reach < WatchedHeapBytes ||
+                !ImageDescription.IsValidRange(new(start, reach)) || !_guestMemory.CanRead(start, reach))
             {
-                if (scan.Heap == heap && scan.View == view && scan.Clean.Stores == _heapTableStores &&
-                    _bufferCache.HistoryTracker.IsUnchangedSince(start, reach, scan.Clean.Dirtied))
+                scan.Clean = [];
+            }
+            else
+            {
+                if (scan.Heap != heap || scan.View != view || scan.Clean.Length == 0)
+                {
+                    scan.Clean = new long[HeapParts(start, reach)];
+                    Array.Fill(scan.Clean, -1);
+                    (scan.Stores, scan.HostWrites) = (HeapTableStores, _bufferCache.HostWrites.Ordinal);
+                }
+                else if (!FindChangedHeapParts(scan, start, reach))
                 {
                     return false;
                 }
@@ -1077,11 +1184,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     _ = _bufferCache.ObtainBuffer(start, reach, isWritten: false, allowStream: false);
                 }
 
-                var dirtied = _bufferCache.CpuDirtyEpoch;
-                if (!_bufferCache.MayHaveCpuDirtyPages(start, reach))
-                {
-                    clean.Dirtied = dirtied;
-                }
+                var changedParts = TakeChangedHeapParts(scan, start, reach, size);
+                if (view.Stride == (uint)size) runs = CollectionsMarshal.AsSpan(changedParts);
             }
 
             if (scan.Scratch.Length != bytes)
@@ -1146,11 +1250,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else if (view.Stride == (uint)size)
             {
-                if (!HeapMemory.TryRead(view.DescriptorAddress(heap, 0), next))
+                foreach (var (first, end) in runs)
                 {
-                    // Some of its records cannot be read: each is read on its own, of a large view once a frame.
-                    scan.Partial = true;
-                    return !rescan || records <= EagerHeapRecords;
+                    if (!HeapMemory.TryRead(view.DescriptorAddress(heap, (uint)first), next[(first * size)..(end * size)]))
+                    {
+                        // Some of its records cannot be read: each is read on its own, of a large view once a frame.
+                        scan.Clean = [];
+                        scan.Partial = true;
+                        return !rescan || records <= EagerHeapRecords;
+                    }
                 }
             }
             else
@@ -1207,7 +1315,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
             scan.Heap = heap;
             scan.View = view;
-            scan.Clean = clean;
             if (rescan)
             {
                 HeapRevalidationScans.Increment();
@@ -1220,8 +1327,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var last = scan.Words.AsSpan();
-            var changed = last.CommonPrefixLength(next) / size;
-            if (changed == records)
+            var changed = NextRewrittenRecord(last, next, size, runs, 0);
+            if (changed >= records)
             {
                 scan.Rewritten = 0;
                 return unknown;
@@ -1234,7 +1341,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var batch = BeginHeapBatch();
             try
             {
-                for (var record = changed; record < records; record += last[(record * size)..].CommonPrefixLength(next[(record * size)..]) / size)
+                for (var record = changed; record < records; record = NextRewrittenRecord(last, next, size, runs, record))
                 {
                     var before = last.Slice(record * size, size);
                     var now = next.Slice(record * size, size);
