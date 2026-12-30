@@ -32,7 +32,7 @@ public static class GcnStorageImageLowering
         var number = (layout >> 6) & 15;
         if (tile is NativeTile or NativeDisplayTile)
             return EmptyProjection();
-        if (tile == 0 && (layout & (1u << 26)) == 0)
+        if ((tile == 0 || (tile == 1 && type == 14)) && (layout & (1u << 26)) == 0)
         {
             var address = words[0] | ((ulong)(words[1] & 0xFF) << 32);
             if (format == 4 && number == 7 && GcnImageDescriptor.IsGpuDepthAddress(address) ||
@@ -474,7 +474,7 @@ public static class GcnStorageImageLowering
         Mov(0, Gen5Operand.Vector(image.Address));
         Mov(1, Gen5Operand.Vector(image.Address + 1));
         // Loads may overwrite their own address tuple before the native-image fallback.
-        if (image.Array)
+        if (image.Array || original.Opcode == "ImageLoad")
             Mov(14, Gen5Operand.Vector(image.Address + 2));
         ScalarEq(S(8), C(8));
         Select(11, C(0), C(uint.MaxValue));
@@ -577,6 +577,8 @@ public static class GcnStorageImageLowering
             {
                 ScalarEq(S(9), C(0));
                 Select(19, C(1), S(19));
+                ScalarEq(S(9), C(1));
+                Select(19, C(1), S(19));
             }
             ScalarEq(S(19), C(1));
         }
@@ -597,7 +599,7 @@ public static class GcnStorageImageLowering
         CompareNativeTile();
         add(Op(Gen5ShaderEncoding.Sop2, "SCselectB64", [S(26), C(0)], [Gen5Operand.Scalar(106)]));
         add(Op(Gen5ShaderEncoding.Sop1, "SMovB64", [Gen5Operand.Scalar(106)], [Gen5Operand.Scalar(126)]));
-        var coordinates = Enumerable.Range(0, image.Array ? 3 : 2)
+        var coordinates = Enumerable.Range(0, image.Array || load ? 3 : 2)
             .Select(index => vector + (uint)(index < 2 ? index : index + 12)).ToArray();
         add(original with
         {

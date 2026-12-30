@@ -48,7 +48,7 @@ public static class GcnImageDescriptor
     private readonly record struct LinearLayout(uint Pitch, uint Width, uint Height, GuestPixelFormat Format);
     private static readonly ConcurrentDictionary<ulong, LinearLayout> LinearPitches = new();
     private readonly record struct DepthLayout(ulong HostAddress, uint Width, uint Height, uint Layers, GuestPixelFormat Format,
-        ulong GuestSize, ulong HostSize);
+        ulong GuestSize, ulong HostSize, uint SamplesLog2);
     private static readonly ConcurrentDictionary<ulong, DepthLayout> DepthTargets = new();
     // Stencil has its own guest base and shadow. Depth copies must never resolve it as a Z plane.
     private static readonly ConcurrentDictionary<ulong, DepthLayout> StencilTargets = new();
@@ -86,10 +86,18 @@ public static class GcnImageDescriptor
         var address = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
         var format = UnifiedFormats[((words[1] >> 20) & 63) * 16 + ((words[1] >> 26) & 15)];
         return (format != (uint)GuestPixelFormat.Bits8UInt || ((words[3] >> 20) & 31) == 0) &&
-            PlaneTargets(format).TryGetValue(address, out var target) && words[3] >> 28 is 9 or 13 &&
+            PlaneTargets(format).TryGetValue(address, out var target) && MatchesDepthSamples(words[3], target.SamplesLog2) &&
             format == (uint)target.Format && (words[2] & 0x3FFF) < target.Width &&
             ((words[2] >> 14) & 0x3FFF) < target.Height && ((words[5] >> 13) & 0x1FFF) < target.Layers;
     }
+
+    private static bool MatchesDepthSamples(uint layout, uint samplesLog2) => (layout >> 28) switch
+    {
+        9 or 13 => samplesLog2 == 0,
+        // MSAA T# uses LAST_LEVEL for the sample exponent, not a mip index.
+        14 => samplesLog2 is >= 1 and <= 3 && ((layout >> 12) & 255) == samplesLog2 << 4,
+        _ => false,
+    };
 
     internal static void ResetLayouts()
     {
@@ -105,9 +113,9 @@ public static class GcnImageDescriptor
     }
 
     internal static void ObserveDepthTarget(ulong guestAddress, ulong hostAddress, uint width, uint height, uint layers,
-        GuestPixelFormat format, ulong guestSize, ulong hostSize)
+        GuestPixelFormat format, ulong guestSize, ulong hostSize, uint samplesLog2 = 0)
     {
-        var layout = new DepthLayout(hostAddress, width, height, layers, format, guestSize, hostSize);
+        var layout = new DepthLayout(hostAddress, width, height, layers, format, guestSize, hostSize, samplesLog2);
         var targets = PlaneTargets((uint)format);
         if (targets.TryGetValue(guestAddress, out var previous) && previous == layout)
             return;
@@ -336,7 +344,7 @@ public static class GcnImageDescriptor
         var colorTarget = IsColorTarget(words, out var target);
         var depthTarget = PlaneTargets(format).TryGetValue(addressBase, out var depth) && !colorTarget &&
             (format != (uint)GuestPixelFormat.Bits8UInt || tile == 0) &&
-            type is 9 or 13 && format == (uint)depth.Format &&
+            MatchesDepthSamples(words[3], depth.SamplesLog2) && format == (uint)depth.Format &&
             widthMinusOne < depth.Width && heightMinusOne < depth.Height && lastArray < depth.Layers;
         var rowTexels = bytes == 0 ? 0 : 256 / bytes * BlockWidth(data);
         // Tile 8 stores the largest level first. Repack it into the host's smallest-first chain.
@@ -350,7 +358,7 @@ public static class GcnImageDescriptor
             pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels;
 
         string? failure = null;
-        if (type is < 8 or > 13)
+        if (type is < 8 or > 13 && !(type == 14 && depthTarget))
             failure = $"unsupported-gcn-image-type:{type}";
         else if (format == uint.MaxValue || bytes == 0)
             failure = $"unmapped-gcn-format:{data}/{number}";
@@ -360,7 +368,7 @@ public static class GcnImageDescriptor
             failure = $"gcn-tile19-unsupported-shape:type={type}";
         else if (tile == 13 && (type is not (8 or 9 or 10 or 11 or 12 or 13) || (type is 8 or 12 && heightMinusOne != 0)))
             failure = $"gcn-tile13-unsupported-shape:type={type},height={heightMinusOne + 1},bytes={bytes}";
-        else if (!linearChain && (baseLevel != 0 || lastLevel != 0) &&
+        else if (!linearChain && type != 14 && (baseLevel != 0 || lastLevel != 0) &&
             (tile != 13 || type is not (8 or 9 or 11 or 12 or 13) || colorTarget || depthTarget || baseLevel > lastLevel))
             failure = $"gcn-mip-layout-unimplemented:{baseLevel}-{lastLevel}";
         else if (((words[3] >> 25) & 1) != 0 && !linearChain && (!microTiled || colorTarget || depthTarget))

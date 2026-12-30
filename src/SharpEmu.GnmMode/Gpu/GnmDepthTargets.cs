@@ -138,10 +138,10 @@ internal static class GnmDepthTargets
             {
                 if (zRead != 0)
                     GcnImageDescriptor.ObserveDepthTarget(zRead, hostZRead, width, height, layers, rule.GuestFormat,
-                        allocatedDepth, (ulong)depthSize.Size * layers);
+                        allocatedDepth, (ulong)depthSize.Size * layers, depth.SamplesLog2);
                 if (zWrite != 0 && zWrite != zRead)
                     GcnImageDescriptor.ObserveDepthTarget(zWrite, hostZWrite, width, height, layers, rule.GuestFormat,
-                        allocatedDepth, (ulong)depthSize.Size * layers);
+                        allocatedDepth, (ulong)depthSize.Size * layers, depth.SamplesLog2);
             }
         }
 

@@ -1223,6 +1223,32 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(gcn, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 123, "test-unobserved-pitch"));
     }
 
+    [Fact]
+    public void MultisampleDepthViewsRequireTheObservedSampleCount()
+    {
+        const ulong guest = 0x1_1000_0000;
+        const ulong shadow = 0x1_2000_0000;
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            uint[] image = [(uint)(guest >> 8), 0x1C400000, 1919 | (799 << 14), 0xE4110924, 1919 << 13, 0, 0, 0];
+            GcnImageDescriptor.ObserveDepthTarget(guest, shadow, 1920, 800, 1, GuestPixelFormat.Bits32Float,
+                12288000, 12288000, 1);
+            var sampled = GcnImageDescriptor.Normalize(image, ShaderStage.Pixel, 1, "test");
+            Assert.Equal(shadow, new TextureDescriptorWords(sampled).BaseAddress);
+            Assert.Equal(14u, sampled[3] >> 28);
+            Assert.Equal(1u, (sampled[3] >> 16) & 15);
+            image[5] = GcnImageDescriptor.NativeStorageMarker;
+            Assert.Equal(sampled, GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test"));
+            image[3] = 0xE4120924;
+            Assert.Equal(new uint[8], GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test"));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

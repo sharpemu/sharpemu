@@ -55,7 +55,7 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         }
     }
 
-    public ulong CacheDomain => 0x47434E31_00000022;
+    public ulong CacheDomain => 0x47434E31_00000023;
     public bool SupersedesCacheDomain(ulong domain) => domain >> 32 == CacheDomain >> 32 && domain < CacheDomain;
     public uint VertexUserDataBase => 0;
     public bool HasVertexTables => false;
