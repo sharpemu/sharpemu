@@ -252,6 +252,27 @@ public sealed class CommandStreamQueueTests
     }
 
     [Fact]
+    public void CpuFlipWaitsForAPresentationSlot()
+    {
+        var (host, queue) = NewQueue();
+        host.FlipSlot = false;
+        Assert.True(queue.TryEnqueueFlipPreparation(1, 2, 77));
+        Enqueue(host, queue, Graphics, 1, StreamRunner.Packet(PacketOpcode.DrawIndexAuto, 3, 0));
+
+        Assert.Equal(SliceResult.BlockedWithoutProgress, queue.ProcessOne());
+        Assert.Equal(SliceResult.AllBlocked, queue.ProcessOne());
+        Assert.Empty(host.Calls);
+
+        host.FlipSlot = true;
+        queue.RetryBlocked();
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+        Assert.Equal(SliceResult.Completed, queue.ProcessOne());
+
+        var flip = host.Calls.IndexOf("cpu_flip 1 2 77");
+        Assert.True(flip >= 0 && host.Calls.IndexOf("draw_auto 1 3") > flip, string.Join(", ", host.Calls));
+    }
+
+    [Fact]
     public void CpuFlipCapturesInOrderWithoutWaitingForPublication()
     {
         var (host, queue) = NewQueue();
