@@ -21,6 +21,7 @@ public static unsafe class GuestClockHold
     internal const int NativeSequenceOffset = 0;
     internal const int NativePausedOffset = 8;
     internal const int NativeHeldStopwatchOffset = 16;
+    internal const int NativeHeldTscOffset = 24;
     private const int NativeStateSize = 64;
 
     public static bool CompileHolds { get; internal set; } =
@@ -60,6 +61,7 @@ public static unsafe class GuestClockHold
         var state = (byte*)NativeState;
         Volatile.Write(ref *(long*)(state + NativePausedOffset), Volatile.Read(ref _paused));
         Volatile.Write(ref *(long*)(state + NativeHeldStopwatchOffset), Volatile.Read(ref _heldStopwatch));
+        Volatile.Write(ref *(ulong*)(state + NativeHeldTscOffset), Volatile.Read(ref _heldTsc));
         Volatile.Write(ref *(long*)(state + NativeSequenceOffset), Volatile.Read(ref _sequence));
     }
 
