@@ -1272,6 +1272,11 @@ public sealed class GnmComputeExportsTests
             Assert.Equal(shadow, new TextureDescriptorWords(sampled).BaseAddress);
             Assert.Equal(14u, sampled[3] >> 28);
             Assert.Equal(1u, (sampled[3] >> 16) & 15);
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float, Multisampled: true);
+            var texture = GcnImageDescriptor.ResolveTexture(sampled, shape, 1, 0).Request.Description;
+            Assert.True(texture.IsDepth);
+            Assert.Equal(2u, texture.Samples);
+            Assert.Equal(shadow, texture.Data.Address);
             image[5] = GcnImageDescriptor.NativeStorageMarker;
             Assert.Equal(sampled, GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test"));
             image[3] = 0xE4120924;

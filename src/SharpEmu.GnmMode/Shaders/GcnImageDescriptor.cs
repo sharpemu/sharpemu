@@ -277,7 +277,15 @@ public static class GcnImageDescriptor
             return pitched with { Request = pitchedRequest };
         }
         if (descriptor.TileMode != GuestTileMode.RenderTarget)
-            return WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex), layoutKey);
+        {
+            var texture = WholeChain(ImageRequestBuilders.Texture(words, shape, shaderHash, imageIndex), layoutKey);
+            // A sampled MSAA Z plane needs the depth backing even for non-comparison loads.
+            // Keep the shader's numeric view and avoid a multisample color-to-depth copy.
+            if (descriptor.TileMode == GuestTileMode.Depth && !shape.Storage && texture.Request.Description.Samples > 1 &&
+                DepthFormatRule.FindByGuestFormat(descriptor.Format) is { } rule)
+                texture.Request.Description.PixelFormat = rule.DepthAttachmentFormat;
+            return texture;
+        }
         NoteColorLookup(descriptor.BaseAddress);
         if (ColorTargets.TryGetValue(descriptor.BaseAddress, out var color) && TileGeometry.IsExplicitTileMode(color.HostTile) &&
             (layoutKey == 0 || layoutKey == color.Words.GuestLayoutKey))
