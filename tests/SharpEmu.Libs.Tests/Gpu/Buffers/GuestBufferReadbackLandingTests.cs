@@ -28,6 +28,7 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
     {
         public Action<ulong, int>? BeforeWrite;
         public Action? BeforeLease;
+        public Action? AfterLease;
 
         public bool TryWriteBacking(ulong address, ReadOnlySpan<byte> data)
         {
@@ -41,7 +42,12 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
             return inner.TryEnterBackingAliasAccess(out lease);
         }
 
-        public void ExitBackingAliasAccess(int lease) => inner.ExitBackingAliasAccess(lease);
+        public void ExitBackingAliasAccess(int lease)
+        {
+            inner.ExitBackingAliasAccess(lease);
+            AfterLease?.Invoke();
+        }
+
         public bool TryResolveBackingAlias(ulong address, ulong size, out ulong alias)
         {
             BeforeWrite?.Invoke(address, (int)size);
@@ -163,6 +169,164 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         Assert.False(harness.Cache.HasGpuDirtyBytes(address, 0x100));
         Assert.NotEmpty(writers);
         Assert.DoesNotContain(harness.Worker.Run(() => Environment.CurrentManagedThreadId), writers);
+    });
+
+    // On return from the last alias lease the bytes are present but still protected.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AGuestPublishesWithoutACompletionCommand(bool write) => Run(_vulkan, false, (harness, backing, address) =>
+    {
+        GpuWrite(harness, address, Size, 3);
+        using ManualResetEventSlim copied = new(), publish = new();
+        backing.AfterLease = () =>
+        {
+            copied.Set();
+            Assert.True(publish.Wait(10_000));
+        };
+        var read = OnThread(() => write ? harness.Store.MarkCpuStore(address, 4) : harness.Cache.DownloadToCpu(address, 4));
+        try
+        {
+            Assert.True(copied.Wait(10_000));
+            Assert.Equal(3u, Word(harness, address));
+            Assert.True(harness.Cache.HasGpuDirtyPages(address, Size));
+            harness.Worker.Run(() =>
+            {
+                publish.Set();
+                Assert.True(read.Wait(2000), "The reader posted a completion to the blocked render thread.");
+            });
+        }
+        finally
+        {
+            publish.Set();
+            Assert.True(Ends(read) && read.Result);
+        }
+        Assert.False(harness.Cache.HasGpuDirtyPages(address, Size));
+        Assert.Equal(write, harness.Cache.HasCpuDirtyPages(address, 4));
+    });
+
+    [Fact]
+    public void AGuestTakesAReadAheadWithoutABeginCommand() => Run(_vulkan, true, (harness, _, address) =>
+    {
+        GpuWrite(harness, address, Size, 1);
+        Assert.True(harness.Cache.DownloadToCpu(address, 4));
+        GpuWrite(harness, address, Size, 2);
+        Task<bool> read = null!;
+        var independent = harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            harness.Cache.OnBatchSubmitted();
+            Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+            read = OnThread(() => harness.Cache.DownloadToCpu(address, 4));
+            return read.Wait(2000);
+        });
+        Assert.True(Ends(read) && read.Result);
+        Assert.True(independent);
+        Assert.Equal(2u, Word(harness, address));
+        Assert.Equal(1, harness.Cache.EagerReadbacksUsed);
+    });
+
+    [Fact]
+    public void AWriterBetweenSamplingAndRegisteringTheCopyRefusesTheTicket() => Run(_vulkan, false, (harness, _, address) =>
+    {
+        GpuWrite(harness, address, Size, 1);
+        var buffer = harness.Worker.Run(() => harness.Cache.MarkContents(address, 4).Buffer!);
+        harness.Worker.Run(harness.Scheduler.Finish);
+        var writes = buffer.GpuWrites;
+        var tick = buffer.LastGpuWriteTick;
+        GpuWrite(harness, address, Size, 2);
+        Assert.False(harness.Cache.AsyncReadback!.TryBeginSubmitted(
+            [new ReadbackPiece(buffer, buffer.Offset(address), 4)], tick, writes, out var refused));
+        Assert.Null(refused);
+        Assert.True(harness.Cache.DownloadToCpu(address, 4));
+        Assert.Equal(2u, Word(harness, address));
+    });
+
+    [Fact]
+    public void ASubmittedWriterNeedsNoBeginCommand() => Run(_vulkan, false, (harness, _, address) =>
+    {
+        GpuWrite(harness, address, Size, 9);
+        Task<bool> read = null!;
+        var independent = harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            read = OnThread(() => harness.Cache.DownloadToCpu(address, 4));
+            return read.Wait(2000);
+        });
+        Assert.True(Ends(read) && read.Result);
+        Assert.True(independent);
+        Assert.Equal(9u, Word(harness, address));
+    });
+
+    [Theory]
+    [InlineData("writer")]
+    [InlineData("merge")]
+    [InlineData("unmap")]
+    [InlineData("store")]
+    [InlineData("shutdown")]
+    public void OwnershipChangesAfterTheLastCopyWin(string change) => Run(_vulkan, false, (harness, backing, mapped) =>
+    {
+        var address = change == "merge" ? harness.MapBacked(Size, ReadWrite) : mapped;
+        GpuWrite(harness, address, 0x100, 1);
+        using ManualResetEventSlim ready = new(), resume = new();
+        backing.AfterLease = () =>
+        {
+            backing.AfterLease = null;
+            ready.Set();
+            Assert.True(resume.Wait(15_000));
+        };
+        var read = OnThread(() => harness.Cache.DownloadToCpu(address, 4));
+        try
+        {
+            Assert.True(ready.Wait(10_000));
+            Assert.Equal(1u, Word(harness, address));
+            Assert.True(harness.Cache.HasGpuDirtyPages(address, 4));
+            switch (change)
+            {
+                case "merge":
+                    harness.Worker.Run(() =>
+                    {
+                        var owner = harness.Cache.MarkContents(address, 4).Buffer;
+                        Assert.NotSame(owner, harness.Cache.ObtainBuffer(address, 0xC000, false, allowStream: false).Buffer);
+                    });
+                    break;
+                case "writer":
+                    GpuWrite(harness, address, 0x100, 7);
+                    break;
+                case "shutdown":
+                    harness.Shutdown();
+                    break;
+                case "unmap":
+                    harness.Gpu.Unregister(address, Size);
+                    Assert.True(harness.Memory.TryUnmapBacked(address, Size));
+                    Assert.True(harness.Memory.TryMapBacked(address, Size, Size, ReadWrite, out _));
+                    harness.Gpu.Register(address, Size, ReadWrite);
+                    harness.Write(address, BitConverter.GetBytes(7u));
+                    break;
+                case "store":
+                    Assert.True(harness.Worker.Run(() => harness.Store.MarkCpuStore(address, 4)));
+                    harness.Write(address, BitConverter.GetBytes(7u));
+                    break;
+            }
+        }
+        finally
+        {
+            resume.Set();
+            Assert.True(Ends(read) && read.Result);
+        }
+        Assert.Equal(change is "shutdown" or "merge" ? 1u : 7u, Word(harness, address));
+        Assert.True(harness.Cache.StalePiecesKept > 0, "A withdrawn copy was published.");
+        if (change is "merge" or "writer") Assert.Equal(1, harness.Cache.PendingReadbacksRetried);
+        if (change == "store") Assert.True(harness.Cache.HasCpuDirtyPages(address, 4));
+    });
+
+    [Fact]
+    public void TheWorkerPublishesWithoutAnotherPump() => Run(_vulkan, true, (harness, backing, address) =>
+    {
+        using var go = HandOver(harness, backing, address, [], 2);
+        go.Set();
+        Assert.True(SpinWait.SpinUntil(() => !harness.Cache.HasGpuDirtyPages(address, Size), 2000));
+        Assert.Equal(2u, Word(harness, address + Size - 4));
     });
 
     // Stop after the device wait, before the first claim. No queue lock or alias lease is held.
@@ -295,12 +459,8 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         Assert.Equal(1u, Word(harness, address + 0x14));
     });
 
-    // A store before the copy starts takes the piece away from the readback.
-    [Fact]
-    public unsafe void AStoreOverBytesStillOnTheGpuIsNotOverwritten() => Run(_vulkan, eager: false, (harness, backing, address) =>
+    private static unsafe ulong HoldReadbackQueue(HeadlessVulkan vulkan)
     {
-        var vulkan = harness.Vulkan;
-        GpuWrite(harness, address, 0x100, 1);
         var gate = vulkan.CreateTimelineSemaphore();
         var hold = new Silk.NET.Vulkan.SemaphoreSubmitInfo
         {
@@ -312,6 +472,55 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
             SType = Silk.NET.Vulkan.StructureType.SubmitInfo2, WaitSemaphoreInfoCount = 1, PWaitSemaphoreInfos = &hold,
         };
         Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.QueueSubmit2(vulkan.ReadbackQueue, 1, &submit, default));
+        return gate;
+    }
+
+    private static unsafe void ReleaseReadbackQueue(HeadlessVulkan vulkan, ulong gate)
+    {
+        var signal = new Silk.NET.Vulkan.SemaphoreSignalInfo { SType = Silk.NET.Vulkan.StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
+        Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+    }
+
+    [Fact]
+    public void AReaderCannotPublishATakenTicketBeforeItsSignal() => Run(_vulkan, true, (harness, backing, address) =>
+    {
+        GpuWrite(harness, address, Size, 1);
+        Assert.True(harness.Cache.DownloadToCpu(address, 4));
+        GpuWrite(harness, address, Size, 2);
+        harness.Worker.Run(harness.Scheduler.Finish);
+        var gate = HoldReadbackQueue(harness.Vulkan);
+        var copied = false;
+        backing.BeforeLease = () => Volatile.Write(ref copied, true);
+        Task<bool>? read = null;
+        try
+        {
+            harness.Worker.Run(harness.Cache.OnBatchSubmitted);
+            Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+            read = OnThread(() => harness.Cache.DownloadToCpu(address, 4));
+            Assert.True(SpinWait.SpinUntil(() => harness.Cache.AsyncReadback!.HasWaiters, 5000));
+            harness.Worker.Run(harness.Cache.PumpEagerReadbacks);
+            Assert.False(Volatile.Read(ref copied));
+            Assert.True(harness.Cache.HasGpuDirtyPages(address, Size));
+            Assert.Equal(1u, Word(harness, address));
+        }
+        finally
+        {
+            ReleaseReadbackQueue(harness.Vulkan, gate);
+            if (read is not null) Assert.True(Ends(read) && read.Result);
+            harness.Worker.Run(harness.Scheduler.Finish);
+            harness.Vulkan.DestroySemaphore(gate);
+        }
+        Assert.Equal(2u, Word(harness, address));
+        Assert.Equal(1, harness.Cache.EagerReadbacksUsed);
+    });
+
+    // A store before the copy starts takes the piece away from the readback.
+    [Fact]
+    public void AStoreOverBytesStillOnTheGpuIsNotOverwritten() => Run(_vulkan, eager: false, (harness, backing, address) =>
+    {
+        var vulkan = harness.Vulkan;
+        GpuWrite(harness, address, 0x100, 1);
+        var gate = HoldReadbackQueue(vulkan);
         var started = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
         var read = OnThread(() => harness.Cache.DownloadToCpu(address, 4));
         try
@@ -324,8 +533,7 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         }
         finally
         {
-            var signal = new Silk.NET.Vulkan.SemaphoreSignalInfo { SType = Silk.NET.Vulkan.StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
-            Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
+            ReleaseReadbackQueue(vulkan, gate);
         }
 
         Assert.True(Ends(read) && read.Result);

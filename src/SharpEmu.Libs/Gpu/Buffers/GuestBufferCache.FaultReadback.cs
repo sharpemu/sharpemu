@@ -13,6 +13,7 @@ public sealed partial class GuestBufferCache
 
     private readonly List<PendingDownload> _faultReadbacks = [];
     private long _lastFaultWriterProbe, _lastFaultReadbackPoll;
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _landingNotes = new();
 
     // A lone hot writer can already be done before the next main-queue completion sample.
     // An idle copy queue and a successful zero-time semaphore wait keep read-ahead nonblocking.
@@ -49,18 +50,9 @@ public sealed partial class GuestBufferCache
         lock (shared.Joined) shared.Joined.Add(new GuestSpan(address, size));
         readback.Wait(shared.Ticket);
         CopyLanding(shared, readback);
-        if (IsReleasedToCpu(address, size, isWrite, out _)) return true;
-
-        var tracked = false;
-        var landed = false;
-        if (!_relay.TryRunOnGpuQueue(() =>
-        {
-            CompleteFaultReadback(shared);
-            landed = IsReleasedToCpu(address, size, isWrite, out tracked);
-        })) return AwaitShutdown();
-        // A region removed meanwhile leaves the fault to the ordinary path, which retries the access.
-        if (!tracked) return null;
-        return landed ? true : null;
+        if (TryPublishLanding(shared) is null &&
+            !_relay.TryRunOnGpuQueue(() => CompleteFaultReadback(shared))) return AwaitShutdown();
+        return IsReleasedToCpu(address, size, isWrite, out _) ? true : null;
     }
 
     // Whether the GPU owns none of the pages any more. A write takes them for the CPU under the same region locks.
@@ -94,8 +86,14 @@ public sealed partial class GuestBufferCache
         return null;
     }
 
+    private void DrainLandingNotes()
+    {
+        while (_landingNotes.TryDequeue(out var note)) note();
+    }
+
     private void PumpFaultReadbacks()
     {
+        DrainLandingNotes();
         if (_faultReadbacks.Count == 0 || AsyncReadback is null) return;
         var now = Stopwatch.GetTimestamp();
         if (now - _lastFaultReadbackPoll < EagerLandCheckTicks) return;
@@ -104,25 +102,60 @@ public sealed partial class GuestBufferCache
         for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
         {
             var pending = _faultReadbacks[index];
-            if (!pending.Landing!.Copied) continue;
+            if (pending.Failure is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+            if (pending.FaultState == FaultReadbackState.Pending && !pending.NeedsQueue) continue;
             CompleteFaultReadback(pending);
             // Its window may have a newer writer by now.
-            if (pending.HandedOver) _nextEagerTick = 0;
+            _nextEagerTick = 0;
         }
     }
 
     private bool CompleteFaultReadback(PendingDownload pending)
     {
+        if (pending.HandedOver) _faultReadbacks.Remove(pending);
+        using var gate = _reportGate.EnterScope();
+        return PublishLanding(pending);
+    }
+
+    // The queue validated every piece at reservation. Retirement and ownership changes withdraw
+    // under this gate. If the buffer changed elsewhere, only the queue may consult its tick maps.
+    private bool? TryPublishLanding(PendingDownload pending)
+    {
+        using var gate = _reportGate.EnterScope();
+        // A later command can still be recording a store through a device address. For
+        // speculative neighbours with such a history, let the queue establish the cut
+        // before MayLackStore decides which of those pages may be opened.
+        if (pending.FaultState == FaultReadbackState.Pending && (_stoppingLandings || !pending.Landing!.Copied ||
+            !pending.SubmittedWindow && pending.Copies[0].Buffer.GpuWrites != pending.Writes ||
+            !pending.HandedOver && HasTrackedNeighbours(pending)))
+        {
+            pending.NeedsQueue = true;
+            return null;
+        }
+        return PublishLanding(pending);
+    }
+
+    private bool HasTrackedNeighbours(PendingDownload pending)
+    {
+        const ulong mask = TrackerLayout.PageBytes - 1;
+        var first = pending.GuestAddress & ~mask;
+        var end = (pending.GuestAddress + pending.Size + mask) & ~mask;
+        return first > pending.WindowBegin && _storeDiff.AnyTracked(pending.WindowBegin, first - pending.WindowBegin) ||
+            end < pending.WindowEnd && _storeDiff.AnyTracked(end, pending.WindowEnd - end);
+    }
+
+    private bool PublishLanding(PendingDownload pending)
+    {
         var state = pending.FaultState;
         if (state != FaultReadbackState.Pending) return state == FaultReadbackState.Landed;
-        _faultReadbacks.Remove(pending);
-        var landed = CompleteReadMemoryOnGpu(pending, consumed: !pending.HandedOver);
+        var landed = CompleteReadMemory(pending, consumed: !pending.HandedOver);
         pending.FaultState = landed ? FaultReadbackState.Landed : FaultReadbackState.Retry;
         return landed;
     }
 
     private void DrainFaultReadbacks()
     {
+        lock (_reportGate) _stoppingLandings = true;
         if (AsyncReadback is not { } readback) return;
         foreach (var pending in _landings)
         {

@@ -301,6 +301,17 @@ internal sealed class GuestWriteReservations
         return true;
     }
 
+    // A guest starting a readback must not enter between withdrawal and the backing write.
+    // Slot collisions only send the read to the queue.
+    internal bool MayHaveGpuClaim(ulong address, ulong size)
+    {
+        var (start, end) = Pages(address, size);
+        var walk = new SlotWalk(start, end);
+        while (walk.Next(out var slot))
+            if (Volatile.Read(ref _slots[slot].Claims) != 0) return true;
+        return false;
+    }
+
     // Enter before tracker/image/backing locks; retain the claim through its publication.
     internal GpuClaim BeginGpuClaim(ulong address, ulong size)
     {

@@ -426,6 +426,21 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         return false;
     }
 
+    // Under the reservation lock, arm OrderWriteAfterReads before rechecking the source.
+    // A writer that already passed its fast path has published its generation (GpuBuffer.NoteGpuWrite).
+    internal bool TryBeginSubmitted(ReadbackPiece[] pieces, ulong waitTick, long writes, out Ticket? ticket)
+    {
+        lock (_gate)
+        {
+            _hasSourceReads = true;
+            Thread.MemoryBarrier();
+            if (pieces[0].Source.GpuWrites == writes && TryBegin(pieces, waitTick, out ticket, submitOnWait: true)) return true;
+            _hasSourceReads = _sourceReads.Count != 0;
+            ticket = null;
+            return false;
+        }
+    }
+
     // Whether TryBegin finds a slot now.
     internal bool HasFreeSlot
     {
@@ -518,6 +533,8 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
         return true;
     }
 
+    internal bool HasWaiters => Volatile.Read(ref _waiters) != 0;
+
     public void Wait(Ticket ticket)
     {
         EnsureSubmitted(ticket.Value);
@@ -581,24 +598,33 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     public void Complete(Ticket ticket, ReadbackConsumer? consume)
     {
+        // A synchronous consumer can take the cache's report gate. A guest publishing another
+        // ticket already holds it. Keep the slot busy and pin staging against disposal, but never
+        // call back into the cache under the queue lock.
         lock (_gate)
         {
-            try
+            if (_disposed || !ReferenceEquals(ticket.Slot.Current, ticket)) return;
+            _waiters++;
+        }
+        try
+        {
+            lock (_gate) CheckSubmission(ticket.Value);
+            if (consume is not null && ticket.Slot.Staging is { } staging)
             {
-                CheckSubmission(ticket.Value);
-                if (!_disposed && consume is not null && ticket.Slot.Staging is { } staging)
+                for (var index = 0; index < ticket.Offsets.Length; index++)
                 {
-                    for (var index = 0; index < ticket.Offsets.Length; index++)
-                    {
-                        var offset = ticket.Offsets[index];
-                        var size = ticket.Sizes[index];
-                        if (!ticket.Acquired) staging.Invalidate(offset, size);
-                        consume(index, staging.Mapped.Slice((int)offset, (int)size));
-                    }
+                    var offset = ticket.Offsets[index];
+                    var size = ticket.Sizes[index];
+                    if (!ticket.Acquired) staging.Invalidate(offset, size);
+                    consume(index, staging.Mapped.Slice((int)offset, (int)size));
                 }
             }
-            finally
+        }
+        finally
+        {
+            lock (_gate)
             {
+                _waiters--;
                 ForgetSourceReads(ticket);
                 lock (ticket.Slot.CopyGate) ticket.Slot.Current = null;
                 Monitor.PulseAll(_gate);

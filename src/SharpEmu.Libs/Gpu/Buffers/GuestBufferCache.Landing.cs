@@ -2,13 +2,14 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.HLE.GuestMemory;
 using SharpEmu.Libs.Gpu.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
 public sealed unsafe partial class GuestBufferCache
 {
-    // A guest can write only the parts the render thread reserved. They stay GPU-dirty until publication.
+    // A guest can write only reserved bytes. They stay GPU-dirty until publication.
     // Any handoff of those bytes (including TryTakeUnstored on another guest thread) or write into their
     // backing first withdraws the piece. A new GPU writer alone needs no wait: its bytes are in the buffer,
     // and the old copy cannot publish against its tick. A later download withdraws the old one before writing.
@@ -24,27 +25,131 @@ public sealed unsafe partial class GuestBufferCache
         public volatile bool Copied;
     }
 
-    // Entries change under _reportGate. A write on the render thread can also visit them without the gate.
+    // _reportGate orders reservation, withdrawal and publication. A slot without a Landing is
+    // an offer: the queue still owns the read-ahead until a guest replaces it under the gate.
     private readonly PendingDownload?[] _landings = new PendingDownload?[VulkanAsyncReadback.SlotCount];
-    private int _landingCount;
-
-    // A read-ahead with fewer bytes is copied where its end is noticed: a hand-over costs more.
-    internal const ulong HandedLandingBytes = 32 * 1024;
+    private volatile int _landingCount;
+    private bool _stoppingLandings;
     private readonly LandingWorker _landingWorker = new();
 
-    // The transfer of a read-ahead is through. Nobody waits for it, so the worker copies, and PumpFaultReadbacks publishes.
-    // No fault joins it: it can be older than what has run by then. A reader comes to the queue as before, which ends it first (FinishHandedLandings).
-    private bool TryHandOverLanding(PendingDownload pending, VulkanAsyncReadback readback)
+    private void OfferReadAhead(PendingDownload pending)
     {
-        var bytes = 0UL;
-        foreach (var copy in pending.Copies) bytes += copy.Size;
-        if (bytes < HandedLandingBytes) return false;
+        using var gate = _reportGate.EnterScope();
+        pending.Writes = pending.Copies[0].Buffer.GpuWrites;
+        Volatile.Write(ref _landings[pending.Ticket.Slot.Index], pending);
+        _landingCount++;
+    }
+
+    // False if a guest took this ticket (the slot may even have been reused).
+    private bool ReclaimReadAhead(PendingDownload pending)
+    {
+        using var gate = _reportGate.EnterScope();
+        ref var slot = ref _landings[pending.Ticket.Slot.Index];
+        if (!ReferenceEquals(slot, pending)) return false;
+        Volatile.Write(ref slot, null);
+        _landingCount--;
+        return true;
+    }
+
+    private PendingDownload? TryTakeOffQueue(ulong address, ulong size, bool write,
+        GuestMemoryProfile.ReadbackSource source, VulkanAsyncReadback readback)
+    {
+        using var gate = _reportGate.EnterScope();
+        if (_stoppingLandings || _beingBound.Count != 0 || !ReferenceEquals(AsyncReadback, readback)) return null;
+        foreach (var offer in _landings)
+        {
+            if (offer is not { Landing: null, OfferWithdrawn: false } || address < offer.WindowBegin ||
+                address >= offer.WindowEnd || size > offer.WindowEnd - address ||
+                offer.Copies[0].Buffer.GpuWrites != offer.Writes || !HoldsEveryStoreSoFar(offer) ||
+                MayLackStore(offer.Ticket.WaitTick, address, size)) continue;
+
+            var taken = offer with { GuestAddress = address, Size = size, IsWrite = write, Source = source,
+                FaultState = FaultReadbackState.Pending, SharedQueue = readback };
+            ReserveLanding(taken);
+            _landingCount--; // Replaced the offer without a gap for a writer.
+            _landingNotes.Enqueue(() => NoteHotReadback(address, size, !write));
+            return taken;
+        }
+        // Announce before sampling GPU claims. Either we see a claim already in progress,
+        // or its withdrawal sees a landing and comes through this gate.
+        _landingCount++;
+        Thread.MemoryBarrier();
+        try
+        {
+            return TryStartSubmittedWindow(address, size, write, source, readback);
+        }
+        finally
+        {
+            _landingCount--;
+        }
+    }
+
+    // A submitted whole-buffer tick bounds every piece. Do not read the queue's mutable
+    // tick maps or hand off a submission here. A generation change costs a retry.
+    private PendingDownload? TryStartSubmittedWindow(ulong address, ulong size, bool write,
+        GuestMemoryProfile.ReadbackSource source, VulkanAsyncReadback readback)
+    {
+        if (_registry.OwnerAt(address) is not { } buffer || !buffer.IsInBounds(address, size)) return null;
+        var writes = buffer.GpuWrites;
+        var writer = buffer.LastGpuWriteTick;
+        if (writer == 0 || writer > _scheduler.Timeline.LastSubmittedTick) return null;
+
+        var begin = Math.Max(address & ~(ReadbackWindowBytes - 1), buffer.RangeBegin);
+        var end = Math.Min(Math.Max(begin + ReadbackWindowBytes, address + size), buffer.RangeEnd);
+        if (end - begin > AsyncReadbackLimit || _managedWrites.MayHaveGpuClaim(begin, end - begin)) return null;
+        foreach (var other in _landings)
+            if (other is not null && other.WindowBegin < end && begin < other.WindowEnd) return null;
+        foreach (var report in _reports)
+            if (report.Range.Address < end && begin < report.Range.End) return null;
+
+        var tick = Math.Max(writer, _scheduler.CompletedTick);
+        List<DownloadPiece> copies;
+        _gpuModifiedGate.EnterReadLock();
+        try
+        {
+            copies = CollectReadbackWindow(buffer, address, size, out begin, out end);
+        }
+        finally
+        {
+            _gpuModifiedGate.ExitReadLock();
+        }
+        if (copies.Count == 0) return null;
+        var pieces = new ReadbackPiece[copies.Count];
+        for (var index = 0; index < copies.Count; index++)
+            pieces[index] = new ReadbackPiece(buffer, copies[index].SourceOffset, copies[index].Size);
+
+        if (!readback.TryBeginSubmitted(pieces, tick, writes, out var ticket)) return null;
+        Interlocked.Increment(ref ReadbacksStarted);
+        foreach (var copy in copies) copy.Buffer.RetainForeignRead();
+        var pending = new PendingDownload
+        {
+            Ticket = ticket!, Copies = copies, WriteTicks = [writer], Writes = writes, SubmittedWindow = true,
+            WindowBegin = begin, WindowEnd = end, GuestAddress = address, Size = size, IsWrite = write,
+            Source = source, Started = System.Diagnostics.Stopwatch.GetTimestamp(),
+            FaultState = FaultReadbackState.Pending, SharedQueue = readback,
+        };
+        ReserveLanding(pending);
+        _landingNotes.Enqueue(() =>
+        {
+            if (!buffer.IsMapped) buffer.NoteReadback();
+            NoteHotReadback(address, size, !write);
+        });
+        return pending;
+    }
+
+    // Only the queue, after IsComplete, can put a transfer in the worker's hands.
+    private void HandOverLanding(PendingDownload pending, VulkanAsyncReadback readback)
+    {
         pending.HandedOver = true;
         pending.FaultState = FaultReadbackState.Pending;
         ReserveLanding(pending, asked: []);
         _faultReadbacks.Add(pending);
-        if (!_landingWorker.TryPost(() => CopyHandedLanding(pending, readback))) CopyLanding(pending, readback);
-        return true;
+        if (!Array.Exists(pending.Landing!.Ranges, static spans => spans.Count != 0))
+        {
+            CompleteFaultReadback(pending);
+            return;
+        }
+        if (!_landingWorker.TryPost(() => CopyHandedLanding(pending, readback))) CopyHandedLanding(pending, readback);
     }
 
     private void CopyHandedLanding(PendingDownload pending, VulkanAsyncReadback readback)
@@ -52,20 +157,20 @@ public sealed unsafe partial class GuestBufferCache
         try
         {
             CopyLanding(pending, readback);
+            TryPublishLanding(pending);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            // The device is lost: the render thread meets the same error, and the drain ends the landing.
+            pending.Failure = error;
         }
     }
 
-    // For a reader on the GPU queue, which cannot join: the read-ahead over the range ends now. Not one that a reader took: its transfer can still run.
     private void FinishHandedLandings(ulong address, ulong size)
     {
         for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
         {
             var pending = _faultReadbacks[index];
-            if (!pending.HandedOver || address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
+            if (address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
             CopyLanding(pending, AsyncReadback!);
             CompleteFaultReadback(pending);
         }
@@ -77,10 +182,13 @@ public sealed unsafe partial class GuestBufferCache
     {
         using var gate = _reportGate.EnterScope();
         var landing = pending.Landing = new Landing(pending.Copies.Count);
+        // Each window belongs to one retained buffer. An offer was checked at start and
+        // has seen neither a write nor a handoff. Only the queue reads the mutable tick maps.
+        if (_relay.IsGpuQueueThread) pending.Writes = pending.Copies[0].Buffer.GpuWrites;
         for (var index = 0; index < pending.Copies.Count; index++)
         {
             var copy = pending.Copies[index];
-            landing.Ranges[index] = IsPieceCurrent(pending, index)
+            landing.Ranges[index] = !_relay.IsGpuQueueThread || IsPieceCurrent(pending, index)
                 ? LandingRanges(copy.Address, copy.Size, pending.Ticket.WaitTick, asked)
                 : [];
             foreach (var range in landing.Ranges[index]) WithdrawLandings(range.Address, range.Size);
@@ -89,13 +197,26 @@ public sealed unsafe partial class GuestBufferCache
         _landingCount++;
     }
 
+    private void WithdrawWriterPages(ulong address, ulong size)
+    {
+        if (_landingCount == 0) return;
+        const ulong mask = TrackerLayout.PageBytes - 1;
+        var first = address & ~mask;
+        WithdrawLandings(first, ((address + size + mask) & ~mask) - first, wait: false);
+    }
+
     private void WithdrawLandings(ulong address, ulong size, bool wait = true)
     {
         if (_landingCount == 0) return;
+        using var gate = _reportGate.EnterScope();
         foreach (var pending in _landings)
         {
             if (pending is null || address >= pending.WindowEnd || address + size <= pending.WindowBegin) continue;
-            var landing = pending.Landing!;
+            if (pending.Landing is not { } landing)
+            {
+                pending.OfferWithdrawn = true;
+                continue;
+            }
             var overlaps = false;
             for (var index = 0; index < pending.Copies.Count; index++)
             {
