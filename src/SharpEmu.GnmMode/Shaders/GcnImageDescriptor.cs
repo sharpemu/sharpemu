@@ -30,7 +30,8 @@ public static class GcnImageDescriptor
     private readonly record struct ColorLayout(uint Pitch, uint Height, uint GcnTile, GuestTileMode HostTile,
         ulong HostAddress, uint HostHeight, ColorTargetWords Words);
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
-    private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format);
+    private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format,
+        uint FragmentsLog2 = 0);
     private static readonly ConcurrentDictionary<ColorView, ColorLayout> ColorTargetViews = new();
     // Track lookups, including misses, before reading either color map. A collision can only
     // cause an extra invalidation: changing a marked bucket expires all cached descriptors.
@@ -128,7 +129,7 @@ public static class GcnImageDescriptor
 
     internal static void ObserveColorTarget(ulong guestAddress, in ColorTargetWords target, uint pitch, uint height, uint tile)
     {
-        if (guestAddress != 0 && target.Layout != 0 && target.SamplesLog2 == 0)
+        if (guestAddress != 0 && target.Layout != 0 && target.FragmentsLog2 <= target.SamplesLog2)
         {
             if (GnmDiagnostics.Log && !ColorTargets.ContainsKey(guestAddress))
                 Console.Error.WriteLine($"[GNMMODE][TRACE] GPU target address=0x{guestAddress:X} host=0x{target.BaseAddress:X} pitch={pitch} height={height} tile={tile} hostTile={target.TileMode} info=0x{target.Info:X8}.");
@@ -145,7 +146,8 @@ public static class GcnImageDescriptor
     {
         var changed = !ColorTargets.TryGetValue(address, out var previous) || previous with { Words = layout.Words } != layout ||
             previous.Words.Width != layout.Words.Width || previous.Words.GuestLayoutKey != layout.Words.GuestLayoutKey ||
-            previous.Words.Layout != layout.Words.Layout || previous.Words.NumberType != layout.Words.NumberType;
+            previous.Words.Layout != layout.Words.Layout || previous.Words.NumberType != layout.Words.NumberType ||
+            previous.Words.FragmentsLog2 != layout.Words.FragmentsLog2;
         if (changed)
             RememberColorView(address, in layout);
         ColorTargets[address] = layout;
@@ -156,14 +158,14 @@ public static class GcnImageDescriptor
 
     private static void RememberColorView(ulong address, in ColorLayout layout)
     {
-        if (layout.GcnTile is not (10 or 14) || layout.Words.GuestLayoutKey == 0)
+        if (layout.GcnTile is not (10 or 14) || (layout.Words.GuestLayoutKey == 0 && layout.Words.FragmentsLog2 == 0))
             return;
 
         var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(layout.Words.Layout, layout.Words.NumberType);
         if (encoding.IsValid)
         {
             ColorTargetViews[new ColorView(address, layout.Pitch, layout.GcnTile, layout.Words.Width + 1,
-                layout.HostHeight, encoding.Format)] = layout;
+                layout.HostHeight, encoding.Format, layout.Words.FragmentsLog2)] = layout;
         }
     }
 
@@ -361,7 +363,7 @@ public static class GcnImageDescriptor
             pitch != (widthMinusOne + rowTexels) / rowTexels * rowTexels;
 
         string? failure = null;
-        if (type is < 8 or > 13 && !(type == 14 && depthTarget))
+        if (type is < 8 or > 13 && !(type == 14 && (depthTarget || colorTarget)))
             failure = $"unsupported-gcn-image-type:{type}";
         else if (format == uint.MaxValue || bytes == 0)
             failure = $"unmapped-gcn-format:{data}/{number}";
@@ -523,11 +525,26 @@ public static class GcnImageDescriptor
         var width = (words[2] & 0x3FFF) + 1;
         var height = ((words[2] >> 14) & 0x3FFF) + 1;
         target = default;
-        if (words[3] >> 28 != 9 || width > pitch)
+        var type = words[3] >> 28;
+        if (type is not (9 or 14) || width > pitch)
             return false;
         NoteColorLookup(addressBase);
+        if (type == 14)
+        {
+            // The T# addresses stored color fragments. EQAA coverage can have more samples.
+            var fragments = (words[3] >> 16) & 15;
+            if (fragments is < 1 or > 3 || (words[3] & 0xF000) != 0 || (words[4] & 0x1FFF) != 0)
+                return false;
+            var format = (GuestPixelFormat)UnifiedFormats[(((words[1] >> 20) & 63) << 4) | ((words[1] >> 26) & 15)];
+            if (ColorTargetViews.TryGetValue(new ColorView(addressBase, pitch, tile, width, height, format, fragments), out target))
+                return true;
+            return width == pitch && ColorTargets.TryGetValue(addressBase, out target) &&
+                target.Words.FragmentsLog2 == fragments && target.GcnTile == tile && target.Pitch == pitch &&
+                target.HostHeight >= height && target.HostHeight - height < 64 &&
+                GuestPixelFormats.ResolveRenderTargetEncoding(target.Words.Layout, target.Words.NumberType).Format == format;
+        }
         var matchesLatest = ColorTargets.TryGetValue(addressBase, out target) &&
-            tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
+            target.Words.FragmentsLog2 == 0 && tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
         if (matchesLatest && width == target.Words.Width + 1 && height == target.HostHeight)
             return true;
 

@@ -1223,6 +1223,40 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(new uint[8], frontend.NormalizeImageDescriptor(gcn, SharpEmu.ShaderCompiler.Resources.ShaderStage.Pixel, 123, "test-unobserved-pitch"));
     }
 
+    [Theory]
+    [InlineData(2u, 2u)]
+    [InlineData(2u, 1u)]
+    public void ResolveReadsUseTheStoredColorFragments(uint coverage, uint fragments)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            var target = new ColorTargetWords
+            {
+                BaseAddress = 0x1_1000_0000, Info = (12u << 2) | (7u << 8),
+                Attrib = 14 | (coverage << 12) | (fragments << 15),
+                Attrib2 = 799 | (1919 << 14), Attrib3 = (1u << 24) | ((uint)GuestTileMode.RenderTarget << 14),
+            };
+            GcnImageDescriptor.ObserveColorTarget(target.BaseAddress, target, 1920, 832, 14);
+            uint[] image = [(uint)(target.BaseAddress >> 8), 0x1CC00000, 1919 | (799 << 14),
+                0xE4E00FAC | (fragments << 16), 1919 << 13, GcnImageDescriptor.NativeStorageMarker, 0, 0];
+            var normalized = GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test");
+            Assert.Equal(target.BaseAddress, new TextureDescriptorWords(normalized).BaseAddress);
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float, Multisampled: true);
+            var texture = GcnImageDescriptor.ResolveTexture(normalized, shape, 1, 0).Request.Description;
+            var attachment = ImageRequestBuilders.ColorTarget(target, 15, 0, false)!.Value.Request.Description;
+            Assert.Equal(attachment.Data, texture.Data);
+            Assert.Equal(attachment.Samples, texture.Samples);
+            Assert.Equal(attachment.MipLayout[0], texture.MipLayout[0]);
+            image[3] = 0xE4E30FAC;
+            Assert.Equal(new uint[8], GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test"));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Fact]
     public void MultisampleDepthViewsRequireTheObservedSampleCount()
     {
