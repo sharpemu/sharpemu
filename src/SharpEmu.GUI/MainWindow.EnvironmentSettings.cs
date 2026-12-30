@@ -304,7 +304,7 @@ public partial class MainWindow
         var backend = SharpEmu.HLE.Host.AudioDeviceCatalog.NormalizeBackendName(
             (_audioBackendSettingControl.Combo.SelectedItem as LocalizedChoice)?.Value);
         var selected = (_audioDeviceSettingControl.Combo?.SelectedItem as LocalizedChoice)?.Value ?? "auto";
-        RefreshAudioDeviceChoices(_audioDeviceSettingControl, backend, selected);
+        RefreshAudioDeviceChoices(_audioDeviceSettingControl, backend, selected, keepMissing: true);
     }
 
     private void HookAudioDeviceChoices(EnvironmentSettingControl backend, EnvironmentSettingControl device)
@@ -325,7 +325,7 @@ public partial class MainWindow
             var preferredDevice = _settings.AudioDeviceByBackend.TryGetValue(selectedBackend, out var remembered)
                 ? remembered
                 : "auto";
-            RefreshAudioDeviceChoices(device, selectedBackend, preferredDevice);
+            RefreshAudioDeviceChoices(device, selectedBackend, preferredDevice, keepMissing: false);
         };
 
         device.Combo.SelectionChanged += (_, _) =>
@@ -353,16 +353,17 @@ public partial class MainWindow
         };
     }
 
-    private void RefreshAudioDeviceChoices(EnvironmentSettingControl device, string? backend, string? preferredDevice = null)
+    private void RefreshAudioDeviceChoices(EnvironmentSettingControl device, string? backend, string selected, bool keepMissing)
     {
         if (device.Combo is null || device.Choices is null)
         {
             return;
         }
 
-        var selected = preferredDevice
-            ?? (device.Combo.SelectedItem as LocalizedChoice)?.Value
-            ?? EnvironmentSettings.GetChoice([], device.Setting);
+        var selectedLabel = device.Combo.SelectedItem is LocalizedChoice shown &&
+            string.Equals(shown.Value, selected, StringComparison.OrdinalIgnoreCase)
+                ? shown.Label
+                : selected;
         device.Choices.Clear();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var autoChoice = device.Setting.Choices?.FirstOrDefault(c => string.Equals(c.Value, "auto", StringComparison.OrdinalIgnoreCase));
@@ -383,11 +384,9 @@ public partial class MainWindow
             seen.Contains(selected);
         if (!selectedIsKnown)
         {
-            // Keep an unknown stored value on load, but fall back to default when the
-            // remembered/selected device is not available for the active backend.
-            if (_isLoadingGameSettings)
+            if (keepMissing)
             {
-                device.Choices.Add(LocalizedChoice.Literal(selected!, selected!));
+                device.Choices.Add(LocalizedChoice.Literal(selected, selectedLabel));
             }
             else
             {
@@ -489,7 +488,7 @@ public partial class MainWindow
         var selectedBackend = SharpEmu.HLE.Host.AudioDeviceCatalog.NormalizeBackendName(EnvironmentSettings.GetChoice(entries, _audioBackendSettingControl.Setting));
         var selectedDevice = EnvironmentSettings.GetChoice(entries, _audioDeviceSettingControl.Setting);
         _settings.AudioDeviceByBackend[selectedBackend] = selectedDevice;
-        RefreshAudioDeviceChoices(_audioDeviceSettingControl, selectedBackend, selectedDevice);
+        RefreshAudioDeviceChoices(_audioDeviceSettingControl, selectedBackend, selectedDevice, keepMissing: true);
     }
 
     private void StoreGameEnvironmentSettings(List<string> entries)
