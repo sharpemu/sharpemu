@@ -1379,6 +1379,45 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(attachment.MipLayout[0], texture.MipLayout[0]);
     }
 
+    [Theory]
+    [InlineData(512u, 16u)]
+    [InlineData(1024u, 4u)]
+    public void TiledArrayStoresExposeOnlyTheMatchingLayeredTexture(uint side, uint layers)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_1000_0000;
+            var last = layers - 1;
+            uint[] words = [(uint)(address >> 8), 0x1CC00000, (side - 1) | ((side - 1) << 14),
+                0xD4E00FAC, ((side - 1) << 13) | last, last << 13, 0, 0];
+            uint[] Sample() => GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 1, "test");
+            Assert.Equal(new uint[8], Sample());
+            var writer = words.ToArray();
+            writer[3] = 0xD0E00FAC;
+            writer[5] |= GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker;
+            var stored = GcnImageDescriptor.Normalize(writer, ShaderStage.Compute, 2, "test");
+            var shape = new ShaderImageShape(false, true, false, false, false, TextureNumericClass.Float);
+            var storage = GcnImageDescriptor.ResolveTexture(stored, shape with { Storage = true }, 2, 0).Request;
+            var texture = GcnImageDescriptor.ResolveTexture(Sample(), shape, 1, 0).Request;
+            Assert.Equal(address, storage.Description.Data.Address);
+            Assert.Equal((ulong)side * side * layers * 8, storage.Description.Data.Size);
+            Assert.Equal(storage.Description.Data, texture.Description.Data);
+            Assert.Equal(layers, storage.View.LayerCount);
+            Assert.Equal(layers, texture.View.LayerCount);
+            Assert.False(GcnImageDescriptor.TryResolveColorCopy(address, address + 0x4000000, side * side * 8, out _, out _));
+            words[5] |= 1;
+            Assert.Equal(new uint[8], Sample());
+            words[4]--;
+            words[5] = (last - 1) << 13;
+            Assert.Equal(new uint[8], Sample());
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
     [Fact]
     public void FullColorCopyCanReuseAMultisampleAttachmentForASingleSampleView()
     {

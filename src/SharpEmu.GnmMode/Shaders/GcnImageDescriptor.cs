@@ -31,7 +31,7 @@ public static class GcnImageDescriptor
         ulong HostAddress, uint HostHeight, ColorTargetWords Words, bool Storage = false);
     private static readonly ConcurrentDictionary<ulong, ColorLayout> ColorTargets = new();
     private readonly record struct ColorView(ulong Address, uint Pitch, uint Tile, uint Width, uint Height, GuestPixelFormat Format,
-        uint FragmentsLog2 = 0);
+        uint FragmentsLog2 = 0, uint ArrayLayers = 0);
     private static readonly ConcurrentDictionary<ColorView, ColorLayout> ColorTargetViews = new();
     // Track lookups, including misses, before reading either color map. A collision can only
     // cause an extra invalidation: changing a marked bucket expires all cached descriptors.
@@ -411,9 +411,11 @@ public static class GcnImageDescriptor
             var unmarked = words.ToArray();
             unmarked[5] &= ~(NativeStorageMarker | NativeStoreMarker);
             var store = (words[5] & NativeStoreMarker) != 0;
-            return IsColorTarget(unmarked, out _, store, allowPreparation) || IsDepthTarget(unmarked) ||
-                (store && TryRegisterStorageView(unmarked, allowPreparation))
-                ? NormalizeCore(unmarked, stage, shaderHash, source, detiler, deferPreparation, allowPreparation) : new uint[8];
+            if (IsColorTarget(unmarked, out _, store, allowPreparation) || IsDepthTarget(unmarked) ||
+                (store && TryRegisterStorageView(unmarked, allowPreparation)))
+                return NormalizeCore(unmarked, stage, shaderHash, source, detiler, deferPreparation, allowPreparation);
+            return store && words[3] >> 28 == 13 && ((words[3] >> 20) & 31) == 14
+                ? Trace(unmarked, stage, shaderHash, source, "unsupported-tiled-array-store", []) : new uint[8];
         }
 
         var data = (words[1] >> 20) & 63;
@@ -530,7 +532,7 @@ public static class GcnImageDescriptor
         var fullColorSlice = colorTarget && widthMinusOne + 1 == target.Pitch &&
             target.Height - textureHeight < 64;
         var translatedHeight = fullColorSlice ? target.HostHeight - 1 : heightMinusOne;
-        var layoutKey = colorTarget && type == 9 && baseLevel == 0 && lastLevel == 0 &&
+        var layoutKey = colorTarget && type is 9 or 13 && baseLevel == 0 && lastLevel == 0 &&
             widthMinusOne == target.Words.Width && translatedHeight == target.Words.Height
             ? target.Words.GuestLayoutKey : 0;
         // A translated color target carries its internal layout in the target state, outside the AGC T# tile field.
@@ -558,12 +560,18 @@ public static class GcnImageDescriptor
             normalized);
     }
 
+    // One uncompressed mip, from slice zero through the declared last slice.
+    private static bool IsFullStorageView(ReadOnlySpan<uint> words) =>
+        (words[3] & 0x0A0FF000) == 0 && (words[6] & (1u << 21)) == 0 &&
+        words[5] == ((words[4] & 0x1FFF) << 13);
+
     // A compute pass can produce a tiled surface without ever binding it as a color attachment.
     // Only a store establishes a GPU view. Reads must match the full view, including format and pitch.
     private static bool TryRegisterStorageView(ReadOnlySpan<uint> words, bool allowPreparation)
     {
-        if (words[3] >> 28 != 9 || ((words[3] >> 20) & 31) != 14 || (words[3] & 0x0A0FF000) != 0 ||
-            (words[4] & 0x1FFF) != 0 || words[5] != 0 || (words[6] & (1u << 21)) != 0)
+        var type = words[3] >> 28;
+        if (type is not (9 or 13) || ((words[3] >> 20) & 31) != 14 || !IsFullStorageView(words) ||
+            (type == 9 && (words[4] & 0x1FFF) != 0))
             return false;
 
         var width = (words[2] & 0x3FFF) + 1;
@@ -577,7 +585,8 @@ public static class GcnImageDescriptor
             return false;
 
         var address = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
-        var view = new ColorView(address, pitch, 14, width, height, format);
+        var layers = type == 13 ? (words[4] & 0x1FFF) + 1 : 0;
+        var view = new ColorView(address, pitch, 14, width, height, format, ArrayLayers: layers);
         if (!allowPreparation)
             throw new SerialResolveRequiredException("gcn storage image layout");
 
@@ -601,7 +610,8 @@ public static class GcnImageDescriptor
         var layout = new ColorLayout(pitch, height, 14, hostTile, address, height, target, Storage: true);
         if (ColorTargetViews.TryAdd(view, layout))
         {
-            if (number <= 7)
+            // An array is not a single surface for untyped buffer copies.
+            if (type == 9 && number <= 7)
                 PublishStorageSource(address, layout, format);
             if (hostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(address);
             InvalidateNormalizations(NormalizationInvalidation.Color);
@@ -630,9 +640,16 @@ public static class GcnImageDescriptor
         var height = ((words[2] >> 14) & 0x3FFF) + 1;
         target = default;
         var type = words[3] >> 28;
-        if (type is not (9 or 14) || width > pitch)
+        if (type is not (9 or 13 or 14) || width > pitch)
             return false;
         NoteColorLookup(addressBase);
+        if (type == 13)
+        {
+            if (tile != 14 || !IsFullStorageView(words)) return false;
+            var format = (GuestPixelFormat)UnifiedFormats[(((words[1] >> 20) & 63) << 4) | ((words[1] >> 26) & 15)];
+            return ColorTargetViews.TryGetValue(new ColorView(addressBase, pitch, tile, width, height, format,
+                ArrayLayers: (words[4] & 0x1FFF) + 1), out target);
+        }
         if (type == 14)
         {
             // The T# addresses stored color fragments. EQAA coverage can have more samples.
