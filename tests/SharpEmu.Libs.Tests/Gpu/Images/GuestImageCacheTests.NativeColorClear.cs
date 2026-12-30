@@ -272,12 +272,14 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void NativeColorClear_ExpandsDccBlocksDirectlyOnlyOnTiledSurfaces(bool tiled)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public void NativeColorClear_ExpandsDccBlocksDirectlyOnlyOnTiledSurfaces(bool tiled, bool observationGated)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Cache.ObservationGated = observationGated;
         var address = harness.MapBacked(0x20000, ReadWrite);
         var metadataAddress = address + 0x10000;
         var target = AsColorTarget(tiled

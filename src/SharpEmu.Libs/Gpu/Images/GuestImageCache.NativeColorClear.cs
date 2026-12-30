@@ -428,9 +428,9 @@ public sealed unsafe partial class GuestImageCache
             }
 
             var info = image.Description;
+            WatchImage(imageIdentifier);
             var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(info.Data.Address, info.Data.Size);
             UploadColor(image, plan, source, sourceOffset, expandBlocks: true);
-            WatchImage(imageIdentifier);
             TakeGpuOwnership(image, firstLayer: layer, layerCount: 1);
         }
 

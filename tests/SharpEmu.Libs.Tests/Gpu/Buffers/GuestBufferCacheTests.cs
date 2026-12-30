@@ -20,7 +20,7 @@ using static SharpEmu.Libs.Tests.Gpu.Scheduling.SchedulingTestSupport;
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 
 [Collection(SchedulingStateCollection.Name)]
-public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
+public sealed partial class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
 {
     private const ulong Page = GuestBufferCache.CachingPageSize;
 
@@ -732,7 +732,9 @@ public sealed class GuestBufferCacheTests : IClassFixture<HeadlessVulkanFixture>
             return !FailWrites && inner.TryWriteBacking(address, data);
         }
 
-        public bool TryReadBacking(ulong address, Span<byte> data) => inner.TryReadBacking(address, data);
+        public ParallelGuestCopy.Reader? Read;
+        public bool TryReadBacking(ulong address, Span<byte> data) =>
+            Read is null ? inner.TryReadBacking(address, data) : Read(address, data);
     }
 
     private static byte[] Pattern(int size, byte seed)

@@ -234,6 +234,7 @@ public sealed unsafe partial class GuestBufferCache
 
     private void CopyLanding(PendingDownload pending, VulkanAsyncReadback readback)
     {
+        BeforeImageBackingWrite();
         var landing = pending.Landing!;
         // Guest threads and the landing worker take this lock. Joined faults can do the work for a descheduled reader. The render
         // thread takes it only for a range it reads itself, where the copy is the rest of a download it needs.

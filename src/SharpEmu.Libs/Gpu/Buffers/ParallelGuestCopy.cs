@@ -1,7 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Buffers;
+using System.Diagnostics;
 using SharpEmu.HLE;
+using SharpEmu.Libs.VideoOut;
 
 namespace SharpEmu.Libs.Gpu.Buffers;
 
@@ -15,14 +18,16 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     internal delegate bool Reader(ulong address, Span<byte> destination);
 
     // One run. A helper that wakes after it ended finds every piece taken and never reads them.
-    private sealed class Job(Piece[] pieces, int count, Reader read)
+    private sealed class Job(Piece[] pieces, int count, Reader read, Reader? retry = null)
     {
         public readonly Reader Read = read;
         public readonly Piece[] Pieces = pieces;
         public readonly int Count = count;
         public int Next;
         public int Done;
-        public volatile bool Failed;
+        public readonly Reader? Retry = retry;
+        public readonly long Started = retry is not null && VideoOutExports.LogFrameRate ? Stopwatch.GetTimestamp() : 0;
+        public List<Piece>? Failed;
     }
 
     private readonly Reader _readGuest = guest.TryRead;
@@ -31,7 +36,12 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     private readonly object _gate = new();
     private Thread[]? _helpers;
     private Job? _job;
-    private Job? _started;
+    private readonly List<Job> _started = [];
+    private int _nextJob;
+    private enum Pending { None, Sweeps, IncludesImages }
+    private volatile Pending _pending;
+    internal bool HasImages => _pending == Pending.IncludesImages;
+    internal Piece? FailedPiece { get; private set; }
     private long _jobs;
     private bool _stopping;
 
@@ -56,30 +66,84 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
         return Wait(job);
     }
 
-    // The caller keeps the pieces and their destinations alive through Finish. Wake one helper for a sweep.
-    public bool TryStart(Piece[] pieces, int count, Reader read)
+    // Only the destinations must stay alive through Finish. The caller reuses its piece list at once.
+    public bool TryStart(Piece[] pieces, int count, Reader read, Reader? retryImage = null)
     {
-        if (helperCount == 0) return false;
+        if (helperCount == 0 || count == 0) return false;
+        lock (_started)
         lock (_gate)
         {
             if (_stopping) return false;
             StartHelpers();
-            _job = new Job(pieces, count, read);
-            Volatile.Write(ref _started, _job);
-            _jobs++;
-            Monitor.Pulse(_gate);
+            var owned = ArrayPool<Piece>.Shared.Rent(count);
+            pieces.AsSpan(0, count).CopyTo(owned);
+            var job = new Job(owned, count, read, retryImage);
+            _started.Add(job);
+            _pending = retryImage is not null || HasImages ? Pending.IncludesImages : Pending.Sweeps;
+            if (job.Started != 0)
+            {
+                Interlocked.Increment(ref _images);
+                Interlocked.Add(ref _bytes, (long)(owned[count - 1].Address - owned[0].Address) + owned[count - 1].Length);
+            }
+            if (count == 1 || retryImage is null) Monitor.Pulse(_gate);
+            else Monitor.PulseAll(_gate);
             return true;
         }
     }
 
-    // Any waiter can take pieces the helper has not reached. A failed job stays failed for every later submission.
-    public bool Finish()
+    internal enum Cause { Submission, Stream, Gpu, Backing, Unmap, Ring, Stop }
+    private static readonly long[] _forced = new long[(int)Cause.Stop + 1];
+    private static long _images, _bytes, _early, _waitTicks;
+
+    internal static string TakeImageReport()
     {
-        if (Volatile.Read(ref _started) is not { } job) return true;
-        Copy(job, helper: true);
-        if (!Wait(job)) return false;
-        Interlocked.CompareExchange(ref _started, null, job);
-        return true;
+        static long Take(Cause cause) => Interlocked.Exchange(ref _forced[(int)cause], 0);
+        return $"[PERF][IMAGE_COPY] started={Interlocked.Exchange(ref _images, 0)} bytes={Interlocked.Exchange(ref _bytes, 0)} " +
+            $"submission={Take(Cause.Submission)} stream={Take(Cause.Stream)} gpu={Take(Cause.Gpu)} backing={Take(Cause.Backing)} " +
+            $"unmap={Take(Cause.Unmap)} ring={Take(Cause.Ring)} stop={Take(Cause.Stop)} within_2ms={Interlocked.Exchange(ref _early, 0)} " +
+            FormattableString.Invariant($"wait_ms={Interlocked.Exchange(ref _waitTicks, 0) * 1000.0 / Stopwatch.Frequency:F3}");
+    }
+
+    // Take all unclaimed pieces before waiting for a slow helper. Only one waiter retries and retires jobs.
+    public bool Finish(Cause cause = Cause.Stop)
+    {
+        if (_pending == Pending.None) return FailedPiece is null;
+        lock (_started)
+        {
+            var now = HasImages && VideoOutExports.LogFrameRate ? Stopwatch.GetTimestamp() : 0;
+            var forced = 0;
+            if (now != 0)
+            {
+                foreach (var job in _started)
+                {
+                    if (job.Started == 0 || Volatile.Read(ref job.Done) == job.Count && job.Failed is null) continue;
+                    forced++;
+                    if (now - job.Started <= Stopwatch.Frequency / 500) Interlocked.Increment(ref _early);
+                }
+            }
+            foreach (var job in _started) Copy(job, helper: false);
+            foreach (var job in _started)
+            {
+                if (!Wait(job))
+                {
+                    foreach (var piece in job.Failed!)
+                        if (job.Retry is null || !Read(job.Retry, piece)) FailedPiece ??= piece;
+                }
+                ArrayPool<Piece>.Shared.Return(job.Pieces);
+            }
+            lock (_gate)
+            {
+                _started.Clear();
+                _nextJob = 0;
+                _pending = Pending.None;
+            }
+            if (forced != 0)
+            {
+                Interlocked.Add(ref _forced[(int)cause], forced);
+                Interlocked.Add(ref _waitTicks, Stopwatch.GetTimestamp() - now);
+            }
+            return FailedPiece is null;
+        }
     }
 
     private bool Wait(Job job)
@@ -102,7 +166,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             }
         }
 
-        return !job.Failed;
+        return job.Failed is null;
     }
 
     private void StartHelpers()
@@ -120,22 +184,21 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
         }
     }
 
+    private static bool Read(Reader read, Piece piece)
+    {
+        try { return read(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length)); }
+        catch (Exception) { return false; }
+    }
+
     private void Copy(Job job, bool helper)
     {
         int index;
         while ((index = Interlocked.Increment(ref job.Next) - 1) < job.Count)
         {
             var piece = job.Pieces[index];
-            try
+            if (!Read(job.Read, piece))
             {
-                if (!job.Read(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length)))
-                {
-                    job.Failed = true;
-                }
-            }
-            catch (Exception)
-            {
-                job.Failed = true;
+                lock (job) (job.Failed ??= []).Add(piece);
             }
 
             // A locked increment: the piece's stores into the staging memory are visible before the
@@ -159,18 +222,24 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             Job job;
             lock (_gate)
             {
-                while (!_stopping && _jobs == seen)
+                while (true)
                 {
+                    if (_stopping) return;
+                    if (_nextJob < _started.Count)
+                    {
+                        job = _started[_nextJob];
+                        if (Volatile.Read(ref job.Next) < job.Count) break;
+                        _nextJob++;
+                        continue;
+                    }
+                    if (_jobs != seen)
+                    {
+                        seen = _jobs;
+                        job = _job!;
+                        break;
+                    }
                     Monitor.Wait(_gate);
                 }
-
-                if (_stopping)
-                {
-                    return;
-                }
-
-                seen = _jobs;
-                job = _job!;
             }
 
             Copy(job, helper: true);

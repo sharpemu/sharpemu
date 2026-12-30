@@ -335,7 +335,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return _tracker.InvalidateRegion(address, size, out _);
     }
 
-    void IGuestBufferStore.NoteUnmapped(ulong address, ulong size) => NoteBufferDiffers(address, size);
+    void IGuestBufferStore.NoteUnmapped(ulong address, ulong size)
+    {
+        FinishSweepCopy(ParallelGuestCopy.Cause.Unmap);
+        NoteBufferDiffers(address, size);
+    }
 
     // The buffer holds other bytes than guest memory, and no download will tell: the next upload of a page is whole.
     internal void NoteBufferDiffers(ulong address, ulong size)
@@ -348,7 +352,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // For bytes that the buffer holds, too, or takes in the same step of the queue.
     private bool TryWriteBacking(ulong address, ReadOnlySpan<byte> bytes)
     {
-        FinishSweepCopy();
+        FinishSweepCopy(ParallelGuestCopy.Cause.Backing);
         WithdrawLandings(address, (ulong)bytes.Length);
         if (!_backing.TryWriteBacking(address, bytes)) return false;
         _storeDiff.NoteDownloaded(address, bytes);
@@ -374,7 +378,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // Under an image the page comes back first, and the store lands over it.
             if (_tracker.HasGpuDirtyPages(address, (ulong)part.Length) && !TryWriteOverGpuBytes(address, part) &&
                 ((IGuestBufferStore)this).MarkCpuWrite(address, (ulong)part.Length))
+            {
+                BeforeImageBackingWrite();
                 _ = _backing.TryWriteBacking(address, part);
+            }
             address += (ulong)part.Length;
             bytes = bytes[part.Length..];
         }
@@ -1457,7 +1464,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal(
                 $"Cannot reserve image staging space: address=0x{guestAddress:X16} size=0x{size:X16} capacity=0x{staging.Size:X16} tick={_scheduler.CurrentTick}.");
         }
-        if (readsGuest && !ReadImageSource(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size), notResident))
+        if (readsGuest && !ReadImageSource(guestAddress, staging.Mapped.Slice((int)stageOffset, (int)size), notResident, staging.IsCoherent))
         {
             throw SubmissionScheduler.Fatal(
                 $"Could not read the mapped guest image backing: address=0x{guestAddress:X16} size=0x{size:X16} range_backed={_backing.IsBackedRange(guestAddress, size)} first_byte_backed={_backing.IsBackedRange(guestAddress, 1)} last_byte_backed={_backing.IsBackedRange(guestAddress + size - 1, 1)} tick={_scheduler.CurrentTick}.");
@@ -1510,11 +1517,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     }
 
     // Reads the image bytes except the not-resident ranges, which are cleared.
-    private bool ReadImageSource(ulong guestAddress, Span<byte> destination, IReadOnlyList<GuestSpan>? notResident)
+    private bool ReadImageSource(ulong guestAddress, Span<byte> destination, IReadOnlyList<GuestSpan>? notResident, bool coherent)
     {
-        if (notResident == null)
+        if (notResident is not { Count: > 0 })
         {
-            return ReadImageBytes(guestAddress, destination);
+            return ReadImageBytes(guestAddress, destination, coherent && ObservationGated && DeferImageCopies);
         }
 
         var read = 0;
@@ -1533,16 +1540,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
-    // A scene brings gigabytes of textures at once, and the render thread waits for every copy: the sweep's copying threads share
-    // a large one. A sparse source is read whole: its read fills the gaps under one lock and splits a large range itself.
-    private bool ReadImageBytes(ulong guestAddress, Span<byte> destination) =>
-        destination.Length >= ParallelImageCopyBytes && _backing.IsBackedRange(guestAddress, (ulong)destination.Length) &&
-            ShareImageCopy(guestAddress, destination) ||
+    private static readonly bool DeferImageCopies = Environment.GetEnvironmentVariable("SHARPEMU_DIAG_IMAGE_COPY") != "0";
+
+    // Sparse reads fill gaps under one lock. Only a whole, backed image can outlive this call.
+    private bool ReadImageBytes(ulong guestAddress, Span<byte> destination, bool defer = false) =>
+        (ulong)destination.Length >= (defer ? HandedSweepCopyBytes : ParallelImageCopyBytes) &&
+            _backing.IsBackedRange(guestAddress, (ulong)destination.Length) && ShareImageCopy(guestAddress, destination, defer) ||
         ResidentImageBacking.TryRead(_backing, guestAddress, destination);
 
-    private bool ShareImageCopy(ulong guestAddress, Span<byte> destination)
+    private bool ShareImageCopy(ulong guestAddress, Span<byte> destination, bool defer)
     {
-        FinishSweepCopy();
         var size = (ulong)destination.Length;
         var pieces = (int)((size + SweepPieceBytes - 1) / SweepPieceBytes);
         if (_sweepPieces.Length < pieces)
@@ -1554,18 +1561,21 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 _sweepPieces[count++] = new ParallelGuestCopy.Piece(guestAddress + done, (nint)(staged + done),
                     (int)Math.Min(SweepPieceBytes, size - done));
 
-            return _sweepCopy.Run(_sweepPieces, count, parallel: true, _readBacking ??= _backing.TryReadBacking);
+            var read = _readBacking ??= _backing.TryReadBacking;
+            if (defer && _sweepCopy.TryStart(_sweepPieces, count, read, _retryImage ??= RetryImagePiece)) return true;
+            return destination.Length >= ParallelImageCopyBytes && _sweepCopy.Run(_sweepPieces, count, parallel: true, read);
         }
     }
 
     internal const int ParallelImageCopyBytes = 1024 * 1024;
-    private ParallelGuestCopy.Reader? _readBacking;
+    private ParallelGuestCopy.Reader? _readBacking, _retryImage;
+    private bool RetryImagePiece(ulong address, Span<byte> bytes) => ResidentImageBacking.TryRead(_backing, address, bytes);
 
     // A GPU-side write into guest memory waits out overlapping reserved managed CPU writes (GuestWriteReservations); entered
     // before the tracker, image and backing locks and held through the write's publication.
     private GuestWriteReservations.GpuClaim ReserveGpuWrite(ulong address, ulong size)
     {
-        FinishSweepCopy();
+        FinishSweepCopy(ParallelGuestCopy.Cause.Gpu);
         return IsValidRange(address, size) ? _managedWrites.BeginGpuClaim(address, size) : default;
     }
 
@@ -1845,6 +1855,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
     {
+        BeforeImageBackingWrite();
         WithdrawLandings(guestAddress, size);
         NoteWrittenBehindStores(guestAddress, size);
         if (size <= int.MaxValue && _backing.TryEnterBackingAliasAccess(out var lease))
@@ -2827,7 +2838,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void NoteObservation()
     {
-        FinishSweepCopy();
+        FinishSweepCopy(ParallelGuestCopy.Cause.Stream);
         _observation++;
     }
 
@@ -3035,20 +3046,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         return true;
     }
 
-    private void FinishSweepCopy()
+    private void FinishSweepCopy() => FinishSweepCopy(ParallelGuestCopy.Cause.Submission);
+
+    // A readback can write through an alias without going through TryWriteBacking.
+    internal void BeforeImageBackingWrite()
     {
-        if (!_sweepCopy.Finish())
-            throw SubmissionScheduler.Fatal("A device-address sweep could not read its guest bytes.");
+        if (_sweepCopy.HasImages) FinishSweepCopy(ParallelGuestCopy.Cause.Backing);
+    }
+
+    private void FinishSweepCopy(ParallelGuestCopy.Cause cause)
+    {
+        if (_sweepCopy.Finish(cause)) return;
+        var piece = _sweepCopy.FailedPiece!.Value;
+        throw SubmissionScheduler.Fatal($"Staging read failed before {cause}: address=0x{piece.Address:X16} size=0x{piece.Length:X}.");
     }
 
     internal void StopCopyWorkers() => _sweepCopy.Dispose();
 
     // A coherent ring needs no flush at Commit. Submission ends the copy before the GPU reads it, as do stream
-    // stores (NoteObservation, ReserveGpuWrite), backing writes and reuse of the pieces. The tracker has closed
+    // stores (NoteObservation, ReserveGpuWrite), backing writes, unmaps and ring replacement. The tracker has closed
     // protection already: a guest store during the copy dirties the page again for the next upload.
     private bool StageSweep(GpuRingBuffer staging, Span<BufferCopy> copies, ulong baseOffset, ulong total)
     {
-        FinishSweepCopy();
         var defer = total >= HandedSweepCopyBytes && ObservationGated && staging.IsCoherent;
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferStagingUpload);
         var pieces = 0;
