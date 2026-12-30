@@ -11,10 +11,15 @@ This reference covers `SHARPEMU_*` variables used by the emulator, launcher,
 and tests. Variables configured by the GUI are marked where they appear in the
 tables. The accepted values and defaults come from the source code.
 
-The GUI exposes these variables on its **Game options** page:
-`SHARPEMU_AUDIO_LATENCY_MS`, `SHARPEMU_BINK_MODE`, `SHARPEMU_BTHID_UNAVAILABLE`, `SHARPEMU_CRASH_CAPTURE` (Windows x64 only),
+The GUI exposes these variables on its **Game options** and **Options** pages:
+`SHARPEMU_AUDIOOUT2_ADVANCE_SLEEP`, `SHARPEMU_AUDIO_BACKEND`, `SHARPEMU_AUDIO_DEVICE`,
+`SHARPEMU_AUDIO_LATENCY_MS`, `SHARPEMU_AUDIO_MUTE`, `SHARPEMU_AUDIO_RESERVE_MS`,
+`SHARPEMU_AUDIO_STRETCH`, `SHARPEMU_AUDIO_VOLUME`, `SHARPEMU_BINK_MODE`, `SHARPEMU_BTHID_UNAVAILABLE`,
+`SHARPEMU_CONTROLLER_HAPTIC_VOLUME`, `SHARPEMU_CONTROLLER_SPEAKER`, `SHARPEMU_CONTROLLER_SPEAKER_VOLUME`,
+`SHARPEMU_CRASH_CAPTURE` (Windows x64 only),
 `SHARPEMU_DISABLE_IMPORT_LOOP_GUARD`, `SHARPEMU_DUMP_SPIRV`, `SHARPEMU_GNM_TESSELLATION`,
-`SHARPEMU_GPU_READBACKS`, `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES`, `SHARPEMU_IGNORE_GUEST_EXCEPTIONS`,
+`SHARPEMU_GPU_READBACKS`, `SHARPEMU_HAPTIC_RUMBLE_GAIN`, `SHARPEMU_HOLD_SLEEPS_DURING_COMPILES`,
+`SHARPEMU_IGNORE_GUEST_EXCEPTIONS`,
 `SHARPEMU_LOG_DIRECT_MEMORY`, `SHARPEMU_LOG_IO`, `SHARPEMU_LOG_NP`, `SHARPEMU_LOG_VIDEOOUT_FPS`,
 `SHARPEMU_MOVIE_CLOCK`, `SHARPEMU_NO_FLIP_PACING`, `SHARPEMU_PROFILE_PERFORMANCE`,
 `SHARPEMU_PROFILE_PERFORMANCE_FRAME_TRACE`, `SHARPEMU_RENDERDOC`, `SHARPEMU_SHADER_PREWARM`,
@@ -378,12 +383,19 @@ These variables apply to audio output and video playback.
 
 | Variable | Value | Function | Code that reads it |
 | --- | --- | --- | --- |
-| `SHARPEMU_ALSA_DEVICE` | text (ALSA device name) | Sets the ALSA playback device on Linux. The default is `default`. | `PosixAlsaAudioStream.cs` |
-| `SHARPEMU_AUDIOOUT2_ADVANCE_SLEEP` | `1` | Keeps the guest-clock sleep in AudioOut2 ContextAdvance even when the audio device paces the context. Off by default. | `AudioOut2Exports.cs` |
+| `SHARPEMU_ALSA_DEVICE` | text (ALSA device name) | Sets the ALSA playback device on Linux when `SHARPEMU_AUDIO_DEVICE` is not set. The default is `default`. | `PosixAlsaAudioStream.cs` |
+| `SHARPEMU_AUDIOOUT2_ADVANCE_SLEEP` (exposed in GUI) | `1` | Keeps the guest-clock sleep in AudioOut2 ContextAdvance even when the audio device paces the context. Off by default. | `AudioOut2Exports.cs` |
+| `SHARPEMU_AUDIO_BACKEND` (exposed in GUI) | `sdl`, `winmm` or `alsa` | Selects the host audio backend. Automatic uses SDL3. `winmm` is available on Windows and `alsa` on Linux; an unavailable value falls back to SDL3 with a warning. | `HostAudioSettings.cs`, `WindowsHostPlatform.cs`, `PosixHostPlatform.cs` |
+| `SHARPEMU_AUDIO_DEVICE` (exposed in GUI) | text (device name) | Selects the playback device. `auto` or an unset value uses the system default. SDL and WinMM match the device name case-insensitively, preferring an exact name and then a partial match; ALSA uses the value as its device name. A name that is not found falls back to the default with a warning. | `HostAudioSettings.cs`, `SdlHostAudio.cs`, `WindowsWaveOutAudio.cs`, `PosixAlsaAudioStream.cs` |
 | `SHARPEMU_AUDIO_LATENCY_MS` (exposed in GUI) | number (milliseconds) | Sets the target depth of the SDL audio queue, which is the playback latency. The default is 60. Values of zero or less use the default. | `SdlHostAudio.cs` |
+| `SHARPEMU_AUDIO_MUTE` (exposed in GUI) | `1` or `0` | Mutes host audio output by submitting silence at the same queue pace. Off by default. | `HostAudioSettings.cs`, `GainHostAudioStream` |
 | `SHARPEMU_AUDIO_OUT2_STACK_WRITES` | `1`, `0` or `portstate` | Allows GetPortState to write to an output buffer on the guest stack when the port handle is known. Default `1` allows all supported stack outputs. `portstate` selects the port-state output and `0` disables the exception. | `AudioOut2Exports.cs` |
-| `SHARPEMU_AUDIO_RESERVE_MS` | integer, default `20` | Sets the baseline AudioOut2 queue reserve in milliseconds. The value is clamped to 0?200. `0` disables queue-depth-based reserve handling. | `AudioOut2Exports.cs` |
-| `SHARPEMU_AUDIO_STRETCH` | `0` | Disables AudioOut2 grain stretching when the audio queue is low. Stretching is enabled by default. | `AudioOut2Exports.cs` |
+| `SHARPEMU_AUDIO_RESERVE_MS` (exposed in GUI) | integer, default `20` | Sets the baseline AudioOut2 queue reserve in milliseconds. The value is clamped to 0-200. `0` disables queue-depth-based reserve handling. | `AudioOut2Exports.cs` |
+| `SHARPEMU_AUDIO_STRETCH` (exposed in GUI) | `0` | Disables AudioOut2 grain stretching when the audio queue is low. Stretching is enabled by default. | `AudioOut2Exports.cs` |
+| `SHARPEMU_AUDIO_VOLUME` (exposed in GUI) | integer 0-100, default `100` | Scales host audio output by this percentage, including controller speaker streams. Values outside the range are clamped to silence or full volume. | `HostAudioSettings.cs`, `GainHostAudioStream` |
+| `SHARPEMU_CONTROLLER_HAPTIC_VOLUME` (exposed in GUI) | integer 0-100, default `100` | Scales the haptic actuator pair of DualSense controller audio streams by this percentage. Values outside the range are clamped. Master volume and mute still apply. | `HostAudioSettings.cs`, `ControllerAudioGainStream` |
+| `SHARPEMU_CONTROLLER_SPEAKER` (exposed in GUI) | `0` | Silences the speaker pair of DualSense controller audio streams while keeping the haptic actuator pair. Enabled by default. | `HostAudioSettings.cs`, `ControllerAudioGainStream` |
+| `SHARPEMU_CONTROLLER_SPEAKER_VOLUME` (exposed in GUI) | integer 0-100, default `100` | Scales the speaker pair of DualSense controller audio streams by this percentage. Values outside the range are clamped. `SHARPEMU_CONTROLLER_SPEAKER=0` and master mute still silence it. | `HostAudioSettings.cs`, `ControllerAudioGainStream` |
 | `SHARPEMU_BINK_MODE` (exposed in GUI) | text (`native`, `ffmpeg`, `dummy`, `skip`, `guest`) | Selects how the emulator handles Bink movies. `guest` is the default, including for unknown values. `native` or `ffmpeg` decodes on the host. `dummy` shows a placeholder frame; `skip` skips the movie. Runtime startup logs `BINK VIDEO PLAYBACK MODE: HOST`, `GUEST`, `SKIP`, or `DUMMY`. This reports the selected mode, not decoder success. | `HostMovieBridge.cs`, `SharpEmuRuntime.cs` |
 | `SHARPEMU_EARLY_PRESENTER` | `0` | Defers presenter startup until the guest?s first video call. By default the presenter starts during initialization when the host has configured video. | `VideoOutExports.cs` |
 | `SHARPEMU_GUEST_REFRESH_RATE` | integer, 30?1000 Hz | Overrides guest vblank and flip pacing. The base rate is 60 Hz without an override. A different rate can affect the speed of games that count vblanks or frames. | `VideoOutExports.cs` |
@@ -410,7 +422,7 @@ These variables apply to the controller and input libraries.
 | `SHARPEMU_BTHID_FIRE_CALLBACK` | `1` | Calls the registered Bluetooth HID guest callback one time with a zeroed event structure. The call occurs at the first `sceBluetoothHidRegisterDevice`. The default is off. | `BluetoothHidExports.cs` |
 | `SHARPEMU_BTHID_UNAVAILABLE` (exposed in GUI) | `1` | Reports Bluetooth HID as unavailable through its start-session export. Off by default. | `BluetoothHidExports.cs` |
 | `SHARPEMU_DEFAULT_PROFILE` (exposed in GUI) | text | Sets fallback text for the guest on-screen keyboard. Empty or unset values use `Sharp`. | `ImeDialogExports.cs` |
-| `SHARPEMU_HAPTIC_RUMBLE_GAIN` | decimal, default `0.5` | Scales controller rumble derived from haptic audio. Negative values are clamped to zero. | `HapticRumble.cs` |
+| `SHARPEMU_HAPTIC_RUMBLE_GAIN` (exposed in GUI) | decimal, default `0.5` | Scales controller rumble derived from haptic audio on controllers that do not play controller audio natively. Negative values are clamped to zero. | `HapticRumble.cs` |
 | `SHARPEMU_IME_AUTOFILL` | `1` | Skips the on-screen keyboard of `sceImeDialogInit` and fills the game's text buffer at once with its existing text, or with `SHARPEMU_DEFAULT_PROFILE` (default `Sharp`) when it is empty. The default opens the keyboard. | `ImeDialogExports.cs` |
 | `SHARPEMU_INPUT` (set by GUI) | JSON object | Supplies controller profiles, keyboard bindings and mouse settings to the game process. Empty or invalid JSON uses defaults. The launcher serializes its Input settings into this variable. | `InputSettings.cs` |
 

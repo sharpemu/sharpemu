@@ -182,6 +182,7 @@ public partial class MainWindow
             return;
         }
 
+        FlushPendingEnvironmentSliderSave();
         _isGameSettingsOpen = false;
         UpdateEmbeddedConsoleVisibility();
         SetGameOptionsPagesSpan(coversConsoleRow: false);
@@ -218,6 +219,7 @@ public partial class MainWindow
     // One game's file lies over the settings for every game; those lie over the built-in defaults.
     private void LoadScopedGameSettings()
     {
+        CancelPendingEnvironmentSliderSave();
         var stored = _editingAllGames ? PerGameSettings.LoadGlobal() : PerGameSettings.Load(_gameSettingsTitleId);
         _gameSettingsInherited = _editingAllGames
             ? EffectiveLaunchSettings.Defaults
@@ -649,6 +651,7 @@ public partial class MainWindow
         GameOptionsGeneralNav,
         GameOptionsLoggingNav,
         GameOptionsRenderingNav,
+        GameOptionsAudioNav,
         GameOptionsEnvironmentNav,
         GameOptionsBackNav,
     ];
@@ -658,6 +661,7 @@ public partial class MainWindow
         GameOptionsGeneralNav,
         GameOptionsLoggingNav,
         GameOptionsRenderingNav,
+        GameOptionsAudioNav,
         GameOptionsEnvironmentNav,
     ];
 
@@ -666,6 +670,7 @@ public partial class MainWindow
         GameOptionsGeneralPanel,
         GameOptionsLoggingPanel,
         GameOptionsRenderingPanel,
+        GameOptionsAudioPanel,
         GameOptionsEnvironmentPanel,
     ];
 

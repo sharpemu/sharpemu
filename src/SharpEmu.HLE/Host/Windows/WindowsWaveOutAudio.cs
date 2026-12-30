@@ -10,7 +10,64 @@ internal sealed partial class WindowsWaveOutAudio : IHostAudioOutput
     public string BackendName => "winmm";
 
     public IHostAudioStream OpenStereoPcm16Stream(uint sampleRate, int maxQueuedPcmBytes = 32 * 1024) =>
-        new WaveOutStream(sampleRate, maxQueuedPcmBytes);
+        HostAudioSettings.Wrap(
+            new WaveOutStream(sampleRate, maxQueuedPcmBytes),
+            HostPcmFormat.Signed16);
+
+    internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return [];
+        }
+
+        var devices = new List<AudioDeviceInfo>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var name in EnumeratePlaybackDeviceNames())
+        {
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name))
+            {
+                continue;
+            }
+
+            devices.Add(new AudioDeviceInfo(name, name));
+        }
+
+        return devices;
+    }
+
+    private static unsafe List<string> EnumeratePlaybackDeviceNames()
+    {
+        var names = new List<string>();
+        var count = WaveOutGetNumDevs();
+        for (uint index = 0; index < count; index++)
+        {
+            names.Add(WaveOutGetDevCaps(index, out var caps, checked((uint)Marshal.SizeOf<WaveOutCaps>())) == 0
+                ? new string(caps.ProductName)
+                : string.Empty);
+        }
+
+        return names;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct WaveOutCaps
+    {
+        public ushort ManufacturerId;
+        public ushort ProductId;
+        public uint DriverVersion;
+        public fixed char ProductName[32];
+        public uint Formats;
+        public ushort Channels;
+        public ushort Reserved;
+        public uint Support;
+    }
+
+    [LibraryImport("winmm.dll", EntryPoint = "waveOutGetNumDevs")]
+    private static partial uint WaveOutGetNumDevs();
+
+    [LibraryImport("winmm.dll", EntryPoint = "waveOutGetDevCapsW")]
+    private static partial uint WaveOutGetDevCaps(nuint deviceId, out WaveOutCaps caps, uint capsSize);
 
     private sealed partial class WaveOutStream : IHostAudioStream
     {
@@ -42,7 +99,7 @@ internal sealed partial class WindowsWaveOutAudio : IHostAudioOutput
             };
             var result = WaveOutOpen(
                 out _device,
-                WaveMapper,
+                ResolveDeviceId(),
                 ref format,
                 _completion.SafeWaitHandle.DangerousGetHandle(),
                 IntPtr.Zero,
@@ -217,6 +274,28 @@ internal sealed partial class WindowsWaveOutAudio : IHostAudioOutput
             public IntPtr Next;
             public nuint Reserved;
         }
+
+        private static unsafe uint ResolveDeviceId()
+        {
+            var requested = HostAudioSettings.ReadDeviceName();
+            if (requested is null)
+            {
+                return WaveMapper;
+            }
+
+            var names = EnumeratePlaybackDeviceNames();
+            var matched = HostAudioSettings.MatchDevice(names, requested);
+            if (matched is not null)
+            {
+                Console.Error.WriteLine($"[LOADER][INFO] Audio output device: \"{matched}\"");
+                return (uint)names.IndexOf(matched);
+            }
+
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Audio output device \"{requested}\" was not found in WinMM; using the system default.");
+            return WaveMapper;
+        }
+
 
         [LibraryImport("winmm.dll", EntryPoint = "waveOutOpen")]
         private static partial uint WaveOutOpen(

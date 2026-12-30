@@ -13,7 +13,24 @@ internal sealed class WindowsHostPlatform : IHostPlatform
 
     public IHostSymbolResolver Symbols { get; } = new WindowsHostSymbolResolver();
 
-    public IHostAudioOutput Audio { get; } = new SdlHostAudio();
+    public IHostAudioOutput Audio { get; } = CreateAudio();
 
     public IHostInput Input { get; } = new WindowHostInput();
+
+    private static IHostAudioOutput CreateAudio()
+    {
+        var backend = HostAudioSettings.ReadBackend();
+        switch (backend)
+        {
+            case HostAudioSettings.AutoValue:
+            case "sdl":
+                return new SdlHostAudio();
+            case "winmm":
+                return new WindowsWaveOutAudio();
+            default:
+                Console.Error.WriteLine(
+                    $"[LOADER][WARN] Audio backend \"{backend}\" is not available on Windows; using SDL3.");
+                return new SdlHostAudio();
+        }
+    }
 }
