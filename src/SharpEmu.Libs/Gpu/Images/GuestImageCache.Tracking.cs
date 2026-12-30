@@ -151,30 +151,32 @@ public sealed partial class GuestImageCache
         RemoveFromIndex(imageIdentifier);
         if (discardBacking)
             image.DiscardBackingOnRetirement();
+        // A submission makes blocks reusable. Only whole draining chunks count towards the budget.
+        var bytes = (long)image.Backing.AllocationSize;
+        var returnsMemory = discardBacking && image.Backing.Block == null;
         // Descriptor set 1 still names a view of this image until the heap rewrites the element. A wait before that
         // can complete this tick and run its erase, and a draw recorded after it would read a destroyed view.
-        var bytes = (long)image.Backing.AllocationSize;
         if (image.HeapChanged is not null)
         {
-            image.DeferredErase = () => EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: false, discardBacking);
+            image.DeferredErase = () => EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: false, returnsMemory);
             return;
         }
 
-        EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: true, discardBacking);
+        EraseAfterCurrentTick(imageIdentifier, bytes, callerHoldsLock: true, returnsMemory);
     }
 
     // An open preparation can still commit the image's view after a submission advances the tick.
-    private void EraseAfterCurrentTick(ResourceSlotIdentifier imageIdentifier, long bytes, bool callerHoldsLock, bool discardBacking)
+    private void EraseAfterCurrentTick(ResourceSlotIdentifier imageIdentifier, long bytes, bool callerHoldsLock, bool returnsMemory)
     {
         if (_scheduler.Active)
         {
             Interlocked.Add(ref _pendingDestroyBytes, bytes);
-            if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, bytes);
+            if (returnsMemory) Interlocked.Add(ref _pendingBudgetBytes, bytes);
             _bufferCache.QueueResourceRetirement(() =>
             {
                 _slots.Erase(imageIdentifier);
                 BumpStateEpoch();
-                if (discardBacking) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
+                if (returnsMemory) Interlocked.Add(ref _pendingBudgetBytes, -bytes);
                 Interlocked.Add(ref _pendingDestroyBytes, -bytes);
             });
         }

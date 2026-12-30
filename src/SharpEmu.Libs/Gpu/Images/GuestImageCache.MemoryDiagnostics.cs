@@ -84,9 +84,10 @@ public sealed partial class GuestImageCache
             }
             largest?.Add(image);
         });
+        var unused = _chunks.UnusedBytes;
         Console.Error.WriteLine($"[GPU][INFO] ImageMemory reason={reason} collection_tick={_collectionTick} " +
             $"live_images={_slots.Count} created={_createdImageCount} destroyed={_createdImageCount - (ulong)_slots.Count} " +
-            $"allocated_bytes={allocated} indexed_bytes={_totalUsedMemory} pending_images={pendingCount} pending_bytes={pending} " +
+            $"allocated_bytes={allocated + unused} chunk_unused_bytes={unused} indexed_bytes={_totalUsedMemory} pending_images={pendingCount} pending_bytes={pending} " +
             $"gpu_modified_bytes={modified} tiled_gpu_modified_bytes={tiledModified} " +
             $"device_allocations={_device.LiveAllocations} device_allocation_limit={_device.MaxMemoryAllocationCount} " +
             $"collection_start_bytes={_collectionStartBytes} collection_enabled={_totalUsedMemory >= _collectionStartBytes} " +

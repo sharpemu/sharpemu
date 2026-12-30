@@ -47,7 +47,7 @@ public sealed partial class GuestImageCache
             if (target > 0)
             {
                 // Completions may already cover the shortage. Recheck the driver on the next sample.
-                var pending = (ulong)Volatile.Read(ref _pendingBudgetBytes);
+                var pending = (ulong)Volatile.Read(ref _pendingBudgetBytes) + _chunks.PendingBytes;
                 target -= Math.Min(target, pending);
                 var freed = target != 0 ? ReleaseIdleMemory(heap, target, now - 100, 512) : 0;
                 if (freed < target)
@@ -93,7 +93,9 @@ public sealed partial class GuestImageCache
 
     private ulong ReleaseIdleMemory(uint heap, ulong bytes, long returnedThrough, int limitPerPool = int.MaxValue)
     {
-        var freed = _backingPool?.Trim(heap, bytes, returnedThrough, limitPerPool) ?? 0;
+        var freed = _chunks.Trim(heap);
+        if (freed < bytes)
+            freed += _backingPool?.Trim(heap, bytes - freed, returnedThrough, limitPerPool) ?? 0;
         if (freed < bytes)
             freed += _tiler.TrimIdleScratch(heap, bytes - freed, returnedThrough, limitPerPool);
         return freed;
@@ -110,6 +112,7 @@ public sealed partial class GuestImageCache
         _budgetCandidates.Clear();
         _recencyQueue.CollectNextBudgetCandidates(tick - minimumAge, maximumCandidates, _budgetCandidates);
         ulong scheduled = 0;
+        Dictionary<ImageMemoryChunks.Chunk, List<ResourceSlotIdentifier>>? groups = null;
         foreach (var id in _budgetCandidates)
         {
             var image = _slots.TryGet(id);
@@ -122,12 +125,29 @@ public sealed partial class GuestImageCache
                 continue;
 
             // The guest or its buffer still owns the contents. Use the normal unwatch and deferred destruction.
-            scheduled += image.Backing.AllocationSize;
-            ReportImageLifetime(image, "collect-budget-clean", deletion: true);
-            DeleteImage(id, discardBacking: true);
+            if (image.Backing.Block is { } block)
+            {
+                groups ??= [];
+                if (!groups.TryGetValue(block.Chunk, out var group)) groups.Add(block.Chunk, group = []);
+                group.Add(id);
+                if (!_chunks.TryDrain(block.Chunk, group.Count)) continue;
+                scheduled += ImageMemoryChunks.Capacity;
+                foreach (var member in group) Retire(member);
+            }
+            else
+            {
+                scheduled += image.Backing.AllocationSize;
+                Retire(id);
+            }
             if (scheduled >= target)
                 break;
         }
         return scheduled;
+
+        void Retire(ResourceSlotIdentifier id)
+        {
+            ReportImageLifetime(_slots[id], "collect-budget-clean", deletion: true);
+            DeleteImage(id, discardBacking: true);
+        }
     }
 }

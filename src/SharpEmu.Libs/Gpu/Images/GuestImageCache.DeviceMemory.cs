@@ -111,7 +111,7 @@ public sealed partial class GuestImageCache
 
     private string DescribeDeviceMemory() =>
         (_haveBudget ? $" vram_usage_mib={_budgetUsage / MiB} vram_budget_mib={_budget / MiB}" : string.Empty) +
-        $" image_bytes_mib={_totalUsedMemory / MiB} buffer_bytes_mib={_bufferCache.TotalUsedMemory / MiB}" +
+        $" image_bytes_mib={TotalUsedMemory / MiB} image_chunk_unused_bytes={_chunks.UnusedBytes} buffer_bytes_mib={_bufferCache.TotalUsedMemory / MiB}" +
         $" system_memory_images={_systemMemoryImages.Count} system_memory_buffers={_device.SystemMemoryBuffers}" +
         $" system_memory_buffer_mib={_device.SystemMemoryBufferBytes / MiB}";
 
@@ -250,6 +250,7 @@ public sealed partial class GuestImageCache
         {
             var image = _slots.TryGet(imageIdentifier);
             if (image is not { Registered: true, Parked: false, IsGpuModified: true, HeapChanged: null } || image.Backing.InSystemMemory ||
+                image.Backing.Block != null ||
                 image.Binding.IsBound || image.Binding.IsTarget || image.Uses.VideoOut || !CanMoveBacking(image))
             {
                 return false;
