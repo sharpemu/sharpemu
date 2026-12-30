@@ -1657,6 +1657,20 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool HasCpuFlipSlot() => HasFlipSlot() || _deviceLost || _window.IsMinimized;
 
+        public bool IsFlipPictureWaiting(ulong requestId)
+        {
+            var waiting = false;
+            lock (_gate)
+            {
+                foreach (var presentation in _pendingGuestImagePresentations)
+                {
+                    waiting |= presentation.FlipRequestId == requestId;
+                }
+            }
+
+            return waiting && !_deviceLost && !_window.IsMinimized;
+        }
+
         public ulong PrepareFlip(int handle, int index, int flipMode, long flipArgument) =>
             PrepareFlip(0, handle, index, flipMode, flipArgument);
 
@@ -2146,6 +2160,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (IsPresentationReadyLocked(in pending))
                     {
                         presentation = _pendingGuestImagePresentations.Dequeue();
+                        if (presentation.RequiredTick == 0) _commandStream.RetryBlocked();
                         TryReplaceWithHostMovieFrame(ref presentation);
                         TryReplaceWithHeldSplash(ref presentation);
                         return true;
