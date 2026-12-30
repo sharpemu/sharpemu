@@ -40,6 +40,7 @@ internal static class GnmCommandPackets
     }
 
     private const uint GcnRequestedColorMaskKey = 0x400;
+    private const uint ColorShaderMaskWritten = 0x403;
     private const uint ColorBase = 0x318;
     private const uint ColorStride = 15;
     private const uint ColorCmask = 7;
@@ -551,21 +552,20 @@ internal static class GnmCommandPackets
         {
             if (offset >= 0x318 && offset < 0x390)
             {
-                interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
+                KeepRawRegister(interpreter, offset, payload[index]);
                 changedColors |= 1u << (int)((offset - 0x318) / 15);
             }
             if (IsLegacyColorField(offset))
             {
                 // PS4 color pitch/slice/dimensions and mask slice fields differ from AGC.
-                // Preserve them for the GnmMode render-target translator.
-                interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
+                // The raw values kept above feed the GnmMode render-target translator.
                 continue;
             }
 
             if (IsUnmodeledContextRegister(offset))
             {
-                interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
-                if (offset is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W)
+                if (KeepRawRegister(interpreter, offset, payload[index]) &&
+                    offset is >= ContextRegisterOffset.PaClUserClipPlane0X and <= ContextRegisterOffset.PaClUserClipPlane5W)
                     interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
                 continue;
             }
@@ -573,7 +573,7 @@ internal static class GnmCommandPackets
             if (offset is 0x2A8 or 0x2A9)
             {
                 // GCN VGT_INSTANCE_STEP_RATE_0/1 have no AGC register writer.
-                interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
+                KeepRawRegister(interpreter, offset, payload[index]);
                 if (payload[index] != 1)
                     Console.Error.WriteLine($"[GNMMODE][WARN] GCN instance step rate register 0x{offset:X}={payload[index]}; host vertex divisors need translation.");
                 continue;
@@ -581,7 +581,7 @@ internal static class GnmCommandPackets
 
             if (offset == ContextRegisterOffset.CbTargetMask)
             {
-                interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[GcnRequestedColorMaskKey] = payload[index];
+                KeepRawRegister(interpreter, GcnRequestedColorMaskKey, payload[index]);
                 fields[0] = offset;
                 fields[1] = ActiveColorMask(interpreter, payload[index]);
                 _ = agcHandler(interpreter, in normalized, fields);
@@ -591,7 +591,7 @@ internal static class GnmCommandPackets
             if (IsColorInfo(offset) || offset is ContextRegisterOffset.CbShaderMask or ContextRegisterOffset.CbColorControl)
             {
                 if (offset == ContextRegisterOffset.CbShaderMask)
-                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[offset] = payload[index];
+                    KeepRawRegister(interpreter, ColorShaderMaskWritten, 1);
                 fields[0] = offset;
                 fields[1] = payload[index];
                 _ = agcHandler(interpreter, in normalized, fields);
@@ -764,6 +764,15 @@ internal static class GnmCommandPackets
         return linearPitch != 0 && (ulong)linearPitch * height * bytes <= allocated ? GuestTileMode.Linear : GuestTileMode.RenderTarget;
     }
 
+    internal static bool KeepRawRegister(GpuCommandInterpreter interpreter, uint key, uint value)
+    {
+        var banks = interpreter.TypedRegisters;
+        if (banks.Context.UnmodeledTableRegisters.TryGetValue(key, out var held) && held == value)
+            return false;
+        banks.UnmodeledTableRegistersForWrite[key] = value;
+        return true;
+    }
+
     private static bool IsLegacyColorField(uint offset) =>
         offset >= 0x318 && offset < 0x390 &&
         (offset - 0x318) % 15 is 1 or 2 or 6 or 8 or 10 or 13 or 14;
@@ -778,9 +787,8 @@ internal static class GnmCommandPackets
         var targets = context.ColorTargets;
         // A normal draw can leave earlier MRTs bound with different sample counts.
         // Only exported channels are writable. Resolves and metadata operations use the raw mask.
-        if (context.ColorControl.Mode == 1 &&
-            context.UnmodeledTableRegisters.TryGetValue(ContextRegisterOffset.CbShaderMask, out var exports))
-            requested &= exports;
+        if (context.ColorControl.Mode == 1 && context.UnmodeledTableRegisters.ContainsKey(ColorShaderMaskWritten))
+            requested &= context.ShaderInterface.ColorShaderMask;
         for (var slot = 0; slot < targets.Length; slot++)
             if (((targets[slot].Info >> 2) & 0x1Fu) == 0)
                 requested &= ~(0xFu << (slot * 4));

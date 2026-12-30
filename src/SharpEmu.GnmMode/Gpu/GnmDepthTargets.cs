@@ -61,10 +61,10 @@ internal static class GnmDepthTargets
             switch (start + (uint)index)
             {
                 case ContextRegisterOffset.DbDepthControl:
-                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[RequestedDepthControl] = values[index];
+                    GnmCommandPackets.KeepRawRegister(interpreter, RequestedDepthControl, values[index]);
                     break;
                 case ContextRegisterOffset.DbRenderControl:
-                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[RequestedRenderControl] = values[index];
+                    GnmCommandPackets.KeepRawRegister(interpreter, RequestedRenderControl, values[index]);
                     break;
                 case ContextRegisterOffset.DbZReadBase: guest.ZRead = address; break;
                 case ContextRegisterOffset.DbZWriteBase: guest.ZWrite = address; break;
