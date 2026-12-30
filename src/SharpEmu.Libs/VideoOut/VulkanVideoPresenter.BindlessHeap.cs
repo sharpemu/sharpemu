@@ -258,8 +258,14 @@ internal static unsafe partial class VulkanVideoPresenter
             // A move of its image's backing reserved the descriptor its next write takes (TryReserveRewrite).
             public bool RewriteReserved;
             // Its image's elements (_heapEntriesByImage) and where it is in them, so it leaves them without a search or a shift.
-            public List<HeapEntry>? ImageEntries;
+            public HeapImageEntries? ImageEntries;
             public int ImagePosition;
+        }
+
+        // The elements that name one image, and how many of them have Written: a depth pyramid has thousands, none of which the scan made.
+        private sealed class HeapImageEntries : List<HeapEntry>
+        {
+            public int Written;
         }
 
         private bool _bindlessHeapSupported;
@@ -584,7 +590,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The element classes the feedback buffer holds (BindlessHeap.ClassCode).
         private uint[] _heapClasses = [];
         private readonly Dictionary<(int Slot, uint Index), HeapEntry> _heapEntries = new();
-        private readonly Dictionary<CachedImage, List<HeapEntry>> _heapEntriesByImage = new(ReferenceEqualityComparer.Instance);
+        private readonly Dictionary<CachedImage, HeapImageEntries> _heapEntriesByImage = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<CachedImage> _heapChangedImages = new(ReferenceEqualityComparer.Instance);
         // Images guest threads wrote, for the commands behind the next point where guest memory may have changed for them. The
         // commands before it would upload a texture again at every write of the guest that fills it.
@@ -1339,6 +1345,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if (word < _heapShaderMarks.Length && (_heapShaderMarks[word] & (1u << (int)(entry.Index & 31))) != 0)
             {
                 entry.Written = false;
+                if (entry.ImageEntries is { } entries) entries.Written--;
             }
 
             return entry.Written;
@@ -1747,7 +1754,9 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 for (; at + Vector<uint>.Count <= shaderMarks.Length; at += Vector<uint>.Count)
                 {
-                    (new Vector<uint>(shaderMarks.Slice(at)) | new Vector<uint>(marked.Slice(at))).CopyTo(shaderMarks.Slice(at));
+                    // Most vectors hold no mark at all, and need nothing of the other arrays.
+                    var marks = new Vector<uint>(marked.Slice(at));
+                    if (marks != Vector<uint>.Zero) (new Vector<uint>(shaderMarks.Slice(at)) | marks).CopyTo(shaderMarks.Slice(at));
                 }
             }
 
@@ -1764,7 +1773,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 var known = _heapMarked.AsSpan(0, count);
                 for (; start + width <= count; start += width)
                 {
-                    if (Vector.AndNot(new Vector<uint>(marked.Slice(start, width)), new Vector<uint>(known.Slice(start, width))) != Vector<uint>.Zero)
+                    var marks = new Vector<uint>(marked.Slice(start, width));
+                    if (marks != Vector<uint>.Zero && Vector.AndNot(marks, new Vector<uint>(known.Slice(start, width))) != Vector<uint>.Zero)
                     {
                         ResolveMarkedWords(marked, start, start + width);
                     }
@@ -2350,8 +2360,9 @@ internal static unsafe partial class VulkanVideoPresenter
             return view;
         }
 
-        private static void AddImageEntry(List<HeapEntry> entries, HeapEntry entry)
+        private static void AddImageEntry(HeapImageEntries entries, HeapEntry entry)
         {
+            if (entry.Written) entries.Written++;
             entry.ImageEntries = entries;
             entry.ImagePosition = entries.Count;
             entries.Add(entry);
@@ -2377,6 +2388,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     entries[position] = last;
                     last.ImagePosition = position;
                     entries.RemoveAt(entries.Count - 1);
+                    if (entry.Written) entries.Written--;
                 }
             }
 
@@ -2719,9 +2731,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 // a GPU producer now writes as another image, which the scan's copy of guest memory would show stale. A target of
                 // the draw being prepared waits, as below.
                 var scanOnly = false;
-                foreach (var entry in entries)
+                if (entries.Written != 0)
                 {
-                    scanOnly |= IsScanOnly(entry);
+                    foreach (var entry in entries)
+                    {
+                        scanOnly |= IsScanOnly(entry);
+                    }
                 }
 
                 if (scanOnly && !image.Binding.IsTarget)
@@ -2810,6 +2825,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // belongs to the retired backing, which is freed once no element names it.
         private static bool HoldsRetiredBacking(CachedImage image, List<HeapEntry> entries)
         {
+            // Its first backing still.
+            if (image.BackingGeneration == 0) return false;
             foreach (var entry in entries)
             {
                 if (entry.BackingGeneration != image.BackingGeneration)

@@ -839,6 +839,64 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // When an image changes, the elements that only the scan made are looked up again, until a shader has marked their records.
+    [Fact]
+    public void AChangedImageIsLookedUpAgainForElementsNoShaderHasMarked()
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int records = 8;
+        var tableAddress = harness.MapBacked(0x10000, access);
+        var words = RegisterWords.Texture(harness.MapBacked(0x10000, access), GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var region = presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Acquire(new(false, tableAddress, records, 32),
+                    harness.Scheduler.CurrentTick, harness.Scheduler.CompletedTick, _ => { }, out _)!;
+                presenter.InvokeMethod("ScanWrittenRecords", region, 1L);
+                for (var record = 0; record < records; record++)
+                    harness.Write(tableAddress + (ulong)(record * 32), MemoryMarshal.AsBytes(words.AsSpan()).ToArray());
+                presenter.InvokeMethod("ScanWrittenRecords", region, 2L);
+                var held = presenter.GetField<System.Collections.IDictionary>("_heapEntriesByImage");
+                var image = Assert.Single(held.Keys.Cast<CachedImage>());
+                var lookups = 0;
+                presenter.SetField("HeapImageLookupForTest", (Action)(() => lookups++));
+                int Lookups()
+                {
+                    lookups = 0;
+                    image.HeapChanged!(image);
+                    presenter.InvokeMethod("RefreshChangedHeapImages");
+                    return lookups;
+                }
+
+                Assert.Equal(1, Lookups());
+                Assert.Equal(1, Lookups());
+
+                var feedback = PresenterUnderTest.PresenterType.GetMethod("ResolveMarkedRecords", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapFeedbackReader>(presenter.Instance);
+                var first = region.View.First + (uint)VulkanVideoPresenter.WrittenRecordSlot(words) * BindlessHeap.FeedbackWordsPerArray * 32;
+                var marks = new uint[BindlessHeap.MarkWords];
+                for (var index = first; index < first + records - 1; index++) marks[index >> 5] |= 1u << (int)(index & 31);
+                feedback(marks);
+                Assert.Equal(1, Lookups());
+                marks[(first + records - 1) >> 5] |= 1u << (int)((first + records - 1) & 31);
+                feedback(marks);
+                Assert.Equal(0, Lookups());
+                Assert.Equal(records, ((System.Collections.IList)held[image]!).Count);
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     // Two elements hold one T# of two layers and a third, between them, one of three layers of the same memory. When their
     // image is gone, the first lookup makes a two-layer image and the second replaces it with a three-layer one: the last
     // element must find that one, not take the replaced image the first lookup returned.
