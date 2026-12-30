@@ -1935,7 +1935,7 @@ public static partial class VideoOutExports
             $"[LOADER][PERF] videoout submitted_fps={submitted / elapsedSeconds:F1} " +
             $"presented_fps={presentedCount / elapsedSeconds:F1} " +
             $"draws={draws} draw_ms={drawMs:F0} pipelines={pipelines} spirv={spirvCompiles} " +
-            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeFlipDelays()}{TakeRelaxedWaits()}");
+            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeFlipDelays()}{TakeCompilerWork()}{TakeRelaxedWaits()}");
     }
 
     private static readonly List<long> _flipDelays = new();
@@ -1971,6 +1971,19 @@ public static partial class VideoOutExports
         static double Milliseconds(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
         return FormattableString.Invariant(
             $" flip_to_screen_ms=p50:{Milliseconds(delays[delays.Length / 2]):F1},max:{Milliseconds(delays[^1]):F1}");
+    }
+
+    private static long _compiledMethods;
+    private static TimeSpan _compilationTime;
+
+    private static string TakeCompilerWork()
+    {
+        var methods = System.Runtime.JitInfo.GetCompiledMethodCount();
+        var time = System.Runtime.JitInfo.GetCompilationTime();
+        var text = FormattableString.Invariant(
+            $" jit={methods - _compiledMethods}/{(time - _compilationTime).TotalMilliseconds:F0}ms");
+        (_compiledMethods, _compilationTime) = (methods, time);
+        return text;
     }
 
     private static readonly List<long> _presentIntervals = new();
