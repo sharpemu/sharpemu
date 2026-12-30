@@ -183,20 +183,35 @@ public static class GcnImageDescriptor
 
         var to = sourceLayout with { HostAddress = destination, Words = sourceLayout.Words with { BaseAddress = destination } };
         NoteColorLookup(destination);
-        if (ColorTargets.TryGetValue(destination, out var known))
+        var registered = ColorTargets.TryGetValue(destination, out var known);
+        var replace = false;
+        if (registered)
         {
-            if (known.Pitch != sourceLayout.Pitch || known.Height != sourceLayout.Height || known.GcnTile != sourceLayout.GcnTile ||
-                known.Words.FragmentsLog2 != 0 ||
-                known.HostHeight != sourceLayout.HostHeight || known.Words.Info != sourceLayout.Words.Info)
+            if (known.GcnTile != sourceLayout.GcnTile || known.Words.SamplesLog2 != 0)
                 return false;
-            to = known;
+            if (known.Pitch == sourceLayout.Pitch && known.Height == sourceLayout.Height &&
+                known.HostHeight == sourceLayout.HostHeight && known.Words.Info == sourceLayout.Words.Info)
+                to = known;
+            else
+            {
+                // A full surface copy can repurpose the base of a smaller attachment.
+                // Do not redirect an alias or replace a surface that is only partly covered.
+                if (known.HostAddress != destination || known.Words.Dimension != 1 || known.Words.MaxMip != 0 ||
+                    known.Words.SliceStart != 0 || known.Words.SliceMax != 0 ||
+                    known.Words.Layout != sourceLayout.Words.Layout || known.Words.NumberType != sourceLayout.Words.NumberType ||
+                    (ulong)known.Pitch * known.Height * resolved.Request.Description.BytesPerBlock > size)
+                    return false;
+                replace = true;
+            }
         }
         if (ImageRequestBuilders.ColorTarget(to.Words, 15, 0, false) is not { } target)
             return false;
         sourceRequest = resolved.Request;
         destinationRequest = target.Request;
-        if (ColorTargets.TryAdd(destination, to))
+        if (!registered || replace)
         {
+            if (!(replace ? ColorTargets.TryUpdate(destination, to, known) : ColorTargets.TryAdd(destination, to)))
+                return false;
             RememberColorView(destination, in to);
             if (to.Storage && to.HostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(destination);
             InvalidateNormalizations(NormalizationInvalidation.ColorCopy);
