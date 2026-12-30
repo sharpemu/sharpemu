@@ -446,10 +446,11 @@ internal static class GnmCommandPackets
             return 5;
         }
 
-        var classicBottomOfPipe = (control & 0x3Fu) == 0x28 &&
-            ((control >> 8) & 7u) == 5 &&
-            (dataSource is 2 or 4 || dataSource == 1 && ((control >> 12) & 0x3Fu) == 0);
-        if (!classicBottomOfPipe && cachePolicy is not (1 or 2) && dataSource != 3)
+        var eopIndex = ((control >> 8) & 7u) == 5;
+        var classicBottomOfPipe = eventType == 0x28 && eopIndex &&
+            (dataSource is 2 or 4 || dataSource == 1 && cacheAction == 0);
+        var flushAndInvalidateLabel = eventType == 0x14 && eopIndex && dataSource == 2;
+        if (!classicBottomOfPipe && !flushAndInvalidateLabel && cachePolicy is not (1 or 2) && dataSource != 3)
             return agcHandler(interpreter, in normalized, payload);
 
         Span<uint> fields = stackalloc uint[5];
@@ -457,15 +458,15 @@ internal static class GnmCommandPackets
         if (dataSource == 3)
         {
             fields[2] = (fields[2] & ~(7u << 29)) | (4u << 29);
-            if ((control & 0x3Fu) == 0x28 && ((control >> 8) & 7u) == 5)
+            if (eventType == 0x28 && eopIndex)
                 fields[0] &= ~(7u << 8);
         }
         // PS4 EOP labels can request stream/bypass cache policy; Vulkan owns cache eviction.
         if (cachePolicy is 1 or 2)
             fields[0] &= ~(3u << 25);
-        // PS4 BOTTOM_OF_PIPE_TS uses index 5; the shared label writer expects
-        // CACHE_FLUSH_TS for 32-bit data, or index 0 for 64-bit data/clock.
-        if (classicBottomOfPipe)
+        // GCN uses index 5 for both BOTTOM_OF_PIPE_TS and CACHE_FLUSH_AND_INV_TS.
+        // The shared writer takes the 64-bit labels at index 0.
+        if (classicBottomOfPipe || flushAndInvalidateLabel)
         {
             if (dataSource == 1)
                 fields[0] = (fields[0] & ~0x3Fu) | 0x04u;

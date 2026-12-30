@@ -140,6 +140,31 @@ public sealed class GnmEndOfPipeTests
         Assert.Equal(0xFFFF_FFFF_5566_7788UL, runner.Host.ReadQword(Label));
     }
 
+    [Theory]
+    [InlineData(0u, 0u, EndOfPipeWriteKind.Write64)]
+    [InlineData(0x38u, 0u, EndOfPipeWriteKind.WriteBack64)]
+    [InlineData(0u, 2u, EndOfPipeWriteKind.Interrupt64)]
+    [InlineData(0x38u, 2u, EndOfPipeWriteKind.InterruptWriteBack64)]
+    public void GcnFlushAndInvalidatePreservesQwordAndCompletionMode(uint action, uint interrupt, EndOfPipeWriteKind kind)
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        const ulong value = 0x1122_3344_5566_7788;
+        var packet = EventWriteEop(0x14, 5, action, 2, interrupt, Label, value);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(packet));
+        Assert.Equal(kind, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
+        Assert.Equal(value, runner.Host.ReadQword(Label));
+    }
+
+    [Fact]
+    public void AgcRejectsGcnFlushAndInvalidateIndex()
+    {
+        var runner = new StreamRunner();
+        var fatal = runner.RunExpectingFatal(EventWriteEop(0x14, 5, 0, 2, 0, Label, 1));
+        Assert.Contains("type=0x14", fatal.Message);
+        Assert.Empty(runner.Host.EndOfPipeWrites);
+    }
+
     private static uint[] ReleaseMemory(uint eventType, uint eventIndex, uint dataSelection, ulong destination, params uint[] trailer) =>
         StreamRunner.Packet(
             PacketOpcode.ReleaseMemory,
