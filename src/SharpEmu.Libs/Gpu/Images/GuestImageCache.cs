@@ -310,15 +310,13 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         GuestSpan range;
         using (var held = _lock.Hold())
         {
-            if (_slots.TryGet(imageIdentifier) is not { } image || !SharesStartWithAnotherImage(image))
+            if (_slots.TryGet(imageIdentifier) is not { Registered: true } image || !SharesStartWithAnotherImage(image) ||
+                !HasNewerGpuWriterAtStart(imageIdentifier, image))
             {
                 return;
             }
 
-            if (image.Registered)
-            {
-                SyncResizedSibling(imageIdentifier);
-            }
+            SyncResizedSibling(imageIdentifier);
 
             var newest = FindNewerImageOfAnotherLayout(imageIdentifier, image);
             if (!newest.IsValid)
@@ -349,11 +347,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     // Whether a texture use must first take what another image drew into its memory (HandOverNewerImagesToTexture).
     private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
-        image.Registered && SharesStartWithAnotherImage(image) &&
+        image.Registered && SharesStartWithAnotherImage(image) && HasNewerGpuWriterAtStart(imageIdentifier, image) &&
         (FindNewerResizedSibling(imageIdentifier).IsValid || FindNewerImageOfAnotherLayout(imageIdentifier, image).IsValid);
 
     private bool SharesStartWithAnotherImage(CachedImage image) =>
         _registeredStarts.TryGetValue(image.Description.Data.Address, out var registered) && registered > (image.Registered ? 1 : 0);
+
+    private bool HasNewerGpuWriterAtStart(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        foreach (var otherIdentifier in FindImagesInRange(image.Description.Data.Address, 1, pageOverlap: false))
+        {
+            if (otherIdentifier != imageIdentifier &&
+                _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true } other &&
+                !other.DepthOwner.IsValid && other.GpuWriteSequence > image.GpuWriteSequence)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // Another extent, pitch, texel size or tiling lays the same bytes out differently. Ghost of Yotei's upscaler samples
     // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
