@@ -6,13 +6,14 @@ using System.Diagnostics.CodeAnalysis;
 
 namespace SharpEmu.Libs.Gpu.Direct;
 
-internal sealed class AgingMap<TKey, TValue>(int capacity) where TKey : notnull where TValue : class
+internal sealed class AgingMap<TKey, TValue>(int capacity, int agingCount = int.MaxValue, long agingMilliseconds = 0) where TKey : notnull where TValue : class
 {
     private sealed record Halves(ConcurrentDictionary<TKey, TValue> Recent, ConcurrentDictionary<TKey, TValue> Older);
 
     private readonly object _gate = new();
     private Halves _halves = new(new(), new());
     private int _recentCount;
+    private long _rotatedAt = Environment.TickCount64;
 
     internal bool TryGet(TKey key, [NotNullWhen(true)] out TValue? value)
     {
@@ -27,10 +28,11 @@ internal sealed class AgingMap<TKey, TValue>(int capacity) where TKey : notnull 
     {
         lock (_gate)
         {
-            if (_recentCount >= capacity)
+            if (_recentCount >= capacity || (_recentCount >= agingCount && Environment.TickCount64 - _rotatedAt >= agingMilliseconds))
             {
                 Volatile.Write(ref _halves, new Halves(new(), _halves.Recent));
                 _recentCount = 0;
+                _rotatedAt = Environment.TickCount64;
             }
 
             if (_halves.Recent.TryAdd(key, value)) _recentCount++;

@@ -99,7 +99,9 @@ internal sealed class DirectState(DirectKey key, bool indirect, int attempt = 0)
     // Pixels without a sample start no pixel program, so only a store of an earlier stage is left of such a draw.
     internal bool LeavesNothing(uint quadCoverage) => quadCoverage == 0 && _storesNothing;
 
-    internal bool RetriesRefusal() => ++_refusedDraws >= FirstRetry << Math.Min(attempt * 2, MaximumRetryShift);
+    internal bool RetriesRefusal() => IsRetryDue(ref _refusedDraws, attempt);
+
+    internal static bool IsRetryDue(ref int refusedDraws, int attempt) => ++refusedDraws >= FirstRetry << Math.Min(attempt * 2, MaximumRetryShift);
 
     internal DirectState Renewed()
     {
@@ -197,6 +199,22 @@ internal sealed class DirectVariant(DirectState state, DirectKey key)
     internal bool Unstrandable;
     internal int FailedCaptures;
     internal volatile bool Refused;
+    private int _attempt;
+    private int _refusedDraws;
+
+    internal bool RetriesRefusal() => DirectState.IsRetryDue(ref _refusedDraws, _attempt);
+
+    internal DirectVariant Renewed()
+    {
+        var renewed = (DirectVariant)MemberwiseClone();
+        renewed.Recipe = null;
+        renewed.Unstrandable = false;
+        renewed.FailedCaptures = 0;
+        renewed.Refused = false;
+        renewed._refusedDraws = 0;
+        renewed._attempt = _attempt + 1;
+        return renewed;
+    }
 }
 
 internal sealed class DirectCandidate(DirectState state, DirectKey variant, uint[]? words)
@@ -333,11 +351,13 @@ internal static unsafe class DirectDraws
     private const int MaximumVariants = 32768;
 
     private static readonly ConditionalWeakTable<ShaderResourcePlan, Lowered> _tables = new();
-    private static readonly AgingMap<DirectKey, DirectVariant> _variants = new(MaximumVariants);
+    private static readonly AgingMap<DirectKey, DirectVariant> _variants = new(MaximumVariants, 8192, 30_000);
 
     private sealed record Lowered(DirectTable? Table, string Refusal);
 
     internal static DirectVariant? Find(DirectKey key) => _variants.TryGet(key, out var variant) ? variant : null;
+
+    internal static void Replace(DirectVariant variant) => _variants.Replace(variant.Key, variant);
 
     internal static void Forget() => _variants.Clear();
 

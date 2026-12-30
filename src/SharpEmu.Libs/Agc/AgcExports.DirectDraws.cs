@@ -419,7 +419,14 @@ public static partial class AgcExports
 
                 if (variant.Refused)
                 {
-                    NoteRefused(state);
+                    DirectDrawTally.Refused.Increment();
+                    if (variant.RetriesRefusal())
+                    {
+                        state.Last = variant.Renewed();
+                        DirectDraws.Replace(state.Last);
+                        DirectDrawTally.Retried.Increment();
+                    }
+
                     return false;
                 }
 
