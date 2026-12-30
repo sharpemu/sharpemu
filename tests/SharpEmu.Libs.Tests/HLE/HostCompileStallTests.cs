@@ -134,6 +134,43 @@ public sealed class HostCompileStallTests
         Assert.Equal([true, false], reports);
     }
 
+    [Fact]
+    public void AWaitForTheRenderThreadHoldsALongSleepWithoutReportingACompile()
+    {
+        var reports = new List<bool>();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held));
+        var catchUp = stall.BeginCatchUp();
+        var (sleeper, _) = StartSleeper(stall);
+
+        Thread.Sleep(Quick);
+        Assert.True(sleeper.IsAlive);
+        catchUp.Dispose();
+        Assert.True(sleeper.Join(TimeSpan.FromSeconds(5)));
+        Assert.Empty(reports);
+    }
+
+    [Fact]
+    public void ACompileThatStartsDuringAHoldIsReported()
+    {
+        var reports = new List<bool>();
+        var stall = new HostCompileStall(LongSleep, Grace, enabled: true, held => reports.Add(held), Quick);
+        using (stall.BeginCatchUp())
+        {
+            Thread.Sleep(Quick * 2);
+            var (sleeper, _) = StartSleeper(stall);
+            Assert.True(SpinWait.SpinUntil(() => (sleeper.ThreadState & System.Threading.ThreadState.WaitSleepJoin) != 0, TimeSpan.FromSeconds(30)));
+            using (stall.Begin())
+            {
+                Assert.True(SpinWait.SpinUntil(() => reports.Count == 1, TimeSpan.FromSeconds(30)));
+            }
+
+            Assert.True(sleeper.IsAlive);
+        }
+
+        Assert.True(SpinWait.SpinUntil(() => reports.Count == 2, TimeSpan.FromSeconds(30)));
+        Assert.Equal([true, false], reports);
+    }
+
     [Theory]
     [InlineData(HostCompileStallLog.HeldLine, true)]
     [InlineData("[12:00:00] " + HostCompileStallLog.ReleasedLine, false)]

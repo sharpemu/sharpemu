@@ -100,6 +100,49 @@ public sealed partial class GuestImageCacheTests
 
     [Theory]
     [InlineData(4096, 256)]
+    [InlineData(12288, 512)]
+    public void TheRoomShortfallCountsOnlyTheBytesPastTheRoom(int budgetMiB, int marginMiB)
+    {
+        var budget = (ulong)budgetMiB << 20;
+        var line = budget - 3 * ((ulong)marginMiB << 20);
+        Assert.Equal(0UL, GuestImageCache.RoomShortfall(budget, line));
+        Assert.Equal(1UL, GuestImageCache.RoomShortfall(budget, line + 1));
+        Assert.Equal(budget - line, GuestImageCache.RoomShortfall(budget, budget));
+        Assert.Equal(0UL, GuestImageCache.RoomShortfall(0, budget));
+        Assert.Equal(3UL, GuestImageCache.UncoveredShortfall(10, 7));
+        Assert.Equal(0UL, GuestImageCache.UncoveredShortfall(10, 11));
+    }
+
+    [Fact]
+    public void ABudgetShortfallCollectsOnlyTheImagesItNeeds()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int count = 8;
+        var address = harness.MapBacked(count * 0x4000, ReadWrite);
+        var images = new ResourceSlotIdentifier[count];
+        for (var index = 0; index < count; index++)
+        {
+            var request = Color32(address + (ulong)index * 0x4000);
+            images[index] = harness.Find(ref request);
+        }
+
+        var size = harness.Image(images[0]).Backing.AllocationSize;
+        harness.Worker.Run(() =>
+        {
+            var cache = harness.Images;
+            cache.SetCollectionThresholds(0, 0, 0, 200, keepsWithRoom: true);
+            cache.ResetRecency(images, 200);
+            cache.CollectForBudgetForTest(3 * size, 200);
+            Assert.Equal(count - 3, images.Count(cache.Contains));
+            cache.CollectForBudgetForTest(0, 200);
+            Assert.Equal(count - 3, images.Count(cache.Contains));
+        });
+        harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(4096, 256)]
     [InlineData(8192, 512)]
     [InlineData(24576, 512)]
     public void BudgetPressureRecoversWithHeadroom(int budgetMiB, int marginMiB)
@@ -355,6 +398,55 @@ public sealed partial class GuestImageCacheTests
         var worker = request;
         Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out _));
         Assert.Equal(Bytes(0x12345678u), harness.ReadImageBytes(image));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ALargeUnusedTargetMovesInPartsAndStaysWhenItIsUsedMeanwhile(bool used)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var request = AsColorTarget(LinearRequest(harness.MapBacked(0x10000, ReadWrite), 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var target = harness.Find(ref request);
+        ClearColor(harness, target, 0x12345678);
+        var image = harness.Image(target);
+        if (!HasSystemMemoryFor(image)) return;
+        var expected = Bytes(Enumerable.Repeat(used ? 0x9ABCDEF0u : 0x12345678u, 64 * 64).ToArray());
+        harness.Finish();
+        harness.Images.StagedMoveBytes = image.Backing.AllocationSize / 4;
+        harness.Worker.Run(() =>
+        {
+            harness.Images.ResetRecency([target], 100);
+            harness.Images.MoveIdleTargetsOutForTest(ulong.MaxValue, 1000);
+        });
+        Assert.False(image.Backing.InSystemMemory);
+        harness.Finish();
+        if (used)
+        {
+            ClearColor(harness, target, 0x9ABCDEF0);
+        }
+
+        var parts = 1;
+        var moving = true;
+        while (moving)
+        {
+            harness.Worker.Run(() => moving = harness.Images.ContinueStagedMoveForTest());
+            harness.Finish();
+            Assert.True(++parts <= 8);
+        }
+
+        Assert.Equal(!used, image.Backing.InSystemMemory);
+        Assert.True(used ? parts == 2 : parts >= 4);
+        Assert.Equal(0L, (long)typeof(GuestImageCache).GetField("_pendingBudgetBytes", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(harness.Images)!);
+        Assert.Equal(expected, harness.ReadImageBytes(image));
+        Assert.Equal(target, harness.Find(ref request));
+        Assert.False(image.Backing.InSystemMemory);
+        Assert.Equal(expected, harness.ReadImageBytes(image));
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }

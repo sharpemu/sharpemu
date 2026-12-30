@@ -107,6 +107,53 @@ public sealed class ShaderHeaderRegistryTests : IDisposable
         Assert.Equal(17u, replacement.Shader.ScratchDwords);
     }
 
+    [Fact]
+    public void OnlyAShaderThatWasReadGetsANewVersionWhenItIsRegisteredAgain()
+    {
+        const ulong ReadCode = 0x7A11_0000_1000;
+        const ulong OtherCode = 0x7A11_0000_2000;
+        const ulong Continuation = 0x7A11_0000_3000;
+        var headers = new System.Collections.Concurrent.ConcurrentDictionary<ulong, ShaderDescriptorSnapshot>();
+        var first = new ShaderDescriptorSnapshot(1, 4, 0, 0, [], false, 0, null, []);
+        var second = first with { HeaderAddress = 2 };
+
+        ShaderHeaderRegistry.WriteHeader(headers, ReadCode, first);
+        ShaderHeaderRegistry.WriteHeader(headers, ReadCode, first);
+        Assert.Equal(0, ShaderHeaderRegistry.VersionOf(ReadCode));
+        Assert.Same(first, ShaderHeaderRegistry.ReadHeader(headers, ReadCode));
+
+        ShaderHeaderRegistry.WriteHeader(headers, OtherCode, first);
+        Assert.Equal(0, ShaderHeaderRegistry.VersionOf(ReadCode));
+
+        for (var version = 1; version <= 2; version++)
+        {
+            var registrations = ShaderHeaderRegistry.Registrations;
+            ShaderHeaderRegistry.WriteHeader(headers, ReadCode, second);
+            Assert.Equal(version, ShaderHeaderRegistry.VersionOf(ReadCode));
+            Assert.True(ShaderHeaderRegistry.Registrations > registrations);
+        }
+
+        Assert.Same(second, ShaderHeaderRegistry.ReadHeader(headers, ReadCode));
+        Assert.Equal(0, ShaderHeaderRegistry.VersionOf(OtherCode));
+
+        ShaderHeaderRegistry.NoteContinuation(Continuation);
+        var before = ShaderHeaderRegistry.Registrations;
+        ShaderHeaderRegistry.WriteHeader(headers, Continuation, first);
+        Assert.True(ShaderHeaderRegistry.Registrations > before);
+    }
+
+    [Fact]
+    public void AnAddressReadBeforeItsRegistrationIsReadAgain()
+    {
+        const ulong Address = 0x7A11_0000_4000;
+        var headers = new System.Collections.Concurrent.ConcurrentDictionary<ulong, ShaderDescriptorSnapshot>();
+        Assert.Null(ShaderHeaderRegistry.ReadHeader(headers, Address));
+        var before = ShaderHeaderRegistry.Registrations;
+        ShaderHeaderRegistry.WriteHeader(headers, Address, new ShaderDescriptorSnapshot(1, 4, 0, 0, [], false, 0, null, []));
+        Assert.True(ShaderHeaderRegistry.Registrations > before);
+        Assert.Equal(1, ShaderHeaderRegistry.VersionOf(Address));
+    }
+
     private sealed class UserDataFrontend : IShaderFrontend
     {
         public ulong CacheDomain => 1;
