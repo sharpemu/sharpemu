@@ -125,7 +125,7 @@ public sealed class VertexInputResolverTests : IDisposable
         userData[10] = unchecked((uint)BufferTable);
         userData[11] = (uint)(BufferTable >> 32);
 
-        var input = VertexInputResolver.ResolveVertexInputs(_context, shader, userData);
+        var input = VertexInputResolver.ResolveVertexInputs(_context, shader, VertexInputResolver.RequireTables(_context, shader), userData, 0, default, out _);
 
         Assert.True(input.FetchEmbedded);
         Assert.Equal(8, input.FetchAttributeRegister);

@@ -61,7 +61,8 @@ internal interface IGuestGpuBackend
         ulong flipRequestId);
 
     // Enqueues a guest command stream; queue 0 is graphics, 0x20 to 0x57 are the compute owners.
-    void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? geometrySnapshots);
+    // The payload is a SubmittedCommandBuffer, a CommandStreamCompletion or null.
+    void SubmitCommandStream(ICpuMemory memory, uint queue, ulong address, uint dwordCount, ulong submissionId, object? payload);
 
     // Marks the frame boundary; off the worker it first waits for the accepted submissions.
     IdleOutcome SubmitDone(ICpuMemory memory);

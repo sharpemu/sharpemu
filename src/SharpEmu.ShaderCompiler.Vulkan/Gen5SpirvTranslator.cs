@@ -237,6 +237,7 @@ public static partial class Gen5SpirvTranslator
         // (VGPR, lane).
         private readonly Dictionary<(uint Register, uint Lane), uint> _laneSpillSlots = new();
         private uint _globalBuffers;
+        private uint _inputBuffers;
         private uint _globalBufferPairs;
         private uint _globalBufferQwords;
         private uint _storageBlockPointer;
@@ -3730,21 +3731,10 @@ public static partial class Gen5SpirvTranslator
                 return false;
             }
 
-            var offset = control.SingleOffsetBytes;
-            var m0 = GetRawSource(instruction, 0);
-            var baseAddress = ShiftRightLogical(m0, UInt(16));
-            var sizeBytes = BitwiseAnd(m0, UInt(0xFFFF));
-            var inBounds = _module.AddInstruction(
-                SpirvOp.ULessThan,
-                _boolType,
-                UInt(offset + 3),
-                sizeBytes);
-            var index = LdsIndex(baseAddress, offset);
-            var ldsInRange = LdsInRange(index);
-            if (ldsInRange != 0)
-            {
-                inBounds = LogicalAnd(inBounds, ldsInRange);
-            }
+            // For LDS, M0 supplies a byte address within the group, including zero.
+            var address = BitwiseAnd(GetRawSource(instruction, 0), UInt(0xFFFF));
+            var index = LdsIndex(address, control.SingleOffsetBytes);
+            var inBounds = LdsInRange(index, 1, _ldsGuestDwords == 0 ? _ldsDwordCount : _ldsGuestDwords);
             var destination = instruction.Destinations[0].Value;
             if (_pairedLanes)
             {
@@ -5798,7 +5788,7 @@ public static partial class Gen5SpirvTranslator
             var inside = IsBufferWordInRange(binding, IAdd(first, last));
             var origin = _request.Bindings.UsesTableBlock ? TableLoadOrigin(binding, first, inside) : 0;
             uint Word(uint index) => origin != 0
-                ? Load(_uintType, TableWordPointer(origin, index), _glcLoad)
+                ? Load(_uintType, TableWordPointer(origin, index, binding), _glcLoad)
                 : LoadBufferWord(binding, IAdd(first, index));
 
             var words = new uint[lastByte / 4 + 1];
@@ -5822,7 +5812,7 @@ public static partial class Gen5SpirvTranslator
         private uint LoadTableBufferDword(int binding, uint first, uint index)
         {
             var inside = IsBufferWordInRange(binding, IAdd(first, UInt(index)));
-            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index)), _glcLoad);
+            return Load(_uintType, TableWordPointer(TableLoadOrigin(binding, first, inside), UInt(index), binding), _glcLoad);
         }
 
         // Check the first and last dwords of the required range together.
@@ -6972,7 +6962,9 @@ public static partial class Gen5SpirvTranslator
 
         private bool TryEmitHeapLoad(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage, out string error)
         {
-            var elementClass = HeapElementClass(HeapRecordIndex(heapImage));
+            // The declarations below all read the record of the same key: it is looked up, and asked for, once.
+            var record = HeapRecordIndex(heapImage);
+            var elementClass = HeapElementClass(record);
             var emitted = true;
             var branchError = string.Empty;
             foreach (var numericClass in new[] { ImageNumericClass.Float, ImageNumericClass.Uint, ImageNumericClass.Sint })
@@ -6982,16 +6974,20 @@ public static partial class Gen5SpirvTranslator
                     break;
                 }
 
-                EmitConditional(_module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass))), () =>
+                var matches = _module.AddInstruction(SpirvOp.IEqual, _boolType, elementClass, UInt(BindlessHeap.ClassCode(numericClass)));
+                // Not in a walk of a tree: there the record held across the branches cost an AMD card 3 %.
+                var index = _request.Stage == ShaderStage.Compute && !_walksBvh
+                    ? SelectU(matches, record, UInt(BindlessHeap.CallRecordNullIndex)) : 0;
+                EmitConditional(matches, () =>
                 {
                     if (numericClass == ImageNumericClass.Float && IsHeapVolumeRead(instruction, out var heapVolume, out var volumeSlot))
                     {
-                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError);
+                        emitted = TryEmitHeapVolumeRead(instruction, image, heapVolume, volumeSlot, out branchError, index);
                         return;
                     }
 
                     emitted = TryResolveLayoutImage(instruction, image, out var resource, out var imageObject, out var dstSelect, out branchError,
-                            heapNumericClass: numericClass) &&
+                            heapNumericClass: numericClass, resolvedHeapIndex: index) &&
                         EmitImageOperation(instruction, image, resource, imageObject, dstSelect,
                             HeapReadMipLevel(instruction, image, resource), out branchError);
                 });
@@ -7027,16 +7023,17 @@ public static partial class Gen5SpirvTranslator
         }
 
         private bool TryEmitHeapVolumeRead(Gen5ShaderInstruction instruction, Gen5ImageControl image, HeapRecordUse heapImage,
-            int slot, out string error)
+            int slot, out string error, uint resolvedHeapIndex = 0)
         {
             // The element's descriptor index is zero while the record has no view of the slot's class.
-            var index = HeapImageIndex(heapImage, slot);
+            var index = resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, slot);
             MarkHeapRecord(slot, index);
             var isVolume = _module.AddInstruction(SpirvOp.INotEqual, _boolType, HeapDescriptorIndex(slot, index), UInt(0));
             var emitted = true;
             var branchError = string.Empty;
             EmitConditional(isVolume, () =>
-                emitted = TryResolveLayoutImage(instruction, image, out var volume, out var volumeObject, out var volumeSelect, out branchError) &&
+                emitted = TryResolveLayoutImage(instruction, image, out var volume, out var volumeObject, out var volumeSelect, out branchError,
+                    resolvedHeapIndex: resolvedHeapIndex) &&
                     EmitImageOperation(instruction, image, volume, volumeObject, volumeSelect,
                         HeapReadMipLevel(instruction, image, volume), out branchError));
             if (!emitted)
@@ -7047,7 +7044,7 @@ public static partial class Gen5SpirvTranslator
 
             EmitConditional(_module.AddInstruction(SpirvOp.LogicalNot, _boolType, isVolume), () =>
                 emitted = TryResolveLayoutImage(instruction, image, out var layers, out var layersObject, out var layersSelect, out branchError,
-                    heapVolumeLayers: true) &&
+                    heapVolumeLayers: true, resolvedHeapIndex: resolvedHeapIndex) &&
                     EmitImageOperation(instruction, image, layers, layersObject, layersSelect,
                         HeapReadMipLevel(instruction, image, layers), out branchError));
             error = branchError;
@@ -10613,12 +10610,16 @@ public static partial class Gen5SpirvTranslator
         private uint TableBufferByteAddress(int binding, uint dwordAddress) =>
             IAdd64(TableBufferBase(binding), ShiftLeftLogical64(Widen(dwordAddress), ULong(2)));
 
+        // The guest's caches do not follow the stores of other thread groups either: only a GLC load is sure to see them. The
+        // buffers a program stores to stay Coherent for all its loads, as one group may hand its data to the next there.
+        private bool ReadsCached(int binding) => _coherentBuffers && !_glcLoad && !_request.Resources.Info.Buffers[binding].Written;
+
         private uint BufferWordPointer(int binding, uint dwordAddress) =>
-            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress) :
+            _request.Bindings.UsesTableBlock ? TableWordPointer(TableBufferBase(binding), dwordAddress, binding) :
             _module.AddInstruction(
                 SpirvOp.AccessChain,
                 _storageUintPointer,
-                _globalBuffers,
+                ReadsCached(binding) ? _inputBuffers : _globalBuffers,
                 UInt((uint)binding),
                 UInt(0),
                 dwordAddress);

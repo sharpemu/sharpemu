@@ -20,6 +20,7 @@ internal static unsafe partial class VulkanVideoPresenter
             StopPresentWorker();
             ShutdownScheduler();
             _occlusionQueries?.Dispose();
+            _endOfPipeClock?.Dispose();
             _lodStatistics?.Dispose();
             _occlusionQueries = null;
             if (_debugUtils is not null && _debugMessenger.Handle != 0)
@@ -90,6 +91,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _deviceInfo.DxgiBudget?.Dispose();
                 _deviceInfo.Residency?.Dispose();
                 _deviceInfo.Slabs.Destroy();
+                _deviceInfo.FinishReleases();
                 DestroyGuestPipelineCaches();
                 if (_pipelineCache.Handle != 0)
                 {

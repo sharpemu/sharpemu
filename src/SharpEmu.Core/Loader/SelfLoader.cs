@@ -12,6 +12,7 @@ using SharpEmu.Core.Cpu;
 using SharpEmu.Core.Memory;
 using SharpEmu.Core.Patches;
 using SharpEmu.HLE;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.Libs.VideoOut.Upscaling;
 
 namespace SharpEmu.Core.Loader;
@@ -27,6 +28,7 @@ public sealed class SelfLoader : ISelfLoader
     private const byte Ps5AbiVersion = 2;
     private const ushort ElfTypePs5Executable = 0xFE10;
     private const ushort ElfTypePs5Module = 0xFE18;
+    private const string HideSplashScreenNid = "Vo5V8KAwCmk";
     private const ulong SelfSegmentFlag = 0x800;
     private const int PageSize = 0x1000;
     private const ulong ImportStubBaseAddress = 0x0000_7000_0000_0000UL;
@@ -350,6 +352,12 @@ public sealed class SelfLoader : ISelfLoader
             imageBase,
             effectiveImportStubs,
             runtimeSymbols);
+        if (clearVirtualMemory && isNextGen)
+        {
+            // The start-up picture stays until the title takes it away, usually when it draws its own first picture.
+            VideoOutExports.SplashHoldsGuestFrames = effectiveImportStubs.ContainsValue(HideSplashScreenNid);
+        }
+
         var finalizedImportStubs = effectiveImportStubs.Count == 0
             ? EmptyImportStubs
             : effectiveImportStubs;

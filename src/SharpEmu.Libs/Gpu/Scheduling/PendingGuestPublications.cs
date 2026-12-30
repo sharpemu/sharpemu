@@ -18,6 +18,18 @@ internal sealed class PendingGuestPublications
         internal bool Registered;
         internal volatile bool Completed;
         internal bool DeferredLabel;
+        // The value is a time: that of the read of the packet, until the GPU gets there.
+        internal bool Clock;
+        internal uint Query;
+        internal ulong Reached;
+        // A slice has it in its recording.
+        internal bool Stamped;
+        // A clock whose label has landed with the time of the read. Nothing waits for that of the GPU but a read by the GPU.
+        internal bool Time;
+        // The time before it at the address, which a program in front of this clock still reads.
+        internal Entry? Older;
+        // A read by the GPU goes on past a label, but not past a clock: the title works out its render size from them.
+        internal bool HeldFromGpu => !DeferredLabel || Clock;
         // A held-back command write: CPU reads wait for its publication; command-processor reads take Payload, as
         // they take a deferred label, and keep their order after it (ForwardHeldWrites).
         internal bool HeldWrite;
@@ -109,6 +121,8 @@ internal sealed class PendingGuestPublications
     private readonly int[] _pageFilter = new int[1 << PageFilterBits];
     private readonly int[] _regionFilter = new int[1 << PageFilterBits];
     private int _rangedEntries;
+    // The clocks among the entries, and the times beside them.
+    private int _pendingClocks;
     // The pending ranged entries of each page, oldest first.
     private readonly Dictionary<ulong, List<Entry>> _entriesByPage = new();
     private readonly Stack<List<Entry>> _sparePages = new();
@@ -144,7 +158,7 @@ internal sealed class PendingGuestPublications
     private bool MayOverlap(ulong address, ulong size)
     {
         if (_failure is not null) return true;
-        if (Volatile.Read(ref _rangedEntries) == 0) return false;
+        if (Volatile.Read(ref _rangedEntries) == 0 && Volatile.Read(ref _pendingClocks) == 0) return false;
         var first = address >> PageShift;
         var last = (address + size - 1) >> PageShift;
         if (last - first < 64)
@@ -188,14 +202,15 @@ internal sealed class PendingGuestPublications
         var lastRegion = (entry.Address + entry.Size - 1) >> RegionShift;
         for (var region = entry.Address >> RegionShift; region <= lastRegion; region++)
             Interlocked.Add(ref _regionFilter[FilterSlot(region)], delta);
-        Interlocked.Add(ref _rangedEntries, delta);
-        if (entry.DeferredLabel) return;
-        Interlocked.Add(ref _pendingDumps, delta);
+        if (!entry.Time) Interlocked.Add(ref _rangedEntries, delta);
+        if (!entry.HeldFromGpu) return;
+        Interlocked.Add(ref entry.Clock ? ref _pendingClocks : ref _pendingDumps, delta);
         Interlocked.Increment(ref _dumpVersion);
     }
 
     internal long DumpVersion => Interlocked.Read(ref _dumpVersion);
     internal bool HasPendingDumps => Volatile.Read(ref _pendingDumps) != 0;
+    private bool HoldsGpuReads => HasPendingDumps || Volatile.Read(ref _pendingClocks) != 0;
 
     private bool AnyOverlap(ulong address, ulong size, bool includeLabels, bool skipGpuSlots)
     {
@@ -216,13 +231,13 @@ internal sealed class PendingGuestPublications
         {
             foreach (var entry in entries)
                 if (address < entry.Address + entry.Size && entry.Address < address + size &&
-                    (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0)))) return true;
+                    (includeLabels ? !entry.Time : entry.HeldFromGpu && !(skipGpuSlots && entry.GpuSlot >= 0))) return true;
             return false;
         }
     }
 
     // Under the lock: the ranged entries that overlap the range, oldest first if ordered. The list is reused by the next call.
-    private List<Entry> FindOverlaps(ulong address, ulong size, bool ordered = true)
+    private List<Entry> FindOverlaps(ulong address, ulong size, bool ordered = true, bool times = false)
     {
         _found.Clear();
         var first = address >> PageShift;
@@ -232,7 +247,7 @@ internal sealed class PendingGuestPublications
         {
             var before = _found.Count;
             foreach (var entry in entries)
-                if (address < entry.Address + entry.Size && entry.Address < address + size &&
+                if (address < entry.Address + entry.Size && entry.Address < address + size && (times || !entry.Time) &&
                     page == Math.Max(entry.Address >> PageShift, first)) _found.Add(entry);
             if (_found.Count != before) pages++;
         }
@@ -307,7 +322,7 @@ internal sealed class PendingGuestPublications
     }
 
     internal bool IsClearOfDumps(ulong address, ulong size) =>
-        _failure is null && (!HasPendingDumps || !HasOverlap(address, size, includeLabels: false));
+        _failure is null && (!HoldsGpuReads || !HasOverlap(address, size, includeLabels: false));
 
     internal bool DumpsUnchangedSince(long version) => _failure is null && DumpVersion == version;
 
@@ -318,7 +333,7 @@ internal sealed class PendingGuestPublications
     internal bool HasOverlap(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
     {
         if (size == 0 || address > ulong.MaxValue - size) return false;
-        if (!includeLabels && !HasPendingDumps && _failure is null) return false;
+        if (!includeLabels && !HoldsGpuReads && _failure is null) return false;
         if (!MayOverlap(address, size)) return false;
         lock (_gate)
         {
@@ -375,10 +390,12 @@ internal sealed class PendingGuestPublications
                 else if (!(_ownRead.GetValueOrDefault(readerQueue)?.Ordinal > entry.Ordinal)) _ownRead[readerQueue] = entry;
                 var first = Math.Max(address, entry.Address);
                 var last = Math.Min(address + size, entry.Address + entry.Size);
+                // The render thread puts the time of the GPU in its place at any moment.
+                var value = Volatile.Read(ref entry.Value);
                 for (var byteAddress = first; byteAddress < last; byteAddress++)
                 {
                     var index = (int)(byteAddress - address);
-                    bytes[index] = (byte)(entry.Value >> (int)(8 * (byteAddress - entry.Address)));
+                    bytes[index] = (byte)(value >> (int)(8 * (byteAddress - entry.Address)));
                     coveredMask |= 1 << index;
                 }
             }
@@ -525,12 +542,18 @@ internal sealed class PendingGuestPublications
                 _held.Insert(place, entry);
             }
 
-            if (_queueEntries.ContainsKey(entry.Queue))
+            if (entry.Older is { } older)
+            {
+                ForgetTime(older);
+                entry.Older = null;
+            }
+
+            if (!entry.Time && _queueEntries.ContainsKey(entry.Queue))
                 _queueTicks[entry.Queue] = Math.Max(_queueTicks.GetValueOrDefault(entry.Queue), tick);
         }
     }
 
-    internal Entry? AddAfterPending(int queue, ulong address, ulong size, ulong value = 0, bool requireCompletion = false)
+    internal Entry? AddAfterPending(int queue, ulong address, ulong size, ulong value = 0, bool requireCompletion = false, bool clock = false)
     {
         if (address > ulong.MaxValue - size) throw new ArgumentOutOfRangeException(nameof(size));
         lock (_gate)
@@ -541,6 +564,7 @@ internal sealed class PendingGuestPublications
             {
                 DeferredLabel = size != 0,
                 Value = size == sizeof(uint) ? (uint)value : value,
+                Clock = clock,
             };
             Track(entry);
             return entry;
@@ -570,6 +594,98 @@ internal sealed class PendingGuestPublications
         }
     }
 
+    private const int MaximumTimes = 1024;
+    private const int MaximumTimeLabels = 4096;
+    private const int StoresWithoutRead = 8;
+    private readonly Dictionary<ulong, Entry> _times = [];
+    private readonly Entry?[] _latestTimes = new Entry?[MaximumTimes];
+    private int _nextTime;
+    // How often a clock has stored to each label since a program of the GPU read it. Titles take hundreds of times in a frame that no program looks at.
+    private readonly Dictionary<ulong, int> _timeStores = [];
+    private readonly bool[] _timePages = new bool[1 << PageFilterBits];
+
+    // A read of the GPU, or a copy: the labels in it take the time of the GPU from their next one on. A large buffer that only has them in it does not count.
+    // True if one of them waits for its time.
+    internal bool NoteTimeRead(ulong address, ulong size)
+    {
+        var isPending = false;
+        if (size == 0 || size > 1UL << PageShift || address > ulong.MaxValue - size ||
+            !(Volatile.Read(ref _timePages[FilterSlot(address >> PageShift)]) || Volatile.Read(ref _timePages[FilterSlot((address + size - 1) >> PageShift)]))) return false;
+        lock (_gate)
+        {
+            for (var label = address & ~7UL; label < address + size; label += sizeof(ulong))
+            {
+                if (!_timeStores.ContainsKey(label)) continue;
+                _timeStores[label] = 0;
+                isPending |= _times.ContainsKey(label);
+            }
+        }
+
+        return isPending;
+    }
+
+    // Null for a label that no program reads. A time takes the place of the last one at the address, and of the oldest when there are many.
+    internal Entry? AddTime(int queue, ulong address, ulong read)
+    {
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            var older = _times.GetValueOrDefault(address);
+            if (!_timeStores.TryGetValue(address, out var stores))
+            {
+                if (_timeStores.Count == MaximumTimeLabels)
+                {
+                    _timeStores.Clear();
+                    Array.Clear(_timePages);
+                    // A kernel must still see outstanding clocks when the history rolls over.
+                    foreach (var pending in _times.Keys)
+                    {
+                        _timeStores[pending] = StoresWithoutRead;
+                        Volatile.Write(ref _timePages[FilterSlot(pending >> PageShift)], true);
+                    }
+                }
+
+                _timeStores[address] = stores = StoresWithoutRead;
+                Volatile.Write(ref _timePages[FilterSlot(address >> PageShift)], true);
+            }
+
+            if (stores == StoresWithoutRead)
+            {
+                for (; older is not null; older = older.Older) ForgetTime(older);
+                return null;
+            }
+
+            _timeStores[address] = stores + 1;
+            if (_latestTimes[_nextTime] is { } oldest) ForgetTime(oldest);
+            var entry = new Entry(queue, address, sizeof(ulong)) { Clock = true, Time = true, Value = read, Ordinal = _nextOrdinal + 1, Older = older };
+            _latestTimes[_nextTime] = _times[address] = entry;
+            _nextTime = (_nextTime + 1) % MaximumTimes;
+            Index(entry, 1);
+            Volatile.Write(ref _nextOrdinal, entry.Ordinal);
+            return entry;
+        }
+    }
+
+    // Takes out the times over the range that the render thread has come to.
+    internal Entry[] TakeTimes(ulong address, ulong size)
+    {
+        if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
+        lock (_gate)
+        {
+            Entry[] times = [.. FindOverlaps(address, size, ordered: false, times: true).Where(static entry => entry is { Time: true, Registered: true })];
+            foreach (var entry in times) ForgetTime(entry);
+            return times;
+        }
+    }
+
+    private void ForgetTime(Entry entry)
+    {
+        if (entry.Completed) return;
+        entry.Completed = true;
+        if (ReferenceEquals(_times.GetValueOrDefault(entry.Address), entry)) _times.Remove(entry.Address);
+        Index(entry, -1);
+    }
+
     internal ulong OverlapTick(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
     {
         if (size == 0 || address > ulong.MaxValue - size) return 0;
@@ -578,9 +694,9 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             ulong tick = 0;
-            foreach (var entry in FindOverlaps(address, size, ordered: false))
+            foreach (var entry in FindOverlaps(address, size, ordered: false, times: !includeLabels))
             {
-                if (!entry.Publishing && (includeLabels || !(entry.DeferredLabel || (skipGpuSlots && entry.GpuSlot >= 0))))
+                if (!entry.Publishing && (includeLabels || (entry.HeldFromGpu && !(skipGpuSlots && entry.GpuSlot >= 0))))
                     tick = Math.Max(tick, entry.Tick);
             }
             return tick;
@@ -651,7 +767,9 @@ internal sealed class PendingGuestPublications
             Array.Clear(_pageFilter);
             Array.Clear(_regionFilter);
             Volatile.Write(ref _rangedEntries, 0);
+            Volatile.Write(ref _pendingClocks, 0);
             _entriesByPage.Clear();
+            _times.Clear();
             _held.Clear();
             Volatile.Write(ref _pendingDumps, 0);
             Interlocked.Increment(ref _dumpVersion);

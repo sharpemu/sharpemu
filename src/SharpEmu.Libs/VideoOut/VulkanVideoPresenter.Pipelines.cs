@@ -812,6 +812,10 @@ internal static unsafe partial class VulkanVideoPresenter
             return true;
         }
 
+        // A dispatch that reads a clock runs on the GPU, once the GPU has got to the clock.
+        public bool TryPeekKernelInput(ulong address, Span<byte> destination) =>
+            !NoteTimeRead(address, (ulong)destination.Length) && TryPeekResidentGuestBytes(address, destination);
+
         public bool TryPeekResidentGuestBytes(ulong address, Span<byte> destination)
         {
             if (HasPendingMemoryPublication(address, (ulong)destination.Length))

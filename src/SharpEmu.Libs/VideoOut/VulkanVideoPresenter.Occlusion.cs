@@ -38,6 +38,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal bool HasPendingDumps => _guestPublications.HasPendingDumps;
 
+        internal bool NoteTimeRead(ulong address, ulong size) => _guestPublications.NoteTimeRead(address, size);
+
         internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
             _guestPublications.HasOverlap(address, size, includeLabels);
 
@@ -56,6 +58,17 @@ internal static unsafe partial class VulkanVideoPresenter
             if (tick == 0 || _scheduler.PublishesMemory) return;
             _scheduler.Wait(tick);
             _scheduler.RunCompletedOperations();
+            if (!includeLabels) LandTimes(address, size);
+        }
+
+        private void CompletePublicationsFor(ulong address, ulong size, GuestBufferCache.PublicationAccess access)
+        {
+            // A program that writes a buffer can read it, too.
+            if (access != GuestBufferCache.PublicationAccess.Overwrite) NoteTimeRead(address, size);
+            var includeLabels = access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.Overwrite
+                or GuestBufferCache.PublicationAccess.HostRead;
+            CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
+            if (includeLabels) CompleteOverlappingPublications(address, size, includeLabels: false);
         }
 
         private void CompletePublicationsOnRenderThread(ulong address, ulong size, bool includeLabels, bool skipGpuSlots) =>

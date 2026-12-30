@@ -435,6 +435,7 @@ public sealed partial class GuestImageCacheTests
             Assert.Equal(new[] { info.MemoryTypeIndex, info.MemoryTypeIndex }, calls);
             Assert.Equal(before - 1, device.LiveAllocations);
             Assert.Empty(keys.Keys);
+            device.FinishReleases();
             calls.Clear();
             Assert.Equal(Result.ErrorOutOfDeviceMemory, device.AllocateMemory(info, out _));
             Assert.Single(calls);

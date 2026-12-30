@@ -157,12 +157,13 @@ public sealed partial class GuestImageCache
 
     // Publishes every scheduled linear GPU-written image to guest memory. An image that cannot be published now stays
     // scheduled for the next flush; only one that is gone or no longer GPU-owned leaves the list unpublished.
-    public void FlushScheduledReadbacks()
+    // False when none was scheduled.
+    public bool FlushScheduledReadbacks()
     {
         using var held = _lock.Hold();
         if (_scheduledReadbacks.Count == 0)
         {
-            return;
+            return false;
         }
 
         _retainedReadbacks.Clear();
@@ -176,6 +177,7 @@ public sealed partial class GuestImageCache
 
         _scheduledReadbacks.Clear();
         _scheduledReadbacks.UnionWith(_retainedReadbacks);
+        return true;
     }
 
     private readonly List<ResourceSlotIdentifier> _retainedReadbacks = new();

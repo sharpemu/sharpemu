@@ -220,6 +220,9 @@ internal interface IShaderPipelineHost
     // A resident read that refuses instead of waiting for pending command-thread work.
     bool TryPeekResidentGuestBytes(ulong address, Span<byte> destination) => false;
 
+    // For a kernel that is evaluated in place of a dispatch.
+    bool TryPeekKernelInput(ulong address, Span<byte> destination) => TryPeekResidentGuestBytes(address, destination);
+
     bool CpuWriteNeedsGpuData(ulong address, ulong size) => false;
 
     // Queues the words as a store at the current stream position when no earlier work may still touch the range.

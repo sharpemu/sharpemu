@@ -1,0 +1,59 @@
+// Copyright (C) 2026 SharpEmu Emulator Project
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+using SharpEmu.HLE.GpuMemory;
+
+namespace SharpEmu.Libs.Gpu.Buffers;
+
+// The whole pages that their last write filled with one word, in order and disjoint. Their bytes are known before the GPU has got to the write.
+internal sealed class FilledRanges
+{
+    private const int Capacity = 256;
+    private readonly List<(ulong Begin, ulong End, uint Value)> _ranges = [];
+
+    internal IReadOnlyList<(ulong Begin, ulong End, uint Value)> All => _ranges;
+
+    internal void Add(ulong address, ulong size, uint value)
+    {
+        Remove(address, size);
+        var begin = (address + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1);
+        var end = (address + size) & ~(TrackerLayout.PageBytes - 1);
+        if (begin >= end) return;
+        if (_ranges.Count >= Capacity) _ranges.Clear();
+        _ranges.Insert(FirstEndingAfter(begin), (begin, end, value));
+    }
+
+    internal void Remove(ulong address, ulong size)
+    {
+        for (var index = FirstEndingAfter(address); index < _ranges.Count && _ranges[index].Begin < address + size;)
+        {
+            var range = _ranges[index];
+            _ranges.RemoveAt(index);
+            if (range.Begin < address) _ranges.Insert(index++, range with { End = address });
+            if (range.End > address + size) _ranges.Insert(index++, range with { Begin = address + size });
+        }
+    }
+
+    // The word at the address, and where the range that it fills ends.
+    internal bool TryGet(ulong address, out ulong end, out uint value)
+    {
+        var index = FirstEndingAfter(address);
+        (var begin, end, value) = index < _ranges.Count ? _ranges[index] : (ulong.MaxValue, 0, 0);
+        return begin <= address;
+    }
+
+    internal void Clear() => _ranges.Clear();
+
+    private int FirstEndingAfter(ulong address)
+    {
+        var (low, high) = (0, _ranges.Count);
+        while (low < high)
+        {
+            var middle = (low + high) >> 1;
+            if (_ranges[middle].End <= address) low = middle + 1;
+            else high = middle;
+        }
+
+        return low;
+    }
+}

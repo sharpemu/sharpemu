@@ -301,10 +301,7 @@ internal sealed partial class RenderRecorder
             }
 
             _host.EndComputeImageSnapshot(imageSnapshot, bindings);
-            if (record.IndirectArgumentsAddress == 0 && computeProgram.KnownWrite is { } known)
-            {
-                _host.NoteKnownGpuContents(known.Address, known.Words);
-            }
+            NoteContents(record, computeProgram);
 
             if (DispatchReplayEnabled && record.IndirectArgumentsAddress == 0 && !record.GpuThreadCounts && threadDispatch is null && imageSnapshot == 0 &&
                 IsDispatchReplayable(program) && _host.CurrentItemSequence is var sequence and not 0)
@@ -414,10 +411,7 @@ internal sealed partial class RenderRecorder
         _host.Dispatch(groupsX, groupsY, groupsZ);
         _host.EndCheckedDispatch();
         chain.Commit(_host.TryDeferShaderAccessBarrier(), _host.DeferredBarrierPromotions);
-        if (computeProgram.KnownWrite is { } known)
-        {
-            _host.NoteKnownGpuContents(known.Address, known.Words);
-        }
+        NoteContents(record, computeProgram);
 
         _dispatchReplayStage = stage;
         _dispatchReplaySequence = sequence;
@@ -425,6 +419,21 @@ internal sealed partial class RenderRecorder
         _host.SealDispatchReplay();
         _dispatchReplays.Increment();
         return true;
+    }
+
+    // What the dispatch leaves in memory, where its decode knows it.
+    private void NoteContents(ResolvedDispatch record, ComputeProgram program)
+    {
+        if (record.IndirectArgumentsAddress != 0) return;
+        if (program.KnownWrite is { } known)
+        {
+            _host.NoteKnownGpuContents(known.Address, known.Words);
+            if (known.Dense && known.Words.IndexOfAnyExcept(known.Words[0]) < 0) _host.NoteGpuFill(known.Address, (ulong)known.ByteCount, known.Words[0]);
+        }
+
+        var (x, y, z) = PhysicalGroups(program.Input, record);
+        if ((record.ConstantFill ?? record.BoundedFill) is { } fill && !ShaderCompiler.LocalDataShareSpill.ExceedsDevice(x, y, z, _host.MaxComputeWorkGroupCount))
+            _host.NoteGpuFill(fill.Address, fill.Size, fill.Value);
     }
 
     // A compute fill or copy the host did not take runs as a dispatch that writes every dword of its range. The images inside the
@@ -445,7 +454,7 @@ internal sealed partial class RenderRecorder
     private bool TryConsume(ResolvedDispatch record, ShaderProgramInfo program)
     {
         if (record.MetadataClear is { } probes &&
-            TryClearMetadata(record, probes, program.Frontend is not null && program.StoresUniformValues))
+            TryClearMetadata(record, probes, program))
         {
             return true;
         }
@@ -545,8 +554,9 @@ internal sealed partial class RenderRecorder
         return (null, 0);
     }
 
-    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, bool readsOnlyGuardStores)
+    private bool TryClearMetadata(ResolvedDispatch record, MetadataBufferProbe[] probes, ShaderProgramInfo program)
     {
+        var readsOnlyGuardStores = program.Frontend is not null && program.StoresUniformValues;
         foreach (var probe in probes)
         {
             if (_host.IsMetadata(probe.Address) && (!probe.Written || (probe.Read && !readsOnlyGuardStores)))
@@ -560,11 +570,14 @@ internal sealed partial class RenderRecorder
             return false;
         }
 
-        // Every buffer it writes has to be a whole metadata surface: a store anywhere else is not a clear, and neither
-        // is a small buffer that only starts where a surface's metadata was registered.
+        // Every buffer it writes has to be metadata: a store anywhere else is not a clear. A clear stores one value, over a
+        // buffer of any size. Other values in a smaller or a larger buffer are the guest's own, where the metadata of an older
+        // surface lay.
         foreach (var probe in probes)
         {
-            if (probe.Written && !_host.CoversMetadata(probe.Address, probe.Size))
+            if (!probe.Written) continue;
+            var storesOneValue = program.StoresUniformValues || FillAt(record, probe.Address).Word is not null;
+            if (!(storesOneValue ? _host.IsMetadata(probe.Address) : _host.IsWholeMetadata(probe.Address, probe.Size)))
             {
                 return false;
             }

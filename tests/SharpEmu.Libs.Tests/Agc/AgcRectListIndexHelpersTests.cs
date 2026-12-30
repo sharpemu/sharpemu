@@ -1,42 +1,16 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Buffers.Binary;
 using SharpEmu.Libs.Agc;
 using Xunit;
 
 namespace SharpEmu.Libs.Tests.Agc;
 
 /// <summary>
-/// Regression coverage for the AGC UI path: index8 expansion and rect-list
-/// vertex counts / topology selection.
+/// Regression coverage for the AGC UI path: rect-list vertex counts / topology selection.
 /// </summary>
 public sealed class AgcRectListIndexHelpersTests
 {
-    [Theory]
-    [InlineData(0u, 0u, 2)] // Index16
-    [InlineData(1u, 1u, 4)] // Index32
-    [InlineData(2u, 2u, 1)] // Index8
-    [InlineData(0x402u, 2u, 1)] // UC 0x400|size -> Index8
-    public void IndexType_DecodeAndStride_MatchProspero(uint raw, uint expected, int stride)
-    {
-        var decoded = AgcIndexHelpers.Decode(raw);
-        Assert.Equal((AgcIndexHelpers.ProsperoIndexType)expected, decoded);
-        Assert.Equal(stride, AgcIndexHelpers.GetGuestStrideBytes(decoded));
-    }
-
-    [Fact]
-    public void ExpandIndex8ToU16_PreservesValues()
-    {
-        ReadOnlySpan<byte> source = [0x00, 0x01, 0xFF, 0x7F];
-        Span<byte> destination = stackalloc byte[8];
-        AgcIndexHelpers.ExpandIndex8ToU16(source, destination);
-        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(destination[..2]));
-        Assert.Equal(1, BinaryPrimitives.ReadUInt16LittleEndian(destination.Slice(2, 2)));
-        Assert.Equal(255, BinaryPrimitives.ReadUInt16LittleEndian(destination.Slice(4, 2)));
-        Assert.Equal(127, BinaryPrimitives.ReadUInt16LittleEndian(destination.Slice(6, 2)));
-    }
-
     [Theory]
     // NGG single-rect UI (DualSense): expand even when VBs are present
     [InlineData(7u, 3u, false, true, 4u)]

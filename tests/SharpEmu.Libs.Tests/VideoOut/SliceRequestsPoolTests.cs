@@ -44,6 +44,8 @@ public sealed class SliceRequestsPoolTests
                 Assert.Empty(plan.Runs);
                 Assert.Empty(plan.Owners);
             }
+            else if (value is FilledRanges fills)
+                Assert.Empty(fills.All);
             else if (value is byte[] slots)
                 Assert.All(slots, slot => Assert.Equal(0, slot));
             else if (value is IEnumerable items)
@@ -132,6 +134,8 @@ public sealed class SliceRequestsPoolTests
         var type = field.FieldType;
         if (field.GetValue(requests) is byte[] slots)
             Array.Fill(slots, byte.MaxValue);
+        else if (field.GetValue(requests) is FilledRanges fills)
+            fills.Add(0, 0x1000, 7);
         else if (type == typeof(RecordedBufferReadPlan))
         {
             var plan = new RecordedBufferReadPlan();

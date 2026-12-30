@@ -487,7 +487,6 @@ public sealed class PresenterSubmissionTests
             RenderPhaseProfile.Phase.CommandEndOfPipe,
             RenderPhaseProfile.Phase.CommandDrawTranslation,
             RenderPhaseProfile.Phase.CommandDispatchTranslation,
-            RenderPhaseProfile.Phase.GeometrySnapshotValidation,
             RenderPhaseProfile.Phase.CommandDrawStateCreation,
             RenderPhaseProfile.Phase.GpuCompletionWait,
             RenderPhaseProfile.Phase.SubmissionCapacity,
