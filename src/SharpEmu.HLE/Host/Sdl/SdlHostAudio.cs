@@ -27,7 +27,7 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
     private static readonly object InitGate = new();
     private static readonly object DeviceGate = new();
     private static bool _initialized;
-    private static SDL_AudioDeviceID? _playbackDevice;
+    private static string? _lastLoggedPlaybackDevice;
 
     /// <summary>
     /// Controller audio always runs through SDL so it is reachable independently of the selected
@@ -213,41 +213,40 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
     internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
     {
         EnsureInitialized();
-        var devices = new List<AudioDeviceInfo>();
-        foreach (var name in EnumeratePlaybackDevices().Names)
+        var devices = EnumeratePlaybackDevices();
+        var result = new List<AudioDeviceInfo>(devices.Count);
+        foreach (var device in devices)
         {
-            devices.Add(new AudioDeviceInfo(name, name));
+            result.Add(device.Info);
         }
 
-        return devices;
+        return result;
     }
 
-    private static (List<string> Names, List<SDL_AudioDeviceID> Ids) EnumeratePlaybackDevices()
+    private static List<(AudioDeviceInfo Info, SDL_AudioDeviceID Id)> EnumeratePlaybackDevices()
     {
-        var names = new List<string>();
-        var ids = new List<SDL_AudioDeviceID>();
-        using var devices = SDL_GetAudioPlaybackDevices();
-        for (var index = 0; devices is not null && index < devices.Count; index++)
+        var devices = new List<(AudioDeviceInfo Info, SDL_AudioDeviceID Id)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var playbackDevices = SDL_GetAudioPlaybackDevices();
+        for (var index = 0; playbackDevices is not null && index < playbackDevices.Count; index++)
         {
-            var name = SDL_GetAudioDeviceName(devices[index]);
-            if (string.IsNullOrWhiteSpace(name) ||
-                names.Contains(name, StringComparer.OrdinalIgnoreCase))
+            var name = SDL_GetAudioDeviceName(playbackDevices[index]);
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name))
             {
                 continue;
             }
 
-            names.Add(name);
-            ids.Add(devices[index]);
+            devices.Add((new AudioDeviceInfo(name, name), playbackDevices[index]));
         }
 
-        return (names, ids);
+        return devices;
     }
 
     private static SDL_AudioDeviceID PlaybackDevice()
     {
         lock (DeviceGate)
         {
-            return _playbackDevice ??= ResolvePlaybackDevice();
+            return ResolvePlaybackDevice();
         }
     }
 
@@ -256,20 +255,51 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
         var requested = HostAudioSettings.ReadDeviceName();
         if (requested is null)
         {
+            LogPlaybackDeviceSelection(null, "system default");
             return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
         }
 
-        var (names, ids) = EnumeratePlaybackDevices();
+        var devices = EnumeratePlaybackDevices();
+        var names = new List<string>(devices.Count);
+        foreach (var device in devices)
+        {
+            names.Add(device.Info.Value);
+        }
+
         var matched = HostAudioSettings.MatchDevice(names, requested);
         if (matched is not null)
         {
-            Console.Error.WriteLine($"[LOADER][INFO] Audio output device: \"{matched}\"");
-            return ids[names.IndexOf(matched)];
+            for (var index = 0; index < devices.Count; index++)
+            {
+                if (string.Equals(devices[index].Info.Value, matched, StringComparison.OrdinalIgnoreCase))
+                {
+                    LogPlaybackDeviceSelection(matched, $"\"{matched}\"");
+                    return devices[index].Id;
+                }
+            }
         }
 
-        Console.Error.WriteLine(
-            $"[LOADER][WARN] Audio output device \"{requested}\" was not found; using the system default.");
+        LogPlaybackDeviceSelection(requested, "system default", missing: requested);
         return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    }
+
+    private static void LogPlaybackDeviceSelection(string? key, string label, string? missing = null)
+    {
+        var logKey = missing is null ? key ?? "<default>" : $"missing:{key}";
+        if (string.Equals(_lastLoggedPlaybackDevice, logKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastLoggedPlaybackDevice = logKey;
+        if (missing is not null)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Audio output device \"{missing}\" was not found; using the system default.");
+            return;
+        }
+
+        Console.Error.WriteLine($"[LOADER][INFO] Audio output device: {label}");
     }
 
     internal static void EnsureInitialized()

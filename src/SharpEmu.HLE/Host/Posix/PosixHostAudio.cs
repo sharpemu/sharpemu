@@ -1,4 +1,4 @@
-﻿// Copyright (C) 2026 SharpEmu Emulator Project
+// Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
@@ -30,10 +30,10 @@ internal sealed class PosixHostAudio : IHostAudioOutput
         try
         {
             var devices = new List<AudioDeviceInfo>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var device in EnumeratePlaybackDevices())
             {
-                if (string.IsNullOrWhiteSpace(device.Value) ||
-                    devices.Any(existing => string.Equals(existing.Value, device.Value, StringComparison.OrdinalIgnoreCase)))
+                if (string.IsNullOrWhiteSpace(device.Value) || !seen.Add(device.Value))
                 {
                     continue;
                 }
