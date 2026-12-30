@@ -629,14 +629,22 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal("Cannot finish memory access from a GPU completion callback.");
         }
 
-        lock (_operationLock)
+        // The card is done with everything up to the last drain, and while nothing was recorded since, the completion actions queued
+        // after it have nothing left to wait for: they run here without another submission. Parked ones wait for slices, not for the card.
+        for (;;)
         {
-            // Reuse a completed drain only while its next command buffer and callback queues stay unused.
-            if (_lastMemoryDrainTick == CurrentTick && !_command.IsInvalid && !_command.HasPendingCommands &&
-                _pending.Count == 0 && _parked.Count == 0 && _priority.Count == 0 && !_priorityActive)
+            TickWork operation;
+            lock (_operationLock)
             {
-                return;
+                if (_lastMemoryDrainTick != CurrentTick || _command.IsInvalid || _command.HasPendingCommands ||
+                    _priority.Count != 0 || _priorityActive) break;
+                if (_pending.Count == 0) return;
+                if (_pending.Peek().MemoryPublication) break;
+                operation = _pending.Dequeue();
             }
+
+            HandleReaders.AwaitBefore(operation.ReaderStamp);
+            RunDeferredCallback(operation.Callback);
         }
 
         var tick = CurrentTick;
