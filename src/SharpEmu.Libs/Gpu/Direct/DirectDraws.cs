@@ -70,13 +70,15 @@ internal sealed unsafe class DirectStage(DirectTable table, ShaderStageResources
         ResourceMaterializer.HeapOf(_plan, index, new ReadOnlySpan<uint>(words + Table.HeapOffset + index * 4, 4));
 }
 
-internal sealed class DirectState(DirectKey key, bool indirect)
+internal sealed class DirectState(DirectKey key, bool indirect, int attempt = 0)
 {
     internal const int Unknown = 0;
     internal const int Ready = 1;
     internal const int Refused = 2;
     private const int FailedConversionCost = 4;
     private const int MaximumConversionCost = 4096;
+    private const int FirstRetry = 256;
+    private const int MaximumRetryShift = 8;
 
     internal readonly DirectKey Key = key;
     internal readonly bool Indirect = indirect;
@@ -90,11 +92,23 @@ internal sealed class DirectState(DirectKey key, bool indirect)
     internal ulong PixelProgram;
     private int _phase;
     private int _skipped;
+    private int _refusedDraws;
     private int _conversionCost;
     private bool _storesNothing;
 
     // Pixels without a sample start no pixel program, so only a store of an earlier stage is left of such a draw.
     internal bool LeavesNothing(uint quadCoverage) => quadCoverage == 0 && _storesNothing;
+
+    internal bool RetriesRefusal() => IsRetryDue(ref _refusedDraws, attempt);
+
+    internal static bool IsRetryDue(ref int refusedDraws, int attempt) => ++refusedDraws >= FirstRetry << Math.Min(attempt * 2, MaximumRetryShift);
+
+    internal DirectState Renewed()
+    {
+        var digest = new DirectDigest(Key);
+        digest.Add((ulong)attempt + 1, 0);
+        return new DirectState(digest.Key, Indirect, attempt + 1) { VertexProgram = VertexProgram, PixelProgram = PixelProgram };
+    }
 
     internal bool Skips() => Interlocked.Increment(ref _skipped) <= 32;
 
@@ -185,6 +199,22 @@ internal sealed class DirectVariant(DirectState state, DirectKey key)
     internal bool Unstrandable;
     internal int FailedCaptures;
     internal volatile bool Refused;
+    private int _attempt;
+    private int _refusedDraws;
+
+    internal bool RetriesRefusal() => DirectState.IsRetryDue(ref _refusedDraws, _attempt);
+
+    internal DirectVariant Renewed()
+    {
+        var renewed = (DirectVariant)MemberwiseClone();
+        renewed.Recipe = null;
+        renewed.Unstrandable = false;
+        renewed.FailedCaptures = 0;
+        renewed.Refused = false;
+        renewed._refusedDraws = 0;
+        renewed._attempt = _attempt + 1;
+        return renewed;
+    }
 }
 
 internal sealed class DirectCandidate(DirectState state, DirectKey variant, uint[]? words)
@@ -321,11 +351,13 @@ internal static unsafe class DirectDraws
     private const int MaximumVariants = 32768;
 
     private static readonly ConditionalWeakTable<ShaderResourcePlan, Lowered> _tables = new();
-    private static readonly ConcurrentDictionary<DirectKey, DirectVariant> _variants = new();
+    private static readonly AgingMap<DirectKey, DirectVariant> _variants = new(MaximumVariants, 8192, 30_000);
 
     private sealed record Lowered(DirectTable? Table, string Refusal);
 
-    internal static DirectVariant? Find(DirectKey key) => _variants.TryGetValue(key, out var variant) ? variant : null;
+    internal static DirectVariant? Find(DirectKey key) => _variants.TryGet(key, out var variant) ? variant : null;
+
+    internal static void Replace(DirectVariant variant) => _variants.Replace(variant.Key, variant);
 
     internal static void Forget() => _variants.Clear();
 
@@ -427,7 +459,7 @@ internal static unsafe class DirectDraws
             return;
         }
 
-        if (state.Phase != DirectState.Ready || candidate.Words is not { } words || _variants.ContainsKey(candidate.Variant)) return;
+        if (state.Phase != DirectState.Ready || candidate.Words is not { } words || _variants.TryGet(candidate.Variant, out _)) return;
         if (Refuses(record, state.Indirect) is { } reason)
         {
             state.Refuse(reason);
@@ -463,8 +495,7 @@ internal static unsafe class DirectDraws
         variant.Writes = record.WritesMemory || record.WriteStages != PipelineStageFlags.None || marks.Count != 0;
         variant.Groupable = !variant.Writes && RenderExecutor.SafeForRun(record.State.Programs.VertexInput.Stage.Program) &&
             (!record.State.PixelActive || RenderExecutor.SafeForRun(record.State.Programs.PixelInput.Stage.Program));
-        if (_variants.Count >= MaximumVariants) _variants.Clear();
-        _variants.TryAdd(candidate.Variant, variant);
+        _variants.Add(candidate.Variant, variant);
     }
 
     internal static string? Mismatch(DirectState state, uint* words, ResolvedDraw record)

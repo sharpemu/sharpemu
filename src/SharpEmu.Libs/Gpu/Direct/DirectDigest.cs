@@ -176,12 +176,12 @@ internal unsafe ref struct DirectDigest
         Put(ref at, shader.AlphaToMaskEnable);
     }
 
-    internal static DirectKey OfPrograms(ShaderProgramRegisters shader, long registrations)
+    internal static DirectKey OfPrograms(ShaderProgramRegisters shader, long version)
     {
         var bytes = stackalloc byte[512];
         var at = bytes;
         var vertex = shader.Vertex;
-        Put(ref at, registrations);
+        Put(ref at, version);
         Put(ref at, vertex.ExportAddress);
         Put(ref at, vertex.LocalAddress);
         Put(ref at, vertex.HullAddress);

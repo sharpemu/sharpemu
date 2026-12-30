@@ -1,8 +1,10 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using System.IO.Hashing;
 using SharpEmu.HLE;
+using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler;
 
@@ -127,6 +129,49 @@ public sealed class ShaderHeaderRegistry
             ReadRange(parts.ContinuationAddress, parts.ContinuationSizeBytes);
         return ranges.ToArray();
     }
+
+    private static readonly ConcurrentDictionary<ulong, long> _addressVersions = new();
+    private static readonly ConcurrentDictionary<ulong, byte> _continuationAddresses = new();
+    private static long _continuationVersion;
+
+    internal static ShaderDescriptorSnapshot? ReadHeader(ConcurrentDictionary<ulong, ShaderDescriptorSnapshot> headers, ulong codeAddress)
+    {
+        if (!_addressVersions.ContainsKey(codeAddress) && _addressVersions.TryAdd(codeAddress, 0)) Interlocked.MemoryBarrier();
+        return headers.TryGetValue(codeAddress, out var snapshot) ? snapshot : null;
+    }
+
+    internal static void NoteContinuation(ulong codeAddress)
+    {
+        if (!_continuationAddresses.ContainsKey(codeAddress) && _continuationAddresses.TryAdd(codeAddress, 0)) Interlocked.MemoryBarrier();
+    }
+
+    internal static void WriteHeader(ConcurrentDictionary<ulong, ShaderDescriptorSnapshot> headers, ulong codeAddress, ShaderDescriptorSnapshot snapshot)
+    {
+        headers[codeAddress] = snapshot;
+        Interlocked.MemoryBarrier();
+        var continuation = _continuationAddresses.ContainsKey(codeAddress);
+        if (!continuation && !_addressVersions.ContainsKey(codeAddress))
+        {
+            Direct.DirectDrawTally.NewShaders.Increment();
+            return;
+        }
+
+        if (continuation) Interlocked.Increment(ref _continuationVersion);
+        _addressVersions.AddOrUpdate(codeAddress, 1, static (_, version) => version + 1);
+
+        Direct.DirectDrawTally.ReplacedShaders.Increment();
+        NoteRegistration();
+    }
+
+    internal static long VersionOf(ShaderProgramRegisters shader)
+    {
+        var vertex = shader.Vertex;
+        return Gen5ShaderTranslator.FusedProgramRegistrations + Interlocked.Read(ref _continuationVersion) + VersionOf(vertex.ExportAddress) +
+            VersionOf(vertex.LocalAddress) + VersionOf(vertex.HullAddress) + VersionOf(vertex.GeometryAddress) + VersionOf(vertex.LegacyVertexAddress) +
+            VersionOf(shader.Pixel.Address);
+    }
+
+    internal static long VersionOf(ulong codeAddress) => codeAddress != 0 && _addressVersions.TryGetValue(codeAddress, out var version) ? version : 0;
 
     public static void NoteRegistration() => Interlocked.Increment(ref _registrations);
 

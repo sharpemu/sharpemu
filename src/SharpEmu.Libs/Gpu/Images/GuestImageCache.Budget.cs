@@ -10,7 +10,9 @@ public sealed partial class GuestImageCache
     private long _nextBudgetSample;
     private bool _hasBudget;
     private bool _nearBudget;
-    private bool _hasRoom;
+    private ulong _roomShortfall;
+    private ulong _sampledBudget;
+    private ulong _sampledUsage;
     private bool _keepsWithRoom = true;
     private ulong _lastCollectionCreation;
     private long _pendingBudgetBytes;
@@ -38,12 +40,13 @@ public sealed partial class GuestImageCache
             _nextBudgetSample = now + 500;
             var (budget, usage) = SelectBudget(_device.ReadLocalBudget(), _device.DxgiBudget?.Read() ?? default);
             _hasBudget = budget != 0;
-            _hasRoom = HasRoom(budget, usage);
+            (_sampledBudget, _sampledUsage) = (budget, usage);
             var target = BudgetReclaimTarget(budget, usage, ref _nearBudget);
             _device.ReleaseMemoryAtOnce = _nearBudget;
             var heap = _device.LocalBudgetHeap;
             // Without a shortage no more unused targets move out.
             _idleTargetShortfall = 0;
+            _idleTargetFrames = _nearBudget ? IdleTargetFrames : IdleTargetFramesWithoutShortage;
             if (target > 0)
             {
                 // Completions may already cover the shortage. Recheck the driver on the next sample.
@@ -53,6 +56,14 @@ public sealed partial class GuestImageCache
                 if (freed < target)
                     freed += RetireColdTextures(heap, target - freed, tick);
                 _idleTargetShortfall = target - Math.Min(target, freed);
+            }
+
+            _roomShortfall = UncoveredShortfall(RoomShortfall(budget, usage), (ulong)Volatile.Read(ref _pendingBudgetBytes));
+            if (_roomShortfall != 0 && !_nearBudget && _keepsWithRoom)
+            {
+                _roomShortfall -= Math.Min(_roomShortfall, ReleaseIdleMemory(heap, _roomShortfall, now - 100, 512));
+                _idleTargetShortfall = _roomShortfall;
+                _roomShortfall = 0;
             }
         }
 
@@ -79,6 +90,14 @@ public sealed partial class GuestImageCache
     // Well below the budget an image that is out of use costs nothing. The title that turns back to it would have it made and
     // uploaded again, with the same bytes.
     internal static bool HasRoom(ulong budget, ulong usage) => usage + 3 * Math.Min(512 * MiB, budget / 16) < budget;
+
+    internal static ulong RoomShortfall(ulong budget, ulong usage)
+    {
+        var occupied = usage + 3 * Math.Min(512 * MiB, budget / 16);
+        return budget != 0 && occupied > budget ? occupied - budget : 0;
+    }
+
+    internal static ulong UncoveredShortfall(ulong shortfall, ulong pending) => shortfall - Math.Min(shortfall, pending);
 
     internal static ulong BudgetReclaimTarget(ulong budget, ulong usage, ref bool near)
     {

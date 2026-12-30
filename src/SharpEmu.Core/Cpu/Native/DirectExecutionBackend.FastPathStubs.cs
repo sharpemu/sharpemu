@@ -27,6 +27,7 @@ public sealed unsafe partial class DirectExecutionBackend
 	internal const string WcschrStubNid = "Ezzq78ZgHPs";
 	internal const string ClockGettimeStubNid = "lLMT9vJAck0";
 	internal const string KernelClockGettimeStubNid = "QBi7HCK03hw";
+	internal const string ProcessTimeCounterStubNid = "fgxnMeTNUtY";
 	internal const string SchedYieldStubNid = "6XG4B33N09g";
 	internal const string PosixPthreadYieldStubNid = "B5GmVDKwpn0";
 	internal const string PthreadYieldStubNid = "T72hz6ffq08";
@@ -52,7 +53,7 @@ public sealed unsafe partial class DirectExecutionBackend
 
 	internal static bool IsQueryStubImport(string nid) =>
 		nid is GettimeofdayStubNid or GetpctypeStubNid or StrchrStubNid or WcschrStubNid or
-			ClockGettimeStubNid or KernelClockGettimeStubNid or SchedYieldStubNid or PosixPthreadYieldStubNid or
+			ClockGettimeStubNid or KernelClockGettimeStubNid or ProcessTimeCounterStubNid or SchedYieldStubNid or PosixPthreadYieldStubNid or
 			PthreadYieldStubNid or PosixPthreadOnceStubNid or PthreadOnceStubNid;
 
 	private static nint ResolveKernel32Export(string name) =>
@@ -82,6 +83,10 @@ public sealed unsafe partial class DirectExecutionBackend
 				? EmitGuestClockGettimeStub(PreciseSystemTimeAddress, PerformanceCounterAddress, GuestClockHold.NativeState,
 					KernelRuntimeCompatExports.MonotonicClockOrigin, Stopwatch.Frequency, fallbackTrampoline)
 				: null,
+		ProcessTimeCounterStubNid => KernelRuntimeCompatExports.HostTscIsRdtsc
+			? EmitGuestProcessTimeCounterStub(GuestClockHold.NativeState, KernelRuntimeCompatExports.GuestTscMultiplier,
+				KernelRuntimeCompatExports.ProcessTimeOrigin, fallbackTrampoline)
+			: null,
 		SchedYieldStubNid or PosixPthreadYieldStubNid or PthreadYieldStubNid =>
 			SwitchToThreadAddress != 0 && SleepAddress != 0 ? EmitGuestYieldStub(SwitchToThreadAddress, SleepAddress) : null,
 		PosixPthreadOnceStubNid or PthreadOnceStubNid => EmitGuestPthreadOnceStub(fallbackTrampoline),
@@ -174,6 +179,43 @@ public sealed unsafe partial class DirectExecutionBackend
 		a.mov(__qword_ptr[rsi], 0);
 		a.Label(ref done);
 		a.xor(eax, eax);
+		a.ret();
+
+		a.Label(ref slow);
+		EmitGuestStubFallback(a, fallbackTrampoline);
+		return AssembleGuestStub(a);
+	}
+
+	internal static List<byte> EmitGuestProcessTimeCounterStub(nint clockState, ulong tscMultiplier, ulong processOrigin,
+		nint fallbackTrampoline)
+	{
+		var a = new Assembler(64);
+		var slow = a.CreateLabel();
+		a.mov(r10, (ulong)clockState);
+		a.mov(r11, __qword_ptr[r10 + GuestClockHold.NativeSequenceOffset]);
+		a.test(r11b, 1);
+		a.jnz(slow);
+		a.cmp(__qword_ptr[r10 + GuestClockHold.NativePausedOffset], 0);
+		a.jne(slow);
+		a.lfence();
+		a.rdtsc();
+		a.lfence();
+		a.shl(rdx, 32);
+		a.or(rax, rdx);
+		if (tscMultiplier != 0)
+		{
+			a.mov(rcx, tscMultiplier);
+			a.mul(rcx);
+			a.shrd(rax, rdx, 32);
+		}
+
+		a.sub(rax, __qword_ptr[r10 + GuestClockHold.NativeHeldTscOffset]);
+		a.jb(slow);
+		a.cmp(r11, __qword_ptr[r10 + GuestClockHold.NativeSequenceOffset]);
+		a.jne(slow);
+		a.mov(rcx, processOrigin);
+		a.sub(rax, rcx);
+		a.jb(slow);
 		a.ret();
 
 		a.Label(ref slow);
