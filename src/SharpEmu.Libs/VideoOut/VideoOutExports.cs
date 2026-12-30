@@ -1935,7 +1935,42 @@ public static partial class VideoOutExports
             $"[LOADER][PERF] videoout submitted_fps={submitted / elapsedSeconds:F1} " +
             $"presented_fps={presentedCount / elapsedSeconds:F1} " +
             $"draws={draws} draw_ms={drawMs:F0} pipelines={pipelines} spirv={spirvCompiles} " +
-            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeRelaxedWaits()}");
+            $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeFlipDelays()}{TakeRelaxedWaits()}");
+    }
+
+    private static readonly List<long> _flipDelays = new();
+
+    private static void RecordFlipDelay(long submittedAt)
+    {
+        if (!_logFrameRate)
+        {
+            return;
+        }
+
+        lock (_flipDelays)
+        {
+            _flipDelays.Add(Stopwatch.GetTimestamp() - submittedAt);
+        }
+    }
+
+    private static string TakeFlipDelays()
+    {
+        long[] delays;
+        lock (_flipDelays)
+        {
+            delays = [.. _flipDelays];
+            _flipDelays.Clear();
+        }
+
+        if (delays.Length == 0)
+        {
+            return "";
+        }
+
+        Array.Sort(delays);
+        static double Milliseconds(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+        return FormattableString.Invariant(
+            $" flip_to_screen_ms=p50:{Milliseconds(delays[delays.Length / 2]):F1},max:{Milliseconds(delays[^1]):F1}");
     }
 
     private static readonly List<long> _presentIntervals = new();
