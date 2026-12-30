@@ -379,7 +379,7 @@ public static class GcnImageDescriptor
             var unmarked = words.ToArray();
             unmarked[5] &= ~(NativeStorageMarker | NativeStoreMarker);
             var store = (words[5] & NativeStoreMarker) != 0;
-            return IsColorTarget(unmarked, out _) || IsDepthTarget(unmarked) ||
+            return IsColorTarget(unmarked, out _, store, allowPreparation) || IsDepthTarget(unmarked) ||
                 (store && TryRegisterStorageView(unmarked, allowPreparation))
                 ? NormalizeCore(unmarked, stage, shaderHash, source, detiler, deferPreparation, allowPreparation) : new uint[8];
         }
@@ -569,17 +569,27 @@ public static class GcnImageDescriptor
         var layout = new ColorLayout(pitch, height, 14, hostTile, address, height, target, Storage: true);
         if (ColorTargetViews.TryAdd(view, layout))
         {
-            // Expose only formats with an equivalent CB encoding to full-surface copies.
-            var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(target.Layout, target.NumberType);
-            if (number <= 7 && encoding.IsValid && encoding.Format == format)
-                ColorTargets.TryAdd(address, layout);
+            if (number <= 7)
+                PublishStorageSource(address, layout, format);
             if (hostTile == GuestTileMode.Linear) HostLayoutTargets.Mark(address);
             InvalidateNormalizations(NormalizationInvalidation.Color);
         }
         return true;
     }
 
-    private static bool IsColorTarget(ReadOnlySpan<uint> words, out ColorLayout target)
+    private static bool PublishStorageSource(ulong address, in ColorLayout layout, GuestPixelFormat format)
+    {
+        // Buffer copies carry no T#. Use the layout of the latest writer, while
+        // keeping older exact views available to deferred texture reads.
+        var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(layout.Words.Layout, layout.Words.NumberType);
+        if (!encoding.IsValid || encoding.Format != format) return false;
+        if (ColorTargets.TryGetValue(address, out var previous) && previous.HostAddress != address) return false;
+        ColorTargets[address] = layout;
+        return true;
+    }
+
+    private static bool IsColorTarget(ReadOnlySpan<uint> words, out ColorLayout target,
+        bool store = false, bool allowPreparation = true)
     {
         var addressBase = ((ulong)words[0] | ((ulong)(words[1] & 63) << 32)) << 8;
         var tile = (words[3] >> 20) & 31;
@@ -605,7 +615,8 @@ public static class GcnImageDescriptor
                 target.HostHeight >= height && target.HostHeight - height < 64 &&
                 GuestPixelFormats.ResolveRenderTargetEncoding(target.Words.Layout, target.Words.NumberType).Format == format;
         }
-        var matchesLatest = ColorTargets.TryGetValue(addressBase, out target) &&
+        var hasLatest = ColorTargets.TryGetValue(addressBase, out target);
+        var matchesLatest = hasLatest &&
             !target.Storage && target.Words.FragmentsLog2 == 0 && tile == target.GcnTile && pitch == target.Pitch && height <= target.Height;
         if (matchesLatest && width == target.Words.Width + 1 && height == target.HostHeight)
             return true;
@@ -617,6 +628,15 @@ public static class GcnImageDescriptor
             var format = (GuestPixelFormat)UnifiedFormats[(((words[1] >> 20) & 63) << 4) | ((words[1] >> 26) & 15)];
             if (ColorTargetViews.TryGetValue(new ColorView(addressBase, pitch, tile, width, height, format), out var recorded))
             {
+                if (store && recorded.Storage && hasLatest && target.HostAddress == addressBase &&
+                    (!target.Storage || target.Pitch != pitch || target.HostHeight != height ||
+                     target.Words.Width + 1 != width || target.Words.Info != recorded.Words.Info))
+                {
+                    if (!allowPreparation)
+                        throw new SerialResolveRequiredException("gcn storage image writer");
+                    if (PublishStorageSource(addressBase, recorded, format))
+                        InvalidateNormalizations(NormalizationInvalidation.Color);
+                }
                 target = recorded;
                 return true;
             }

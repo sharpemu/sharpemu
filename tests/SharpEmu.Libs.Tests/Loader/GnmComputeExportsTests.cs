@@ -1389,7 +1389,6 @@ public sealed class GnmComputeExportsTests
             }
             uint[] words = [(uint)(source >> 8), 0x1CC00000, 1919 | (799 << 14), 0x94E00FAC, 1919 << 13,
                 GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
-            var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
             if (previousInfo != 0)
             {
                 var previous = new ColorTargetWords
@@ -1399,10 +1398,28 @@ public sealed class GnmComputeExportsTests
                     GuestLayoutKey = GcnImageDescriptor.ColorLayoutKey(1024, 14, false),
                 };
                 GcnImageDescriptor.ObserveColorTarget(second, previous, 1024, 448, 14);
+                var oldSource = previous with { BaseAddress = source };
+                GcnImageDescriptor.ObserveColorTarget(source, oldSource, 1024, 448, 14);
             }
+            var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
             Assert.False(GcnImageDescriptor.TryResolveColorCopy(source, first, size - 4, out _, out _));
             Assert.False(Copy(source, first, records / 64 - 1, out _, out _));
             Assert.True(Copy(source, first, records / 64, out var from, out var middle));
+            if (previousInfo != 0)
+            {
+                var attachment = new ColorTargetWords
+                {
+                    BaseAddress = source, Info = previousInfo, Attrib = 14,
+                    Attrib2 = 399 | (959 << 14), Attrib3 = (1u << 24) | ((uint)GuestTileMode.RenderTarget << 14),
+                };
+                GcnImageDescriptor.ObserveColorTarget(source, attachment, 1024, 448, 14);
+                words[5] = 0;
+                Assert.Equal(stored, GcnImageDescriptor.Normalize(words, ShaderStage.Pixel, 2, "test"));
+                Assert.False(Copy(source, first, records / 64, out _, out _));
+                words[5] = GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker;
+                Assert.Equal(stored, GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test"));
+                Assert.True(Copy(source, first, records / 64, out _, out _));
+            }
             if (previousInfo != 0)
             {
                 const ulong other = 0x1_1600_0000;
