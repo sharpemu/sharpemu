@@ -1359,9 +1359,10 @@ public sealed class GnmComputeExportsTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void PaddedCopiesOfComputeOutputPreserveTheVisibleSurfaceAcrossCopies(bool reusedDestination)
+    [InlineData(0u)]
+    [InlineData(0x60730u)]
+    [InlineData(10u << 2)]
+    public void PaddedCopiesOfComputeOutputPreserveTheVisibleSurfaceAcrossCopies(uint previousInfo)
     {
         GcnImageDescriptor.ResetLayouts();
         try
@@ -1389,11 +1390,11 @@ public sealed class GnmComputeExportsTests
             uint[] words = [(uint)(source >> 8), 0x1CC00000, 1919 | (799 << 14), 0x94E00FAC, 1919 << 13,
                 GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
             var stored = GcnImageDescriptor.Normalize(words, ShaderStage.Compute, 1, "test");
-            if (reusedDestination)
+            if (previousInfo != 0)
             {
                 var previous = new ColorTargetWords
                 {
-                    BaseAddress = second, Info = 0x60730, Attrib = 14,
+                    BaseAddress = second, Info = previousInfo, Attrib = 14,
                     Attrib2 = 399 | (959 << 14), Attrib3 = (1u << 24) | ((uint)GuestTileMode.RenderTarget << 14),
                     GuestLayoutKey = GcnImageDescriptor.ColorLayoutKey(1024, 14, false),
                 };
@@ -1402,7 +1403,7 @@ public sealed class GnmComputeExportsTests
             Assert.False(GcnImageDescriptor.TryResolveColorCopy(source, first, size - 4, out _, out _));
             Assert.False(Copy(source, first, records / 64 - 1, out _, out _));
             Assert.True(Copy(source, first, records / 64, out var from, out var middle));
-            if (reusedDestination)
+            if (previousInfo != 0)
             {
                 const ulong other = 0x1_1600_0000;
                 var larger = new ColorTargetWords
@@ -1411,6 +1412,9 @@ public sealed class GnmComputeExportsTests
                     Attrib2 = 1079 | (1919 << 14), Attrib3 = (1u << 24) | ((uint)GuestTileMode.RenderTarget << 14),
                 };
                 GcnImageDescriptor.ObserveColorTarget(other, larger, 1920, 1088, 14);
+                Assert.False(Copy(first, other, records / 64, out _, out _));
+                var widerTexels = larger with { Attrib2 = 799 | (1919 << 14), Info = (14u << 2) | (7u << 8) };
+                GcnImageDescriptor.ObserveColorTarget(other, widerTexels, 1920, 832, 14);
                 Assert.False(Copy(first, other, records / 64, out _, out _));
                 var alias = larger with { Attrib2 = 399 | (959 << 14), BaseAddress = other + 0x1000000 };
                 GcnImageDescriptor.ObserveColorTarget(other, alias, 1024, 448, 14);

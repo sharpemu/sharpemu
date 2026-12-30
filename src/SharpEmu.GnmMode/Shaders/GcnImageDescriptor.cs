@@ -197,10 +197,13 @@ public static class GcnImageDescriptor
                 // A full surface copy can repurpose the base of a smaller attachment.
                 // Do not redirect an alias or replace a surface that is only partly covered.
                 if (known.HostAddress != destination || known.Words.Dimension != 1 || known.Words.MaxMip != 0 ||
-                    known.Words.SliceStart != 0 || known.Words.SliceMax != 0 ||
-                    known.Words.Layout != sourceLayout.Words.Layout || known.Words.NumberType != sourceLayout.Words.NumberType ||
-                    (ulong)known.Pitch * known.Height * resolved.Request.Description.BytesPerBlock > size)
+                    known.Words.SliceStart != 0 || known.Words.SliceMax != 0 || known.Words.DccEnabled)
                     return false;
+                // Coverage is measured in bytes of the old allocation. A complete
+                // overwrite does not read or convert the destination's old format.
+                var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(known.Words.Layout, known.Words.NumberType);
+                var bytes = encoding.IsValid ? GuestPixelFormats.RenderTargetBytesPerElement(encoding.Format) : 0;
+                if (bytes == 0 || (ulong)known.Pitch * known.Height * bytes > size) return false;
                 replace = true;
             }
         }
