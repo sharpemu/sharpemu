@@ -274,7 +274,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         Func<Format, bool> floatOnly = format => format == Format.R32Sfloat;
         method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 1 | 4 | 16, 3 | 4 | 16, 0, 0, 0 }, classes);
-        SetRequest(images.GetValue(0),
+        SetRequest(images.GetValue(0)!,
             new ImageRequest { View = default(ImageViewDescription) with { Format = Format.R32Sfloat } });
         method.Invoke(null, [info, images, classes, floatOnly]);
         Assert.Equal(new byte[] { 2 | 16, 2 | 16, 0, 0, 0 }, classes);

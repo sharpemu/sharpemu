@@ -480,12 +480,12 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         var begun = Interlocked.Read(ref GuestBufferCache.ReadbacksStarted);
         bool first = false, second = false;
         // The queue takes the first fault, then the store, and lands the copy of the first fault only behind the second one.
-        var front = Task.Run(() => heap.Harness.Worker.Run(() => begin.Wait()));
+        var front = TestThread.Run(() => heap.Harness.Worker.Run(() => begin.Wait()));
         Thread.Sleep(100);
         var reader = new Thread(() => first = cache.DownloadToCpu(heap.Address + 0x5000, 4));
         reader.Start();
         Thread.Sleep(100);
-        var behind = Task.Run(() => heap.Harness.Worker.Run(() =>
+        var behind = TestThread.Run(() => heap.Harness.Worker.Run(() =>
         {
             var signal = new Silk.NET.Vulkan.SemaphoreSignalInfo { SType = Silk.NET.Vulkan.StructureType.SemaphoreSignalInfo, Semaphore = new(gate), Value = 1 };
             Assert.Equal(Silk.NET.Vulkan.Result.Success, vulkan.Vk.SignalSemaphore(vulkan.Device, &signal));
@@ -503,7 +503,8 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         other.Start();
         Thread.Sleep(100);
         land.Set();
-        Task.WaitAll(front, behind);
+        front.Join();
+        behind.Join();
         reader.Join();
         other.Join();
         vulkan.DestroySemaphore(gate);

@@ -266,7 +266,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         GuestGpuMemoryHook.Attach(harness.Gpu);
         try
         {
-            Task store = null!;
+            TestThread<bool> store = null!;
             presenter.Run(() =>
             {
                 var render = presenter.RenderHost;
@@ -279,12 +279,12 @@ public sealed unsafe partial class RenderHostDeviceTests
                     var bindings = render.PrepareBindings(stage);
                     render.BindResources(bindings);
                     harness.Scheduler.Finish();
-                    store = Task.Run(() =>
+                    store = TestThread.Run(() =>
                     {
                         harness.Store.MarkCpuWrite(address + 0x800, sizeof(uint));
                         harness.Write(address + 0x800, BitConverter.GetBytes(9));
                     });
-                    store.Wait(200);
+                    store.Join(TimeSpan.FromMilliseconds(200));
                     render.CommitBindings(PipelineBindPoint.Compute, in pipeline, [bindings]);
                     render.BeginCheckedDispatch();
                     render.BindPipeline(PipelineBindPoint.Compute, in pipeline);
@@ -293,7 +293,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     render.ShaderWriteBarrier(PipelineStageFlags.ComputeShaderBit);
                 }
             });
-            Assert.True(store.Wait(TimeSpan.FromSeconds(30)));
+            Assert.True(store.Join(TimeSpan.FromSeconds(30)));
             Assert.True(harness.Cache.DownloadToCpu(address, sizeof(uint)));
             Assert.Equal((1, 9), (BitConverter.ToInt32(harness.ReadBacking(address, 4)), BitConverter.ToInt32(harness.ReadBacking(address + 0x800, 4))));
         }

@@ -52,14 +52,14 @@ public sealed class NewProgramsTests : IDisposable
             Assert.True(guest.Programs.GetOrCompile(guest.Source(code, ShaderStage.Compute, []), PipelineTestGuest.ComputeOptions(), ref cursor, out _).IsValid);
         }
 
-        var other = Task.Run(() =>
+        var other = TestThread.Run(() =>
         {
             Assert.True(started.Wait(Patience));
             Compile(PixelCode);
             release.Set();
         });
         Compile(VertexCode);
-        other.GetAwaiter().GetResult();
+        other.Join();
         Assert.True(released, "The second program waited for the first one's translation.");
         Assert.Equal(2, guest.Programs.ProgramCount);
     }

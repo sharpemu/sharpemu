@@ -783,7 +783,7 @@ public sealed partial class GuestImageCacheTests
             image.Transition(AccessFlags.TransferWriteBit, null, command);
             var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
             var clear = new ClearColorValue { Uint32_0 = value, Uint32_1 = value, Uint32_2 = value, Uint32_3 = value };
-            _vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
+            _vulkan!.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
             harness.Images.MarkGpuWritten(imageIdentifier);
         });
 
