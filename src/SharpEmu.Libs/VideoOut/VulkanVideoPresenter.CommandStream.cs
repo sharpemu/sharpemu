@@ -1779,7 +1779,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _commandThread!.Run(() => PrepareCpuFlip(handle, index, requestId));
                 return;
             }
-            Volatile.Write(ref _cpuFlipTick, CaptureFlip(handle, index, requestId, flipMode: 0, flipArg: 0));
+            Volatile.Write(ref _cpuFlipTick, CaptureFlip(handle, index, requestId, flipMode: 0, flipArg: 0, presentWhenRendered: false));
         }
 
         private ulong _cpuFlipTick;
@@ -1932,7 +1932,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal Action? FlipCaptureStartedForTest = null;
 
         // Copies the display surface through the store; presentation shows the copy once its tick retires.
-        internal ulong CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg)
+        internal ulong CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg, bool presentWhenRendered = true)
         {
             var publication = _capturePublication ?? _guestPublications.LastRecorded(0);
             FlipCaptureStartedForTest?.Invoke();
@@ -2046,9 +2046,9 @@ internal static unsafe partial class VulkanVideoPresenter
                         GuestImageAddress: displayBuffer.Address,
                         GuestImageVersion: version,
                         IsHdr: VideoOutExports.IsHdrPixelFormat(displayBuffer.PixelFormat),
-                        RequiredTick: captureTick,
+                        RequiredTick: presentWhenRendered ? captureTick : 0,
                         FlipRequestId: requestId,
-                        Publication: publication);
+                        Publication: presentWhenRendered ? publication : null);
                     _latestPresentation = presentation;
                     _pendingGuestImagePresentations.Enqueue(presentation);
                     _uncapturedGpuFlips?.Remove(requestId);
