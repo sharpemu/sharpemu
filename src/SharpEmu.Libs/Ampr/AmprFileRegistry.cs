@@ -112,6 +112,7 @@ internal static class AmprFileRegistry
                 SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.AprIdProbes);
             _aprResolvedPathsById[fileId] = hostPath;
             _aprIdsByHostPath.Add(hostKey, fileId);
+            HostFileOpenAhead.Shared?.Add(hostKey);
             return fileId;
         }
     }
