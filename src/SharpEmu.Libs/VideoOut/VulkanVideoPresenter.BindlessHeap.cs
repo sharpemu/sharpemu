@@ -560,6 +560,14 @@ internal static unsafe partial class VulkanVideoPresenter
             public int Rewritten = RewrittenScans;
             // The table could not be read as a whole since, so the elements can hold newer words than these.
             public bool Partial;
+            // The words of a record that could not be read stand as zeros.
+            public bool Unread;
+
+            // The words of a record as the scan has read them, none where a pointer leads nowhere.
+            public ReadOnlySpan<uint> RecordWords(uint record) =>
+                record >= View.Records || (Heap.PointeeOffset is not null && Pointees[record] is 0 or UnreadableHeapPointer)
+                    ? default
+                    : MemoryMarshal.Cast<byte, uint>(Words.AsSpan((int)(record * Heap.DescriptorBytes), (int)Heap.DescriptorBytes));
         }
 
         // Scanning a smaller table costs less than keeping its pages clean.
@@ -988,7 +996,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     // anything, and is read again when a draw comes back to it. A run that moved to this heap is compared
                     // now: the records that are the same textures at the new address keep their elements.
                     // A sampler view has no frame scan: its held records are compared at each new epoch instead.
-                    // The scan reads first. What the guest writes until the elements are compared differs from its words at the next scan.
+                    // The scan reads first, and the elements are compared with what it read. What the guest writes meanwhile differs from that at the next scan.
                     var unknown = !heap.Sampler && ScanWrittenRecords(region, frame);
                     if (entries is not null || _heapRegionEntries.TryGetValue(region, out entries))
                     {
@@ -1076,6 +1084,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var next = scan.Scratch.AsSpan();
+            scan.Unread = false;
             if (heap.PointeeOffset is not null)
             {
                 // Only reuse pointers during this frame, with the same view, when ordered writes missed the watched V#.
@@ -1125,6 +1134,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (ReadHeapDescriptorAt(HeapMemory, address, heap.DescriptorBytes, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
+                        scan.Unread |= address is not (0 or UnreadableHeapPointer);
                     }
                 }
             }
@@ -1157,6 +1167,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     else if (ReadHeapDescriptor(HeapMemory, region, (uint)record, MemoryMarshal.Cast<byte, uint>(words)) == 0)
                     {
                         words.Clear();
+                        scan.Unread = true;
                     }
                 }
             }
@@ -1822,11 +1833,6 @@ internal static unsafe partial class VulkanVideoPresenter
         // True when the entry's words changed and it was resolved again.
         private bool RevalidateHeapEntry(HeapEntry entry, scoped ReadOnlySpan<uint> words)
         {
-            if (entry.Image is { } image)
-            {
-                _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
-            }
-
             // An R128 T# is its four words; the rest of the T# is zero.
             Span<uint> extended = stackalloc uint[8];
             if (words.Length == 4 && entry.Region is { Heap: { Sampler: false, R128: true } })
@@ -1842,9 +1848,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else if (entry.Resolved || entry.NumericClass == ImageNumericClass.Unsupported)
             {
+                // KeepHeapImages keeps the image in use.
                 return false;
             }
 
+            if (entry.Image is { } image) _imageCache.TouchHeapImage(entry.ImageIdentifier, image);
             ResolveHeapEntryOnce(entry);
             return true;
         }
@@ -1862,7 +1870,8 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool Visit(int position, ReadOnlySpan<uint> words) => owner.RevalidateHeapEntry(order[position], words);
         }
 
-        // The entries of one view, in record order, compared with words read in runs (HeapRecordRunEnd).
+        // The entries of one view, in record order, compared with the words its scan has just read or, without them, with words read in runs
+        // (HeapRecordRunEnd).
         private void RevalidateHeapRegion(BindlessHeapViewTable.Region region, HeapRegionEntries entries)
         {
             (entries.ValidatedTick, entries.ValidatedEpoch) = (_scheduler.CurrentTick, _heapMemoryEpoch);
@@ -1874,11 +1883,24 @@ internal static unsafe partial class VulkanVideoPresenter
             var batch = BeginHeapBatch();
             try
             {
+                var next = 0;
+                if (!region.Heap.Sampler && _heapRecordScans!.TryGetValue(region, out var scan) && scan is { Partial: false, Unread: false } &&
+                    scan.Heap == region.Heap && scan.View == region.View)
+                {
+                    var attempt = scan.LastAttempt;
+                    while (next < order.Length)
+                    {
+                        var position = next++;
+                        // A resolve can prepare the heap for other work, which can scan the run again, also as another table.
+                        if (RevalidateHeapEntry(order[position], scan.RecordWords(records[position])) && scan.LastAttempt != attempt) break;
+                    }
+                }
+
                 // The records of a pointer view hold where each descriptor is, so each is read on its own.
                 if (HeapBulkReadsActive && region.Heap.PointeeOffset is null)
                 {
                     var visitor = new HeapRunVisitor(this, order, region);
-                    VisitHeapRuns(ref visitor, records, 0, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
+                    VisitHeapRuns(ref visitor, records, next, order.Length, region.Heap.Sampler, (_heapRunBytes ??= new byte[HeapRunMaxBytes]).AsSpan(), scratch);
                     return;
                 }
 
@@ -1886,7 +1908,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // one of them resolved.
                 var count = 0;
                 var read = uint.MaxValue;
-                foreach (var entry in order)
+                foreach (var entry in order.AsSpan(next))
                 {
                     if (entry.Index != read)
                     {

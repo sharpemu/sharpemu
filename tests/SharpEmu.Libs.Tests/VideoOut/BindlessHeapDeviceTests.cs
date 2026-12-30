@@ -1967,6 +1967,102 @@ public sealed unsafe class BindlessHeapDeviceTests
         });
     }
 
+    // A table the guest builds at another place each frame, with some of its records changed, more or fewer of them and some that name no texture: each
+    // element holds the texture its record names, and the textures stay in use. The guest's memory is read once for it, by the scan.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AMovedTableIsReadOnceAndItsElementsFollowItsRecords(bool pointers)
+    {
+        using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(device)) return;
+        using var presenter = new PresenterUnderTest(device);
+        var harness = presenter.Harness;
+        const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
+        const int capacity = 48;
+        var random = new System.Random(48);
+        var tables = harness.MapBacked(0x10000, access);
+        var pointees = harness.MapBacked(0x10000, access);
+        ulong[] textures = [.. Enumerable.Range(0, 7).Select(_ => harness.MapBacked(0x10000, access))];
+        byte[] Words(int texture) => texture < 0 ? new byte[32] :
+            MemoryMarshal.AsBytes(RegisterWords.Texture(textures[texture], GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
+        for (var texture = 0; texture < textures.Length; texture++) harness.Write(pointees + (ulong)texture * 32, Words(texture));
+        // Two neighbours of a table never name one texture, so that the scan reads each pointee.
+        var named = Enumerable.Range(0, capacity).Select(record => record % textures.Length).ToArray();
+        var memory = new ReadCountingMemory(harness.Memory);
+        presenter.SetField("_guestMemory", memory);
+        presenter.Run(() =>
+        {
+            if (!CreateHeap(presenter)) return;
+            try
+            {
+                var write = PresenterUnderTest.PresenterType.GetMethod("WriteHeapViews", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapViewWriter>(presenter.Instance);
+                var feedback = PresenterUnderTest.PresenterType.GetMethod("ResolveMarkedRecords", PresenterUnderTest.InstanceMembers)!
+                    .CreateDelegate<HeapFeedbackReader>(presenter.Instance);
+                var recency = (RecencyQueue<ResourceSlotIdentifier>)typeof(GuestImageCache).GetField("_recencyQueue", PresenterUnderTest.InstanceMembers)!
+                    .GetValue(harness.Images)!;
+                var slot = VulkanVideoPresenter.WrittenRecordSlot(RegisterWords.Texture(textures[0], GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4));
+                Span<uint> view = stackalloc uint[2];
+                for (var frame = 0; frame < 40; frame++)
+                {
+                    // Some frames do not read the table.
+                    for (var passed = random.Next(6) == 0 ? 12 : 1; passed > 0; passed--) harness.Images.RunGarbageCollector();
+                    var records = frame < 2 ? capacity : random.Next(capacity - 9, capacity + 1);
+                    if (frame > 1)
+                    {
+                        for (var change = random.Next(5); change > 0; change--)
+                        {
+                            var at = random.Next(1, capacity - 1);
+                            var texture = random.Next(-1, textures.Length);
+                            if (texture < 0 ? named[at - 1] >= 0 && named[at + 1] >= 0 : texture != named[at - 1] && texture != named[at + 1]) named[at] = texture;
+                        }
+                    }
+
+                    // The second frame reads the table of the first one again, with the marks of its shader.
+                    var table = tables + (ulong)(frame < 2 ? 0 : frame % 5) * 0x1000;
+                    for (var record = 0; record < records; record++)
+                    {
+                        if (pointers) harness.Write(table + (ulong)record * 8, BitConverter.GetBytes(named[record] < 0 ? 0 : pointees + (ulong)named[record] * 32));
+                        else harness.Write(table + (ulong)record * 32, Words(named[record]));
+                    }
+
+                    var heap = new BindlessHeapDescriptor(false, table, (uint)records, pointers ? 8u : 32, PointeeOffset: pointers ? 0 : null);
+                    harness.Scheduler.Finish();
+                    presenter.InvokeMethod("NoteHeapMemoryChanged");
+                    var before = memory.Reads;
+                    write([heap], view);
+                    var first = view[0] & HeapView.ElementMask;
+                    if (frame == 0)
+                    {
+                        var marks = new uint[BindlessHeap.MarkWords];
+                        for (var index = first; index < first + capacity; index++)
+                            marks[slot * (int)BindlessHeap.FeedbackWordsPerArray + (index >> 5)] |= 1u << (int)(index & 31);
+                        feedback(marks);
+                    }
+                    else if (frame > 1)
+                    {
+                        Assert.Equal(1 + (pointers ? named[..records].Count(static texture => texture >= 0) : 0), memory.Reads - before);
+                    }
+
+                    var entries = presenter.GetField<System.Collections.IDictionary>("_heapEntries");
+                    for (var record = 0; record < records; record++)
+                    {
+                        var entry = entries[(slot, first + (uint)record)]!;
+                        var image = (CachedImage?)entry.GetType().GetField("Image")!.GetValue(entry);
+                        Assert.Equal(named[record] < 0 ? null : textures[named[record]], image?.Description.Data.Address);
+                        if (image is not null) Assert.InRange(harness.Images.CollectionTick - recency.GetLastUseTick(image.RecencyEntryIndex), 0UL, 8UL);
+                    }
+                }
+            }
+            finally
+            {
+                harness.Scheduler.Finish();
+                presenter.InvokeMethod("DestroyBindlessHeap");
+            }
+        });
+    }
+
     private delegate void HeapFeedbackReader(ReadOnlySpan<uint> marks);
     private delegate void HeapViewWriter(ReadOnlySpan<BindlessHeapDescriptor> heaps, Span<uint> words);
 
