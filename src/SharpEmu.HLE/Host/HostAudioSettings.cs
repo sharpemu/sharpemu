@@ -136,15 +136,16 @@ internal static class HostAudioSettings
     /// <summary>
     /// Applies the launcher's controller speaker and haptic volumes to a four-channel controller stream.
     /// The front pair is the speaker (or a headset on the controller) and the back pair drives the actuators.
+    /// Master volume/mute is folded in so the stream is scaled in one pass.
     /// </summary>
     public static IHostAudioStream WrapController(IHostAudioStream stream)
     {
-        var gained = Wrap(stream, HostPcmFormat.Float32);
-        var speaker = ReadControllerSpeakerGain();
-        var haptic = ReadControllerHapticGain();
+        var master = ReadGain();
+        var speaker = Math.Clamp(master * ReadControllerSpeakerGain(), 0f, 1f);
+        var haptic = Math.Clamp(master * ReadControllerHapticGain(), 0f, 1f);
         return speaker >= 1f && haptic >= 1f
-            ? gained
-            : new ControllerAudioGainStream(gained, speaker, haptic);
+            ? stream
+            : new ControllerAudioGainStream(stream, speaker, haptic);
     }
 }
 
