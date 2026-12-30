@@ -3908,7 +3908,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return EagerStart.Nothing;
         }
 
-        if (OverlapsEagerReadback(hot.Address, hot.Size) || OverlapsHandedLanding(hot.Address, hot.Size))
+        if (OverlapsEagerReadback(hot.Address, hot.Size))
         {
             return EagerStart.Deferred;
         }
@@ -4294,13 +4294,15 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 foreach (var span in owned[index])
                 {
                     var part = bytes.Slice((int)(span.Address - copies[index].Address), (int)span.Size);
-                    if (landing is not null) _storeDiff.NoteDownloaded(span.Address, part);
+                    if (landing is not null) _storeDiff.NoteDownloaded(span.Address, part, landing.Prepared[index]);
                     else if (!TryWriteBacking(span.Address, part))
                     {
                         throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{span.Address:X16} size=0x{span.Size:X16}");
                     }
                 }
             });
+            // Not under a copy that was withdrawn half-way: its thread can still add to the list.
+            if (landing is { Copied: true }) foreach (var pages in landing.Prepared) _storeDiff.ReturnPrepared(pages);
             var landed = owned.SelectMany(static spans => spans).ToList();
             using (WriteGpuModified())
             {

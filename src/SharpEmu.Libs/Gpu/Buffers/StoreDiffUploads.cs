@@ -25,7 +25,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // What guest memory and the buffer last held alike on a page: its last upload, download or write of the queue.
     internal sealed class Shadow
     {
-        public readonly byte[] Bytes = new byte[PageBytes];
+        public byte[] Bytes = new byte[PageBytes];
         // Set where the buffer got the byte from the CPU or the queue since the page was read back for a merge.
         public byte[]? Sent;
         // Set where a write of the emulator replaced the byte since the last upload.
@@ -44,6 +44,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private readonly HashSet<ulong> _takenBare = [];
     private readonly Stack<Shadow> _spare = new();
     private const int MaxSpare = 4096;
+    private readonly Stack<byte[]> _sparePages = new();
     private long _exhausted;
 
     internal bool ExpectsStores(ulong address) => address < TrackerLayout.SpaceBytes &&
@@ -629,12 +630,14 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Guest memory just received bytes that the buffer holds, too, downloaded or written by the queue: they are what the CPU sees
     // now, not a CPU change to upload, and the CPU writing back what they replaced is one. A whole page gets a shadow, so that its
     // next upload spares what a shader has stored there since.
-    public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
+    // prepared: what PrepareDownloaded copied of them.
+    public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes, List<(ulong Page, byte[] Bytes)>? prepared = null)
     {
         if (IsUntracked(address, (ulong)bytes.Length))
             return;
 
         var end = address + (ulong)bytes.Length;
+        var next = 0;
         lock (_lock)
         {
             for (var page = address & ~PageMask; page < end; page += PageBytes)
@@ -649,10 +652,48 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                     _shadows.Add(page, shadow = new Shadow());
                 }
 
-                bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.Bytes.AsSpan((int)(from - page)));
+                while (prepared is not null && next < prepared.Count && prepared[next].Page < page) next++;
+                if (to - from == PageBytes && prepared is not null && next < prepared.Count && prepared[next].Page == page)
+                {
+                    // The old page goes back with the list (ReturnPrepared).
+                    var old = shadow.Bytes;
+                    shadow.Bytes = prepared[next].Bytes;
+                    prepared[next] = (page, old);
+                }
+                else bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.Bytes.AsSpan((int)(from - page)));
                 shadow.Sent?.AsSpan((int)(from - page), (int)(to - from)).Fill(Set);
             }
         }
+    }
+
+    // For the thread that writes a readback to guest memory: copies the whole pages of it that a shadow will hold, in address order.
+    internal void PrepareDownloaded(ulong address, ReadOnlySpan<byte> bytes, List<(ulong Page, byte[] Bytes)> prepared)
+    {
+        var end = (address + (ulong)bytes.Length) & ~PageMask;
+        var first = prepared.Count;
+        var page = (address + PageMask) & ~PageMask;
+        if (page >= end || IsUntracked(page, end - page)) return;
+        lock (_lock)
+        {
+            for (; page < end; page += PageBytes)
+                if (_shadows.ContainsKey(page) || _tracked.Contains(page))
+                    prepared.Add((page, _sparePages.TryPop(out var spare) ? spare : new byte[PageBytes]));
+        }
+
+        for (var index = first; index < prepared.Count; index++)
+            bytes.Slice((int)(prepared[index].Page - address), PageBytes).CopyTo(prepared[index].Bytes);
+    }
+
+    internal void ReturnPrepared(List<(ulong Page, byte[] Bytes)>? prepared)
+    {
+        if (prepared is null) return;
+        lock (_lock)
+        {
+            foreach (var (_, bytes) in prepared)
+                if (_sparePages.Count < MaxSpare) _sparePages.Push(bytes);
+        }
+
+        prepared.Clear();
     }
 
     // The runs of changed dwords, cut to the first and the last byte that differ: right beside them, and between two of them, the buffer may hold what a

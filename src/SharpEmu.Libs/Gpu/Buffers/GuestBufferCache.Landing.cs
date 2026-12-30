@@ -19,6 +19,8 @@ public sealed unsafe partial class GuestBufferCache
     {
         public readonly List<GuestSpan>[] Ranges = new List<GuestSpan>[count];
         public readonly bool[] Withdrawn = new bool[count];
+        // The pages of each piece for the shadows (StoreDiffUploads.PrepareDownloaded).
+        public readonly List<(ulong Page, byte[] Bytes)>[] Prepared = new List<(ulong Page, byte[] Bytes)>[count];
         public volatile bool Copied;
     }
 
@@ -69,9 +71,6 @@ public sealed unsafe partial class GuestBufferCache
         }
     }
 
-    private bool OverlapsHandedLanding(ulong address, ulong size) =>
-        _faultReadbacks.Exists(pending => pending.HandedOver && address < pending.WindowEnd && pending.WindowBegin < address + size);
-
     private void ReserveLanding(PendingDownload pending) => ReserveLanding(pending, [new(pending.GuestAddress, pending.Size)]);
 
     private void ReserveLanding(PendingDownload pending, GuestSpan[] asked)
@@ -107,7 +106,7 @@ public sealed unsafe partial class GuestBufferCache
             }
 
             // Only the current chunk can be in flight. CopyGate covers a nonblocking alias lookup
-            // and at most 64 KiB of memcpy, never Vulkan, tracker, shadow, mapping or relay waits.
+            // and at most 64 KiB of memcpy, for the shadows once more, never Vulkan, tracker, mapping or relay waits.
             if (wait && overlaps) lock (pending.Ticket.Slot.CopyGate) { }
         }
     }
@@ -144,7 +143,8 @@ public sealed unsafe partial class GuestBufferCache
         var address = range.Address;
         while (address < range.End)
         {
-            var length = Math.Min(range.End - address, 64 * 1024);
+            // Whole pages from the second chunk on.
+            var length = Math.Min(range.End - address, 64 * 1024 - address % TrackerLayout.PageBytes);
             if (!_backing.TryEnterBackingAliasAccess(out var lease)) return false;
             try
             {
@@ -157,7 +157,9 @@ public sealed unsafe partial class GuestBufferCache
                     if (!_backing.TryResolveBackingAlias(address, length, out target)) return false;
                 }
                 var offset = ticket.Offsets[index] + (address - pending.Copies[index].Address);
-                slot.Staging!.Mapped.Slice((int)offset, (int)length).CopyTo(new Span<byte>((void*)target, (int)length));
+                var bytes = slot.Staging!.Mapped.Slice((int)offset, (int)length);
+                bytes.CopyTo(new Span<byte>((void*)target, (int)length));
+                _storeDiff.PrepareDownloaded(address, bytes, pending.Landing.Prepared[index] ??= []);
             }
             finally
             {
