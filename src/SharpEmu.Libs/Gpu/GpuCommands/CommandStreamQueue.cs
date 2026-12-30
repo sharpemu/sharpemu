@@ -741,6 +741,7 @@ public sealed partial class CommandStreamQueue
     {
         if (submission.Kind == CommandSubmissionKind.FlipPreparation)
         {
+            if (!_host.HasCpuFlipSlot()) return false;
             SlicesRun++;
             _host.PrepareCpuFlip(submission.FlipHandle, submission.FlipIndex, submission.FlipRequestId);
             _host.Flush();

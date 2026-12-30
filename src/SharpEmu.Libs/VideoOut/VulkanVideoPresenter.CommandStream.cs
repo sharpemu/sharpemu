@@ -1647,6 +1647,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        public bool HasCpuFlipSlot() => HasFlipSlot() || _deviceLost || _window.IsMinimized;
+
         public ulong PrepareFlip(int handle, int index, int flipMode, long flipArgument) =>
             PrepareFlip(0, handle, index, flipMode, flipArgument);
 
