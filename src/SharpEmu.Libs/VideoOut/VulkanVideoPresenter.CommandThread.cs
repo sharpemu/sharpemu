@@ -1328,7 +1328,8 @@ internal static partial class VulkanVideoPresenter
 
                 var item = _draining[_drainIndex];
                 // A worker records a batch without strands while this thread has work in front of it. The command thread may close it until then.
-                var batch = slicing && (_cutting is not null || _unitHead < _units.Count) ? item.Work as Gpu.Direct.DirectBatch : null;
+                // The kind tells a batch: the work of every other item would come from the cache of the command thread, only to be asked for its type.
+                var batch = item.Kind == Kind.Direct && slicing && (_cutting is not null || _unitHead < _units.Count) ? (Gpu.Direct.DirectBatch)item.Work! : null;
                 // Asked first, because the kind of a closed batch is settled.
                 var open = batch is { Open: true };
                 if (batch is { InSlice: false }) batch = null;
