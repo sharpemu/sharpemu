@@ -288,7 +288,7 @@ public static partial class KernelMemoryCompatExports
         }
     }
 
-    /// <summary>Removes a guest mount registered by <see cref="RegisterGuestPathMount"/>.</summary>
+    /// <summary>Removes a guest mount registered by <see cref="RegisterGuestPathMount(string, string)"/>.</summary>
     public static bool UnregisterGuestPathMount(string guestMountPoint)
     {
         var normalizedMountPoint = NormalizeGuestStatCachePath(guestMountPoint);

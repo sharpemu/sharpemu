@@ -66,6 +66,7 @@ public sealed record AgcPacketStubWord(uint Constant, AgcPacketStubPart[] Parts,
 /// </summary>
 /// <param name="SizeDwords">The dwords the builder advances the cursor by (1 to 15).</param>
 /// <param name="ReturnDwordOffset">The packet address the builder returns, in dwords from the cursor it started at.</param>
+/// <param name="Words">The packet's dwords.</param>
 public sealed record AgcPacketStubSpec(uint SizeDwords, uint ReturnDwordOffset, AgcPacketStubWord[] Words);
 
 public static partial class AgcExports
@@ -385,5 +386,6 @@ public enum AgcRegIndirectPatchStub : byte
 /// and the space's opcode), and declines (the export runs) for anything else: a null or out-of-range
 /// packet pointer, a packet that crosses a page, the legacy NOP layout, a null address.
 /// </summary>
+/// <param name="Kind">The patch the stub makes.</param>
 /// <param name="Header">The space's SET_*_REG_INDIRECT header as the builder writes it.</param>
 public readonly record struct AgcRegIndirectPatchStubSpec(AgcRegIndirectPatchStub Kind, uint Header);
