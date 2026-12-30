@@ -57,20 +57,20 @@ public sealed unsafe partial class GuestBufferCache
         }
     }
 
-    // For a reader on the GPU queue, which cannot join: the read-ahead over the range ends now.
+    // For a reader on the GPU queue, which cannot join: the read-ahead over the range ends now. Not one that a reader took: its transfer can still run.
     private void FinishHandedLandings(ulong address, ulong size)
     {
         for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
         {
             var pending = _faultReadbacks[index];
-            if (!pending.Eager || address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
+            if (!pending.HandedOver || address >= pending.WindowEnd || pending.WindowBegin >= address + size) continue;
             CopyLanding(pending, AsyncReadback!);
             CompleteFaultReadback(pending);
         }
     }
 
     private bool OverlapsHandedLanding(ulong address, ulong size) =>
-        _faultReadbacks.Exists(pending => pending.Eager && address < pending.WindowEnd && pending.WindowBegin < address + size);
+        _faultReadbacks.Exists(pending => pending.HandedOver && address < pending.WindowEnd && pending.WindowBegin < address + size);
 
     private void ReserveLanding(PendingDownload pending) => ReserveLanding(pending, [new(pending.GuestAddress, pending.Size)]);
 

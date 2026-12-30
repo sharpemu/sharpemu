@@ -530,6 +530,43 @@ public sealed class GuestBufferReadbackLandingTests(HeadlessVulkanFixture fixtur
         Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
     });
 
+    // The reader who took it waits for its transfer. The queue has no part in that: it would land what the staging holds before.
+    [Fact]
+    public void AReadOnTheGpuQueueLeavesATakenReadAheadToItsReader() => Run(_vulkan, eager: true, (harness, backing, address) =>
+    {
+        GpuWrite(harness, address, Size, 1);
+        Assert.True(harness.Cache.DownloadToCpu(address, 4));
+        GpuWrite(harness, address, Size, 2);
+        harness.Worker.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            harness.Cache.OnBatchSubmitted();
+        });
+        Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+        var reader = 0;
+        using var copying = new ManualResetEventSlim();
+        using var go = new ManualResetEventSlim();
+        backing.BeforeLease = () =>
+        {
+            if (Environment.CurrentManagedThreadId != Volatile.Read(ref reader)) return;
+            copying.Set();
+            Assert.True(go.Wait(15_000));
+        };
+        var read = OnThread(() =>
+        {
+            Volatile.Write(ref reader, Environment.CurrentManagedThreadId);
+            return harness.Cache.DownloadToCpu(address, 4);
+        });
+        Assert.True(copying.Wait(10_000));
+        var queue = OnThread(() => harness.Worker.Run(() => harness.Cache.TrySynchronizeCpuRead(address + 0x4000, 4)));
+        var independent = queue.Wait(5_000);
+        go.Set();
+        Assert.True(Ends(read) && read.Result && Ends(queue) && queue.Result);
+        Assert.True(independent, "The queue waited for the copy of another reader.");
+        Assert.Equal(2u, Word(harness, address));
+        Assert.Equal(2u, Word(harness, address + 0x4000));
+    });
+
     [Fact]
     public void ShutdownEndsBehindTheCopyOfAReadAhead() => Run(_vulkan, eager: true, (harness, backing, address) =>
     {

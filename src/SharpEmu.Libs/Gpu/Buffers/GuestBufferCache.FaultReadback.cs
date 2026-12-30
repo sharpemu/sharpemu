@@ -107,7 +107,7 @@ public sealed partial class GuestBufferCache
             if (!pending.Landing!.Copied) continue;
             CompleteFaultReadback(pending);
             // Its window may have a newer writer by now.
-            if (pending.Eager) _nextEagerTick = 0;
+            if (pending.HandedOver) _nextEagerTick = 0;
         }
     }
 
