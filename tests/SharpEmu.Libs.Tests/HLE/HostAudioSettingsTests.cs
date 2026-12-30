@@ -1,4 +1,4 @@
-// Copyright (C) 2026 SharpEmu Emulator Project
+﻿// Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
@@ -240,6 +240,61 @@ public sealed class HostAudioSettingsTests
 
         public void Dispose()
         {
+        }
+    }
+
+    [Fact]
+    public void CatalogHandlesUnknownBackendWithoutThrowing()
+    {
+        var devices = AudioDeviceCatalog.GetPlaybackDevices("definitely-not-a-backend");
+
+        Assert.NotNull(devices);
+        Assert.All(devices, device =>
+        {
+            Assert.False(string.IsNullOrWhiteSpace(device.Value));
+            Assert.False(string.IsNullOrWhiteSpace(device.Label));
+        });
+    }
+
+    [Theory]
+    [InlineData(null, null)]
+    [InlineData("", null)]
+    [InlineData("   ", null)]
+    [InlineData("auto", null)]
+    [InlineData("AUTO", null)]
+    [InlineData("default", null)]
+    [InlineData(" Speakers (USB) ", "Speakers (USB)")]
+    public void ReadDeviceNameNormalizesAutoAndWhitespace(string? value, string? expected)
+    {
+        var previous = Environment.GetEnvironmentVariable("SHARPEMU_AUDIO_DEVICE");
+        try
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_AUDIO_DEVICE", value);
+            Assert.Equal(expected, HostAudioSettings.ReadDeviceName());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_AUDIO_DEVICE", previous);
+        }
+    }
+
+    [Theory]
+    [InlineData(null, "auto")]
+    [InlineData("", "auto")]
+    [InlineData("  sdl3  ", "sdl")]
+    [InlineData("WINMM", "winmm")]
+    [InlineData("unknown-backend", "unknown-backend")]
+    public void ReadBackendNormalizesEnvironmentValue(string? value, string expected)
+    {
+        var previous = Environment.GetEnvironmentVariable("SHARPEMU_AUDIO_BACKEND");
+        try
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_AUDIO_BACKEND", value);
+            Assert.Equal(expected, HostAudioSettings.ReadBackend());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("SHARPEMU_AUDIO_BACKEND", previous);
         }
     }
 }
