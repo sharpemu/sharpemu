@@ -5,15 +5,21 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Threading;
 using SharpEmu.HLE;
+using SharpEmu.HLE.Host;
 
 namespace SharpEmu.Libs.Kernel;
 
 internal static class KernelPthreadState
 {
-    private const int ThreadObjectSize = 0x1000;
+    private const ulong ThreadObjectSize = 0x1000;
+    private const ulong ThreadObjectBlockSize = 0x400_0000;
+    private const ulong ThreadObjectRangeStart = 0x1_0000_0000;
+    private const ulong ThreadObjectRangeEnd = 0x8_0000_0000;
 
     private static readonly ConcurrentDictionary<ulong, ThreadIdentity> Threads = new();
-    private static readonly byte[] ZeroThreadObject = new byte[ThreadObjectSize];
+    private static readonly object ThreadObjectGate = new();
+    private static ulong _threadObjectBlock = ReserveThreadObjectBlock();
+    private static ulong _threadObjectBlockUsed;
     private static long _nextUniqueThreadId = 1;
 
     [ThreadStatic]
@@ -133,14 +139,57 @@ internal static class KernelPthreadState
 
     private static ulong AllocateThreadHandle(ulong uniqueId, string name)
     {
-        var pointer = Marshal.AllocHGlobal(ThreadObjectSize);
-        Marshal.Copy(ZeroThreadObject, 0, pointer, ThreadObjectSize);
+        var handle = AllocateThreadObject();
         // A pthread starts with its kernel thread id, which titles read through the pthread_t.
-        Marshal.WriteInt64(pointer, unchecked((long)uniqueId));
+        Marshal.WriteInt64(unchecked((nint)handle), unchecked((long)uniqueId));
 
-        var handle = unchecked((ulong)pointer.ToInt64());
         Threads[handle] = new ThreadIdentity(uniqueId, string.IsNullOrWhiteSpace(name) ? $"Thread-{uniqueId:X}" : name);
 
         return handle;
+    }
+
+    private static ulong AllocateThreadObject()
+    {
+        lock (ThreadObjectGate)
+        {
+            if (_threadObjectBlock == 0 || _threadObjectBlockUsed == ThreadObjectBlockSize)
+            {
+                _threadObjectBlock = ReserveThreadObjectBlock();
+                _threadObjectBlockUsed = 0;
+            }
+
+            var address = _threadObjectBlock + _threadObjectBlockUsed;
+            if (_threadObjectBlock == 0 ||
+                !HostPlatform.Current.Memory.Commit(address, ThreadObjectSize, HostPageProtection.ReadWrite))
+            {
+                throw new OutOfMemoryException(
+                    $"No host memory is available for thread objects between 0x{ThreadObjectRangeStart:X} and 0x{ThreadObjectRangeEnd:X}.");
+            }
+
+            _threadObjectBlockUsed += ThreadObjectSize;
+            return address;
+        }
+    }
+
+    private static ulong ReserveThreadObjectBlock()
+    {
+        var memory = HostPlatform.Current.Memory;
+        for (var address = ThreadObjectRangeEnd - ThreadObjectBlockSize;
+             address >= ThreadObjectRangeStart;
+             address -= ThreadObjectBlockSize)
+        {
+            var reserved = memory.Reserve(address, ThreadObjectBlockSize, HostPageProtection.ReadWrite);
+            if (reserved == address)
+            {
+                return address;
+            }
+
+            if (reserved != 0)
+            {
+                memory.Free(reserved);
+            }
+        }
+
+        return 0;
     }
 }
