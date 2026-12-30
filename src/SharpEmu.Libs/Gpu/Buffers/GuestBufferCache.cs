@@ -3,6 +3,8 @@
 
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using SharpEmu.HLE;
 using SharpEmu.HLE.Diagnostics;
 using SharpEmu.HLE.GpuMemory;
@@ -682,7 +684,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             // both the CPU and a shader wrote keeps the shader's bytes. That includes the pages the tracker leaves to the
             // CPU below: they are the ones that upload exists for.
             if (_backing.IsBackedRange(start, finish - start))
-                _storeDiff.Track(start, finish - start);
+                TrackStorePages(start, finish - start);
             NoteGpuWriteUnlessCpuDirty(buffer, start, finish - start, accepted, reported: false);
             Direct.GuestChangeStamps.Note(start, finish - start);
         }
@@ -762,7 +764,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
             if (buffer is null && !_tracker.HasCpuDirtyPages(page, pageBytes) && FindOwner(page, pageBytes) is not null)
             {
-                _storeDiff.Track(page, pageBytes);
+                TrackStorePages(page, pageBytes);
                 _storeDiff.KeepBeforeStore(page, _backing);
             }
 
@@ -901,7 +903,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Bytes that are the same in guest memory and in their buffer unless the CPU wrote them since: an upload was recorded or a readback landed, and since
     // then only programs that report their stored pages were bound over them. A page that a report names leaves the set.
     private readonly ReadBackSet _readBack = new();
-    private Action<ulong>? _forgetStoredPage;
     // The bindings whose report is still to be read, in stream order, with the submission that copies their marks and the place of the copy. The tick is
     // zero until then.
     private readonly List<(GuestSpan Range, ulong Tick, ulong Copy)> _reports = [];
@@ -925,7 +926,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private void NoteReadBack(ulong address, ulong size)
     {
         using var gate = _reportGate.EnterScope();
-        if (!_readBack.Contains(address, size)) AddReadBack(address, size);
+        _storeDiff.AddReadBack(_readBack, address, size);
     }
 
     // The ranges one readback brought in, published together.
@@ -933,13 +934,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         using var gate = _reportGate.EnterScope();
         foreach (var range in ranges)
-            if (!_readBack.Contains(range.Address, range.Size)) AddReadBack(range.Address, range.Size);
+            _storeDiff.AddReadBack(_readBack, range.Address, range.Size);
     }
 
-    private void AddReadBack(ulong address, ulong size)
+    // A page cannot become tracked halfway through publishing an upload. Evict any
+    // previous coverage too, including bytes outside a partial report.
+    private void TrackStorePages(ulong address, ulong size)
     {
-        _readBack.Add(address, size);
-        _storeDiff.VisitTracked(address, size, _forgetStoredPage ??= page => _readBack.Remove(page, StoreDiffUploads.PageBytes));
+        using var gate = _reportGate.EnterScope();
+        _storeDiff.Track(address, size);
+        const ulong mask = StoreDiffUploads.PageBytes - 1;
+        var first = address & ~mask;
+        _readBack.Remove(first, ((address + size + mask) & ~mask) - first);
     }
 
     private void ForgetReadBack(ulong address, ulong size)
@@ -1786,6 +1792,27 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // The alias is leased by the caller. Stream whole cache lines of large metadata fills and
+    // order them before updating shadows, publishing the keys or releasing the lease.
+    internal static void FillBacking(uint* target, int count, uint value)
+    {
+        const int lineWords = 64 / sizeof(uint);
+        if (count >= 1024 && ((nuint)target & 3) == 0 && Sse.IsSupported && Vector256.IsHardwareAccelerated)
+        {
+            for (; ((nuint)target & 63) != 0; count--) *target++ = value;
+            var pattern = Vector256.Create(value);
+            for (; count >= lineWords; count -= lineWords, target += lineWords)
+            {
+                pattern.StoreAlignedNonTemporal(target);
+                pattern.StoreAlignedNonTemporal(target + Vector256<uint>.Count);
+            }
+
+            Sse.StoreFence();
+        }
+
+        new Span<uint>(target, count).Fill(value);
+    }
+
     private bool TryWriteFillToBacking(ulong guestAddress, ulong size, uint value)
     {
         WithdrawLandings(guestAddress, size);
@@ -1803,7 +1830,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                         if (length <= CachingPageSize || !_backing.TryResolveBackingAlias(guestAddress, CachingPageSize, out target)) break;
                         length = CachingPageSize;
                     }
-                    new Span<uint>((void*)target, (int)length / sizeof(uint)).Fill(value);
+                    FillBacking((uint*)target, (int)length / sizeof(uint), value);
                     _storeDiff.NoteDownloaded(guestAddress, new ReadOnlySpan<byte>((void*)target, (int)length));
                     HostWrites.Note(guestAddress, length);
                     if (length == size) return true;
@@ -2943,7 +2970,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     var regions = copies.Slice(upload.FirstCopy, upload.CopyCount);
                     foreach (ref var copy in regions)
                         copy.SrcOffset += uploadBase;
-                    RecordUpload(upload.Buffer, staging, regions, upload.GuestAddress, upload.Size, upload.TotalSize);
+                    RecordUpload(upload.Buffer, staging, regions, upload.GuestAddress, upload.Size, upload.TotalSize, sweepStaged: true);
                     uploadBase += upload.TotalSize;
                 }
 
@@ -3011,11 +3038,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     {
                         var address = guestAddress + done;
                         var length = (int)Math.Min(SweepPieceBytes, copy.Size - done);
-                        // StageFromShadows may overwrite these bytes, even on a page kept before its first report.
-                        // A piece is smaller than an expected-store block, so only its two ends need checking.
-                        if (defer && (_storeDiff.ExpectsStores(address) || _storeDiff.ExpectsStores(address + (ulong)length - 1)))
+                        // Only the render thread stages possible shadows, including pages kept before a
+                        // report. A piece is smaller than an expected-store block, so check both ends.
+                        if (_storeDiff.ExpectsStores(address) || _storeDiff.ExpectsStores(address + (ulong)length - 1))
                         {
-                            StagePiece(address, new Span<byte>(staged + done, length));
+                            if (!_storeDiff.StageSweepPiece(address, new Span<byte>(staged + done, length), _stagePiece ??= StagePiece))
+                                return false;
                             total -= (ulong)length;
                             continue;
                         }
@@ -5792,14 +5820,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // and before later reads of it.
     // inRegions: the caller holds the locks of the tracked regions, and whoever holds _reportGate may wait for these.
     private void RecordUpload(GpuBuffer buffer, GpuBuffer source, Span<BufferCopy> regions, ulong guestAddress, ulong size, ulong totalSize,
-        bool inRegions = false)
+        bool inRegions = false, bool sweepStaged = false)
     {
-        // The buffer must receive what the store-diff shadows say it holds (StoreDiffUploads.StageFromShadows).
-        _storeDiff.StageFromShadows(buffer.CpuAddress, source, regions);
+        if (sweepStaged) _storeDiff.ReleaseStagedPages(buffer.CpuAddress, regions);
+        else _storeDiff.StageFromShadows(buffer.CpuAddress, source, regions);
         foreach (var copy in regions)
-        {
             buffer.NoteGpuWrite(copy.DstOffset, copy.Size, PipelineStageFlags.TransferBit);
-            if (!inRegions) NoteReadBack(buffer.CpuAddress + copy.DstOffset, copy.Size);
+
+        // Publish the upload only after every copy has its write tick and readback waits.
+        if (!inRegions)
+        {
+            using var gate = _reportGate.EnterScope();
+            foreach (var copy in regions)
+                _storeDiff.AddReadBack(_readBack, buffer.CpuAddress + copy.DstOffset, copy.Size);
         }
 
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-upload", guestAddress, size, $"bytes={totalSize} copies={regions.Length}");

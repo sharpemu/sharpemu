@@ -17,10 +17,22 @@ public sealed class CpuDirtySummary
 
     public long Epoch => Volatile.Read(ref _epoch);
 
+    // The render thread selects the coverage before either half of a split sweep starts.
+    private PageCoverage? _sweptCoverage;
+
+    internal void SweepOver(PageCoverage coverage)
+    {
+        if (ReferenceEquals(_sweptCoverage, coverage)) return;
+        coverage.ForgetClean();
+        Interlocked.Exchange(ref _sweptCoverage, coverage);
+    }
+
     // The block's own epoch reads as unknown (-1) meanwhile: who saw the new epoch must not find the block's old one.
     public long NoteDirtied(ulong block)
     {
         Volatile.Write(ref _blockEpochs[block], -1);
+        // A sweep that sees the new epoch must already see the block as a candidate.
+        Volatile.Read(ref _sweptCoverage)?.NoteDirtied(block);
         var epoch = Interlocked.Increment(ref _epoch);
         Volatile.Write(ref _blockEpochs[block], epoch);
         return epoch;
@@ -34,6 +46,12 @@ public sealed class CpuDirtySummary
     {
         var bit = 1L << (int)(block % WordBits);
         ref var word = ref _words[block / WordBits];
+        // Only the holder of the block's region lock changes its bit, and most changes keep it.
+        if (((Volatile.Read(ref word) & bit) != 0) == dirty)
+        {
+            return;
+        }
+
         if (dirty)
         {
             Interlocked.Or(ref word, bit);

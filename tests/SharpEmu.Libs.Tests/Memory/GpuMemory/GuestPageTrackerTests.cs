@@ -443,7 +443,7 @@ public sealed class GuestPageTrackerTests : IDisposable
         Release(address, size);
     }
 
-    // Before each write a sweep has found the block clean. One that sees the write's epoch and an older version would keep it so.
+    // Before each write a sweep has found the block clean. One that sees the write's epoch and an old clean bit would keep it so.
     [Fact]
     public async Task AWriteNotedDuringASweepIsFoundByItOrTheNext()
     {
@@ -476,6 +476,54 @@ public sealed class GuestPageTrackerTests : IDisposable
         Volatile.Write(ref done, 1);
         await sweeper;
         Assert.True(found);
+    }
+
+    [NativePageProtectionFact]
+    public void ASweepFindsTheDirtyPagesOfMappingsThatLieFarApart()
+    {
+        var low = AllocateAligned(Region * 2, Region);
+        Assert.True(_memory.TryAllocateAtOrAbove(0x20_0000_0000, Region, executable: false, Region, out var high));
+        _gpu.Register(high, Region, ReadWrite);
+        var plan = GuestPageTracker.PlanSweep([new(low, Page * 2), new(low + Region, Page), new(high + Page, Page * 2)]);
+        Assert.NotNull(plan);
+        var coverage = new PageCoverage();
+        coverage.Set(low, Region * 2, covered: true);
+        coverage.Set(high, Region, covered: true);
+        var runs = new List<(ulong Address, ulong Size)>();
+        void Sweep() => _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (address, size) => runs.Add((address, size)));
+
+        Sweep();
+        Assert.Equal([(low, Page * 2), (low + Region, Page), (high + Page, Page * 2)], runs);
+        runs.Clear();
+        _tracker.MarkCpuDirtyPages(high + Page * 2, 8);
+        Sweep();
+        Assert.Equal([(high + Page * 2, Page)], runs);
+
+        _tracker.UntrackMemory(low, Region * 2);
+        _tracker.UntrackMemory(high, Region);
+        Release(low, Region * 2);
+        Release(high, Region);
+    }
+
+    [NativePageProtectionFact]
+    public void RangesClearedTogetherChangeTheAccessOfTheirBlockOnce()
+    {
+        var address = AllocateAligned(Region * 2, Region);
+        _tracker.ForEachUploadRange(address, Region * 2, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        _tracker.MarkGpuDirtyPages(address, Region * 2);
+        ResetLog();
+
+        _tracker.ClearGpuDirtyPages([new(address, Page), new(address + Page, Page * 2), new(address + Region - Page, Page * 2)]);
+
+        Assert.Equal([(address, Page * 3, Read), (address + Region - Page, Page, Read), (address + Region, Page, Read)], _space.Protects);
+        Assert.False(_tracker.HasGpuDirtyPages(address, Page * 3));
+        Assert.True(_tracker.HasGpuDirtyPages(address + Page * 3, Page));
+        Assert.False(_tracker.HasGpuDirtyPages(address + Region - Page, Page * 2));
+        Assert.True(_tracker.HasGpuDirtyPages(address + Region + Page, Page));
+
+        _tracker.ClearGpuDirtyPages(address, Region * 2);
+        _tracker.UntrackMemory(address, Region * 2);
+        Release(address, Region * 2);
     }
 
     [Fact]
@@ -1264,6 +1312,48 @@ public sealed class GuestPageTrackerTests : IDisposable
         _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (runAddress, runSize) => visited.Add((runAddress, runSize)));
         Assert.Equal([(address + Page * 7, Page)], visited);
 
+        _tracker.UntrackMemory(address, Region);
+        Release(address, Region);
+    }
+
+    // The sweep remembers a block it found clean without looking at it again. A write that lands while the sweep decides that
+    // must not be forgotten: the next sweep takes its page.
+    [NativePageProtectionFact]
+    public void AWriteThatRacesTheSweepsCleanCheckIsTakenByTheNextSweep()
+    {
+        var address = AllocateAligned(Region, Region);
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, Region)])!;
+        var coverage = new PageCoverage();
+        coverage.Set(address, Region, covered: true);
+        _tracker.ForEachUploadRange(address, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+        const int rounds = 5_000;
+        using var barrier = new Barrier(2);
+        var writer = new Thread(() =>
+        {
+            for (var round = 0; round < rounds; round++)
+            {
+                barrier.SignalAndWait();
+                Thread.SpinWait(round % 32);
+                _tracker.MarkCpuDirtyPages(address + Page * (ulong)(round % 512), 8);
+                barrier.SignalAndWait();
+            }
+        });
+        writer.Start();
+        var missed = 0;
+        for (var round = 0; round < rounds; round++)
+        {
+            barrier.SignalAndWait();
+            var taken = 0;
+            _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (_, _) => taken++);
+            _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (_, _) => taken++);
+            barrier.SignalAndWait();
+            _tracker.ForEachCoveredCpuDirtyPageRun(plan, coverage, (_, _) => taken++);
+            if (taken != 1) missed++;
+        }
+
+        writer.Join();
+        Assert.Equal(0, missed);
+        Assert.False(_tracker.HasCpuDirtyPages(address, Region));
         _tracker.UntrackMemory(address, Region);
         Release(address, Region);
     }

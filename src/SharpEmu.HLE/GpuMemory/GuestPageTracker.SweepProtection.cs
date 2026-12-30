@@ -11,13 +11,14 @@ public sealed partial class GuestPageTracker
     // The two pieces must have enough protection work to amortize a helper wake.
     internal ulong FindSweepSplit(SweepPlan plan, PageCoverage coverage)
     {
+        _cpuDirtySummary.SweepOver(coverage);
         var weights = t_splitWeights ??= [];
         weights.Clear();
         var nextSpan = 0;
         long pages = 0;
         for (var offset = 0; offset < plan.Blocks.Length; offset++)
         {
-            var word = plan.FirstWord + offset;
+            var word = plan.Words[offset];
             var pending = plan.Blocks[offset] & coverage.BlockWord(word) &
                 (~(ulong)Volatile.Read(ref _presentRegions[word]) | _cpuDirtySummary.Word(word));
             while (pending != 0)
@@ -26,8 +27,6 @@ public sealed partial class GuestPageTracker
                 pending &= pending - 1;
                 if (!_cpuDirtySummary.DirtiedSince(block, plan.SweptEpoch) || coverage.BlockAt(block) is not { } covered) continue;
                 var region = Volatile.Read(ref _regions[block]);
-                if (region is not null && covered.CleanRegionVersion == region.CpuDirtyVersion &&
-                    covered.CleanCoverageVersion == covered.Version) continue;
                 var dirty = region is null ? covered.Pages : region.CpuDirtyPages(in covered.Pages);
                 if (dirty.None) continue;
                 dirty &= SpanPages(plan.Spans, ref nextSpan, block);

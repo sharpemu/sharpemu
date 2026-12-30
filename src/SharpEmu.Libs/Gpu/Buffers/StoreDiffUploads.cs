@@ -182,6 +182,33 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // Add only gaps between tracked runs. Even a partial copy of a tracked page takes
+    // the whole page out of the ranges that guest memory and the buffer hold alike.
+    internal void AddReadBack(ReadBackSet readBack, ulong address, ulong size)
+    {
+        if (IsUntracked(address, size))
+        {
+            readBack.Add(address, size);
+            return;
+        }
+
+        var end = address + size;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < end; page += PageBytes)
+            {
+                if (!_tracked.Contains(page)) continue;
+                if (address < page) readBack.Add(address, page - address);
+                var first = page;
+                while (page + PageBytes < end && _tracked.Contains(page + PageBytes)) page += PageBytes;
+                address = page + PageBytes;
+                readBack.Remove(first, address - first);
+            }
+
+            if (address < end) readBack.Add(address, end - address);
+        }
+    }
+
     // Marks every tracker page of the range as one a shader stored to.
     public void Track(ulong address, ulong size)
     {
@@ -405,6 +432,43 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // The sweep ring flushes this whole reservation at Commit. Read only the gaps between
+    // snapshots from the guest, outside the shadow lock. Keep the snapshots until staging
+    // succeeds for every buffer, since a failed helper read retries the entire sweep.
+    internal bool StageSweepPiece(ulong address, Span<byte> destination, ParallelGuestCopy.Reader read)
+    {
+        var offset = 0;
+        var readUntil = 0;
+        while (true)
+        {
+            lock (_lock)
+            {
+                // Recheck each gap after reading it. A fault can keep the old bytes and
+                // open the page for a store between the lookup and the guest read.
+                while (offset < destination.Length)
+                {
+                    var cursor = address + (ulong)offset;
+                    var page = cursor & ~PageMask;
+                    var from = (int)(cursor - page);
+                    var length = Math.Min(PageBytes - from, destination.Length - offset);
+                    if (_shadows.TryGetValue(page, out var shadow))
+                        shadow.Bytes.AsSpan(from, length).CopyTo(destination[offset..]);
+                    else if (offset >= readUntil)
+                        break;
+
+                    offset += length;
+                }
+
+                if (offset == destination.Length) return true;
+                var next = ((address + (ulong)offset) & ~PageMask) + PageBytes;
+                while (next < address + (ulong)destination.Length && !_shadows.ContainsKey(next)) next += PageBytes;
+                readUntil = (int)Math.Min(next - address, (ulong)destination.Length);
+            }
+
+            if (!read(address + (ulong)offset, destination[offset..readUntil])) return false;
+        }
+    }
+
     // A shadow must say what the cache buffer holds, since the next diff sends only the bytes that differ from it. The
     // shadow is the snapshot Apply took, but the uploader stages the chosen bytes from guest memory again, later. A
     // guest store in between that is undone before the next diff (an allocation fill, then the same record again)
@@ -445,14 +509,25 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 }
             }
 
-            // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
-            foreach (var copy in regions)
+            ReleaseStagedPagesLocked(bufferAddress, regions);
+        }
+    }
+
+    internal void ReleaseStagedPages(ulong bufferAddress, ReadOnlySpan<BufferCopy> regions)
+    {
+        if (Volatile.Read(ref _trackedCount) == 0) return;
+        lock (_lock) ReleaseStagedPagesLocked(bufferAddress, regions);
+    }
+
+    private void ReleaseStagedPagesLocked(ulong bufferAddress, ReadOnlySpan<BufferCopy> regions)
+    {
+        // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
+        foreach (var copy in regions)
+        {
+            var address = bufferAddress + copy.DstOffset;
+            for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
             {
-                var address = bufferAddress + copy.DstOffset;
-                for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
-                {
-                    if (ExpectsStores(page)) ReleaseKept(page);
-                }
+                if (ExpectsStores(page)) ReleaseKept(page);
             }
         }
     }

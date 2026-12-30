@@ -103,15 +103,7 @@ public sealed class TrackedRegion
     private bool AllSet(in PageMask mask, ulong offset, ulong size)
     {
         var (start, end) = GetPageRange(BaseAddress + offset, size);
-        for (var page = start; page < end; page++)
-        {
-            if (!mask.Get(page))
-            {
-                return false;
-            }
-        }
-
-        return true;
+        return mask.AllInRange(start, end);
     }
 
     public bool IsGpuOwned(ulong offset, ulong size)
@@ -274,9 +266,65 @@ public sealed class TrackedRegion
 
         _protectedWhileDirty.UnsetRange(start, end);
         _cpuDirty.SetRange(start, end);
-        var opening = UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, opensOne ? (start, end) : default);
+        var opening = goesOn && start >> 6 == (end - 1) >> 6
+            ? ReleaseWriteGroup(start, end, opensOne)
+            : UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease, opensOne ? (start, end) : default);
         if (ahead) _owner!.EndOpeningAhead();
         return opening;
+    }
+
+    // A fault only adds dirty and writable pages. All other groups already agree with
+    // their published masks. As in UpdateCpuProtection, reserve the opening before
+    // publishing writability so another fault or upload must wait for its completion.
+    private PageGuard.Opening ReleaseWriteGroup(int start, int end, bool opensOne)
+    {
+        var group = start >> 6;
+        var dirty = _cpuDirty.Word(group);
+        var changed = dirty ^ _publishedCpuDirty.Word(group);
+        if (changed != 0)
+        {
+            _publishedCpuDirty.SetWord(group, dirty);
+            Interlocked.Increment(ref _cpuDirtyVersion);
+            if (_summary is not null)
+            {
+                _summary.Set(BaseAddress / BlockBytes, dirty: true);
+                var epoch = _summary.NoteDirtied(BaseAddress / BlockBytes);
+                for (var stamp = start / PagesPerStamp; stamp <= (end - 1) / PagesPerStamp; stamp++)
+                {
+                    if ((changed & PageMask.RangeWord(group, stamp * PagesPerStamp, (stamp + 1) * PagesPerStamp)) != 0)
+                        Volatile.Write(ref _dirtiedAt[stamp], epoch);
+                }
+            }
+        }
+
+        var writable = dirty & ~_protectedWhileDirty.Word(group);
+        var faulted = _prearmed.Word(group) & writable;
+        if (faulted != 0)
+        {
+            if (_prearmExcluded.None) _prearmExcludedSince = System.Diagnostics.Stopwatch.GetTimestamp();
+            _prearmExcluded.SetWord(group, _prearmExcluded.Word(group) | faulted);
+            _prearmed.SetWord(group, _prearmed.Word(group) & ~faulted);
+        }
+
+        var release = writable & ~_writable.Word(group);
+        if (opensOne)
+        {
+            var opening = _pages.BeginOpening(BaseAddress, start, end, !_readable.Get(start), ProtectionCause.CpuWriteRelease);
+            _readable.Set(start);
+            _writable.SetWord(group, writable);
+            return opening;
+        }
+
+        _writable.SetWord(group, writable);
+        if (release != 0)
+        {
+            var mask = default(PageMask);
+            mask.SetWord(group, release);
+            _pages.RemoveWatchMask(BaseAddress, mask, blockReads: false, ProtectionCause.CpuWriteRelease);
+            mask.SetWord(group, release & ~_readable.Word(group));
+            Open(in mask);
+        }
+        return default;
     }
 
     // Whoever fills one page behind the other goes on with it: a store behind dirty pages opens as many again, inside its stamp. Only
@@ -538,7 +586,7 @@ public sealed class TrackedRegion
 
     private ref PageMask GetDirtyMask(WriteOrigin side) => ref side == WriteOrigin.Cpu ? ref _cpuDirty : ref _gpuDirty;
 
-    // Every change to the CPU-dirty mask ends here, so it also publishes the block summary.
+    // Publish the block summary with each CPU-dirty change (see also ReleaseWriteGroup).
     private void UpdateCpuProtection() => UpdateCpuProtection(ProtectionCause.UploadReprotect, ProtectionCause.CpuWriteRelease);
 
     // openedLater: the only pages to open, or none to open all of them here.
@@ -551,7 +599,6 @@ public sealed class TrackedRegion
         {
             _publishedCpuDirty = _cpuDirty;
             Interlocked.Increment(ref _cpuDirtyVersion);
-            // Behind the version: a sweep that reads the new epoch must not take the block for clean by the old one.
             if (_summary is not null && (_cpuDirty & changed).Any)
             {
                 StampDirtied(_cpuDirty & changed, _summary.NoteDirtied(BaseAddress / BlockBytes));
