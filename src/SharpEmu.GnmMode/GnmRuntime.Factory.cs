@@ -24,6 +24,11 @@ public static partial class GnmRuntime
             adoptStartupAddressReservations: options.AdoptStartupAddressReservations);
         try
         {
+            // PS4 titles can issue fixed direct mappings after the graphics driver starts.
+            // Keep free low ranges as replaceable placeholders until the guest maps them.
+            if (OperatingSystem.IsWindows())
+                memory.HoldLowFixedAddresses();
+
             var modules = new ModuleManager();
             modules.RegisterExports(GnmExportRegistry.CreateExports(session));
             modules.Freeze();

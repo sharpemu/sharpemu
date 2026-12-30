@@ -3403,6 +3403,7 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 
 	// rel32 calls from guest code reach +-2 GiB; stay well inside it so stubs at both ends of the block are reachable.
 	private const ulong NearEntryWindow = 0x70000000uL;
+	private const int NearAllocationAttempts = 64;
 	private const ulong AllocationGranularity = 0x10000uL;
 	private const ulong MaxUserAddress = 0x00007FFFFFFE0000uL;
 	private const uint MEM_FREE = 0x10000u;
@@ -3419,35 +3420,43 @@ public sealed unsafe partial class DirectExecutionBackend : INativeCpuBackend, I
 		}
 		ulong highLimit = Math.Min(baseAddress + NearEntryWindow, MaxUserAddress);
 
-		// Grid probing missed every gap in crowded layouts; ask the OS where the free ranges are instead.
-		var freeRegions = new List<(ulong Start, ulong End)>();
-		ulong cursor = lowLimit;
-		while (cursor < highLimit)
+		for (int attempt = 0; attempt < NearAllocationAttempts; attempt++)
 		{
-			if (VirtualQuery((void*)cursor, out var information, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) == 0 ||
-				information.RegionSize == 0)
+			// Grid probing missed every gap in crowded layouts; ask the OS where the free ranges are instead.
+			var freeRegions = new List<(ulong Start, ulong End)>();
+			ulong cursor = lowLimit;
+			while (cursor < highLimit)
 			{
-				break;
+				if (VirtualQuery((void*)cursor, out var information, (nuint)sizeof(MEMORY_BASIC_INFORMATION64)) == 0 ||
+					information.RegionSize == 0)
+				{
+					break;
+				}
+				ulong regionStart = information.BaseAddress;
+				ulong regionEnd = regionStart + information.RegionSize;
+				if (information.State == MEM_FREE)
+				{
+					freeRegions.Add((regionStart, regionEnd));
+				}
+				if (regionEnd <= cursor)
+				{
+					break;
+				}
+				cursor = regionEnd;
 			}
-			ulong regionStart = information.BaseAddress;
-			ulong regionEnd = regionStart + information.RegionSize;
-			if (information.State == MEM_FREE)
-			{
-				freeRegions.Add((regionStart, regionEnd));
-			}
-			if (regionEnd <= cursor)
-			{
-				break;
-			}
-			cursor = regionEnd;
-		}
 
-		foreach (ulong candidate in OrderNearEntryCandidates(freeRegions, baseAddress, size, lowLimit, highLimit))
-		{
-			void* memory = VirtualAlloc((void*)candidate, size, 12288u, 64u);
-			if (memory != null)
+			var candidates = OrderNearEntryCandidates(freeRegions, baseAddress, size, lowLimit, highLimit);
+			if (candidates.Count == 0)
 			{
-				return memory;
+				return null;
+			}
+			foreach (ulong candidate in candidates)
+			{
+				void* memory = VirtualAlloc((void*)candidate, size, 12288u, 64u);
+				if (memory != null)
+				{
+					return memory;
+				}
 			}
 		}
 		return null;

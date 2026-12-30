@@ -680,6 +680,23 @@ public sealed class GuestSpaceOwner : IDisposable
         }
     }
 
+    internal void HoldLowFixedAddresses()
+    {
+        using (EnterMappingLock())
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            HoldLowFixedAddressesLocked();
+        }
+    }
+
+    private void HoldLowFixedAddressesLocked()
+    {
+        if (_holdLowFixedAddresses)
+            return;
+        _holdLowFixedAddresses = true;
+        ReserveFreeRanges(LowFixedAddressStart, LowFixedAddressEnd);
+    }
+
     public bool EnableNativeGpuInterop(ulong apertureAddress, ulong apertureSize)
     {
         if (!IsValidRange(apertureAddress, apertureSize) || apertureAddress % Granularity != 0 || apertureSize % Granularity != 0)
@@ -694,11 +711,7 @@ public sealed class GuestSpaceOwner : IDisposable
                 return false;
             }
 
-            if (!_holdLowFixedAddresses)
-            {
-                _holdLowFixedAddresses = true;
-                ReserveFreeRanges(LowFixedAddressStart, LowFixedAddressEnd);
-            }
+            HoldLowFixedAddressesLocked();
 
             if (_driverAperture is not null)
             {

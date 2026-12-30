@@ -100,6 +100,30 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(0u, state.FrontMasks.WriteMask);
     }
 
+    [Theory]
+    [InlineData(CompareOp.Equal)]
+    [InlineData(CompareOp.NotEqual)]
+    public void SingleBitStencilReplacementPreservesEveryComparison(CompareOp compare)
+    {
+        for (uint mask = 1; mask <= 0x80; mask <<= 1)
+        {
+            var context = StencilContext(pass: 4, writeMask: 0xFF, operationValue: (byte)(0xFF ^ mask),
+                DepthControl(CompareOp.Always, compare));
+            context.StencilMask.Mask = (byte)mask;
+            context.StencilMask.TestValue = (byte)mask;
+            var state = DepthTargetResolver.ResolveState(context, true, Fatal);
+            Assert.Equal(0xFF ^ mask, state.FrontMasks.Reference);
+            Assert.Equal(StencilOp.Replace, state.FrontOperations.PassOperation);
+            for (uint stored = 0; stored <= 0xFF; stored++)
+            {
+                var guestEqual = (stored & mask) == mask;
+                var hostEqual = (stored & state.FrontMasks.CompareMask) == (state.FrontMasks.Reference & state.FrontMasks.CompareMask);
+                Assert.Equal(compare == CompareOp.Equal ? guestEqual : !guestEqual,
+                    state.FrontOperations.Compare == CompareOp.Equal ? hostEqual : !hostEqual);
+            }
+        }
+    }
+
     [Fact]
     public void DepthState_PlayroomReplacementClearsOnlyTheWrittenBit()
     {

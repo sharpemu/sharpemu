@@ -180,7 +180,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     new DrawIndexedArguments(0, 0, 15, indices, 0, 1, -1, 0, DrawOffsetSource.Packet)));
                 presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
                 harness.Finish();
-                presenter.SetField("_meshIndexGroups", null);
+                presenter.SetField("_meshIndexGroups", null!);
             }
             else
             {

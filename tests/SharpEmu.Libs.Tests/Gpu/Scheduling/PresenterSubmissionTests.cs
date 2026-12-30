@@ -268,6 +268,65 @@ public sealed class PresenterSubmissionTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CapturedCpuFlip_HoldsTheNextFlipUntilItsTickEndsOrTheWaitFails(bool failWait)
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        var device = new FakeTickDevice();
+        using var scheduler = SchedulingTestSupport.NewActiveScheduler(device);
+        Set(presenter, "_scheduler", scheduler);
+        try
+        {
+            Invoke(presenter, "WaitForCapturedCpuFlip");
+            var tick = scheduler.Flush();
+            Set(presenter, "_cpuFlipTick", tick);
+            device.FailWait = failWait;
+            var wait = Task.Run(() => Invoke(presenter, "WaitForCapturedCpuFlip"));
+            Assert.Equal(failWait, await SchedulingTestSupport.CompletesWithin(wait, failWait ? 5000 : 50));
+            device.Complete(tick);
+            await wait.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        finally
+        {
+            device.FailWait = false;
+            device.CompleteOnSubmit = true;
+            device.Complete(ulong.MaxValue);
+        }
+    }
+
+    [Fact]
+    public void DroppedPicture_IsReusedOnlyAfterTheSubmissionThatWritesIt()
+    {
+        var presenter = RuntimeHelpers.GetUninitializedObject(PresenterType);
+        foreach (var name in new[] { "_deferredGuestImageVersionDestroys", "_flipSnapshotPool" })
+        {
+            var field = PresenterType.GetField(name, InstanceMembers)!;
+            field.SetValue(presenter, Activator.CreateInstance(field.FieldType));
+        }
+
+        Set(presenter, "_flipSnapshotPoolGate", new object());
+        Set(presenter, "_flipSnapshotPoolOpen", true);
+        var picture = NewNested("GuestImageResource");
+        Set(picture, "Image", new Image(1));
+        Set(picture, "Memory", new DeviceMemory(1));
+        var slots = Array.CreateInstance(picture.GetType(), 1);
+        slots.SetValue(picture, 0);
+        Set(presenter, "_frameGuestImageVersions", slots);
+        Set(presenter, "_submitTimeline", 7UL);
+        Set(presenter, "_completedTimeline", 6UL);
+
+        Invoke(presenter, "ReleaseUnsubmittedPresentationResources", 0, true, picture);
+        Invoke(presenter, "ProcessDeferredTextureDestroys");
+        Assert.Null(slots.GetValue(0));
+        Assert.Equal(0, (int)Get(presenter, "_pooledFlipSnapshots"));
+
+        Set(presenter, "_completedTimeline", 7UL);
+        Invoke(presenter, "ProcessDeferredTextureDestroys");
+        Assert.Equal(1, (int)Get(presenter, "_pooledFlipSnapshots"));
+    }
+
     [Fact]
     public void ImageUploadProfile_AddsBytesAndSeparatesPreparationCosts()
     {

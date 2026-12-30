@@ -12,6 +12,25 @@ namespace SharpEmu.ShaderCompiler.Tests;
 [Collection("SpirvOptimization")]
 public sealed class SpirvEmitterContractTests
 {
+    [Theory]
+    [InlineData(2u, false)]
+    [InlineData(4u, true)]
+    public void TableLoadsCombineOnlyCompleteAlignedGroups(uint components, bool vectorized)
+    {
+        var program = FlattenedReadReuseTests.RepeatedReadProgram(components);
+        var code = Compile(Request(program, userDataCount: 9, tableBlock: true));
+        var instructions = Instructions(code).ToArray();
+        var loads = instructions.Where(i => i.Op == SpirvOp.Load && i.Words is [_, _, _, 2, 16]).ToArray();
+        Assert.Equal(vectorized, loads.Length != 0);
+        foreach (var load in loads)
+        {
+            var lanes = instructions.Where(i => i.Op == SpirvOp.CompositeExtract && i.Words[2] == load.Words[1])
+                .Select(i => i.Words[3]).Distinct().Order();
+            Assert.Equal(new uint[] { 0, 1, 2, 3 }, lanes);
+        }
+        Gen5MipStatisticsTests.ValidateWhenAvailable(code);
+    }
+
     [Fact]
     public void TableRecordOffsetNeedsOneConstant()
     {

@@ -41,4 +41,22 @@ public sealed class KernelPthreadCreateTests
             KernelMemoryCompatExports.Free(context);
         }
     }
+
+    [Fact]
+    public void CreateThreadHandle_FitsInFortyBitLockOwnerFields()
+    {
+        const ulong ownerFieldMask = (1UL << 40) - 1;
+        var handles = Enumerable.Range(0, 64)
+            .Select(index => KernelPthreadState.CreateThreadHandle($"owner-{index}"))
+            .ToArray();
+
+        Assert.Equal(handles.Length, handles.Distinct().Count());
+        Assert.All(handles, handle =>
+        {
+            Assert.Equal(handle, handle & ownerFieldMask);
+            Assert.True(KernelPthreadState.TryGetThreadIdentity(handle, out var identity));
+            Assert.Equal(identity.UniqueId, unchecked((ulong)Marshal.ReadInt64((nint)handle)));
+            Assert.Equal(0L, Marshal.ReadInt64((nint)handle, sizeof(ulong)));
+        });
+    }
 }

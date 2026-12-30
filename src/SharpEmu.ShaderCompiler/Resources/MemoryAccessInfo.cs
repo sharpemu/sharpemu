@@ -53,6 +53,8 @@ public enum ImageDimension : byte
     Dim2DMsaa,
     Dim2DMsaaArray,
     Cube,
+    Dim1DOn2D,
+    Dim1DArrayOn2DArray,
 }
 
 public enum ImageResourceClass : byte

@@ -2474,6 +2474,8 @@ public static partial class ResourceMaterializer
             }
 
             var storage = baseImage.ResourceClass == ImageResourceClass.Storage;
+            if (!storage && plan.SpecializeSampledImageDimension is { } specializeDimension)
+                dimension = specializeDimension(dimension, format);
             image = image with
             {
                 MipStatistics = recordPixelMipStatistics && !storage && (descriptor[5] & ResourceSnapshot.MipStatisticsEnableWordMask) != 0,

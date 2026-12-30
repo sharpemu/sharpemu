@@ -77,9 +77,9 @@ A selection of games tested with SharpEmu. This is not an exhaustive list of sup
 
 ### Experimental backward compatibility mode
 
-|               Bloodborne                   |                     Uncharted The Nathan Drake Collection                        |
+|               Bloodborne                   |                     InFamous Second Son                        |
 | :-----------------------------------------------------------: | :--------------------------------------------------------------------------------------------: |
-| ![BB](./.github/images/bloodborne.jpg) | ![Astro Bot](./.github/images/uncharted-1.jpg) |
+| ![BB](./.github/images/bloodborne.jpg) | ![InFamous SS](./.github/images/infamous-ss.jpg) |
 
 ## Status
 

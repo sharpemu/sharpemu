@@ -8,6 +8,7 @@ namespace SharpEmu.Libs.Gpu.Scheduling;
 
 public sealed partial class SubmissionScheduler
 {
+    private readonly ManualResetEventSlim _submissionTurn = new(true);
     private DeferredSubmitWorker? _submitWorker;
     private string? _deferredSubmitFailure;
 
@@ -19,9 +20,18 @@ public sealed partial class SubmissionScheduler
     // Queue operations owned by the render thread must stay after work already handed to the submit thread.
     internal void WaitForHandedOffSubmissions(ulong through = ulong.MaxValue)
     {
+        if (SubmissionsHeld && _timeline.LastSubmittedTick < through) ReleaseSubmissions();
         Volatile.Read(ref _submitWorker)?.Wait(through);
         ThrowIfDeferredSubmitFailed();
     }
+
+    internal bool SubmissionsHeld => !_submissionTurn.IsSet;
+
+    internal void HoldSubmissions() => _submissionTurn.Reset();
+
+    internal void ReleaseSubmissions() => _submissionTurn.Set();
+
+    internal void WaitForSubmissionTurn() => _submissionTurn.Wait();
 
     private sealed class DeferredSubmitWorker
     {
@@ -59,7 +69,7 @@ public sealed partial class SubmissionScheduler
             _owner._device.PrepareWorkerSubmit(CollectionsMarshal.AsSpan(_owner._deferredBuffers));
             lock (_gate)
             {
-                while (_batches.Count == MaxBatches) Monitor.Wait(_gate);
+                while (_batches.Count >= MaxBatches && !_owner.SubmissionsHeld) Monitor.Wait(_gate);
                 if (!_free.TryPop(out var batch)) batch = new Batch();
                 // Publish coverage before removing the ticks from the owner's pending list.
                 batch.ReadbackEnd = readbackEnd;
@@ -105,6 +115,7 @@ public sealed partial class SubmissionScheduler
                     if (!_batches.TryPeek(out batch)) return;
                 }
 
+                _owner.WaitForSubmissionTurn();
                 var last = batch.Ticks[^1];
                 string? error = null;
                 try

@@ -7,10 +7,10 @@ internal static class DescriptorBindingAliases
 {
     // What Apply needs equal, besides the group and the view, for two images to share a binding.
     private readonly record struct ImageUse(ImageResourceClass Class, ImageMipMode Mip, bool Read, bool Written, bool Atomic,
-        bool Depth, bool R128)
+        bool Depth, bool R128, int ViewSampler)
     {
         public static ImageUse Of(ImageResource image) => new(image.ResourceClass, image.MipMode, image.Read, image.Written,
-            image.Atomic, image.DepthCompare, image.R128);
+            image.Atomic, image.DepthCompare, image.R128, image.ViewSampler);
     }
 
     internal static bool SameUse(IReadOnlyList<ImageResource>? uses, int left, int right) =>
@@ -71,13 +71,11 @@ internal static class DescriptorBindingAliases
             if (specialization.ImageDescriptorGroups.Count != info.Images.Count)
                 throw new ResourcePlanException("The image descriptor groups do not match the resource table.");
             info.ImageBindings = new uint[info.Images.Count];
-            var bindings = new Dictionary<(uint Group, ImageSpecialization View, ImageResourceClass Class,
-                ImageMipMode Mip, bool Read, bool Written, bool Atomic, bool Depth, bool R128), uint>();
+            var bindings = new Dictionary<(uint Group, ImageSpecialization View, ImageUse Use), uint>();
             for (var index = 0; index < info.Images.Count; index++)
             {
                 var image = info.Images[index];
-                var key = (specialization.ImageDescriptorGroups[index], specialization.Images[index],
-                    image.ResourceClass, image.MipMode, image.Read, image.Written, image.Atomic, image.DepthCompare, image.R128);
+                var key = (specialization.ImageDescriptorGroups[index], specialization.Images[index], ImageUse.Of(image));
                 // Indirect tables retain their candidate order and contiguous mip elements.
                 if (image.IndirectRoot != DescriptorConstants.NoIndex || !bindings.TryGetValue(key, out var binding))
                 {

@@ -53,7 +53,9 @@ public sealed partial class ShaderResourcePlan
 
     public ScalarValueGraph Graph { get; }
     public BufferDescriptorNormalizer? NormalizeBufferDescriptor { get; private init; }
+    public Func<uint, (uint DataFormat, uint NumberFormat)?>? DecodeAdditionalBufferFormat { get; private init; }
     public ImageDescriptorNormalizer? NormalizeImageDescriptor { get; private init; }
+    public Func<ImageDimension, uint, ImageDimension>? SpecializeSampledImageDimension { get; private init; }
     public Func<long>? ImageNormalizationVersion { get; private init; }
     public ShaderStage Stage { get; }
     public ulong Hash { get; }
@@ -278,7 +280,10 @@ public sealed partial class ShaderResourcePlan
         ImageDescriptorNormalizer? normalizeImageDescriptor = null, Func<long>? imageNormalizationVersion = null,
         StableImageDescriptorLimits stableImageLimits = default, bool? scalarDataOnDevice = null,
         bool? deviceRecordCounts = null, bool? runtimeImageSwizzles = null, bool preferHeapRecords = false,
-        bool? runtimeBufferFormats = null, bool deviceWords = false)
+        bool? runtimeBufferFormats = null, bool deviceWords = false,
+        Func<ImageDimension, uint, ImageDimension>? specializeSampledImageDimension = null,
+        Func<uint, (uint DataFormat, uint NumberFormat)?>? decodeAdditionalBufferFormat = null,
+        bool samplerSelectedImageViews = false)
     {
         var finished = program;
         program = program.Held();
@@ -288,7 +293,9 @@ public sealed partial class ShaderResourcePlan
         var plan = new ShaderResourcePlan(graph, stage, hash)
         {
             NormalizeBufferDescriptor = normalizeBufferDescriptor,
+            DecodeAdditionalBufferFormat = decodeAdditionalBufferFormat,
             NormalizeImageDescriptor = normalizeImageDescriptor,
+            SpecializeSampledImageDimension = specializeSampledImageDimension,
             ImageNormalizationVersion = imageNormalizationVersion,
         };
         var recordCounts = DeviceRecordCountPlan.Create(graph, stage);
@@ -357,7 +364,8 @@ public sealed partial class ShaderResourcePlan
 
         // Diagnostics observe rewritten values before descriptor validation.
         beforeResourceTracking?.Invoke(plan);
-        var tracked = ResourceTracker.Track(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords);
+        var tracked = ResourceTracker.Track(plan, bindlessNullDescriptors, bindlessHeap, callRecords, preferHeapRecords,
+            samplerSelectedImageViews);
         plan.DescriptorSources = tracked.Sources;
         plan.Info = tracked.Info;
         plan.Info.NonUniformImageIndexing = bindlessHeap;

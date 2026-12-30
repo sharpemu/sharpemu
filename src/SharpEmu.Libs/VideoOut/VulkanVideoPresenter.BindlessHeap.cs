@@ -2171,7 +2171,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Called before each heap element's image lookup (tests count lookups).
-        internal Action? HeapImageLookupForTest;
+        internal Action? HeapImageLookupForTest = null;
 
         private void ResolveHeapEntry(HeapEntry entry)
         {
@@ -2512,7 +2512,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // Called for each write the queue records into the descriptor rows (tests count them).
-        internal Action? HeapIndexPublishForTest;
+        internal Action? HeapIndexPublishForTest = null;
 
         // The new indices of the elements one refresh writes again, by row word: the queue gets them together, one write per run
         // of adjacent words, instead of one fill and two barriers per element. No command that reads set 1 is recorded before

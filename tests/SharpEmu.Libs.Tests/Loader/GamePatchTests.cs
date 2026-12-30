@@ -23,6 +23,19 @@ public sealed partial class GamePatchTests : IDisposable
 
     public void Dispose() => Directory.Delete(_directory, recursive: true);
 
+    [Fact]
+    public void AddingDirectMemoryRequirementPreservesSelection()
+    {
+        var original = WritePatch();
+        Repository.SetEnabled("PPSA00001", original, true);
+        var xml = File.ReadAllText(XmlPath);
+        File.WriteAllText(XmlPath, xml.Replace("<Metadata ", "<Metadata AdditionalDmemMiB=\"4000\" "));
+
+        var active = Assert.Single(Repository.LoadActive("PPSA00001", original.AppVersion, Assert.Fail));
+        Assert.Equal(4000u, active.AdditionalDmemMiB);
+        Assert.Equal(original.Id, active.Id);
+    }
+
     private static string Xml(string lines, string version = "01.004.000", string executable = "eboot.bin") => $$"""
         <?xml version="1.0" encoding="utf-8"?>
         <Patch>

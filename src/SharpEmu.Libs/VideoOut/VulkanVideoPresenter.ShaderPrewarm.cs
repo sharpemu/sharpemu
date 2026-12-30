@@ -90,6 +90,22 @@ internal static unsafe partial class VulkanVideoPresenter
             _prewarmPool?.Start();
         }
 
+        // The frontend domain participates in the shader hash. A recording from a previous
+        // domain cannot be replayed under the current one, even with identical guest bytes.
+        private static bool IsCurrentRecording(ShaderCodeCapture code) =>
+            !Agc.AgcExports.SupersededShaderFrontend(code.FrontendDomain);
+
+        private static IReadOnlyList<T> SelectPrewarmRecords<T>(IReadOnlyList<T> records, Func<T, bool> available, string kind)
+        {
+            if (records.All(available)) return records;
+
+            var current = records.Where(available).ToList();
+            Console.Error.WriteLine(
+                $"[LOADER][INFO] Shader prewarm: excluded {records.Count - current.Count} {kind} records with superseded frontend domains. " +
+                "Active frontends will record shaders on use.");
+            return current;
+        }
+
         private bool StartShaderPrewarmCore()
         {
             if (_shaderPrewarmList is not null ||
@@ -142,6 +158,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _loadedPrewarmCache = [];
             IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> pending = list.LoadedComputeStarts();
             var missingCode = list.LoadedComputeCount - pending.Count;
+            pending = SelectPrewarmRecords(pending, static item => IsCurrentRecording(item.Code), "compute");
             if (PrewarmLinked != "all")
             {
                 var plain = pending.Where(static item => item.Record.Linked is null).ToList();
@@ -160,6 +177,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             IReadOnlyList<PipelinePrewarmItem> graphics = pipelines ? list.LoadedPipelines() : [];
             Interlocked.Add(ref _shaderPrewarmFailed, missingCode + pipelineCount - graphics.Count);
+            graphics = SelectPrewarmRecords(graphics, static item =>
+                IsCurrentRecording(item.Vertex.Code) && (item.Pixel is null || IsCurrentRecording(item.Pixel.Code)), "pipeline");
             var started = Stopwatch.GetTimestamp();
             if (pending.Count == 0 && graphics.Count == 0)
             {

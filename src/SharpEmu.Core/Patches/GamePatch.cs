@@ -24,6 +24,7 @@ public sealed partial record GamePatch(
 {
     public string PatchVersion { get; init; } = string.Empty;
     public bool Recommended { get; init; }
+    internal uint AdditionalDmemMiB { get; init; }
     public bool IsPatternVersion => string.Equals(AppVersion, "mask", StringComparison.OrdinalIgnoreCase);
 
     public bool MatchesVersion(string? version) =>
@@ -66,17 +67,31 @@ public sealed partial record GamePatch(
 
     internal static GamePatch Parse(string fileName, XElement metadata)
     {
+        // Adding a memory requirement to an existing patch must preserve saved selections.
+        var requirement = (string?)metadata.Attribute("AdditionalDmemMiB");
+        var identity = metadata;
+        if (requirement is not null)
+        {
+            identity = new XElement(metadata);
+            identity.Attribute("AdditionalDmemMiB")!.Remove();
+        }
         var id = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(
-            fileName + "\n" + metadata.ToString(SaveOptions.DisableFormatting))));
+            fileName + "\n" + identity.ToString(SaveOptions.DisableFormatting))));
         var name = (string?)metadata.Attribute("Name") ?? string.Empty;
         var author = (string?)metadata.Attribute("Author") ?? string.Empty;
         var note = (string?)metadata.Attribute("Note") ?? string.Empty;
         var version = (string?)metadata.Attribute("AppVer") ?? string.Empty;
         var executable = (string?)metadata.Attribute("AppElf") ?? string.Empty;
         var writes = new List<GamePatchWrite>();
+        uint additionalDmemMiB = 0;
         string? error = null;
         try
         {
+            if (requirement is not null &&
+                (!string.Equals(executable, "eboot.bin", StringComparison.OrdinalIgnoreCase) ||
+                 !uint.TryParse(requirement, NumberStyles.None, CultureInfo.InvariantCulture, out additionalDmemMiB)))
+                throw new FormatException("AdditionalDmemMiB requires an unsigned MiB count on eboot.bin.");
+
             if (string.IsNullOrWhiteSpace(name) || string.IsNullOrWhiteSpace(version) ||
                 string.IsNullOrWhiteSpace(executable) || executable.IndexOfAny(['/', '\\', ':']) >= 0)
             {
@@ -139,6 +154,7 @@ public sealed partial record GamePatch(
         return new GamePatch(id, fileName, name, author, note, version, executable, writes, error)
         {
             PatchVersion = (string?)metadata.Attribute("PatchVer") ?? string.Empty,
+            AdditionalDmemMiB = additionalDmemMiB,
         };
     }
 

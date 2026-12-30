@@ -14,7 +14,7 @@ public static class GuestMemoryLayout
     public const ulong GuestPage = 0x4000;
 }
 
-public readonly record struct TitleMemoryBudget(ulong DirectBytes, ulong FlexibleBytes)
+public readonly record struct TitleMemoryBudget(ulong DirectBytes, ulong FlexibleBytes, ulong WiredFlexibleBytes = 0, ulong HostDirectBytes = 0)
 {
     // Base PS5 application pool after its 64 MiB system cache reservation.
     private const ulong MiB = 1UL << 20;

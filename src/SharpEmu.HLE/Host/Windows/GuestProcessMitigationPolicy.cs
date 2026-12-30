@@ -13,5 +13,11 @@ public static class GuestProcessMitigationPolicy
     // Limit startup address variance without disabling bottom-up randomization.
     public const ulong Primary = ControlFlowGuardAlwaysOff | HighEntropyAddressRandomizationAlwaysOff;
 
+    // With high entropy forced off, even the suspended child's initial stack can
+    // occupy the low addresses required by a non-relocatable executable.
+    public static ulong PrimaryForImage(bool fixedAddress) => fixedAddress ? ControlFlowGuardAlwaysOff : Primary;
+
+    public const string FixedAddressChildFlag = "--sharpemu-fixed-address-child";
+
     public const ulong Secondary = UserShadowStacksAlwaysOff | UserContextInstructionPointerValidationAlwaysOff;
 }

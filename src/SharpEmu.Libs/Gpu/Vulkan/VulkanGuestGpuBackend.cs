@@ -79,6 +79,8 @@ internal sealed class VulkanGuestGpuBackend : IGuestGpuBackend
     public void RunAfterPendingCommandStreams(Action work) =>
         VulkanVideoPresenter.RunAfterPendingCommandStreams(work);
 
+    public void WaitForCapturedFlip() => VulkanVideoPresenter.WaitForCapturedFlip();
+
     public void RegisterKnownDisplayBuffer(ulong address, uint guestFormat) =>
         VulkanVideoPresenter.RegisterKnownDisplayBuffer(address, guestFormat);
 

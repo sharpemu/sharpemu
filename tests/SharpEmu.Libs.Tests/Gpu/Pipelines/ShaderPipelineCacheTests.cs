@@ -975,6 +975,24 @@ public sealed class ShaderPipelineCacheTests : IDisposable
     }
 
     [Fact]
+    public void NoAttachments_AllowSixteenCoverageSamplesOnlyWhenAdvertised()
+    {
+        var banks = Banks();
+        banks.Context.AntialiasingConfig.SampleCountLog2 = 4;
+        var programs = Programs();
+        var rendering = new RenderingState { Samples = 1 };
+        GraphicsPipelineDescription Build(SampleCountFlags supported) => ShaderPipelineCache.BuildGraphicsDescription(
+            [], default, programs.VertexInput, programs.PixelInput, banks.Context, in rendering, PrimitiveTopology.TriangleList,
+            false, false, programs.Vertex, programs.Pixel, supported);
+
+        var description = Build(SampleCountFlags.Count1Bit | SampleCountFlags.Count16Bit);
+        Assert.Equal(16u, description.StaticParameters.Samples);
+        Assert.Equal(SampleCountFlags.Count16Bit, PipelineStaticParameters.VulkanRasterizationSamples(description.StaticParameters.Samples));
+        var fatal = Assert.Throws<SchedulerFatalException>(() => Build(SampleCountFlags.Count1Bit | SampleCountFlags.Count8Bit));
+        Assert.Contains("samples=16", fatal.Message);
+    }
+
+    [Fact]
     public void NoAttachments_AtAnUnsupportedSampleCount_AreFatal()
     {
         var banks = Banks();

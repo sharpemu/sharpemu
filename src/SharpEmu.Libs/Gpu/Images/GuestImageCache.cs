@@ -305,27 +305,32 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
     }
 
-    // The same hand-over for a texture that already exists: it holds guest contents, and an image of another shape
-    // has drawn into its memory since (a transient heap; Ghost of Yotei's upscaler samples R16F 1080p memory that its
-    // dynamic-resolution R8 targets draw each frame, and kept the bytes of the frame the texture was made in).
+    // The same hand-over for a texture that already exists: an image of another shape can draw into its memory
+    // after the texture was uploaded or written by the GPU. The newer writer owns the overlapping bytes.
     // Another size of the same surface that drew since gives its shared rectangle, as it does to a new size.
     private void HandOverNewerImagesToTexture(ResourceSlotIdentifier imageIdentifier)
     {
         GuestSpan range;
         using (var held = _lock.Hold())
         {
-            if (_slots.TryGet(imageIdentifier) is not { } image || !SharesStartWithAnotherImage(image))
+            if (_slots.TryGet(imageIdentifier) is not { Registered: true } image || !SharesStartWithAnotherImage(image) ||
+                !HasNewerGpuWriterAtStart(imageIdentifier, image))
             {
                 return;
             }
 
-            if (image.Registered)
+            SyncResizedSibling(imageIdentifier);
+
+            var newest = FindNewerImageOfAnotherLayout(imageIdentifier, image);
+            if (!newest.IsValid)
             {
-                SyncResizedSibling(imageIdentifier);
+                return;
             }
 
-            if (!HasNewerImageOfAnotherShape(imageIdentifier, image))
+            var source = _slots[newest];
+            if (CanCopyGuestLayoutAlias(image, source))
             {
+                CopyWholeImage(imageIdentifier, newest);
                 return;
             }
 
@@ -345,11 +350,26 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
     // Whether a texture use must first take what another image drew into its memory (HandOverNewerImagesToTexture).
     private bool HasNewerImageContents(ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
-        image.Registered && SharesStartWithAnotherImage(image) &&
-        (FindNewerResizedSibling(imageIdentifier).IsValid || HasNewerImageOfAnotherShape(imageIdentifier, image));
+        image.Registered && SharesStartWithAnotherImage(image) && HasNewerGpuWriterAtStart(imageIdentifier, image) &&
+        (FindNewerResizedSibling(imageIdentifier).IsValid || FindNewerImageOfAnotherLayout(imageIdentifier, image).IsValid);
 
     private bool SharesStartWithAnotherImage(CachedImage image) =>
         _registeredStarts.TryGetValue(image.Description.Data.Address, out var registered) && registered > (image.Registered ? 1 : 0);
+
+    private bool HasNewerGpuWriterAtStart(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    {
+        foreach (var otherIdentifier in FindImagesInRange(image.Description.Data.Address, 1, pageOverlap: false))
+        {
+            if (otherIdentifier != imageIdentifier &&
+                _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true } other &&
+                !other.DepthOwner.IsValid && other.GpuWriteSequence > image.GpuWriteSequence)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // Another extent, pitch, texel size or tiling lays the same bytes out differently. Ghost of Yotei's upscaler samples
     // an R16F 1080p Standard256B texture over the memory of an R8 1080p render target, the same extent and pitch.
@@ -360,31 +380,48 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // One has more levels and the other more layers, so the levels lie elsewhere.
     private static bool LieApart(SubresourceCount left, SubresourceCount right) => !left.Covers(right) && !right.Covers(left);
 
-    // Whether this guest-content texture shares its start address with a GPU-written image of another layout, the
-    // overlap a new image takes over at its creation (LookUpImage); same-layout aliases and resize siblings keep their own
-    // copies (SynchronizeAliases, SyncResizedSibling). Such images are over the texture's first byte. The caller holds the lock.
-    private bool HasNewerImageOfAnotherShape(ResourceSlotIdentifier imageIdentifier, CachedImage image)
+    // Find the newest GPU write at the texture's start address that uses another layout. Same-layout aliases and resize
+    // siblings keep their own copies (SynchronizeAliases, SyncResizedSibling). The caller holds the lock.
+    private ResourceSlotIdentifier FindNewerImageOfAnotherLayout(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
         ref readonly var info = ref image.Description;
-        if (!image.Registered || image.IsGpuModified || image.DepthOwner.IsValid || info.IsDepth || ImageDescription.IsEmptyRange(info.Data))
+        if (!image.Registered || image.DepthOwner.IsValid || info.IsDepth || ImageDescription.IsEmptyRange(info.Data))
         {
-            return false;
+            return ResourceSlotIdentifier.Invalid;
         }
 
+        var newest = ResourceSlotIdentifier.Invalid;
+        var newestWrite = image.GpuWriteSequence;
         foreach (var otherIdentifier in FindImagesInRange(info.Data.Address, 1, pageOverlap: false))
         {
             if (otherIdentifier != imageIdentifier &&
                 _slots.TryGet(otherIdentifier) is { Registered: true, IsGpuModified: true, SafeToDownload: true, RawWriteAfterGpuWrite: false } other &&
                 !other.DepthOwner.IsValid && !other.Description.IsDepth && other.Description.Data.Address == info.Data.Address &&
+                other.GpuWriteSequence > newestWrite &&
                 HasAnotherLayout(info, other.Description) &&
                 !IsSameLayoutAlias(info, other.Description) && !IsResizeSibling(info, other.Description) &&
                 !HasNewerHandedOverImage(otherIdentifier, other))
             {
-                return true;
+                newest = otherIdentifier;
+                newestWrite = other.GpuWriteSequence;
             }
         }
 
-        return false;
+        return newest;
+    }
+
+    // These views describe one guest surface. Copy texels between the host images, whose transfer layouts can differ.
+    private static bool CanCopyGuestLayoutAlias(CachedImage image, CachedImage source)
+    {
+        ref readonly var destination = ref image.Description;
+        ref readonly var origin = ref source.Description;
+        return destination.GuestLayoutKey != 0 && destination.GuestLayoutKey == origin.GuestLayoutKey &&
+            !image.IsCpuDirty && !image.IsBufferModified && destination.Bgra16 == origin.Bgra16 &&
+            destination.Type == GuestImageType.Color2D && origin.Type == GuestImageType.Color2D &&
+            destination.Resources == SubresourceCount.Single && origin.Resources == SubresourceCount.Single &&
+            destination.FirstLevel == 0 && origin.FirstLevel == 0 && destination.Samples == 1 && origin.Samples == 1 &&
+            destination.BytesPerBlock == origin.BytesPerBlock && SameExtent(destination.Extent, origin.Extent) &&
+            image.Backing.Format == source.Backing.Format;
     }
 
     private ResourceSlotIdentifier LookUpImage(ref ImageRequest request, bool exactFormat)

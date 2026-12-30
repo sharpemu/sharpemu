@@ -18,11 +18,14 @@ public static unsafe class WindowsGuestAddressReservation
     private const uint DecommitMemory = 0x4000;
     private const uint NoAccess = 0x1;
 
-    public static void PrepareAndResume(nint process, nint thread)
+    public static void PrepareAndResume(nint process, nint thread) => PrepareAndResume(process, thread, false);
+
+    public static void PrepareAndResume(nint process, nint thread, bool fixedAddress)
     {
-        // The child must remain suspended until both ranges are protected from runtime allocations.
-        if (!ReserveRange(process, ImageStart, ImageSize, ReserveMemory) ||
-            !ReserveRange(process, DataStart, DataSize, ReserveMemory | ReservePlaceholder))
+        // With normal high-entropy ASLR the host may already occupy parts of the high
+        // ranges. GuestSpaceOwner reserves the free portions in that case.
+        if (!fixedAddress && (!ReserveRange(process, ImageStart, ImageSize, ReserveMemory) ||
+            !ReserveRange(process, DataStart, DataSize, ReserveMemory | ReservePlaceholder)))
         {
             var error = Marshal.GetLastWin32Error();
             TerminateProcess(process, 5);

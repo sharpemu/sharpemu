@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.GnmMode.Shaders;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
@@ -29,6 +30,36 @@ public sealed class RuntimeBufferFormatDeviceTests(HeadlessVulkanFixture fixture
         1 | (1 << 3) | (1 << 6) | (1 << 9),
         7 | (6 << 3) | (5 << 6) | (4 << 9),
     ];
+
+    [Fact]
+    public void FullRangeSignedNormalizedBufferDecodesBothEndpointsAndTheTwoCodesNearZero()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var program = Program(MoveScalar(0, 126, 1), MoveScalar(4, 127, 0), MoveVectorFromScalar(8, 0, 16),
+            BufferAccess(16, "BufferLoadFormatXyzw", 8, dwords: 4, vectorData: 4, offsetEnabled: true),
+            BufferAccess(24, "BufferStoreDwordx4", 12, dwords: 4, vectorData: 4), EndProgram(32));
+        var frontend = new GcnShaderFrontend();
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0, 0, 64, runtimeBufferFormats: true,
+            decodeAdditionalBufferFormat: frontend.DecodeAdditionalBufferFormat);
+        var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 64, LocalSizeX = 64 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var input = new byte[RangeBytes];
+        new byte[] { 0, 0x80, 0xFF, 0xFF, 0, 0, 0xFF, 0x7F }.CopyTo(input, 0);
+        var buffers = Buffers(runner, input);
+        const uint legacyFormat = (12u << 15) | (6u << 12);
+        var descriptor = GcnBufferDescriptor.Normalize([0x1000, 0, RangeBytes, legacyFormat | DescriptorConstants.IdentityDestinationSelect]);
+
+        var values = Run(harness, runner, buffers, descriptor[3], 0);
+        Assert.Equal(new[] { -1f, -1f / 65535, 1f / 65535, 1f }, Enumerable.Range(0, 4).Select(i => BitConverter.ToSingle(values, i * 4)));
+        Assert.All(Run(harness, runner, buffers, descriptor[3], 40), value => Assert.Equal(0, value));
+        harness.AssertNoValidationMessages();
+    }
 
     [Fact]
     public void RuntimeFormatsReadWhatBakedFormatsRead()

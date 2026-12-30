@@ -102,6 +102,7 @@ internal sealed unsafe class VulkanAsyncReadback : IDisposable
 
     private void SendPending()
     {
+        _scheduler.WaitForSubmissionTurn();
         lock (_gate)
         {
             _sending = false;

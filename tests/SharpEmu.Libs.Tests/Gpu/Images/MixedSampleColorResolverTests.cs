@@ -297,8 +297,10 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
         return GatePrerequisites.Ready(fixture.Vulkan) && fixture.Vulkan!.DeviceInfo.StorageImageMultisampleSupported;
     }
 
-    [Fact]
-    public void ADrawIntoTheTemporaryWritesEveryPixelAnySampleCovered()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ADrawIntoTheTemporaryWritesEveryPixelAnySampleCovered(bool clear)
     {
         if (!Ready(out var vulkan)) return;
         using var harness = new ImageTestHarness(vulkan);
@@ -310,7 +312,10 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
         harness.Run(() =>
         {
             var command = new CommandBuffer(harness.Scheduler.Current.Handle);
-            var scope = resolver.Begin(command, [Target(real)], Size, Size, 1, 4);
+            var green = new ClearColorValue { Float32_1 = 1f, Float32_3 = 1f };
+            var scope = resolver.Begin(command, [Target(real, clear, green)], Size, Size, 1, 4, allowLoadClear: true);
+            Assert.Equal(clear, scope.Items[0].ClearOnLoad);
+            Assert.Equal(clear ? 0L : 1L, resolver.Broadcasts);
             depth.Transition(AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit, null, command);
             var depthView = depth.GetOrCreateView(ImageViewDescription.Default with
             {
@@ -319,7 +324,8 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
             var color = new RenderingAttachmentInfo
             {
                 SType = StructureType.RenderingAttachmentInfo, ImageView = scope.Items[0].Attachment, ImageLayout = ImageLayout.General,
-                LoadOp = AttachmentLoadOp.Load, StoreOp = AttachmentStoreOp.Store,
+                LoadOp = scope.Items[0].ClearOnLoad ? AttachmentLoadOp.Clear : AttachmentLoadOp.Load,
+                ClearValue = new ClearValue { Color = green }, StoreOp = AttachmentStoreOp.Store,
             };
             var depthInfo = new RenderingAttachmentInfo
             {
@@ -350,8 +356,9 @@ public sealed unsafe class MixedSampleColorResolverDeviceTests(HeadlessVulkanFix
         // The hypotenuse crosses these pixels: some of their samples are covered, so the pixel takes the shaded value.
         for (uint x = 0; x < Size; x++) Assert.Equal(Shaded, Texel(pixels, x, Size - 1 - x));
         // Beyond the hypotenuse nothing is covered and the pixel keeps its value.
-        Assert.Equal(Original, Texel(pixels, 7, 7));
-        Assert.Equal(Original, Texel(pixels, 6, 5));
+        byte[] untouched = clear ? [0, 255, 0, 255] : Original;
+        Assert.Equal(untouched, Texel(pixels, 7, 7));
+        Assert.Equal(untouched, Texel(pixels, 6, 5));
         Assert.Equal(1, resolver.TemporaryCount);
         Assert.Equal(1, resolver.FreeTemporaryCount);
         Assert.Equal(1, resolver.Begins);

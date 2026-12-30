@@ -61,10 +61,10 @@ internal static class GnmDepthTargets
             switch (start + (uint)index)
             {
                 case ContextRegisterOffset.DbDepthControl:
-                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[RequestedDepthControl] = values[index];
+                    GnmCommandPackets.KeepRawRegister(interpreter, RequestedDepthControl, values[index]);
                     break;
                 case ContextRegisterOffset.DbRenderControl:
-                    interpreter.TypedRegisters.UnmodeledTableRegistersForWrite[RequestedRenderControl] = values[index];
+                    GnmCommandPackets.KeepRawRegister(interpreter, RequestedRenderControl, values[index]);
                     break;
                 case ContextRegisterOffset.DbZReadBase: guest.ZRead = address; break;
                 case ContextRegisterOffset.DbZWriteBase: guest.ZWrite = address; break;
@@ -114,6 +114,15 @@ internal static class GnmDepthTargets
                 hostStencilWrite = stencilWrite == stencilRead ? hostStencilRead
                     : Place(stencilWrite, Plane.Stencil, (ulong)stencilSize.Size * layers, stencilSize.Align, slicePixels);
             }
+            if (hasStencil && depth.SamplesLog2 == 0)
+            {
+                if (stencilRead != 0)
+                    GcnImageDescriptor.ObserveDepthTarget(stencilRead, hostStencilRead, width, height, layers,
+                        GuestPixelFormat.Bits8UInt, slicePixels, (ulong)stencilSize.Size * layers);
+                if (stencilWrite != 0 && stencilWrite != stencilRead)
+                    GcnImageDescriptor.ObserveDepthTarget(stencilWrite, hostStencilWrite, width, height, layers,
+                        GuestPixelFormat.Bits8UInt, slicePixels, (ulong)stencilSize.Size * layers);
+            }
             if (depth.HtileAcceleration)
                 hostHtile = Place(htile, Plane.Htile, (ulong)htileSize.Size * layers, htileSize.Align, 0);
             if (GnmDiagnostics.Log && ReportedBindings.Count < 128)
@@ -129,10 +138,10 @@ internal static class GnmDepthTargets
             {
                 if (zRead != 0)
                     GcnImageDescriptor.ObserveDepthTarget(zRead, hostZRead, width, height, layers, rule.GuestFormat,
-                        allocatedDepth, (ulong)depthSize.Size * layers);
+                        allocatedDepth, (ulong)depthSize.Size * layers, depth.SamplesLog2);
                 if (zWrite != 0 && zWrite != zRead)
                     GcnImageDescriptor.ObserveDepthTarget(zWrite, hostZWrite, width, height, layers, rule.GuestFormat,
-                        allocatedDepth, (ulong)depthSize.Size * layers);
+                        allocatedDepth, (ulong)depthSize.Size * layers, depth.SamplesLog2);
             }
         }
 

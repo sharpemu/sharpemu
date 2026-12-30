@@ -97,6 +97,8 @@ internal sealed class EmulatorProcess : IDisposable
     /// </summary>
     public bool SandboxEnabled { get; set; } = SandboxLaunchPolicy.GuiDefault;
 
+    internal bool FixedAddressImage { get; set; }
+
     internal string? HomebrewModulePath { get; init; }
 
     public void Start(string exePath, IReadOnlyList<string> arguments, string? workingDirectory,
@@ -400,7 +402,7 @@ internal sealed class EmulatorProcess : IDisposable
             }
 
             mitigationPolicies = Marshal.AllocHGlobal(sizeof(ulong) * 2);
-            Marshal.WriteInt64(mitigationPolicies, unchecked((long)GuestProcessMitigationPolicy.Primary));
+            Marshal.WriteInt64(mitigationPolicies, unchecked((long)GuestProcessMitigationPolicy.PrimaryForImage(FixedAddressImage)));
             Marshal.WriteInt64(
                 nint.Add(mitigationPolicies, sizeof(long)),
                 unchecked((long)GuestProcessMitigationPolicy.Secondary));
@@ -443,7 +445,10 @@ internal sealed class EmulatorProcess : IDisposable
             startup.StartupInfo.StdError = stderrWrite;
             startup.AttributeList = attributeList;
 
-            var childArguments = new List<string>(arguments.Count + 1) { MitigatedChildFlag };
+            var childArguments = new List<string>(arguments.Count + 1)
+            {
+                FixedAddressImage ? GuestProcessMitigationPolicy.FixedAddressChildFlag : MitigatedChildFlag
+            };
             childArguments.AddRange(arguments);
             var commandLine = new StringBuilder(BuildCommandLine(exePath, childArguments));
             ProcessInformation processInfo;
@@ -504,7 +509,7 @@ internal sealed class EmulatorProcess : IDisposable
                 }
             }
 
-            WindowsGuestAddressReservation.PrepareAndResume(processHandle, threadHandle);
+            WindowsGuestAddressReservation.PrepareAndResume(processHandle, threadHandle, FixedAddressImage);
             CloseHandle(stdoutWrite);
             stdoutWrite = 0;
             CloseHandle(stderrWrite);

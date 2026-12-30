@@ -36,7 +36,9 @@ public readonly record struct ColorTargetWords(
     public uint Width => (Attrib2 >> 14) & 0x3FFF;
     public uint MaxMip => (Attrib2 >> 28) & 0xF;
     public uint Depth => Attrib3 & 0x1FFF;
-    public GuestTileMode TileMode => (GuestTileMode)((Attrib3 >> 14) & 0x1F);
+    internal GuestTileMode? TileOverride { get; init; }
+    internal uint GuestLayoutKey { get; init; }
+    public GuestTileMode TileMode => TileOverride ?? (GuestTileMode)((Attrib3 >> 14) & 0x1F);
     public uint Dimension => (Attrib3 >> 24) & 0x3;
     public bool WriteVrsRateHintToCmask => (Attrib3 & (1u << 31)) != 0;
     public bool DataWriteOnDccClearToRegister => ((DccControl >> 19) & 0x1) != 0;

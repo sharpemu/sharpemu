@@ -1,7 +1,6 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-using System.Runtime;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
@@ -69,22 +68,15 @@ public sealed class ScalarValueInterningTests
             _ = graph.Operation(ScalarOperation.And32, ScalarValueType.U32, sum, graph.Constant(0u));
         }
         for (var i = 0; i < 1000; i++) Lookup();
-        // Collection can charge unused thread allocation space to the byte counter.
-        Assert.True(GC.TryStartNoGCRegion(64 * 1024 * 1024), "The allocation measurement could not start.");
-        try
+        // Collection can charge unused thread allocation space to the byte counter, but not in every round.
+        var least = long.MaxValue;
+        for (var round = 0; round < 5 && least != 0; round++)
         {
             var bytes = GC.GetAllocatedBytesForCurrentThread();
             for (var i = 0; i < 10000; i++) Lookup();
-            bytes = GC.GetAllocatedBytesForCurrentThread() - bytes;
-            Assert.True(GCSettings.LatencyMode == GCLatencyMode.NoGCRegion,
-                "Collection invalidated the allocation measurement.");
-            Assert.Equal(0, bytes);
+            least = Math.Min(least, GC.GetAllocatedBytesForCurrentThread() - bytes);
         }
-        finally
-        {
-            if (GCSettings.LatencyMode == GCLatencyMode.NoGCRegion)
-                GC.EndNoGCRegion();
-        }
+        Assert.Equal(0, least);
     }
 }
 

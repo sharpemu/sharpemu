@@ -172,7 +172,7 @@ public sealed class DataShareOutOfRangeDeviceTests(HeadlessVulkanFixture fixture
             LocalSizeX = threads, ThreadCountX = threads, WaveSize = 32, LocalDataShareDwords = ldsDwords,
         };
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
-        using var harness = new ImageTestHarness(fixture.Vulkan);
+        using var harness = new ImageTestHarness(fixture.Vulkan!);
         using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
         var result = runner.CreateBuffer(ResultBytes);
         var registers = new uint[256];

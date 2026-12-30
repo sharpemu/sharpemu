@@ -71,6 +71,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var items = list.LoadedGraphicsPrewarm();
             var missing = list.LoadedPixelCount + list.LoadedPreRasterizationCount - items.Count;
+            items = SelectPrewarmRecords(items, static item => item switch
+            {
+                PixelPrewarmItem pixel => IsCurrentRecording(pixel.Code),
+                PreRasterizationPrewarmItem part => IsCurrentRecording(part.Code),
+                _ => true,
+            }, "graphics library");
             // A pixel item builds the part early pixel libraries build (PixelProgramCreated); without them, draws compile their
             // pixel parts for their own sample states.
             IReadOnlyList<GraphicsPrewarmItem> pending = _earlyPixelLibraries

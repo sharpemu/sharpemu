@@ -59,6 +59,93 @@ public sealed class KernelBackedMemoryTests
     }
 
     [Fact]
+    public void WiredImagesReduceOnlyTheAvailableFlexibleMemory()
+    {
+        const ulong MiB = 1UL << 20;
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, new TitleMemoryBudget(4978 * MiB, 206 * MiB, 70 * MiB));
+        var ctx = test.Context;
+
+        ulong Query(Func<CpuContext, int> export)
+        {
+            ctx[CpuRegister.Rdi] = test.Output;
+            Assert.Equal(0, export(ctx));
+            Assert.True(ctx.TryReadUInt64(test.Output, out var value));
+            return value;
+        }
+
+        Assert.Equal(206 * MiB, Query(KernelMemoryCompatExports.KernelConfiguredFlexibleMemorySize));
+        Assert.Equal(136 * MiB, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        Assert.True(KernelMemoryCompatExports.TryWireFlexibleImage(4 * MiB));
+        Assert.False(KernelMemoryCompatExports.TryWireFlexibleImage(133 * MiB));
+        Assert.Equal(132 * MiB, Query(KernelMemoryCompatExports.KernelAvailableFlexibleMemorySize));
+        Assert.True(ctx.TryWriteUInt64(test.Output, 0));
+        ctx[CpuRegister.Rdi] = test.Output;
+        ctx[CpuRegister.Rsi] = 133 * MiB;
+        ctx[CpuRegister.Rdx] = 0x33;
+        ctx[CpuRegister.Rcx] = 0;
+        Assert.Equal(unchecked((int)0x8002000C), KernelMemoryCompatExports.KernelMapFlexibleMemory(ctx));
+    }
+
+    [Fact]
+    public void HostDirectReserveStaysOutsideTheGuestDirectMemory()
+    {
+        const ulong MiB = 1UL << 20;
+        const ulong Guest = 64 * MiB;
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, new TitleMemoryBudget(Guest, 206 * MiB, 0, 32 * MiB));
+        var ctx = test.Context;
+
+        ulong AvailableDirect()
+        {
+            ctx[CpuRegister.Rdi] = test.Output;
+            ctx[CpuRegister.Rsi] = ctx[CpuRegister.Rdx] = ctx[CpuRegister.Rcx] = ctx[CpuRegister.R8] = 0;
+            Assert.Equal(0, KernelMemoryCompatExports.KernelAvailableDirectMemorySize(ctx));
+            Assert.True(ctx.TryReadUInt64(test.Output, out var value));
+            return value;
+        }
+
+        _ = KernelMemoryCompatExports.KernelGetDirectMemorySize(ctx);
+        Assert.Equal(Guest, ctx[CpuRegister.Rax]);
+        Assert.Equal(Guest, AvailableDirect());
+        Assert.True(KernelMemoryCompatExports.TryAllocateHostDirectMemory(16 * MiB, 0x10000, out var host));
+        Assert.True(host >= Guest);
+        Assert.Equal(Guest, AvailableDirect());
+
+        test.Allocate(0, Guest);
+        Assert.Equal(0UL, AvailableDirect());
+        Assert.True(ctx.TryWriteUInt64(test.Output, 0));
+        ctx[CpuRegister.Rdi] = 0x4000;
+        ctx[CpuRegister.Rsi] = 0;
+        ctx[CpuRegister.Rdx] = 0;
+        ctx[CpuRegister.Rcx] = test.Output;
+        Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_ERROR_TRY_AGAIN, KernelMemoryCompatExports.KernelAllocateMainDirectMemory(ctx));
+
+        ctx[CpuRegister.Rdi] = 0;
+        ctx[CpuRegister.Rsi] = 1;
+        ctx[CpuRegister.Rdx] = test.Output;
+        ctx[CpuRegister.Rcx] = 24;
+        Assert.Equal(0, KernelMemoryCompatExports.KernelDirectMemoryQuery(ctx));
+        Assert.True(ctx.TryReadUInt64(test.Output + 8, out var end));
+        Assert.Equal(Guest, end);
+        ctx[CpuRegister.Rdi] = host;
+        Assert.NotEqual(0, KernelMemoryCompatExports.KernelDirectMemoryQuery(ctx));
+
+        KernelMemoryCompatExports.ReleaseHostDirectMemory(host, 16 * MiB);
+        Assert.True(KernelMemoryCompatExports.TryAllocateHostDirectMemory(32 * MiB, 0x10000, out _));
+        Assert.False(KernelMemoryCompatExports.TryAllocateHostDirectMemory(0x4000, 0x4000, out _));
+    }
+
+    [Fact]
+    public void ImagesLargerThanTheFlexibleBudgetAreRejected()
+    {
+        const ulong MiB = 1UL << 20;
+        using var test = new BackedKernelMemory(GuestMemoryLayout.BackingBytes);
+        Assert.Throws<InvalidOperationException>(() =>
+            KernelMemoryCompatExports.ConfigureTitleMemory(test.Memory, new TitleMemoryBudget(4978 * MiB, 206 * MiB, 207 * MiB)));
+    }
+
+    [Fact]
     public void ProTitlePageTablesAreCheckedAgainstTheProBudget()
     {
         const ulong MiB = 1UL << 20;
