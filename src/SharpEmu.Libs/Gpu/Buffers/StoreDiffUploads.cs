@@ -183,8 +183,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
-    // Apply packs the runs of each diffed page together. Replaced bytes can come last,
-    // so offsets need not increase. A copy crossing a page always takes the ordinary path.
+    // Apply puts the runs of each diffed page behind each other. A copy crossing a page always takes the ordinary path.
     private static bool FitsPage(ulong bufferAddress, in BufferCopy copy, ulong page)
     {
         var offset = bufferAddress + copy.DstOffset - page;
@@ -193,21 +192,21 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
 
     // The report gate stays held across the upload. Removing a tracked page once
     // covers every run on it, but untracked pages still need byte-exact coverage.
-    internal int AddReadBack(ReadBackSet readBack, ulong bufferAddress, ReadOnlySpan<BufferCopy> copies)
+    internal void AddReadBack(ReadBackSet readBack, ulong bufferAddress, ReadOnlySpan<BufferCopy> copies)
     {
-        var address = bufferAddress + copies[0].DstOffset;
-        var page = address & ~PageMask;
-        if (copies.Length > 1 && FitsPage(bufferAddress, copies[0], page) &&
-            FitsPage(bufferAddress, copies[1], page) && AnyTracked(page, PageBytes))
+        var removed = ulong.MaxValue;
+        lock (_lock)
         {
-            readBack.Remove(page, PageBytes);
-            var count = 2;
-            while (count < copies.Length && FitsPage(bufferAddress, copies[count], page)) count++;
-            return count;
+            foreach (ref readonly var copy in copies)
+            {
+                var address = bufferAddress + copy.DstOffset;
+                var page = address & ~PageMask;
+                if (!FitsPage(bufferAddress, copy, page)) AddReadBack(readBack, address, copy.Size);
+                else if (page == removed) continue;
+                else if (!_tracked.Contains(page)) readBack.Add(address, copy.Size);
+                else readBack.Remove(removed = page, PageBytes);
+            }
         }
-
-        AddReadBack(readBack, address, copies[0].Size);
-        return 1;
     }
 
     // Add only gaps between tracked runs. Even a partial copy of a tracked page takes
@@ -581,12 +580,14 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private void ReleaseStagedPagesLocked(ulong bufferAddress, ReadOnlySpan<BufferCopy> regions)
     {
         // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
+        var last = ulong.MaxValue;
         foreach (var copy in regions)
         {
             var address = bufferAddress + copy.DstOffset;
             for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
             {
-                if (ExpectsStores(page)) ReleaseKept(page);
+                if (page != last && ExpectsStores(page)) ReleaseKept(page);
+                last = page;
             }
         }
     }

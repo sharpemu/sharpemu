@@ -5900,8 +5900,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (!inRegions)
         {
             using var gate = _reportGate.EnterScope();
-            for (var index = 0; index < regions.Length;)
-                index += _storeDiff.AddReadBack(_readBack, buffer.CpuAddress, regions[index..]);
+            _storeDiff.AddReadBack(_readBack, buffer.CpuAddress, regions);
         }
 
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-upload", guestAddress, size, $"bytes={totalSize} copies={regions.Length}");

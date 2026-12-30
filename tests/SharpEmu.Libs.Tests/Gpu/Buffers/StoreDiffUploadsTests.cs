@@ -73,11 +73,8 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         var set = new ReadBackSet();
         set.Add(page, page);
         BufferCopy[] copies = [new(0, 10, 1), new(1, 7, 2), new(3, page - 1, 2), new(5, page + 4, 1), new(6, page + 9, 3)];
-        Assert.Equal(2, uploads.AddReadBack(set, page, copies));
+        uploads.AddReadBack(set, page, copies);
         Assert.False(set.Overlaps(page, page));
-        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(2)));
-        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(3)));
-        Assert.Equal(1, uploads.AddReadBack(set, page, copies.AsSpan(4)));
         Assert.True(set.Contains(2 * page, 1));
         Assert.False(set.Overlaps(2 * page + 1, 3));
         Assert.True(set.Contains(2 * page + 4, 1));
@@ -185,6 +182,7 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
             var expected = new SpanSet();
             var actual = new ReadBackSet();
+            var together = new ReadBackSet();
             for (var batch = 0; batch < 40; batch++)
             {
                 // Old coverage can extend outside both ends of a partial upload.
@@ -192,27 +190,37 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
                 var length = (ulong)random.Next(1, space - (int)old + 1);
                 expected.Add(old, length);
                 actual.Add(old, length);
-                for (var copy = random.Next(1, 6); copy > 0; copy--)
+                together.Add(old, length);
+                var copies = new List<BufferCopy>();
+                var address = 0UL;
+                for (var copy = random.Next(1, 12); copy > 0; copy--)
                 {
-                    var address = (ulong)random.Next(space);
-                    var size = (ulong)random.Next(1, Math.Min(8 * page, space - (int)address) + 1);
+                    // Half of them are short runs, often on the page of the one before.
+                    var isRun = random.Next(2) == 0;
+                    address = isRun && random.Next(4) != 0 ? (address & ~(ulong)(page - 1)) + (ulong)random.Next(page) : (ulong)random.Next(space);
+                    var size = (ulong)random.Next(1, Math.Min(isRun ? 200 : 8 * page, space - (int)address) + 1);
+                    copies.Add(new BufferCopy(0, address, size));
                     expected.Add(address, size);
                     foreach (var start in tracked)
                         if (start < address + size && address < start + page) expected.Remove(start, page);
                     uploads.AddReadBack(actual, address, size);
                 }
 
+                uploads.AddReadBack(together, 0, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies));
                 var snapshot = expected.Snapshot();
-                var cursor = 0UL;
-                for (var i = 0; i < snapshot.Starts.Length; i++)
+                foreach (var set in new[] { actual, together })
                 {
-                    var start = snapshot.Starts[i];
-                    if (cursor < start) Assert.False(actual.Overlaps(cursor, start - cursor));
-                    cursor = snapshot.Ends[i];
-                    Assert.True(actual.Contains(start, cursor - start));
-                }
+                    var cursor = 0UL;
+                    for (var i = 0; i < snapshot.Starts.Length; i++)
+                    {
+                        var start = snapshot.Starts[i];
+                        if (cursor < start) Assert.False(set.Overlaps(cursor, start - cursor));
+                        cursor = snapshot.Ends[i];
+                        Assert.True(set.Contains(start, cursor - start));
+                    }
 
-                if (cursor < space) Assert.False(actual.Overlaps(cursor, space - cursor));
+                    if (cursor < space) Assert.False(set.Overlaps(cursor, space - cursor));
+                }
             }
         }
     }
