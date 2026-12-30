@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using SharpEmu.Core.Memory;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Kernel;
 using SharpEmu.Libs.VideoOut;
@@ -38,8 +39,14 @@ public static class GnmVideoOutExports
     {
         // Match the ordering of SubmitAndFlipCommandBuffers. A CPU flip can release
         // the frame's descriptor tables while accepted draws still reference them.
-        AgcExports.WaitForAcceptedCommandStreams();
+        WaitForFlipTurn();
         return VideoOutExports.VideoOutSubmitFlip(context);
+    }
+
+    internal static void WaitForFlipTurn()
+    {
+        AgcExports.WaitForAcceptedCommandStreams();
+        GuestGpu.Current.WaitForCapturedFlip();
     }
 
     public static int SetFlipRate(CpuContext context)
