@@ -40,7 +40,7 @@ internal static partial class Program
     private const int STARTF_USESTDHANDLES = 0x00000100;
     private const uint HANDLE_FLAG_INHERIT = 0x00000001;
     private const string MitigatedChildEnvironment = "SHARPEMU_MITIGATED_CHILD";
-    private static readonly (string Name, string Value)[] ServerGarbageCollector =
+    private static readonly (string Name, string Value)[] RuntimeDefaults =
     [
         ("DOTNET_gcServer", "1"),
         ("DOTNET_GCDynamicAdaptationMode", "1"),
@@ -48,6 +48,7 @@ internal static partial class Program
         // Guest memory keeps the machine's memory load above the GC's high-memory thresholds, where it runs a blocking
         // compacting generation-2 collection of most of a second every few seconds. The value is hexadecimal (99 percent).
         ("DOTNET_GCHighMemPercent", "63"),
+        ("DOTNET_TC_CallCountingDelayMs", "0"),
     ];
     private const int ATTACH_PARENT_PROCESS = -1;
     private const int STD_INPUT_HANDLE = -10;
@@ -97,7 +98,7 @@ internal static partial class Program
 
         if (startupGc is not null && _preparedLaunch is not null)
         {
-            ApplyGcDefaults(gameLaunch: true);
+            ApplyRuntimeDefaults(gameLaunch: true);
             if (!startupGc.SequenceEqual(LinuxGcEnvironment())) RelaunchWithGcEnvironment();
         }
 
@@ -191,7 +192,7 @@ internal static partial class Program
         };
     }
 
-    private static void ApplyGcDefaults(bool gameLaunch)
+    private static void ApplyRuntimeDefaults(bool gameLaunch)
     {
         if (gameLaunch)
         {
@@ -199,7 +200,7 @@ internal static partial class Program
                 Environment.SetEnvironmentVariable(name, value);
         }
 
-        foreach (var (name, value) in ServerGarbageCollector)
+        foreach (var (name, value) in RuntimeDefaults)
         {
             if (Environment.GetEnvironmentVariable(name) is null &&
                 Environment.GetEnvironmentVariable("COMPlus_" + name["DOTNET_".Length..]) is null)
@@ -218,7 +219,7 @@ internal static partial class Program
 
         args = NormalizeInternalArguments(args, out var isMitigatedChild, out var fixedAddressChild);
         if (!isMitigatedChild && !(OperatingSystem.IsLinux() && _preparedLaunch is not null))
-            ApplyGcDefaults(args.Length != 0);
+            ApplyRuntimeDefaults(args.Length != 0);
 
         if (args.Length == 0)
         {
