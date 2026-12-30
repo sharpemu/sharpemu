@@ -1939,6 +1939,27 @@ public static partial class Gen5SpirvTranslator
             return LoadDeviceBufferWord(baseAddress, size, byteOffset);
         }
 
+        private uint TryLoadFlattenedQuad(Gen5ShaderInstruction instruction, int component, uint slot)
+        {
+            var first = _request.Bindings.TableFlattenedDword + slot;
+            if (_tableBlock == 0 || _flatSlotShift != 0 || (first & 3) != 0 ||
+                component + 4 > instruction.Destinations.Count || (ulong)slot + 4 > _request.FlattenedTableReservedWords)
+                return 0;
+
+            for (uint i = 1; i < 4; i++)
+            {
+                if (!_request.Memory.TryGetIndex(instruction.Pc, (uint)component + i, out var index) ||
+                    !_request.Memory[index].PlanningOnly ||
+                    !_request.FlattenedSlotByMemoryIndex.TryGetValue(index, out var next) || next != slot + i)
+                    return 0;
+            }
+
+            var address = IAdd64(Load(_ulongType, _tableBlock), ULong((ulong)first * sizeof(uint)));
+            var type = _module.TypePointer(SpirvStorageClass.PhysicalStorageBuffer, _uvec4Type);
+            var pointer = _module.AddInstruction(SpirvOp.ConvertUToPtr, type, address);
+            return _module.AddInstruction(SpirvOp.Load, _uvec4Type, pointer, 2u, 16u);
+        }
+
         private bool TryEmitLayoutScalarMemory(Gen5ShaderInstruction instruction, Gen5ScalarMemoryControl control, out string error)
         {
             _deviceAddressInstructionPc = instruction.Pc;
@@ -1954,6 +1975,8 @@ public static partial class Gen5SpirvTranslator
             // The load reads its base and descriptor SGPRs before it writes any destination: s_load_dwordx2 s[8:9], s[8:9]
             // takes both address dwords from the old pair. The destinations are written once every dword is read.
             var loaded = new List<(uint Register, uint Value)>(instruction.Destinations.Count);
+            uint quad = 0;
+            var quadStart = 0;
             for (var component = 0; component < instruction.Destinations.Count; component++)
             {
                 var destination = instruction.Destinations[component];
@@ -1981,7 +2004,13 @@ public static partial class Gen5SpirvTranslator
                         continue;
                     }
 
-                    value = LoadFlattenedSlot(slot);
+                    if (quad == 0 || component >= quadStart + 4)
+                    {
+                        quad = TryLoadFlattenedQuad(instruction, component, slot);
+                        if (quad != 0) quadStart = component;
+                    }
+                    value = quad == 0 ? LoadFlattenedSlot(slot) :
+                        _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, quad, (uint)(component - quadStart));
                 }
                 else if (entry.Kind == MemoryResourceKind.ScalarBuffer && entry.DeviceDescriptor)
                 {
