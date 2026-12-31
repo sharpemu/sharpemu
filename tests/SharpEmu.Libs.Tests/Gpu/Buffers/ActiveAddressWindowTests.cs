@@ -157,6 +157,23 @@ public sealed class ActiveAddressWindowTests
         Assert.Equal(0x5_0000_C348ul, moved);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LaneCountKeepsAnAdjustedTablePointer(bool deviceWords)
+    {
+        var shader = Program(BufferLoad(0, 0), ReadFirstLane(8, 10, 4), MoveScalar(12, 11, 0),
+            ScalarLoad(16, 4, 8, count: 2), Sop2(24, "SAddU32", 8, Gen5Operand.Scalar(8), Operand(32)),
+            BufferStore(28, 8), EndProgram(36));
+        var plan = ShaderResourcePlan.Extract(shader, ShaderStage.Compute, Hash, 0, 6,
+            scalarDataOnDevice: true, deviceWords: deviceWords);
+        Assert.Equal(2, plan.TableReads.Count);
+        var buffers = Module(plan).UncountedBuffers;
+        Assert.Equal(1, buffers.Length);
+        Assert.True(SnapshotAddressWindows.TryGetStart(buffers[0], [], [0x4000, 2], out var start));
+        Assert.Equal(0x2_0000_4020ul, start);
+    }
+
     // Reads anywhere behind its first pointer, and at two places behind the second.
     internal static ShaderResourcePlan MixedLoads() => Extract(Program(ScalarLoad(0, 2, 18, count: 4), Load(8, 18, 1), ReadFirstLane(16, 9, 4),
         Sop2(20, "SLshlB32", 106, Gen5Operand.Scalar(9), Gen5Operand.Source(141)),
