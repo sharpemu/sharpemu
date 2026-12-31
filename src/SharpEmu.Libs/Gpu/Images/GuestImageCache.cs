@@ -1532,7 +1532,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         ref readonly var info = ref request.Description;
         return request.Role == ImageRole.Texture && info.Type == GuestImageType.Color2D && info.Samples == 1 &&
             !info.IsDepth && !info.HasStencil && !info.HasMetadata && info.Metadata.Compression == DisplayCompression.Uncompressed &&
-            info.FirstLevel == 0 && info.Data.Size >= 8192 && ImageDescription.IsValidRange(info.Data);
+            // Images of three 32-bit channels are linear. The shared allocations hold only optimal ones.
+            info.BytesPerBlock != 12 && info.FirstLevel == 0 && info.Data.Size >= 8192 && ImageDescription.IsValidRange(info.Data);
     }
 
     private ResourceSlotIdentifier InsertImage(in ImageDescription description, ImageMemoryChunks? chunks = null,

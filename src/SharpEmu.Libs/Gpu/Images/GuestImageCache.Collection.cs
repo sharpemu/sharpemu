@@ -142,7 +142,8 @@ public sealed partial class GuestImageCache
                 ReportImageLifetime(owner, "collect-no-gpu-ownership", deletion: true);
             }
 
-            _roomShortfall -= Math.Min(_roomShortfall, owner.Backing.AllocationSize);
+            // An image in a shared allocation leaves only a hole there.
+            if (owner.Backing.Block == null) _roomShortfall -= Math.Min(_roomShortfall, owner.Backing.AllocationSize);
             DeleteImage(imageIdentifier, discardBacking: followsBudget);
             if (profile) _collectionDeletions++;
             if (_totalUsedMemory < _criticalMemoryBytes && aggressive)

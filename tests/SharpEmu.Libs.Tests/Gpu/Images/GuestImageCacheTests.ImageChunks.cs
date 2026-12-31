@@ -195,6 +195,36 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A budget scan sees only a part of the images. The images of one allocation can fall into different scans.
+    [Fact]
+    public void ImageChunksAreReclaimedAcrossScansButNotWithAnImageInUseAgain()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var first = ChunkTexture(address);
+        var second = ChunkTexture(address + 0x10000);
+        var a = harness.Acquire(ref first);
+        var b = harness.Acquire(ref second);
+        var image = harness.Image(a);
+        if (DriverWantsDedicated(_vulkan.DeviceInfo, image)) return;
+        var heap = image.Backing.MemoryHeap;
+        var cache = harness.Images;
+        harness.Worker.Run(() =>
+        {
+            cache.ResetRecency([a, b], 100);
+            Assert.Equal(0UL, cache.RetireColdTextures(heap, 1, 5, maximumCandidates: 1));
+            cache.ResetRecency([b], 100);
+            Assert.Equal(0UL, cache.RetireColdTextures(heap, 1, 5, maximumCandidates: 1));
+            Assert.True(cache.Contains(a) && cache.Contains(b));
+            cache.ResetRecency([a, b], 100);
+            Assert.Equal(ImageMemoryChunks.Capacity, cache.RetireColdTextures(heap, 1, 5, maximumCandidates: 1));
+            Assert.False(cache.Contains(a) || cache.Contains(b));
+        });
+        harness.Finish();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void ImageChunksFollowTheHandleThroughExchangeAndDispose()
     {
@@ -274,7 +304,6 @@ public sealed partial class GuestImageCacheTests
             allocations.Add(harness.Image(harness.Find(ref request)).Backing.Memory);
         }
         Assert.True(allocations.Count < 10);
-        else Assert.Equal(count, allocations.Count);
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
