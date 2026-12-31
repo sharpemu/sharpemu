@@ -1704,10 +1704,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (!startMapped && requested > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
                         _guestBacking.MayHoldBackedBytes(descriptor.Address, requested))
                     {
-                        throw Serial("buffer range without a mapped start", resumable: true);
+                        _ = KnownSparseBinding(descriptor.Address, requested);
+                        (size, sparse) = (requested, true);
                     }
-
-                    if (startMapped)
+                    else if (startMapped)
                         size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
                     if (size == 0)
                     {
@@ -2217,6 +2217,41 @@ internal static unsafe partial class VulkanVideoPresenter
                 StorageBufferViewRange(size + adjustment, available + adjustment, maxRange));
         }
 
+        private GuestBufferCache.SparseBinding KnownSparseBinding(ulong address, ulong size) =>
+            _bufferCache.RememberedSparseBinding(new GuestSpan(address, size)) ?? throw Serial("partly mapped buffer range", resumable: true);
+
+        // The arena that holds a range mapped in pieces. Without one size shrinks to the mapped prefix, or to 0 without a mapped start.
+        private (GpuBuffer Buffer, ulong Offset, ulong Available)? ObtainSparseBinding(ulong address, ref ulong size, bool isTexelBuffer)
+        {
+            var range = new GuestSpan(address, size);
+            if (!_worker)
+            {
+                if (_bufferCache.ObtainSparseBinding(address, size, isTexelBuffer) is { } sparse) return sparse;
+                size = _guestMemory.CanRead(address, 1) ? MappedPrefix(address, size) : 0;
+                if (size != 0) _bufferCache.RememberMappedPrefix(range, size);
+                return null;
+            }
+
+            var known = KnownSparseBinding(address, size);
+            Requests.SparseBindings.Add((range, known));
+            if (known.Runs.Length == 0)
+            {
+                size = known.Prefix;
+                return null;
+            }
+
+            GpuBuffer? owner = null;
+            foreach (var run in known.Runs)
+            {
+                var (buffer, _, _) = ObtainBufferRangeForSlice(run.Address, run.Size, isWritten: false, isTexelBuffer, mayCopy: false);
+                if (buffer.Arena?.Contains(address, range.End) != true || (owner is not null && !ReferenceEquals(owner.Arena, buffer.Arena)))
+                    throw Serial("sparse buffer", resumable: true);
+                owner = buffer;
+            }
+
+            return (owner!, owner!.Offset(address), owner.Arena!.Base + owner.Arena.Size - address);
+        }
+
         private static int _unplacedSparseRangeLines;
 
         // size shrinks to the mapped prefix when a sparse range finds no arena.
@@ -2225,12 +2260,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (bufferIdentifier == GuestBufferCache.SparseBindingId)
             {
-                if (_worker)
-                {
-                    throw Serial("sparse buffer", resumable: true);
-                }
-
-                if (_bufferCache.ObtainSparseBinding(address, size, resource.Formatted) is { } sparse)
+                var requested = size;
+                if (ObtainSparseBinding(address, ref size, resource.Formatted) is { } sparse)
                 {
                     if (_holdingStorage)
                     {
@@ -2240,21 +2271,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     return sparse;
                 }
 
-                if (!_guestMemory.CanRead(address, 1))
+                if (size == 0)
                 {
                     NoteUnreadableBinding();
                     if (Interlocked.Exchange(ref _unplacedSparseRangeLines, 1) == 0)
                     {
                         Console.Error.WriteLine($"[GPU][WARN] A buffer range without a mapped start found no sparse arena and reads zeros: " +
-                            $"address=0x{address:X16} size=0x{size:X} hash=0x{programHash:X16}.");
+                            $"address=0x{address:X16} size=0x{requested:X} hash=0x{programHash:X16}.");
                     }
 
                     var zeros = _bufferCache.ZeroConstants;
-                    size = Math.Min(size, zeros.Size);
+                    size = Math.Min(requested, zeros.Size);
                     return (zeros, 0, zeros.Size);
                 }
 
-                size = MappedPrefix(address, size);
                 bufferIdentifier = default;
             }
 

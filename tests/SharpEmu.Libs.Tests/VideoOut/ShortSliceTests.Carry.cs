@@ -3,8 +3,10 @@
 
 using System.Reflection;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -652,6 +654,107 @@ public sealed partial class ShortSliceTests
 
         harness.Shutdown();
         fixture.Vulkan!.AssertNoValidationMessages();
+    }
+
+    // A program reads a range mapped in pieces: the data behind the hole in it, where the span has an arena, and zero there, where none can be made.
+    // The render thread binds the range first; from then on a worker does it the same way, as long as that holds when its slice joins.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AWorkerBindsARangeMappedInPiecesAsTheRenderThreadDid(bool arena)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan) || !SparseGuestArena.IsSupported(fixture.Vulkan!.DeviceInfo)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        // In front of the hole, which would take it otherwise.
+        var result = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var (first, granule, last) = harness.MapBackedSandwich();
+        harness.Write(first, [3, 0, 0, 0]);
+        harness.Write(last, [5, 0, 0, 0]);
+        harness.Write(result, new byte[8]);
+        presenter.SetField("_guestMemory", new HoledMemory(harness.Memory, new GuestSpan(first + granule, granule)));
+        var pieces = 2;
+        cache.ResolveSparseSpan = (ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end) =>
+        {
+            mapped.Clear();
+            (begin, end) = (first, first + 3 * granule);
+            if (address != first || size != 3 * granule) return false;
+            mapped.Add(new GuestSpan(first, granule));
+            if (pieces == 2) mapped.Add(new GuestSpan(last, granule));
+            return true;
+        };
+        var refused = (HashSet<ulong>)typeof(GuestBufferCache).GetField("_arenasRefused", PresenterUnderTest.InstanceMembers)!.GetValue(cache)!;
+        if (!arena) refused.Add(first);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var inline = 0;
+        var (cutter, stage, module) = presenter.Run(() =>
+        {
+            cache.FindBuffer(result, 0x100);
+            // Adds the first word of each piece to its own sum.
+            var program = Program(MoveVector(0, 0, (uint)(2 * granule)), BufferLoad(8, 0), BufferAtomicAdd(16, 4),
+                BufferAccess(24, "BufferLoadDword", 0, vectorData: 5, offsetEnabled: true), BufferAccess(32, "BufferAtomicAdd", 4, 4, vectorData: 5), EndProgram(40));
+            var stage = MakeAtomicAddStage(presenter, first, out var module, program,
+                userData: [(uint)first, (uint)(first >> 32), (uint)(3 * granule), 0, (uint)result, (uint)(result >> 32), 8, 0]);
+            var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                else translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            return (cutter, stage, module);
+        });
+        try
+        {
+            Assert.Equal((1, "partly mapped buffer range", 3u, arena ? 5u : 0u), Record());
+            Assert.Equal((0, null, 6u, arena ? 10u : 0u), Record());
+            // The render thread would bind the range in another way by now: without its last piece, or in an arena after all.
+            Assert.Equal((9, null, 9u, arena ? 15u : 5u), Record(() => _ = arena ? (pieces = 1) != 0 : refused.Remove(first)));
+        }
+        finally
+        {
+            presenter.Run(cutter.Dispose);
+            presenter.SetField("_commandThread", null!);
+        }
+
+        harness.Shutdown();
+        fixture.Vulkan!.AssertNoValidationMessages();
+
+        (int Inline, string? Reason, uint First, uint Last) Record(Action? change = null)
+        {
+            inline = 0;
+            var reason = presenter.Run(() =>
+            {
+                cutter.Call(() => { });
+                cutter.Add(DispatchOf(stage, module));
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                var (_, done, slice) = Assert.Single(cutter.Cut());
+                Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                var segments = (System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!;
+                var first = segments.Cast<object>().First();
+                change?.Invoke();
+                cutter.Run();
+                harness.Scheduler.Finish();
+                return (string?)first.GetType().GetField("SerialReason")!.GetValue(first);
+            });
+            cache.TrySynchronizeCpuRead(result, 8);
+            return (inline, reason, BitConverter.ToUInt32(harness.Read(result, 4)), BitConverter.ToUInt32(harness.Read(result + 4, 4)));
+        }
+    }
+
+    private sealed class HoledMemory(ICpuMemory memory, GuestSpan hole) : ICpuMemory
+    {
+        public bool CanRead(ulong address, ulong size) => memory.CanRead(address, size) && (address >= hole.End || address + size <= hole.Address);
+
+        public bool TryRead(ulong address, Span<byte> bytes) => memory.TryRead(address, bytes);
+
+        public bool TryWrite(ulong address, ReadOnlySpan<byte> bytes) => memory.TryWrite(address, bytes);
     }
 
     // Records one dispatch and the barriers behind it on a worker. Returns how many of them were left to the render thread.

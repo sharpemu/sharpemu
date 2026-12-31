@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Kernel;
@@ -26,6 +27,38 @@ public sealed unsafe partial class GuestBufferCache
     public static readonly ResourceSlotIdentifier SparseBindingId = new(uint.MaxValue, uint.MaxValue);
 
     private readonly List<GuestSpan> _sparseRuns = [];
+
+    // How the render thread bound such a range: the runs in their arena, or without runs the mapped prefix.
+    internal sealed record SparseBinding(GuestSpan[] Runs, ulong Prefix);
+
+    private const int RememberedSparseBindings = 4096;
+    private readonly ConcurrentDictionary<GuestSpan, SparseBinding> _sparseBindings = new();
+
+    // A worker binds the range the same way, and the join asks whether the render thread still would.
+    internal SparseBinding? RememberedSparseBinding(GuestSpan range) => _sparseBindings.GetValueOrDefault(range);
+
+    internal void RememberMappedPrefix(GuestSpan range, ulong prefix)
+    {
+        if (RememberedSparseBinding(range) is { Runs.Length: 0 } known && known.Prefix == prefix) return;
+        var binding = new SparseBinding([], prefix);
+        if (SparseBindingHolds(range, binding)) RememberSparseBinding(range, binding);
+    }
+
+    private void RememberSparseBinding(GuestSpan range, SparseBinding binding)
+    {
+        if (_sparseBindings.Count >= RememberedSparseBindings) _sparseBindings.Clear();
+        _sparseBindings[range] = binding;
+    }
+
+    // Forgets one that does not.
+    internal bool SparseBindingHolds(GuestSpan range, SparseBinding binding)
+    {
+        var holds = TryResolveSparseBinding(range.Address, range.Size, _sparseRuns, out var begin, out var end) && (binding.Runs.Length != 0
+            ? FindArena(begin, end) is not null && _sparseRuns.SequenceEqual(binding.Runs)
+            : FindArena(begin, end) is null && !CanCreateArena(begin, end) && _sparseRuns[0] == new GuestSpan(range.Address, binding.Prefix));
+        if (!holds) _sparseBindings.TryRemove(range, out _);
+        return holds;
+    }
 
     // The size a read binding over [guestAddress, guestAddress + size) keeps when the range is not mapped throughout:
     // size itself when the range lies in a span of mapped runs and reservations, or 0 when the caller keeps the mapped
@@ -80,6 +113,8 @@ public sealed unsafe partial class GuestBufferCache
             return null;
         }
 
+        var range = new GuestSpan(guestAddress, size);
+        if (RememberedSparseBinding(range) is not { } known || !runs.SequenceEqual(known.Runs)) RememberSparseBinding(range, new SparseBinding([.. runs], 0));
         // Every arena buffer names the arena's handle with CpuAddress = the arena base, so any of them addresses the span.
         return (owner, owner.Offset(guestAddress), arena.Base + arena.Size - guestAddress);
     }

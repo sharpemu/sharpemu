@@ -291,6 +291,7 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
+        public readonly List<(GuestSpan Range, GuestBufferCache.SparseBinding Binding)> SparseBindings = [];
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
@@ -605,6 +606,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ArenaReads?.Clear();
             ReturnArenaCopies();
             SyncRanges.Clear();
+            SparseBindings.Clear();
             Stores.Clear();
             Images.Clear();
             ImageWrites.Clear();
@@ -1408,6 +1410,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 valid = _bufferCache.ValidateSliceBuffers(requests.Buffers);
             }
 
+            valid = valid && requests.SparseBindings.TrueForAll(use => _bufferCache.SparseBindingHolds(use.Range, use.Binding));
             // Arena reads depend on the source bytes even when the buffer registry has not changed.
             if (valid && requests.ArenaReads is { } arenaReads)
             {

@@ -457,10 +457,12 @@ internal static unsafe partial class VulkanVideoPresenter
             // A read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
             // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
             // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
-            // leaves the range to it.
+            // binds the range as the render thread last did and leaves one that it has not bound yet to it.
             if (candidate && _worker)
             {
-                throw Serial("partly mapped buffer range", resumable: true);
+                _ = KnownSparseBinding(address, size);
+                sparse = true;
+                return size;
             }
 
             if (candidate && _bufferCache.SparseBindingSize(address, size) is var kept and not 0)
