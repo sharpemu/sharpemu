@@ -20,6 +20,7 @@ public interface IShaderFrontend
     uint VertexUserDataBase => 8;
     bool HasVertexTables => true;
     bool RequiresExplicitBufferLengths => false;
+    bool HostBoundsConstants => false;
     bool IsDummyPixelInput(uint enable, uint address) => false;
     uint CustomInterpolationControlMask => 0;
     bool RequiresOrderedImagePreparation => false;

@@ -1054,8 +1054,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool TryReadKnownWrite(ulong address, Span<byte> destination)
         {
             var size = (ulong)destination.Length;
-            if (!_commandThread!.TryReadShadow(address, destination, out var sequence, out var source) || HasQueuedWriteAfter(address, size, sequence) ||
-                _commandThread.HasRun(sequence)) return false;
+            if (!_commandThread!.TryReadShadow(address, destination, out var sequence, out var source))
+            {
+                if (!_commandThread.TryReadPendingFill(address, destination, out sequence) ||
+                    _translation.PendingWrites?.HasUnplacedAfter(sequence) == true) return false;
+                source = CommandThread.ShadowSource.Fill;
+            }
+
+            if (HasQueuedWriteAfter(address, size, sequence) || _commandThread.HasRun(sequence)) return false;
             Diagnostics.CommandThreadTally.NoteShadowRead((int)source);
             return true;
         }
@@ -1409,7 +1415,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (HoldTransfer(held, onGpu: !aligned, address, value)) return;
                     FillBuffer(address, size, value, isGds);
                     if (held is not null) _bufferCache.ApplyPendingGpuProtections();
-                }, address, isGds ? 0 : size, CommandThread.RangeKind.Fill);
+                }, address, isGds ? 0 : size, CommandThread.RangeKind.Fill, aligned && !isGds ? value : null);
                 if (held is not null) held.Sequence = sequence;
                 if (words is not null)
                 {

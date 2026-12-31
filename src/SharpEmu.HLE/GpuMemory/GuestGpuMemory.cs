@@ -34,6 +34,7 @@ public sealed class GuestGpuMemory : IDisposable
     private static long _lastWriteRetryVersion;
 
     private readonly PageGuard _pages;
+    private readonly GuestContentWatches _contentWatches;
     private readonly ReaderWriterLockSlim _spansLock = new();
     private readonly AvlSpanSet _spans = new();
     // The published spans as arrays. Null while a mapping change runs that has changed them: readers walk the published tree, and
@@ -99,6 +100,7 @@ public sealed class GuestGpuMemory : IDisposable
     {
         AddressSpace = addressSpace;
         _pages = new PageGuard(addressSpace);
+        _contentWatches = new GuestContentWatches(_pages);
     }
 
     public IGuestAddressSpace AddressSpace { get; }
@@ -143,14 +145,16 @@ public sealed class GuestGpuMemory : IDisposable
         {
             // The page opens for reads, too, and the store may leave some of the bytes an image has on it: they land first.
             _ = images?.LandForCpuRead(address, faultSize);
-            handled = (buffers?.MarkCpuStore(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false);
+            handled = (buffers?.MarkCpuStore(address, faultSize) ?? false) | (images?.MarkCpuWrite(address, faultSize) ?? false) |
+                _contentWatches.NoteWrite(address, faultSize);
         }
         else
         {
             handled = (images?.LandForCpuRead(address, faultSize) ?? false) | (buffers?.DownloadToCpu(address, faultSize) ?? false);
         }
 
-        if (!handled && kind == FaultKind.Write && TryRetryReleasedWrite(address, faultSize))
+        if (!handled && kind == FaultKind.Write &&
+            (TryRetryReleasedWrite(address, faultSize) || _contentWatches.NoteWrite(address, faultSize)))
         {
             TraceFault("write-restored");
             return true;
@@ -316,7 +320,13 @@ public sealed class GuestGpuMemory : IDisposable
             foreach (var (runAddress, runSize) in changed) _ = buffers.NoteEmulatorWrite(runAddress, runSize);
         }
 
+        MarkContentsWritten(address, size);
+    }
+
+    private void MarkContentsWritten(ulong address, ulong size)
+    {
         _ = Images?.MarkCpuWrite(address, size);
+        _ = _contentWatches.NoteWrite(address, size);
     }
 
     [ThreadStatic] private static List<(ulong Address, ulong Size)>? t_changedRuns;
@@ -470,7 +480,7 @@ public sealed class GuestGpuMemory : IDisposable
         }
 
         _ = storeFollows ? Buffers?.MarkCpuStore(address, size) : Buffers?.MarkCpuWrite(address, size);
-        _ = Images?.MarkCpuWrite(address, size);
+        MarkContentsWritten(address, size);
         return true;
     }
 
@@ -487,7 +497,7 @@ public sealed class GuestGpuMemory : IDisposable
         // The new bytes must be visible before the store reads its page state.
         Interlocked.MemoryBarrier();
         Buffers?.MarkCpuWriteLanded(address, size);
-        _ = Images?.MarkCpuWrite(address, size);
+        MarkContentsWritten(address, size);
     }
 
     // Stores of the guest that raised no fault because their view was being mapped again (SharedBackingViews): their pages are marked
@@ -520,7 +530,7 @@ public sealed class GuestGpuMemory : IDisposable
             else buffers.PrepareCpuStore(address, size);
         }
 
-        _ = Images?.MarkCpuWrite(address, size);
+        MarkContentsWritten(address, size);
     }
 
     public void NoteEmulatorWrite(ulong address, ulong size)
@@ -537,7 +547,16 @@ public sealed class GuestGpuMemory : IDisposable
 
         Interlocked.MemoryBarrier();
         _ = Buffers?.NoteEmulatorWrite(address, size);
-        _ = Images?.MarkCpuWrite(address, size);
+        MarkContentsWritten(address, size);
+    }
+
+    public GuestContentWatch? WatchContents(ulong address, ulong size)
+    {
+        if (size == 0 || !new GuestSpan(address, size).IsValid || !Covers(address, size)) return null;
+        var watch = _contentWatches.Add(address, size);
+        if (watch is null || (Covers(watch.Begin, watch.End - watch.Begin) && !_pages.Stacks.Overlaps(watch.Begin, watch.End))) return watch;
+        _ = _contentWatches.NoteWrite(watch.Begin, watch.End - watch.Begin);
+        return null;
     }
 
     public bool Covers(ulong address, ulong size)
@@ -697,6 +716,7 @@ public sealed class GuestGpuMemory : IDisposable
         Images?.NoteMapped(address, size);
         var buffers = Buffers?.MarkCpuWrite(address, size) ?? false;
         var images = Images?.MarkCpuWrite(address, size) ?? false;
+        _ = _contentWatches.NoteWrite(address, size);
         if (buffers || images)
         {
             Interlocked.Increment(ref _mappedContentOwned);
@@ -801,6 +821,7 @@ public sealed class GuestGpuMemory : IDisposable
             ReleaseStack(released);
         }
 
+        _ = _contentWatches.NoteWrite(start, end - start);
         ReapplyAccess(start, end - start);
     }
 
@@ -917,6 +938,7 @@ public sealed class GuestGpuMemory : IDisposable
                 }
             }
 
+            _ = _contentWatches.NoteWrite(address, size);
             using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.UnregisterPermissions))
                 _pages.Permissions.Clear(address, size);
             GuestGpuMemoryHook.Trace(address, size, "unmap-complete");
@@ -1099,6 +1121,7 @@ public sealed class GuestGpuMemory : IDisposable
 
     public void Dispose()
     {
+        _contentWatches.Dispose();
         _pages.Dispose();
         _spansLock.Dispose();
         _disposed = true;

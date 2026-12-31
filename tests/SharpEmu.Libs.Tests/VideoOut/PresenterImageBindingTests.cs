@@ -211,6 +211,7 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
             presenter.Run(() => presenter.InvokeMethod("FlushBatchedGuestCommands"));
             harness.Finish();
             Assert.Equal(0x3F800000u, BinaryPrimitives.ReadUInt32LittleEndian(harness.ReadImageBytes(first)));
+            Assert.True(harness.Gpu.TryResolveFault(FaultKind.Write, source));
             harness.Write(source, Bytes(Enumerable.Repeat(0x40000000u, 64).ToArray()));
             typeof(GcnShaderFrontend).Assembly.GetType("SharpEmu.GnmMode.Shaders.GcnSampledImageDetiler")!
                 .GetMethod("AdvanceEpoch", BindingFlags.Static | BindingFlags.NonPublic)!.Invoke(null, null);

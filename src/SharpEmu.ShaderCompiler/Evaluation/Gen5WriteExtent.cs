@@ -70,29 +70,39 @@ public static class Gen5WriteExtentAnalysis
         public static readonly Value Hidden = new(Form.Hidden, 0, 0, 0);
     }
 
+    private readonly record struct Written(ulong Begin, ulong End, uint[]? Fill);
+
+    private readonly record struct GroupRun(ulong Begin, ulong Size, uint Period, uint Element, ulong Limit, uint[]? Fill);
+
     private sealed class State
     {
         public readonly Value[] Scalars = new Value[128];
         public readonly Value[] Vectors = new Value[256];
-        public readonly List<(ulong Begin, ulong End)> Stores = [];
+        public readonly List<Written> Stores = [];
+        public readonly List<GroupRun> GroupRuns = [];
         public readonly List<(ulong Begin, ulong End)> StoreWindows = [];
         public readonly List<(ulong Begin, ulong End)> ReadWindows = [];
         public bool UnknownReadWindow;
         public Gen5WriteExtentLoss Loss;
-        public int FilledStores;
-        public uint[]? Fill;
 
         public void Reset()
         {
             Array.Clear(Scalars);
             Array.Clear(Vectors);
             Stores.Clear();
+            GroupRuns.Clear();
             StoreWindows.Clear();
             ReadWindows.Clear();
             UnknownReadWindow = false;
             Loss = Gen5WriteExtentLoss.None;
-            FilledStores = 0;
-            Fill = null;
+        }
+
+        public void Note(Gen5WriteExtentLoss loss)
+        {
+            if (Loss == Gen5WriteExtentLoss.None)
+            {
+                Loss = loss;
+            }
         }
     }
 
@@ -233,12 +243,7 @@ public static class Gen5WriteExtentAnalysis
                     continue;
                 case Gen5EvalOp.VectorCompare when instruction.WritesExec:
                 {
-                    var loss = Bound(request, instruction, a, b, ref lanes);
-                    if (state.Loss == Gen5WriteExtentLoss.None)
-                    {
-                        state.Loss = loss;
-                    }
-
+                    state.Note(Bound(request, instruction, a, b, ref lanes));
                     index++;
                     continue;
                 }
@@ -253,11 +258,11 @@ public static class Gen5WriteExtentAnalysis
                     continue;
                 }
                 case Gen5EvalOp.BufferLoad:
-                    Load(state, instruction, c, memory);
+                    Load(state, request, instruction, c, memory);
                     continue;
                 case Gen5EvalOp.ScalarBufferLoad:
                 case Gen5EvalOp.ScalarLoad:
-                    ScalarLoad(state, instruction, memory);
+                    ScalarLoad(state, request, instruction, memory);
                     continue;
             }
 
@@ -284,6 +289,9 @@ public static class Gen5WriteExtentAnalysis
                     break;
                 case Gen5EvalOp.ScalarMul:
                     WriteScalar(scalars, instruction.Destination, Multiply(a, b));
+                    break;
+                case Gen5EvalOp.ScalarAnd:
+                    WriteScalar(scalars, instruction.Destination, And(request, a, b));
                     break;
                 case Gen5EvalOp.ScalarShiftLeft:
                     WriteScalar(scalars, instruction.Destination, ShiftLeft(a, b));
@@ -312,11 +320,14 @@ public static class Gen5WriteExtentAnalysis
                 case Gen5EvalOp.VectorShiftLeftReverse:
                     vectors[instruction.Destination] = ShiftLeft(b, a);
                     break;
+                case Gen5EvalOp.VectorShiftRightReverse:
+                    vectors[instruction.Destination] = ShiftRight(request, b, a);
+                    break;
                 case Gen5EvalOp.VectorShiftLeftAdd:
                     vectors[instruction.Destination] = Add(ShiftLeft(a, b), c);
                     break;
                 case Gen5EvalOp.VectorAnd:
-                    vectors[instruction.Destination] = And(a, b);
+                    vectors[instruction.Destination] = And(request, a, b);
                     break;
                 case Gen5EvalOp.VectorMadU64U32:
                     vectors[instruction.Destination] = Value.Unknown;
@@ -328,7 +339,7 @@ public static class Gen5WriteExtentAnalysis
             }
         }
 
-        return Build(state);
+        return JoinGroupRuns(state, request) ? Build(state) : Gen5WriteExtent.Refused(Gen5WriteExtentRefusal.StoreNotAffine);
     }
 
     public static Gen5DispatchPrediction? PredictFill(Gen5EvaluableProgram program, Gen5DispatchRequest request, IGen5EvaluationMemory memory)
@@ -382,21 +393,92 @@ public static class Gen5WriteExtentAnalysis
             }
         }
 
-        stores.Sort();
+        stores.Sort(static (left, right) => left.Begin.CompareTo(right.Begin));
         var begin = stores[0].Begin;
         var end = stores[0].End;
+        var fill = stores[0].Fill;
         for (var index = 1; index < stores.Count; index++)
         {
-            if (stores[index].Begin > end)
+            var store = stores[index];
+            if (store.Begin > end)
             {
                 return Gen5WriteExtent.Refused(Gen5WriteExtentRefusal.Disjoint);
             }
 
-            end = Math.Max(end, stores[index].End);
+            fill = SameFill(fill, store.Fill, store.Begin - begin);
+            end = Math.Max(end, store.End);
         }
 
-        return new Gen5WriteExtent(Gen5WriteExtentRefusal.None, begin, end - begin,
-            stores.Count == 1 && state.FilledStores == 1 && state.Loss == Gen5WriteExtentLoss.None ? state.Fill : null, state.Loss);
+        return new Gen5WriteExtent(Gen5WriteExtentRefusal.None, begin, end - begin, state.Loss == Gen5WriteExtentLoss.None ? fill : null, state.Loss);
+    }
+
+    private static uint[]? SameFill(uint[]? fill, uint[]? other, ulong distance) =>
+        fill is not null && other is not null && distance % ((ulong)fill.Length * sizeof(uint)) == 0 && fill.AsSpan().SequenceEqual(other) ? fill : null;
+
+    private static bool JoinGroupRuns(State state, Gen5DispatchRequest request)
+    {
+        var runs = state.GroupRuns;
+        if (runs.Count == 0)
+        {
+            return true;
+        }
+
+        runs.Sort(static (left, right) => left.Begin.CompareTo(right.Begin));
+        var first = runs[0];
+        var end = first.Begin;
+        var fill = first.Fill;
+        foreach (var run in runs)
+        {
+            if (run.Begin != end || run.Period != first.Period || run.Element != first.Element || run.Limit != first.Limit)
+            {
+                return false;
+            }
+
+            fill = SameFill(fill, run.Fill, run.Begin - first.Begin);
+            end += run.Size;
+        }
+
+        var size = end - first.Begin;
+        if (size > first.Period)
+        {
+            return false;
+        }
+
+        if (size < first.Period)
+        {
+            state.Note(Gen5WriteExtentLoss.Sparse);
+        }
+
+        var begin = first.Begin;
+        var last = begin + (ulong)first.Period * (request.GroupsX - 1) + size;
+        ClipToRecords(state, request, first.Limit, first.Element, dense: size == first.Period, ref begin, ref last);
+        if (((begin | last) & 3) != 0)
+        {
+            return false;
+        }
+
+        if (last > begin)
+        {
+            state.Stores.Add(new Written(begin, last, fill));
+        }
+
+        return true;
+    }
+
+    private static void ClipToRecords(State state, Gen5DispatchRequest request, ulong limit, uint element, bool dense, ref ulong begin, ref ulong end)
+    {
+        if (end <= limit)
+        {
+            return;
+        }
+
+        if (!request.ExactBufferBounds || !dense || begin > limit || (limit - begin) % element != 0)
+        {
+            state.Note(Gen5WriteExtentLoss.OutOfBounds);
+        }
+
+        begin = Math.Min(begin, limit);
+        end = limit;
     }
 
     private static Value Read(State state, in Gen5EvalOperand operand) => operand.Kind switch
@@ -470,7 +552,7 @@ public static class Gen5WriteExtentAnalysis
         return Gen5WriteExtentLoss.None;
     }
 
-    private static bool TryDescriptor(State state, uint register, out ulong address, out uint stride, out ulong footprint, out uint word3)
+    private static bool TryDescriptor(State state, Gen5DispatchRequest request, uint register, out ulong address, out uint stride, out ulong footprint, out uint word3)
     {
         address = 0;
         stride = 0;
@@ -482,18 +564,27 @@ public static class Gen5WriteExtentAnalysis
         }
 
         var scalars = state.Scalars;
-        for (var word = 0u; word < 4; word++)
+        Span<uint> words = stackalloc uint[4];
+        for (var word = 0; word < words.Length; word++)
         {
-            if (!scalars[register + word].IsConstant)
+            var scalar = scalars[register + (uint)word];
+            if (!scalar.IsConstant)
             {
                 return false;
             }
+
+            words[word] = scalar.Constant;
         }
 
-        var word1 = scalars[register + 1].Constant;
-        var records = scalars[register + 2].Constant;
-        word3 = scalars[register + 3].Constant;
-        address = scalars[register].Constant | ((ulong)(word1 & 0xFFFF) << 32);
+        if (request.NormalizeBuffer is { } normalize && !normalize(words))
+        {
+            return false;
+        }
+
+        var word1 = words[1];
+        var records = words[2];
+        word3 = words[3];
+        address = words[0] | ((ulong)(word1 & 0xFFFF) << 32);
         stride = (word1 >> 16) & 0x3FFF;
         footprint = stride == 0 ? records : (ulong)stride * records;
         return word1 >> 30 == 0 && ((word3 >> 23) & 1) == 0 && word3 >> 30 == 0 && (address & 3) == 0;
@@ -523,75 +614,100 @@ public static class Gen5WriteExtentAnalysis
 
     private static Gen5WriteExtentRefusal Store(State state, Gen5DispatchRequest request, Gen5EvalInstruction instruction, Value scalarOffset, ulong lanes)
     {
-        if (!TryDescriptor(state, instruction.ScalarResource, out var baseAddress, out var stride, out var footprint, out var word3))
+        if (!TryDescriptor(state, request, instruction.ScalarResource, out var baseAddress, out var stride, out var footprint, out var word3))
         {
             return Gen5WriteExtentRefusal.Descriptor;
         }
 
-        if (instruction.Formatted)
+        var format = (word3 >> 12) & 0x7F;
+        if (instruction.Formatted && format == 0)
         {
-            var format = (word3 >> 12) & 0x7F;
-            if (format == 0)
-            {
-                return Gen5WriteExtentRefusal.None;
-            }
-
-            if (format is not (20 or 21 or 22))
-            {
-                return Gen5WriteExtentRefusal.Descriptor;
-            }
+            return Gen5WriteExtentRefusal.None;
         }
 
-        if (!TryRecordAddress(state, instruction, scalarOffset, stride, out var address) || !InThreadIndex(request, address) ||
-            ((address.Lane | address.Constant) & 3) != 0)
+        var span = instruction.Formatted ? Gen5StoredElement.WholeBytes(format, instruction.DwordCount) : instruction.DwordCount * sizeof(uint);
+        if (span == 0)
+        {
+            return Gen5WriteExtentRefusal.Descriptor;
+        }
+
+        if (!TryRecordAddress(state, instruction, scalarOffset, stride, out var address) ||
+            (span < sizeof(uint) ? address.Lane != span || address.Constant % span != 0 : ((address.Lane | address.Constant) & 3) != 0))
         {
             return Gen5WriteExtentRefusal.StoreNotAffine;
         }
 
-        var span = instruction.Formatted ? sizeof(uint) : (ulong)instruction.DwordCount * sizeof(uint);
-        if (address.Lane > span && state.Loss == Gen5WriteExtentLoss.None)
+        var limit = baseAddress + footprint;
+        var fill = StoredWords(state, request, instruction, format, span, address);
+        state.StoreWindows.Add((baseAddress, limit));
+        if (!InThreadIndex(request, address))
         {
-            state.Loss = Gen5WriteExtentLoss.Sparse;
-        }
-
-        var first = (ulong)address.Constant;
-        var last = (ulong)address.Lane * (lanes - 1) + address.Constant + span;
-        if (last > footprint || last > (ulong)uint.MaxValue + 1)
-        {
-            if (state.Loss == Gen5WriteExtentLoss.None)
+            var run = (ulong)span * request.ThreadsX;
+            if (address.Lane != span || lanes != (ulong)request.GroupsX * request.ThreadsX || ((address.Group | (uint)run) & 3) != 0 ||
+                (ulong)address.Group * (request.GroupsX - 1) + address.Constant + run > (ulong)uint.MaxValue + 1)
             {
-                state.Loss = Gen5WriteExtentLoss.OutOfBounds;
+                return Gen5WriteExtentRefusal.StoreNotAffine;
             }
 
-            first = last > (ulong)uint.MaxValue + 1 ? 0 : Math.Min(first, footprint);
-            last = footprint;
+            state.GroupRuns.Add(new GroupRun(baseAddress + address.Constant, run, address.Group, span, limit, fill));
+            return Gen5WriteExtentRefusal.None;
         }
 
-        if (last > first)
+        if (address.Lane > span)
         {
-            state.Stores.Add((baseAddress + first, baseAddress + last));
+            state.Note(Gen5WriteExtentLoss.Sparse);
         }
 
-        state.StoreWindows.Add((baseAddress, baseAddress + footprint));
-        var data = state.Vectors[instruction.VectorData];
-        if (instruction.DwordCount == 1 && data.IsConstant)
+        var begin = baseAddress + address.Constant;
+        var end = begin + (ulong)address.Lane * (lanes - 1) + span;
+        if (end - baseAddress > (ulong)uint.MaxValue + 1)
         {
-            state.Fill = [data.Constant];
-            state.FilledStores++;
+            state.Note(Gen5WriteExtentLoss.OutOfBounds);
+            (begin, end) = (baseAddress, limit);
         }
-        else if (instruction.DwordCount == 1 && data.Form == Form.Alternating && data.Lane == 1 && address.Lane == span && InThreadIndex(request, data))
+
+        ClipToRecords(state, request, limit, span, dense: address.Lane == span, ref begin, ref end);
+        if (((begin | end) & 3) != 0)
         {
-            state.Fill = data.Constant == data.Odd ? [data.Constant] : [data.Constant, data.Odd];
-            state.FilledStores++;
+            return Gen5WriteExtentRefusal.StoreNotAffine;
+        }
+
+        if (end > begin)
+        {
+            state.Stores.Add(new Written(begin, end, fill));
         }
 
         return Gen5WriteExtentRefusal.None;
     }
 
-    private static void Load(State state, Gen5EvalInstruction instruction, Value scalarOffset, IGen5EvaluationMemory memory)
+    private static uint[]? StoredWords(State state, Gen5DispatchRequest request, Gen5EvalInstruction instruction, uint format, uint span, Value address)
+    {
+        var data = state.Vectors.AsSpan((int)instruction.VectorData, (int)instruction.DwordCount);
+        if (data is [{ Form: Form.Alternating, Lane: 1 } alternating] && address.Lane == span && span == sizeof(uint) &&
+            InThreadIndex(request, address) && InThreadIndex(request, alternating))
+        {
+            return Gen5StoredElement.Pattern([alternating.Constant, alternating.Odd]);
+        }
+
+        Span<uint> registers = stackalloc uint[data.Length];
+        for (var component = 0; component < data.Length; component++)
+        {
+            if (!data[component].IsConstant)
+            {
+                return null;
+            }
+
+            registers[component] = data[component].Constant;
+        }
+
+        var words = instruction.Formatted ? Gen5StoredElement.Pattern(format, registers) : Gen5StoredElement.Pattern(registers);
+        return words is { Length: > 1 } && address.Lane != span && address.Lane != 0 ? null : words;
+    }
+
+    private static void Load(State state, Gen5DispatchRequest request, Gen5EvalInstruction instruction, Value scalarOffset, IGen5EvaluationMemory memory)
     {
         var vectors = state.Vectors;
-        var known = TryDescriptor(state, instruction.ScalarResource, out var baseAddress, out var stride, out var footprint, out var word3);
+        var known = TryDescriptor(state, request, instruction.ScalarResource, out var baseAddress, out var stride, out var footprint, out var word3);
         if (known)
         {
             state.ReadWindows.Add((baseAddress, baseAddress + footprint));
@@ -647,7 +763,7 @@ public static class Gen5WriteExtentAnalysis
         return true;
     }
 
-    private static void ScalarLoad(State state, Gen5EvalInstruction instruction, IGen5EvaluationMemory memory)
+    private static void ScalarLoad(State state, Gen5DispatchRequest request, Gen5EvalInstruction instruction, IGen5EvaluationMemory memory)
     {
         var scalars = state.Scalars;
         var dynamic = Value.Of(0);
@@ -661,7 +777,7 @@ public static class Gen5WriteExtentAnalysis
         var readable = false;
         if (instruction.Op == Gen5EvalOp.ScalarBufferLoad)
         {
-            if (TryDescriptor(state, instruction.ScalarResource, out var baseAddress, out _, out var size, out _))
+            if (TryDescriptor(state, request, instruction.ScalarResource, out var baseAddress, out _, out var size, out _))
             {
                 state.ReadWindows.Add((baseAddress, baseAddress + size));
                 var start = unchecked(dynamic.Constant + (uint)instruction.OffsetBytes);
@@ -716,7 +832,27 @@ public static class Gen5WriteExtentAnalysis
     private static Value ShiftLeft(Value value, Value amount) =>
         value.Known && amount.IsConstant ? Multiply(value, Value.Of(1u << (int)(amount.Constant & 31))) : Value.Unknown;
 
-    private static Value And(Value a, Value b)
+    private static Value ShiftRight(Gen5DispatchRequest request, Value value, Value amount)
+    {
+        if (!value.Known || !amount.IsConstant)
+        {
+            return Value.Unknown;
+        }
+
+        var shift = (int)(amount.Constant & 31);
+        var low = (1u << shift) - 1;
+        var lanes = (ulong)value.Lane * (request.ThreadsX - 1);
+        if ((value.Group & low) != 0 || (ulong)value.Group * (request.GroupsX - 1) + lanes + value.Constant > uint.MaxValue)
+        {
+            return Value.Unknown;
+        }
+
+        return (value.Lane & low) == 0 ? Value.Linear(value.Group >> shift, value.Lane >> shift, value.Constant >> shift)
+            : lanes + (value.Constant & low) <= low ? Value.Linear(value.Group >> shift, 0, value.Constant >> shift)
+            : Value.Unknown;
+    }
+
+    private static Value And(Gen5DispatchRequest request, Value a, Value b)
     {
         if ((a.IsConstant && a.Constant == 0) || (b.IsConstant && b.Constant == 0))
         {
@@ -729,6 +865,19 @@ public static class Gen5WriteExtentAnalysis
         }
 
         var (linear, mask) = b.IsConstant ? (a, b) : (b, a);
-        return linear.Known && mask.IsConstant && mask.Constant == 1 ? linear with { Form = Form.LowBit } : Value.Unknown;
+        if (!linear.Known || !mask.IsConstant)
+        {
+            return Value.Unknown;
+        }
+
+        if (mask.Constant == 1)
+        {
+            return linear with { Form = Form.LowBit };
+        }
+
+        var low = mask.Constant;
+        return (low & unchecked(low + 1)) == 0 && (linear.Group & low) == 0 && (ulong)linear.Lane * (request.ThreadsX - 1) + (linear.Constant & low) <= low
+            ? Value.Linear(0, linear.Lane, linear.Constant & low)
+            : Value.Unknown;
     }
 }

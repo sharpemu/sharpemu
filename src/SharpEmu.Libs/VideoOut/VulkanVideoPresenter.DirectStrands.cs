@@ -64,6 +64,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public int Slot;
         public int Uses;
         public int Area;
+        public uint ConstantReach;
         public short Draw;
         public short Index;
         public bool Pixel;
@@ -511,17 +512,21 @@ internal static unsafe partial class VulkanVideoPresenter
             for (var index = piece.FirstBuffer; index < piece.EndBuffer; index++)
             {
                 ref var used = ref buffers[index];
-                if (used.Area == StrandRecorder.NoMemory || (used.Area >= 0 && areas[used.Area].Held)) continue;
-                var entry = _directBuffers + used.Slot;
-                Vector128<uint> record;
-                if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == used.Key) record = entry->Record;
-                else
+                if (used.Area == StrandRecorder.NoMemory) continue;
+                var key = used.Key;
+                var record = used.Record;
+                if (used.Area < 0 || !areas[used.Area].Held)
                 {
-                    var key = used.Key;
-                    var recipe = Unsafe.As<DirectRecipe>(batch.Draws[used.Draw].Variant.Recipe!);
-                    if (!TryResolveDirectBuffer(entry, used.Slot, key, (uint*)&key, used.Pixel ? recipe.Pixel! : recipe.Vertex, used.Index, out record)) return false;
+                    var entry = _directBuffers + used.Slot;
+                    if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == key) record = entry->Record;
+                    else
+                    {
+                        var recipe = Unsafe.As<DirectRecipe>(batch.Draws[used.Draw].Variant.Recipe!);
+                        if (!TryResolveDirectBuffer(entry, used.Slot, key, (uint*)&key, used.Pixel ? recipe.Pixel! : recipe.Vertex, used.Index, out record)) return false;
+                    }
                 }
 
+                if (EndsBeforeConstants(record, used.ConstantReach) && !TryExtendDirectConstants((uint*)&key, used.ConstantReach, ref record)) return false;
                 if (record == used.Record) continue;
                 used.Record = record;
                 for (var use = used.Uses; use >= 0; use = strand.Uses[use].Next) record.Store((uint*)strand.Uses[use].Target);
@@ -1277,6 +1282,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     ref var buffer = ref record.Buffers[FindBuffer(descriptor, draw, index, pixel)];
                     buffer.Record.Store(target);
+                    buffer.ConstantReach = Math.Max(buffer.ConstantReach, stage.ConstantReach[index]);
                     record.Uses[record.UseCount] = new StrandUse { Target = (nint)target, Next = buffer.Uses };
                     buffer.Uses = record.UseCount++;
                 }

@@ -255,9 +255,12 @@ public sealed class RegisterBanks
         _screenViewportShared = _secondaryViewportsShared = _sampleLocationsShared = _shaderInterfaceShared =
             _blendControlsShared = _colorTargetsShared = _unmodeledShared = shared;
 
+    internal int ContextGeneration { get; private set; } = 1;
+
     private void OwnContext(ContextRegisters context)
     {
         Context = context;
+        ContextGeneration++;
         _contextShared = false;
         SetContextPartsShared(false);
     }

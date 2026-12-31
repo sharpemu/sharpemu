@@ -1216,7 +1216,7 @@ public sealed unsafe partial class GuestImageCache
         byte stencilClear = 0;
         if (aspect == ImageAspectFlags.ColorBit)
         {
-            if (!PackedClearValue.TryDecodeBufferColor(image.Description.PixelFormat, packedClear, out colorClear))
+            if (!TryDecodeWholeFill(image.Description, packedClear, out colorClear))
             {
                 return false;
             }
@@ -1271,6 +1271,9 @@ public sealed unsafe partial class GuestImageCache
 
         return true;
     }
+
+    private static bool TryDecodeWholeFill(in ImageDescription description, uint word, out ClearColorValue clear) =>
+        PackedClearValue.TryDecodeBufferColor(description.PixelFormat, word, out clear) || TryDecodeFill(description, [word], out clear);
 
     private static bool TryFindClearedLayers(CachedImage image, ulong address, ulong size, out uint firstLayer, out uint layerCount)
     {

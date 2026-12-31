@@ -127,6 +127,11 @@ internal static class Gen5EvaluableLowering
             return TryLowerBuffer(instruction, instruction.Opcode == "BufferLoadFormatXyzw" ? Gen5EvalOp.BufferLoad : Gen5EvalOp.BufferStore, -4, out lowered, out reason);
         }
 
+        if (instruction.Opcode is "SAndB32" or "SCselectB32")
+        {
+            return TryLowerScalar(instruction, instruction.Opcode == "SAndB32" ? Gen5EvalOp.ScalarAnd : Gen5EvalOp.ScalarSelect, 0, out lowered, out reason);
+        }
+
         if (!_opcodes.TryGetValue(instruction.Opcode, out var entry))
         {
             reason = "opcode " + instruction.Opcode;

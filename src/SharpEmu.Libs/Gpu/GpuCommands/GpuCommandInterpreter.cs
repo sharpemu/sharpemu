@@ -278,9 +278,8 @@ public sealed partial class GpuCommandInterpreter
         _host.ComputeTickets?.NoteStreamWait();
         try
         {
-            var native = RunsNativeCommands;
-            if (native) _commandStamps.Begin(TypedRegisters);
-            _runsRegisterPackets = native && !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
+            _commandStamps.Begin(TypedRegisters);
+            _runsRegisterPackets = !RenderPhaseProfile.Enabled && !Diagnostics.PacketHandlerTally.Enabled &&
                 !SharpEmu.HLE.Diagnostics.LiveComparison.IsActive(SharpEmu.HLE.Diagnostics.LiveComparison.NoDirectPackets);
             var direct = _runsRegisterPackets && !commandBytes.IsEmpty &&
                 (ulong)commandBytes.Length == (ulong)dwordCount * sizeof(uint) && address <= ulong.MaxValue - (ulong)commandBytes.Length;
@@ -472,6 +471,14 @@ public sealed partial class GpuCommandInterpreter
 
             // The guest appends to such a chunk without a submission, after it stored what the packet reads.
             if (cursor.FollowedChunkAdvance) _host.NoteGuestOrderPoint(GuestClock.Step());
+            if (PacketHeader.Length(header) > remaining && !RunsNativeCommands && TranslatedPackets is { } translated &&
+                translated.DropsOverrun(header, remaining, packetAddress))
+            {
+                cursor.Offset = cursor.DwordCount;
+                execution.MadeProgress = true;
+                continue;
+            }
+
             if (remaining < 2)
             {
                 throw _host.Fatal($"The packet is shorter than two dwords: offset=0x{offset:X5} header=0x{header:X8} address=0x{packetAddress:X16}.");
@@ -589,7 +596,7 @@ public sealed partial class GpuCommandInterpreter
         }
     }
 
-    private static bool IsInertNop(uint customCode, uint length, ReadOnlySpan<uint> payload) => customCode switch
+    internal static bool IsInertNop(uint customCode, uint length, ReadOnlySpan<uint> payload) => customCode switch
     {
         PacketCustomCode.Zero => !(length == 17 && payload[0] == VideoOutExports.WaitFlipPadMagic) &&
             !((payload[0] & 0xFFFF_0000u) == MarkerMagic && MarkerHasSideEffect(payload[0] & 0xFFFu)),
@@ -603,6 +610,11 @@ public sealed partial class GpuCommandInterpreter
     // and malformed packets to the general loop, including table reads that could rewind an open run.
     private bool RunRegisterPackets(PacketCursorStack execution, ref PacketCursor cursor, ReadOnlySpan<uint> words)
     {
+        if (!RunsNativeCommands)
+        {
+            return TranslatedPackets is { } translated && RunTranslatedPackets(execution, ref cursor, words, translated);
+        }
+
         var start = cursor.Offset;
         while (!words.IsEmpty)
         {

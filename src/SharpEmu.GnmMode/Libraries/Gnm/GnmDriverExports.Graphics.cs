@@ -249,26 +249,29 @@ public static partial class GnmDriverExports
                 begin = GnmConstantEngine.Begin(constantCopy, buffer.ConstantWords);
                 end = GnmConstantEngine.End();
             }
-            var data = ArrayPool<uint>.Shared.Rent((int)(begin.Length + buffer.Words + end.Length));
+            var pooled = ArrayPool<byte>.Shared.Rent((int)(begin.Length + buffer.Words + end.Length) * sizeof(uint));
+            var submitted = false;
             try
             {
-                var commands = data.AsSpan(begin.Length, (int)buffer.Words);
+                var data = MemoryMarshal.Cast<byte, uint>(pooled.AsSpan());
+                var commands = data.Slice(begin.Length, (int)buffer.Words);
                 if (!context.Memory.TryRead(buffer.Address, MemoryMarshal.AsBytes(commands)))
                     return context.SetReturn(-1);
                 var words = GnmCommandPackets.WordsBeforeOverrunningNop(commands, buffer.Address);
                 if (words == 0) continue;
-                begin.CopyTo(data.AsSpan());
-                end.CopyTo(data.AsSpan(begin.Length + (int)words));
+                begin.CopyTo(data);
+                end.CopyTo(data[(begin.Length + (int)words)..]);
                 var total = (uint)(begin.Length + words + end.Length);
-                var copy = GnmCommandBufferCopies.Copy(data.AsSpan(0, (int)total));
-                var result = copy != 0
-                    ? AgcExports.SubmitGraphicsCommands(context, copy, total, handlers)
+                var copy = GnmCommandBufferCopies.Copy(data[..(int)total]);
+                submitted = copy != 0;
+                var result = submitted
+                    ? AgcExports.SubmitGraphicsCommands(context, copy, total, pooled, handlers)
                     : AgcExports.SubmitGraphicsCommands(context, buffer.Address, words, handlers);
                 if (result != 0) return result;
             }
             finally
             {
-                ArrayPool<uint>.Shared.Return(data);
+                if (!submitted) ArrayPool<byte>.Shared.Return(pooled);
             }
         }
         if (!flip)

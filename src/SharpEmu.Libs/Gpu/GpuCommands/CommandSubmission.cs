@@ -98,7 +98,10 @@ public sealed class PacketCursorStack
     }
 }
 
-public sealed record CommandStreamCompletion(Action Consumed, PacketHandler?[]? PacketHandlers = null);
+public sealed record CommandStreamCompletion(Action Consumed, PacketHandler?[]? PacketHandlers = null)
+{
+    internal SubmittedCommandBuffer? Commands { get; init; }
+}
 
 internal sealed record SubmittedCommandBuffer(byte[] Commands, IReadOnlyDictionary<ulong, byte[]>? RegisterTables = null)
 {
@@ -117,14 +120,14 @@ public sealed class CommandSubmission
         Address = address;
         DwordCount = dwordCount;
         SubmissionId = submissionId;
-        if (payload is SubmittedCommandBuffer submitted)
+        Completion = payload as CommandStreamCompletion;
+        if ((payload as SubmittedCommandBuffer ?? Completion?.Commands) is { } submitted)
         {
             CommandBytes = submitted.Commands.AsMemory(0, submitted.Length);
             _pooledCommands = submitted.Pooled ? submitted.Commands : null;
             RegisterTables = submitted.RegisterTables;
             Commands.TableBlock = submitted.TableBlock;
         }
-        Completion = payload as CommandStreamCompletion;
     }
 
     public CommandSubmissionKind Kind { get; }

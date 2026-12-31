@@ -138,6 +138,27 @@ public sealed class RenderExecutorAdaptationTests : IDisposable
     }
 
     [Fact]
+    public void OnlyAContextThatCanProgramClearCodesKeepsAQuadFromTheRepeatedDraws()
+    {
+        var banks = MetadataQuadBanks();
+        var words = banks.Context.ColorTargets[0];
+        var blend = banks.Context.BlendControls[0];
+        Assert.True(RenderExecutor.MayProgramClearCodes(banks.Context));
+
+        banks.Context.ColorTargets[0] = words with { Info = words.Info & ~DccEnabledBit };
+        Assert.False(RenderExecutor.MayProgramClearCodes(banks.Context));
+        banks.Context.ColorTargets[0] = words with { ClearWord1 = 1 };
+        Assert.False(RenderExecutor.MayProgramClearCodes(banks.Context));
+        banks.Context.ColorTargets[0] = words;
+        banks.Context.BlendControls[0] = new BlendRegisters { Enable = true, ColorSourceFactor = 4, ColorDestinationFactor = 5 };
+        Assert.False(RenderExecutor.MayProgramClearCodes(banks.Context));
+
+        banks.Context.ColorTargets[7] = words;
+        banks.Context.BlendControls[7] = blend;
+        Assert.True(RenderExecutor.MayProgramClearCodes(banks.Context));
+    }
+
+    [Fact]
     public void MetadataClearQuad_ThatDoesNotCoverClipSpace_Draws()
     {
         var banks = MetadataQuadBanks();

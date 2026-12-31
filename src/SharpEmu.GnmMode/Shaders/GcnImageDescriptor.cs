@@ -7,6 +7,7 @@ using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.GnmMode.Gpu;
 using SharpEmu.GnmMode.Libraries.VideoOut;
 
 namespace SharpEmu.GnmMode.Shaders;
@@ -67,6 +68,8 @@ public static class GcnImageDescriptor
     internal static void InvalidateNormalizations(NormalizationInvalidation reason)
     {
         Interlocked.Increment(ref _normalizationVersion);
+        if (reason is NormalizationInvalidation.Depth or NormalizationInvalidation.DepthCopy or NormalizationInvalidation.Reset)
+            GnmDepthTargets.NoteLayoutChange();
         GnmImageProfile.NormalizationInvalidated(reason);
     }
 

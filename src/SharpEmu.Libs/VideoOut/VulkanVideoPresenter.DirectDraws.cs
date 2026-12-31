@@ -39,6 +39,7 @@ internal static unsafe partial class VulkanVideoPresenter
             internal readonly TextureResource[] Textures = DirectRecipe.CopyTextures(prepared.Textures);
             internal readonly int[]? Repeats = prepared.Repeats?.AsSpan(0, prepared.Textures.Length).ToArray();
             internal readonly bool[] Formatted = Array.ConvertAll(prepared.Program.Buffers, static buffer => buffer.Formatted);
+            internal readonly uint[] ConstantReach = Array.ConvertAll(prepared.Program.Buffers, static buffer => buffer.ConstantReach);
             internal readonly int WordOffset = stage.WordOffset;
             internal readonly int BufferCount = stage.Table.BufferCount;
             internal readonly int TableDword = prepared.Layout.UsesTableBlock ? (int)prepared.Layout.TableBlockDword : -1;
@@ -337,6 +338,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Sparse,
             Footprint,
             Table,
+            Constants,
             Arguments,
             Unstable,
             Pipeline,
@@ -1559,17 +1561,35 @@ internal static unsafe partial class VulkanVideoPresenter
                 var key = Vector128.Load(descriptor);
                 var slot = DirectSlot(descriptor);
                 var entry = buffers + slot;
-                if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == key)
-                {
-                    entry->Record.Store(target);
-                    continue;
-                }
-
-                if (!TryResolveDirectBuffer(entry, slot, key, descriptor, stage, index, out var record)) return false;
+                Vector128<uint> record;
+                if ((entry->Epoch == epoch || entry->Epoch == transient) && entry->Key == key) record = entry->Record;
+                else if (!TryResolveDirectBuffer(entry, slot, key, descriptor, stage, index, out record)) return false;
+                if (EndsBeforeConstants(record, stage.ConstantReach[index]) && !TryExtendDirectConstants(descriptor, stage.ConstantReach[index], ref record)) return false;
                 record.Store(target);
             }
 
             Unsafe.CopyBlock(block + stage.FlattenedTarget, words + stage.FlattenedSource, (uint)stage.FlattenedWords * sizeof(uint));
+            return true;
+        }
+
+        private bool EndsBeforeConstants(Vector128<uint> record, uint reach) => record.GetElement(2) < reach && record.AsUInt64().GetElement(0) != NullBufferAddress;
+
+        private bool TryExtendDirectConstants(uint* words, uint reach, ref Vector128<uint> record)
+        {
+            var address = BufferDescriptorWords.From(new ReadOnlySpan<uint>(words, 4)).Address - record.GetElement(3);
+            var size = record.GetElement(2) * sizeof(uint);
+            if (size == 0)
+            {
+                record = NullDirectRecord();
+                return true;
+            }
+
+            if (!GuestHoldsConstants(address, size)) return MissDirect(DirectMiss.Constants);
+            var copy = ReserveDirectTable(reach * sizeof(uint), out var extended);
+            if (copy == null || !_guestMemory.TryRead(address, new Span<byte>(copy, (int)size))) return MissDirect(DirectMiss.Constants);
+            new Span<byte>(copy + size, (int)(reach * sizeof(uint) - size)).Clear();
+            record = record.WithElement(0, (uint)extended).WithElement(1, (uint)(extended >> 32));
+            _constantsExtended.Increment();
             return true;
         }
 

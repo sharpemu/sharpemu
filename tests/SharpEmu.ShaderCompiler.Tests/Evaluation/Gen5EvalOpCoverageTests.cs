@@ -18,6 +18,7 @@ public sealed class Gen5EvalOpCoverageTests
     private static readonly string[] Compares = ["VCmpGtU32", "VCmpLtI32", "VCmpxGtU32", "SCmpLtU32", "SCmpGtI32", "SCmpkLtU32", "SCmpkEqI32"];
     private static readonly string[] OneSource = ["VMovB32", "VCvtF32U32", "VCvtU32F32", "VRcpIflagF32"];
     private static readonly string[] ThreeSources = ["VLshlAddU32", "VAndOrB32", "VAdd3U32", "VBfiB32", "VMadU32U24"];
+    private static readonly string[] ExtentOnly = ["SAndB32", "SCselectB32"];
 
     private static IEnumerable<string> AllOpcodes => Entries.Select(entry => entry.Opcode).Concat(Compares);
 
@@ -36,10 +37,23 @@ public sealed class Gen5EvalOpCoverageTests
     }
 
     [Fact]
+    public void AnOpcodeOnlyTheExtentAnalysisReads_KeepsItsProgramOffTheInterpreter()
+    {
+        foreach (var opcode in ExtentOnly)
+        {
+            var program = Gen5EvaluableProgram.Create(Program([.. ProgramFor(opcode)]));
+
+            Assert.True(program.HasStores);
+            Assert.False(program.IsEvaluable);
+            Assert.Equal("opcode " + opcode, program.Refusal);
+        }
+    }
+
+    [Fact]
     public void EveryGen5EvalOp_IsProducedByTheLowering()
     {
         var produced = new HashSet<Gen5EvalOp>();
-        foreach (var opcode in AllOpcodes)
+        foreach (var opcode in AllOpcodes.Concat(ExtentOnly))
         {
             produced.UnionWith(Gen5EvaluableProgram.Create(Program([.. ProgramFor(opcode)])).Instructions.Select(instruction => instruction.Op));
         }
@@ -87,7 +101,7 @@ public sealed class Gen5EvalOpCoverageTests
             Sopc(0, "SCmpLtU32", Gen5Operand.Scalar(20), Gen5Operand.Scalar(21)),
         };
         var compare = opcode.StartsWith("VCmp", StringComparison.Ordinal) || opcode.StartsWith("SCmp", StringComparison.Ordinal);
-        var form = compare ? Form.VectorInteger : Entries.Single(entry => entry.Opcode == opcode).Form;
+        var form = compare ? Form.VectorInteger : ExtentOnly.Contains(opcode) ? Form.Scalar : Entries.Single(entry => entry.Opcode == opcode).Form;
         var store = form == Form.Buffer && opcode.Contains("Store", StringComparison.Ordinal);
         if (form != Form.Control)
         {

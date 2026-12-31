@@ -68,10 +68,10 @@ public sealed partial class GuestImageCacheTests
     // A transient heap clears one range that several image shapes share (Ghost of Yotei's R8 1080p and B10G11R11 960x540
     // targets at one address): no single image owns the fill, and each used to be untiled from the filled buffer again.
     [Theory]
-    [InlineData(0u, true)]
-    [InlineData(0xFFFFFFFFu, false)]
-    [InlineData(0x80818283u, false)]
-    public void AFillOverImagesOfSeveralShapesLeavesEachWithTheFilledBytes(uint value, bool everyFormat)
+    [InlineData(0u, true, true)]
+    [InlineData(0xFFFFFFFFu, true, false)]
+    [InlineData(0x80818283u, false, true)]
+    public void AFillOverImagesOfSeveralShapesLeavesEachWithTheFilledBytes(uint value, bool clearsBytes, bool clearsPacked)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -96,8 +96,8 @@ public sealed partial class GuestImageCacheTests
         // The third image reaches past the fill: it keeps its own bytes there.
         harness.Worker.Run(() => harness.Cache.FillDccMetadata(address, 2 * RowsBlockBytes + 0x1000, value));
 
-        Assert.Equal(value == 0x80818283u, harness.Image(bytesId).IsBufferModified);
-        Assert.Equal(!everyFormat, harness.Image(packedId).IsBufferModified);
+        Assert.Equal(!clearsBytes, harness.Image(bytesId).IsBufferModified);
+        Assert.Equal(!clearsPacked, harness.Image(packedId).IsBufferModified);
         Assert.True(harness.Image(laterId).IsBufferModified);
         Assert.False(harness.Image(bytesId).IsGpuModified);
         Assert.Equal(value, harness.ReadUInt32(address));
@@ -166,7 +166,7 @@ public sealed partial class GuestImageCacheTests
         harness.Worker.Run(() =>
         {
             var (buffer, offset) = harness.Cache.ObtainBuffer(address, 4 * RowsBlockBytes, isWritten: true, isTexelBuffer: true);
-            harness.Images.BeginBoundedWriteVerification(7, address + RowsBlockBytes, RowsBlockBytes, dense: true);
+            harness.Images.BeginBoundedWriteVerification(7, address + RowsBlockBytes, RowsBlockBytes, dense: true, fill: null);
             buffer.Fill(offset + RowsBlockBytes, RowsBlockBytes, 0x12345678);
             harness.Images.EndBoundedWriteVerification();
         });

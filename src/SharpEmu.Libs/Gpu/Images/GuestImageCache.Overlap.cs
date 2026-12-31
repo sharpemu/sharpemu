@@ -211,7 +211,7 @@ public sealed partial class GuestImageCache
         {
             CopyImage(source, destination);
         }
-        else if (!CopyDepth16(destination, source))
+        else if (!CopyDepth16(destination, source) && !_depthPlanes.TryCopy(source, destination))
         {
             if (source.Backing.Samples != 1 || destination.Backing.Samples != 1)
             {

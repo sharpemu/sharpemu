@@ -75,7 +75,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         internal void Fill(ulong address, ulong size, Action fill) => AsProducer(() =>
         {
             var post = ThreadType.GetMethod("PostRange")!;
-            post.Invoke(_thread, [fill, address, size, Enum.Parse(post.GetParameters()[3].ParameterType, "Fill")]);
+            post.Invoke(_thread, [fill, address, size, Enum.Parse(post.GetParameters()[3].ParameterType, "Fill"), null]);
         });
         internal void BetweenSegments(Action action) => AsProducer(() => ThreadType.GetMethod("PostBetweenSegments")!.Invoke(_thread, [action, "test"]));
         internal void InSlice(Action action) => AsProducer(() => ThreadType.GetMethod("PostInSlice")!.Invoke(_thread, [action, null, "test"]));

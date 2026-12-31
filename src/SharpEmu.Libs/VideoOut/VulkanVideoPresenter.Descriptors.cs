@@ -2251,6 +2251,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private uint[] _tableBlockWords = new uint[64];
         // Render workers count these too: one shared word per count bounced between the cores.
         private static readonly ThreadCounter _tableBlocks = new();
+        private static readonly ThreadCounter _constantsExtended = new();
         private static readonly ThreadCounter _descriptorsShadowed = new();
         private static readonly ThreadCounter _foundSetsHit = new();
         private static readonly ThreadCounter _sliceUseHits = new();
@@ -2259,10 +2260,10 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal static string TakeTableReport() =>
             "replay_host_miss=" + TakeReplayHostMisses() + " dispatch_host_miss=" + TakeDispatchHostMisses() + " " +
-            FormattableString.Invariant($"table_blocks={_tableBlocks.Take()} descriptors_shadowed={_descriptorsShadowed.Take()} ") +
+            FormattableString.Invariant($"table_blocks={_tableBlocks.Take()} constants_extended={_constantsExtended.Take()} descriptors_shadowed={_descriptorsShadowed.Take()} ") +
             FormattableString.Invariant($"vsharp_cache=hit:{_sliceUseHits.Take()},miss:{_sliceUseMisses.Take()},stale:{_sliceUseStale.Take()} found_sets_hit={_foundSetsHit.Take()} ");
 
-        private ulong NullBufferAddress => _nullBufferAddress != 0 ? _nullBufferAddress : _nullBufferAddress = _bufferCache.GetBuffer(GuestBufferCache.NullBufferId).DeviceAddress;
+        private ulong NullBufferAddress => _nullBufferAddress != 0 ? _nullBufferAddress : _nullBufferAddress = _bufferCache.ZeroConstants.DeviceAddress;
 
         private ulong _nullBufferAddress;
 
@@ -2301,6 +2302,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     dwords = (uint)(bytes >> 2);
+                    if (dwords < program.Buffers[index].ConstantReach)
+                        address = ExtendConstants(buffer, offset - bias, descriptor.Address - bias, dwords * sizeof(uint), program.Buffers[index].ConstantReach, program);
                 }
 
                 words[record] = (uint)address;
@@ -2315,6 +2318,29 @@ internal static unsafe partial class VulkanVideoPresenter
             shaderData[layout.TableBlockDword] = (uint)block;
             shaderData[layout.TableBlockDword + 1] = (uint)(block >> 32);
         }
+
+        private byte[] _extendedConstants = [];
+
+        private ulong ExtendConstants(GpuBuffer buffer, ulong offset, ulong address, uint size, uint reach, ShaderProgramInfo program)
+        {
+            if (size == 0) return NullBufferAddress;
+            if (_worker) throw Serial("constants past their buffer", resumable: true);
+            _constantsExtended.Increment();
+            _preparationStreamCopied = true;
+            var length = (int)reach * sizeof(uint);
+            if (_extendedConstants.Length < length) _extendedConstants = new byte[length];
+            var bytes = _extendedConstants.AsSpan(0, length);
+            bytes.Clear();
+            if (GuestHoldsConstants(address, size) && _guestMemory.TryRead(address, bytes[..(int)size])) return UploadTableBlock(bytes, program);
+            bytes.Clear();
+            var extended = UploadHostBufferAddress(bytes, "extended constant buffer", BufferUsageFlags.TransferDstBit, out var target);
+            buffer.CopyToHostBuffer(_scheduler.Current, offset, target, size);
+            return extended;
+        }
+
+        private bool GuestHoldsConstants(ulong address, ulong size) =>
+            _bufferCache.GuestHoldsBytes(address, size) && !(_bufferCache.MayHaveImageBytes(address, size) && _imageCache.QueryRegion(address, size).GpuImageBytes) &&
+            !_presenter.HasOverlappingPublications(address, size, includeLabels: true);
 
         private ulong UploadTableBlock(ReadOnlySpan<byte> bytes, ShaderProgramInfo program)
         {

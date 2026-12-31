@@ -788,6 +788,68 @@ public static class PackedClearValue
         }
     }
 
+    public static bool TryDecodeFill(Format format, ReadOnlySpan<uint> fill, out ClearColorValue clear)
+    {
+        clear = default;
+        if (fill.Length == 1 && TryDecodeBufferColor(format, fill[0], out clear))
+        {
+            return true;
+        }
+
+        Span<uint> texel = stackalloc uint[4];
+        if (!TryFindRepeatedTexel(fill, ViewFormatRules.BlockBytes(format), texel))
+        {
+            return false;
+        }
+
+        switch (format)
+        {
+            case Format.R32G32B32A32Uint or Format.R32G32B32A32Sint or Format.R32G32B32A32Sfloat:
+                clear = new ClearColorValue { Uint32_0 = texel[0], Uint32_1 = texel[1], Uint32_2 = texel[2], Uint32_3 = texel[3] };
+                return true;
+            case Format.R16Sfloat or Format.R16G16Sfloat or Format.R16G16B16A16Sfloat or Format.B10G11R11UfloatPack32:
+                return TryDecodeRegisterColor(format, texel[0] | ((ulong)texel[1] << 32), out clear) && !float.IsNaN(clear.Float32_0) &&
+                    !float.IsNaN(clear.Float32_1) && !float.IsNaN(clear.Float32_2) && !float.IsNaN(clear.Float32_3);
+            case Format.R8Unorm or Format.R8G8Unorm or Format.R16Unorm or Format.R16G16Unorm or Format.R16G16B16A16Unorm or
+                Format.R8Uint or Format.R8G8Uint or Format.R8G8B8A8Uint or Format.R16Uint or Format.R16G16Uint or Format.R16G16B16A16Uint or
+                Format.R8Sint or Format.R8G8Sint or Format.R8G8B8A8Sint or Format.R16Sint or Format.R16G16Sint or Format.R16G16B16A16Sint or
+                Format.R5G6B5UnormPack16 or Format.A1R5G5B5UnormPack16 or Format.A2B10G10R10UintPack32 or
+                Format.R32G32Uint or Format.R32G32Sint or Format.R32G32Sfloat:
+                return TryDecodeRegisterColor(format, texel[0] | ((ulong)texel[1] << 32), out clear);
+            default:
+                return false;
+        }
+    }
+
+    private static bool TryFindRepeatedTexel(ReadOnlySpan<uint> fill, uint bytes, Span<uint> texel)
+    {
+        texel.Clear();
+        if (fill.IsEmpty)
+        {
+            return false;
+        }
+
+        switch (bytes)
+        {
+            case 1:
+                texel[0] = (byte)fill[0];
+                return fill.Length == 1 && fill[0] == texel[0] * 0x01010101u;
+            case 2:
+                texel[0] = (ushort)fill[0];
+                return fill.Length == 1 && fill[0] == texel[0] * 0x00010001u;
+            case 4 or 8 or 16:
+                var words = (int)bytes / sizeof(uint);
+                for (var word = 0; word < words; word++)
+                {
+                    texel[word] = fill[word % fill.Length];
+                }
+
+                return words % fill.Length == 0;
+            default:
+                return false;
+        }
+    }
+
     public static bool TryDecodeColor(Format format, uint packed, out ClearColorValue clear)
     {
         static float Unorm8(uint value) => (value & 0xff) / 255.0f;

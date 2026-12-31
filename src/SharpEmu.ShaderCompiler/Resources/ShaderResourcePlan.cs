@@ -55,6 +55,7 @@ public sealed partial class ShaderResourcePlan
     public BufferDescriptorNormalizer? NormalizeBufferDescriptor { get; private init; }
     public Func<uint, (uint DataFormat, uint NumberFormat)?>? DecodeAdditionalBufferFormat { get; private init; }
     public ImageDescriptorNormalizer? NormalizeImageDescriptor { get; private init; }
+    public bool HostBoundsConstants { get; private init; }
     public Func<ImageDimension, uint, ImageDimension>? SpecializeSampledImageDimension { get; private init; }
     public Func<long>? ImageNormalizationVersion { get; private init; }
     public ShaderStage Stage { get; }
@@ -283,7 +284,7 @@ public sealed partial class ShaderResourcePlan
         bool? runtimeBufferFormats = null, bool deviceWords = false,
         Func<ImageDimension, uint, ImageDimension>? specializeSampledImageDimension = null,
         Func<uint, (uint DataFormat, uint NumberFormat)?>? decodeAdditionalBufferFormat = null,
-        bool samplerSelectedImageViews = false)
+        bool samplerSelectedImageViews = false, bool hostBoundsConstants = false)
     {
         var finished = program;
         program = program.Held();
@@ -294,6 +295,7 @@ public sealed partial class ShaderResourcePlan
         {
             NormalizeBufferDescriptor = normalizeBufferDescriptor,
             DecodeAdditionalBufferFormat = decodeAdditionalBufferFormat,
+            HostBoundsConstants = hostBoundsConstants,
             NormalizeImageDescriptor = normalizeImageDescriptor,
             SpecializeSampledImageDimension = specializeSampledImageDimension,
             ImageNormalizationVersion = imageNormalizationVersion,

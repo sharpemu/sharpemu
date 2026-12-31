@@ -80,6 +80,7 @@ internal static partial class VulkanVideoPresenter
             // The guest range a queued fill or copy writes; zero for other items.
             public ulong RangeSize;
             public RangeKind Range;
+            public uint? FillWord;
             public long Sequence;
             // The item relies on what the guest stored before this time (NoteOrderPoint).
             public long OrderPoint;
@@ -499,12 +500,12 @@ internal static partial class VulkanVideoPresenter
         }
 
         // A fill or copy the render thread runs in order; reads of its destination wait for it.
-        public long PostRange(Action action, ulong address, ulong size, RangeKind kind)
+        public long PostRange(Action action, ulong address, ulong size, RangeKind kind, uint? fillWord = null)
         {
             EnsureProducerThread();
             var item = new Item
             {
-                Kind = Kind.Call, Action = action, Address = address, RangeSize = size, Range = kind,
+                Kind = Kind.Call, Action = action, Address = address, RangeSize = size, Range = kind, FillWord = fillWord,
                 Label = kind switch { RangeKind.Fill => "RangeFill", RangeKind.Copy => "RangeCopy", RangeKind.Lod => "RangeLod", _ => "Range" },
             };
             if (size != 0)
@@ -613,6 +614,42 @@ internal static partial class VulkanVideoPresenter
                 }
 
                 return false;
+            }
+        }
+
+        public bool TryReadPendingFill(ulong address, Span<byte> destination, out long sequence)
+        {
+            sequence = 0;
+            if (_pendingRangeCount == 0 || HasShadow(address, (ulong)destination.Length))
+            {
+                return false;
+            }
+
+            var end = address + (ulong)destination.Length;
+            lock (_writeLock)
+            {
+                Item? newest = null;
+                foreach (var pending in _pendingRanges)
+                {
+                    if (address < pending.Address + pending.RangeSize && pending.Address < end && (newest is null || pending.Sequence > newest.Sequence))
+                    {
+                        newest = pending;
+                    }
+                }
+
+                if (newest is not { FillWord: { } word } || address < newest.Address || end > newest.Address + newest.RangeSize)
+                {
+                    return false;
+                }
+
+                for (var index = 0; index < destination.Length; index++)
+                {
+                    destination[index] = (byte)(word >> (int)((address + (ulong)index & 3) * 8));
+                }
+
+                sequence = newest.Sequence;
+                ApplyPendingStoresLocked(address, destination, sequence);
+                return true;
             }
         }
 

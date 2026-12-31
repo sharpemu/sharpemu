@@ -577,6 +577,24 @@ public unsafe class GpuBuffer : IDisposable
         return new ReadOnlySpan<byte>(_mapped + offset, checked((int)size));
     }
 
+    public void CopyToHostBuffer(RecordingBuffer command, ulong offset, VkBuffer target, ulong size)
+    {
+        if (size == 0 || offset > Size || size > Size - offset) throw SubmissionScheduler.Fatal("The buffer copy range is invalid.");
+        command.EndRendering();
+        var vk = _device.Vk;
+        var native = new CommandBuffer(command.TransferHandle);
+        var before = CreateBarrier(offset, size, AccessFlags.MemoryWriteBit, AccessFlags.TransferReadBit);
+        VulkanSynchronization.PipelineBarrier(vk, native, GetAccessStage(AccessFlags.MemoryWriteBit), PipelineStageFlags.TransferBit, DependencyFlags.ByRegionBit,
+            0, null, 1, &before, 0, null, BarrierSource.Copy);
+        var copy = new BufferCopy(offset, 0, size);
+        vk.CmdCopyBuffer(native, Handle, target, 1, &copy);
+        var after = stackalloc BufferMemoryBarrier2[2];
+        after[0] = CreateBarrier(offset, size, AccessFlags.TransferReadBit, MemoryAccess);
+        after[1] = CreateBarrier(offset, size, AccessFlags.TransferWriteBit, MemoryAccess) with { Buffer = target, Offset = 0 };
+        VulkanSynchronization.PipelineBarrier(vk, native, PipelineStageFlags.TransferBit, GetAccessStage(MemoryAccess), DependencyFlags.ByRegionBit,
+            0, null, 2, after, 0, null, BarrierSource.Copy);
+    }
+
     public void CopyFrom(
         RecordingBuffer command,
         GpuBuffer source,

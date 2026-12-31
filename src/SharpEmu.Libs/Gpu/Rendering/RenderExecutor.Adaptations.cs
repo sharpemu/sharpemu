@@ -107,6 +107,17 @@ public sealed partial class RenderExecutor
     private static bool IsPremultipliedFillBlend(in BlendRegisters blend) =>
         blend.Enable && blend.ColorSourceFactor == BlendFactorOne && blend.ColorDestinationFactor == BlendFactorOneMinusSourceAlpha && blend.ColorFunction == BlendFunctionAdd;
 
+    internal static bool MayProgramClearCodes(ContextRegisters context)
+    {
+        for (var slot = 0; slot < ContextRegisters.ColorTargetCount; slot++)
+        {
+            ref readonly var words = ref context.ColorTargets[slot];
+            if (words.DccEnabled && words.ClearWords == 0 && IsPremultipliedFillBlend(in context.BlendControls[slot])) return true;
+        }
+
+        return false;
+    }
+
     // A covering quad that only programs the DCC clear codes; its shaded output is discarded.
     private bool IsMetadataClearQuad(RegisterBanks banks, in DrawCall draw, ref DrawState state) =>
         draw.Count == DccFastClearVertexCount && MayBeMetadataClearQuad(banks, ref state) &&

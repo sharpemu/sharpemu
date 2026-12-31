@@ -334,7 +334,8 @@ public static partial class AgcExports
                     else draw.FirstVertex += banks.UserConfig.IndexOffset;
                 }
 
-                if (draw.Arguments == 0 && draw.Count == 4 && (GuestPrimitiveType)banks.UserConfig.PrimitiveType == GuestPrimitiveType.TriangleStrip) return false;
+                if (draw.Arguments == 0 && draw.Count == 4 && (GuestPrimitiveType)banks.UserConfig.PrimitiveType == GuestPrimitiveType.TriangleStrip &&
+                    RenderExecutor.MayProgramClearCodes(banks.Context)) return false;
                 var indexBytes = (indexedArguments.IndexTypeAndSize == 0 ? 2ul : 4ul) * draw.Count;
                 if (indexed ? !IndicesMapped(draw.IndexAddress, indexBytes) || (draw.Arguments != 0 && indexBytes > RenderExecutor.MaxIndirectIndexBufferBytes)
                     : draw.Arguments != 0 && ((draw.Arguments & 3) != 0 || !IndicesMapped(draw.Arguments, RenderExecutor.AutoIndirectArgumentsSize)))

@@ -449,7 +449,7 @@ public interface IRenderHost
 
     void ClearImagesUnderFill(ulong address, ulong size, uint[] fill) { }
 
-    void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense) { }
+    void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense, uint[]? fill) { }
 
     void EndBoundedWriteVerification() { }
 

@@ -8,7 +8,7 @@ using Silk.NET.Vulkan;
 
 namespace SharpEmu.Libs.Gpu.Images;
 
-// Copies the depth plane of a depth-stencil image to a color image and back. The driver's own copy of one plane of the
+// Copies the depth plane of a depth-stencil image to a color or depth image and back. The driver's own copy of one plane of the
 // interleaved format took 0.27 ms (out) and 0.33 ms (in) for 1920x1080 on an RTX 4070 Laptop, a depth image without stencil
 // 0.02 ms: a compute pass reads the plane and a depth draw writes it, which leaves the stencil plane as it is.
 internal sealed unsafe class DepthPlaneCopies : IDisposable
@@ -37,7 +37,8 @@ internal sealed unsafe class DepthPlaneCopies : IDisposable
         // A device need not sample the depth-stencil format.
         var reads = source.Backing.Format == Format.D32SfloatS8Uint && destination.Backing.Format == Format.R32Sfloat &&
                     (source.Backing.Usage & ImageUsageFlags.SampledBit) != 0 && (destination.Backing.Usage & ImageUsageFlags.StorageBit) != 0;
-        var writes = source.Backing.Format == Format.R32Sfloat && destination.Backing.Format == Format.D32SfloatS8Uint &&
+        var writes = (source.Backing.Format, destination.Backing.Format) is (Format.R32Sfloat, Format.D32SfloatS8Uint) or
+                         (Format.D32SfloatS8Uint, Format.D32Sfloat) or (Format.D32Sfloat, Format.D32SfloatS8Uint) &&
                      (source.Backing.Usage & ImageUsageFlags.SampledBit) != 0;
         if ((!reads && !writes) || !IsSinglePlane(source) || !IsSinglePlane(destination) ||
             source.Backing.Extent.Width != destination.Backing.Extent.Width || source.Backing.Extent.Height != destination.Backing.Extent.Height)

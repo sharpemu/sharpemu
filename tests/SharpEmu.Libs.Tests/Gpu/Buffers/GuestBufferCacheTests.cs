@@ -1779,6 +1779,27 @@ public sealed partial class GuestBufferCacheTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    [Fact]
+    public void GarbageCollector_KeepsABufferThatOnlySubmissionsPassedBy()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.RunGarbageCollector();
+            var buffer = harness.Cache.ObtainBuffer(address, 0x4100, isWritten: false).Buffer;
+            harness.Cache.SetCollectionThresholds(1, ulong.MaxValue);
+            for (var submission = 0; submission < 1000; submission++) harness.Cache.RunGarbageCollector(endsFrame: false);
+            for (var frame = 0; frame < 160; frame++) harness.Cache.RunGarbageCollector();
+            Assert.Same(buffer, harness.Cache.ObtainBuffer(address, 0x4100, isWritten: false).Buffer);
+
+            for (var frame = 0; frame < 161; frame++) harness.Cache.RunGarbageCollector();
+            Assert.False(harness.Cache.IsRegionRegistered(address, 0x4100));
+        });
+        harness.Shutdown();
+    }
+
     [Theory]
     [InlineData(false, 32)]
     [InlineData(true, 64)]

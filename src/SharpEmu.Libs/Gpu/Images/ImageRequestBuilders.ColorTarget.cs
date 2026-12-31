@@ -479,9 +479,9 @@ public static partial class ImageRequestBuilders
             !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
             PackedClearValue.TryDecodeRegisterColor(targetFormat.HostFormat, words.ClearWords, out var cmaskClear))
         {
-            var sliceSize = NativeColorClear.CmaskSliceSize(width, height);
+            var sliceSize = words.CmaskSliceBytes != 0 ? words.CmaskSliceBytes : NativeColorClear.CmaskSliceSize(width, height);
             var metadataSize = sliceSize * description.TransferLayers;
-            if (sliceSize != 0 && (words.CmaskAddress & 4095) == 0 &&
+            if (sliceSize != 0 && (words.CmaskSliceBytes != 0 || (words.CmaskAddress & 4095) == 0) &&
                 metadataSize <= ulong.MaxValue - words.CmaskAddress)
             {
                 description.Metadata.Kind = MetadataKind.Cmask;
