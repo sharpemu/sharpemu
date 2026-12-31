@@ -442,6 +442,9 @@ public interface IRenderHost
     // The word and the size are those of the fill, when they are known. False when the fill is no clear, and has to be made.
     bool ClearMetadata(ulong address, uint? word = null, ulong size = 0);
 
+    // Whether the range is whole layers of the HTile of a depth array, behind its first one.
+    bool IsHtileSlice(ulong address, ulong size) => false;
+
     // A dispatch read and rewrote these bytes in place: a registered HTile they cover is cleared.
     bool ClearRewrittenHtile(ulong address, ulong size);
 
