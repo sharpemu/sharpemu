@@ -203,7 +203,7 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Assert.Equal(new[] { skip }, Exchanges(out _));
     }
 
-    // A lane's own number needs nothing of the other half; its rank among the active lanes needs the whole mask.
+    // A lane's own number needs nothing of the other half; its rank among the active lanes needs the whole mask, once.
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -211,10 +211,10 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
     {
         Lane();
         var low = Add(Vop3(0, "VMbcntLoU32B32", 3, active ? Gen5Operand.Scalar(Exec) : AllLanes, Operand(0)));
-        var high = Add(Vop3(0, "VMbcntHiU32B32", 3, active ? Gen5Operand.Scalar(Exec + 1) : AllLanes, Gen5Operand.Vector(3)));
+        Add(Vop3(0, "VMbcntHiU32B32", 3, active ? Gen5Operand.Scalar(Exec + 1) : AllLanes, Gen5Operand.Vector(3)));
         Add(Vop1(0, "VMovB32", 4, Gen5Operand.Vector(3)));
 
-        Assert.Equal(active ? new[] { low, high } : [], Exchanges(out _));
+        Assert.Equal(active ? new[] { low } : [], Exchanges(out _));
     }
 
     [Fact]
@@ -870,6 +870,25 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         if (!together) return;
         Assert.Equal([back], plan.WaveBranches);
         Assert.Contains(left, plan.LaneConditions);
+    }
+
+    // V_MBCNT and S_BCNT1 of the same lanes: the halves exchange the mask once, a copy of it is whole too, and a new mask is not.
+    [Fact]
+    public void AMaskIsExchangedOnce()
+    {
+        Lane();
+        var high = Add(Vop3(0, "VMbcntHiU32B32", 6, Gen5Operand.Scalar(Exec + 1), Operand(0)));
+        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Exec)));
+        Add(Vop3(0, "VMbcntLoU32B32", 6, Gen5Operand.Scalar(Exec), Gen5Operand.Vector(6)));
+        Add(Sop1(0, "SBcnt1I32B64", 30, Gen5Operand.Scalar(20)));
+        CompareTo("VCmpLtU32", 24, Gen5Operand.Vector(2), Operand(40));
+        Add(Sop2(0, "SAndB64", 26, Gen5Operand.Scalar(20), Gen5Operand.Scalar(24)));
+        var count = Add(Sop1(0, "SBcnt1I32B64", 31, Gen5Operand.Scalar(26)));
+        Add(EndProgram(0));
+
+        Assert.True(Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, true, true, out var plan, out var reason, 1), reason);
+        Assert.Equal([high, count], plan.MaskReads.Keys.Order());
+        Assert.Equal([26u], plan.MaskReads[count]);
     }
 
     [Fact]

@@ -212,6 +212,38 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
             Assert.Equal((lane >> (int)shift & mask) | rounds * (rounds - 1) / 2 << 8 | rounds << 24, lanes[lane]);
     }
 
+    // The rank of a lane among the active ones and their number, from EXEC and copies of it that the halves exchange once.
+    [Theory]
+    [InlineData(0u, 63u)]
+    [InlineData(10u, 45u)]
+    [InlineData(33u, 60u)]
+    public void CountsOfOneMaskAgreeInBothHalves(uint first, uint last)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        CompareTo("VCmpLeU32", 20, Operand(first), Gen5Operand.Vector(2));
+        CompareTo("VCmpGeU32", 22, Operand(last), Gen5Operand.Vector(2));
+        Add(Sop2(0, "SAndB64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(22)));
+        Add(Vop3(0, "VMbcntHiU32B32", 6, Gen5Operand.Scalar(Exec + 1), Operand(0)));
+        Add(Sop1(0, "SMovB64", 24, Gen5Operand.Scalar(Exec)));
+        Add(Vop3(0, "VMbcntLoU32B32", 6, Gen5Operand.Scalar(Exec), Gen5Operand.Vector(6)));
+        Add(Sop1(0, "SBcnt1I32B64", 30, Gen5Operand.Scalar(24)));
+        CompareTo("VCmpLtU32", 26, Gen5Operand.Vector(2), Operand(40));
+        Add(Sop2(0, "SAndB64", 28, Gen5Operand.Scalar(24), Gen5Operand.Scalar(26)));
+        Add(Sop1(0, "SBcnt1I32B64", 31, Gen5Operand.Scalar(28)));
+        Add(Sop2(0, "SLshlB32", 30, Gen5Operand.Scalar(30), Operand(8)));
+        Add(Sop2(0, "SLshlB32", 31, Gen5Operand.Scalar(31), Operand(16)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(30), Gen5Operand.Vector(6)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(31), Gen5Operand.Vector(4)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+
+        var lanes = Run();
+        var below = first >= 40 ? 0 : Math.Min(last, 39) - first + 1;
+        for (var lane = 0u; lane < 64; lane++)
+            Assert.Equal(lane < first || lane > last ? 0 : lane - first | last - first + 1 << 8 | below << 16, lanes[lane]);
+    }
+
     // SCC of a mask that only one half, both or neither has lanes in sends the whole wave one way.
     [Theory]
     [InlineData(0u, 7u, 1u)]

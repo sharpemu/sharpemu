@@ -167,6 +167,8 @@ public static class Gen5WaveLaneLocalAnalysis
         public bool SccMask;
         // SCC may come from bits that are not the lanes' own, so the halves cannot put it together.
         public bool SccForeign;
+        // Mask registers that hold both halves' words since the halves exchanged them.
+        public UInt128 Joined;
         public bool Active;
 
         public readonly bool Uniform(int register) =>
@@ -198,6 +200,7 @@ public static class Gen5WaveLaneLocalAnalysis
             UniformHigh &= other.UniformHigh;
             SccMask |= other.SccMask;
             SccForeign |= other.SccForeign;
+            Joined &= other.Joined;
             Active &= other.Active;
         }
 
@@ -211,6 +214,7 @@ public static class Gen5WaveLaneLocalAnalysis
             UniformHigh == other.UniformHigh &&
             SccMask == other.SccMask &&
             SccForeign == other.SccForeign &&
+            Joined == other.Joined &&
             Active == other.Active;
 
         public override readonly bool Equals(object? obj) => obj is State other && Equals(other);
@@ -1371,8 +1375,38 @@ public static class Gen5WaveLaneLocalAnalysis
         private bool ExchangeMasks(int index, in State state)
         {
             if (MasksReadAsValues(_ops[index], state) is not { } masks) return false;
-            _maskReads[_ops[index].Pc] = masks;
+            var joined = state.Joined;
+            uint[] apart = [.. masks.Where(register => (joined & Pair(register)) != Pair(register))];
+            if (apart.Length != 0) _maskReads[_ops[index].Pc] = apart;
+            else _maskReads.Remove(_ops[index].Pc);
             return true;
+        }
+
+        private static UInt128 Pair(uint register) => Bit((int)register) | Bit((int)register + 1);
+
+        // An exchange leaves the whole masks in the registers of both halves. They stay whole until they are written, and a 64-bit
+        // operation on whole masks and values that are the wave's makes another one. (S_*_SAVEEXEC reads EXEC as each half has it.)
+        private void FollowJoinedMasks(Op op, in State before, ref State state)
+        {
+            var joined = before.Joined;
+            var exchanges = op.Family is Family.Vop1 or Family.Vop2 or Family.Vop3 or Family.Vop3p or Family.Vopc ||
+                (op.Family is Family.Sop1 or Family.Sop2 or Family.Sopk or Family.Sopc && !IsMaskOperation(op.Opcode));
+            foreach (var register in (exchanges ? MasksReadAsValues(op, before) : null) ?? []) joined |= Pair(register);
+            state.Joined = joined & ~ScalarDefs(op, false);
+            if (op.Family is not (Family.Sop1 or Family.Sop2) || !op.Wide || !IsMaskOperation(op.Opcode) || IsSaveExec(op.Opcode) ||
+                op.Opcode == "SCselectB64" || !PairBase(op.Destination.ScalarIndex))
+            {
+                return;
+            }
+
+            foreach (var source in op.Sources)
+            {
+                var register = source.ScalarIndex;
+                if (source.Kind is Kind.Zero or Kind.AllOnes or Kind.Constant) continue;
+                if (!PairBase(register) || ((before.Mask & Pair((uint)register)) != 0 && (joined & Pair((uint)register)) != Pair((uint)register))) return;
+            }
+
+            state.Joined |= Pair((uint)op.Destination.ScalarIndex);
         }
 
         // The lane masks the operation reads as values, by their first registers, where the halves can hand each other their
@@ -1925,6 +1959,7 @@ public static class Gen5WaveLaneLocalAnalysis
             }
 
             state.Lanes &= ~ScalarDefs(op, false);
+            FollowJoinedMasks(op, before, ref state);
             if (op.SpilledRegister >= 0) state.SetUniform(op.SpilledRegister, false);
             switch (op.Family)
             {
