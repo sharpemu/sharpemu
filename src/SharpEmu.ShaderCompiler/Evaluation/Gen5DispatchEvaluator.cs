@@ -42,6 +42,8 @@ public static class Gen5WaveState
     public const uint Exec = 126;
 }
 
+public delegate bool BufferWordsNormalizer(Span<uint> words);
+
 public sealed class Gen5DispatchRequest
 {
     public required uint[] UserData { get; init; }
@@ -61,6 +63,8 @@ public sealed class Gen5DispatchRequest
     public long LaneOperationBudget { get; init; } = 1024L * 1024;
     public long ThreadBudget { get; init; } = 1024 * 1024;
     public int OutputDwordBudget { get; init; } = Gen5EvaluationWrites.MaxOutputDwords;
+    public BufferWordsNormalizer? NormalizeBuffer { get; init; }
+    public bool ExactBufferBounds { get; init; }
 }
 
 public sealed class Gen5DispatchPrediction
