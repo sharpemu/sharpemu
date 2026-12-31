@@ -302,8 +302,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
-        // The bytes of the images its items write, and of those they sample.
-        public readonly List<GuestSpan> ImageWrites = [];
+        // The bytes of the images its items write, in the order of the first writes, and of those they sample.
+        public readonly List<(GuestSpan Bytes, CachedImage Image)> ImageWrites = [];
         public readonly List<GuestSpan> ImageSamples = [];
         // Its buffer writes over pages that hold images.
         public readonly List<GuestSpan> WritesOverImages = [];
@@ -392,13 +392,26 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            NoteImageWrite(expected.Description.Data);
-            if (depth is { WritesStencil: true }) NoteImageWrite(expected.Description.Stencil);
+            NoteImageWrite(expected.Description.Data, expected);
+            if (depth is { WritesStencil: true }) NoteImageWrite(expected.Description.Stencil, expected);
         }
 
-        private void NoteImageWrite(GuestSpan image)
+        private void NoteImageWrite(GuestSpan bytes, CachedImage image)
         {
-            if (image.Size != 0 && !ImageWrites.Contains(image)) ImageWrites.Add(image);
+            if (bytes.Size != 0 && !ImageWrites.Contains((bytes, image))) ImageWrites.Add((bytes, image));
+        }
+
+        // Whether an item in front has written another image over the bytes of this one. A use takes over what the other images of its memory got since, and
+        // the join does that for all uses in front of the segment.
+        public bool WritesAnotherImageOver(CachedImage image, int writesInFront)
+        {
+            foreach (var (bytes, written) in CollectionsMarshal.AsSpan(ImageWrites)[..writesInFront])
+            {
+                if (!ReferenceEquals(written, image) &&
+                    (RangesOverlap(bytes, image.Description.Data) || RangesOverlap(bytes, image.Description.Stencil))) return true;
+            }
+
+            return false;
         }
 
         // Whether a buffer access takes the bytes of an image its items wrote, or their ownership. The join applies the image writes
@@ -406,7 +419,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // only as a texel buffer that begins with it (TrySynchronizeBufferFromImage).
         public bool WritesImageUnder(GuestSpan access, bool written, bool formatted)
         {
-            foreach (var image in ImageWrites)
+            foreach (var (image, _) in ImageWrites)
             {
                 if (RangesOverlap(access, image) && (written || access.Address > image.Address || access.End < image.End ||
                     (access.Address == image.Address && (formatted || access.Size == image.Size))))
@@ -2432,13 +2445,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
             int ColorClears, int DccRedescriptions, int Images, int Buffers, int SyncRanges, int NewWriters, int Publications,
-            int AccessesWithoutImages, int Stores, int WordCopies, int Heaps, bool DeviceAddresses, int UncountedStarts)
+            int AccessesWithoutImages, int Stores, int WordCopies, int Heaps, bool DeviceAddresses, int UncountedStarts, int ImageWrites)
         {
             public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
                 requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count, requests.NativeColorClears.Count,
                 requests.DccRedescriptions.Count, requests.Images.Count, requests.Buffers.Count, requests.SyncRanges.Count, requests.NewWriters.Count,
                 requests.Publications.Count, requests.AccessesWithoutImages.Count, requests.Stores.Count, requests.GpuWordCopies?.Count ?? 0, requests.Heaps.Count,
-                requests.UsesDeviceAddresses, requests.UncountedStarts?.Count ?? 0)
+                requests.UsesDeviceAddresses, requests.UncountedStarts?.Count ?? 0, requests.ImageWrites.Count)
             {
             }
         }
@@ -3491,6 +3504,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             if (Requests.WritesBytesOf(image.Description) || (image is { Parked: true, IsGpuModified: true } && Requests.AccessesImageBytes(image)))
                 throw NextSegment("image over a buffer write");
+            if (Requests.WritesAnotherImageOver(image, _mark.ImageWrites)) throw NextSegment("image over another image");
             Requests.AddImageUse(identifier, image, request, depth);
         }
     }

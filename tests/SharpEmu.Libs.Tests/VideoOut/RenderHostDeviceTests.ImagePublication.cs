@@ -84,7 +84,26 @@ public sealed partial class RenderHostDeviceTests
         Assert.Equal((reasons, 0), (joined.Reasons, joined.Inline));
     }
 
-    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false)
+    // One memory has two images of different layouts. A use of one takes over what an item in front stored through the other, also in the same slice.
+    [Theory]
+    [InlineData("others, store, sample", ";;", 1f)]
+    // A store behind the sample stays in the segment, and the next sample begins one.
+    [InlineData("others, sample, store, sample", ";;", 1f / 3, 1f)]
+    [InlineData("others, store, cut, others, sample", ";;", 1f)]
+    // A program that uses both itself stays where it is.
+    [InlineData("others, exchange", ";", 1f / 3)]
+    [InlineData("others, exchange, sample", ";;", 1f / 3, 1f)]
+    public void AnImageTakesOverWhatTheOtherImageOfItsSurfaceGotInTheSameSlice(string items, string reasons, params float[] samples)
+    {
+        if (!Ready()) return;
+        var own = RunOverImages(items, refused: true, pair: true);
+        var joined = RunOverImages(items, refused: false, pair: true);
+        Assert.Equal(samples.Aggregate(0u, static (sum, value) => sum + BitConverter.SingleToUInt32Bits(value)), own.Words[2]);
+        Assert.Equal(own.Words, joined.Words);
+        Assert.Equal((reasons, 0), (joined.Reasons, joined.Inline));
+    }
+
+    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false)
     {
         using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -117,6 +136,7 @@ public sealed partial class RenderHostDeviceTests
             }
             else if (image == filled)
             {
+                if (pair) MakeImage(harness, filled, Format.R8Uint, GuestPixelFormat.Bits8UInt, 256, 1);
                 MakeFilledImage(harness, filled, 1f / 3, aside);
             }
 
@@ -136,10 +156,27 @@ public sealed partial class RenderHostDeviceTests
                 for (; times > 0; times--) cutter.Add(ShortSliceTests.DispatchOf(stage, module));
             }
 
-            void Sample(ulong to) => cutter.Add(ShortSliceTests.DispatchOf(ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module,
-                Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), EndProgram(16)),
-                userData: [.. Word(to), .. RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64)],
-                programId: (ulong)(3 + programs++)), module));
+            // An item that comes again has the same stage, whose uses its worker has noted in the segment.
+            var stages = new Dictionary<string, (ShaderStageResources Stage, ShaderProgram Module)>();
+            var syncs = 0;
+            void UseImages(string item)
+            {
+                if (!stages.TryGetValue(item, out var made))
+                {
+                    var program = item switch
+                    {
+                        "sample" or "sample into itself" => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), EndProgram(16)),
+                        "store" => Program(MoveVector(0, 4, 0xFF), Image(8, "ImageStore", 12, dmask: 1), EndProgram(16)),
+                        _ => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), MoveVector(16, 4, 0xFF), Image(24, "ImageStore", 12, dmask: 1), EndProgram(32)),
+                    };
+                    stages[item] = made = (ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, program,
+                        userData: [.. Word(item == "sample into itself" ? image + 0x100 : sums + 8), .. RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64),
+                            .. RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)], programId: (ulong)(3 + programs++)), module);
+                }
+
+                // The guest waits between them.
+                cutter.Add(ShortSliceTests.DispatchOf(made.Stage, made.Module, guestSyncs: ++syncs));
+            }
 
             cutter.BindToPresenter();
             try
@@ -152,13 +189,12 @@ public sealed partial class RenderHostDeviceTests
                         case "write": Add(word, 4, image + 0x100); break;
                         case "format": Add(word, 4, image + 0x100, formatted: true); break;
                         case "window": Add(image, (uint)window, sums + 4); break;
-                        case "sample": Sample(sums + 8); break;
-                        case "sample into itself": Sample(image + 0x100); break;
+                        case "sample" or "sample into itself" or "store" or "exchange": UseImages(item); break;
                         case "write beside a store":
                             cutter.Write(apart + 0x2000, 7, 0, 0, 0);
                             cutter.Add(ShortSliceTests.DispatchOf(ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var both,
                                 Program(BufferLoad(0, 0), BufferAtomicAdd(8, 4), BufferAtomicAdd(16, 8), EndProgram(24)),
-                                userData: [.. Word(word), .. Word(image + 0x100), .. Word(apart + 0x2000)], programId: (ulong)(3 + programs++)), both));
+                                userData: [.. Word(word), .. Word(image + 0x100), .. Word(apart + 0x2000)], programId: (ulong)(3 + programs++)), both, guestSyncs: ++syncs));
                             break;
                         // The workers get no slice of fewer items.
                         case "others": Add(apart, 4, apart + 0x1000, times: 8); break;
@@ -202,15 +238,7 @@ public sealed partial class RenderHostDeviceTests
     // An image of 64x64 texels the card has filled. An image over the second half of its memory can take its turn.
     internal static void MakeFilledImage(CacheHarness harness, ulong address, float value, bool aside)
     {
-        ResourceSlotIdentifier Make(ulong start)
-        {
-            var request = LinearRequest(start, 0x4000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
-            var made = harness.Images.FindImage(ref request, exactFormat: false);
-            harness.Images.AcquireTextureView(made, request);
-            return made;
-        }
-
-        var identifier = Make(address);
+        var identifier = MakeImage(harness, address, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm);
         var image = harness.Images.GetImage(identifier);
         FillImage(harness, image, value);
         harness.Images.MarkGpuWritten(identifier);
@@ -218,7 +246,15 @@ public sealed partial class RenderHostDeviceTests
         while (harness.Scheduler.CurrentTick <= 40) harness.Scheduler.Finish();
         image.LastAccessTick = 0;
         harness.Images.RunGarbageCollector();
-        Make(address + 0x2000);
+        MakeImage(harness, address + 0x2000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm);
         Assert.True(image.Parked);
+    }
+
+    private static ResourceSlotIdentifier MakeImage(CacheHarness harness, ulong address, Format format, GuestPixelFormat guest, uint width = 64, uint bytes = 4)
+    {
+        var request = LinearRequest(address, 0x4000, format, guest, GuestImageType.Color2D, new Extent3D(width, 64, 1), 1, bytes, 1);
+        var made = harness.Images.FindImage(ref request, exactFormat: true);
+        harness.Images.AcquireTextureView(made, request);
+        return made;
     }
 }

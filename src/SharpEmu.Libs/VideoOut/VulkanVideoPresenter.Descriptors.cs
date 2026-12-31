@@ -2808,8 +2808,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (_worker)
                     {
                         StopBeforePendingMetadataWrite(binding.Request, acquired, binding.ImageIdentifier);
-                        if (!noted) NoteImageUse(binding.ImageIdentifier, acquired, binding.Request);
-                        binding.NotedIn = SegmentSerial;
+                        if (!noted || binding.NotedWrites != _mark.ImageWrites) NoteImageUse(binding.ImageIdentifier, acquired, binding.Request);
+                        (binding.NotedIn, binding.NotedWrites) = (SegmentSerial, _mark.ImageWrites);
                     }
 
                     if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoAcquireReuses);
@@ -2877,7 +2877,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 image.Uses.Texture |= !binding.IsStorage;
                 binding.CachedImage = image;
                 binding.Image = image.Backing.Handle;
-                if (_worker) binding.NotedIn = SegmentSerial;
+                if (_worker) (binding.NotedIn, binding.NotedWrites) = (SegmentSerial, _mark.ImageWrites);
             }
         }
 
