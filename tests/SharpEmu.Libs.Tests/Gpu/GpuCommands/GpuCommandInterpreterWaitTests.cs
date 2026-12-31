@@ -411,13 +411,13 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.True(runner.Interpreter.PredicateSkip);
         Assert.Equal(1u, runner.Interpreter.InstanceCount);
 
-        // kDoNotPredicateIfQueryResultsNotReady (1) never drains and never skips.
+        // kDoNotPredicateIfQueryResultsNotReady (1) never drains. A value in memory is no query result, so it counts all the same.
         runner.Host.Calls.Clear();
         var nonWaitingLayout = StreamRunner.Packet(PacketOpcode.SetPredication, (3u << 16) | (1u << 8) | (1u << 12), StreamRunner.Low(Label), StreamRunner.High(Label));
         runner.Run(nonWaitingLayout, skipped);
         Assert.Empty(runner.Host.Calls);
-        Assert.False(runner.Interpreter.PredicateSkip);
-        Assert.Equal(2u, runner.Interpreter.InstanceCount);
+        Assert.True(runner.Interpreter.PredicateSkip);
+        Assert.Equal(1u, runner.Interpreter.InstanceCount);
 
         var oldLayout = StreamRunner.Packet(PacketOpcode.SetPredication, StreamRunner.Low(Label), StreamRunner.High(Label) | (3u << 16));
         runner.Run(oldLayout, skipped);
@@ -429,6 +429,30 @@ public sealed class GpuCommandInterpreterWaitTests
         Assert.False(runner.Interpreter.PredicateSkip);
         Assert.Contains("predication address is zero", runner.RunExpectingFatal(StreamRunner.Packet(PacketOpcode.SetPredication, 3u << 16, 0, 0)).Message);
         Assert.Contains("predication operation is unknown", runner.RunExpectingFatal(StreamRunner.Packet(PacketOpcode.SetPredication, 1u << 16, 0, 0)).Message);
+    }
+
+    // A command list called under a predicate the CPU wrote before it submitted: only the lists whose value asks for them run.
+    [Theory]
+    [InlineData(1u, 0u, false)]
+    [InlineData(1u, 1u, true)]
+    [InlineData(0u, 0u, true)]
+    [InlineData(0u, 1u, false)]
+    public void SetPredication_ACalledListRunsOnlyWhenTheValueAsksForIt(uint condition, uint value, bool runs)
+    {
+        var runner = new StreamRunner();
+        runner.Host.WriteQword(Label, value);
+        runner.Load(Data, CreateInstanceCountPacket(5));
+        var call = StreamRunner.Packet(PacketOpcode.IndirectBuffer, StreamRunner.Low(Data), StreamRunner.High(Data), 2);
+        call[0] |= 1u;
+
+        runner.Run(
+            StreamRunner.Packet(PacketOpcode.SetPredication, (3u << 16) | (1u << 12) | (condition << 8), StreamRunner.Low(Label), StreamRunner.High(Label)),
+            call,
+            StreamRunner.Packet(PacketOpcode.SetPredication, 0, 0, 0));
+
+        Assert.Equal(runs ? 5u : 1u, runner.Interpreter.InstanceCount);
+        Assert.False(runner.Interpreter.PredicateSkip);
+        Assert.Empty(runner.Host.Calls);
     }
 
     [Fact]
