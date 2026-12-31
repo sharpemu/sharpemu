@@ -90,9 +90,12 @@ public sealed partial class RenderHostDeviceTests
     // A store behind the sample stays in the segment, and the next sample begins one.
     [InlineData("others, sample, store, sample", ";;", 1f / 3, 1f)]
     [InlineData("others, store, cut, others, sample", ";;", 1f)]
+    // From the third time on the stage is remembered with its images.
+    [InlineData("others, sample, others, sample, others, sample, store, sample", ";;", 1f / 3, 1f / 3, 1f / 3, 1f)]
     // A program that uses both itself stays where it is.
     [InlineData("others, exchange", ";", 1f / 3)]
     [InlineData("others, exchange, sample", ";;", 1f / 3, 1f)]
+    [InlineData("others, exchange, exchange", ";;", 1f / 3, 1f)]
     public void AnImageTakesOverWhatTheOtherImageOfItsSurfaceGotInTheSameSlice(string items, string reasons, params float[] samples) =>
         SampleOneImageAndStoreToTheOther(items, reasons, 0, samples, row: false);
 
@@ -113,6 +116,18 @@ public sealed partial class RenderHostDeviceTests
         Assert.Equal(samples.Aggregate(0u, static (sum, value) => sum + BitConverter.SingleToUInt32Bits(value)), own.Words[2]);
         Assert.Equal(own.Words, joined.Words);
         Assert.Equal((reasons, inline), (joined.Reasons, joined.Inline));
+    }
+
+    // A program reads an image and stores to its memory as a buffer, or the other way round. It finds that when it runs once more, also right behind itself,
+    // where a dispatch keeps its bindings. The first two store what they have read, a third, so the texel is 0xAB then.
+    [Theory]
+    [InlineData("others, update, update", 0x3EAAAAABu, 0x3F2BABACu)]
+    [InlineData("others, update raw, update raw", 0x3EAAAAABu, 0x3F2BABACu)]
+    [InlineData("others, reflect, reflect", 0x55555555u, 0u)]
+    public void ARepeatedProgramFindsWhatItHasStoredToTheMemoryOfItsImage(string items, uint first, uint second)
+    {
+        if (!Ready()) return;
+        Assert.Equal((first + second, first + second), (RunOverImages(items, refused: true).Words[2], RunOverImages(items, refused: false).Words[2]));
     }
 
     private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false, bool row = false)
@@ -186,12 +201,15 @@ public sealed partial class RenderHostDeviceTests
                     var program = item switch
                     {
                         "sample" or "sample into itself" => Program(Image(0, "ImageLoad", 4, dimension: row ? 0u : 1, dmask: 1), BufferAtomicAdd(8, 0), EndProgram(16)),
+                        "update" or "update raw" => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), BufferStore(16, 12, formatted: item == "update"), EndProgram(24)),
+                        "reflect" => Program(BufferLoad(0, 12), BufferAtomicAdd(8, 0), MoveVector(16, 4, 0), Image(24, "ImageStore", 4, dmask: 1), EndProgram(32)),
                         "store" => Program(MoveVector(0, 4, row ? BitConverter.SingleToUInt32Bits(1f) : 0xFF), Image(8, "ImageStore", 12, dmask: 1), EndProgram(16)),
                         _ => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), MoveVector(16, 4, 0xFF), Image(24, "ImageStore", 12, dmask: 1), EndProgram(32)),
                     };
                     uint[][] images = row
                         ? [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1, GuestImageType.Color1D), RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1)]
                         : [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64), RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)];
+                    if (item is "update" or "update raw" or "reflect") images[1] = [(uint)image, (uint)(image >> 32), 4, item == "update" ? 20u << 12 | 4 : 0];
                     stages[item] = made = (ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, program,
                         userData: [.. Word(item == "sample into itself" ? image + 0x100 : sums + 8), .. images[0], .. images[1]], programId: (ulong)(3 + programs++)), module);
                 }
@@ -225,7 +243,7 @@ public sealed partial class RenderHostDeviceTests
                         case "write": Add(word, 4, image + 0x100); break;
                         case "format": Add(word, 4, image + 0x100, formatted: true); break;
                         case "window": Add(image, (uint)window, sums + 4); break;
-                        case "sample" or "sample into itself" or "store" or "exchange": UseImages(item); break;
+                        case "sample" or "sample into itself" or "store" or "exchange" or "update" or "update raw" or "reflect": UseImages(item); break;
                         case "write beside a store":
                             cutter.Write(apart + 0x2000, 7, 0, 0, 0);
                             cutter.Add(ShortSliceTests.DispatchOf(ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var both,
