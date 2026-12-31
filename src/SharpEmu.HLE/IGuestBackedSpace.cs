@@ -19,6 +19,7 @@ public interface IGuestBackedSpace
     bool TryClearBacking(ulong offset, ulong size);
     bool IsBackedView(ulong address);
     bool IsBackedRange(ulong address, ulong size);
+    bool MayHoldBackedBytes(ulong address, ulong size) => true;
 
     // Bounds [begin, end) of the guest mapping that contains the address, when it is known.
     bool TryGetMappingBounds(ulong address, out ulong begin, out ulong end)

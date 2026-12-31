@@ -343,7 +343,7 @@ public static partial class KernelMemoryCompatExports
     // For a GPU read of [address, address + size) that is not mapped throughout (a buffer over a reserved range the title
     // maps in pieces): the mapped runs inside the range, and the address span the read can cover. The span joins the table
     // entries (mappings and reservations) that touch each other around the range, plus the unmapped gaps inside the range
-    // itself. False when the range is mapped throughout, its first byte is not mapped, or the span exceeds the limit.
+    // itself. False when the range is mapped throughout, no page of it is mapped, or the span exceeds the limit.
     internal static bool TryResolveSparseSpan(ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end)
     {
         mapped.Clear();
@@ -354,8 +354,6 @@ public static partial class KernelMemoryCompatExports
         lock (_memoryGate)
         {
             var slices = GetMappingSlices(address, size);
-            if (slices.Length == 0 || slices[0].Address != address || slices[0].IsReserved)
-                return false;
             if (MappingsCoverRange(slices, address, size) && slices.All(static region => !region.IsReserved))
                 return false;
 
@@ -369,9 +367,10 @@ public static partial class KernelMemoryCompatExports
                     mapped.Add(new GuestSpan(slice.Address, slice.Length));
             }
 
-            if (!_mappedRegions.TryFindAtOrBelow(address, out var first))
+            if (mapped.Count == 0)
                 return false;
-            begin = first.Address;
+
+            begin = _mappedRegions.TryFindAtOrBelow(address, out var first) && address - first.Address < first.Length ? first.Address : address;
             while (begin != 0 && _mappedRegions.TryFindAtOrBelow(begin - 1, out var previous) &&
                    previous.Address + previous.Length == begin && requestEnd - previous.Address <= limit)
                 begin = previous.Address;

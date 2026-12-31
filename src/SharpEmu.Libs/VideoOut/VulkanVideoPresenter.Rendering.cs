@@ -414,8 +414,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 return size;
             }
 
+            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (valid && candidate && !_worker && _guestBacking.MayHoldBackedBytes(address, size) &&
+                    _bufferCache.SparseBindingSize(address, size) is var pieces and not 0)
+                {
+                    sparse = true;
+                    return pieces;
+                }
+
                 if (allowUnmappedStart)
                 {
                     return 0;
@@ -441,11 +449,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.{context}");
             }
 
-            // A raw read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
+            if (EndsAtFirstGap(address, size, out var prefix) || prepared is null)
+            {
+                return prefix;
+            }
+
+            // A read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
             // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
             // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
             // leaves the range to it.
-            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
             if (candidate && _worker)
             {
                 throw Serial("partly mapped buffer range", resumable: true);
@@ -462,7 +474,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 return kept;
             }
 
-            return MappedPrefix(address, size);
+            NoteBufferCutAtGap(prepared, bufferIndex, address, size, prefix);
+            return prefix;
+        }
+
+        private bool EndsAtFirstGap(ulong address, ulong size, out ulong prefix)
+        {
+            prefix = MappedPrefix(address, size);
+            return !_guestBacking.MayHoldBackedBytes(address + prefix, size - prefix);
         }
 
         // The mapped part of a range from its start, whose first byte is mapped; a later mapping must not hide a gap.
@@ -491,9 +510,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return clamped;
         }
 
-        // Only a storage buffer the shader reads raw: a written range would need its writes tracked across the unmapped pages, and
-        // a formatted one binds a texel view sized by element count.
-        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written && !resource.Formatted;
+        // Only a storage buffer the shader reads: a written range would need its writes tracked across the unmapped pages.
+        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written;
 
         public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
         {

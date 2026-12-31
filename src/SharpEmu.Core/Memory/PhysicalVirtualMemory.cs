@@ -1239,6 +1239,24 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
         }
     }
 
+    public bool MayHoldBackedBytes(ulong address, ulong size)
+    {
+        if (_backedSpace is { } backed && !_disposed && backed.OverlapsBackedWithoutLock(address, size))
+        {
+            return true;
+        }
+
+        _gate.EnterReadLock();
+        try
+        {
+            return _backedSpace?.OverlapsBacked(address, size) == true;
+        }
+        finally
+        {
+            _gate.ExitReadLock();
+        }
+    }
+
     public bool CanRetryRestoredViewAccess(ulong address, GuestPageProtection access)
     {
         // The unmap holds the write lock until all surviving views are restored.
