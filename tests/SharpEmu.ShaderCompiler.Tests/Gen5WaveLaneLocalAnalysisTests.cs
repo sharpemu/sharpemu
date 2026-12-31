@@ -512,6 +512,24 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         AssertRefused("scalar state escapes a lane-mask branch");
     }
 
+    // v_movrels_b32 v4, v10 reads M0 in its short and in its long form.
+    [Theory]
+    [InlineData(0x7E08_870Au, null)]
+    [InlineData(0xD5C3_0004u, 0x0000_010Au)]
+    public void AnM0WrittenInAnExecSkip_IsRefusedBeforeARelativeRead(uint word, uint? extra)
+    {
+        uint[] words = extra is { } second ? [word, second, 0xBF81_0000u] : [word, 0xBF81_0000u];
+        var move = DecodeHarness.Decode(words).Instructions[0];
+        Assert.Equal("VMovrelsB32", move.Opcode);
+        Lane();
+        Add(MoveScalar(0, 124, 0));
+        Add(Vopc(0, "VCmpxLeU32", Operand(40), 2));
+        SkipUnlessActive(() => Add(MoveScalar(0, 124, 1)));
+        Add(move);
+
+        AssertRefused("scalar state escapes a lane-mask branch");
+    }
+
     [Fact]
     public void AMaskKeptThroughItsComplementInAnExecSkip_IsLaneLocal()
     {

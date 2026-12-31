@@ -8,6 +8,7 @@ using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Ir;
 using SharpEmu.ShaderCompiler.Resources;
+using SharpEmu.ShaderCompiler.Tests;
 using SharpEmu.ShaderCompiler.Tests.Resources;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
@@ -285,6 +286,29 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
 
         var lanes = Run(laneLocal: true);
         for (var lane = 0u; lane < 64; lane++) Assert.Equal(lane + offset * 16, lanes[lane]);
+    }
+
+    // Only the lower half runs the write of M0, and every lane reads its register by it: v_movrels_b32 v4, v10 in both forms.
+    [Theory]
+    [InlineData(0x7E08_870Au, null)]
+    [InlineData(0xD5C3_0004u, 0x0000_010Au)]
+    public void ARelativeReadTakesTheM0OfTheWave(uint word, uint? extra)
+    {
+        if (!Ready()) return;
+        uint[] words = extra is { } second ? [word, second, 0xBF81_0000u] : [word, 0xBF81_0000u];
+        var move = DecodeHarness.Decode(words).Instructions[0];
+        Assert.Equal("VMovrelsB32", move.Opcode);
+        Lane();
+        Add(MoveVector(0, 10, 7));
+        Add(MoveVector(0, 11, 9));
+        Add(MoveScalar(0, 124, 0));
+        Add(Vopc(0, "VCmpxEqU32", Operand(0), 2));
+        var skip = Add(Branch(0, "SCbranchExecz", 0));
+        Add(MoveScalar(0, 124, 1));
+        Point(skip, Add(Sop1(0, "SMovB64", Exec, AllLanes)));
+        Add(move);
+
+        Assert.All(Run(), value => Assert.Equal(9u, value));
     }
 
     [Fact]
