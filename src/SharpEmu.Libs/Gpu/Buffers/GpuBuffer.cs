@@ -439,7 +439,7 @@ public unsafe class GpuBuffer : IDisposable
 
     internal void InheritFills(GpuBuffer from)
     {
-        foreach (var (begin, end, value) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value);
+        foreach (var (begin, end, value, tick) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value, tick);
     }
 
     public void AddStreamScore(int score) => StreamScore += score;

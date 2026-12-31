@@ -1308,7 +1308,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 // Only a segment that runs leaves them: the items of a refused one run again from the first.
-                foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
+                foreach (var (begin, end, value, _) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);

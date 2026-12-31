@@ -9,18 +9,19 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 internal sealed class FilledRanges
 {
     private const int Capacity = 256;
-    private readonly List<(ulong Begin, ulong End, uint Value)> _ranges = [];
+    private readonly List<(ulong Begin, ulong End, uint Value, ulong Tick)> _ranges = [];
 
-    internal IReadOnlyList<(ulong Begin, ulong End, uint Value)> All => _ranges;
+    internal IReadOnlyList<(ulong Begin, ulong End, uint Value, ulong Tick)> All => _ranges;
 
-    internal void Add(ulong address, ulong size, uint value)
+    // tick: the submission with the write.
+    internal void Add(ulong address, ulong size, uint value, ulong tick = 0)
     {
         Remove(address, size);
         var begin = (address + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1);
         var end = (address + size) & ~(TrackerLayout.PageBytes - 1);
         if (begin >= end) return;
         if (_ranges.Count >= Capacity) _ranges.Clear();
-        _ranges.Insert(FirstEndingAfter(begin), (begin, end, value));
+        _ranges.Insert(FirstEndingAfter(begin), (begin, end, value, tick));
     }
 
     internal void Remove(ulong address, ulong size)
@@ -34,12 +35,12 @@ internal sealed class FilledRanges
         }
     }
 
-    // The word at the address, and where the range that it fills ends.
-    internal bool TryGet(ulong address, out ulong end, out uint value)
+    // The word at the address, and where the range that it fills ends. A write of the submission given, or of one in front of it, does not count.
+    internal bool TryGet(ulong address, out ulong end, out uint value, ulong behind = 0)
     {
         var index = FirstEndingAfter(address);
-        (var begin, end, value) = index < _ranges.Count ? _ranges[index] : (ulong.MaxValue, 0, 0);
-        return begin <= address;
+        (var begin, end, value, var tick) = index < _ranges.Count ? _ranges[index] : (ulong.MaxValue, 0, 0, 0);
+        return begin <= address && (behind == 0 || tick > behind);
     }
 
     internal void Clear() => _ranges.Clear();
