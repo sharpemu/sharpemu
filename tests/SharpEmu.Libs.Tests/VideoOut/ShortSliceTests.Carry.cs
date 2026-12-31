@@ -194,6 +194,129 @@ public sealed partial class ShortSliceTests
         harness.Shutdown();
     }
 
+    // Only a store over a buffer is a command for the GPU.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ASegmentWithoutCommandsIsJoinedWithoutASubmission(bool labelInBuffer)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var harness = presenter.Harness;
+        var label = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        harness.Write(label, new byte[4]);
+        presenter.Run(() =>
+        {
+            if (labelInBuffer) _ = harness.Cache.ObtainBuffer(label, 0x1000, isWritten: false, allowStream: false);
+            _ = harness.Cache.RefreshSnapshot();
+            var inline = 0;
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                host.EmitGlobalBarrier();
+            });
+            cutter.BindToPresenter();
+            var seen = new List<byte>();
+            for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Write(label, 7, 0, 0, 0);
+            cutter.InSlice(() => seen.Add(harness.Read(label, 1)[0]));
+            cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+            cutter.Call(() => { });
+            Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+            var tick = harness.Scheduler.CurrentTick;
+            try
+            {
+                Assert.Equal(12, cutter.Run());
+                Assert.Equal((0, 7), (inline, Assert.Single(seen)));
+                Assert.Equal(labelInBuffer ? tick + 1 : tick, harness.Scheduler.CurrentTick);
+                Assert.True(harness.Scheduler.Current.HasPendingCommands);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        harness.Shutdown();
+    }
+
+    // The title blocks on what the segment holds and sends nothing more: only the render loop is left to submit what that waits for.
+    [Theory]
+    [InlineData("label", false)]
+    [InlineData("label", true)]
+    [InlineData("interrupt", false)]
+    [InlineData("interrupt", true)]
+    [InlineData("occlusion", false)]
+    [InlineData("occlusion", true)]
+    [InlineData("ordered store", true)]
+    public void AGuestThatBlocksOnTheLastSegmentWithoutCommandsGoesOn(string what, bool workInFront)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_supportsPreciseOcclusion", true);
+        presenter.SetField("_window", System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(SdlHostWindow)));
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var interrupts = 0;
+        presenter.SetField("_endOfPipe", new EndOfPipe(new InterruptProbe((_, _) => interrupts++), (IFlipSubmitter)presenter.Instance));
+        var harness = presenter.Harness;
+        var scheduler = harness.Scheduler;
+        var label = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var target = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        harness.Write(label, new byte[64]);
+        presenter.Run(() =>
+        {
+            if (what == "occlusion") Assert.True(host.ResetOcclusionCounter(0));
+            using var cutter = new Cutter(presenter, record: _ => host.EmitGlobalBarrier());
+            cutter.BindToPresenter();
+            try
+            {
+                var work = 0UL;
+                if (workInFront)
+                {
+                    presenter.InvokeMethod("EnsureBatchedGuestCommands");
+                    var (buffer, offset) = harness.Cache.ObtainBuffer(target, 0x10000, isWritten: true);
+                    buffer.Fill(offset, 0x10000, 5);
+                    work = scheduler.CurrentTick;
+                }
+
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.AsProducer(() => Assert.True(what switch
+                {
+                    "label" => host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)),
+                    "interrupt" => host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Interrupt32, 1, label, 7, EventId: 1, WaitForGpu: true)),
+                    "occlusion" => host.DumpOcclusionCounter(0, label, 1, 16),
+                    _ => host.TryDeferEndOfPipe(1, new(EndOfPipeWriteKind.Write32, 1, label + 32, 7, WaitForGpu: true)) &&
+                        host.TryReadDeferredLabel(0, label + 32, 4, out _, out _) && host.TryDeferOrderedWrite(0, label, [7, 0, 0, 0]),
+                }));
+                cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                var slice = Assert.Single(cutter.Cut());
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                var tick = scheduler.CurrentTick;
+                cutter.Run();
+                Assert.Equal(tick, scheduler.CurrentTick);
+
+                var landedBehind = 0UL;
+                Assert.True(SpinWait.SpinUntil(() =>
+                {
+                    // As the render loop does it.
+                    presenter.InvokeMethod("CollectCompletedGuestSubmissions", false);
+                    scheduler.SubmitDeferred();
+                    presenter.InvokeMethod("FlushDueGuestBatch");
+                    landedBehind = scheduler.CompletedTick;
+                    return harness.Read(label, 8).Any(static value => value != 0);
+                }, TimeSpan.FromSeconds(10)), $"{what} never reached the guest");
+                // A count of samples is ready before unrelated work in front of it has run.
+                Assert.True(what == "occlusion" || landedBehind >= work);
+                Assert.Equal(what == "interrupt" ? 1 : 0, interrupts);
+                Assert.InRange(scheduler.CurrentTick, tick, tick + 1);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+        harness.Shutdown();
+    }
+
     [Fact]
     public void AStoreBesideAnImageOnItsPageIsPostedAndOneInsideItIsNot()
     {

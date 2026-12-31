@@ -812,6 +812,9 @@ internal static unsafe partial class VulkanVideoPresenter
         public List<VulkanOcclusionQueries.Block>? QueryBlocks;
         public List<(int Item, int Queries)>? Dumps;
         public int DrawCount;
+        public bool HasWork;
+        // Its items are barriers, calls and stores that only guest memory takes.
+        public bool RecordsNothing;
     }
 
     private static long _inlineTicksPerItem;
@@ -1286,6 +1289,15 @@ internal static unsafe partial class VulkanVideoPresenter
                     _invalidItems.Add(segment.Count);
                     _scheduler.DiscardRecording(segment.Buffer!);
                     return false;
+                }
+
+                if (segment.RecordsNothing)
+                {
+                    // The render loop submits an open batch when the guest sends nothing more, and a label of the segment can wait for that.
+                    EnsureBatchedGuestCommands();
+                    if (segment.Attached != segment.Count) Recording.RecordGuestCacheFlush();
+                    _sliceItems.Add(segment.Count);
+                    return true;
                 }
 
                 var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -2141,6 +2153,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         }
 
                         segment!.Count++;
+                        segment.HasWork |= work is not SharpEmu.Libs.Agc.AgcExports.GlobalBarrierWork;
                         var release = AgcExports.CommandStreamTranslation.ReleaseSequence(work);
                         segment.ReleaseTo = Math.Max(release, segment.ReleaseTo);
                         NoteReadsVersion(segment.Requests, work);
@@ -2519,7 +2532,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private void EndSegment(RenderSlice slice, SliceSegment segment)
         {
             EndRendering();
-            if (segment is { Count: 0, Draws: 0 })
+            segment.RecordsNothing = segment is { HasWork: false, Draws: 0 } && _workerBuffer!.TryGetBarrierOnlyRecording(out _);
+            if (segment is { Count: 0, Draws: 0 } or { RecordsNothing: true })
             {
                 _scheduler.EndDiscardedRecording(_workerBuffer!);
             }
