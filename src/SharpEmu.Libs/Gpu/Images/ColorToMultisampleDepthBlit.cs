@@ -261,7 +261,7 @@ public sealed unsafe class ColorToMultisampleDepthBlit : IDisposable
         {
             Format = sourceFormat,
             Type = ImageViewType.Type2D,
-            Aspect = ImageAspectFlags.ColorBit,
+            Aspect = DepthFormatRule.AspectTransferFormat(sourceFormat) == Format.Undefined ? ImageAspectFlags.ColorBit : ImageAspectFlags.DepthBit,
             Usage = ImageUsageFlags.SampledBit,
         });
         var destinationView = destination.GetOrCreateView(ImageViewDescription.Default with
