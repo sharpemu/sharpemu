@@ -51,6 +51,10 @@ public static class ImeDialogExports
     private static ulong _bufferAddress;
     private static int _maxTextLength;
 
+    internal static bool IsRunning => Volatile.Read(ref _status) == StatusRunning;
+
+    internal static long NextSession() => Interlocked.Increment(ref _nextSession);
+
     [SysAbiExport(
         Nid = "NUeBrN7hzf0",
         ExportName = "sceImeDialogInit",
@@ -66,7 +70,7 @@ public static class ImeDialogExports
 
         lock (_gate)
         {
-            if (_status != StatusNone)
+            if (_status != StatusNone || ImeExports.PanelOpen)
             {
                 return SetReturn(ctx, ImeErrorBusy);
             }
@@ -114,7 +118,7 @@ public static class ImeDialogExports
             }
 
             _session = new ImeKeyboardSession(
-                Interlocked.Increment(ref _nextSession),
+                NextSession(),
                 title,
                 placeholder,
                 initial,
@@ -288,7 +292,7 @@ public static class ImeDialogExports
             ? ReadUtf16(ctx, address, maxLength)
             : string.Empty;
 
-    private static string ReadUtf16(CpuContext ctx, ulong address, int maxLength)
+    internal static string ReadUtf16(CpuContext ctx, ulong address, int maxLength)
     {
         var builder = new StringBuilder();
         Span<byte> unit = stackalloc byte[2];
