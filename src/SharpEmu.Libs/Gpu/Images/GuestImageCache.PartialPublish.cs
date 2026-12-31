@@ -306,9 +306,7 @@ public sealed partial class GuestImageCache
 
             var linearSize = tiles[end - 1].LinearOffset + tiles[end - 1].LinearSize - linearBegin;
             var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(image.Description.Data.Address + runBegin, runEnd - runBegin);
-            var detiled = _tiler.Detile(source.Handle, sourceOffset, runEnd - runBegin, linearSize,
-                System.Runtime.InteropServices.CollectionsMarshal.AsSpan(runTiles), immediateUpload: true);
-            UploadRegions(image, runRegions, detiled);
+            DetileIntoImage(image, runRegions, source, sourceOffset, runEnd - runBegin, linearSize, runTiles);
             start = end;
         }
     }
@@ -594,10 +592,7 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
-                var tiles = RebasedTiles(planned.Plan.Tiles, planned.TiledBegin);
-                var linear = _tiler.Detile(source.Handle, sourceOffset, size, planned.Plan.LinearSize,
-                    System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles), immediateUpload: true);
-                UploadRegions(image, planned.Plan.Regions, linear);
+                DetileIntoImage(image, planned.Plan.Regions, source, sourceOffset, size, planned.Plan.LinearSize, RebasedTiles(planned.Plan.Tiles, planned.TiledBegin));
             }
         }
     }

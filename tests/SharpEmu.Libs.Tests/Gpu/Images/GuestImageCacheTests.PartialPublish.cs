@@ -75,10 +75,8 @@ public sealed partial class GuestImageCacheTests
                 }
             }
 
-            // The rows leave the image and return through one scratch.
-            var tiler = harness.Images.TilerForTest;
-            Assert.True(harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
-            Assert.Equal(0UL, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
+            // The rows leave the image and return without a scratch.
+            Assert.Equal(0UL, harness.Worker.Run(() => harness.Images.TilerForTest.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
             harness.Shutdown();
             _vulkan.AssertNoValidationMessages();
         }

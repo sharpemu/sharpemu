@@ -371,6 +371,15 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
+    // For a program that stores an upload's texels. EndTexelStores returns the image to the ready state, so this is no change for the bindless heap either.
+    internal void BeginTexelStores(CommandBuffer command)
+    {
+        var (barriers, sourceStages) = GetBarriers(AccessFlags.ShaderWriteBit, PipelineStageFlags.ComputeShaderBit, null);
+        RecordBarriers(command, sourceStages, PipelineStageFlags.ComputeShaderBit, null, barriers);
+    }
+
+    internal void EndTexelStores(CommandBuffer command) => Transition(ReadyAccess, null, command);
+
     public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size, SubresourceRange? range = null)
     {
         var command = BeginTransfer(copies, buffer, size);

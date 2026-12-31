@@ -23,6 +23,14 @@ public enum TilerBlockShape
     GcnThin1D,
 }
 
+// What stands on the linear side of a block copy.
+public enum TilerLinearSide
+{
+    Buffer,
+    ArrayImage,
+    VolumeImage,
+}
+
 public enum HtileDepthEncoding
 {
     Unorm16,
@@ -40,6 +48,9 @@ public static class TilerShaders
     public const uint ExpandBlocksArgument = 14;
 
     public const uint OriginYArgument = 15;
+
+    // An image has no slice stride: the argument holds its first layer or depth slice.
+    public const uint ImageSliceArgument = 7;
 
     private enum Axis
     {
@@ -173,10 +184,11 @@ public static class TilerShaders
             return Builder.AddInstruction(SpirvOp.CompositeExtract, component, texel, 0);
         }
 
-        public uint Plane(uint component, uint binding, out uint variable, SpirvImageFormat format = SpirvImageFormat.Unknown)
+        public uint Plane(uint component, uint binding, out uint variable, SpirvImageFormat format = SpirvImageFormat.Unknown,
+            SpirvImageDim dimension = SpirvImageDim.Dim2D, bool arrayed = false)
         {
             var sampled = format == SpirvImageFormat.Unknown ? 1u : 2u;
-            var type = Builder.TypeImage(component, SpirvImageDim.Dim2D, false, false, false, sampled, format);
+            var type = Builder.TypeImage(component, dimension, false, arrayed, false, sampled, format);
             variable = Builder.AddGlobalVariable(Builder.TypePointer(SpirvStorageClass.UniformConstant, type), SpirvStorageClass.UniformConstant);
             Builder.AddDecoration(variable, SpirvDecoration.DescriptorSet, 0);
             Builder.AddDecoration(variable, SpirvDecoration.Binding, binding);
@@ -475,13 +487,17 @@ public static class TilerShaders
             return;
         }
 
+        StoreNarrowElement(shaderModule, LoadNarrowElement(shaderModule, source, bytes), destination, bytes);
+    }
+
+    private static void StoreNarrowElement(ShaderModuleContext shaderModule, uint value, uint destination, uint bytes)
+    {
         var mask = shaderModule.GetUnsignedConstant(bytes == 1 ? 0xffu : 0xffffu);
-        var value2 = LoadNarrowElement(shaderModule, source, bytes);
         var shift = shaderModule.Multiply(shaderModule.And(destination, shaderModule.GetUnsignedConstant(3)), shaderModule.GetUnsignedConstant(8));
         var target = shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(destination, 2));
         var clearMask = shaderModule.Builder.AddInstruction(SpirvOp.Not, shaderModule.UintType, shaderModule.Builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, mask, shift));
         shaderModule.Builder.AddInstruction(SpirvOp.AtomicAnd, shaderModule.UintType, target, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), clearMask);
-        shaderModule.Builder.AddInstruction(SpirvOp.AtomicOr, shaderModule.UintType, target, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), shaderModule.Builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, value2, shift));
+        shaderModule.Builder.AddInstruction(SpirvOp.AtomicOr, shaderModule.UintType, target, shaderModule.GetUnsignedConstant(1), shaderModule.GetUnsignedConstant(0), shaderModule.Builder.AddInstruction(SpirvOp.ShiftLeftLogical, shaderModule.UintType, value, shift));
     }
 
     // The byte or half word at the address, in the low bits.
@@ -532,10 +548,52 @@ public static class TilerShaders
         builder.AddLabel(mergeLabel);
     }
 
-    // Create one module for each block shape, element size and transfer direction.
-    public static byte[] CreateBlockCopy(TilerBlockShape shape, uint elementBytes, bool toTiled, bool image = false)
+    // Copies a texel's bits between the image and the tiled element.
+    private static uint CopyImageElement(ShaderModuleContext shaderModule, TilerLinearSide side, uint coord, uint tiled, uint bytes, bool toTiled)
     {
-        if (image ? elementBytes != 4 : elementBytes is not (1 or 2 or 4 or 8 or 16))
+        var builder = shaderModule.Builder;
+        var format = bytes switch
+        {
+            1 => SpirvImageFormat.R8ui,
+            2 => SpirvImageFormat.R16ui,
+            4 => SpirvImageFormat.R32ui,
+            8 => SpirvImageFormat.Rg32ui,
+            _ => SpirvImageFormat.Rgba32ui,
+        };
+        if (format is not (SpirvImageFormat.R32ui or SpirvImageFormat.Rgba32ui)) builder.AddCapability(SpirvCapability.StorageImageExtendedFormats);
+        var volume = side == TilerLinearSide.VolumeImage;
+        var view = shaderModule.Plane(shaderModule.UintType, 5, out var plane, format, volume ? SpirvImageDim.Dim3D : SpirvImageDim.Dim2D, arrayed: !volume);
+        var words = new uint[Math.Max(bytes / 4, 1)];
+        uint Word(uint index) => shaderModule.ShiftRight(shaderModule.Add(tiled, shaderModule.GetUnsignedConstant(index * 4)), 2);
+        if (!toTiled)
+        {
+            for (uint index = 0; index < words.Length; index++)
+            {
+                words[index] = bytes < 4 ? LoadNarrowElement(shaderModule, tiled, bytes) : shaderModule.LoadWord(shaderModule.InputBufferVariable, Word(index));
+            }
+
+            var value = words.Length == 1 ? words[0]
+                : builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(shaderModule.UintType, (uint)words.Length), words);
+            builder.AddStatement(SpirvOp.ImageWrite, view, coord, value);
+            return plane;
+        }
+
+        builder.AddDecoration(plane, SpirvDecoration.NonWritable);
+        var texel = builder.AddInstruction(SpirvOp.ImageRead, builder.TypeVector(shaderModule.UintType, 4), view, coord);
+        for (uint index = 0; index < words.Length; index++)
+        {
+            var value = builder.AddInstruction(SpirvOp.CompositeExtract, shaderModule.UintType, texel, index);
+            if (bytes < 4) StoreNarrowElement(shaderModule, value, tiled, bytes);
+            else builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, Word(index)), value);
+        }
+
+        return plane;
+    }
+
+    // Create one module for each block shape, element size, transfer direction and linear side.
+    public static byte[] CreateBlockCopy(TilerBlockShape shape, uint elementBytes, bool toTiled, TilerLinearSide side = TilerLinearSide.Buffer)
+    {
+        if (elementBytes is not (1 or 2 or 4 or 8 or 16))
         {
             throw new ArgumentOutOfRangeException(nameof(elementBytes));
         }
@@ -584,23 +642,11 @@ public static class TilerShaders
         var sourceBase = shaderModule.LoadArgument(0);
         var destinationBase = shaderModule.LoadArgument(1);
         uint plane = 0;
-        if (image)
+        if (side != TilerLinearSide.Buffer)
         {
-            var view = shaderModule.Plane(shaderModule.UintType, 5, out plane, SpirvImageFormat.R32ui);
-            var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, builder.TypeVector(shaderModule.UintType, 2), px, py);
-            var word = shaderModule.ShiftRight(shaderModule.Add(toTiled ? destinationBase : sourceBase, TiledOffset(px)), 2);
-            if (toTiled)
-            {
-                builder.AddDecoration(plane, SpirvDecoration.NonWritable);
-                var texel = builder.AddInstruction(SpirvOp.ImageRead, builder.TypeVector(shaderModule.UintType, 4), view, coord);
-                var value = builder.AddInstruction(SpirvOp.CompositeExtract, shaderModule.UintType, texel, 0);
-                builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, word), value);
-            }
-            else
-            {
-                var value = shaderModule.LoadWord(shaderModule.InputBufferVariable, word);
-                builder.AddStatement(SpirvOp.ImageWrite, view, coord, value);
-            }
+            var coord = builder.AddInstruction(SpirvOp.CompositeConstruct, shaderModule.UnsignedVector3Type, px, surfaceY,
+                shaderModule.Add(pz, shaderModule.LoadArgument(ImageSliceArgument)));
+            plane = CopyImageElement(shaderModule, side, coord, shaderModule.Add(toTiled ? destinationBase : sourceBase, TiledOffset(px)), elementBytes, toTiled);
         }
         else if (toTiled)
         {
@@ -616,7 +662,7 @@ public static class TilerShaders
 
         builder.AddStatement(SpirvOp.Return);
         builder.EndFunction();
-        return shaderModule.Finish(main, 8, 8, image ? [plane] : []);
+        return shaderModule.Finish(main, 8, 8, side != TilerLinearSide.Buffer ? [plane] : []);
     }
 
     private static (ShaderModuleContext ShaderModuleContext, uint Main, uint X, uint Y) BeginConversion()

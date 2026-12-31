@@ -189,6 +189,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public GpuDeviceInfo DeviceInfo => _deviceInfo ??= new GpuDeviceInfo(Vk, Physical, Device)
     {
         MemoryBudgetSupported = MemoryBudgetSupported, StorageImageMultisampleSupported = StorageImageMultisample,
+        StorageImageExtendedFormatsSupported = StorageImageExtendedFormats,
         SamplerFilterMinmaxSupported = SamplerFilterMinmax, DepthColorCopySupported = DepthColorCopy,
     };
 

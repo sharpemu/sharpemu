@@ -76,12 +76,14 @@ public sealed unsafe class GpuTiler : IDisposable
     private const uint ElementSizeCount = 5;
     private const uint DirectionCount = 2;
     private const uint PipelineCount = KindCount * ElementSizeCount * DirectionCount;
+    private const uint LinearSideCount = 3;
     private const uint SetsPerPool = 256;
 
     private struct TransferDispatch
     {
         public TileTransferArguments Arguments;
         public uint PipelineSlot;
+        public uint ImageLevel;
         public VkBuffer ArgumentsBuffer;
         public ulong ArgumentsOffset;
     }
@@ -92,7 +94,7 @@ public sealed unsafe class GpuTiler : IDisposable
     private readonly SubmissionScheduler _scheduler;
     private readonly Func<ulong, GpuRingBuffer> _getStream;
     private readonly TickDescriptorPools _pools;
-    private readonly Pipeline[] _pipelines = new Pipeline[2 * PipelineCount];
+    private readonly Pipeline[] _pipelines = new Pipeline[LinearSideCount * PipelineCount];
     private DescriptorSetLayout _descriptorLayout;
     private PipelineLayout _pipelineLayout;
     private Pipeline _d16ToD24;
@@ -498,21 +500,24 @@ public sealed unsafe class GpuTiler : IDisposable
         return pipeline;
     }
 
-    private Pipeline GetPipeline(uint slot, bool image)
+    private static TilerLinearSide ImageSide(CachedImage image) =>
+        image.Backing.ImageType == ImageType.Type3D ? TilerLinearSide.VolumeImage : TilerLinearSide.ArrayImage;
+
+    private Pipeline GetPipeline(uint slot, TilerLinearSide side)
     {
         if (slot >= PipelineCount)
         {
             throw SubmissionScheduler.Fatal($"The tiler pipeline slot is out of range: slot={slot}.");
         }
 
-        ref var pipeline = ref _pipelines[image ? slot + PipelineCount : slot];
+        ref var pipeline = ref _pipelines[(uint)side * PipelineCount + slot];
         if (pipeline.Handle != 0) return pipeline;
 
         var elementIndex = slot % ElementSizeCount;
         var directionIndex = slot / (KindCount * ElementSizeCount);
         var kindIndex = (slot / ElementSizeCount) % KindCount;
-        var spirv = TilerShaders.CreateBlockCopy((TilerBlockShape)kindIndex, 1u << (int)elementIndex, directionIndex != 0, image);
-        pipeline = CreateComputePipeline(spirv, $"tiler kind={kindIndex} bytes={1u << (int)elementIndex} tile={directionIndex}");
+        var spirv = TilerShaders.CreateBlockCopy((TilerBlockShape)kindIndex, 1u << (int)elementIndex, directionIndex != 0, side);
+        pipeline = CreateComputePipeline(spirv, $"tiler kind={kindIndex} bytes={1u << (int)elementIndex} tile={directionIndex} side={side}");
         return pipeline;
     }
 
@@ -539,7 +544,8 @@ public sealed unsafe class GpuTiler : IDisposable
         transfer.BytesPerElement is 1 or 2 or 4 or 8 or 16;
 
     // Checks every transfer and writes its arguments to the stream ring.
-    private void Prepare(bool tile, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, ulong sourceBase, ulong targetBase, List<TransferDispatch> dispatches, bool expandBlocks = false)
+    private void Prepare(bool tile, ulong tiledCapacity, ulong linearCapacity, ReadOnlySpan<TileTransfer> transfers, ulong sourceBase, ulong targetBase, List<TransferDispatch> dispatches, bool expandBlocks = false,
+        ReadOnlySpan<BufferImageCopy> imageRegions = default)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageTiling);
         if (transfers.IsEmpty || tiledCapacity == 0 || linearCapacity == 0)
@@ -555,6 +561,7 @@ public sealed unsafe class GpuTiler : IDisposable
         var groupLimit = _device.MaxComputeWorkGroupCount;
         dispatches.Clear();
         dispatches.EnsureCapacity(transfers.Length);
+        var nextRegion = 0;
         foreach (ref readonly var transfer in transfers)
         {
             var tiledWidth = transfer.TiledWidth != 0 ? transfer.TiledWidth : transfer.Pitch;
@@ -660,8 +667,18 @@ public sealed unsafe class GpuTiler : IDisposable
                 throw SubmissionScheduler.Fatal($"The tile transfer has no pipeline: kind={kindIndex} bytes={transfer.BytesPerElement}.");
             }
 
+            uint imageLevel = 0;
+            if (!imageRegions.IsEmpty)
+            {
+                ref readonly var region = ref imageRegions[nextRegion];
+                imageLevel = region.ImageSubresource.MipLevel;
+                sliceBytes = FirstSlice(region);
+                nextRegion += (int)transfer.Depth;
+            }
+
             dispatches.Add(new TransferDispatch
             {
+                ImageLevel = imageLevel,
                 PipelineSlot = ((tile ? KindCount : 0u) + kindIndex) * ElementSizeCount + elementIndex,
                 Arguments = new TileTransferArguments
                 {
@@ -820,12 +837,8 @@ public sealed unsafe class GpuTiler : IDisposable
         var last = dispatches[^1].ArgumentsOffset;
         barriers[count++] = Barrier(dispatches[0].ArgumentsBuffer, first, last - first + TileTransferArguments.Size, AccessFlags.HostWriteBit, AccessFlags.UniformReadBit);
         Span<DescriptorImageInfo> planes = stackalloc DescriptorImageInfo[image == null ? 0 : 1];
-        if (image != null)
-        {
-            var view = image.GetOrCreateView(ImageViewDescription.Default with { Format = Format.R32Uint, Usage = ImageUsageFlags.StorageBit });
-            image.Transition(tile ? AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit : AccessFlags.ShaderWriteBit, null, command);
-            planes[0] = new DescriptorImageInfo(default, view, ImageLayout.General);
-        }
+        if (tile) image?.Transition(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, null, command);
+        else image?.BeginTexelStores(command);
         VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit,
             PipelineStageFlags.ComputeShaderBit | PipelineStageFlags.TransferBit, 0, 0, null, count, barriers, 0, null, BarrierSource.Tiler);
         if (clearTarget)
@@ -845,10 +858,14 @@ public sealed unsafe class GpuTiler : IDisposable
         foreach (var dispatch in dispatches)
         {
             infos[2] = new DescriptorBufferInfo(dispatch.ArgumentsBuffer, dispatch.ArgumentsOffset, TileTransferArguments.Size);
+            if (image != null)
+            {
+                planes[0] = new DescriptorImageInfo(default, TexelBitsView(image, dispatch.ImageLevel), ImageLayout.General);
+            }
             BindDescriptorSet(command, WriteDescriptorSet(infos, 2, planes, storage: true));
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
             {
-                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, GetPipeline(dispatch.PipelineSlot, image != null));
+                vk.CmdBindPipeline(command, PipelineBindPoint.Compute, GetPipeline(dispatch.PipelineSlot, image != null ? ImageSide(image) : TilerLinearSide.Buffer));
             }
             Vulkan.NativeBindingEpoch.Advance();
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
@@ -859,7 +876,7 @@ public sealed unsafe class GpuTiler : IDisposable
 
         if (image != null && !tile)
         {
-            image.Transition(AccessFlags.ShaderReadBit | AccessFlags.TransferReadBit, null, command);
+            image.EndTexelStores(command);
             return;
         }
         barriers[0].SrcAccessMask = AccessFlags2.ShaderWriteBit;
@@ -901,18 +918,61 @@ public sealed unsafe class GpuTiler : IDisposable
         Record(true, linear, linearOffset, linearCapacity, tiled, tiledOffset, tiledCapacity, dispatches, false);
     }
 
-    // A whole 32-bit color plane can move its raw texel bits directly between the image and the tiled buffer.
-    private static bool CanTileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, ReadOnlySpan<TileTransfer> transfers)
+    private static ImageView TexelBitsView(CachedImage image, uint level)
+    {
+        var volume = image.Backing.ImageType == ImageType.Type3D;
+        return image.GetOrCreateView(ImageViewDescription.Default with
+        {
+            Format = ViewFormatRules.TexelBitsFormat(image.Backing.Format),
+            Type = volume ? ImageViewType.Type3D : ImageViewType.Type2DArray,
+            BaseLevel = level,
+            LayerCount = volume ? 1 : image.Backing.Layers,
+            Usage = ImageUsageFlags.StorageBit,
+        });
+    }
+
+    private static uint FirstSlice(in BufferImageCopy region) => region.ImageSubresource.BaseArrayLayer + (uint)region.ImageOffset.Z;
+
+    // Whether the transfers only move the regions' texel bits, so that no linear buffer has to stand between the image and the tiled bytes.
+    private bool CanTileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, ReadOnlySpan<TileTransfer> transfers)
     {
         var backing = image.Backing;
-        return backing.ImageType == ImageType.Type2D && backing.Samples == 1 && backing.Layers == 1 && backing.MipLevels == 1 &&
-            (backing.Usage & ImageUsageFlags.StorageBit) != 0 && ViewFormatRules.PackedStorageFormat(backing.Format) == Format.R32Uint &&
-            (backing.Format == Format.R32Uint || (backing.Flags & ImageCreateFlags.CreateMutableFormatBit) != 0) &&
-            regions is [{ BufferOffset: 0, ImageSubresource.AspectMask: ImageAspectFlags.ColorBit } region] &&
-            region.ImageOffset.Equals(default(Offset3D)) && region.ImageExtent.Equals(backing.Extent) &&
-            transfers is [{ BytesPerElement: 4, Depth: 1, LinearOffset: 0 } transfer] &&
-            transfer.Width == backing.Extent.Width && transfer.Height == backing.Extent.Height &&
-            (region.BufferRowLength == 0 ? transfer.Width : region.BufferRowLength) == transfer.Pitch;
+        var format = ViewFormatRules.TexelBitsFormat(backing.Format);
+        if (format == Format.Undefined || backing.ImageType is not (ImageType.Type2D or ImageType.Type3D) || backing.Samples != 1 || (backing.Usage & ImageUsageFlags.StorageBit) == 0 ||
+            (format != backing.Format && (backing.Flags & ImageCreateFlags.CreateMutableFormatBit) == 0) || !_device.StoresTexelBits(format))
+        {
+            return false;
+        }
+
+        var bytes = ViewFormatRules.BlockBytes(format);
+        var next = 0;
+        foreach (ref readonly var transfer in transfers)
+        {
+            if (transfer.BytesPerElement != bytes || transfer.Depth == 0 || transfer.Depth > (uint)(regions.Length - next))
+            {
+                return false;
+            }
+
+            ref readonly var first = ref regions[next];
+            for (uint slice = 0; slice < transfer.Depth; slice++, next++)
+            {
+                ref readonly var region = ref regions[next];
+                var level = (int)region.ImageSubresource.MipLevel;
+                var slices = backing.ImageType == ImageType.Type3D ? Math.Max(backing.Extent.Depth >> level, 1) : backing.Layers;
+                if (region.ImageSubresource is not { AspectMask: ImageAspectFlags.ColorBit, LayerCount: 1 } || level >= backing.MipLevels ||
+                    region.ImageSubresource.MipLevel != first.ImageSubresource.MipLevel || FirstSlice(region) != FirstSlice(first) + slice || FirstSlice(region) >= slices ||
+                    region.BufferOffset != transfer.LinearOffset + slice * transfer.LinearSliceStride ||
+                    (region.BufferRowLength == 0 ? region.ImageExtent.Width : region.BufferRowLength) != transfer.Pitch ||
+                    region.ImageOffset.X != 0 || region.ImageOffset.Y != transfer.OriginY ||
+                    !region.ImageExtent.Equals(new Extent3D(transfer.Width, transfer.Height, 1)) ||
+                    transfer.Width > Math.Max(backing.Extent.Width >> level, 1) || transfer.OriginY + transfer.Height > Math.Max(backing.Extent.Height >> level, 1))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return next == regions.Length;
     }
 
     internal bool TryDetileImage(CachedImage image, ReadOnlySpan<BufferImageCopy> regions, VkBuffer tiled, ulong tiledOffset,
@@ -920,7 +980,7 @@ public sealed unsafe class GpuTiler : IDisposable
     {
         if (!CanTileImage(image, regions, transfers)) return false;
         var dispatches = new List<TransferDispatch>();
-        Prepare(false, tiledCapacity, linearCapacity, transfers, tiledOffset & (StorageAlignment - 1), 0, dispatches, expandBlocks);
+        Prepare(false, tiledCapacity, linearCapacity, transfers, tiledOffset & (StorageAlignment - 1), 0, dispatches, expandBlocks, regions);
         Record(false, tiled, tiledOffset, tiledCapacity, default, 0, 0, dispatches, false, image);
         return true;
     }
@@ -934,13 +994,14 @@ public sealed unsafe class GpuTiler : IDisposable
 
         var targetBase = tiledOffset & (StorageAlignment - 1);
         var dispatches = new List<TransferDispatch>();
-        Prepare(true, tiledCapacity, linearCapacity, transfers, 0, targetBase, dispatches);
         if (swap == ColorChannelSwap.None && CanTileImage(image, regions, transfers))
         {
+            Prepare(true, tiledCapacity, linearCapacity, transfers, 0, targetBase, dispatches, imageRegions: regions);
             Record(true, default, 0, 0, tiled, tiledOffset, tiledCapacity, dispatches, false, image);
             return;
         }
 
+        Prepare(true, tiledCapacity, linearCapacity, transfers, 0, targetBase, dispatches);
         var linear = AllocateScratch((linearCapacity + 3) & ~3UL, immediate: true);
         image.DownloadToBuffer(regions, linear.Buffer, 0, linear.Size);
         var source = linear;

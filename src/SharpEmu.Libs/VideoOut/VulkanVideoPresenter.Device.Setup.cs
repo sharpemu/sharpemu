@@ -67,6 +67,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsPipelineBinaries;
         private uint _maxColorAttachments;
         private bool _storageImageMultisample;
+        private bool _storageImageExtendedFormats;
         // drawIndirectFirstInstance is enabled: the indirect argument guard keeps a nonzero firstInstance.
         private bool _drawIndirectFirstInstance;
         internal Device _device;
@@ -1115,7 +1116,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 ShaderStorageImageMultisample = _storageImageMultisample = supportedFeatures.ShaderStorageImageMultisample,
                 ShaderStorageImageArrayDynamicIndexing = _dynamicStorageImageIndexing = supportedFeatures.ShaderStorageImageArrayDynamicIndexing,
                 ShaderSampledImageArrayDynamicIndexing = supportedFeatures.ShaderSampledImageArrayDynamicIndexing,
-                ShaderStorageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
+                ShaderStorageImageExtendedFormats = _storageImageExtendedFormats = supportedFeatures.ShaderStorageImageExtendedFormats,
                 ShaderStorageImageReadWithoutFormat = supportedFeatures.ShaderStorageImageReadWithoutFormat,
                 ShaderStorageImageWriteWithoutFormat = supportedFeatures.ShaderStorageImageWriteWithoutFormat,
                 TextureCompressionBC = supportedFeatures.TextureCompressionBC,
@@ -2248,6 +2249,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _deviceInfo = new GpuDeviceInfo(_vk, _physicalDevice, _device)
             {
                 StorageImageMultisampleSupported = _storageImageMultisample,
+                StorageImageExtendedFormatsSupported = _storageImageExtendedFormats,
                 ImageViewMinLodSupported = _supportsImageViewMinLod,
                 DepthColorCopySupported = _supportsMaintenance8,
                 SamplerFilterMinmaxSupported = _supportsSamplerFilterMinmax,

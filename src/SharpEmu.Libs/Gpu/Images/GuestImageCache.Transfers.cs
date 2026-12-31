@@ -346,6 +346,15 @@ public sealed unsafe partial class GuestImageCache
         image.UploadFromBuffer(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies), linear.Buffer, linear.Offset, linear.Size);
     }
 
+    private void DetileIntoImage(CachedImage image, List<BufferImageCopy> copies, GpuBuffer source, ulong sourceOffset, ulong size, ulong linearSize, List<TileTransfer> tiles)
+    {
+        var transfers = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles);
+        if (!_tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies), source.Handle, sourceOffset, size, linearSize, transfers, expandBlocks: false))
+        {
+            UploadRegions(image, copies, _tiler.Detile(source.Handle, sourceOffset, size, linearSize, transfers, immediateUpload: true));
+        }
+    }
+
     private static ImageDescription StencilPlaneDescription(CachedImage association, CachedImage destination)
     {
         var info = destination.Description;
@@ -457,7 +466,7 @@ public sealed unsafe partial class GuestImageCache
         if (plan.Tiled)
         {
             var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
-            if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
+            if (!plan.SwapBgra16 && backingBytes is null && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
                 source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, expandBlocks)) return;
             linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: !expandBlocks, expandBlocks);
         }
