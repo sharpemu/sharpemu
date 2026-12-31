@@ -261,6 +261,60 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The guest can clear an HTile before the first bind of its depth target, or before the next one at an address that other
+    // memory used in between. The words count as HTile then, whatever they would mean as DCC keys.
+    [Theory]
+    [InlineData(0x00000000u, 3, "", 0b111u)]
+    [InlineData(0xfffc00f0u, 3, "", 0b111u)]
+    [InlineData(0x00000000u, 1, "", 0b001u)]
+    [InlineData(0xffffffffu, 3, "", 0u)]
+    [InlineData(0xfffffff1u, 3, "", 0b111u)]
+    [InlineData(0x00000000u, 3, "image", 0b111u)]
+    [InlineData(0x00000000u, 3, "color target", 0b111u)]
+    [InlineData(0x00000000u, 3, "write", 0b011u)]
+    public void AnHtileFilledBeforeItsBindIsClear(uint word, uint layers, string also, uint clear)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadata = address + 0x10000;
+        const uint layer = 0x1000;
+        harness.Write(metadata, Enumerable.Repeat((byte)0xff, 3 * (int)layer).ToArray());
+        if (also == "image")
+        {
+            var image = LinearRequest(metadata, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+            harness.Acquire(ref image);
+        }
+        else if (also == "color target")
+        {
+            var color = AsColorTarget(LinearRequest(address + 0x8000, 4, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+                GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+            color.Description.Metadata.Kind = MetadataKind.Dcc;
+            color.Description.Metadata.Range = new GuestSpan(metadata, layer);
+            color.Description.Metadata.NativeColorClear = true;
+            var target = harness.Acquire(ref color);
+            harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(target, color));
+        }
+
+        Assert.False(harness.Images.TryAbsorbDccFill(metadata, layers * layer, word));
+        harness.Worker.Run(() => harness.Cache.FillDccMetadata(metadata, layers * layer, word));
+        if (also == "write")
+        {
+            harness.Write(metadata + 3 * layer - 4, [0xff, 0xff, 0xff, 0xff]);
+            harness.ImageStore.MarkCpuWrite(metadata + 3 * layer - 4, 4);
+        }
+
+        var depth = HtileDepth(address, metadata, 3);
+        depth.Description.Metadata.Range = new GuestSpan(metadata, 3 * layer);
+        depth.Description.HtileClearMask = 0;
+        harness.Acquire(ref depth);
+
+        Assert.Equal(clear, Enumerable.Range(0, 3).Aggregate(0u, (mask, slice) => mask | (harness.Images.IsMetadataCleared(metadata, (uint)slice) ? 1u << slice : 0)));
+        // A compressed tile whose depth bounds are both 1 has that depth, whatever the bind clears to.
+        Assert.Equal(word == 0xfffffff1u ? 1f : null, harness.Images.FixedHtileClear(metadata, 2));
+        harness.Shutdown();
+    }
+
     // A color target whose DCC lands where a depth target kept its HTile takes the address the same way.
     [Fact]
     public void ColorTarget_ReplacesTheHtileOfAnotherSurfaceAtItsDccAddress()
@@ -400,7 +454,8 @@ public sealed partial class GuestImageCacheTests
             Assert.NotEqual(0UL, harness.Images.AcquireDepthTargetView(depthAId, localA).Handle);
             Assert.NotEqual(0UL, harness.Images.AcquireDepthTargetView(depthBId, localB).Handle);
         });
-        Assert.False(harness.Images.IsMetadataCleared(metadataA, 0));
+        // The fill put zero into the HTile before its first bind, which reads as a clear.
+        Assert.True(harness.Images.IsMetadataCleared(metadataA, 0));
         Assert.True(harness.Images.ClearMetadata(metadataA));
         Assert.True(harness.Images.ClearMetadata(metadataB));
 

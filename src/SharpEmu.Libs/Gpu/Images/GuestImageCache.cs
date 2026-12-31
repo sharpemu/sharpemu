@@ -1189,6 +1189,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             image.Description.Metadata = request.Description.Metadata;
             var address = request.Description.Metadata.Range.Address;
             IncludeMetadataWriteRange(address, request.Description.Metadata.Range.Size);
+            var filledBefore = false;
             if (!_surfaceMetadata.TryGetValue(address, out var metadata))
             {
                 metadata = new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask };
@@ -1203,7 +1204,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
             else if (metadata.Kind == SurfaceMetadataKind.PendingDcc)
             {
-                // A pending DCC fill uses the DCC encoding; known or not, it must not become HTile state.
+                // The DCC clear state of the fill says nothing here. Its words in memory are the HTile the guest cleared before this bind.
+                filledBefore = true;
                 metadata.Invalidated = false;
                 metadata.Kind = SurfaceMetadataKind.HTile;
                 metadata.ClearMask = image.Description.HtileClearMask;
@@ -1213,6 +1215,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
             else if (metadata.Kind != SurfaceMetadataKind.HTile)
             {
+                // A fill of native color metadata leaves its words in memory, too.
+                filledBefore = metadata.NativeColorClear;
                 metadata = ReplaceSurfaceMetadata(address, metadata,
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
@@ -1228,6 +1232,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata.StaleSliceSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers);
             }
 
+            if (filledBefore) TakeFilledHtile(address, metadata);
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
