@@ -22,6 +22,18 @@ public static partial class AgcExports
     public static int CbSetShRegistersDirect(CpuContext ctx) =>
         CbSetRegistersDirect(ctx, ItSetShReg);
 
+    // The size is asked for before the table exists, so it covers a table without two consecutive offsets.
+    [SysAbiExport(
+        Nid = "yUBESvCCJ4I",
+        ExportName = "sceAgcCbSetShRegistersDirectGetSize",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int CbSetShRegistersDirectGetSize(CpuContext ctx)
+    {
+        ctx[CpuRegister.Rax] = (uint)ctx[CpuRegister.Rdi] * 3UL * sizeof(uint);
+        return (int)ctx[CpuRegister.Rax];
+    }
+
     // A title that sets its uconfig registers through this call issues no draw until they reach the command stream.
     [SysAbiExport(
         Nid = "03RZmELWWzw",

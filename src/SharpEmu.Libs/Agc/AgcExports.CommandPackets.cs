@@ -359,6 +359,14 @@ public static partial class AgcExports
     }
 
     [SysAbiExport(
+        Nid = "PxKWV2fVAps",
+        ExportName = "sceAgcAcbDispatchIndirectGetSize",
+        Target = Generation.Gen5,
+        LibraryName = "libSceAgc")]
+    public static int AcbDispatchIndirectGetSize(CpuContext ctx) =>
+        ctx.SetReturn(4 * sizeof(uint));
+
+    [SysAbiExport(
         Nid = "wr23dPKyWc0",
         ExportName = "sceAgcCbReleaseMem",
         Target = Generation.Gen5,
