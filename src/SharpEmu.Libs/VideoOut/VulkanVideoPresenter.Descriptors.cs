@@ -1403,7 +1403,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_bufferCache.DeviceAddressWindowEnd(start) is var end && end > start)
                     PublishImagesUnderAccess(formatted: true, written: true, start, end - start, prepared.Program.Stage == ShaderStageKind.Compute);
                 if (!_worker) _bufferCache.HoldDeviceAddressWindow(start);
-                else if (!_bufferCache.HoldsDeviceAddressWindow(start, _buffers)) throw Serial("buffer lookup", resumable: true);
+                else if (!_bufferCache.HoldsDeviceAddressWindow(start, _buffers) &&
+                    (WaitsForStores || !_bufferCache.HoldDeviceAddressWindowAhead(start, _itemSequence, Requests.BuffersAhead))) throw Serial("buffer lookup", resumable: true);
                 else (Requests.UncountedStarts ??= []).Add(start);
             }
 
@@ -2272,6 +2273,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ref ulong size, BufferResource resource,
             ResourceSlotIdentifier bufferIdentifier, ulong programHash)
         {
+            // Without an identifier the buffer was made ahead, maybe for an earlier item: a remembered binding is not looked up again.
+            if (_worker && !bufferIdentifier.IsValid && WaitsForStores) throw Serial("buffer lookup", resumable: true);
             if (bufferIdentifier == GuestBufferCache.SparseBindingId)
             {
                 var requested = size;

@@ -9,6 +9,7 @@ using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.VideoOut;
 using SharpEmu.ShaderCompiler;
 using Silk.NET.Vulkan;
 using Xunit;
@@ -21,12 +22,17 @@ public sealed unsafe partial class RenderHostDeviceTests
 {
     // A dispatch writes a record count, the next one stores through a V# with that count to memory that nothing has bound before, and a third
     // one loads it again through such a V#. All three are in one submission: a page that only its fault brings in would come too late.
+    // queued: the parser has come to the store, and only a report can place it. The third one binds the word alone, which is small enough to be copied out of guest
+    // memory. A worker must not get there before the store has run, so it leaves the missing buffer to the render thread.
+    // remembered: the same, but the worker has made that buffer for the same binding when no store was on its way, and has not looked for it since.
     [Theory]
     [InlineData(false, null)]
     [InlineData(true, null)]
     [InlineData(true, "retire")]
     [InlineData(true, "map")]
     [InlineData(true, "leave")]
+    [InlineData(true, "queued")]
+    [InlineData(true, "remembered")]
     public void AStoreThroughAnUncountedBufferIsThereForTheNextDispatch(bool worker, string? change)
     {
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
@@ -55,6 +61,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                     (Program([.. uncounted, BufferLoad(24, 8, 0x800), BufferStore(32, 12), EndProgram(40)]),
                         [.. BufferAt(counts, 4), (uint)target, (uint)(target >> 32), 0, 0, 0, 0, 0, 0, .. BufferAt(counts + 0x10000, 4)]),
                 ];
+                if (change is "queued" or "remembered")
+                    passes[2] = (Program(BufferLoad(0, 0), BufferStore(8, 4), EndProgram(16)), [.. BufferAt(target + 0x800, 4), .. BufferAt(counts + 0x10000, 4)]);
                 var stages = passes.Select((pass, index) =>
                     (Stage: ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, pass.Program, userData: pass.Words, programId: 40u + (ulong)index), Module: module)).ToArray();
                 // The guest waits between them. Without that the card can run them side by side, and the second can miss the count.
@@ -91,8 +99,9 @@ public sealed unsafe partial class RenderHostDeviceTests
                     Assert.True(harness.Cache.HasLeftPages);
                 }
                 _ = harness.Cache.ObtainBuffer(counts, 0x20000, isWritten: false, allowStream: false);
+                if (change == "queued") translation.PendingWrites!.Mark(0, 0, 1, PendingWriteKind.Unreported);
 
-                // A worker cannot make the buffer. It leaves the store to the render thread, once.
+                // The worker makes the buffer that the store needs.
                 var inline = new List<AgcExports.DeferredWork>();
                 using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
                 {
@@ -102,6 +111,20 @@ public sealed unsafe partial class RenderHostDeviceTests
                 cutter.BindToPresenter();
                 try
                 {
+                    if (change == "remembered")
+                    {
+                        // Each worker remembers for itself.
+                        presenter.InvokeMethod("StopRenderWorkers");
+                        presenter.SetField("_workers", Activator.CreateInstance(
+                            typeof(VulkanVideoPresenter).GetNestedType("RenderWorkerPool", System.Reflection.BindingFlags.NonPublic)!, presenter.Instance, 1)!);
+                        cutter.Call(() => { });
+                        cutter.Add(Dispatches()[2]);
+                        for (var index = 0; index < 7; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                        cutter.Call(() => { });
+                        Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                        translation.PendingWrites!.Mark(0, 0, 1, PendingWriteKind.Unreported);
+                    }
+
                     for (var round = 0; round < 2; round++)
                     {
                         var work = Dispatches();
@@ -109,8 +132,9 @@ public sealed unsafe partial class RenderHostDeviceTests
                         foreach (var pass in work) cutter.Add(pass);
                         for (var index = 0; index < 6; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
                         cutter.Call(() => { });
-                        var cut = Assert.Single(cutter.Cut());
-                        Assert.True(cut.Done.Wait(TimeSpan.FromSeconds(10)));
+                        var cuts = cutter.Cut();
+                        Assert.Equal(change == "remembered" ? 2 : 1, cuts.Count);
+                        Assert.True(cuts[^1].Done.Wait(TimeSpan.FromSeconds(10)));
                         if (change == "retire")
                         {
                             harness.Cache.SetCollectionThresholds(1, 1);
@@ -123,14 +147,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                             Assert.False(harness.Cache.IsRegionRegistered(target, 4));
                         }
                         cutter.Run();
-                        if (change is not null)
-                        {
-                            Assert.Empty(inline);
-                            break;
-                        }
-                        if (round == 0) Assert.Contains(work[1], inline);
-                        else Assert.Empty(inline);
-                        inline.Clear();
+                        Assert.Equal(change is "queued" or "remembered" ? 2 : 0, inline.Count);
+                        if (change is not null) break;
                     }
 
                     harness.Scheduler.Finish();

@@ -42,6 +42,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.BufferCollect))
             {
+                if (_commandThread is { } thread) _bufferCache.DropUnusedBuffersAhead(thread.Executed);
                 _bufferCache.RunGarbageCollector(endsFrame);
             }
 

@@ -136,6 +136,14 @@ public sealed class BufferSnapshot
         return index < Count && _addresses[index] < address + size;
     }
 
+    // Where the first buffer behind the address begins, or the end.
+    internal ulong NextStart(ulong address, ulong end)
+    {
+        var index = Array.BinarySearch(_addresses, address);
+        index = index < 0 ? ~index : index + 1;
+        return index < Count ? Math.Min(_addresses[index], end) : end;
+    }
+
     // The first address that no buffer holds, or the end.
     internal ulong FindGap(ulong address, ulong end)
     {
@@ -223,6 +231,7 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         Volatile.Write(ref _snapshot, snapshot);
+        ForgetPublishedAhead();
         return snapshot;
     }
 

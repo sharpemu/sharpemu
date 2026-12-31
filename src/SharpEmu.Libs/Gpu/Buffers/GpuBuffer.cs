@@ -68,9 +68,9 @@ public unsafe class GpuBuffer : IDisposable
     private readonly ulong _rangeBegin;
     private readonly ulong _rangeSize;
 
-    // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block.
+    // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block. clearLater: ClearReusedMemory does it.
     public GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuBufferUsage usage, ulong cpuAddress, BufferUsageFlags flags, ulong size,
-        bool allowSlab = false)
+        bool allowSlab = false, bool clearLater = false)
     {
         if (size == 0)
         {
@@ -208,10 +208,16 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         // A dedicated allocation arrives zeroed; keep that for a block another buffer used.
-        if (_slab is { Recycled: true } && (Size & ~3UL) != 0)
-        {
-            Fill(0, Size & ~3UL, 0);
-        }
+        _holdsOldBytes = _slab is { Recycled: true };
+        if (!clearLater) ClearReusedMemory();
+    }
+
+    private bool _holdsOldBytes;
+
+    internal void ClearReusedMemory()
+    {
+        if (_holdsOldBytes && (Size & ~3UL) != 0) Fill(0, Size & ~3UL, 0);
+        _holdsOldBytes = false;
     }
 
     // The sparse table owns its physical blocks. Buffer commands and descriptors use its stable virtual handle.

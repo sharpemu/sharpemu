@@ -169,7 +169,7 @@ internal static unsafe partial class VulkanVideoPresenter
         "round_trips=" + TakeRoundTrips() + " command_span_syncs=" + Presenter.TakeCommandSpanSyncs() + " " +
         Presenter.TakeCommandReadReport() + " " + SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeProgramReport() + " " +
         SharpEmu.ShaderCompiler.Resources.ResourceMaterializer.TakeFastReport() + " " + SharpEmu.Libs.Gpu.Pipelines.ShaderPipelineCache.TakePairReport() + " " + SubmissionScheduler.TakeDeferredReport() + " " +
-        "serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts() +
+        GuestBufferCache.TakeAheadReport() + " serial_reasons=" + TakeSerialReasons() + " " + GuestImageCache.TakeSliceLookupReport() + " " + TakeGcReport() + " " + Diagnostics.ItemCostTally.TakeReport() + " posts=" + TakePosts() +
         " inline_groups(groups/items/dispatches)=" + TakeInlineGroups();
 
     private static double Ticks(ThreadCounter ticks) => ticks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
@@ -293,6 +293,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
         // What the segment reads under publications in front of it, which the join completes first. A refused item can leave its own.
         public readonly List<(ulong Address, ulong Size, bool IncludeLabels)> PublicationsInFront = [];
+        // Buffers of the segment that its slice's view lacks. The join gives them their ranges first (OwnBuffersAhead).
+        public readonly List<GpuBuffer> BuffersAhead = [];
         public readonly List<(GuestSpan Range, GuestBufferCache.SparseBinding Binding)> SparseBindings = [];
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
@@ -690,6 +692,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ReturnArenaCopies();
             SyncRanges.Clear();
             PublicationsInFront.Clear();
+            BuffersAhead.Clear();
             SparseBindings.Clear();
             Stores.Clear();
             Images.Clear();
@@ -1349,7 +1352,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The checks look at the memory that these leave.
                 foreach (var (address, size, includeLabels) in segment.Requests.PublicationsInFront)
                     CompleteOverlappingPublications(address, size, includeLabels);
-                var valid = ValidateSegment(slice, segment);
+                var valid = OwnBuffersAhead(segment.Requests) && ValidateSegment(slice, segment);
                 if (RenderPhaseProfile.Enabled) _validateTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - validateStarted);
                 if (!valid)
                 {
@@ -1455,6 +1458,14 @@ internal static unsafe partial class VulkanVideoPresenter
                     slice.Host!.ReturnWorkerBuffer(buffer);
                 }
             }
+        }
+
+        private bool OwnBuffersAhead(SliceRequests requests)
+        {
+            if (requests.BuffersAhead.Count == 0) return true;
+            Recording.EndRendering();
+            EnsureBatchedGuestCommands();
+            return _bufferCache.OwnBuffersAhead(requests.BuffersAhead) || RefuseSegment(4);
         }
 
         private bool ValidateSegment(RenderSlice slice, SliceSegment segment)
@@ -2209,7 +2220,8 @@ internal static unsafe partial class VulkanVideoPresenter
                         // The first item that reads the bindless heap makes it, which only the render thread can.
                         var work = slice.Items[index].Work;
                         var isStore = slice.Items[index].Kind == CommandThread.Kind.Write;
-                        var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index]) : null
+                        GpuBuffer? storeBuffer = null;
+                        var reason = work is null ? isStore ? SliceStoreRefusal(slice.Items[index], segment, out storeBuffer) : null
                             : !CanRecordDeferred(work, slice) ? "unresolved draw"
                             : !_presenter.HasBindlessHeap && AgcExports.CommandStreamTranslation.ReadsBindlessHeap(work) ? "bindless heap"
                             : AgcExports.CommandStreamTranslation.TessellationOf(work) is { } tessellated && !RenderRecorder.HullRunsAgain(tessellated) ? "hull counts" : null;
@@ -2243,7 +2255,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         _mark = new RequestMark(segment.Requests);
                         if (work is null)
                         {
-                            if (isStore) RecordSliceStore(slice.Items[index]);
+                            if (isStore) RecordSliceStore(slice.Items[index], storeBuffer);
                             else if (slice.Items[index].Dump is { Clock: true } clock) _presenter._endOfPipeClock!.Record(_workerBuffer!, clock.Query);
                             else if (slice.Items[index].Dump is not null) RecordSliceDump(segment, index);
                             segment.Attached++;
@@ -2415,10 +2427,12 @@ internal static unsafe partial class VulkanVideoPresenter
         private int _storeRunFirst;
         private long _storeRunBarriers;
 
-        private string? SliceStoreRefusal(CommandThread.Item store)
+        // Gives the buffer that holds the range, too. Another thread can make one at any time, so the store is recorded with what was found here.
+        private string? SliceStoreRefusal(CommandThread.Item store, SliceSegment? segment, out GpuBuffer? buffer)
         {
             var address = store.Address;
             var size = (ulong)store.Length;
+            buffer = null;
             if (_presenter.HoldsImageBytes(address, size))
             {
                 return "slice store image";
@@ -2429,23 +2443,27 @@ internal static unsafe partial class VulkanVideoPresenter
                 return "slice store metadata";
             }
 
-            if (!_buffers.TryFind(address, size, out _, out _))
+            if (!_buffers.TryFind(address, size, out buffer, out _) && (buffer = _bufferCache.FindBufferAhead(address, size, out var overlaps)) is null)
             {
-                return _buffers.Overlaps(address, size) ? "slice store split" : null;
+                return overlaps || _buffers.Overlaps(address, size) ? "slice store split" : null;
             }
 
+            // One in front of the program that brought the buffer has gone to guest memory alone. It lands behind the segment and would cover what that records
+            // of this one. A held store records nothing.
+            if (segment is not null && store.Action is null && OverlapsSegmentStore(address, size, unbackedOnly: true)) return "slice store over a store";
             return ((address | size) & 3) != 0 ? "slice store alignment" : null;
         }
 
-        private void RecordSliceStore(CommandThread.Item store)
+        private void RecordSliceStore(CommandThread.Item store, GpuBuffer? buffer)
         {
             var address = store.Address;
             var size = (ulong)store.Length;
             // A held store participates in hazard checks but only its publication may write the bytes.
-            var backed = _buffers.TryFind(address, size, out var buffer, out _) && store.Action is null;
+            if (buffer is not null && !_buffers.TryFind(address, size, out _, out _)) UseBufferAhead(buffer);
+            var backed = buffer is not null && store.Action is null;
             if (backed)
             {
-                RecordSliceStoreUpdate(buffer, address, store.Data.AsSpan(0, store.Length));
+                RecordSliceStoreUpdate(buffer!, address, store.Data.AsSpan(0, store.Length));
                 _sliceStoreUpdates.Increment();
             }
 
@@ -2722,7 +2740,29 @@ internal static unsafe partial class VulkanVideoPresenter
                 return GuestBufferCache.NullBufferId;
             }
 
-            return _buffers.TryFind(address, size, out _, out var identifier) ? identifier : throw Serial("buffer lookup", resumable: true);
+            // One made ahead has no identifier yet: a worker binds by the range.
+            if (!_buffers.TryFind(address, size, out _, out var identifier)) ObtainBufferAhead(address, size);
+            return identifier;
+        }
+
+        // Whether a program is queued or has run whose stores nobody can place until a scan tells of them. Later items can miss them until then, so a missing buffer
+        // ends the segment: the render thread makes it behind all the work in front, and the scan comes sooner.
+        private bool WaitsForStores => _presenter._translation.PendingWrites is { HasUnplaced: true } || _bufferCache.HasUnreportedStores;
+
+        // The view of the slice has no such buffer. Another thread can have made it since, else this one does.
+        private GpuBuffer ObtainBufferAhead(ulong address, ulong size)
+        {
+            if (WaitsForStores) throw Serial("buffer lookup", resumable: true);
+            // What the segment has stored there went to guest memory alone. The next one finds it uploaded.
+            if (OverlapsSegmentStore(address, size, unbackedOnly: true)) throw NextSegment("slice store buffer");
+            var buffer = _bufferCache.MakeBufferAhead(address, size, _itemSequence) ?? throw Serial("buffer lookup", resumable: true);
+            UseBufferAhead(buffer);
+            return buffer;
+        }
+
+        private void UseBufferAhead(GpuBuffer buffer)
+        {
+            if (Requests.BuffersAhead is not [.., var last] || !ReferenceEquals(last, buffer)) Requests.BuffersAhead.Add(buffer);
         }
 
         private (GpuBuffer Buffer, ulong Offset) ObtainBufferForSlice(ulong address, ulong size, bool isWritten, bool isTexelBuffer, bool invalidateImages = false)
@@ -2760,7 +2800,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (entry.Buffer is { } cached && entry.IsOf(address, size, isWritten, isTexelBuffer) && entry.InvalidateImages == invalidateImages)
             {
                 var noted = entry.NotedIn == SegmentSerial && entry.ReportsPages == reportsPages;
-                if (ReferenceEquals(entry.Snapshot, _buffers) && (noted || isWritten || !_bufferCache.MayHaveCpuDirtyPages(address, size)))
+                // One made ahead counts for the segment that names it: the join looks whether it has kept its range.
+                if (entry.Snapshot is null ? noted
+                    : ReferenceEquals(entry.Snapshot, _buffers) && (noted || isWritten || !_bufferCache.MayHaveCpuDirtyPages(address, size)))
                 {
                     _sliceUseHits.Increment();
                     NoteSliceWrite(cached, isWritten);
@@ -2808,10 +2850,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
             }
 
-            if (!_buffers.TryFind(address, size, out var buffer, out _))
-            {
-                throw Serial("buffer lookup", resumable: true);
-            }
+            var inView = _buffers.TryFind(address, size, out var buffer, out _);
+            if (!inView) buffer = ObtainBufferAhead(address, size);
 
             // Memo hits above prove plain reads clean already. A dirty persistent read on a miss
             // requires a fresh range check at join, even if the CPU epoch itself did not move.
@@ -2820,7 +2860,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _bufferCache.MayHaveCpuDirtyPages(address, size))
                 requests.CleanBufferEpoch = -1;
 
-            entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, _buffers, buffer) { NotedIn = SegmentSerial, ReportsPages = reportsPages };
+            entry = new SliceUseEntry(address, size, isWritten, isTexelBuffer, invalidateImages, inView ? _buffers : null, buffer) { NotedIn = SegmentSerial, ReportsPages = reportsPages };
             NoteSliceWrite(buffer, isWritten);
             requests.AddBuffer(new BufferSliceUse(address, size, isWritten, isTexelBuffer, invalidateImages, buffer, reportsPages));
             return (buffer, buffer.Offset(address), buffer.RangeEndOffset - buffer.Offset(address));
@@ -3038,7 +3078,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private const int SliceUseSlots = 4096;
         private SliceUseEntry[]? _sliceUses;
 
-        private record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer)
+        private record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot? Snapshot, GpuBuffer Buffer)
         {
             // The last segment that holds the use, and the last that looked for images over it: the number it had written by then, for
             // a write also sampled, or -1 where no image lies on the pages.
