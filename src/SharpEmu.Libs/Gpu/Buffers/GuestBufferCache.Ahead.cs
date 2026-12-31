@@ -22,8 +22,8 @@ public sealed unsafe partial class GuestBufferCache
 
     internal static string TakeAheadReport() => FormattableString.Invariant($"buffers_ahead=made:{_madeAhead.Take()},dropped:{_droppedAhead.Take()}");
 
-    // Under the gate. The first entry over a part of the range, or -1.
-    private int FirstAhead(ulong address, ulong size)
+    // Under the gate. The first entry that ends behind the address.
+    private int AheadBehind(ulong address)
     {
         int low = 0, high = _ahead.Count;
         while (low < high)
@@ -33,8 +33,12 @@ public sealed unsafe partial class GuestBufferCache
             else high = middle;
         }
 
-        return low < _ahead.Count && _ahead.Keys[low] < address + size ? low : -1;
+        return low;
     }
+
+    // Under the gate. The first entry over a part of the range, or -1.
+    private int FirstAhead(ulong address, ulong size) =>
+        AheadBehind(address) is var index && index < _ahead.Count && _ahead.Keys[index] < address + size ? index : -1;
 
     // Under the gate. An entry leaves behind the publication of a view that has its buffer, so the view is asked last.
     private GpuBuffer? FindAhead(ulong address, ulong size, out bool overlaps)
@@ -56,15 +60,17 @@ public sealed unsafe partial class GuestBufferCache
     // The same, but makes the buffer that CreateBuffer would make. Null where that would merge others or take an arena, which only the render thread does.
     internal GpuBuffer? MakeBufferAhead(ulong address, ulong size, long sequence)
     {
-        if (!IsValidRange(address, size) || !PageOwnerTable.TryGetPageRange(address, size, out var first, out var end)) return null;
-        var (begin, length) = (first * CachingPageSize, (end - first) * CachingPageSize);
+        if (!IsValidRange(address, size) || !PageOwnerTable.TryGetPageRange(address, size, out var first, out var last)) return null;
+        var (begin, end) = (first * CachingPageSize, last * CachingPageSize);
+        var mapped = MappedPages(begin);
         GpuBuffer? made = null;
         while (true)
         {
+            GuestSpan range;
             lock (_aheadGate)
             {
-                var found = FindAhead(begin, length, out var overlaps);
-                if (found is not null || overlaps || length >= PiecedRangeSize)
+                var found = FindAhead(begin, end - begin, out var overlaps);
+                if (found is not null || overlaps || end - begin >= PiecedRangeSize)
                 {
                     made?.Dispose();
                     if (found is not null && _ahead.TryGetValue(found.RangeBegin, out var entry) && entry.Sequence < sequence)
@@ -72,16 +78,65 @@ public sealed unsafe partial class GuestBufferCache
                     return found;
                 }
 
-                if (made is not null)
+                range = WithFreeNeighbours(begin, end, mapped);
+                if (made is not null && made.RangeBegin == range.Address && made.RangeSize == range.Size)
                 {
-                    _ahead.Add(begin, new AheadBuffer(made, sequence, false));
+                    _ahead.Add(range.Address, new AheadBuffer(made, sequence, false));
                     _madeAhead.Increment();
                     return made;
                 }
             }
 
             // Not under the gate: the driver can take its time, and a full heap releases idle memory of other owners.
-            made = NewStandaloneBuffer(begin, length, AllocatesMappedBuffers && FitsMappedBudget(length), clearLater: true);
+            made?.Dispose();
+            made = NewStandaloneBuffer(range.Address, range.Size, AllocatesMappedBuffers && FitsMappedBudget(range.Size), clearLater: true);
+        }
+    }
+
+    private const ulong WholeMappingSize = 1UL << 20;
+    private const ulong NewBufferBlock = 64UL << 10;
+
+    // Of one guest mapping: a copy out of guest memory cannot run from one into the next.
+    private GuestSpan MappedPages(ulong address)
+    {
+        if (!_backing.TryGetMappingBounds(address, out var begin, out var end)) return default;
+        (begin, end) = ((begin + CachingPageSize - 1) & ~(CachingPageSize - 1), end & ~(CachingPageSize - 1));
+        return begin < end ? new GuestSpan(begin, end - begin) : default;
+    }
+
+    // Under the gate, for a new buffer. Two buffers that share a page take it from each other, and a guest fills new memory in steps far smaller than that. So a small mapping
+    // gets one buffer as a whole, and in a block that has another buffer a new one takes all that is free around it.
+    private GuestSpan WithFreeNeighbours(ulong begin, ulong end, GuestSpan mapped)
+    {
+        var (first, last) = (mapped.Address, mapped.End);
+        if (first > begin || last < end) return new GuestSpan(begin, end - begin);
+        if (last - first > WholeMappingSize)
+        {
+            first = Math.Max(first, begin & ~(NewBufferBlock - 1));
+            last = Math.Min(last, (end + NewBufferBlock - 1) & ~(NewBufferBlock - 1));
+            if (FirstAhead(first, last - first) < 0 && !Snapshot.Overlaps(first, last - first)) return new GuestSpan(begin, end - begin);
+        }
+
+        if (AheadBehind(begin) is > 0 and var before) first = Math.Max(first, _ahead.Values[before - 1].Buffer.RangeEnd);
+        if (AheadBehind(end) is var behind && behind < _ahead.Count) last = Math.Min(last, Math.Max(end, _ahead.Keys[behind]));
+        first = Math.Max(first, Snapshot.PreviousEnd(begin));
+        last = Snapshot.NextStart(end - 1, last);
+        return new GuestSpan(first, last - first);
+    }
+
+    // For the render thread, which makes a buffer for pages without one. Those made ahead that it overlaps lose their range to it. It takes all of that, so the segments that name
+    // them find it when they are recorded again.
+    private GuestSpan NewBufferRange(ulong address, ulong size)
+    {
+        // Without a view nobody makes buffers ahead.
+        if (_snapshot.Serial < 0 || !PageOwnerTable.TryGetPageRange(address, size, out var first, out var last)) return new GuestSpan(address, size);
+        var (begin, end) = (first * CachingPageSize, last * CachingPageSize);
+        var mapped = MappedPages(begin);
+        lock (_aheadGate)
+        {
+            for (var index = AheadBehind(begin); index < _ahead.Count && _ahead.Keys[index] < end; index++)
+                (begin, end) = (Math.Min(begin, _ahead.Keys[index]), Math.Max(end, _ahead.Values[index].Buffer.RangeEnd));
+            return end - begin < PiecedRangeSize ? WithFreeNeighbours(begin, end, mapped) : new GuestSpan(address, size);
         }
     }
 

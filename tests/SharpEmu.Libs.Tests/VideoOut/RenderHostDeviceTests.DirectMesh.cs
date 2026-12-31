@@ -334,7 +334,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     // A worker cannot record the second draw, whose arguments are still to be written and lie over the end of a buffer. It keeps the first
                     // one, and the render thread goes on behind it.
                     Shift(0.75f);
-                    var unknown = Map() + GuestBufferCache.CachingPageSize - 8;
+                    var unknown = harness.MapBacked(0x200000, ReadWrite) + GuestBufferCache.CachingPageSize - 8;
                     presenter.Run(() => harness.Cache.ObtainBuffer(unknown - 0x100, 0x100, isWritten: false, allowStream: false));
                     Write(unknown, 3, 1, 0, 0);
                     translation.PendingWrites!.Mark(unknown, 16, 1000);

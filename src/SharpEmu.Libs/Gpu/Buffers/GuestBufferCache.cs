@@ -486,7 +486,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         // Behind the sweep in front of a program that stores through addresses a buffer takes only the pages asked for. Others would come without the bytes of
         // guest memory, and the next sweep would put those over what the program has stored there.
         if (!owner.IsValid && !_expectsWriter) owner = OwnBufferAhead(guestAddress, size);
-        return owner.IsValid ? owner : CreateBuffer(guestAddress, size);
+        if (owner.IsValid) return owner;
+        var range = _expectsWriter ? new GuestSpan(guestAddress, size) : NewBufferRange(guestAddress, size);
+        return CreateBuffer(range.Address, range.Size);
     }
 
     // Resolve merges before tessellation captures physical pointers into these allocations.

@@ -34,8 +34,8 @@ public sealed unsafe partial class RenderHostDeviceTests
         var harness = presenter.Harness;
         // Larger than what a worker copies out of guest memory.
         const uint bytes = 0x8000;
-        // Each at another offset: a worker remembers its uses in slots by the low bits of their address.
-        ulong[] memory = [.. Enumerable.Range(0, 3).Select(index => harness.MapBacked(0x20000, ReadWrite) + (ulong)index * GuestBufferCache.CachingPageSize)];
+        // Each at another offset: a worker remembers its uses in slots by the low bits of their address. Mappings this large do not get one buffer as a whole.
+        ulong[] memory = [.. Enumerable.Range(0, 3).Select(index => harness.MapBacked(0x200000, ReadWrite) + (ulong)index * GuestBufferCache.CachingPageSize)];
         harness.Write(memory[0] + bytes - 4, [5, 0, 0, 0]);
         var host = (ICommandStreamHost)presenter.Instance;
         var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
@@ -97,13 +97,13 @@ public sealed unsafe partial class RenderHostDeviceTests
                     Assert.Equal(kind == "two slices" ? 2 : 1, slices.Count);
                     Assert.All(slices, static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
                     Assert.False(harness.Cache.IsRegionRegistered(memory[1], bytes));
-                    // It holds more than the buffer that a worker made there.
+                    // It holds more than the buffer that a worker made there, and what is free in the two blocks.
                     var since = kind == "another buffer since";
                     if (since) _ = harness.Cache.ObtainBuffer(memory[1], 2 * bytes, isWritten: false, allowStream: false);
                     if (kind == "dropped since") harness.Cache.DropUnusedBuffersAhead(long.MaxValue);
                     cutter.Run();
                     Assert.Equal(recordedInline, inline);
-                    Assert.Equal(since ? 2 * bytes : bytes, harness.Cache.GetBuffer(harness.Cache.FindBuffer(memory[1], bytes)).RangeSize);
+                    Assert.Equal(since ? 4 * bytes : bytes, harness.Cache.GetBuffer(harness.Cache.FindBuffer(memory[1], bytes)).RangeSize);
                     Assert.True(harness.Cache.IsRegionRegistered(memory[2], bytes));
                     harness.Scheduler.Finish();
                 }

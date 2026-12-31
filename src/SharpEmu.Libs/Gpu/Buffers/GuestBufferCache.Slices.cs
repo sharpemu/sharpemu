@@ -136,6 +136,14 @@ public sealed class BufferSnapshot
         return index < Count && _addresses[index] < address + size;
     }
 
+    // Where the last buffer in front of the address ends, or zero.
+    internal ulong PreviousEnd(ulong address)
+    {
+        var index = Array.BinarySearch(_ends, address);
+        index = index < 0 ? ~index - 1 : index;
+        return index < 0 ? 0 : _ends[index];
+    }
+
     // Where the first buffer behind the address begins, or the end.
     internal ulong NextStart(ulong address, ulong end)
     {

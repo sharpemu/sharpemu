@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Reflection;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
@@ -18,10 +19,11 @@ public sealed class GuestBufferAheadTests(HeadlessVulkanFixture fixture) : IClas
     private readonly HeadlessVulkan? _vulkan = fixture.Vulkan;
     private const ulong Page = GuestBufferCache.CachingPageSize;
 
+    // A mapping too large to get one buffer as a whole.
     private static (CacheHarness Harness, ulong Address) Open(HeadlessVulkan vulkan)
     {
         var harness = new CacheHarness(vulkan);
-        var address = harness.MapBacked(64 * Page, ReadWrite);
+        var address = harness.MapBacked(128 * Page, ReadWrite);
         harness.Worker.Run(() => _ = harness.Cache.ObtainBuffer(address + 60 * Page, 4, isWritten: false, allowStream: false));
         harness.Worker.Run(() => _ = harness.Cache.RefreshSnapshot());
         return (harness, address);
@@ -65,7 +67,72 @@ public sealed class GuestBufferAheadTests(HeadlessVulkanFixture fixture) : IClas
         harness.Shutdown();
     }
 
+    // A guest that fills new memory in small steps gets one buffer for several of them.
+    [Fact]
+    public void ANewBufferCoversASmallMappingOrWhatIsFreeInABlockThatHasOne()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var (harness, address) = Open(_vulkan);
+        using var opened = harness;
+        var cache = harness.Cache;
+        void Covers(ulong page, ulong pages, ulong first, ulong count)
+        {
+            var buffer = cache.MakeBufferAhead(address + page * Page + 8, pages * Page - 16, sequence: 1)!;
+            Assert.Equal((first, count), ((buffer.RangeBegin - address) / Page, buffer.RangeSize / Page));
+            Assert.Same(buffer, cache.MakeBufferAhead(address + first * Page, count * Page, sequence: 1));
+        }
+
+        // The first one in a block of four pages is as large as its use.
+        Covers(1, 1, 1, 1);
+        Covers(3, 1, 2, 2);
+        Covers(0, 1, 0, 1);
+        // Across a border, and without one in either block.
+        Covers(9, 6, 9, 6);
+        Covers(6, 2, 6, 2);
+        Covers(18, 4, 18, 4);
+        Covers(17, 1, 16, 2);
+        Covers(22, 1, 22, 2);
+        // Next to the one that the view has.
+        Covers(62, 1, 61, 3);
+        // The render thread goes by the same rule.
+        var owner = harness.Worker.Run(() => cache.GetBuffer(cache.FindBuffer(address + 5 * Page, 4)));
+        Assert.Equal((address + 4 * Page, 2 * Page), (owner.RangeBegin, owner.RangeSize));
+
+        // Mappings that touch stay apart.
+        address = harness.MapBackedNeighbours(64 * Page, 2);
+        Covers(5, 1, 0, 64);
+        owner = harness.Worker.Run(() => cache.GetBuffer(cache.FindBuffer(address + 73 * Page, 4)));
+        Assert.Equal((address + 64 * Page, 64 * Page), (owner.RangeBegin, owner.RangeSize));
+        harness.Shutdown();
+    }
+
+    // A program that stores through addresses can reach every page of a buffer. A buffer made behind the sweep in front of it needs the bytes of guest memory on
+    // all of them, or the next sweep puts those over what the program has stored. The upload for the first page ends with the tracker's block.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABufferMadeBehindTheSweepInFrontOfAProgramHasAllItsBytes(bool madeAhead)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        var (harness, _) = Open(_vulkan);
+        using var opened = harness;
+        var cache = harness.Cache;
+        var address = harness.MapBacked(16 * Page, ReadWrite, (64ul << 30) + TrackerLayout.BlockBytes - 8 * Page);
+        if (madeAhead) Assert.NotNull(cache.MakeBufferAhead(address, 4, sequence: 1));
+        harness.Worker.Run(() =>
+        {
+            cache.ExpectDeviceAddressWriter();
+            cache.PrepareBda([new GuestSpan(address, 16 * Page)]);
+            _ = cache.ObtainBuffer(address, Page, isWritten: false, allowStream: false);
+        });
+        Assert.True(cache.IsRegionRegistered(address, Page));
+        for (var page = address; page < address + 16 * Page; page += Page)
+            Assert.False(cache.IsRegionRegistered(page, Page) && cache.HasCpuDirtyPages(page, Page));
+        harness.Shutdown();
+    }
+
     // The render thread has made a buffer since, over a part of the range or over all of it: that one is the owner, and a segment with the other is refused.
+    // Recorded again, it finds the owner, which covers what the lost one did.
     [Theory]
     [InlineData(0UL, 2UL)]
     [InlineData(1UL, 2UL)]
@@ -78,9 +145,9 @@ public sealed class GuestBufferAheadTests(HeadlessVulkanFixture fixture) : IClas
         var made = cache.MakeBufferAhead(address, firstPage == 0 ? Page : 2 * Page, sequence: 5)!;
         var owner = harness.Worker.Run(() => cache.GetBuffer(cache.FindBuffer(address + firstPage * Page, pages * Page)));
         Assert.NotSame(made, owner);
-        Assert.Same(owner, cache.MakeBufferAhead(address + firstPage * Page, 4, sequence: 6));
+        Assert.Same(owner, cache.MakeBufferAhead(address, made.RangeSize, sequence: 6));
+        Assert.Same(owner, cache.MakeBufferAhead(address + firstPage * Page, pages * Page, sequence: 6));
         Assert.False(harness.Worker.Run(() => cache.OwnBuffersAhead([made])));
-        Assert.Equal(firstPage == 0, cache.IsRegionRegistered(address, 4));
         // It goes once no segment can name it.
         Assert.NotEqual(0UL, made.Handle.Handle);
         harness.Worker.Run(harness.Scheduler.Finish);
@@ -184,7 +251,7 @@ public sealed class GuestBufferAheadTests(HeadlessVulkanFixture fixture) : IClas
         Assert.All(buffers, buffer => Assert.Same(buffer, cache.FindBufferAhead(buffer.RangeBegin, buffer.RangeSize, out bool _)));
 
         // The render thread holds a window with the buffers that were made for it.
-        var other = harness.MapBacked(16 * Page, ReadWrite);
+        var other = harness.MapBacked(128 * Page, ReadWrite);
         List<GpuBuffer> ahead = [];
         Assert.True(cache.HoldDeviceAddressWindowAhead(other + 3 * Page, sequence: 3, ahead));
         harness.Worker.Run(() => cache.HoldDeviceAddressWindow(other));
