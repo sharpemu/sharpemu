@@ -1264,7 +1264,8 @@ public static partial class Gen5SpirvTranslator
                     return;
                 }
 
-                ReportDeviceAddressFault(pageIndex, _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)));
+                EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)),
+                    () => ReportDeviceAddressFault(pageIndex, _module.ConstantBool(true)));
             }
         }
 
