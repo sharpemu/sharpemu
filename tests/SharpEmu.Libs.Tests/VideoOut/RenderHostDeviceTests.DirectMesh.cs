@@ -201,23 +201,33 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Finish();
                 recordInline = RecordOf;
                 // The draws in front read the keys by address. The clear comes behind them, also when the render thread runs them itself, and when a fill is
-                // still to write the keys, in front of the recording or between other draws and these.
-                foreach (var (way, height) in worker ? new[] { ("cleared", 0f), ("refused", 0.25f), ("filled in front", 0.5f), ("filled between", 0.75f) } : [])
+                // still to write the keys, in front of the recording or between other draws and these, which may clear the target themselves. The join clears
+                // what a fill left that no worker knew of, also when another image lies over the keys.
+                foreach (var (way, height) in worker ? new[] { ("cleared", 0f), ("refused", 0.25f), ("filled in front", 0.5f), ("filled between", 0.75f),
+                    ("cleared, filled between", 0.875f), ("filled unseen", 0.875f), ("filled unseen, under an image", 0.875f) } : [])
                 {
                     last = Pixels(0);
+                    var unseen = way.StartsWith("filled unseen", StringComparison.Ordinal);
                     if (!way.StartsWith("filled", StringComparison.Ordinal)) ClearSecond();
                     Triangle(positions + 48, height);
                     presenter.Run(() =>
                     {
+                        if (way.EndsWith("image", StringComparison.Ordinal))
+                        {
+                            var over = LinearRequest(keys + bytes, 4096, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(32, 32, 1), 1, 4, 1);
+                            _ = harness.Images.FindImage(ref over);
+                        }
+
                         harness.Cache.ObtainBuffer(keys, 0x10000, isWritten: false, allowStream: false);
                         Evaluate(batch.Draws[0].Variant.State.Vertex!, Mesh(positions + 48, keys + bytes), batch.Words + batch.Draws[0].Words);
-                        var draws = Repeat(which: static index => index / 4);
-                        Assert.Equal(way switch { "refused" => 4, "filled between" => 1, _ => 0 }, RunInSlice(way == "filled between" ? [Repeat(which: static _ => 1), draws] : [draws],
-                            refused: way == "refused" ? 1 : 0, filled: way.StartsWith("filled", StringComparison.Ordinal) ? (keys + bytes, bytes) : null));
+                        var draws = Repeat(which: unseen ? static _ => 1 : static index => index / 4);
+                        var between = way.EndsWith("filled between", StringComparison.Ordinal);
+                        Assert.Equal(way == "refused" ? 4 : between ? 1 : 0, RunInSlice(between ? [Repeat(which: static _ => 1), draws] : [draws],
+                            refused: way == "refused" ? 1 : 0, filled: way is "cleared" or "refused" ? null : (keys + bytes, bytes), announced: !unseen));
                         presenter.InvokeMethod("FlushBatchedGuestCommands");
                     });
                     harness.Finish();
-                    Assert.NotEqual(last, Pixels(0));
+                    if (!unseen) Assert.NotEqual(last, Pixels(0));
                     Assert.Equal(uint.MaxValue, harness.ReadUInt32(keys + bytes));
                 }
 
@@ -240,12 +250,14 @@ public sealed unsafe partial class RenderHostDeviceTests
                 return repeated;
             }
             // How many draws the workers leave to the render thread.
-            int RunInSlice(DirectBatch[] batches, int refused = 0, (ulong Keys, ulong Size)? filled = null)
+            int RunInSlice(DirectBatch[] batches, int refused = 0, (ulong Keys, ulong Size)? filled = null, bool announced = true)
             {
                 inline = 0;
                 presenter.InvokeMethod("FlushBatchedGuestCommands");
-                if (filled is { } fill && batches.Length == 1) cutter.Fill(fill.Keys, fill.Size, () => harness.Cache.FillDccMetadata(fill.Keys, fill.Size, 0x20202020));
-                else cutter.Call(static () => { });
+                if (filled is not { } fill || batches.Length != 1) cutter.Call(static () => { });
+                else if (!announced) cutter.Call(Fill);
+                else cutter.Fill(fill.Keys, fill.Size, Fill);
+                void Fill() => harness.Cache.FillDccMetadata(filled.Value.Keys, filled.Value.Size, 0x20202020);
                 foreach (var each in batches)
                 {
                     if (each != batches[0] && filled is { } between) cutter.AddFill(between.Keys, between.Size, 0x20202020);

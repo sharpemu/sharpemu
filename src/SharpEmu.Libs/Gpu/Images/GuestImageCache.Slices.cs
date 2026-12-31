@@ -984,14 +984,12 @@ public sealed partial class GuestImageCache
     }
 
     // The images that PublishPartlyWrittenImages would publish for this access, without publishing them. The parked ones among them it only publishes once a
-    // use has brought them back.
-    internal void FindImagesToPublish(ulong address, ulong size, bool wholeImages, List<CachedImage> found, string caller = "")
+    // use has brought them back. False where no image lies on its pages, which holds until one registers (LookupGeneration).
+    internal bool FindImagesToPublish(ulong address, ulong size, bool wholeImages, List<CachedImage> found, string caller = "")
     {
         found.Clear();
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
-        {
-            return;
-        }
+        if (!IsValidRange(address, size) || !MayOwnPages(address, size)) return false;
+        if (!_pageOwners.MayHaveGpuWrites(address, size)) return true;
 
         using var held = _lock.Read();
         List<ResourceSlotIdentifier>? traced = SharpEmu.HLE.BranchPathCounters.Enabled ? [] : null;
@@ -1006,6 +1004,7 @@ public sealed partial class GuestImageCache
         }
 
         if (traced is { Count: not 0 }) TracePredicted(caller, address, size, [.. traced], [.. found]);
+        return true;
     }
 
     // Grows when a page gets the first image ever, or HTILE words get registered: from then on an access there can publish.

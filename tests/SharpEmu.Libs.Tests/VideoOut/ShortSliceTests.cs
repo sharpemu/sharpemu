@@ -66,10 +66,13 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch);
         });
         internal void Call(Action action) => AsProducer(() => _post(action, "test"));
+        private (ShaderStageResources Stage, ShaderProgram Program)? _fill;
+
         // A program that fills keys, which the command thread tells the workers of.
         internal void AddFill(ulong keys, ulong size, uint value)
         {
-            var fill = Dispatch(_presenter, keys, sizeof(uint), new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, (uint)size / 4, 0), value, size));
+            var (stage, program) = _fill ??= (MakeAtomicAddStage(_presenter, keys, out var made), made);
+            var fill = DispatchOf(stage, program, new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, (uint)size / 4, 0), value, size));
             AsProducer(() => ThreadType.GetMethod("NoteMetadataWrite")!.Invoke(_thread, [_enqueue(fill, false), keys, size, value]));
         }
         internal void Fill(ulong address, ulong size, Action fill) => AsProducer(() =>

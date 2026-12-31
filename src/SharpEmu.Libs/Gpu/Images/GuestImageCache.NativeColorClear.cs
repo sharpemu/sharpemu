@@ -223,25 +223,47 @@ public sealed unsafe partial class GuestImageCache
         MemoryMarshal.AsBytes(new ReadOnlySpan<MetadataDescription>(in image.Description.Metadata))
             .SequenceEqual(MemoryMarshal.AsBytes(new ReadOnlySpan<MetadataDescription>(in metadata)));
 
+    // Whether a slice of the view begins with a clear code, without which it holds no clear.
+    internal bool MayHoldNativeClear(in ImageRequest request)
+    {
+        ref readonly var description = ref request.Description;
+        ref readonly var metadata = ref description.Metadata;
+        var (layers, first) = (description.TransferLayers, metadata.ColorMetadataBaseLayer);
+        var count = description.IsVolume && request.View.Type == ImageViewType.Type3D ? description.Extent.Depth : request.View.LayerCount;
+        var code = (byte)0;
+        for (var slice = first; slice < layers && slice - first < count; slice++)
+        {
+            if (_backing.TryReadBacking(metadata.Range.Address + metadata.Range.Size / layers * slice, new Span<byte>(ref code)) &&
+                IsClearCode(request, code, out _, out _)) return true;
+        }
+
+        return false;
+    }
+
+    private static bool IsClearCode(in ImageRequest request, byte code, out ColorClearKind kind, out ClearColorValue color)
+    {
+        ref readonly var metadata = ref request.Description.Metadata;
+        var cmask = metadata.Kind == MetadataKind.Cmask;
+        (kind, color) = (ColorClearKind.Fill, default);
+        if (NativeColorClear.IsBlockFirstElement(code, cmask))
+            kind = ColorClearKind.BlockFirstElement;
+        else if (code == (cmask ? 0 : 0x20) && request.Role == ImageRole.ColorTarget && metadata.PackedColorClearSupported)
+            color = metadata.PackedColorClear;
+        else
+            return !cmask && NativeColorClear.TryDecode(code, request.ColorMetadataFormat, metadata.ColorAlphaOnLeastSignificantBits, out color);
+        return true;
+    }
+
     private bool TryInspectColorClear(in ImageRequest request, uint layer, ulong address,
         ulong sliceSize, Span<byte> bytes, out ColorClearOperation operation, byte? expected = null)
     {
         operation = default;
-        var metadata = request.Description.Metadata;
         // Metadata the guest has unmapped holds no clear to apply (a stale record can still name the image).
         if (!_backing.TryReadBacking(address, bytes[..1]))
             return false;
         var code = bytes[0];
         if (expected is { } wanted && code != wanted) return false;
-        ClearColorValue color = default;
-        var cmask = metadata.Kind == MetadataKind.Cmask;
-        var kind = ColorClearKind.Fill;
-        if (NativeColorClear.IsBlockFirstElement(code, cmask))
-            kind = ColorClearKind.BlockFirstElement;
-        else if (code == (cmask ? 0 : 0x20) && request.Role == ImageRole.ColorTarget && metadata.PackedColorClearSupported)
-            color = metadata.PackedColorClear;
-        else if (cmask || !NativeColorClear.TryDecode(code, request.ColorMetadataFormat, metadata.ColorAlphaOnLeastSignificantBits, out color))
-            return false;
+        if (!IsClearCode(request, code, out var kind, out var color)) return false;
 
         var scan = new UniformMetadataScan(code, sliceSize);
         for (ulong offset = 0; offset < sliceSize; offset += (ulong)bytes.Length)
