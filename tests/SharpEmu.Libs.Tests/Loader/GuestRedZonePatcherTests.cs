@@ -288,7 +288,7 @@ public sealed class GuestRedZonePatcherTests
     }
 
     // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } where the cases alone keep data below RSP: only
-    // the table shows that the frame leads into them.
+    // the table shows that the frame leads into them. The sites are the load of the entry and one group for each case.
     [Fact]
     public unsafe void ProtectsRedZoneDataThatOnlyTheCasesOfASwitchUse()
     {
@@ -318,6 +318,7 @@ public sealed class GuestRedZonePatcherTests
         using var image = PatchedImage.Create([.. code], [(0x2100, 100u)], (SwitchTableOffset, table));
 
         Assert.Equal((1, 0, 0), (image.Result.RedZoneFunctions, image.Result.FailedSites, image.Result.UnrelocatableSites));
+        Assert.Equal(5, image.Result.PatchedSites);
         var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
         for (var selector = 0UL; selector < 4; selector++)
             Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
@@ -425,6 +426,33 @@ public sealed class GuestRedZonePatcherTests
         var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
         for (var index = 0UL; index < 4; index++)
             Assert.Equal(120UL + index, call(index, image.Base + 0x2000));
+    }
+
+    // A pointer that the function jumps to behind the end of its frame is another function's; an offset added to a base can
+    // be a case of a switch, anywhere in this one.
+    [Theory]
+    [InlineData("4889D0", 0)] // mov rax, rdx
+    [InlineData("4801D0", 1)] // add rax, rdx
+    public unsafe void OnlyAPointerJumpBehindTheEndOfTheFrameLeavesTheFunction(string pointer, int refused)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        byte[] code =
+        [
+            0x48, 0x89, 0x4C, 0x24, 0xF8,                                // mov [rsp-8], rcx
+            0x48, 0x85, 0xD2, 0x75, 0x0B,                                // test rdx, rdx; jne tail
+            0x8B, 0x01, 0x83, 0xC0, 0x01,                                // mov eax, [rcx]; add eax, 1
+            0x48, 0x8B, 0x4C, 0x24, 0xF8, 0xC3,                          // mov rcx, [rsp-8]; ret
+            0x53, .. Convert.FromHexString(pointer), 0x5B, 0xFF, 0xE0,   // tail: push rbx; ...; pop rbx; jmp rax
+        ];
+        using var image = PatchedImage.Create(code, [(0x100, 41u), (0x200, 0xC3C88948u)]); // mov rax, rcx; ret
+
+        Assert.Equal((1 - refused, refused), (image.Result.PatchedSites, image.Result.IndirectBranchRefusals));
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        Assert.Equal(42UL, call(image.Base + 0x100, 0));
+        if (refused == 0)
+            Assert.Equal(image.Base + 0x100, call(image.Base + 0x100, image.Base + 0x200));
     }
 
     // Windows saves the vector registers of a faulting thread right below its stack pointer.
@@ -755,6 +783,8 @@ public sealed class GuestRedZonePatcherTests
     [InlineData(SelectorShape.SelfCopy32)]
     [InlineData(SelectorShape.StackReload)]
     [InlineData(SelectorShape.MoveBeforeTheBranch)]
+    [InlineData(SelectorShape.Widened)]
+    [InlineData(SelectorShape.WidenedBeforeCompare)]
     public unsafe void ResolvesASwitchWhoseSelectorIsCopiedAfterTheBoundsCheck(SelectorShape shape)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -784,6 +814,9 @@ public sealed class GuestRedZonePatcherTests
     [InlineData(SelectorShape.Copy64UnderCompare32)]
     [InlineData(SelectorShape.ReloadOtherSlot)]
     [InlineData(SelectorShape.SelectorWrittenBeforeTheBranch)]
+    [InlineData(SelectorShape.Copy32UnderCompare8)]
+    [InlineData(SelectorShape.WidenedOtherByte)]
+    [InlineData(SelectorShape.ChangedAfterWidening)]
     public void KeepsRefusingASwitchWhoseCopiedSelectorIsNotBounded(SelectorShape shape)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -888,6 +921,11 @@ public sealed class GuestRedZonePatcherTests
         ReloadOtherSlot,
         MoveBeforeTheBranch,
         SelectorWrittenBeforeTheBranch,
+        Widened,
+        WidenedBeforeCompare,
+        Copy32UnderCompare8,
+        WidenedOtherByte,
+        ChangedAfterWidening,
     }
 
     public enum TableBase
@@ -956,7 +994,23 @@ public sealed class GuestRedZonePatcherTests
             code.AddRange([0x89, 0x4C, 0x24, 0xC8]);                // mov [rsp-0x38], ecx
         }
 
-        code.AddRange([0x83, 0xF9, 0x03]);                          // cmp ecx, 3
+        if (shape is SelectorShape.WidenedBeforeCompare or SelectorShape.ChangedAfterWidening)
+        {
+            code.AddRange([0x44, 0x0F, 0xB6, 0xC9]);                // movzx r9d, cl
+        }
+
+        if (shape == SelectorShape.ChangedAfterWidening)
+        {
+            code.AddRange([0xFF, 0xC1]);                            // inc ecx
+        }
+
+        code.AddRange(shape switch
+        {
+            SelectorShape.Widened or SelectorShape.WidenedBeforeCompare or SelectorShape.Copy32UnderCompare8 or
+                SelectorShape.ChangedAfterWidening => [0x80, 0xF9, 0x03], // cmp cl, 3
+            SelectorShape.WidenedOtherByte => [0x80, 0xFD, 0x03],   // cmp ch, 3
+            _ => (byte[])[0x83, 0xF9, 0x03],                        // cmp ecx, 3
+        });
         if (shape == SelectorShape.MoveBeforeTheBranch)
         {
             code.AddRange([0x41, 0x89, 0xD2]);                      // mov r10d, edx
@@ -976,6 +1030,16 @@ public sealed class GuestRedZonePatcherTests
 
         switch (shape)
         {
+            case SelectorShape.Widened:
+            case SelectorShape.WidenedOtherByte:
+                code.AddRange([0x44, 0x0F, 0xB6, 0xC9]);            // movzx r9d, cl
+                code.AddRange([0x4B, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + r9*4]
+                break;
+            case SelectorShape.WidenedBeforeCompare:
+            case SelectorShape.ChangedAfterWidening:
+                code.AddRange([0x4B, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + r9*4]
+                break;
+            case SelectorShape.Copy32UnderCompare8:
             case SelectorShape.Copy32:
             case SelectorShape.MoveBeforeTheBranch:
             case SelectorShape.SelectorWrittenBeforeTheBranch:

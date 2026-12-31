@@ -23,7 +23,7 @@ internal static partial class GuestRedZonePatcher
     // The first bytes of a function can look like one or two entries ('mov eax, -1', 'mov rax, 0x7FFFFFFFFFFFFFFF').
     private const int MinimumJumpTableEntries = 3;
     private const int MaximumJumpTableSetupInstructions = 6;
-    private const int MaximumJumpTableSliceInstructions = 16;
+    private const int MaximumJumpTableSliceInstructions = 32;
     private const ulong LargeExecutableBytes = 32UL << 20;
     private static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(2);
 
@@ -383,7 +383,7 @@ internal static partial class GuestRedZonePatcher
             cacheLineCandidates += decoded.Count(static entry =>
                 CacheLineRewrite.IsRequired && CacheLineRewrite.CanRewrite(entry.Instruction));
             // An unresolved indirect jump can enter the middle of a span.
-            var groupInstructions = !decoded.Any(static entry => entry.Instruction.FlowControl == FlowControl.IndirectBranch);
+            var groupInstructions = canBorrowFollowingInstructions;
             var lastSiteEnd = 0UL;
             for (var instructionIndex = 0; instructionIndex < decoded.Count; instructionIndex++)
             {
@@ -640,7 +640,8 @@ internal static partial class GuestRedZonePatcher
                 .Select(static entry => entry.Instruction.IP)
                 .ToHashSet();
             var targets = new List<ulong>();
-            if (TryResolveJumpTable(
+            if (LeavesFunction(decoded, instructionIndex, branchTargets) ||
+                TryResolveJumpTable(
                     memory,
                     programHeaders,
                     imageBase,
@@ -720,6 +721,26 @@ internal static partial class GuestRedZonePatcher
         }
 
         return true;
+    }
+
+    // Behind the end of its stack frame a function only jumps to another one, unless the jump ends a table load.
+    private static bool LeavesFunction(IReadOnlyList<DecodedInstruction> decoded, int jumpIndex, IReadOnlySet<ulong> knownBranchTargets)
+    {
+        var jump = decoded[jumpIndex].Instruction;
+        if (jumpIndex == 0 || decoded[jumpIndex - 1].Instruction is not (
+                { Mnemonic: Mnemonic.Pop or Mnemonic.Leave } or { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP }))
+        {
+            return false;
+        }
+
+        if (jump.Op0Kind == OpKind.Memory)
+        {
+            return jump.MemoryIndex == Register.None;
+        }
+
+        var definition = FindDefinition(
+            decoded, jumpIndex - 1, jump.Op0Register, Register.None, knownBranchTargets, new InstructionInfoFactory());
+        return definition < 0 || decoded[definition].Instruction.Mnemonic == Mnemonic.Mov;
     }
 
     // Names every stuck switch's table, each one with the edges of the tables named before it, then re-resolves each one with the other
@@ -1073,7 +1094,7 @@ internal static partial class GuestRedZonePatcher
         Dictionary<ulong, int>? index = null;
         ulong tableAddress;
         var leaIndex = FindTableAddressDefinition(decoded, loadIndex - 1, tableRegister, knownBranchTargets, factory, out var addressRegister);
-        if (leaIndex < 0 && bounded && resolvedJumps is not null)
+        if ((leaIndex < 0 || decoded[leaIndex].Instruction.Mnemonic != Mnemonic.Lea) && bounded && resolvedJumps is not null)
         {
             index = new Dictionary<ulong, int>(decoded.Count);
             for (var position = 0; position < decoded.Count; position++)
@@ -1158,8 +1179,22 @@ internal static partial class GuestRedZonePatcher
             if (instruction.Mnemonic == Mnemonic.Ja)
             {
                 // A branch into the JA skips the compare that set its flags.
-                return TryFindFlagsDefinition(decoded, index, tracked, knownBranchTargets, factory, out var compareIndex) &&
-                    TryReadSelectorBound(decoded[compareIndex].Instruction, tracked, requiredCompareSize, out entryCount);
+                if (!TryFindFlagsDefinition(decoded, index, tracked, knownBranchTargets, factory, out var compareIndex))
+                {
+                    return false;
+                }
+
+                var compare = decoded[compareIndex].Instruction;
+                if (TryReadSelectorBound(compare, tracked, requiredCompareSize, out entryCount))
+                {
+                    return true;
+                }
+
+                // The copy can come before the compare of its source too, which bounds both.
+                var copyIndex = FindDefinition(decoded, compareIndex - 1, tracked, compare.Op0Register, knownBranchTargets, factory);
+                return copyIndex >= 0 && !knownBranchTargets.Contains(compare.IP) &&
+                    TryGetFullRegisterCopy(decoded[copyIndex].Instruction, tracked, out var original, out var originalSize) &&
+                    original != tracked && TryReadSelectorBound(compare, original, originalSize, out entryCount);
             }
 
             if (instruction.FlowControl != FlowControl.Next || knownBranchTargets.Contains(instruction.IP))
@@ -1175,7 +1210,7 @@ internal static partial class GuestRedZonePatcher
             if (TryGetFullRegisterCopy(instruction, tracked, out var source, out var copySize))
             {
                 tracked = source;
-                requiredCompareSize = Math.Max(requiredCompareSize, copySize);
+                requiredCompareSize = copySize < sizeof(int) ? copySize : Math.Max(requiredCompareSize, copySize);
                 continue;
             }
 
@@ -1223,7 +1258,7 @@ internal static partial class GuestRedZonePatcher
         entryCount = 0;
         if (compare.Mnemonic != Mnemonic.Cmp || compare.OpCount != 2 || compare.GetOpKind(0) != OpKind.Register ||
             compare.GetOpRegister(0).GetFullRegister() != register ||
-            compare.GetOpRegister(0).GetSize() < minimumSize ||
+            compare.GetOpRegister(0).GetSize() < minimumSize || IsHighByte(compare.GetOpRegister(0)) ||
             !TryGetNonNegativeImmediate(compare, 1, out var maximum) || maximum >= MaximumJumpTableEntries)
         {
             return false;
@@ -1233,13 +1268,13 @@ internal static partial class GuestRedZonePatcher
         return true;
     }
 
-    // 'mov d, s' between two registers of the same width, 32 or 64 bits: the 32-bit form zero-extends, so the full
-    // destination holds the source's low half and nothing else.
+    // 'mov d, s' between two registers of the same width, 32 or 64 bits, or 'movzx d, s' from a narrower one: the 32-bit
+    // form zero-extends, so the full destination holds the source's low 'size' bytes and nothing else.
     private static bool TryGetFullRegisterCopy(in Instruction instruction, Register destination, out Register source, out int size)
     {
         source = Register.None;
         size = 0;
-        if (instruction.Mnemonic != Mnemonic.Mov || instruction.OpCount != 2 ||
+        if (instruction.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movzx) || instruction.OpCount != 2 ||
             instruction.GetOpKind(0) != OpKind.Register || instruction.GetOpKind(1) != OpKind.Register)
         {
             return false;
@@ -1247,7 +1282,8 @@ internal static partial class GuestRedZonePatcher
 
         var from = instruction.GetOpRegister(1);
         var to = instruction.GetOpRegister(0);
-        if (to.GetFullRegister() != destination || to.GetSize() != from.GetSize() ||
+        if (to.GetFullRegister() != destination || IsHighByte(from) ||
+            (instruction.Mnemonic == Mnemonic.Mov && to.GetSize() != from.GetSize()) ||
             to.GetSize() is not (sizeof(int) or sizeof(ulong)) ||
             from.GetFullRegister().GetSize() != sizeof(ulong))
         {
@@ -1255,9 +1291,11 @@ internal static partial class GuestRedZonePatcher
         }
 
         source = from.GetFullRegister();
-        size = to.GetSize();
+        size = from.GetSize();
         return true;
     }
+
+    private static bool IsHighByte(Register register) => register is Register.AH or Register.BH or Register.CH or Register.DH;
 
     // mov [slot], X; cmp X, N; ja default; mov S, [slot]: the four instructions in a row, so nothing runs between the store and
     // the reload but the compare, and S holds the low dword of X when the JA falls through. A branch into the compare,
