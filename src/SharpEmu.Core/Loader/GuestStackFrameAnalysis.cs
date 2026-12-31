@@ -9,7 +9,9 @@ internal static class GuestStackFrameAnalysis
 {
     private readonly record struct StackState(long? Stack, long? Frame);
 
-    internal static bool UsesFrameRedZone(IReadOnlyList<Instruction> instructions)
+    // The jump tables are asked for only when an access behind an indirect jump would lie below RSP.
+    internal static bool UsesFrameRedZone(
+        IReadOnlyList<Instruction> instructions, Func<IReadOnlyDictionary<int, List<ulong>>?>? resolveJumps = null)
     {
         if (instructions.Count == 0 || !instructions.Any(static instruction =>
                 instruction.MemoryBase == Register.RBP && unchecked((long)instruction.MemoryDisplacement64) < 0))
@@ -20,53 +22,86 @@ internal static class GuestStackFrameAnalysis
         var states = new StackState?[instructions.Count];
         var pending = new Queue<int>();
         var queued = new bool[instructions.Count];
+        var entries = new int[instructions.Count];
+        var callers = new HashSet<int>();
+        var jumps = new Dictionary<int, StackState>();
+        IReadOnlyDictionary<int, List<ulong>>? jumpTargets = null;
         var factory = new InstructionInfoFactory();
-        states[0] = new StackState(0, null);
-        pending.Enqueue(0);
-        queued[0] = true;
-        while (pending.TryDequeue(out var index))
+        for (var entry = 0; entry < instructions.Count; entry++)
         {
-            queued[index] = false;
-            var instruction = instructions[index];
-            var next = Transfer(states[index]!.Value, instruction, factory);
-            switch (instruction.FlowControl)
+            // The range can hold more functions, and nothing in it needs to lead to them. The one that sets RBP to RSP
+            // relates the two itself, whatever RSP was; it must not undo what the flow from an earlier entry proved.
+            if (entry != 0 && (states[entry] is not null || !SetsFrame(instructions[entry]))) continue;
+            Merge(entry, new StackState(0, null), entry);
+            Follow();
+        }
+
+        if (ProvesAccess()) return true;
+        if (resolveJumps is null || !jumps.Values.Distinct().Any(state =>
+                instructions.Where((_, index) => states[index] is null).Any(instruction => IsBelowStack(instruction, state))))
+            return false;
+        jumpTargets = resolveJumps();
+        foreach (var jump in jumps.Keys) pending.Enqueue(jump);
+        Follow();
+        return ProvesAccess();
+
+        void Follow()
+        {
+            while (pending.TryDequeue(out var index))
             {
-                case FlowControl.Next:
-                case FlowControl.Call:
-                case FlowControl.IndirectCall:
-                    Merge(index + 1, next);
-                    break;
-                case FlowControl.ConditionalBranch:
-                    Merge(index + 1, next);
-                    if (indices.TryGetValue(instruction.NearBranchTarget, out var conditionalTarget)) Merge(conditionalTarget, next);
-                    break;
-                case FlowControl.UnconditionalBranch:
-                    if (indices.TryGetValue(instruction.NearBranchTarget, out var target)) Merge(target, next);
-                    break;
-                case FlowControl.IndirectBranch:
-                    // Unknown targets get no state: an access only they reach proves nothing, and the jump cannot undo
-                    // a red-zone access that direct flow from the entry already proved.
-                    break;
+                queued[index] = false;
+                var instruction = instructions[index];
+                var entry = entries[index];
+                var next = Transfer(states[index]!.Value, instruction, factory);
+                switch (instruction.FlowControl)
+                {
+                    case FlowControl.Call:
+                    case FlowControl.IndirectCall:
+                        callers.Add(entry);
+                        Merge(index + 1, next, entry);
+                        break;
+                    case FlowControl.Next:
+                        Merge(index + 1, next, entry);
+                        break;
+                    case FlowControl.ConditionalBranch:
+                        Merge(index + 1, next, entry);
+                        if (indices.TryGetValue(instruction.NearBranchTarget, out var conditionalTarget)) Merge(conditionalTarget, next, entry);
+                        break;
+                    case FlowControl.UnconditionalBranch:
+                        if (indices.TryGetValue(instruction.NearBranchTarget, out var target)) Merge(target, next, entry);
+                        break;
+                    case FlowControl.IndirectBranch:
+                        // Unknown targets get no state: an access only they reach proves nothing, and the jump cannot undo
+                        // a red-zone access that direct flow from the entry already proved.
+                        jumps[index] = next;
+                        if (jumpTargets is null || !jumpTargets.TryGetValue(index, out var cases)) break;
+                        foreach (var address in cases) Merge(indices[address], next, entry);
+                        break;
+                }
             }
         }
 
-        for (var index = 0; index < instructions.Count; index++)
+        bool ProvesAccess()
         {
-            var instruction = instructions[index];
-            if (states[index] is not { Stack: long stack, Frame: long frame } ||
-                instruction.MemoryBase != Register.RBP || instruction.MemoryIndex != Register.None ||
-                instruction.Mnemonic is Mnemonic.Lea or Mnemonic.Nop)
-                continue;
-            var displacement = unchecked((long)instruction.MemoryDisplacement64);
-            if (displacement < -0x100000 || displacement > 0x100000) continue;
-            var relative = frame + displacement - stack;
-            if (relative < 0 && relative >= -128) return true;
-        }
-        return false;
+            for (var index = 0; index < instructions.Count; index++)
+            {
+                var instruction = instructions[index];
+                if (states[index] is not { } state || !IsBelowStack(instruction, state)) continue;
+                // An array shows only its address or an index. Such an address can also be the biased one of an array
+                // above RSP, but a function that calls keeps nothing below it.
+                if (instruction.MemoryIndex == Register.None && instruction.Mnemonic != Mnemonic.Lea ||
+                    !callers.Contains(entries[index]) && (instruction.Mnemonic != Mnemonic.Lea || instructions.Any(other =>
+                        other.MemoryBase == instruction.Op0Register || other.MemoryIndex == instruction.Op0Register)))
+                    return true;
+            }
 
-        void Merge(int index, StackState incoming)
+            return false;
+        }
+
+        void Merge(int index, StackState incoming, int entry)
         {
-            if (index >= instructions.Count) return;
+            if (index >= instructions.Count || (states[index] is not null && entries[index] != entry)) return;
+            entries[index] = entry;
             var merged = states[index] is { } previous
                 ? new StackState(previous.Stack == incoming.Stack ? previous.Stack : null,
                     previous.Frame == incoming.Frame ? previous.Frame : null)
@@ -81,8 +116,20 @@ internal static class GuestStackFrameAnalysis
         }
     }
 
+    private static bool IsBelowStack(in Instruction instruction, StackState state)
+    {
+        if (state is not { Stack: long stack, Frame: long frame } ||
+            instruction.MemoryBase != Register.RBP || instruction.Mnemonic == Mnemonic.Nop)
+            return false;
+        var displacement = unchecked((long)instruction.MemoryDisplacement64);
+        if (displacement < -0x100000 || displacement > 0x100000) return false;
+        var relative = frame + displacement - stack;
+        return relative < 0 && relative >= -128;
+    }
+
     private static StackState Transfer(StackState state, in Instruction instruction, InstructionInfoFactory factory)
     {
+        if (!MayMove(instruction)) return state;
         var stack = state.Stack;
         var frame = state.Frame;
         var information = factory.GetInfo(instruction);
@@ -102,7 +149,7 @@ internal static class GuestStackFrameAnalysis
         }
         else if (instruction.Mnemonic == Mnemonic.Mov && instruction.Op1Kind == OpKind.Register)
         {
-            if (instruction.Op0Register == Register.RBP && instruction.Op1Register == Register.RSP) frame = state.Stack;
+            if (SetsFrame(instruction)) frame = state.Stack;
             if (instruction.Op0Register == Register.RSP && instruction.Op1Register == Register.RBP) stack = state.Frame;
         }
         else if (instruction.Op0Register == Register.RSP && instruction.Mnemonic is Mnemonic.Add or Mnemonic.Sub &&
@@ -118,6 +165,23 @@ internal static class GuestStackFrameAnalysis
         }
         return new(stack, frame);
     }
+
+    private static bool MayMove(in Instruction instruction)
+    {
+        if (instruction.IsStackInstruction) return true;
+        for (var operand = 0; operand < instruction.OpCount; operand++)
+        {
+            if (instruction.GetOpKind(operand) == OpKind.Register &&
+                instruction.GetOpRegister(operand).GetFullRegister() is Register.RSP or Register.RBP)
+                return true;
+        }
+
+        return false;
+    }
+
+    private static bool SetsFrame(in Instruction instruction) =>
+        instruction.Mnemonic == Mnemonic.Mov && instruction.Op1Kind == OpKind.Register &&
+        instruction.Op0Register == Register.RBP && instruction.Op1Register == Register.RSP;
 
     private static long? Add(long? value, long adjustment)
     {

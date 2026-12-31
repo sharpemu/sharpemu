@@ -3,6 +3,7 @@
 
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using Iced.Intel;
 using SharpEmu.Core.Cpu.Emulation;
 using SharpEmu.Core.Loader;
@@ -40,6 +41,13 @@ public sealed class GuestRedZonePatcherTests
     [InlineData("554889E5535353535348894424D0C3", false)]
     [InlineData("554889E5535353535348898558FFFFFFC3", true)]
     [InlineData("554889E5535353535348898557FFFFFFC3", false)]
+    [InlineData("C3554889E553488945E85B5DC3", true)]                 // a function nothing in the range leads to
+    [InlineData("C3554889E54883EC20488945E8C9C3", false)]
+    [InlineData("554889E5488945F85DC3554889E54883EC20EBF0", true)]   // its jump into the first function undoes nothing
+    [InlineData("554889E5488D45F84889305DC3", true)]                 // lea rax, [rbp-8]; mov [rax], rsi
+    [InlineData("554889E5488D45F8488930E8000000005DC3", false)]
+    [InlineData("554889E548894C85C05DC3", true)]                     // mov [rbp+rax*4-0x40], rcx
+    [InlineData("554889E548894C85C0E8000000005DC3", false)]
     public void FrameAnalysisRequiresAProvenRedZoneAccess(string bytes, bool expected)
     {
         var decoder = Decoder.Create(64, new ByteArrayCodeReader(Convert.FromHexString(bytes)));
@@ -232,6 +240,134 @@ public sealed class GuestRedZonePatcherTests
         // Run the relocated code and compare the saved red zone value.
         // The code must restore the stack pointer before it returns.
         Assert.Equal(expected, ((delegate* unmanaged<ulong, ulong>)imageBase)(imageBase));
+    }
+
+    // Only a pointer leads to the second function, so no table names it. Behind padding it is a function of its own and its
+    // neighbour keeps its code, without padding the two are patched as one.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public unsafe void ProtectsAFunctionThatOnlyAPointerLeadsTo(bool padded)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        byte[] neighbour = [0x8B, 0x81, 0x00, 0x01, 0x00, 0x00, 0xC3];   // mov eax, [rcx+0x100]; ret
+        var start = padded ? 16 : neighbour.Length;
+        byte[] code =
+        [
+            .. neighbour, .. Enumerable.Repeat((byte)0xCC, start - neighbour.Length),
+            0x55, 0x48, 0x89, 0xE5, 0x53,                                // push rbp; mov rbp, rsp; push rbx
+            0x48, 0x89, 0x4D, 0xE8,                                      // mov [rbp-0x18], rcx
+            0x8B, 0x81, 0x00, 0x01, 0x00, 0x00,                          // mov eax, [rcx+0x100]
+            0x48, 0x8B, 0x45, 0xE8,                                      // mov rax, [rbp-0x18]
+            0x5B, 0x5D, 0xC3,                                            // pop rbx; pop rbp; ret
+        ];
+
+        using var image = PatchedImage.Create(code, []);
+
+        Assert.Equal(1, image.Result.RedZoneFunctions);
+        Assert.Equal(padded ? 2 : 1, image.Result.Functions);
+        Assert.Equal((0, 0), (image.Result.FailedSites, image.Result.UnrelocatableSites));
+        Assert.Equal(0xE9, image.ReadByte((ulong)start + 5));
+        Assert.Equal(padded ? 0x8B : 0xE9, image.ReadByte(0));
+        Assert.Equal(image.Base, ((delegate* unmanaged<ulong, ulong>)(image.Base + (ulong)start))(image.Base));
+    }
+
+    [Theory]
+    [InlineData(0xC3, 2)]
+    [InlineData(0x90, 1)]
+    public void OnlyPaddingBehindTheEndOfAFunctionStartsAnother(byte beforeBreakpoint, int functions)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        using var image = PatchedImage.Create([.. Enumerable.Repeat((byte)0x90, 14), beforeBreakpoint, 0xCC, 0x31, 0xC0, 0xC3], []);
+
+        Assert.Equal(functions, image.Result.Functions);
+    }
+
+    // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } where the cases alone keep data below RSP: only
+    // the table shows that the frame leads into them.
+    [Fact]
+    public unsafe void ProtectsRedZoneDataThatOnlyTheCasesOfASwitchUse()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var code = new List<byte>
+        {
+            0x55, 0x48, 0x89, 0xE5,                                      // push rbp; mov rbp, rsp
+            0x83, 0xF9, 0x03, 0x77, 0,                                   // cmp ecx, 3; ja default
+            0x4C, 0x8D, 0x0D, 0, 0, 0, 0,                                // lea r9, [rip + table]
+            0x49, 0x63, 0x04, 0x89, 0x4C, 0x01, 0xC8, 0xFF, 0xE0,        // movsxd rax, [r9 + rcx*4]; add rax, r9; jmp rax
+        };
+        BinaryPrimitives.WriteInt32LittleEndian(CollectionsMarshal.AsSpan(code)[12..], SwitchTableOffset - 16);
+        var table = new byte[4 * sizeof(int)];
+        for (var index = 0; index < 4; index++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(table.AsSpan(index * sizeof(int)), code.Count - SwitchTableOffset);
+            code.AddRange([
+                0x48, 0x89, 0x55, 0xF8,                                  // mov [rbp-8], rdx
+                0x8B, 0x02, 0x48, 0x8B, 0x4D, 0xF8,                      // mov eax, [rdx]; mov rcx, [rbp-8]
+                0x83, 0xC0, (byte)(index + 1), 0x5D, 0xC3]);             // add eax, index + 1; pop rbp; ret
+        }
+
+        code.AddRange([0x31, 0xC0, 0x5D, 0xC3]);                         // default: xor eax, eax; pop rbp; ret
+        code[8] = (byte)(code.Count - 4 - 9);
+        using var image = PatchedImage.Create([.. code], [(0x2100, 100u)], (SwitchTableOffset, table));
+
+        Assert.Equal((1, 0, 0), (image.Result.RedZoneFunctions, image.Result.FailedSites, image.Result.UnrelocatableSites));
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var selector = 0UL; selector < 4; selector++)
+            Assert.Equal(101UL + selector, call(selector, image.Base + 0x2100));
+        Assert.Equal(0UL, call(7, image.Base + 0x2100));
+    }
+
+    // Windows saves the vector registers of a faulting thread right below its stack pointer.
+    [Fact]
+    public unsafe void AFaultKeepsTheRedZoneOfAFunctionThatOnlyAPointerLeadsTo()
+    {
+        if (!OperatingSystem.IsWindows() || !Avx2.IsSupported)
+            return;
+
+        using var memory = new PhysicalVirtualMemory();
+        var imageBase = memory.AllocateAt(0, 0x10000);
+        var guardedAddress = imageBase + 0x4000;
+        const int Start = 16;
+        const int Slots = 16;
+        var assembler = new Assembler(64);
+        assembler.push(rbp);
+        assembler.mov(rbp, rsp);
+        assembler.vpcmpeqd(xmm0, xmm0, xmm0);
+        // The caller owns the lower halves.
+        foreach (var register in new[] { ymm6, ymm7, ymm8, ymm9, ymm10, ymm11, ymm12, ymm13, ymm14, ymm15 })
+            assembler.vinserti128(register, register, xmm0, 1);
+        if (Avx512F.IsSupported)
+        {
+            foreach (var register in new[] { zmm16, zmm17, zmm24, zmm25, zmm28, zmm29, zmm30, zmm31 })
+                assembler.vpternlogd(register, register, register, 0xFF);
+        }
+
+        for (var slot = 1; slot <= Slots; slot++) assembler.mov(__qword_ptr[rbp - 8 * slot], rcx);
+        assembler.mov(rax, __qword_ptr[rcx]);
+        for (var slot = 1; slot <= Slots; slot++)
+        {
+            assembler.mov(rdx, __qword_ptr[rbp - 8 * slot]);
+            assembler.xor(rdx, rcx);
+            assembler.or(rax, rdx);
+        }
+
+        assembler.vzeroupper();
+        assembler.pop(rbp);
+        assembler.ret();
+        using var function = new MemoryStream();
+        assembler.Assemble(new StreamCodeWriter(function), imageBase + Start);
+        var result = PatchFunction(memory, imageBase, [0xC3, .. Enumerable.Repeat((byte)0xCC, Start - 1), .. function.ToArray()]);
+        Assert.Equal((1, 0, 0), (result.RedZoneFunctions, result.FailedSites, result.UnrelocatableSites));
+
+        using var page = new GuardedPage(memory, guardedAddress, imageBase + 0x6000);
+        Assert.Equal(0UL, ((delegate* unmanaged<ulong, ulong>)(imageBase + Start))(guardedAddress));
     }
 
     // Demon's Souls FUN_800ad8fe0: a four-byte compare followed by JZ had no room
@@ -1242,53 +1378,66 @@ public sealed class GuestRedZonePatcherTests
         Assert.Equal(0, result.FailedSites);
         *(ulong*)guardedAddress = 0x123456789ABCDEF0;
 
-        var kernelModule = NativeLibrary.Load("kernel32.dll");
-        var protect = (delegate* unmanaged<ulong, nuint, uint, uint*, int>)NativeLibrary.GetExport(kernelModule, "VirtualProtect");
-        var addHandler = (delegate* unmanaged<uint, ulong, nint>)NativeLibrary.GetExport(kernelModule, "AddVectoredExceptionHandler");
-        var removeHandler = (delegate* unmanaged<nint, uint>)NativeLibrary.GetExport(kernelModule, "RemoveVectoredExceptionHandler");
-        var assembler = new Assembler(64);
-        var reject = assembler.CreateLabel();
-        assembler.mov(rax, __qword_ptr[rcx]);
-        assembler.cmp(__dword_ptr[rax], unchecked((int)0xC0000005));
-        assembler.jne(reject);
-        assembler.mov(rdx, guardedAddress);
-        assembler.cmp(__qword_ptr[rax + 40], rdx);
-        assembler.jne(reject);
-        assembler.mov(rcx, rdx);
-        assembler.sub(rsp, 40);
-        assembler.mov(edx, 4096);
-        assembler.mov(r8d, 4);
-        assembler.lea(r9, __[rsp + 32]);
-        assembler.mov(rax, (ulong)protect);
-        assembler.call(rax);
-        assembler.neg(eax);
-        assembler.add(rsp, 40);
-        assembler.ret();
-        assembler.Label(ref reject);
-        assembler.xor(eax, eax);
-        assembler.ret();
-        using var handlerBytes = new MemoryStream();
-        assembler.Assemble(new StreamCodeWriter(handlerBytes), imageBase + 0x6000);
-        Assert.True(memory.TryWrite(imageBase + 0x6000, handlerBytes.ToArray()));
-        uint previousProtection;
-        nint handler = 0;
-        try
+        using var page = new GuardedPage(memory, guardedAddress, imageBase + 0x6000);
+        ulong writeCount = 0, output = 0;
+        var sentinel = ((delegate* unmanaged<ulong, ulong*, ulong*, ulong>)imageBase)(guardedAddress, &output, &writeCount);
+        Assert.Equal(42UL, sentinel);
+        Assert.Equal(1UL, writeCount);
+        Assert.Equal(0x123456789ABCDEF0UL, output);
+    }
+
+    // A page without access. The first access faults, a handler opens the page and the access runs again.
+    private sealed unsafe class GuardedPage : IDisposable
+    {
+        private readonly nint _kernelModule = NativeLibrary.Load("kernel32.dll");
+        private readonly delegate* unmanaged<ulong, nuint, uint, uint*, int> _protect;
+        private readonly delegate* unmanaged<nint, uint> _removeHandler;
+        private readonly ulong _address;
+        private readonly nint _handler;
+
+        public GuardedPage(PhysicalVirtualMemory memory, ulong address, ulong handlerAddress)
         {
-            handler = addHandler(1, imageBase + 0x6000);
-            Assert.NotEqual(0, handler);
-            Assert.NotEqual(0, protect(guardedAddress, 4096, 1, &previousProtection));
-            ulong writeCount = 0, output = 0;
-            var sentinel = ((delegate* unmanaged<ulong, ulong*, ulong*, ulong>)imageBase)(guardedAddress, &output, &writeCount);
-            Assert.Equal(42UL, sentinel);
-            Assert.Equal(1UL, writeCount);
-            Assert.Equal(0x123456789ABCDEF0UL, output);
+            _address = address;
+            _protect = (delegate* unmanaged<ulong, nuint, uint, uint*, int>)NativeLibrary.GetExport(_kernelModule, "VirtualProtect");
+            _removeHandler = (delegate* unmanaged<nint, uint>)NativeLibrary.GetExport(_kernelModule, "RemoveVectoredExceptionHandler");
+            var addHandler = (delegate* unmanaged<uint, ulong, nint>)NativeLibrary.GetExport(_kernelModule, "AddVectoredExceptionHandler");
+            var assembler = new Assembler(64);
+            var reject = assembler.CreateLabel();
+            assembler.mov(rax, __qword_ptr[rcx]);
+            assembler.cmp(__dword_ptr[rax], unchecked((int)0xC0000005));
+            assembler.jne(reject);
+            assembler.mov(rdx, address);
+            assembler.cmp(__qword_ptr[rax + 40], rdx);
+            assembler.jne(reject);
+            assembler.mov(rcx, rdx);
+            assembler.sub(rsp, 40);
+            assembler.mov(edx, 4096);
+            assembler.mov(r8d, 4);
+            assembler.lea(r9, __[rsp + 32]);
+            assembler.mov(rax, (ulong)_protect);
+            assembler.call(rax);
+            assembler.neg(eax);
+            assembler.add(rsp, 40);
+            assembler.ret();
+            assembler.Label(ref reject);
+            assembler.xor(eax, eax);
+            assembler.ret();
+            using var handlerBytes = new MemoryStream();
+            assembler.Assemble(new StreamCodeWriter(handlerBytes), handlerAddress);
+            Assert.True(memory.TryWrite(handlerAddress, handlerBytes.ToArray()));
+            _handler = addHandler(1, handlerAddress);
+            Assert.NotEqual(0, _handler);
+            uint previousProtection;
+            Assert.NotEqual(0, _protect(address, 4096, 1, &previousProtection));
         }
-        finally
+
+        public void Dispose()
         {
-            protect(guardedAddress, 4096, 4, &previousProtection);
-            if (handler != 0)
-                removeHandler(handler);
-            NativeLibrary.Free(kernelModule);
+            uint previousProtection;
+            _protect(_address, 4096, 4, &previousProtection);
+            if (_handler != 0)
+                _removeHandler(_handler);
+            NativeLibrary.Free(_kernelModule);
         }
     }
 

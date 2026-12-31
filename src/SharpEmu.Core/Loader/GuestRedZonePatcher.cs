@@ -15,6 +15,7 @@ internal static partial class GuestRedZonePatcher
     private const int GuestRedZoneBytes = 128;
     private const int MinimumJumpBytes = 5;
     private const int MaximumGroupedBytes = 128;
+    private const ulong FunctionAlignment = 16;
     private const ulong PageSize = 0x1000;
     private const ulong AllocationAlignment = 0x10000;
     private const ulong MaximumRelativeJumpDistance = 0x7FFF_FFFF;
@@ -300,7 +301,7 @@ internal static partial class GuestRedZonePatcher
                 continue;
             }
 
-            segmentFunctions = AddDirectCallTargets(segmentBytes, segmentStart, segmentEnd, segmentFunctions);
+            segmentFunctions = AddFunctionStarts(segmentBytes, segmentStart, segmentEnd, segmentFunctions, protectRedZone);
             Parallel.For(0, segmentFunctions.Length, static () => new FunctionScan(), (functionIndex, _, scan) =>
             {
                 progress?.Report(Interlocked.Increment(ref scannedFunctions));
@@ -326,7 +327,14 @@ internal static partial class GuestRedZonePatcher
                     (decoded.Any(static entry => UsesRedZone(entry.Instruction)) ||
                      (decoded.Any(static entry => entry.Instruction.MemoryBase == Register.RBP &&
                          unchecked((long)entry.Instruction.MemoryDisplacement64) < 0) &&
-                      GuestStackFrameAnalysis.UsesFrameRedZone(decoded.Select(static entry => entry.Instruction).ToArray())));
+                      GuestStackFrameAnalysis.UsesFrameRedZone(decoded.Select(static entry => entry.Instruction).ToArray(), () =>
+                      {
+                          var ownTargets = new HashSet<ulong>();
+                          CollectBranchTargets(decoded, ownTargets);
+                          TryCollectJumpTableTargets(
+                              memory, programHeaders, imageBase, decoded, functionStart, functionEnd, ownTargets, out var jumpTargets);
+                          return jumpTargets;
+                      })));
                 if (RdtscRewrite.IsRequired)
                 {
                     scan.TscReads += decoded.Count(static entry => RdtscRewrite.CanRewrite(entry.Instruction));
@@ -358,7 +366,16 @@ internal static partial class GuestRedZonePatcher
                 decoded,
                 functionStart,
                 functionEnd,
-                branchTargets);
+                branchTargets,
+                out var jumpTargets);
+            if (canBorrowFollowingInstructions && jumpTargets is not null)
+            {
+                foreach (var targets in jumpTargets.Values)
+                {
+                    branchTargets.UnionWith(targets);
+                }
+            }
+
             sse4aCandidates += decoded.Count(static entry =>
                 Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(entry.Instruction));
             cacheLineCandidates += decoded.Count(static entry =>
@@ -452,8 +469,10 @@ internal static partial class GuestRedZonePatcher
 
     // .eh_frame_hdr lists only the functions that have unwind entries, so the span between two entries can hold many
     // functions: one red-zone leaf among them sends every access of its neighbours to a trampoline, and one unresolved
-    // indirect jump among them leaves the leaf unprotected. Direct call targets are function entries too.
-    private static ulong[] AddDirectCallTargets(byte[] segmentBytes, ulong segmentStart, ulong segmentEnd, ulong[] functionStarts)
+    // indirect jump among them leaves the leaf unprotected. Direct call targets are function entries too. A function that
+    // only pointers lead to has neither, but the linker fills the gap in front of it with INT3.
+    private static ulong[] AddFunctionStarts(
+        byte[] segmentBytes, ulong segmentStart, ulong segmentEnd, ulong[] functionStarts, bool behindPadding)
     {
         var starts = new HashSet<ulong>(functionStarts);
         Parallel.For(0, functionStarts.Length, static () => new HashSet<ulong>(), (index, _, found) =>
@@ -463,12 +482,33 @@ internal static partial class GuestRedZonePatcher
             var reader = new ArraySliceCodeReader(segmentBytes, checked((int)(start - segmentStart)), checked((int)(end - start)));
             var decoder = Decoder.Create(64, reader, DecoderOptions.None);
             decoder.IP = start;
+            var flowEnded = false;
+            var padded = false;
             while (decoder.IP < end && reader.CanRead)
             {
                 decoder.Decode(out var instruction);
                 if (instruction.Code == Code.INVALID)
                 {
                     break;
+                }
+
+                if (behindPadding)
+                {
+                    // A breakpoint inside a function follows code that runs into it, padding never does.
+                    if (instruction.Mnemonic == Mnemonic.Int3)
+                    {
+                        padded = flowEnded;
+                        continue;
+                    }
+
+                    if (padded && instruction.IP % FunctionAlignment == 0)
+                    {
+                        found.Add(instruction.IP);
+                    }
+
+                    padded = false;
+                    flowEnded = instruction.FlowControl is FlowControl.Return or FlowControl.UnconditionalBranch or
+                        FlowControl.IndirectBranch or FlowControl.Exception;
                 }
 
                 if (instruction.FlowControl == FlowControl.Call &&
@@ -536,6 +576,7 @@ internal static partial class GuestRedZonePatcher
 
     }
 
+    // The result says whether every indirect jump is resolved; the targets of those that are come out either way.
     private static bool TryCollectJumpTableTargets(
         IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> programHeaders,
@@ -543,10 +584,11 @@ internal static partial class GuestRedZonePatcher
         IReadOnlyList<DecodedInstruction> decoded,
         ulong functionStart,
         ulong functionEnd,
-        HashSet<ulong> branchTargets)
+        IReadOnlySet<ulong> branchTargets,
+        out Dictionary<int, List<ulong>>? jumpTargets)
     {
         HashSet<ulong>? instructionBoundaries = null;
-        Dictionary<int, List<ulong>>? jumpTargets = null;
+        jumpTargets = null;
         List<int>? unresolved = null;
         for (var instructionIndex = 0; instructionIndex < decoded.Count; instructionIndex++)
         {
@@ -635,14 +677,6 @@ internal static partial class GuestRedZonePatcher
                     jumpTargets))
             {
                 return false;
-            }
-        }
-
-        if (jumpTargets is not null)
-        {
-            foreach (var targets in jumpTargets.Values)
-            {
-                branchTargets.UnionWith(targets);
             }
         }
 
