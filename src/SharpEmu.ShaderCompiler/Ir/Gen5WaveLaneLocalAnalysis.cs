@@ -8,6 +8,9 @@ namespace SharpEmu.ShaderCompiler.Ir;
 public sealed record Gen5CooperativeHalvesPlan(IReadOnlySet<uint> WaveReads, IReadOnlySet<uint> WaveBranches)
 {
     public IReadOnlySet<uint> Meetings { get; init; } = new HashSet<uint>();
+
+    // The operations on lane masks whose SCC a branch asks: in each half whether its own lanes left a bit set.
+    public IReadOnlySet<uint> LaneConditions { get; init; } = new HashSet<uint>();
     public IReadOnlyDictionary<uint, uint[]> MaskReads { get; init; } = new Dictionary<uint, uint[]>();
 }
 
@@ -162,6 +165,8 @@ public static class Gen5WaveLaneLocalAnalysis
         public UInt128 UniformLow;
         public UInt128 UniformHigh;
         public bool SccMask;
+        // SCC may come from bits that are not the lanes' own, so the halves cannot put it together.
+        public bool SccForeign;
         public bool Active;
 
         public readonly bool Uniform(int register) =>
@@ -192,6 +197,7 @@ public static class Gen5WaveLaneLocalAnalysis
             UniformLow &= other.UniformLow;
             UniformHigh &= other.UniformHigh;
             SccMask |= other.SccMask;
+            SccForeign |= other.SccForeign;
             Active &= other.Active;
         }
 
@@ -204,6 +210,7 @@ public static class Gen5WaveLaneLocalAnalysis
             UniformLow == other.UniformLow &&
             UniformHigh == other.UniformHigh &&
             SccMask == other.SccMask &&
+            SccForeign == other.SccForeign &&
             Active == other.Active;
 
         public override readonly bool Equals(object? obj) => obj is State other && Equals(other);
@@ -899,7 +906,9 @@ public static class Gen5WaveLaneLocalAnalysis
                 return "compute derivatives";
         }
 
-        if (opcode.StartsWith("VMovrel", StringComparison.Ordinal) || opcode.StartsWith("SMovrel", StringComparison.Ordinal))
+        // V_MOVRELS_B32 reads one of the lane's own registers, chosen by M0 like any other scalar.
+        if ((opcode.StartsWith("VMovrel", StringComparison.Ordinal) && opcode != "VMovrelsB32") ||
+            opcode.StartsWith("SMovrel", StringComparison.Ordinal))
         {
             return "relative register";
         }
@@ -1291,6 +1300,7 @@ public static class Gen5WaveLaneLocalAnalysis
 
         private readonly Dictionary<uint, uint[]> _maskReads = [];
         private readonly HashSet<uint> _meetings = [];
+        private readonly HashSet<uint> _laneConditions = [];
 
         // By the block that branches there, the blocks that one half may run without the other.
         private readonly Dictionary<int, bool[]> _regions = [];
@@ -1342,7 +1352,11 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
             }
 
-            return new Gen5CooperativeHalvesPlan(reads, branches) { MaskReads = _maskReads, Meetings = _meetings };
+            var asksScc = _blocks.Where((block, index) => _waveBranches[index] && _ops[block.End - 1].Opcode is "SCbranchScc0" or "SCbranchScc1").Any();
+            return new Gen5CooperativeHalvesPlan(reads, branches)
+            {
+                MaskReads = _maskReads, Meetings = _meetings, LaneConditions = asksScc ? _laneConditions : [],
+            };
         }
 
         private bool Cooperate(ref bool shared)
@@ -1440,6 +1454,7 @@ public static class Gen5WaveLaneLocalAnalysis
                 }
             }
 
+            _laneConditions.Clear();
             // Even unreachable blocks are emitted and must support the chosen wave lowering.
             var output = new State[count];
             for (var block = 0; block < count; block++)
@@ -1781,6 +1796,18 @@ public static class Gen5WaveLaneLocalAnalysis
             _ => default,
         };
 
+        // A 64-bit operation on lane masks alone: each half's word of the result, and so whether it is zero, is its own lanes'.
+        private static bool MakesLaneCondition(Op op, in State state)
+        {
+            if (!op.Wide || !IsMaskOperation(op.Opcode) || !WritesScc(op.Opcode)) return false;
+            foreach (var source in op.Sources)
+            {
+                if (!LaneMask(source, state)) return false;
+            }
+
+            return true;
+        }
+
         private static bool LaneMask(Operand operand, in State state)
         {
             if (operand.Kind is Kind.Zero or Kind.AllOnes)
@@ -1924,6 +1951,7 @@ public static class Gen5WaveLaneLocalAnalysis
                         WriteScalar(op.Destination, 2, true, ref state);
                         SetPair(ref state.Lanes, op.Destination.ScalarIndex, op.Wide);
                         state.SccMask = true;
+                        state.SccForeign = !MakesLaneCondition(op, before);
                         break;
                     }
 
@@ -1946,10 +1974,12 @@ public static class Gen5WaveLaneLocalAnalysis
                     if (WritesScc(op.Opcode))
                     {
                         state.SccMask = mask;
+                        state.SccForeign = mask && !MakesLaneCondition(op, before);
                     }
                     else if (!SccKeepers.Contains(op.Opcode))
                     {
                         state.SccMask = before.SccMask || mask;
+                        state.SccForeign = before.SccForeign || mask;
                     }
 
                     break;
@@ -1989,7 +2019,7 @@ public static class Gen5WaveLaneLocalAnalysis
                     {
                         // A select by a mask that holds every active lane or none takes the same side in all of them.
                         var uniform = (op.Select < 0 || Facts(op.Source(op.Select), before).Covers) &&
-                            op.Opcode is not ("VPermlane16B32" or "VPermlanex16B32" or "VMbcntLoU32B32" or "VMbcntHiU32B32") &&
+                            op.Opcode is not ("VMovrelsB32" or "VPermlane16B32" or "VPermlanex16B32" or "VMbcntLoU32B32" or "VMbcntHiU32B32") &&
                             UniformSources(op, before);
                         var register = op.Destination.Register;
                         state.SetUniform(register, uniform && (!op.PartialVector || before.Uniform(register)));
@@ -2109,8 +2139,15 @@ public static class Gen5WaveLaneLocalAnalysis
 
             if (state.SccMask && SccReaders.Contains(op.Opcode))
             {
-                return "SCC made from a lane mask";
+                if (!cooperative || completeWaves != 1 || state.SccForeign || op.Opcode is not ("SCbranchScc0" or "SCbranchScc1"))
+                {
+                    return "SCC made from a lane mask";
+                }
+
+                cooperation = Cooperation.Branch;
             }
+
+            if (MakesLaneCondition(op, state)) _laneConditions.Add(op.Pc);
 
             switch (op.Family)
             {

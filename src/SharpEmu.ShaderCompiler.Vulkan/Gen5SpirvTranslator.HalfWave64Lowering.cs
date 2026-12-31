@@ -97,6 +97,21 @@ public static partial class Gen5SpirvTranslator
         private bool ReadsLanesThroughBallot =>
             _waveLowering is HalfWave64Lowering && _subgroupInvocationIdInput != 0;
 
+        // SCC of a 64-bit logical operation. Where the halves of a wave decide a branch by it, each looks at the word of its own
+        // lanes only: the other word can be anything (BothHalvesOfOwnBallot).
+        private uint ScalarConditionOf(Gen5ShaderInstruction instruction, uint value)
+        {
+            if (_waveLowering is not HalfWave64Lowering halves || !halves.MakesLaneCondition(instruction.Pc)) return IsNotZero64(value);
+            var upper = IsNotZero(BitwiseAnd(Load(_uintType, _subgroupIdInput), UInt(1)));
+            return IsNotZero(SelectU(upper, Narrow(ShiftRightLogical64(value, ULong(32))), Narrow(value)));
+        }
+
+        private uint BranchedScalarCondition()
+        {
+            var condition = Load(_boolType, _scc);
+            return _waveLowering is HalfWave64Lowering halves ? halves.ConditionOfWave(condition) : condition;
+        }
+
         private uint IsSubgroupLaneReadable(uint targetLane)
         {
             _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
@@ -194,6 +209,10 @@ public static partial class Gen5SpirvTranslator
             private bool DecidesByWave =>
                 _cooperation is { } plan && _context._halfWaveBranchPc != NoBranchPc &&
                 plan.WaveBranches.Contains(_context._halfWaveBranchPc);
+
+            public bool MakesLaneCondition(uint pc) => _cooperation?.LaneConditions.Contains(pc) == true;
+
+            public uint ConditionOfWave(uint condition) => DecidesByWave ? AnyInWave(condition) : condition;
 
             private uint TakeExchangeBank()
             {

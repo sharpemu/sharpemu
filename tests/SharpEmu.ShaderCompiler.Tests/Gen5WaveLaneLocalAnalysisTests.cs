@@ -843,6 +843,35 @@ public sealed class Gen5WaveLaneLocalAnalysisTests
         Assert.Equal([skip], plan.WaveBranches);
     }
 
+    // S_ANDN2_B64 leaves the lanes a loop has not served, and S_CBRANCH_SCC1 asks whether the wave has any. The halves ask that
+    // together, each with its own word. A mask joined with bits that are not the lanes', another reader of that SCC, and a
+    // group that can end inside its wave keep them in one piece.
+    [Theory]
+    [InlineData("lanes", 1u, true)]
+    [InlineData("lanes", 0u, false)]
+    [InlineData("layout", 1u, false)]
+    [InlineData("select", 1u, false)]
+    public void ALoopOverTheLanesLeftIsDecidedForTheWave(string shape, uint completeWaves, bool together)
+    {
+        Lane();
+        Add(MoveScalar(0, 40, 0xFFFF));
+        Add(MoveScalar(0, 41, 0));
+        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Exec)));
+        var loop = Add(MoveVector(0, 6, 0));
+        CompareTo("VCmpLtU32", 24, Gen5Operand.Vector(2), Operand(40));
+        var left = Add(Sop2(0, "SAndn2B64", 20, Gen5Operand.Scalar(20), Gen5Operand.Scalar(shape == "layout" ? 40u : 24u)));
+        if (shape == "select") Add(Sop2(0, "SCselectB32", 42, Operand(1), Operand(2)));
+        var back = Add(Branch(0, "SCbranchScc1", 0));
+        Point(back, loop);
+        Add(EndProgram(0));
+
+        Assert.Equal(together, Gen5WaveLaneLocalAnalysis.Prove(Program([.. _instructions]), new HashSet<uint>(), 0, true, true,
+            out var plan, out _, completeWaves));
+        if (!together) return;
+        Assert.Equal([back], plan.WaveBranches);
+        Assert.Contains(left, plan.LaneConditions);
+    }
+
     [Fact]
     public void AWaterfallLoop_IsLaneLocal()
     {
