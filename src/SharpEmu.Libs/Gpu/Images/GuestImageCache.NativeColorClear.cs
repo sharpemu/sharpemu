@@ -366,34 +366,44 @@ public sealed unsafe partial class GuestImageCache
             ImageClearTrace.Write($"applied image=0x{description.Data.Address:X16} metadata=0x{address:X16} size=0x{size:X} layer={layer} layers={layers} code=0x{code:X2}");
     }
 
-    // The tile layout of one layer for a block-expanding detile, or null with the reason it cannot be proven right.
-    private static ColorTransferPlan? PlanBlockExpansion(CachedImage image, uint layer, out string reason)
+    // Whether the image is a mip chain that serves the one-level surface with its first level.
+    private static bool ServesFromAChain(in ImageDescription held, in ImageDescription surface) =>
+        held.Resources.Levels > 1 && held.FirstLevel == 0 && surface.Resources == SubresourceCount.Single &&
+        surface.BytesPerBlock == held.BytesPerBlock && SameExtent(surface.Extent, held.Extent);
+
+    // The tile layout of one layer for a block-expanding detile, or null with the reason it cannot be proven right. The blocks of a surface lie in
+    // its own layout. That of a chain differs: its smaller levels lie first, and an older chain can start where the surface starts.
+    private static ColorTransferPlan? PlanBlockExpansion(CachedImage image, in ImageDescription surface, uint layer, out string reason)
     {
-        ref readonly var info = ref image.Description;
+        var fromChain = ServesFromAChain(image.Description, surface);
+        ref readonly var info = ref fromChain ? ref surface : ref image.Description;
+        var slice = fromChain ? 0 : (int)layer;
         reason = "";
         if (image.DepthOwner.IsValid || info.Samples != 1 || image.Backing.Samples != 1 ||
             info.Resources.Levels != 1 || info.FirstLevel != 0 || info.Resources.Layers == 0 ||
-            info.Data.Size % info.Resources.Layers != 0 || layer >= info.Resources.Layers)
+            info.Data.Size % info.Resources.Layers != 0 || layer >= image.Description.Resources.Layers)
         {
             reason = "the image layout is not a single-level color surface";
             return null;
         }
 
-        var plan = PlanColorTransfer(image, ImageRole.ColorTarget, TransferDirection.Upload);
+        var plan = PlanColorTransfer(info, ImageRole.ColorTarget, TransferDirection.Upload, image.Backing.Samples, image.Backing.MipLevels);
         if (!plan.Valid || !plan.Tiled || plan.Regions.Count != info.Resources.Layers || plan.Tiles.Count != plan.Regions.Count)
         {
             reason = "the tile layout does not map one transfer to each layer";
             return null;
         }
 
-        var tile = plan.Tiles[(int)layer];
+        var tile = plan.Tiles[slice];
         if (!GpuTiler.CanExpandBlocks(tile))
         {
             reason = "the tile transfer does not start on a 256-byte block";
             return null;
         }
 
-        plan.Regions = [plan.Regions[(int)layer]];
+        var region = plan.Regions[slice];
+        region.ImageSubresource.BaseArrayLayer = layer;
+        plan.Regions = [region];
         plan.Tiles = [tile];
         return plan;
     }
@@ -409,7 +419,7 @@ public sealed unsafe partial class GuestImageCache
         string reason;
         using (var held = _lock.Hold())
         {
-            plan = PlanBlockExpansion(_slots[imageIdentifier], layer, out reason);
+            plan = PlanBlockExpansion(_slots[imageIdentifier], request.Description, layer, out reason);
         }
 
         if (plan == null)
@@ -427,10 +437,10 @@ public sealed unsafe partial class GuestImageCache
                 RefreshFromGuest(imageIdentifier, request);
             }
 
-            var info = image.Description;
+            var data = ServesFromAChain(image.Description, request.Description) ? request.Description.Data : image.Description.Data;
             WatchImage(imageIdentifier);
-            var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(info.Data.Address, info.Data.Size);
-            UploadColor(image, plan, source, sourceOffset, expandBlocks: true);
+            var (source, sourceOffset) = _bufferCache.ObtainBufferForImage(data.Address, data.Size);
+            UploadColor(image, plan, source, sourceOffset, data.Size, expandBlocks: true);
             TakeGpuOwnership(image, firstLayer: layer, layerCount: 1);
         }
 

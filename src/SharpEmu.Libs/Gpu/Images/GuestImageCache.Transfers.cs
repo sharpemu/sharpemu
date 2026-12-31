@@ -458,10 +458,9 @@ public sealed unsafe partial class GuestImageCache
         return _tiler.Pack(source, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rows), packed);
     }
 
-    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset,
+    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset, ulong readSize,
         bool expandBlocks = false, byte[]? backingBytes = null)
     {
-        var readSize = GuestReadSize(image.Description, plan);
         var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
         if (plan.Tiled)
         {
@@ -544,7 +543,7 @@ public sealed unsafe partial class GuestImageCache
             }
 
             if (plan.Tiled) TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
-            UploadColor(image, plan, source, sourceOffset, backingBytes: backingBytes);
+            UploadColor(image, plan, source, sourceOffset, GuestReadSize(info, plan), backingBytes: backingBytes);
             return;
         }
 
