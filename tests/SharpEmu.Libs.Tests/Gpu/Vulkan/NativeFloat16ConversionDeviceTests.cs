@@ -68,6 +68,38 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         harness.AssertNoValidationMessages();
     }
 
+    // The denormal mode of the module flushes what the selects written out flush: v_rcp, v_rsq, v_sqrt and v_exp of 2^19 patterns, half
+    // of them denormal or with a denormal result, while the halves of the same module keep their denormals.
+    [Fact]
+    public void TheFlushModeFlushesAsTheWrittenOutSelects()
+    {
+        if (!Ready() || !fixture.Vulkan!.ShaderDenormFlushFloat32) return;
+        const uint groups = 512, count = groups * Lanes, words = 8;
+        var value = Gen5Operand.Vector(6);
+        var program = Kernel(words,
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop2(0, "VAndB32", 7, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x807F_FFFF), value),
+            Vop2(0, "VAndB32", 8, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x80FF_FFFF), value),
+            Vop2(0, "VOrB32", 8, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x7E00_0000), Gen5Operand.Vector(8)),
+            Vop2(0, "VAndB32", 9, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x0000_1FFF), value),
+            Vop1(0, "VCvtF32U32", 9, Gen5Operand.Vector(9)),
+            Vop2(0, "VMulF32", 9, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0xBCA3_D70A), Gen5Operand.Vector(9)),
+            Vop1(0, "VRcpF32", 10, Gen5Operand.Vector(7)),
+            Vop1(0, "VRcpF32", 11, Gen5Operand.Vector(8)),
+            Vop1(0, "VRsqF32", 12, Gen5Operand.Vector(7)),
+            Vop1(0, "VSqrtF32", 13, Gen5Operand.Vector(7)),
+            Vop1(0, "VExpF32", 14, Gen5Operand.Vector(9)),
+            Vop1(0, "VExpF32", 15, value),
+            Vop1(0, "VRcpF32", 16, value),
+            Mix("VPkMulF16", 17, [Gen5Operand.Vector(7), Gen5Operand.Source(240)], new Gen5Vop3pControl(0, 1, 0, 0, false)));
+        using var pair = new KernelPair(fixture.Vulkan!, program, new byte[count * words * 4], preserveNan: true, flushMode: true);
+        pair.Dispatch(0, groups);
+        var (selects, mode) = pair.Read();
+        AssertSame(selects, mode, word => $"0x{(uint)word / words * 0x9E37_79B1u:X8} result {word % words}", word => word % words != 7);
+        Assert.Contains(Enumerable.Range(0, (int)count), row => (BinaryPrimitives.ReadUInt32LittleEndian(mode.AsSpan((int)(row * words + 7) * 4)) & 0x7C00) == 0 &&
+            (BinaryPrimitives.ReadUInt32LittleEndian(mode.AsSpan((int)(row * words + 7) * 4)) & 0x3FF) != 0);
+    }
+
     // 2^28 patterns per part, in 64 dispatches of 4,096 groups. A result word is the narrowed half (low) and V_CVT_F16_F32 (high).
     [Theory]
     [MemberData(nameof(Parts))]
@@ -752,12 +784,14 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         // The module of the native kernel.
         public byte[] NativeSpirv { get; private set; } = [];
 
-        public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan)
+        // With flushMode both kernels are native and the second flushes 32-bit denormals by its mode.
+        public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan, bool flushMode = false)
         {
             _harness = new ImageTestHarness(vulkan);
             _size = (uint)buffer.Length;
-            _kernels = [.. new[] { false, true }.Select(native =>
+            _kernels = [.. new[] { false, true }.Select(second =>
             {
+                var native = second || flushMode;
                 var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
                 var request = new ShaderCompileRequest(plan, resources, layout)
                 {
@@ -765,6 +799,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
                     NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
                     KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals, OrdersFloat16Zeros = native && vulkan.OrdersFloat16Zeros,
+                    FlushFloat32Denormals = second && flushMode,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));

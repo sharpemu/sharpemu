@@ -441,6 +441,10 @@ public sealed class ShaderCompileRequest
     public bool OrdersFloat16Zeros { get; init; }
     public bool PreserveFloat32Denormals { get; init; }
 
+    // The guest flushes 32-bit denormals (the default FP_DENORM) and the device has a mode that does (DenormFlushToZero), so no
+    // operand needs a flush of its own.
+    public bool FlushFloat32Denormals { get; init; }
+
     // The device rounds an f16 multiply-add once (VK_KHR_shader_fma shaderFmaFloat16), so with NativeFloat16Conversions the
     // f16 multiply-adds are one OpFmaKHR instead of the round-to-odd sequence in f32.
     public bool SupportsFmaFloat16 { get; init; }

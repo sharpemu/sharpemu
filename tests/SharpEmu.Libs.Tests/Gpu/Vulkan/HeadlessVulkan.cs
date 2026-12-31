@@ -97,6 +97,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     public bool KeepsFloat16Denormals { get; private init; }
     public bool OrdersFloat16Zeros { get; private init; }
     public bool ShaderDenormPreserveFloat32 { get; private init; }
+    public bool ShaderDenormFlushFloat32 { get; private init; }
 
     // As on the presenter's device: VK_KHR_shader_fma shaderFmaFloat16 with NativeFloat16Conversions
     // (ShaderCompileRequest.SupportsFmaFloat16).
@@ -837,6 +838,8 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             MaximalReconvergence = maximalReconvergence,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,
             ShaderDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32,
+            ShaderDenormFlushFloat32 = floatControls.ShaderDenormFlushToZeroFloat32 &&
+                floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone,
             SamplerFilterMinmax = samplerFilterMinmax,
             DepthColorCopy = depthColorCopy,
             EndOfPipeClockExtension = endOfPipeClock,

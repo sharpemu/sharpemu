@@ -647,6 +647,11 @@ public static partial class Gen5SpirvTranslator
                     _module.AddCapability(SpirvCapability.DenormPreserve);
                     _module.AddExecutionMode(main, SpirvExecutionMode.DenormPreserve, 32);
                 }
+                else if (_request.FlushFloat32Denormals)
+                {
+                    _module.AddCapability(SpirvCapability.DenormFlushToZero);
+                    _module.AddExecutionMode(main, SpirvExecutionMode.DenormFlushToZero, 32);
+                }
                 if (_halfType != 0)
                 {
                     _module.AddExecutionMode(main, SpirvExecutionMode.RoundingModeRte, 16);

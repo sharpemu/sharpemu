@@ -141,6 +141,7 @@ internal interface IShaderPipelineHost
     bool KeepsFloat16Denormals => false;
     bool OrdersFloat16Zeros => false;
     bool ShaderDenormPreserveFloat32Supported => false;
+    bool ShaderDenormFlushFloat32Supported => false;
     // The device was created with VK_KHR_shader_fma shaderFmaFloat16 (ShaderCompileRequest.SupportsFmaFloat16).
     bool SupportsFmaFloat16 => false;
 

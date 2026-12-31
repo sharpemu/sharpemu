@@ -189,6 +189,23 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
     }
 
+    // v_rcp_f32 flushes its operand by a select, or leaves that to the module's denormal mode.
+    [Theory]
+    [InlineData(false, 2)]
+    [InlineData(true, 1)]
+    public void TheDenormalModeReplacesTheFlushSelects(bool flushMode, int selects)
+    {
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(Decode([0x7E00_0000u | (0x2A << 9) | 257u, SEndpgm]), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            ShaderSignedZeroInfNanPreserveFloat32Supported = true, FlushFloat32Denormals = flushMode,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        // One select is the EXEC guard of the write.
+        Assert.Equal(selects, ReadOpcodes(shader.Spirv).Count(opcode => opcode == (ushort)SpirvOp.Select));
+        Assert.Equal(flushMode, ReadCapabilities(shader.Spirv).Contains((ushort)SpirvCapability.DenormFlushToZero));
+    }
+
     // Where the driver's f16 NMin orders -0 below +0, v_min_f16 is that instruction alone. IEEE mode, whose minimum quiets a
     // signaling NaN, and other drivers keep the written-out order.
     [Theory]
