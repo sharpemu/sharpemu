@@ -46,6 +46,46 @@ public sealed class GuestBufferSparseSpanTests : IClassFixture<HeadlessVulkanFix
         harness.Shutdown();
     }
 
+    [Fact]
+    public void ArenasShareTheZeroedBlockBehindTheirUnboundRanges()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var device = _vulkan!.DeviceInfo;
+        SparseGuestArena Create(ulong begin) => harness.Worker.Run(() => SparseGuestArena.TryCreate(device, harness.Scheduler, begin, begin + 0x400000))!;
+        void ReadsZeros(SparseGuestArena arena, ulong offset)
+        {
+            using var buffer = new GpuBuffer(arena, arena.Base, arena.Size);
+            Assert.Equal(new byte[4096], harness.ReadBack(buffer, offset, 4096));
+        }
+
+        // What the first readback leaves allocated does not count.
+        var warm = Create(0x200000);
+        ReadsZeros(warm, 0);
+        warm.Release();
+        harness.Worker.Run(harness.Scheduler.Finish);
+        var before = device.LiveAllocations;
+        var first = Create(0x200000);
+        var second = Create(0x800000);
+        Assert.Equal(before + 1, device.LiveAllocations);
+        harness.Worker.Run(() =>
+        {
+            first.Cover(first.Base, first.Base + 0x1000);
+            using var buffer = new GpuBuffer(first, first.Base, first.Size);
+            buffer.Fill(0, 0x1000, 0x55555555);
+        });
+        ReadsZeros(first, first.Size - 4096);
+        ReadsZeros(second, 0);
+        harness.Worker.Run(harness.Scheduler.Finish);
+        first.Release();
+        ReadsZeros(second, second.Size - 4096);
+        harness.Worker.Run(harness.Scheduler.Finish);
+        second.Release();
+        Assert.Equal(before, device.LiveAllocations);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     private static byte[] Pattern(ulong size, int seed) =>
         Enumerable.Range(0, (int)size).Select(index => (byte)(index * 7 + (index >> 12) + seed)).ToArray();
 

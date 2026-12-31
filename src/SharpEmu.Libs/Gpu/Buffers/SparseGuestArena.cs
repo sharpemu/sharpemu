@@ -34,7 +34,9 @@ internal sealed unsafe class SparseGuestArena
     private readonly ulong _granule;
     private readonly bool[] _resident;
     private readonly List<DeviceMemory> _memories = [];
-    private DeviceMemory _zero;
+    // The zeroed block behind the blocks without memory: one for all arenas, which only read it. The last arena frees it.
+    private static readonly Dictionary<(nint Device, uint MemoryType), (DeviceMemory Memory, int Arenas)> _zeroBlocks = [];
+    private bool _holdsZeroBlock;
     private readonly List<Bind> _binds = [];
     private bool _incompleteSubmission;
     private int _references = 1;
@@ -82,9 +84,15 @@ internal sealed unsafe class SparseGuestArena
     // Whether this device can host an arena at all (a sparse queue was enabled with the device).
     internal static bool IsSupported(GpuDeviceInfo device) => device.SparseQueue.Handle != 0;
 
-    // Null when the device cannot make a sparse buffer that large; the caller then keeps standalone buffers.
+    // Null when the device cannot make a sparse buffer that large; the caller then keeps standalone buffers. The render thread alone makes arenas,
+    // so the clear of the zero block is on the queue before a second arena can use it.
     internal static SparseGuestArena? TryCreate(GpuDeviceInfo device, SubmissionScheduler scheduler, ulong mappingBegin, ulong mappingEnd)
     {
+        if (SubmissionScheduler.ReadOnlyThread)
+        {
+            throw SubmissionScheduler.ReadOnlyViolation("sparse arena");
+        }
+
         if (!IsSupported(device) || mappingEnd <= mappingBegin) return null;
         var vk = device.Vk;
         var begin = mappingBegin & ~(GuestBufferCache.CachingPageSize - 1);
@@ -224,20 +232,45 @@ internal sealed unsafe class SparseGuestArena
         return memory;
     }
 
-    // Binds every block to one zeroed block before the arena is first used.
+    // Binds every block to the zeroed block before the arena is first used.
     private void BindZeroBlock()
     {
-        _zero = Allocate(_granule);
+        (DeviceMemory Memory, int Arenas) zero;
+        lock (_zeroBlocks)
+        {
+            if (!_zeroBlocks.TryGetValue((_device.Device.Handle, _memoryType), out zero)) zero.Memory = Allocate(_granule);
+            _zeroBlocks[(_device.Device.Handle, _memoryType)] = zero with { Arenas = zero.Arenas + 1 };
+            _holdsZeroBlock = true;
+        }
+
         var binds = new SparseMemoryBind[_resident.Length];
         for (var i = 0; i < binds.Length; i++)
         {
-            binds[i] = new SparseMemoryBind { ResourceOffset = (ulong)i * _granule, Size = _granule, Memory = _zero };
+            binds[i] = new SparseMemoryBind { ResourceOffset = (ulong)i * _granule, Size = _granule, Memory = zero.Memory };
         }
 
         var submitted = false;
-        // Every block aliases the zero block, so clearing the first clears it.
-        Submit(binds, binds.AsSpan(0, 1), ref submitted);
+        // Every block aliases the zero block, so clearing the first one of the first arena clears it.
+        Submit(binds, binds.AsSpan(0, zero.Arenas == 0 ? 1 : 0), ref submitted);
         // The queue orders the clear before every use (Submit).
+    }
+
+    private void ReleaseZeroBlock()
+    {
+        if (!_holdsZeroBlock) return;
+        _holdsZeroBlock = false;
+        lock (_zeroBlocks)
+        {
+            var zero = _zeroBlocks[(_device.Device.Handle, _memoryType)];
+            if (zero.Arenas > 1)
+            {
+                _zeroBlocks[(_device.Device.Handle, _memoryType)] = zero with { Arenas = zero.Arenas - 1 };
+                return;
+            }
+
+            _zeroBlocks.Remove((_device.Device.Handle, _memoryType));
+            _device.FreeMemory(zero.Memory);
+        }
     }
 
     // The same bracket as SparseAddressTable.Submit: sparse bindings have no implicit ordering with command buffers, so
@@ -354,8 +387,7 @@ internal sealed unsafe class SparseGuestArena
         _handle = default;
         foreach (var memory in _memories) _device.FreeMemory(memory);
         _memories.Clear();
-        if (_zero.Handle != 0) _device.FreeMemory(_zero);
-        _zero = default;
+        ReleaseZeroBlock();
         Interlocked.Add(ref _boundBytes, -(long)BoundSize);
         BoundSize = 0;
     }
