@@ -2148,6 +2148,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     bool IGuestBufferStore.AwaitsGuestWrites(ulong address, ulong size) =>
         HasGpuDirtyPages(address, size) || HasGuestPublication?.Invoke(address, size) == true;
 
+    bool IGuestBufferStore.MayTakeShaderStores(ulong address, ulong size) =>
+        !_faults.HasPublishedWrites(_scheduler.CurrentTick) || MayHoldShaderStores(address, size);
+
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 
     public bool HasGpuDirtyBytes(ulong guestAddress, ulong size)

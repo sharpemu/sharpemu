@@ -3865,7 +3865,8 @@ public static partial class KernelMemoryCompatExports
         return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
             ? direct
             : RunMappingTransaction(() => UnmapMemoryCore(ctx), takesSettledPages: (memory, scheduler) =>
-                scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(address, length));
+                memory.HasSettledContents(address, length) ||
+                (scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(address, length)));
     }
 
     private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
