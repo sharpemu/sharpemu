@@ -44,6 +44,8 @@ internal static class GnmCommandPackets
     private const uint ColorBase = 0x318;
     private const uint ColorStride = 15;
     private const uint ColorCmask = 7;
+    private const uint ColorCmaskSlice = 8;
+    private const uint CmaskSliceTileBytes = 128;
     private const uint ExtentHintHeader = 0xC0001000;
     private const uint NopOverrunWindow = 0x400;
     private const uint DepthSetupValues = 8;
@@ -734,6 +736,7 @@ internal static class GnmCommandPackets
             GuestLayoutKey = target.SamplesLog2 == 0 && target.FragmentsLog2 == 0 &&
                 target.SliceStart == 0 && target.SliceMax == 0 && target.MipLevel == 0
                 ? GcnImageDescriptor.ColorLayoutKey(pitch, tileIndex, linear) : 0,
+            CmaskSliceBytes = raw.TryGetValue(start + ColorCmaskSlice, out var cmaskSlice) ? ((cmaskSlice & 0x3FFF) + 1) * CmaskSliceTileBytes : 0,
         };
         interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
         if (!linear && hostTile == GuestTileMode.Linear)
