@@ -203,4 +203,42 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         Assert.Equal(bound ? 1 : Page / TrackerLayout.PageBytes, (ulong)harness.Cache.TrackedPages);
         harness.Shutdown();
     }
+
+    // A copy of the command stream reads what a program has stored through an address. told: a scan has told of the store, and the page is the CPU's all the
+    // same, because that has written the word beside.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACopyReadsWhatAProgramStoredThroughAnAddress(bool told)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var (source, target) = (harness.MapBacked(0x10000, ReadWrite), harness.MapBacked(0x10000, ReadWrite));
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(source, 2 * Page, isWritten: false, allowStream: false);
+            // Programs store there.
+            harness.Cache.NoteDeviceAddressWrites(source + Page, TrackerLayout.PageBytes);
+            harness.StoreUnnoticed(buffer, offset + 8, 7);
+        });
+        if (told)
+        {
+            Assert.True(harness.Store.MarkCpuStore(source + 12, 4));
+            harness.Write(source + 12, [5, 0, 0, 0]);
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.ProcessPendingFaultBuffer();
+                harness.Scheduler.Finish();
+                harness.Scheduler.RunCompletedOperations();
+                harness.Cache.NoteDeviceAddressWrites(source, TrackerLayout.PageBytes);
+            });
+            Assert.False(harness.Cache.HasUnreportedStores);
+            Assert.True(harness.Cache.HasCpuDirtyPages(source, 4));
+        }
+
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(target, source + 8, 8, false, false));
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(target, 8));
+        Assert.Equal([7, 0, 0, 0, (byte)(told ? 5 : 0), 0, 0, 0], harness.Read(target, 8));
+        harness.Shutdown();
+    }
 }

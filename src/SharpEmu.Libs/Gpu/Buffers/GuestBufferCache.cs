@@ -2165,8 +2165,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);
         var srcRegion = srcMemory ? images.QueryRegion(srcVaddr, size) : default;
         var dstRegion = dstMemory ? images.QueryRegion(dstVaddr, size) : default;
+        // Only the buffer has what a program stored to the source through an address, until a scan tells of it and as long as the CPU owns the page.
         if (!onGpu && srcMemory && dstMemory && !HasGpuDirtyBytes(srcVaddr, size) && !HasGpuDirtyBytes(dstVaddr, size) &&
-            !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
+            !MayHaveUnpublishedDeviceWrite(srcVaddr, size) && !MayHoldShaderStores(srcVaddr, size) && !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
         {
             if (dstRegion.ImageBytes)
             {
