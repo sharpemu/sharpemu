@@ -612,8 +612,12 @@ public static class SaveDataExports
             !ctx.TryReadUInt64(address + 8, out var sourcePtr) ||
             !ctx.TryReadUInt64(address + 16, out var destPtr) ||
             !ctx.TryReadUInt64(address + 24, out var blocks) ||
-            blocks is < SaveDataBlocksMin or > SaveDataBlocksMax ||
             !TryReadConvertName(ctx, sourcePtr, out var source))
+            return SetReturn(ctx, OrbisSaveDataErrorParameter);
+
+        // Zero blocks keep the size of the source, with or without a new name.
+        var keepSize = blocks == 0;
+        if (!keepSize && blocks is < SaveDataBlocksMin or > SaveDataBlocksMax)
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
 
         var dest = source;
@@ -643,7 +647,7 @@ public static class SaveDataExports
                     result = unchecked((int)0x809F000F);
                 else
                 {
-                    if (blocks == metadata.Blocks) return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
+                    if (keepSize || blocks == metadata.Blocks) return SetReturn(ctx, OrbisSaveDataErrorNoNeedConvert);
                     if (blocks < metadata.Blocks) return SetReturn(ctx, unchecked((int)0x809F0020));
                     if (destPtr != 0) Directory.Move(sourcePath, destPath);
                     try
