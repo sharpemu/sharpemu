@@ -2544,7 +2544,9 @@ public static partial class ResourceMaterializer
                     (!storage && baseImage.DepthCompare && !GuestImageFormat.HasDepthEquivalent(format) &&
                      (baseImage.ColorCompareView < 0 || dimension is not (ImageDimension.Dim2D or ImageDimension.Dim2DArray or ImageDimension.Cube)))
                     ? RuntimeDepthCompare.SamplerFunction : -1,
-                RawFormat = baseImage.RawLoad ? format : 0,
+                RawFormat = baseImage.RawLoad || (baseImage.NarrowedLoad && GuestImageFormat.HoldsHalves(format) &&
+                    index < info.Images.Count && image.IndirectRoot == DescriptorConstants.NoIndex &&
+                    plan.DescriptorSources[(int)baseImage.Source] is { IndirectImage: null, Heap: null, CallRecord: null }) ? format : 0,
             };
         }
 

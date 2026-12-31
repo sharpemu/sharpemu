@@ -93,6 +93,9 @@ public sealed class ImageResource
     // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
     // emitter can turn the converted texel back into the raw component bits.
     public bool RawLoad { get; set; }
+    // A V_CVT_PKRTZ_F16_F32 converts a texel as an unfiltered load gave it: RawFormat then names a 16-bit float format, whose
+    // texels are halves already, and is 0 for any other.
+    public bool NarrowedLoad { get; set; }
     public uint RawFormat { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.

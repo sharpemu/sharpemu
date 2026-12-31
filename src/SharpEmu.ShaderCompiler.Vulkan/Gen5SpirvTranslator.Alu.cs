@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.ShaderCompiler.Vulkan;
 
@@ -1713,8 +1714,8 @@ public static partial class Gen5SpirvTranslator
                 }
                 case "VCvtPkrtzF16F32":
                 {
-                    var first = TruncateFloat32ForPack(GetFloatSource(instruction, 0));
-                    var second = TruncateFloat32ForPack(GetFloatSource(instruction, 1));
+                    var first = NarrowedTexelIsHalf(instruction.Pc, 0) ? GetFloatSource(instruction, 0) : TruncateFloat32ForPack(GetFloatSource(instruction, 0));
+                    var second = NarrowedTexelIsHalf(instruction.Pc, 1) ? GetFloatSource(instruction, 1) : TruncateFloat32ForPack(GetFloatSource(instruction, 1));
                     var vector = _module.AddInstruction(
                         SpirvOp.CompositeConstruct,
                         _vec2Type,
@@ -6681,6 +6682,18 @@ public static partial class Gen5SpirvTranslator
             }
 
             return value;
+        }
+
+        private IReadOnlyDictionary<(uint Pc, int Source), uint>? _narrowedTexels;
+
+        // The operand is a texel as an unfiltered load read it from an image of halves, so it needs no rounding.
+        private bool NarrowedTexelIsHalf(uint pc, int source)
+        {
+            _narrowedTexels ??= Ir.Gen5VectorObservationAnalysis.TexelsNarrowedToHalves(AnalysisProgram);
+            return _narrowedTexels.TryGetValue((pc, source), out var load) &&
+                _request.Memory.Find(load) is { Kind: MemoryResourceKind.Image } access &&
+                access.Resource < (uint)_request.Resources.Info.Images.Count &&
+                _request.Resources.Info.Images[(int)access.Resource] is { RawLoad: false, RawFormat: not 0, IndirectRoot: DescriptorConstants.NoIndex };
         }
 
         // Truncate to an exactly representable half before packing. Half subnormals have a fixed 2^-24

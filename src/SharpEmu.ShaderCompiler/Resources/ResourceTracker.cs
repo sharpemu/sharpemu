@@ -1019,6 +1019,7 @@ public sealed partial class ResourceTracker
         image.Written |= write;
         image.Atomic |= atomic;
         image.RawLoad |= memory.ImageRawLoad;
+        image.NarrowedLoad |= memory.ImageNarrowedLoad;
         image.Gather |= memory.Opcode.StartsWith("ImageGather", StringComparison.Ordinal);
         image.ReadsLayers |= !memory.Opcode.StartsWith("ImageSample", StringComparison.Ordinal) || memory.Opcode.Contains('O');
         image.Atomic64 |= atomic && IsWideImageAtomic(memory);

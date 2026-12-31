@@ -244,6 +244,60 @@ public static class Gen5VectorObservationAnalysis
         return result;
     }
 
+    // The image loads whose texel component a V_CVT_PKRTZ_F16_F32 operand still holds, by the conversion and operand: on the
+    // straight path from the load nothing wrote the register or EXEC, so every lane that converts it loaded it. A load does not
+    // filter; samples and gathers are left out.
+    public static IReadOnlyDictionary<(uint Pc, int Source), uint> TexelsNarrowedToHalves(Gen5ShaderProgram program)
+    {
+        var result = new Dictionary<(uint Pc, int Source), uint>();
+        var instructions = program.Instructions;
+        if (!instructions.Any(static instruction => instruction.Opcode == "VCvtPkrtzF16F32") ||
+            !instructions.Any(static instruction => instruction.Opcode is "ImageLoad" or "ImageLoadMip") ||
+            BuildSuccessors(instructions) is not { } successors)
+        {
+            return result;
+        }
+
+        var joins = new bool[instructions.Count];
+        for (var index = 0; index < successors.Length; index++)
+        {
+            foreach (var successor in successors[index]) joins[successor] |= successor != index + 1;
+        }
+
+        var texels = new Dictionary<uint, uint>();
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            var instruction = instructions[index];
+            if (joins[index]) texels.Clear();
+            if (Gen5IrBranchResolver.Instance.IsBranch(instruction) || !TryDescribe(instruction, null, out var effect, quads: true) ||
+                WritesExec(instruction))
+            {
+                texels.Clear();
+                continue;
+            }
+
+            if (instruction.Opcode == "VCvtPkrtzF16F32" && instruction.Control is null or Gen5Vop3Control)
+            {
+                for (var source = 0; source < 2; source++)
+                {
+                    if (instruction.Sources[source] is { Kind: Gen5OperandKind.VectorRegister, Value: var register } &&
+                        texels.TryGetValue(register, out var load))
+                    {
+                        result[(instruction.Pc, source)] = load;
+                    }
+                }
+            }
+
+            foreach (var register in texels.Keys.Where(effect.Writes.Contains).ToArray()) texels.Remove(register);
+            if (instruction is { Opcode: "ImageLoad" or "ImageLoadMip", Control: Gen5ImageControl { D16: false } })
+            {
+                foreach (var register in effect.Writes) texels[(uint)register] = instruction.Pc;
+            }
+        }
+
+        return result;
+    }
+
     public static bool PreservesUnreadVector(Gen5ShaderInstruction instruction, uint register) =>
         !Gen5IrBranchResolver.Instance.IsBranch(instruction) && !WritesExec(instruction) &&
         TryDescribe(instruction, null, out var effect, quads: true) && !effect.Reads.Contains(register) &&
