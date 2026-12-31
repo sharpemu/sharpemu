@@ -6016,13 +6016,16 @@ public static partial class Gen5SpirvTranslator
 
         private void EmitBoundFormatStore(int binding, uint address, uint word3, uint components, bool packedHalves, Func<uint, uint, uint> source)
         {
+            var field = BitwiseAnd(ShiftRightLogical(word3, UInt(12)), UInt(0x7F));
             var whole = _module.ConstantBool(false);
-            var stored = EncodeRuntimeStore(word3, components, packedHalves, false, source,
-                (shape, matches) =>
-                {
-                    if (shape.Components[0].BitCount == 32) whole = LogicalOr(whole, matches);
-                    return LogicalAnd(IsDescriptorBound(word3), IsBufferElementInRange(binding, address, UInt(shape.ElementBytes - 1)));
-                });
+            foreach (var format in RuntimeFormatStoreShapes(components, packedHalves, false)
+                .Where(entry => entry.Shape.Components[0].BitCount == 32).SelectMany(entry => entry.Fields))
+            {
+                whole = LogicalOr(whole, _module.AddInstruction(SpirvOp.IEqual, _boolType, field, UInt(format)));
+            }
+
+            var stored = EncodeRuntimeStore(word3, components, packedHalves, false, source, shape =>
+                LogicalAnd(IsDescriptorBound(word3), IsBufferElementInRange(binding, address, UInt(shape.ElementBytes - 1))));
             // Like a specialized store, whole-word formats use the enclosing dword.
             var offset = SelectU(whole, BitwiseAnd(address, UInt(~3u)), address);
             var first = ShiftRightLogical(address, UInt(2));
@@ -6056,77 +6059,101 @@ public static partial class Gen5SpirvTranslator
         {
             var stored = EncodeRuntimeStore(descriptorWord3, control.DwordCount, false, control.SplitDescriptorFormat,
                 (component, _) => LoadV(control.VectorData + component),
-                (shape, _) => IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
+                shape => IsDeviceBufferByteRangeInRange(size, byteAddress, shape.ElementBytes));
             var first = And64(IAdd64(baseAddress, Widen(BitwiseAnd(byteAddress, UInt(~3u)))), ULong(DeviceAddressMask & ~3ul));
             StoreElementBits(byteAddress, stored, (i, value, mask) =>
                 StoreDeviceMaskedWord(i == 0 ? first : IAdd64(first, ULong(i * sizeof(uint))), value, mask, _module.ConstantBool(true)));
         }
 
-        // The format field selects at most one conversion. A missing format or a refused element keeps every mask zero.
+        // The format field selects at most one conversion, and only that one runs: computing all of them cost a culling program
+        // that stores one flag byte per instance a twelfth of its time. A missing format or a refused element keeps every mask zero.
         private (uint Value, uint Mask)[] EncodeRuntimeStore(uint descriptorWord3, uint components, bool packedHalves,
-            bool splitDescriptorFormat, Func<uint, uint, uint> source, Func<DeviceFormatStoreShape, uint, uint> allowed)
+            bool splitDescriptorFormat, Func<uint, uint, uint> source, Func<DeviceFormatStoreShape, uint> allowed)
         {
             var formatField = BitwiseAnd(ShiftRightLogical(descriptorWord3, UInt(12)), UInt(0x7F));
             var shapes = RuntimeFormatStoreShapes(components, packedHalves, splitDescriptorFormat);
             var dwords = (shapes.Max(entry => entry.Shape.ElementBytes) + 3) / 4;
 
-            var stored = new (uint Value, uint Mask)[dwords];
-            for (var index = 0; index < stored.Length; index++)
+            var none = _module.AllocateId();
+            var merge = _module.AllocateId();
+            var labels = shapes.Select(_ => _module.AllocateId()).ToArray();
+            var operands = new List<uint> { formatField, none };
+            for (var index = 0; index < shapes.Count; index++)
             {
-                stored[index] = (UInt(0), UInt(0));
+                foreach (var field in shapes[index].Fields)
+                {
+                    operands.Add(field);
+                    operands.Add(labels[index]);
+                }
             }
 
-            foreach (var (shape, fields) in shapes)
+            _module.AddStatement(SpirvOp.SelectionMerge, merge, 0);
+            _module.AddStatement(SpirvOp.Switch, operands.ToArray());
+            var incoming = new List<uint>[dwords * 2];
+            for (var index = 0; index < incoming.Length; index++)
             {
-                uint matches = 0;
-                foreach (var field in fields)
+                incoming[index] = [UInt(0), none];
+            }
+
+            for (var index = 0; index < shapes.Count; index++)
+            {
+                _module.AddLabel(labels[index]);
+                var element = EncodeStoredShape(shapes[index].Shape, source);
+                var selected = allowed(shapes[index].Shape);
+                for (var dword = 0; dword < dwords; dword++)
                 {
-                    var match = _module.AddInstruction(SpirvOp.IEqual, _boolType, formatField, UInt(field));
-                    matches = matches == 0 ? match : _module.AddInstruction(SpirvOp.LogicalOr, _boolType, matches, match);
+                    var (value, mask) = dword < element.Length ? element[dword] : (0u, 0u);
+                    incoming[dword * 2].Add(mask == 0 ? UInt(0) : BitwiseAnd(value, UInt(mask)));
+                    incoming[dword * 2].Add(_module.CurrentBlock);
+                    incoming[dword * 2 + 1].Add(mask == 0 ? UInt(0) : _module.AddInstruction(SpirvOp.Select, _uintType, selected, UInt(mask), UInt(0)));
+                    incoming[dword * 2 + 1].Add(_module.CurrentBlock);
                 }
 
-                var selected = LogicalAnd(matches, allowed(shape, matches));
-                var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
-                for (var index = 0; index < element.Length; index++)
-                {
-                    element[index] = (UInt(0), 0);
-                }
+                _module.AddStatement(SpirvOp.Branch, merge);
+            }
 
-                for (var component = 0; component < shape.Components.Length; component++)
-                {
-                    var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
-                    var register = source((uint)component, numberFormat);
-                    var dword = (int)(byteOffset / 4);
-                    if (bitCount == 32)
-                    {
-                        // Dword components keep their register bits.
-                        element[dword] = (register, uint.MaxValue);
-                        continue;
-                    }
-
-                    var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
-                    var bit = ((byteOffset & 3) * 8) + bitOffset;
-                    var (value, mask) = element[dword];
-                    element[dword] = (
-                        BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
-                        mask | (((1u << (int)bitCount) - 1) << (int)bit));
-                }
-
-                for (var index = 0; index < element.Length; index++)
-                {
-                    var (value, mask) = element[index];
-                    if (mask == 0)
-                    {
-                        continue;
-                    }
-
-                    stored[index] = (
-                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, BitwiseAnd(value, UInt(mask)), stored[index].Value),
-                        _module.AddInstruction(SpirvOp.Select, _uintType, selected, UInt(mask), stored[index].Mask));
-                }
+            _module.AddLabel(none);
+            _module.AddStatement(SpirvOp.Branch, merge);
+            _module.AddLabel(merge);
+            var stored = new (uint Value, uint Mask)[dwords];
+            for (var dword = 0; dword < dwords; dword++)
+            {
+                stored[dword] = (_module.AddInstruction(SpirvOp.Phi, _uintType, incoming[dword * 2].ToArray()),
+                    _module.AddInstruction(SpirvOp.Phi, _uintType, incoming[dword * 2 + 1].ToArray()));
             }
 
             return stored;
+        }
+
+        private (uint Value, uint Mask)[] EncodeStoredShape(DeviceFormatStoreShape shape, Func<uint, uint, uint> source)
+        {
+            var element = new (uint Value, uint Mask)[(shape.ElementBytes + 3) / 4];
+            for (var index = 0; index < element.Length; index++)
+            {
+                element[index] = (UInt(0), 0);
+            }
+
+            for (var component = 0; component < shape.Components.Length; component++)
+            {
+                var (byteOffset, bitOffset, bitCount, numberFormat, miniFloat) = shape.Components[component];
+                var register = source((uint)component, numberFormat);
+                var dword = (int)(byteOffset / 4);
+                if (bitCount == 32)
+                {
+                    // Dword components keep their register bits.
+                    element[dword] = (register, uint.MaxValue);
+                    continue;
+                }
+
+                var encoded = EncodeGfx10BufferComponent(register, bitCount, numberFormat, miniFloat);
+                var bit = ((byteOffset & 3) * 8) + bitOffset;
+                var (value, mask) = element[dword];
+                element[dword] = (
+                    BitwiseOr(value, bit == 0 ? encoded : ShiftLeftLogical(encoded, UInt(bit))),
+                    mask | (((1u << (int)bitCount) - 1) << (int)bit));
+            }
+
+            return element;
         }
 
         // What a device store's branch for one format depends on: the bytes its element spans, and for each stored component
