@@ -298,6 +298,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // The bytes of the images its items write, and of those they sample.
         public readonly List<GuestSpan> ImageWrites = [];
         public readonly List<GuestSpan> ImageSamples = [];
+        // Its buffer writes over pages that hold images.
+        public readonly List<GuestSpan> WritesOverImages = [];
         public SliceImageValidationProof ImageProof;
         private const int BufferSlotBits = 8;
         private readonly byte[] _bufferSlots = new byte[1 << BufferSlotBits];
@@ -416,6 +418,21 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var image in ImageSamples)
             {
                 if (RangesOverlap(write, image)) return true;
+            }
+
+            return false;
+        }
+
+        public void NoteWriteOverImages(GuestSpan write)
+        {
+            if (!WritesOverImages.Contains(write)) WritesOverImages.Add(write);
+        }
+
+        public bool WritesBytesOf(in ImageDescription image)
+        {
+            foreach (var write in WritesOverImages)
+            {
+                if (RangesOverlap(write, image.Data) || RangesOverlap(write, image.Stencil)) return true;
             }
 
             return false;
@@ -592,6 +609,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Images.Clear();
             ImageWrites.Clear();
             ImageSamples.Clear();
+            WritesOverImages.Clear();
             ImageProof = default;
             Array.Clear(_bufferSlots);
             _bufferSet?.Clear();
@@ -2886,7 +2904,7 @@ internal static unsafe partial class VulkanVideoPresenter
             StopBeforePendingMetadataWrite(target.Request, image, target.ImageIdentifier);
             target.View = view;
             target.Image = image;
-            Requests.AddImage(new ImageSliceUse(target.ImageIdentifier, image, target.Request));
+            NoteImageUse(target.ImageIdentifier, image, target.Request);
             var range = target.Request.View;
             TransitionImage(image, AccessFlags.ColorAttachmentReadBit | AccessFlags.ColorAttachmentWriteBit,
                 new SubresourceRange(range.BaseLevel, range.LevelCount, range.BaseLayer, range.LayerCount), BeginBatchedGuestStateCommands());
@@ -2957,7 +2975,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The first draw only tested stencil: the join has to hear of the write, too, which makes the plane the newest one.
                 if (resolution.Request.Description.HasStencil && use.WritesStencil && !ClaimsStencilPlane(depth.Image, resolution.Request, written: true))
                 {
-                    Requests.AddImage(new ImageSliceUse(depth.Image, keptImage, resolution.Request, use));
+                    NoteImageUse(depth.Image, keptImage, resolution.Request, use);
                 }
 
                 return new DepthAttachmentAcquisition(keptView, keptImage.Backing.Samples, false);
@@ -2969,7 +2987,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var image = Image(depth.Image);
-            Requests.AddImage(new ImageSliceUse(depth.Image, image, resolution.Request, DepthUseOf(in depth)));
+            NoteImageUse(depth.Image, image, resolution.Request, DepthUseOf(in depth));
             _attachments.Add((depth.Image, resolution.Request, view, image));
             if (resolution.HasHtile && !HasDepthClear(depth.Image, resolution.Request.View))
             {
@@ -3102,8 +3120,17 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var image = Image(imageIdentifier);
             StopBeforePendingMetadataWrite(request, image, imageIdentifier);
-            Requests.AddImageUse(imageIdentifier, image, request);
+            NoteImageUse(imageIdentifier, image, request);
             return view;
+        }
+
+        // The join fills an image from the buffers as they are in front of the segment and calls it current, so one over bytes that the
+        // segment wrote waits for the join of that write.
+        private void NoteImageUse(ResourceSlotIdentifier identifier, CachedImage image, in ImageRequest request, DepthTargetUse? depth = null)
+        {
+            if (Requests.WritesBytesOf(image.Description))
+                throw NextSegment("image over a buffer write");
+            Requests.AddImageUse(identifier, image, request, depth);
         }
     }
 }

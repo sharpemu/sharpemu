@@ -1633,6 +1633,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 if (written && Requests.SamplesImageUnder(new GuestSpan(address, size))) throw NextSegment("sampled image overwrite");
+                if (written) Requests.NoteWriteOverImages(new GuestSpan(address, size));
 
                 // The join does not look for images again, and work in front of the segment can still write one.
                 if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, ImagesToLookAt(written));
@@ -2760,7 +2761,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (_worker)
                     {
                         StopBeforePendingMetadataWrite(binding.Request, acquired, binding.ImageIdentifier);
-                        if (!noted) Requests.AddImageUse(binding.ImageIdentifier, acquired, binding.Request);
+                        if (!noted) NoteImageUse(binding.ImageIdentifier, acquired, binding.Request);
                         binding.NotedIn = SegmentSerial;
                     }
 

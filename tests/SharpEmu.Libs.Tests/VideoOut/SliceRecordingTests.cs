@@ -1327,6 +1327,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             requests.GetType().GetMethod("Reset")!.Invoke(requests, null);
             _ = Begin(Activator.CreateInstance(SegmentType, requests)!);
             Assert.Null(Access());
+
+            // The other way round the join would fill the image in front of the write and call it current.
+            request.Role = ImageRole.Texture;
+            Assert.Equal(written && offset < 0x4000 ? "image over a buffer write" : null, Record.Exception(() => PresenterUnderTest.RecordingHostType
+                .GetMethod("AcquireTextureViewForSlice", PresenterUnderTest.InstanceMembers)!.Invoke(host, [image, request]))?.InnerException?.Message);
         });
         harness.Shutdown();
 
