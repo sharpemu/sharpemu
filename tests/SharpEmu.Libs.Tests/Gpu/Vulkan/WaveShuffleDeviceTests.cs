@@ -16,6 +16,40 @@ namespace SharpEmu.Libs.Tests.Gpu.Vulkan;
 public sealed class WaveShuffleDeviceTests(HeadlessVulkanFixture fixture, ITestOutputHelper output)
     : IClassFixture<HeadlessVulkanFixture>
 {
+    // Lane 1 takes its value from a lane that does not run. With FI (bit 0) and BOUND_CTRL (bit 1) clear it keeps its old one.
+    [Theory]
+    [InlineData("VPermlane16B32", 0u, 7u)]
+    [InlineData("VPermlanex16B32", 0u, 7u)]
+    [InlineData("VPermlane16B32", 1u, 100u)]
+    [InlineData("VPermlanex16B32", 1u, 116u)]
+    [InlineData("VPermlane16B32", 2u, 0u)]
+    [InlineData("VPermlanex16B32", 2u, 0u)]
+    public void APermuteOfALaneThatDoesNotRunKeepsTheOldValue(string opcode, uint flags, uint expected)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan)) return;
+        var (plan, resources, layout) = Prepare(Program(
+            Vop2(0, "VAddU32", 6, Operand(100), Gen5Operand.Vector(0)),
+            MoveVector(8, 5, 7),
+            MoveScalar(16, 126, 1),
+            MoveVector(24, 5, 9),
+            MoveScalar(32, 126, 2),
+            Vop3(40, opcode, 5, Gen5Operand.Vector(6), Operand(0), Operand(0)) with { Control = new Gen5Vop3Control(0, 0, 0, false, flags, null) },
+            BufferAccess(48, "BufferStoreDword", 4, vectorData: 5),
+            EndProgram(56)));
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 32, ThreadCountX = 32, WaveSize = 32 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        using var harness = new ImageTestHarness(vulkan!);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var result = runner.CreateBuffer(256);
+        var registers = new uint[256];
+        registers[6] = 256;
+        harness.Run(() => runner.Dispatch(registers,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [result] }, 1));
+        Assert.Equal(expected, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(result, 0, 4)));
+        harness.AssertNoValidationMessages();
+    }
+
     [Theory]
     [InlineData("Dpp8", false)]
     [InlineData("Dpp16", false)]

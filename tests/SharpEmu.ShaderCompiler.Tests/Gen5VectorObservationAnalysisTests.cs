@@ -66,6 +66,25 @@ public sealed class Gen5VectorObservationAnalysisTests
         Assert.Equal(!fetchInactive, Analyze().UnobservedWrites(write).Contains(3));
     }
 
+    // V_PERMLANE keeps the old value where its source lane does not run, unless FI (bit 0) or BOUND_CTRL (bit 1) is set.
+    [Theory]
+    [InlineData("VPermlane16B32", 0u, false)]
+    [InlineData("VPermlanex16B32", 0u, false)]
+    [InlineData("VPermlane16B32", 1u, true)]
+    [InlineData("VPermlane16B32", 2u, true)]
+    [InlineData("VPermlanex16B32", 3u, true)]
+    public void APermuteReplacesTheOldValueOnlyWithAFlagForLanesThatDoNotRun(string opcode, uint flags, bool replaces)
+    {
+        SaveExec();
+        Narrow();
+        var write = Add(MoveVector(0, 5, 9));
+        RestoreExec();
+        Add(Vop3(0, opcode, 5, Gen5Operand.Vector(1), Operand(0), Operand(0)) with { Control = new Gen5Vop3Control(0, 0, 0, false, flags, null) });
+        Add(Vop2(0, "VAddU32", 4, Operand(1), Gen5Operand.Vector(5)));
+
+        Assert.Equal(replaces, Analyze().UnobservedWrites(write).Contains(5));
+    }
+
     [Theory]
     [InlineData("ImageStore", false)]
     [InlineData("ImageLoad", false)]

@@ -39,17 +39,27 @@ public sealed class Gen5UnguardedWriteTests
         {
             for (var count = random.Next(2, 6); count > 0; count--)
             {
-                switch (random.Next(depth > 0 ? 12 : 8))
+                switch (random.Next(depth > 0 ? 15 : 11))
                 {
                     case 0: Add(MoveVector(0, Any(), (uint)random.Next(64))); break;
                     case 1 or 2: Add(Vop2(0, "VAddU32", Any(), Operand((uint)random.Next(9)), Gen5Operand.Vector(Any()))); break;
                     case 3: Add(Vop2(0, "VMacF32", Any(), Gen5Operand.Vector(Any()), Gen5Operand.Vector(Any()))); break;
-                    case 4: Add(GlobalMemory(0, random.Next(2) == 0 ? "GlobalLoadShortD16Hi" : "GlobalLoadShortD16", 0, Any(), Any(), 0)); break;
+                    case 4:
+                        var half = random.Next(2) == 0 ? "LoadShortD16Hi" : "LoadShortD16";
+                        Add(random.Next(3) == 0 ? BufferAccess(0, "Buffer" + half, 8, vectorData: Any(), offsetEnabled: true, vectorAddress: Any())
+                            : GlobalMemory(0, "Global" + half, 0, Any(), Any(), 0));
+                        break;
                     case 5: Add(Vop1(0, "VCvtF32F16", Any(), Gen5Operand.Vector(Any()))); break;
                     case 6: Add(Vop1(0, "VMovB32", Any(), Gen5Operand.Vector(Any())) with { Control = new Gen5SdwaControl(6, 0, 5, 6, false, false, 0, 0, 0, false, null) }); break;
                     case 7: Add(Vop2(0, "VCndmaskB32", Any(), Gen5Operand.Vector(Any()), Gen5Operand.Vector(Any()))); break;
-                    case 8 or 9: If(depth, arms: random.Next(1, 3)); break;
-                    case 10: If(depth, arms: 2); break;
+                    case 8:
+                        Add(Vop3(0, random.Next(2) == 0 ? "VPermlane16B32" : "VPermlanex16B32", Any(), Gen5Operand.Vector(Any()),
+                            Operand((uint)random.Next(Lanes)), Operand(0)) with { Control = new Gen5Vop3Control(0, 0, 0, false, (uint)random.Next(4), null) });
+                        break;
+                    case 9: Add(DataShare(0, random.Next(2) == 0 ? "DsReadU16D16Hi" : "DsReadU16D16", false, [Gen5Operand.Vector(Any())], [Any()])); break;
+                    case 10: Add(Vop1(0, "VMovB32", Any(), Gen5Operand.Vector(Any())) with { Control = new Gen5SdwaControl(5, 2, 4, 6, false, false, 0, 0, 0, false, null) }); break;
+                    case 11 or 12: If(depth, arms: random.Next(1, 3)); break;
+                    case 13: If(depth, arms: 2); break;
                     default: Loop(depth); break;
                 }
             }
@@ -151,6 +161,9 @@ public sealed class Gen5UnguardedWriteTests
 
             var exec = scalars[Exec];
             var compared = 0u;
+            // A permute reads the lanes as they were before it.
+            var permuted = instruction.Opcode.StartsWith("VPermlane", StringComparison.Ordinal)
+                ? Enumerable.Range(0, Lanes).Select(lane => registers[instruction.Sources[0].Value, lane]).ToArray() : [];
             for (var lane = 0; lane < Lanes; lane++)
             {
                 var runs = (exec >> lane & 1) != 0;
@@ -164,7 +177,7 @@ public sealed class Gen5UnguardedWriteTests
                     continue;
                 }
 
-                if (instruction.Control is Gen5BufferMemoryControl store)
+                if (instruction.Opcode == "BufferStoreDword" && instruction.Control is Gen5BufferMemoryControl store)
                 {
                     if (runs) seen.Add(registers[store.VectorData, lane]);
                     continue;
@@ -172,19 +185,37 @@ public sealed class Gen5UnguardedWriteTests
 
                 var destination = instruction.Destinations[0].Value;
                 var old = registers[destination, lane];
-                var address = instruction.Control is Gen5GlobalMemoryControl load ? registers[load.VectorAddress, lane] : 0;
+                var address = instruction.Control switch
+                {
+                    Gen5GlobalMemoryControl load => registers[load.VectorAddress, lane],
+                    Gen5BufferMemoryControl load => registers[load.VectorAddress, lane],
+                    _ => 0u,
+                };
                 var (result, kept) = instruction.Opcode switch
                 {
+                    "VMovB32" when instruction.Control is Gen5SdwaControl { DestinationSelect: 5 } => (Read(0) << 16 | (old & 0xFFFF), 0u),
                     "VMovB32" when instruction.Control is Gen5SdwaControl => (Read(0) >> 16, 0u),
                     "VMovB32" => (Read(0), 0u),
                     "VAddU32" => (Read(0) + Read(1), 0u),
                     "VMacF32" => (Read(0) * 5 + Read(1) + old, 0u),
                     "VCvtF32F16" => ((Read(0) & 0xFFFF) * 3, 0u),
                     "VCndmaskB32" => ((scalars[106] >> lane & 1) != 0 ? Read(1) : Read(0), 0u),
-                    "GlobalLoadShortD16" => ((address * 11 & 0xFFFF) | (old & 0xFFFF0000), 0xFFFF0000),
-                    "GlobalLoadShortD16Hi" => (address * 13 << 16 | (old & 0xFFFF), 0xFFFFu),
+                    "GlobalLoadShortD16" or "BufferLoadShortD16" => ((address * 11 & 0xFFFF) | (old & 0xFFFF0000), 0xFFFF0000),
+                    "GlobalLoadShortD16Hi" or "BufferLoadShortD16Hi" => (address * 13 << 16 | (old & 0xFFFF), 0xFFFFu),
+                    "DsReadU16D16" => ((Read(0) * 11 & 0xFFFF) | (old & 0xFFFF0000), 0u),
+                    "DsReadU16D16Hi" => (Read(0) * 13 << 16 | (old & 0xFFFF), 0u),
+                    "VPermlane16B32" or "VPermlanex16B32" => (Permute(), 0u),
                     _ => throw new InvalidOperationException(instruction.Opcode),
                 };
+
+                // Fetch-inactive (bit 0) reads a lane that does not run too; else it gives zero (bit 1) or keeps the old value.
+                uint Permute()
+                {
+                    var source = (lane + (int)Read(1)) % Lanes;
+                    var flags = ((Gen5Vop3Control)instruction.Control!).OperandSelect;
+                    return (flags & 1) != 0 || (exec >> source & 1) != 0 ? permuted[source] : (flags & 2) != 0 ? 0 : old;
+                }
+
                 if (runs)
                 {
                     if (offsets?.TryGetValue(instruction.Pc, out var offset) == true) Assert.Equal(offset, address);
@@ -208,7 +239,7 @@ public sealed class Gen5UnguardedWriteTests
     public void WritesCalledUnobservedChangeNothingInRandomPrograms()
     {
         long free = 0, writes = 0, constants = 0;
-        for (var seed = 0; seed < 3000; seed++)
+        for (var seed = 0; seed < 5000; seed++)
         {
             var writer = new Writer(new Random(seed));
             writer.Block(3);

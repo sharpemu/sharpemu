@@ -606,6 +606,11 @@ public static class Gen5VectorObservationAnalysis
             writes = writes.With(pair.Value + 1);
         }
 
+        // V_PERMLANE keeps its flags in these bits. With FI and BOUND_CTRL clear a lane whose source lane does not run keeps
+        // its old value.
+        var permutes = opcode is "VPermlane16B32" or "VPermlanex16B32";
+        var select = instruction.Control is Gen5Vop3Control vop3 ? vop3.OperandSelect : 0;
+
         // Accumulators read their destination without listing it. A 16-bit result, a sub-dword select and a lane DPP
         // turns off keep all or part of it.
         var partial =
@@ -616,8 +621,7 @@ public static class Gen5VectorObservationAnalysis
             instruction.Encoding is Gen5ShaderEncoding.Vintrp ||
             instruction.Control is Gen5DppControl or Gen5SdwaControl { DestinationSelect: not 6 } or
                 Gen5SdwaControl { DestinationUnused: not 0 } ||
-            // V_PERMLANE keeps its fetch and bound flags in these bits.
-            (instruction.Control is Gen5Vop3Control { OperandSelect: not 0 } && opcode is not ("VPermlane16B32" or "VPermlanex16B32"));
+            (permutes ? (select & 3) == 0 : select != 0);
         // A lane write leaves the other lanes as they are, whether they run or not.
         return opcode == "VWritelaneB32" ? new Effect(reads, cross, writes, default)
             : partial ? new Effect(reads.Union(writes), cross, writes, default)
