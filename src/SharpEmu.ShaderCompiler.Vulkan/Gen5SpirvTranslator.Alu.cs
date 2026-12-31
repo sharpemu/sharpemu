@@ -2612,6 +2612,7 @@ public static partial class Gen5SpirvTranslator
         {
             type = type == 0 ? _floatType : type;
             boolType = boolType == 0 ? _boolType : boolType;
+            if (_request.OrdersFloat16Zeros && type == _half2Type) return NanIgnoringMinMax(isMax ? 40u : 37u, left, right, type);
             // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
             var tiedBits = isMax
                 ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
@@ -2968,7 +2969,8 @@ public static partial class Gen5SpirvTranslator
             result = 0;
             var addend = 0u;
             if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
+                (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && !_request.OrdersFloat16Zeros &&
+                    ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
                 !TryGetNativeHalfPair(instruction, control, 0, out var left) ||
                 !TryGetNativeHalfPair(instruction, control, 1, out var right) ||
                 (instruction.Opcode == "VPkFmaF16" && (!_request.SupportsFmaFloat16 || !TryGetNativeHalfPair(instruction, control, 2, out addend))))

@@ -596,7 +596,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
     }
 
     // The minimum and maximum of 2^20 pairs of halves spread over all of them, and of their negations: V_MIN_F16, V_MIN3_F16,
-    // V_PK_MIN_F16 and V_PK_MAX_F16.
+    // V_PK_MIN_F16 and V_PK_MAX_F16. Where the driver orders -0 below +0 no compare is left in the module.
     [Fact]
     public void HalfMinimumOrdersZerosAndDropsNan()
     {
@@ -609,6 +609,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             Vop3With("VMin3F16", 11, Modifiers(negate: 2, select: 2), value, value, Gen5Operand.Source(242)),
             Mix("VPkMinF16", 12, [value, value], new Gen5Vop3pControl(2, 1, 1, 0, false)),
             Mix("VPkMaxF16", 13, [value, value], new Gen5Vop3pControl(2, 1, 0, 3, false))), new byte[count * words * 4], preserveNan: true);
+        if (fixture.Vulkan!.OrdersFloat16Zeros) Assert.Equal(0, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.FOrdEqual));
         foreach (var first in new[] { 0u, 0x8000_0000u })
         {
             pair.Dispatch(first, groups);
