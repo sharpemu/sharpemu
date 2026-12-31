@@ -2834,7 +2834,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         ApplyReplacedTouches();
     }
 
-    private const ulong ReplacedTouchTicks = 64;
+    private const ulong ReplacedTouchFrames = 64;
     private readonly PendingRangeTouches _replacedTouches = new();
     private Func<ulong, ulong, ulong, ulong>? _findPendingTouch;
 
@@ -2849,7 +2849,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (!state.TouchPending) return;
         state.TouchPending = false;
-        if (state.NotedTick >= _replacedTouches.FirstTick + ReplacedTouchTicks) ApplyReplacedTouches();
+        if (state.NotedTick >= _replacedTouches.FirstTick + ReplacedTouchFrames) ApplyReplacedTouches();
         _replacedTouches.Add(CollectionsMarshal.AsSpan(state.TouchSpans), state.NotedTick);
     }
 
@@ -3120,7 +3120,27 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Tests use lower thresholds to check collection without large allocations.
     internal void SetCollectionThresholds(ulong collectionThreshold, ulong criticalThreshold)
     {
+        _nextCollectionSample = long.MaxValue;
+        _sampledDeviceUsage = null;
         _retirementPolicy.SetThresholds(collectionThreshold, criticalThreshold);
+    }
+
+    private const long CollectionSampleMilliseconds = 500;
+    private long _nextCollectionSample;
+    private ulong? _sampledDeviceUsage;
+
+    private ulong MemoryUseForCollection(long now)
+    {
+        if (now >= _nextCollectionSample)
+        {
+            _nextCollectionSample = now + CollectionSampleMilliseconds;
+            var (budget, usage) = Images.GuestImageCache.SelectBudget(_device.ReadLocalBudget(), _device.DxgiBudget?.Read() ?? default);
+            var (collection, critical) = BufferRetirementPolicy.ThresholdsFor(budget);
+            _retirementPolicy.SetThresholds(collection, critical);
+            _sampledDeviceUsage = budget == 0 ? null : usage;
+        }
+
+        return _sampledDeviceUsage ?? _registry.RegisteredBytes;
     }
 
     // Runs before the image readback flush and both collectors; the order matches the render loop.
@@ -3141,7 +3161,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (_faults.EndsDeviceAddressWriters) ProcessFaultBuffer();
     }
 
-    public void RunGarbageCollector()
+    public void RunGarbageCollector(bool endsFrame = true)
     {
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
@@ -3153,7 +3173,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             ApplyDeviceAddressTouches();
         }
 
-        if (!_retirementPolicy.TryBeginCollection(_registry.RegisteredBytes, out var retirement))
+        var now = Environment.TickCount64;
+        if (!_retirementPolicy.TryBeginCollection(MemoryUseForCollection(now), out var retirement, endsFrame, now))
         {
             return;
         }
