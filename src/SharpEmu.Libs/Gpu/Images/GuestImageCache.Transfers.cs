@@ -515,6 +515,18 @@ public sealed unsafe partial class GuestImageCache
                 if (plan.Tiled) plan.Tiles.RemoveRange(0, checked((int)firstLayer));
             }
 
+            if (image.KeepDrawnLayers() is { } drawn && plan.Tiles.Count == plan.Regions.Count)
+            {
+                for (var index = plan.Regions.Count - 1; index >= 0; index--)
+                {
+                    if (drawn.Contains(plan.Regions[index].ImageSubresource.BaseArrayLayer))
+                    {
+                        plan.Regions.RemoveAt(index);
+                        plan.Tiles.RemoveAt(index);
+                    }
+                }
+            }
+
             // A level the guest unmapped is not read from the source (a buffer over the range still holds its old
             // bytes); the detile scratch starts cleared, so the level uploads as zero.
             if (notResident != null)

@@ -9,10 +9,14 @@ namespace SharpEmu.Libs.Gpu.Images;
 public sealed unsafe partial class CachedImage
 {
     private const ulong SeparateLayersImageSize = 16UL << 20;
-    private const ulong SeparateLayerLimit = 16UL << 20;
+    private const ulong SeparateLayerLimit = 64UL << 20;
 
     internal readonly LayerSet? DirtyLayers;
     internal readonly LayerSet? UnwatchedLayers;
+
+    // The layers that the GPU drew last, and those that memory has other bytes of while no refresh is to come for them.
+    private readonly LayerSet? _drawnLayers;
+    private readonly LayerSet? _overwrittenLayers;
 
     internal bool TracksLayers =>
         DirtyLayers is not null && !DepthOwner.IsValid && Description.Metadata.Compression == DisplayCompression.Uncompressed;
@@ -58,6 +62,40 @@ public sealed unsafe partial class CachedImage
         return ((uint)(begin / LayerBytes), (uint)((end - 1) / LayerBytes));
     }
 
+    internal void NoteLayersDrawn(uint first, uint count) => _drawnLayers?.Add(first, first + count - 1);
+
+    internal void NoteLayersOverwritten(ulong address, ulong size)
+    {
+        if (_overwrittenLayers is not null)
+        {
+            var (first, last) = LayersIn(address, size);
+            _overwrittenLayers.Add(first, last);
+        }
+    }
+
+    // What a refresh of the whole array leaves alone: memory lacks what the GPU drew into these layers, and has nothing newer of them.
+    internal LayerSet? KeepDrawnLayers()
+    {
+        if (_drawnLayers is not { } drawn)
+        {
+            return null;
+        }
+
+        if (IsCpuDirty && !OnlyLayersDirty)
+        {
+            drawn.Clear();
+        }
+
+        var cursor = 0u;
+        while (_overwrittenLayers!.TryNextRun(true, ref cursor, out var first, out var count))
+        {
+            drawn.Remove(first, first + count - 1);
+        }
+
+        _overwrittenLayers.Clear();
+        return drawn.Any ? drawn : null;
+    }
+
     internal (uint First, uint Last) InvalidateLayers(ulong address, ulong size)
     {
         if (RenderPhaseProfile.Enabled)
@@ -67,6 +105,7 @@ public sealed unsafe partial class CachedImage
         }
 
         var (first, last) = LayersIn(address, size);
+        _drawnLayers?.Remove(first, last);
         if (!_maybeCpuDirty && (!_cpuDirty || OnlyLayersDirty))
         {
             DirtyLayers!.Add(first, last);

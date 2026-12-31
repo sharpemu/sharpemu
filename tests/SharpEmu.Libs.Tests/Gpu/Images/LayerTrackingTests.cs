@@ -187,6 +187,15 @@ public sealed class LayerTrackingTests(HeadlessVulkanFixture fixture) : IClassFi
     }
 
     [Fact]
+    public void AnArrayOf4KTargetsIsTrackedByLayer()
+    {
+        const ulong layer = 0x1FE0000;
+        var request = LinearRequest(0x1_0000_0000, 10 * layer, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(3840, 2160, 1), 10, 4, 1);
+        request.Description.TileMode = GuestTileMode.RenderTarget;
+        Assert.True(CachedImage.HoldsSeparateLayers(request.Description));
+    }
+
+    [Fact]
     public void GuestWriteBeforeTheFirstUpload_StillUploadsEveryLayer()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

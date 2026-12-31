@@ -389,6 +389,8 @@ public sealed partial class GuestImageCache
         {
             destination.MarkRawWriteAfterGpuWrite();
         }
+
+        destination.NoteLayersOverwritten(destination.Description.Data.Address, destination.Description.Data.Size);
     }
 
     private void CopyIntoMip(ResourceSlotIdentifier destinationImageIdentifier, ResourceSlotIdentifier sourceImageIdentifier, uint mip, uint layer)

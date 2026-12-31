@@ -1471,6 +1471,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             throw SubmissionScheduler.Fatal($"GPU ownership needs a native image or a stencil association: address=0x{image.Description.Data.Address:X16}.");
         }
 
+        if (image.IsBufferModified || image.IsCpuDirty)
+        {
+            image.NoteLayersOverwritten(image.Description.Data.Address, image.Description.Data.Size);
+        }
+
         image.ClearBufferModified();
         if (image.IsCpuDirty)
         {
@@ -1478,6 +1483,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, advanceOrder, by: "owner");
+        if (layerCount != uint.MaxValue)
+        {
+            image.NoteLayersDrawn(firstLayer, layerCount);
+        }
     }
 
     private void ValidateRequest(in ImageRequest request)
