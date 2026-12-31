@@ -2545,11 +2545,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        public void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense)
+        public void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense, uint[]? fill)
         {
             if (!_worker)
             {
-                _imageCache.BeginBoundedWriteVerification(program, address, size, dense);
+                _imageCache.BeginBoundedWriteVerification(program, address, size, dense, fill);
             }
         }
 

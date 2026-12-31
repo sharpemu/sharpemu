@@ -270,7 +270,7 @@ internal sealed partial class RenderRecorder
             var verification = SharpEmu.Libs.Gpu.Images.FormattedWriteExact.Verify && record.IndirectArgumentsAddress == 0 && computeProgram.BoundedWrite is { ByteCount: not 0 } bounded ? bounded : null;
             if (verification is not null)
             {
-                _host.BeginBoundedWriteVerification(program.Hash, verification.Address, verification.ByteCount, verification.Dense);
+                _host.BeginBoundedWriteVerification(program.Hash, verification.Address, verification.ByteCount, verification.Dense, verification.Fill);
             }
 
             _host.BeginCheckedDispatch();
@@ -470,7 +470,9 @@ internal sealed partial class RenderRecorder
         if (record.ConstantFill is { } fill)
         {
             var consumed = _host.TryClearImageFromBuffer(fill.Address, fill.Size, fill.Value) ||
-                           _host.TryAbsorbDccFill(fill.Address, fill.Size, fill.Value);
+                           (program.Frontend is null
+                               ? _host.TryAbsorbDccFill(fill.Address, fill.Size, fill.Value)
+                               : _host.TryFillDccMetadata(fill.Address, fill.Size, fill.Value));
             if (consumed && record.Program.BoundedWrite is not null)
             {
                 SharpEmu.Libs.Gpu.Images.FormattedWriteExact.NoteFillConsumed();
@@ -548,6 +550,7 @@ internal sealed partial class RenderRecorder
     // The word the dispatch fills the buffer at the address with, and the bytes it fills, where its decode knows them.
     private static (uint? Word, ulong Size) FillAt(ResolvedDispatch record, ulong address)
     {
+        if (record.Program.Input.Stage.Program?.Frontend is not null) return (null, 0);
         if (record.ConstantFill is { } constant && constant.Address == address) return (constant.Value, constant.Size);
         if (record.BoundedFill is { } bounded && bounded.Address == address) return (bounded.Value, bounded.Size);
         if (record.ImageClear is { } clear && clear.Descriptor.Address == address) return (clear.PackedClear, clear.Size);

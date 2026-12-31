@@ -14,7 +14,8 @@ public sealed unsafe partial class GuestImageCache
     private const ulong VerificationBand = 64 * 1024;
     private const uint VerificationSentinel = 0x5AFEC0DE;
 
-    private sealed record BoundedVerification(GpuBuffer Download, GpuBuffer Buffer, ulong Begin, ulong End, ulong Address, ulong Size, bool Filled, ulong Program);
+    private sealed record BoundedVerification(GpuBuffer Download, GpuBuffer Buffer, ulong Begin, ulong End, ulong Address, ulong Size, bool Filled, uint[]? Fill,
+        ulong Program);
 
     private BoundedVerification? _boundedVerification;
 
@@ -60,47 +61,7 @@ public sealed unsafe partial class GuestImageCache
             return !description.IsBlock;
         }
 
-        if (fill.Length == 1)
-        {
-            var first = (byte)fill[0];
-            if (description.PixelFormat is Format.R8Unorm or Format.R8Uint && fill[0] == first * 0x01010101u)
-            {
-                clear = description.PixelFormat == Format.R8Unorm ? new ClearColorValue(first / 255.0f) : new ClearColorValue { Uint32_0 = first };
-                return true;
-            }
-
-            return PackedClearValue.TryDecodeBufferColor(description.PixelFormat, fill[0], out clear);
-        }
-
-        if (fill.Length != 2)
-        {
-            return false;
-        }
-
-        switch (description.PixelFormat)
-        {
-            case Format.R16G16B16A16Sfloat:
-                var red = BitConverter.UInt16BitsToHalf((ushort)fill[0]);
-                var green = BitConverter.UInt16BitsToHalf((ushort)(fill[0] >> 16));
-                var blue = BitConverter.UInt16BitsToHalf((ushort)fill[1]);
-                var alpha = BitConverter.UInt16BitsToHalf((ushort)(fill[1] >> 16));
-                if (Half.IsNaN(red) || Half.IsNaN(green) || Half.IsNaN(blue) || Half.IsNaN(alpha))
-                {
-                    return false;
-                }
-
-                clear.Float32_0 = (float)red;
-                clear.Float32_1 = (float)green;
-                clear.Float32_2 = (float)blue;
-                clear.Float32_3 = (float)alpha;
-                return true;
-            case Format.R32G32Uint:
-                clear.Uint32_0 = fill[0];
-                clear.Uint32_1 = fill[1];
-                return true;
-            default:
-                return false;
-        }
+        return PackedClearValue.TryDecodeFill(description.PixelFormat, fill, out clear);
     }
 
     // The images inside a fill whose buffer already holds it: each is cleared to what its next refresh would untile from there.
@@ -152,7 +113,7 @@ public sealed unsafe partial class GuestImageCache
         return cleared;
     }
 
-    public void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense)
+    public void BeginBoundedWriteVerification(ulong program, ulong address, ulong size, bool dense, uint[]? fill)
     {
         _boundedVerification = null;
         if (_bufferCache.ObtainBufferForImageWriteBack(address, size) is not { } buffer || !buffer.IsInBounds(address, size))
@@ -181,7 +142,7 @@ public sealed unsafe partial class GuestImageCache
             buffer.Fill(buffer.Offset(address), size, VerificationSentinel);
         }
 
-        _boundedVerification = new BoundedVerification(download, buffer, begin, end, address, size, filled, program);
+        _boundedVerification = new BoundedVerification(download, buffer, begin, end, address, size, filled, filled ? fill : null, program);
     }
 
     public void EndBoundedWriteVerification()
@@ -207,15 +168,17 @@ public sealed unsafe partial class GuestImageCache
                 var after = bytes.Slice((int)bands, (int)total);
                 var outside = bytes[..(int)lead].SequenceEqual(after[..(int)lead]) &&
                     bytes.Slice((int)lead, (int)trail).SequenceEqual(after.Slice((int)(lead + verification.Size), (int)trail));
-                var unwritten = verification.Filled ? MemoryMarshal.Cast<byte, uint>(after.Slice((int)lead, (int)verification.Size)).IndexOf(VerificationSentinel) : -1;
+                var words = MemoryMarshal.Cast<byte, uint>(after.Slice((int)lead, (int)verification.Size));
+                var unwritten = verification.Filled ? words.IndexOf(VerificationSentinel) : -1;
+                var different = verification.Fill is { } fill ? FirstDifferentWord(words, fill) : -1;
                 FormattedWriteExact.NoteVerified();
-                if (!outside || unwritten >= 0)
+                if (!outside || unwritten >= 0 || different >= 0)
                 {
                     throw SubmissionScheduler.Fatal(
                         FormattableString.Invariant($"A bounded compute write does not match its kernel: program=0x{verification.Program:X16} ") +
                         FormattableString.Invariant($"range=0x{verification.Address:X16}+0x{verification.Size:X} ") +
                         FormattableString.Invariant($"wrote_outside={!outside} ") +
-                        FormattableString.Invariant($"first_unwritten_word={unwritten}."));
+                        FormattableString.Invariant($"first_unwritten_word={unwritten} first_different_word={different}."));
                 }
             }
             finally
@@ -223,5 +186,18 @@ public sealed unsafe partial class GuestImageCache
                 download.Dispose();
             }
         });
+    }
+
+    private static int FirstDifferentWord(ReadOnlySpan<uint> words, ReadOnlySpan<uint> fill)
+    {
+        for (var index = 0; index < words.Length; index++)
+        {
+            if (words[index] != fill[index % fill.Length])
+            {
+                return index;
+            }
+        }
+
+        return -1;
     }
 }
