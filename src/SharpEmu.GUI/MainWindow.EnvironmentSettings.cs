@@ -23,6 +23,7 @@ public partial class MainWindow
     private Action? _pendingEnvironmentSliderSave;
     private EnvironmentSettingControl? _audioBackendSettingControl;
     private EnvironmentSettingControl? _audioDeviceSettingControl;
+    private EnvironmentSettingControl? _microphoneDeviceSettingControl;
 
     /// <summary>One emulator switch and the control that edits it.</summary>
     private sealed class EnvironmentSettingControl(
@@ -34,6 +35,8 @@ public partial class MainWindow
         TextBlock? sliderValue = null)
     {
         public EnvironmentSetting Setting { get; } = setting;
+
+        public ToggleSwitch? Toggle => toggle;
 
         public ComboBox? Combo => combo;
 
@@ -152,6 +155,7 @@ public partial class MainWindow
                     "AudioReserve" or "AudioStretch" or "AudioAdvanceSleep" => GameAudioOut2Host,
                     "AudioControllerSpeaker" or "AudioControllerSpeakerVolume" or
                         "AudioControllerHapticVolume" or "AudioHapticRumble" => GameAudioControllerHost,
+                    "Microphone" or "MicrophoneDevice" => GameAudioMicrophoneHost,
                     _ => GameAudioPlaybackHost,
                 }
                 : gameHosts[setting.Group];
@@ -166,6 +170,9 @@ public partial class MainWindow
         {
             HookAudioDeviceChoices(_audioBackendSettingControl, _audioDeviceSettingControl);
         }
+
+        _microphoneDeviceSettingControl = _gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "MicrophoneDevice");
+        HookMicrophoneChoices(_gameEnvironmentSettings.FirstOrDefault(c => c.Setting.Id == "Microphone")?.Toggle);
 
         OpenShaderCacheButton.Click += (_, _) => OpenFolder(EmulatorShaderCacheRoot());
         ClearShaderCacheButton.Click += (_, _) => OnClearShaderCacheClicked();
@@ -353,7 +360,42 @@ public partial class MainWindow
         };
     }
 
-    private void RefreshAudioDeviceChoices(EnvironmentSettingControl device, string? backend, string selected, bool keepMissing)
+    private void HookMicrophoneChoices(ToggleSwitch? enabled)
+    {
+        if (_microphoneDeviceSettingControl?.Combo is not { } combo || enabled is null)
+        {
+            return;
+        }
+
+        combo.IsEnabled = enabled.IsChecked == true;
+        enabled.IsCheckedChanged += (_, _) => combo.IsEnabled = enabled.IsChecked == true;
+        combo.DropDownOpened += (_, _) =>
+        {
+            if (!_isLoadingGameSettings)
+            {
+                RefreshMicrophoneChoices((combo.SelectedItem as LocalizedChoice)?.Value ?? "auto");
+            }
+        };
+    }
+
+    private void RefreshMicrophoneChoices(string selected)
+    {
+        if (_microphoneDeviceSettingControl is { } control)
+        {
+            RefreshDeviceChoices(
+                control, SharpEmu.HLE.Host.AudioDeviceCatalog.GetRecordingDevices(), selected, keepMissing: true);
+        }
+    }
+
+    private void RefreshAudioDeviceChoices(EnvironmentSettingControl device, string? backend, string selected, bool keepMissing) =>
+        RefreshDeviceChoices(
+            device, SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDevices(backend), selected, keepMissing);
+
+    private void RefreshDeviceChoices(
+        EnvironmentSettingControl device,
+        IReadOnlyList<SharpEmu.HLE.Host.AudioDeviceInfo> connected,
+        string selected,
+        bool keepMissing)
     {
         if (device.Combo is null || device.Choices is null)
         {
@@ -366,12 +408,15 @@ public partial class MainWindow
                 : selected;
         device.Choices.Clear();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var autoChoice = device.Setting.Choices?.FirstOrDefault(c => string.Equals(c.Value, "auto", StringComparison.OrdinalIgnoreCase));
-        device.Choices.Add(autoChoice?.Label is { } label
-            ? LocalizedChoice.Literal("auto", label)
-            : LocalizedChoice.FromKey("auto", $"Setting.{device.Setting.Id}.auto"));
-        seen.Add("auto");
-        foreach (var audioDevice in SharpEmu.HLE.Host.AudioDeviceCatalog.GetPlaybackDevices(backend))
+        foreach (var choice in device.Setting.Choices!)
+        {
+            device.Choices.Add(choice.Label is { } label
+                ? LocalizedChoice.Literal(choice.Value, label)
+                : LocalizedChoice.FromKey(choice.Value, $"Setting.{device.Setting.Id}.{choice.Value}"));
+            seen.Add(choice.Value);
+        }
+
+        foreach (var audioDevice in connected)
         {
             if (seen.Add(audioDevice.Value))
             {
@@ -476,6 +521,10 @@ public partial class MainWindow
         }
 
         SyncAudioDeviceChoicesWithBackend(entries);
+        if (_microphoneDeviceSettingControl is { } microphone)
+        {
+            RefreshMicrophoneChoices(EnvironmentSettings.GetChoice(entries, microphone.Setting));
+        }
     }
 
     private void SyncAudioDeviceChoicesWithBackend(IEnumerable<string> entries)

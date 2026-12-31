@@ -134,6 +134,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _sparseTable = SparseAddressTable.TryCreate(device, scheduler);
         _bdaPageTable = _sparseTable?.Buffer ?? new GpuBuffer(device, scheduler, GpuBufferUsage.DeviceLocal, 0, GpuBuffer.AllFlags, BdaPageTableSize);
         _tracker = new GuestPageTracker(pages) { BeforeCpuStore = KeepBeforeCpuStore, TakenForUpload = _storeDiff.NoteTaken };
+        if (LeavesUnreadPages) _tracker.UnreadPages = new UnreadPageRule(_tracker);
         _managedWrites = pages.ManagedWrites;
         _stageCapacity = new(this, GpuBufferUsage.Upload, 16 * MiB, 512 * MiB);
         // Up to three helper threads copy a large sweep's guest bytes with the render thread, and a large upload's.
@@ -1596,8 +1597,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
         }
 
-        NoteWrittenBehindStores(guestAddress, (ulong)data.Length);
-        HostWrites.Note(guestAddress, (ulong)data.Length);
+        NoteHostWrite(guestAddress, (ulong)data.Length);
+        WriteRegisteredBuffers(guestAddress, data);
+    }
+
+    private void NoteHostWrite(ulong guestAddress, ulong size)
+    {
+        NoteWrittenBehindStores(guestAddress, size);
+        HostWrites.Note(guestAddress, size);
+    }
+
+    private void WriteRegisteredBuffers(ulong guestAddress, ReadOnlySpan<byte> data)
+    {
         // Registered buffers are ordered and disjoint: walk only the ones the write overlaps.
         var end = guestAddress + (ulong)data.Length;
         for (var index = _registry.FindFirstOverlappingIndex(guestAddress);
@@ -2134,6 +2145,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 images.InvalidateMemory(dstVaddr, size);
             }
 
+            if (TryShareHostCopy(dstVaddr, srcVaddr, size))
+            {
+                PublishSharedCopy(dstVaddr, size);
+                return;
+            }
+
             var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(size, 64UL * 1024));
             try
             {
@@ -2233,6 +2250,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Readbacks and predicted words under way land only over bytes that the GPU copy still owns.
     bool IGuestBufferStore.AwaitsGuestWrites(ulong address, ulong size) =>
         HasGpuDirtyPages(address, size) || HasGuestPublication?.Invoke(address, size) == true;
+
+    bool IGuestBufferStore.MayTakeShaderStores(ulong address, ulong size) =>
+        !_faults.HasPublishedWrites(_scheduler.CurrentTick) || MayHoldShaderStores(address, size);
 
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 
@@ -2588,6 +2608,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             _protectionThread.Start();
         }
 
+        RestoreUsedPages();
         var traceAddress = GuestGpuMemoryHook.TraceAddress;
         var traceCovered = false;
         if (traceAddress != 0)
@@ -2713,6 +2734,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("bda");
         }
 
+        RestoreUsedPages();
         var state = FullBdaState(mapping);
         TouchDeviceAddressBuffers(spans, state);
 
@@ -2724,7 +2746,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private bool _inDeviceAddressSweep;
     private int _uploadBatchDepth;
 
-    public void BeginUploadBatch() => _uploadBatchDepth++;
+    public void BeginUploadBatch()
+    {
+        if (_uploadBatchDepth++ == 0) RestoreUsedPages();
+    }
 
     public void EndUploadBatch()
     {
@@ -3225,6 +3250,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("buffer sync");
         }
 
+        if (size != 0 && _tracker.UnreadPages is { LeavesPages: true }) _tracker.NoteLeftPagesUsed(guestAddress, size);
+        RestoreUsedPages();
+
         var remember = _uploadBatchDepth != 0 && size != 0 && GuestGpuMemoryHook.TraceAddress == 0;
         var proof = default(CleanSync);
         var slot = 0;
@@ -3317,6 +3345,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         using var foreignRead = _device.Slabs.BeginForeignRead();
         MaintainTransferRings();
         ProcessPendingFaultBuffer();
+        if (endsFrame && _tracker.UnreadPages is { } unread)
+        {
+            unread.EndFrame(_pageEntries);
+            WritePageEntries();
+        }
+
         ReleaseUnusedArenas();
         if (_device.Residency is { } residency && residency.Frame - _residencyTouchFrame >= ResidencyTouchFrames)
         {
@@ -4698,6 +4732,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (GuestGpuMemoryHook.Traces(buffer.RangeBegin, buffer.RangeSize))
             GuestGpuMemoryHook.Trace(buffer.RangeBegin, buffer.RangeSize,
                 $"device-address-registration insert={insert} buffer={bufferIdentifier} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
+        _tracker.UnreadPages?.Forget(buffer.RangeBegin, buffer.RangeSize);
         if (insert)
         {
             _bufferPages.Set(buffer.RangeBegin, buffer.RangeSize, covered: true);
@@ -4878,7 +4913,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private const ulong HandleWindowBytes = 16 * MiB;
     private readonly List<ulong> _handleWindows = [];
 
-    public static string TakeDirtyTrackingReport() => GuestPageTracker.TakeDirtyTrackingReport() + FormattableString.Invariant(
+    public static string TakeDirtyTrackingReport() => GuestPageTracker.TakeDirtyTrackingReport() + " unread_pages=" + UnreadPageRule.TakeReport() + FormattableString.Invariant(
         $" swept_pages={SweptPages.Take()} pages_in_handle_windows={SweptPagesInHandleWindows.Take()} stream_copies={StreamCopyShares.Copies.Take()} stream_shared={StreamCopyShares.Shared.Take()}");
 
     public void NoteDeviceAddressWindow(ulong handleBase)

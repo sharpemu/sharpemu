@@ -39,4 +39,18 @@ public static class AudioDeviceCatalog
             return [];
         }
     }
+
+    public static IReadOnlyList<AudioDeviceInfo> GetRecordingDevices()
+    {
+        try
+        {
+            return SdlAudioCapture.GetDevices();
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Could not enumerate audio recording devices: {exception.Message}");
+            return [];
+        }
+    }
 }

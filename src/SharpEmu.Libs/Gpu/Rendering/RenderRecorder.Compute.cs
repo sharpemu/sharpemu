@@ -579,8 +579,9 @@ internal sealed partial class RenderRecorder
         foreach (var probe in probes)
         {
             if (!probe.Written) continue;
-            var storesOneValue = program.StoresUniformValues || FillAt(record, probe.Address).Word is not null;
-            if (!(storesOneValue ? _host.IsMetadata(probe.Address) : _host.IsWholeMetadata(probe.Address, probe.Size)))
+            var (word, size) = FillAt(record, probe.Address);
+            var storesOneValue = program.StoresUniformValues || word is not null;
+            if (!(storesOneValue ? _host.IsMetadata(probe.Address) || (word is not null && _host.IsHtileSlice(probe.Address, size)) : _host.IsWholeMetadata(probe.Address, probe.Size)))
             {
                 return false;
             }

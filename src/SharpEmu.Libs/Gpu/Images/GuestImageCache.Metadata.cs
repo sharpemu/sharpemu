@@ -858,6 +858,26 @@ public sealed partial class GuestImageCache
 
     private static bool HtileReadsAsClear(uint word) => (word & HtileDepthField) is 0 or 13;
 
+    // A compressed tile keeps its depth as planes in the depth memory, which the host reads as plain texels. In an HTile without
+    // stencil the word also bounds it (minimum in bits 17:4, maximum in 31:18): with both at 0 or both at 1 every texel has that depth.
+    private static float? FixedHtileDepth(uint word) => (word & HtileDepthField) is >= 1 and <= 12
+        ? (word >> 4) switch { 0 => 0f, 0xFFFFFFF => 1f, _ => null }
+        : null;
+
+    internal float? FixedHtileClear(ulong address, uint slice)
+    {
+        using var held = _lock.Read();
+        return _surfaceMetadata.TryGetValue(address, out var found) && found is { Kind: SurfaceMetadataKind.HTile, Invalidated: false } &&
+            found.IsSliceClear(slice) ? found.FixedDepth(slice) : null;
+    }
+
+    internal bool IsHtileSlice(ulong address, ulong size)
+    {
+        if (size == 0 || !MayOverlapMetadata(address, size)) return false;
+        using var held = _lock.Read();
+        return FindHtileSliceFill(address, size) is not null;
+    }
+
     private static uint SliceBits(uint first, uint count) =>
         first >= 32 ? 0 : (uint)(((1UL << (int)Math.Min(count, 32)) - 1) << (int)first);
 
@@ -1049,7 +1069,8 @@ public sealed partial class GuestImageCache
         if (found.NativeColorClear || found.Kind == SurfaceMetadataKind.Dcc)
             return false;
 
-        var clear = found.Kind != SurfaceMetadataKind.HTile || word is null || HtileReadsAsClear(word.Value);
+        var fixedDepth = found is { Kind: SurfaceMetadataKind.HTile, HasStencil: false } && word is { } filled ? FixedHtileDepth(filled) : null;
+        var clear = found.Kind != SurfaceMetadataKind.HTile || word is null || HtileReadsAsClear(word.Value) || fixedDepth is not null;
         var slices = found.StaleSliceSize != 0 ? size / found.StaleSliceSize : size >= found.RangeSize ? found.SliceCount : 0;
         var covered = SliceBits(firstSlice, (uint)Math.Min(slices, 32));
         // A clear shorter than a slice of the last bind belongs to a smaller surface and covers all of it.
@@ -1059,12 +1080,14 @@ public sealed partial class GuestImageCache
             var end = firstSlice + (uint)Math.Min(slices, found.SliceCount - firstSlice);
             for (var slice = firstSlice; slice < end; slice++)
                 found.SetSliceClear(slice, clear);
+            found.SetFixedDepth(covered, fixedDepth);
             found.ClearStale(covered);
             found.StencilClearMask = (word & HtileStencilField) == 0 ? found.StencilClearMask | covered : found.StencilClearMask & ~covered;
         }
         else
         {
             found.ClearMask = uint.MaxValue;
+            found.SetFixedDepth(uint.MaxValue, fixedDepth);
             if ((word & HtileStencilField) == 0) found.StencilClearMask = uint.MaxValue;
         }
 
@@ -1342,15 +1365,17 @@ public sealed partial class GuestImageCache
         command.EndRendering();
         var native = new CommandBuffer(command.Handle);
         image.Transition(AccessFlags.TransferWriteBit, null, native);
-        var clear = new ClearDepthStencilValue(
-            metadata.MaskedDepthClear && _maskedHtileDepthClears.TryGetValue(address, out var masked) ? masked.Depth : metadata.DepthClearValue, 0);
+        var pendingDepth =
+            metadata.MaskedDepthClear && _maskedHtileDepthClears.TryGetValue(address, out var masked) ? masked.Depth : metadata.DepthClearValue;
         var layered = image.Description.Resources.Layers != 1;
         layers = layered ? layers & image.HtileClear.Layers : 1;
         using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
         {
             for (var left = layers; left != 0; left &= left - 1)
             {
-                var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, (uint)System.Numerics.BitOperations.TrailingZeroCount(left), 1);
+                var layer = (uint)System.Numerics.BitOperations.TrailingZeroCount(left);
+                var clear = new ClearDepthStencilValue(metadata.FixedDepth(layer) ?? pendingDepth, 0);
+                var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, layer, 1);
                 _device.Vk.CmdClearDepthStencilImage(native, image.Backing.Handle, ImageLayout.General, &clear, 1, &range);
             }
         }

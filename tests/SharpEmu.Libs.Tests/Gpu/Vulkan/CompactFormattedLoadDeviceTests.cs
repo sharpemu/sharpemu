@@ -193,6 +193,15 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
                 var b = Run(harness, compactRunner, compact, page, secondPage ? second : null);
                 Assert.Equal(a.Result, b.Result);
                 for (var word = 0; word < (int)(TableEntries / 32); word++) Assert.Equal(0u, a.Faults[word] & ~b.Faults[word]);
+                if (secondPage && start > 512)
+                {
+                    // A watched page gives the same bytes and is reported.
+                    var watched = Run(harness, compactRunner, compact, page, second, watchSecond: true);
+                    Assert.Equal(b.Result, watched.Result);
+                    var number = (GuestBase + PageSize) >> Gen5SpirvTranslator.DeviceAddressPageBits;
+                    Assert.NotEqual(0u, watched.Faults[(int)(number / 32)] & (1u << (int)(number % 32)));
+                }
+
                 for (var lane = 0; lane < Lanes; lane++) seen.Add(b.Result[lane * (int)(LaneBytes / 4) + 2]);
             }
         }
@@ -347,12 +356,12 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     private static (uint[] Result, uint[] Faults) Run(ImageTestHarness harness, LayoutComputeRunner runner, Compiled compiled,
-        byte[] firstPage, byte[]? secondPage)
+        byte[] firstPage, byte[]? secondPage, bool watchSecond = false)
     {
         var result = runner.CreateBuffer(ResultBytes);
         var fault = runner.CreateBuffer(TableEntries / 8 + 64);
         var pages = new List<(ulong, GpuBuffer, ulong)> { (GuestBase, runner.CreateBuffer(firstPage, PageSize), 0) };
-        if (secondPage is not null) pages.Add((GuestBase + PageSize, runner.CreateBuffer(secondPage, PageSize), 0));
+        if (secondPage is not null) pages.Add((GuestBase + PageSize, runner.CreateBuffer(secondPage, PageSize), watchSecond ? Gen5SpirvTranslator.WatchedPageBit : 0));
         var table = runner.CreatePageTable(TableEntries, pages);
         var registers = new uint[256];
         registers[ResultRegister + 2] = ResultBytes;

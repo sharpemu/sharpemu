@@ -1544,6 +1544,22 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Hash, int Buffer), byte> _buffersCutAtGaps = new();
+
+        private void NoteBufferCutAtGap(PreparedStageBindings prepared, int index, ulong address, ulong size, ulong prefix)
+        {
+            if (_worker || _buffersCutAtGaps.ContainsKey((prepared.Program.Hash, index)) || _bufferCache.SparseBindingSize(address, size) == 0 ||
+                !_buffersCutAtGaps.TryAdd((prepared.Program.Hash, index), 0))
+            {
+                return;
+            }
+
+            var resource = prepared.Resources.Info.Buffers[index];
+            Console.Error.WriteLine($"[GPU][WARN] A buffer mapped in pieces binds only its first piece: address=0x{address:X16} size=0x{size:X} " +
+                $"bound=0x{prefix:X} stage={prepared.Program.Stage} hash=0x{prepared.Program.Hash:X16} buffer={index} pc=0x{resource.FirstUsePc:X} " +
+                $"written={resource.Written} formatted={resource.Formatted}.");
+        }
+
         private string DescribeUserDataPointers(uint[] userData)
         {
             var text = new System.Text.StringBuilder();
@@ -1609,7 +1625,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (Requests.WritesImageUnder(new GuestSpan(address, size), written, formatted) ||
                     _imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
-                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead"))
+                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead", includeParked: true))
                 {
                     if (SharpEmu.HLE.BranchPathCounters.Enabled)
                         SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
@@ -1681,7 +1697,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // A remembered range was readable, and any unmap since would have changed the span version.
                     // A worker can lose the mapping between its start probe and the full range check.
-                    if (!_worker || remembered || _guestMemory.CanRead(descriptor.Address, 1))
+                    var startMapped = !_worker || remembered || _guestMemory.CanRead(descriptor.Address, 1);
+                    if (!startMapped && requested > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
+                        _guestBacking.MayHoldBackedBytes(descriptor.Address, requested))
+                    {
+                        throw Serial("buffer range without a mapped start", resumable: true);
+                    }
+
+                    if (startMapped)
                         size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
                     if (size == 0)
                     {
@@ -2159,7 +2182,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return NullStorageBuffer();
             }
 
-            if (!(_worker && HoldsUse(address, size, resource)) && !_guestMemory.CanRead(address, 1))
+            if (bufferIdentifier != GuestBufferCache.SparseBindingId && !(_worker && HoldsUse(address, size, resource)) && !_guestMemory.CanRead(address, 1))
             {
                 _ = IsUnresidentPrtPage(address);
                 NoteUnreadableBinding();
@@ -2191,6 +2214,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 StorageBufferViewRange(size + adjustment, available + adjustment, maxRange));
         }
 
+        private static int _unplacedSparseRangeLines;
+
         // size shrinks to the mapped prefix when a sparse range finds no arena.
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ref ulong size, BufferResource resource,
             ResourceSlotIdentifier bufferIdentifier, ulong programHash)
@@ -2202,7 +2227,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw Serial("sparse buffer", resumable: true);
                 }
 
-                if (_bufferCache.ObtainSparseBinding(address, size) is { } sparse)
+                if (_bufferCache.ObtainSparseBinding(address, size, resource.Formatted) is { } sparse)
                 {
                     if (_holdingStorage)
                     {
@@ -2210,6 +2235,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
 
                     return sparse;
+                }
+
+                if (!_guestMemory.CanRead(address, 1))
+                {
+                    NoteUnreadableBinding();
+                    if (Interlocked.Exchange(ref _unplacedSparseRangeLines, 1) == 0)
+                    {
+                        Console.Error.WriteLine($"[GPU][WARN] A buffer range without a mapped start found no sparse arena and reads zeros: " +
+                            $"address=0x{address:X16} size=0x{size:X} hash=0x{programHash:X16}.");
+                    }
+
+                    var zeros = _bufferCache.ZeroConstants;
+                    size = Math.Min(size, zeros.Size);
+                    return (zeros, 0, zeros.Size);
                 }
 
                 size = MappedPrefix(address, size);

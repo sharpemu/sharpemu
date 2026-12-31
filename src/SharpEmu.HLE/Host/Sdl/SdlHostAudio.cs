@@ -24,10 +24,12 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
             : 60;
 
     private const int MaximumWaitMilliseconds = 250;
+    private const int UnpacedCushionMilliseconds = 30;
     private static readonly object InitGate = new();
     private static readonly object DeviceGate = new();
     private static bool _initialized;
     private static string? _lastLoggedPlaybackDevice;
+    private static int _routedSpeakerStreams;
 
     /// <summary>
     /// Controller audio always runs through SDL so it is reachable independently of the selected
@@ -131,6 +133,11 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
         }
 
         var routed = routeSpeaker && link.SendEffect(pad, DualSenseAudioRoute.Report(speaker: true));
+        if (routed)
+        {
+            Interlocked.Increment(ref _routedSpeakerStreams);
+        }
+
         channels = 4;
         Console.Error.WriteLine(
             $"[LOADER][INFO] Controller audio: {outputName} (speaker {(routed ? "routed" : "not routed")})");
@@ -149,8 +156,7 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
             SDL_AudioSpec spec;
             int frames;
             if (name is not null &&
-                (name.Contains("DualSense", StringComparison.OrdinalIgnoreCase) ||
-                 name.Contains("Wireless Controller", StringComparison.OrdinalIgnoreCase)) &&
+                IsControllerDeviceName(name) &&
                 SDL_GetAudioDeviceFormat(devices[index], &spec, &frames) &&
                 spec.channels == 4)
             {
@@ -161,6 +167,10 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
 
         return found == 1;
     }
+
+    internal static bool IsControllerDeviceName(string name) =>
+        name.Contains("DualSense", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Wireless Controller", StringComparison.OrdinalIgnoreCase);
 
     private sealed class ControllerAudioStream(
         IHostAudioStream inner, IHostControllerLink link, HostControllerPads pad, bool speakerRouted) : IHostAudioStream
@@ -179,7 +189,7 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
             }
 
             inner.Dispose();
-            if (speakerRouted)
+            if (speakerRouted && Interlocked.Decrement(ref _routedSpeakerStreams) == 0)
             {
                 link.SendEffect(pad, DualSenseAudioRoute.Report(speaker: false));
             }
@@ -468,6 +478,11 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
                 }
 
                 RecordSubmission(queued, blockStart, dropped: overrun, bytes: pcm.Length);
+                if (_dropOldest && queued == 0)
+                {
+                    PutCushion(pcm.Length);
+                }
+
                 bool submitted;
                 fixed (byte* data = pcm)
                 {
@@ -488,6 +503,27 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
                 }
 
                 return submitted;
+            }
+        }
+
+        private void PutCushion(int incomingBytes)
+        {
+            var cushion = (int)(_sampleRate * UnpacedCushionMilliseconds / 1_000) * _bytesPerFrame;
+            var bytes = Math.Min(cushion, _maximumQueuedBytes - incomingBytes);
+            Span<byte> silence = stackalloc byte[4096];
+            silence.Clear();
+            fixed (byte* data = silence)
+            {
+                while (bytes > 0)
+                {
+                    var chunk = Math.Min(bytes, silence.Length) / _bytesPerFrame * _bytesPerFrame;
+                    if (chunk == 0 || !SDL_PutAudioStreamData(_stream, (nint)data, chunk))
+                    {
+                        return;
+                    }
+
+                    bytes -= chunk;
+                }
             }
         }
 

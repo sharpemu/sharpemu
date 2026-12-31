@@ -41,6 +41,20 @@ public sealed class AgcPredicationTests
         Assert.Equal(PacketAddress + 16, ReadUInt64(memory, CommandBufferAddress + 0x10));
     }
 
+    [Theory]
+    [InlineData(0xC003_1500u, 5)]
+    [InlineData(0xC000_1000u, 2)]
+    [InlineData(0xFFFF_1000u, 1)]
+    public void GetPacketSize_ReturnsTheDwordsOfThePacket(uint header, int dwords)
+    {
+        var memory = new FakeCpuMemory(BaseAddress, 0x1000);
+        var ctx = new CpuContext(memory, Generation.Gen5);
+        WriteUInt32(memory, PacketAddress, header);
+        ctx[CpuRegister.Rdi] = PacketAddress;
+        Assert.Equal(dwords, AgcExports.GetPacketSize(ctx));
+        Assert.Equal((ulong)dwords, ctx[CpuRegister.Rax]);
+    }
+
     [Fact]
     public void SetPacketPredication_TogglesPacketHeaderBit()
     {

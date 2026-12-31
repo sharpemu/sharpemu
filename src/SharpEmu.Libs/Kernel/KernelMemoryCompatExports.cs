@@ -3865,7 +3865,8 @@ public static partial class KernelMemoryCompatExports
         return TryRunNewMappings(() => IsUnmapOutsideGpuMemory(address, length), () => UnmapMemoryCore(ctx), out var direct)
             ? direct
             : RunMappingTransaction(() => UnmapMemoryCore(ctx), takesSettledPages: (memory, scheduler) =>
-                scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(address, length));
+                memory.HasSettledContents(address, length) ||
+                (scheduler.HasOnlyPresentationCompletions && memory.IsRangeUncached(address, length)));
     }
 
     private static bool IsUnmapOutsideGpuMemory(ulong address, ulong length) =>
@@ -4922,13 +4923,17 @@ public static partial class KernelMemoryCompatExports
                             _ => unchecked((int)argumentSource.NextGpArg())
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        if (showSign && value >= 0)
+                        var formatted = PrintfNumbers.ApplyIntegerPrecision(
+                            value.ToString(CultureInfo.InvariantCulture).TrimStart('-'),
+                            precision);
+                        if (value < 0)
+                            formatted = "-" + formatted;
+                        else if (showSign)
                             formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
+                        else if (spaceForSign)
                             formatted = " " + formatted;
 
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign && precision < 0));
                     }
                     break;
 
@@ -4942,8 +4947,10 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = value.ToString(CultureInfo.InvariantCulture);
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        var formatted = PrintfNumbers.ApplyIntegerPrecision(
+                            value.ToString(CultureInfo.InvariantCulture),
+                            precision);
+                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign && precision < 0));
                     }
                     break;
 
@@ -4958,14 +4965,14 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = specifier == 'x'
-                            ? value.ToString("x", CultureInfo.InvariantCulture)
-                            : value.ToString("X", CultureInfo.InvariantCulture);
+                        var formatted = PrintfNumbers.ApplyIntegerPrecision(
+                            value.ToString(specifier == 'x' ? "x" : "X", CultureInfo.InvariantCulture),
+                            precision);
 
                         if (alternateForm && value != 0)
                             formatted = specifier == 'x' ? "0x" + formatted : "0X" + formatted;
 
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign && precision < 0));
                     }
                     break;
 
@@ -4979,11 +4986,11 @@ public static partial class KernelMemoryCompatExports
                             _ => (uint)argumentSource.NextGpArg()
                         };
 
-                        var formatted = Convert.ToString((long)value, 8);
-                        if (alternateForm && value != 0)
+                        var formatted = PrintfNumbers.ApplyIntegerPrecision(Convert.ToString((long)value, 8), precision);
+                        if (alternateForm && !formatted.StartsWith('0'))
                             formatted = "0" + formatted;
 
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign && precision < 0));
                     }
                     break;
 
@@ -5066,20 +5073,17 @@ public static partial class KernelMemoryCompatExports
                     {
                         var value = argumentSource.NextFloatArg();
 
-                        var formatStr = precision >= 0
-                            ? $"{{0:{specifier}{precision}}}"
-                            : $"{{0:{specifier}}}";
-                        var formatted = string.Format(
-                            CultureInfo.InvariantCulture,
-                            formatStr,
-                            value);
-
-                        if (showSign && value >= 0)
+                        var formatted = PrintfNumbers.FormatDouble(value, specifier, precision, alternateForm);
+                        if (showSign && !double.IsNegative(value))
                             formatted = "+" + formatted;
-                        else if (spaceForSign && value >= 0)
+                        else if (spaceForSign && !double.IsNegative(value))
                             formatted = " " + formatted;
 
-                        sb.Append(PadString(formatted, width, leftAlign, padWithZero && !leftAlign));
+                        sb.Append(PadString(
+                            formatted,
+                            width,
+                            leftAlign,
+                            padWithZero && !leftAlign && double.IsFinite(value)));
                     }
                     break;
 
@@ -5118,9 +5122,10 @@ public static partial class KernelMemoryCompatExports
         if (width <= str.Length)
             return str;
 
-        var padChar = padWithZero ? '0' : ' ';
-        var padLength = width - str.Length;
-        var padding = new string(padChar, padLength);
+        if (padWithZero)
+            return PrintfNumbers.PadWithZeros(str, width);
+
+        var padding = new string(' ', width - str.Length);
 
         return leftAlign ? str + padding : padding + str;
     }
@@ -7895,7 +7900,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         var size = isDirectory ? 65536L : (long)archive.GetFileSize(node);
-        var archiveTime = InheritedFiles.GetStamp(archive.Path).LastWriteTimeUtc;
+        var archiveTime = InheritedFiles.GetLastWriteTimeUtc(archive.Path);
         return TryWriteKernelStat(ctx, statAddress, isDirectory, size, archiveTime, archiveTime, archiveTime, hostPath);
     }
 

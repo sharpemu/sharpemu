@@ -248,12 +248,16 @@ public sealed unsafe partial class RenderHostDeviceTests
     // The words of an HTile fill say whether it clears the depth: a depth field (ZMASK, bits 3:0) of 0 is a cleared tile, 13 an expanded
     // one that holds the clear value (0.75 here). A fill with expanded words (15), with or without stencil, keeps what a pass drew (0)
     // and the memory of a layer no pass rendered (0.25). A layer the fill does not reach still loads the clear a new surface starts with.
+    // A compressed tile (1) whose depth bounds are both 1 or both 0 has that depth.
     [Theory]
     [InlineData(0xFFFFFFFFu, 2u, 0f, 0.25f)]
     [InlineData(0xFFFFF30Fu, 2u, 0f, 0.25f)]
     [InlineData(0xFFFFFFFFu, 1u, 0f, 0.75f)]
     [InlineData(0xFFFFFFF0u, 2u, 0.75f, 0.75f)]
     [InlineData(0xFFFFFFFDu, 2u, 0.75f, 0.75f)]
+    [InlineData(0xFFFFFFF1u, 2u, 1f, 1f)]
+    [InlineData(0xFFFFFFF1u, 1u, 1f, 0.75f)]
+    [InlineData(0x00000001u, 2u, 0f, 0f)]
     public void AnHtileFill_ClearsTheDepthOnlyWithWordsThatReadAsClear(uint word, uint layers, float first, float second)
     {
         if (!Ready()) return;

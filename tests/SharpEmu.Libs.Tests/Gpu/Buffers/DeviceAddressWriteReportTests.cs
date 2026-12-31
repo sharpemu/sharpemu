@@ -56,6 +56,29 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    [Fact]
+    public void AStoreNoScanHasToldOfMayLieInAnyRange()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var other = address + 0x10000;
+        IGuestBufferStore store = harness.Cache;
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false, allowStream: false);
+            Assert.False(store.MayTakeShaderStores(other, 0x10000));
+            harness.StoreUnnoticed(buffer, offset + 0x100, 0x12345678);
+            Assert.True(store.MayTakeShaderStores(other, 0x10000));
+            harness.Cache.ProcessFaultBuffer();
+            Assert.True(store.MayTakeShaderStores(other, 0x10000));
+            harness.Scheduler.Finish();
+            harness.Scheduler.RunCompletedOperations();
+            Assert.False(store.MayTakeShaderStores(other, 0x10000));
+        });
+        harness.Shutdown();
+    }
+
     // The cache learns where such a store went from the scan behind it. A read of the stream between the two, of a page the GPU owns already, still gets
     // the stored bytes. submitted: the store has been submitted, but nobody waited for it. ownThread: the stream runs ahead of the GPU queue.
     [Theory]

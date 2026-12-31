@@ -26,6 +26,7 @@ public sealed class TrackedRegion
     private readonly CpuDirtySummary? _summary;
     private readonly GuestPageTracker? _owner;
     private bool _gpuProtectionQueued;
+    private PageMask _leftAlone;
 
     public static long TakeHotUploadsSkipped() => Interlocked.Exchange(ref _hotUploadsSkipped, 0);
     private int _cpuDirtyVersion;
@@ -204,7 +205,7 @@ public sealed class TrackedRegion
         }
 
         if (quiet.None) return 0;
-        var arm = quiet & _cpuDirty & _writable & ~_gpuDirty;
+        var arm = quiet & _cpuDirty & _writable & ~_gpuDirty & ~_leftAlone;
         if (_prearmExcluded.Any)
         {
             if (now - _prearmExcludedSince >= 4 * System.Diagnostics.Stopwatch.Frequency)
@@ -378,6 +379,7 @@ public sealed class TrackedRegion
         {
             bits.SetRangeAndClear(start, end, ref _recentCpuUploads, ref _repeatedCpuWrites, ref _hotCpuWrites);
             _gpuEver.SetRange(start, end);
+            NoteLeftPagesUsed(start, end);
         }
         else if (enable)
         {
@@ -434,6 +436,7 @@ public sealed class TrackedRegion
             return;
         }
 
+        NoteLeftPagesUsed(start, end);
         var upload = new PageMask(_cpuDirty, start, end);
         var dedupeHotPages = preserveHotPages && uploadBatch >= 0;
         if (dedupeHotPages)
@@ -476,9 +479,43 @@ public sealed class TrackedRegion
         }
     }
 
+    internal PageMask LeftAlone => _leftAlone;
+
+    internal bool LeavesAny(ulong offset, ulong size)
+    {
+        var (start, end) = GetPageRange(BaseAddress + offset, size);
+        return _leftAlone.AnyInRange(start, end);
+    }
+
+    internal bool LeavePages(ulong offset, ulong size)
+    {
+        var (start, end) = GetPageRange(BaseAddress + offset, size);
+        if (_gpuDirty.AnyInRange(start, end)) return false;
+        _leftAlone.SetRange(start, end);
+        return true;
+    }
+
+    internal void TakePagesBack(ulong offset, ulong size)
+    {
+        var (start, end) = GetPageRange(BaseAddress + offset, size);
+        _leftAlone.UnsetRange(start, end);
+    }
+
+    internal void NoteLeftPagesUsed(int start, int end)
+    {
+        if (!_leftAlone.AnyInRange(start, end)) return;
+        const int groupPages = (int)(UnreadPageRule.GroupBytes / PageBytes);
+        for (var group = start / groupPages * groupPages; group < end; group += groupPages)
+        {
+            if (!_leftAlone.AnyInRange(group, group + groupPages)) continue;
+            _leftAlone.UnsetRange(group, group + groupPages);
+            _owner?.UnreadPages?.NoteUsed(BaseAddress + (ulong)group * PageBytes);
+        }
+    }
+
     public PageMask TakeCpuDirtyPages(in PageMask candidates)
     {
-        var taken = _cpuDirty & candidates;
+        var taken = _cpuDirty & candidates & ~_leftAlone;
         if (taken.None)
         {
             return taken;

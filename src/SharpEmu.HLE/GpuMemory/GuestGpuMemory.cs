@@ -863,6 +863,10 @@ public sealed class GuestGpuMemory : IDisposable
     public bool AwaitsGuestWrites(ulong address, ulong size) =>
         Buffers?.AwaitsGuestWrites(address, size) == true || Images?.AwaitsGuestWrites(address, size) == true;
 
+    public bool HasSettledContents(ulong address, ulong size) =>
+        address != 0 && size != 0 && new GuestSpan(address, size).IsValid && !AwaitsGuestWrites(address, size) &&
+        Buffers?.MayTakeShaderStores(address, size) != true;
+
     public bool IsRangeUncached(ulong address, ulong size) =>
         address != 0 && size != 0 && new GuestSpan(address, size).IsValid && Buffers?.IsRangeUncached(address, size) == true &&
         Images?.IsRangeUncached(address, size) == true;

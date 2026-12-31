@@ -293,11 +293,10 @@ public static class AudioOut2Exports
     private static readonly object HostSubmitGate = new();
     private static Func<uint, IHostAudioStream?>? _streamFactoryForTests;
 
-    // The controller's own output device, opened once on first need: the pad speaker port plays on its first two
-    // channels and the vibration port on its actuators, the last two (when the device has them). Without it both ports
-    // stay silent, as before.
-    private static IHostAudioStream? ControllerBackend;
-    private static bool ControllerOpenTried;
+    // The controller's own output device, opened once per context on first need: the pad speaker port plays on its first
+    // two channels and the vibration port on its actuators, the last two (when the device has them). Without it both
+    // ports stay silent, as before.
+    private static readonly Dictionary<ulong, IHostAudioStream?> ControllerBackends = [];
     private static Func<uint, IHostAudioStream?>? _controllerFactoryForTests;
 
     [SysAbiExport(
@@ -491,6 +490,14 @@ public static class AudioOut2Exports
 
             Interlocked.Exchange(ref removedPort.PcmData, null);
             removedPort.PcmAddress = 0;
+        }
+
+        lock (HostBackendGate)
+        {
+            if (ControllerBackends.Remove(contextHandle, out var controller))
+            {
+                controller?.Dispose();
+            }
         }
 
         return SetReturn(ctx, 0);
@@ -1666,7 +1673,7 @@ public static class AudioOut2Exports
                     }
                 }
 
-                if (controllerMix is not null && ControllerBackend is { } controller)
+                if (controllerMix is not null && EnsureControllerBackend(context.Handle, context.Frequency) is { } controller)
                 {
                     var controllerOutput = ArrayPool<byte>.Shared.Rent(frames * ControllerChannelCount * sizeof(float));
                     try
@@ -2093,9 +2100,12 @@ public static class AudioOut2Exports
             PrimaryBackendFloat = false;
             SecondaryBackendFloat = false;
             PrimaryContextHandle = 0;
-            ControllerBackend?.Dispose();
-            ControllerBackend = null;
-            ControllerOpenTried = false;
+            foreach (var controller in ControllerBackends.Values)
+            {
+                controller?.Dispose();
+            }
+
+            ControllerBackends.Clear();
         }
 
         Volatile.Write(ref _streamFactoryForTests, null);
@@ -2186,25 +2196,24 @@ public static class AudioOut2Exports
 
     // A pad speaker or vibration port plays on the controller's own output device, when the host has one.
     private static bool ControllerTakes(PortState port) =>
-        IsControllerPort(port.PortType) && EnsureControllerBackend(port.SamplingFrequency) is not null;
+        IsControllerPort(port.PortType) && EnsureControllerBackend(port.ContextHandle, port.SamplingFrequency) is not null;
 
-    private static IHostAudioStream? EnsureControllerBackend(uint frequency)
+    private static IHostAudioStream? EnsureControllerBackend(ulong contextHandle, uint frequency)
     {
         lock (HostBackendGate)
         {
-            if (ControllerOpenTried)
+            if (ControllerBackends.TryGetValue(contextHandle, out var backend))
             {
-                return ControllerBackend;
+                return backend;
             }
 
-            ControllerOpenTried = true;
             var maxQueuedBytes = (int)(frequency * ControllerChannelCount * sizeof(float) * (long)ControllerQueueLimitMilliseconds / 1000);
             try
             {
                 if (Volatile.Read(ref _streamFactoryForTests) is not null)
                 {
                     // Tests choose the controller; without one there is none.
-                    ControllerBackend = Volatile.Read(ref _controllerFactoryForTests)?.Invoke(frequency);
+                    backend = Volatile.Read(ref _controllerFactoryForTests)?.Invoke(frequency);
                 }
                 else if (SdlHostAudio.TryOpenControllerStream(
                              HostPlatform.Current.Audio,
@@ -2214,7 +2223,7 @@ public static class AudioOut2Exports
                 {
                     if (channels == ControllerChannelCount)
                     {
-                        ControllerBackend = stream;
+                        backend = stream;
                     }
                     else
                     {
@@ -2224,11 +2233,11 @@ public static class AudioOut2Exports
             }
             catch (Exception exception)
             {
-                ControllerBackend = null;
                 Console.Error.WriteLine($"[LOADER][WARN] AudioOut2 controller output unavailable: {exception.Message}");
             }
 
-            return ControllerBackend;
+            ControllerBackends[contextHandle] = backend;
+            return backend;
         }
     }
 

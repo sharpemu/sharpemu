@@ -148,6 +148,32 @@ public sealed class MappingDrainTests
         Assert.Equal(publication, published);
     }
 
+    [Fact]
+    public void ReleasesHeldForAnUnjoinedSliceDoNotRepeatTheDrain()
+    {
+        var device = new FakeTickDevice { CompleteOnSubmit = true };
+        using var scheduler = NewActiveScheduler(device);
+        using var memory = CreateMemory(scheduler);
+        var released = false;
+        var slice = scheduler.BeginSliceCut();
+        scheduler.QueueCompletionAction(() => released = true);
+
+        memory.RunMappingChange(() =>
+        {
+            memory.Unregister(Address, Size);
+            memory.Unregister(Address + Size, Size);
+        });
+
+        Assert.Single(device.Submits);
+        Assert.False(released);
+
+        scheduler.NoteSliceJoined(slice);
+        scheduler.FinishMemoryAccess();
+
+        Assert.Equal(2, device.Submits.Count);
+        Assert.True(released);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

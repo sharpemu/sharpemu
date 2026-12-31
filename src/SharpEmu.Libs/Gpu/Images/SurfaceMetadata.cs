@@ -35,6 +35,7 @@ public sealed class SurfaceMetadata
         {
             _clearMask = value;
             _staleMask = 0;
+            _fixedDepthMask = 0;
             StencilClearMask = 0;
             _upperSlicesClear = value == uint.MaxValue;
             _upperSliceExceptions.Clear();
@@ -49,6 +50,7 @@ public sealed class SurfaceMetadata
     {
         if (slice < 32)
         {
+            _fixedDepthMask &= ~(1u << (int)slice);
             if (clear) _staleMask &= ~(1u << (int)slice);
             if (clear) _clearMask |= 1u << (int)slice;
             else _clearMask &= ~(1u << (int)slice);
@@ -62,6 +64,19 @@ public sealed class SurfaceMetadata
             _upperSliceExceptions.Add(slice);
         }
     }
+
+    // HTile: the cleared slices below 32 whose words name the depth themselves, whatever DB_DEPTH_CLEAR holds, and those of them at 1.
+    private uint _fixedDepthMask;
+    private uint _fixedDepthOnes;
+
+    internal void SetFixedDepth(uint slices, float? depth)
+    {
+        _fixedDepthMask = depth is null ? _fixedDepthMask & ~slices : _fixedDepthMask | slices;
+        _fixedDepthOnes = depth == 1f ? _fixedDepthOnes | slices : _fixedDepthOnes & ~slices;
+    }
+
+    internal float? FixedDepth(uint slice) =>
+        slice >= 32 || (_fixedDepthMask & (1u << (int)slice)) == 0 ? null : (_fixedDepthOnes & (1u << (int)slice)) != 0 ? 1f : 0f;
 
     // HTile: the slices below 32 whose words the last fill left with a stencil field (bits 9:8) of 0. Where the HTile holds
     // stencil, the plane reads as the stencil clear value; the first bind that uses stencil loads it.

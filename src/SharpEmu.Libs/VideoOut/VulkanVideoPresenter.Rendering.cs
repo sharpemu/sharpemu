@@ -414,8 +414,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 return size;
             }
 
+            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
             if (!valid || !_guestMemory.CanRead(address, 1))
             {
+                if (valid && candidate && !_worker && _guestBacking.MayHoldBackedBytes(address, size) &&
+                    _bufferCache.SparseBindingSize(address, size) is var pieces and not 0)
+                {
+                    sparse = true;
+                    return pieces;
+                }
+
                 if (allowUnmappedStart)
                 {
                     return 0;
@@ -441,11 +449,15 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.{context}");
             }
 
-            // A raw read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
+            if (EndsAtFirstGap(address, size, out var prefix) || prepared is null)
+            {
+                return prefix;
+            }
+
+            // A read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
             // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
             // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
             // leaves the range to it.
-            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
             if (candidate && _worker)
             {
                 throw Serial("partly mapped buffer range", resumable: true);
@@ -462,7 +474,14 @@ internal static unsafe partial class VulkanVideoPresenter
                 return kept;
             }
 
-            return MappedPrefix(address, size);
+            NoteBufferCutAtGap(prepared, bufferIndex, address, size, prefix);
+            return prefix;
+        }
+
+        private bool EndsAtFirstGap(ulong address, ulong size, out ulong prefix)
+        {
+            prefix = MappedPrefix(address, size);
+            return !_guestBacking.MayHoldBackedBytes(address + prefix, size - prefix);
         }
 
         // The mapped part of a range from its start, whose first byte is mapped; a later mapping must not hide a gap.
@@ -491,9 +510,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return clamped;
         }
 
-        // Only a storage buffer the shader reads raw: a written range would need its writes tracked across the unmapped pages, and
-        // a formatted one binds a texel view sized by element count.
-        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written && !resource.Formatted;
+        // Only a storage buffer the shader reads: a written range would need its writes tracked across the unmapped pages.
+        private static bool IsSparseCandidate(SharpEmu.ShaderCompiler.Resources.BufferResource resource) => !resource.Written;
 
         public ResourceSlotIdentifier FindAttachment(ref ImageRequest request, ref Extent2D extent, bool exactFormat)
         {
@@ -657,6 +675,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Span<ImageAspectFlags> layers = stackalloc ImageAspectFlags[(int)view.LayerCount];
             var pending = _imageCache.PendingHtileClears(htile, view.BaseLayer, view.LayerCount, layers) & planes;
             foreach (ref var layer in layers) layer &= planes;
+            float DepthOf(int layer) => _imageCache.FixedHtileClear(htile, view.BaseLayer + (uint)layer) ?? value.Depth;
             if (pending == 0 || (onlyMixed && !layers.ContainsAnyExcept(layers[0]))) return 0;
 
             EndRendering();
@@ -667,7 +686,8 @@ internal static unsafe partial class VulkanVideoPresenter
             for (int first = 0, end; first < layers.Length; first = end)
             {
                 var cleared = layers[first];
-                for (end = first + 1; end < layers.Length && layers[end] == cleared;) end++;
+                var depth = DepthOf(first);
+                for (end = first + 1; end < layers.Length && layers[end] == cleared && DepthOf(end) == depth;) end++;
                 if (cleared == 0) continue;
                 var part = view with { BaseLayer = view.BaseLayer + (uint)first, LayerCount = (uint)(end - first) };
                 if ((cleared & ImageAspectFlags.DepthBit) != 0) ConsumeHtileClears(htile, part.BaseLayer, part.LayerCount);
@@ -679,7 +699,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     ImageLayout = ImageLayout.General,
                     LoadOp = AttachmentLoadOp.Clear,
                     StoreOp = AttachmentStoreOp.Store,
-                    ClearValue = new ClearValue { DepthStencil = value },
+                    ClearValue = new ClearValue { DepthStencil = value with { Depth = depth } },
                 };
                 var rendering = new RenderingInfo
                 {
@@ -722,10 +742,17 @@ internal static unsafe partial class VulkanVideoPresenter
             var layers = resolution.Request.View.LayerCount;
             // The stencil clear waits for a bind that uses stencil: only that one claims the plane.
             var loadsStencil = LoadsHtileStencil(in depth);
-            var mixedClear = resolution.HasHtile && layers > 1 ? ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
+            // The pass loads one register value for all its layers; a depth that the HTile words name is cleared ahead of it.
+            var fixedDepth = false;
+            for (var index = layer; resolution.HasHtile && !fixedDepth && index < layer + layers; index++)
+            {
+                fixedDepth = _imageCache.FixedHtileClear(resolution.HtileAddress, index) is not null;
+            }
+
+            var mixedClear = resolution.HasHtile && (layers > 1 || fixedDepth) ? ClearPendingLayers(_imageCache.GetImage(depth.Image), resolution.HtileAddress,
                 resolution.Request.View, new Extent2D(resolution.Width, resolution.Height),
                 new ClearDepthStencilValue(depth.Target.State.DepthClearValue, depth.Target.State.StencilClearValue),
-                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: true) : 0;
+                loadsStencil ? ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit, onlyMixed: !fixedDepth) : 0;
             var metadataClear = resolution.HasHtile && _imageCache.IsMetadataCleared(resolution.HtileAddress, layer);
             if (metadataClear || resolution.HasHtile && depth.Target.State.DepthClearEnabled)
             {
@@ -2505,11 +2532,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool IsWholeMetadata(ulong address, ulong size) => _imageCache.IsWholeMetadata(address, size);
 
+        public bool IsHtileSlice(ulong address, ulong size) => _imageCache.IsHtileSlice(address, size);
+
         public bool ClearMetadata(ulong address, uint? word, ulong size)
         {
             if (_worker)
             {
-                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc ? false : throw HandBackMetadataWrite("metadata clear");
+                return _imageCache.PeekSurfaceMetadataKind(address) is null or SurfaceMetadataKind.PendingDcc or SurfaceMetadataKind.Dcc && !IsHtileSlice(address, size) ? false : throw HandBackMetadataWrite("metadata clear");
             }
 
             EnsureBatchedGuestCommands();

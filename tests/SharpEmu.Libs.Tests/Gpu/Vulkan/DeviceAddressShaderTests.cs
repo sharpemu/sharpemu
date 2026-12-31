@@ -827,6 +827,23 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
     }
 
     [Fact]
+    public void WatchedPage_ReturnsTheGuestBytesAndIsReported()
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true))
+        {
+            return;
+        }
+
+        var run = new Run(vulkan, LoadProgram("GlobalLoadDword", offset: 8));
+        var data = run.MapPage(GuestBase, Pattern(64), watched: true);
+        run.Dispatch(GuestBase);
+        Assert.Equal(ReadWord(data, 8), run.ResultWord(0));
+        Assert.Equal(1u << (int)((GuestBase >> Gen5SpirvTranslator.DeviceAddressPageBits) & 31), run.FaultWord(GuestBase));
+        run.Finish(output, nameof(WatchedPage_ReturnsTheGuestBytesAndIsReported));
+    }
+
+    [Fact]
     public void MissingPage_RecordsAFaultAndReadsZero()
     {
         var vulkan = fixture.Vulkan;
@@ -1617,6 +1634,7 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         private readonly ulong[] _callArguments;
         private readonly ulong[] _callTargets;
         private GpuBuffer? _pageTable;
+        private readonly HashSet<ulong> _watched = [];
 
         public Run(HeadlessVulkan vulkan, Gen5ShaderProgram program, uint threadCount = 1, ulong tableEntries = TableEntries,
             uint localSize = 0, uint waveSize = 32, bool subgroup32 = false, bool preserveFloat = false)
@@ -1651,8 +1669,9 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
 
         public void MapResult(ulong guestPage) => _pages[guestPage] = _result;
 
-        public byte[] MapPage(ulong guestPage, byte[] bytes)
+        public byte[] MapPage(ulong guestPage, byte[] bytes, bool watched = false)
         {
+            if (watched) _watched.Add(guestPage);
             _pages[guestPage] = _runner.CreateBuffer(bytes, PageSize);
             return bytes;
         }
@@ -1660,7 +1679,7 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         public void Dispatch(ulong guestAddress, (ulong Base, ulong Size)? writtenRange = null, ulong shaderBase = 0,
             ulong[]? callTargets = null, (uint First, uint End) lanes = default)
         {
-            _pageTable = _runner.CreatePageTable(_tableEntries, _pages.Select(page => (page.Key, page.Value, 0ul)));
+            _pageTable = _runner.CreatePageTable(_tableEntries, _pages.Select(page => (page.Key, page.Value, _watched.Contains(page.Key) ? Gen5SpirvTranslator.WatchedPageBit : 0ul)));
             var registers = new uint[256];
             registers[AddressLow] = (uint)guestAddress;
             registers[AddressHigh] = (uint)(guestAddress >> 32);

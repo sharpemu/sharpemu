@@ -13,6 +13,19 @@ public static partial class AgcExports
 
     private const OrbisGen2Result InvalidAcquireMemPacketResult = unchecked((OrbisGen2Result)0x8A6C000C);
 
+    [SysAbiExport(Nid = "Lkf86B98qPc", ExportName = "sceAgcGetPacketSize",
+        Target = Generation.Gen5, LibraryName = "libSceAgc")]
+    public static int GetPacketSize(CpuContext ctx)
+    {
+        var packet = ctx[CpuRegister.Rdi];
+        if (packet == 0 || (packet & 3) != 0)
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+        if (!TryReadUInt32(ctx, packet, out var header))
+            return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
+        ctx[CpuRegister.Rax] = PacketHeader.Length(header);
+        return (int)ctx[CpuRegister.Rax];
+    }
+
     [SysAbiExport(Nid = "K2mciNVxUCE", ExportName = "sceAgcSetNop",
         Target = Generation.Gen5, LibraryName = "libSceAgc")]
     public static int SetNop(CpuContext ctx)

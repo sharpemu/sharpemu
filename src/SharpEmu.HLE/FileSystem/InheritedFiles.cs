@@ -130,6 +130,9 @@ public static class InheritedFiles
         return (info.Length, info.LastWriteTimeUtc);
     }
 
+    public static DateTime GetLastWriteTimeUtc(string path) =>
+        TryGet(path, out var inherited) ? inherited.LastWriteTimeUtc : File.GetLastWriteTimeUtc(path);
+
     private static InheritedFile? TryDescribe(nint handle, string path)
     {
         try

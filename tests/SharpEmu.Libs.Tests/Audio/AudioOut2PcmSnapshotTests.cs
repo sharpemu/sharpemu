@@ -172,6 +172,39 @@ public sealed class AudioOut2PcmSnapshotTests : IDisposable
     }
 
     [Fact]
+    public void ContextPush_KeepsControllerPortsOfDifferentContextsOnSeparateStreams()
+    {
+        var controllers = new List<RecordingAudioStream>();
+        AudioOut2Exports.SetStreamFactoryForTests(_ => new RecordingAudioStream());
+        AudioOut2Exports.SetControllerFactoryForTests(_ =>
+        {
+            controllers.Add(new RecordingAudioStream());
+            return controllers[^1];
+        });
+
+        var speakerContext = CreateContext(grainSamples: 64);
+        var hapticContext = CreateContext(grainSamples: 64);
+        var padSpeaker = CreateSigned16StereoPort(speakerContext, FirstPortOutAddress, portType: 3);
+        var vibration = CreateSigned16StereoPort(hapticContext, SecondPortOutAddress, portType: 6);
+        WritePcmAttribute();
+        Assert.True(_memory.TryWrite(SharedPcmAddress, StereoPcm(16384, 16384)));
+        for (var grain = 0; grain < 2; grain++)
+        {
+            SetPcmAttribute(padSpeaker);
+            SetPcmAttribute(vibration);
+            foreach (var context in new[] { speakerContext, hapticContext })
+            {
+                _ctx[CpuRegister.Rdi] = context;
+                _ctx[CpuRegister.Rsi] = 0;
+                Assert.Equal(0, AudioOut2Exports.AudioOut2ContextPush(_ctx));
+            }
+        }
+
+        Assert.Equal(2, controllers.Count);
+        Assert.All(controllers, controller => Assert.Equal(2, controller.Submissions.Count));
+    }
+
+    [Fact]
     public void PortGetState_ReportsTheControllerSpeakerForAPadSpeakerPortItPlays()
     {
         AudioOut2Exports.SetStreamFactoryForTests(_ => new RecordingAudioStream());

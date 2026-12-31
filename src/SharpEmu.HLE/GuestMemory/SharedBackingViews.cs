@@ -744,6 +744,30 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
     }
 
+    public bool OverlapsWithoutLock(ulong address, ulong size)
+    {
+        if (size == 0 || ulong.MaxValue - address < size || _disposed)
+        {
+            return false;
+        }
+
+        var last = ViewRecordTree.FindAtOrBelow(Volatile.Read(ref _snapshot), address + size - 1);
+        return last.Size != 0 && last.Address + last.Size > address;
+    }
+
+    public bool Overlaps(ulong address, ulong size)
+    {
+        if (OverlapsWithoutLock(address, size))
+        {
+            return true;
+        }
+
+        lock (_lock)
+        {
+            return OverlapsWithoutLock(address, size);
+        }
+    }
+
     // The views from the address on, one behind the other, up to the end of the range.
     public List<(ulong Address, ulong Size)> ViewsIn(ulong address, ulong size)
     {

@@ -23,6 +23,8 @@ public interface IGuestBufferStore
     // the GPU copy has included.
     bool AwaitsGuestWrites(ulong address, ulong size) => true;
 
+    bool MayTakeShaderStores(ulong address, ulong size) => true;
+
     // Called on the GPU queue as the range is unmapped: what is mapped there next is other memory.
     void NoteUnmapped(ulong address, ulong size)
     {

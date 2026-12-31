@@ -1760,8 +1760,9 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_guestMemory.CanRead(address, size))
             {
                 if (!_guestMemory.CanRead(address, 1)) return MissDirect(DirectMiss.Unreadable);
-                if (!formatted && _bufferCache.SparseBindingSize(address, size) != 0) return MissDirect(DirectMiss.Sparse);
-                size = MappedPrefix(address, size);
+                if (!EndsAtFirstGap(address, size, out var prefix) && _bufferCache.SparseBindingSize(address, size) != 0)
+                    return MissDirect(DirectMiss.Sparse);
+                size = prefix;
             }
 
             GpuBuffer buffer;

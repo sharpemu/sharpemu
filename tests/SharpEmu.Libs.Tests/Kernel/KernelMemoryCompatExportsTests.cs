@@ -97,6 +97,50 @@ public sealed class KernelMemoryCompatExportsTests
     }
 
     [Theory]
+    [InlineData("%f", 0.5, "0.500000")]
+    [InlineData("%ff", 64.0, "64.000000f")]
+    [InlineData("float(%f)", 0.0, "float(0.000000)")]
+    [InlineData("%f", -0.0, "-0.000000")]
+    [InlineData("%.0f", 2.5, "2")]
+    [InlineData("%.2f", 0.125, "0.12")]
+    [InlineData("%#.0f", 3.0, "3.")]
+    [InlineData("%08.2f", -1.5, "-0001.50")]
+    [InlineData("%+.1f", 1.25, "+1.2")]
+    [InlineData("%e", 12345.678, "1.234568e+04")]
+    [InlineData("%.2E", 1e-120, "1.00E-120")]
+    [InlineData("%g", 100000.0, "100000")]
+    [InlineData("%g", 1000000.0, "1e+06")]
+    [InlineData("%g", 0.0001, "0.0001")]
+    [InlineData("%.3g", 0.00001234, "1.23e-05")]
+    [InlineData("%#g", 1.0, "1.00000")]
+    [InlineData("%08f", double.PositiveInfinity, "     inf")]
+    [InlineData("%F", double.NaN, "NAN")]
+    public void FloatConversions_FollowTheCStandard(string format, double value, string expected)
+    {
+        var context = new CpuContext(new FakeCpuMemory(GuestMemoryBase, 0x1000), Generation.Gen5);
+        context.SetXmmRegister(0, BitConverter.DoubleToUInt64Bits(value), 0);
+
+        Assert.Equal(expected, KernelMemoryCompatExports.FormatStringFromVarArgs(context, format, 3));
+    }
+
+    [Theory]
+    [InlineData("%.4d", -7, "-0007")]
+    [InlineData("%05d", -7, "-0007")]
+    [InlineData("%06.3d", 7, "   007")]
+    [InlineData("%.0d", 0, "")]
+    [InlineData("%.8x", 0xABC, "00000abc")]
+    [InlineData("%#06x", 0xAB, "0x00ab")]
+    [InlineData("%#.3o", 8, "010")]
+    [InlineData("%.3u", 5, "005")]
+    public void IntegerConversions_HonorPrecisionAndSign(string format, int value, string expected)
+    {
+        var context = new CpuContext(new FakeCpuMemory(GuestMemoryBase, 0x1000), Generation.Gen5);
+        context[CpuRegister.Rcx] = unchecked((ulong)(long)value);
+
+        Assert.Equal(expected, KernelMemoryCompatExports.FormatStringFromVarArgs(context, format, 3));
+    }
+
+    [Theory]
     [InlineData("a/b/c.xml", '/', 1, 3)]
     [InlineData("a/b/c.xml", '.', 5, 5)]
     [InlineData("a/b/c.xml", 'z', -1, -1)]

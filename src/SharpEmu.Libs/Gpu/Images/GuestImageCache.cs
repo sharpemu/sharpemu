@@ -18,10 +18,15 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 {
     private const ulong TicksBeforeRemoval = 32;
     private const ulong ParkedFramesBeforeRemoval = 8;
-    private const int ParkedImageLimit = 64;
+    private const ulong ParkedFramesNearBudget = 3;
+    private const int ParkedImageLimit = 512;
+    private const int ParkedOverlapLimit = 64;
+    private const ulong ParkedBytesLimit = 2048 * MiB;
     // Near the memory budget. A frame of a world load takes seconds, and the images parked in it held a gigabyte.
     private const long ParkedMillisecondsNearBudget = 1000;
-    private readonly List<ResourceSlotIdentifier> _parked = new();
+    private readonly List<ParkedImage> _parked = new();
+    private ulong _parkedBytes;
+    private int _uncheckedParks;
     private const ulong MiB = 1024 * 1024;
 
     private readonly GpuDeviceInfo _device;
@@ -649,7 +654,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             if (exactMatch) _exactImageMatches++;
             else _overlapImageMatches++;
         }
-        if (!result.IsValid && !TryUnparkImage(request.Description, out result))
+        if (!result.IsValid && !TryUnparkImage(in request, exactFormat, out result))
         {
             if (RenderPhaseProfile.Enabled)
             {
