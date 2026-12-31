@@ -50,4 +50,20 @@ public sealed class GcFootprintTests
         Assert.DoesNotContain(GcFootprint.MissingDefaults(compact, env.GetValueOrDefault),
             pair => pair.Key == "DOTNET_GCGen1MaxBudget");
     }
+
+    [Theory]
+    [InlineData(-1L, 0L)]
+    [InlineData(16L << 30, (16L << 30) / 5)]
+    [InlineData((16L << 30) + 1, 0L)]
+    [InlineData(32L << 30, 0L)]
+    public void OnlyASmallHostReservesAWorkingSet(long total, long reserved) =>
+        Assert.Equal(reserved, HostWorkingSet.ReservedBytes(total));
+
+    [Fact]
+    public void AWorkingSetCanBeReservedAndGivenBack()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        Assert.True(HostWorkingSet.TryReserve(64L << 20, 1L << 30));
+        Assert.True(HostWorkingSet.TryReserve(1L << 20, 1L << 30));
+    }
 }

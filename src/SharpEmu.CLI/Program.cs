@@ -463,6 +463,7 @@ internal static partial class Program
                         VideoOutExports.NotifyHostInterrupt();
                     });
 
+                HostWorkingSet.Reserve();
                 using var heapWatch = new Timer(static _ => GcFootprint.CollectGrownHeap(), null, 5_000, 5_000);
                 Console.Error.WriteLine($"[DEBUG] Running: {ebootPath}");
                 result = runtime.Run(ebootPath);
