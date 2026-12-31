@@ -55,6 +55,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private readonly StoreDiffUploads _storeDiff;
     private readonly BdaFaultProcessor _faults;
     private readonly GpuBuffer _gds;
+    internal GpuBuffer ZeroConstants { get; }
     private readonly Lazy<GpuBuffer> _imageAtomicLocks;
     private readonly Lazy<GpuBuffer> _storedPages;
     private readonly Lazy<GpuBuffer> _storedPageCopies;
@@ -115,6 +116,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         scheduler.BeforeMemoryPublication = _faults.LandKeptStores;
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
+        ZeroConstants = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AddressedFlags, SharpEmu.ShaderCompiler.ShaderCompileRequest.MaxConstantReach * sizeof(uint));
+        ZeroConstants.Mapped.Clear();
+        ZeroConstants.Flush(0, ZeroConstants.Size);
         _imageAtomicLocks = new(() =>
         {
             // Host initialization is visible on the first submission. Worker recordings can share this allocation.
@@ -3358,6 +3362,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (_storedPages.IsValueCreated) _storedPages.Value.Dispose();
         if (_storedPageCopies.IsValueCreated) _storedPageCopies.Value.Dispose();
         _gds.Dispose();
+        ZeroConstants.Dispose();
         _faults.Dispose();
     }
 

@@ -1677,6 +1677,7 @@ internal sealed partial class ShaderProgramCache
                     beforeResourceTracking: beforeTracking, waveSize: waveSize, bindlessNullDescriptors: BindlessNullDescriptors,
                     bindlessHeap: bindlessHeap, callRecords: runtimeRecords, callMarks: callMarks,
                     normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                    hostBoundsConstants: frontend is { HostBoundsConstants: true },
                     decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                     normalizeImageDescriptor: ImageNormalizer(frontend),
                     imageNormalizationVersion: frontend?.ImageNormalizationVersion,
@@ -2117,6 +2118,7 @@ internal sealed partial class ShaderProgramCache
             stableImageLimits: StableImageLimits(_host, source.Stage),
             deviceRecordCounts: DeviceRecordCountPlan.Enabled && options.DeviceRecordCounts,
             normalizeBufferDescriptor: source.Registered.Frontend?.NormalizeBufferDescriptor,
+            hostBoundsConstants: source.Registered.Frontend is { HostBoundsConstants: true },
             decodeAdditionalBufferFormat: source.Registered.Frontend?.DecodeAdditionalBufferFormat,
             normalizeImageDescriptor: ImageNormalizer(source.Registered.Frontend),
             imageNormalizationVersion: source.Registered.Frontend?.ImageNormalizationVersion,
@@ -3268,6 +3270,7 @@ internal sealed partial class ShaderProgramCache
                 callRecords: linked?.RuntimeRecords ?? false, callMarks: linked?.CallMarks ?? false,
                 deviceRecordCounts: record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                hostBoundsConstants: frontend is { HostBoundsConstants: true },
                 decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
@@ -3427,6 +3430,7 @@ internal sealed partial class ShaderProgramCache
                 stableImageLimits: host.GraphicsImageDescriptorLimits,
                 deviceRecordCounts: DeviceRecordCountPlan.Enabled && record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                hostBoundsConstants: frontend is { HostBoundsConstants: true },
                 decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
@@ -3517,6 +3521,7 @@ internal sealed partial class ShaderProgramCache
                 stableImageLimits: host.GraphicsImageDescriptorLimits,
                 deviceRecordCounts: DeviceRecordCountPlan.Enabled && record.DeviceRecordCounts,
                 normalizeBufferDescriptor: frontend?.NormalizeBufferDescriptor,
+                hostBoundsConstants: frontend is { HostBoundsConstants: true },
                 decodeAdditionalBufferFormat: frontend?.DecodeAdditionalBufferFormat,
                 normalizeImageDescriptor: frontend?.NormalizeImageDescriptor,
                 imageNormalizationVersion: frontend?.ImageNormalizationVersion,
@@ -3643,7 +3648,8 @@ internal sealed partial class ShaderProgramCache
         for (var index = 0; index < buffers.Length; index++)
         {
             var buffer = info.Buffers[index];
-            buffers[index] = new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent);
+            buffers[index] = new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent,
+                index < request.ConstantReach.Length ? request.ConstantReach[index] : 0);
         }
 
         var images = new ImageResourceInfo[info.Images.Count];

@@ -890,11 +890,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // A host buffer of the open preparation holds bytes that a shader reads through their device address; the draw
         // that consumes them retires it.
-        private ulong UploadHostBufferAddress(ReadOnlySpan<byte> bytes, string label)
+        private ulong UploadHostBufferAddress(ReadOnlySpan<byte> bytes, string label) => UploadHostBufferAddress(bytes, label, 0, out _);
+
+        private ulong UploadHostBufferAddress(ReadOnlySpan<byte> bytes, string label, BufferUsageFlags usage, out VkBuffer buffer)
         {
             var preparation = RequirePreparation();
-            var buffer = _presenter.CreateHostBuffer(bytes,
-                BufferUsageFlags.StorageBufferBit | BufferUsageFlags.ShaderDeviceAddressBit,
+            buffer = _presenter.CreateHostBuffer(bytes,
+                BufferUsageFlags.StorageBufferBit | BufferUsageFlags.ShaderDeviceAddressBit | usage,
                 out var memory, out _);
             preparation.OverflowBuffers.Add((buffer, memory));
             var addressInfo = new BufferDeviceAddressInfo
