@@ -1534,8 +1534,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
         }
 
-        NoteWrittenBehindStores(guestAddress, (ulong)data.Length);
-        HostWrites.Note(guestAddress, (ulong)data.Length);
+        NoteHostWrite(guestAddress, (ulong)data.Length);
+        WriteRegisteredBuffers(guestAddress, data);
+    }
+
+    private void NoteHostWrite(ulong guestAddress, ulong size)
+    {
+        NoteWrittenBehindStores(guestAddress, size);
+        HostWrites.Note(guestAddress, size);
+    }
+
+    private void WriteRegisteredBuffers(ulong guestAddress, ReadOnlySpan<byte> data)
+    {
         // Registered buffers are ordered and disjoint: walk only the ones the write overlaps.
         var end = guestAddress + (ulong)data.Length;
         for (var index = _registry.FindFirstOverlappingIndex(guestAddress);
@@ -2046,6 +2056,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             if (dstRegion.ImageBytes)
             {
                 images.InvalidateMemory(dstVaddr, size);
+            }
+
+            if (TryShareHostCopy(dstVaddr, srcVaddr, size))
+            {
+                PublishSharedCopy(dstVaddr, size);
+                return;
             }
 
             var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(size, 64UL * 1024));
