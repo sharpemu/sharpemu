@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
@@ -50,8 +51,8 @@ public sealed class DirectTilingTests : IClassFixture<HeadlessVulkanFixture>
     private static byte[] ReadTexels(ImageTestHarness harness, CachedImage image) =>
         harness.ReadImage(image, ImageTestHarness.WholeImageCopies(image.Description, 0), ImageTestHarness.WholeImageBytes(image.Description));
 
-    // Both directions of the direct path against the path through a linear buffer. A scratch would be an allocation of its own.
-    private static void CompareWithTheLinearPath(ImageTestHarness harness, Surface surface, uint seed, string name)
+    // The way out of the image against the path through a linear buffer. A scratch would be an allocation of its own.
+    private static GpuBuffer CompareTiling(ImageTestHarness harness, Surface surface, uint seed, string name)
     {
         var (image, regions, tiles) = (surface.Image, surface.Regions, surface.Tiles);
         var texels = ImageTestHarness.Pattern((int)ImageTestHarness.WholeImageBytes(image.Description), seed);
@@ -71,9 +72,16 @@ public sealed class DirectTilingTests : IClassFixture<HeadlessVulkanFixture>
             Assert.True(allocations == harness.Device.LiveAllocations, $"{name}: the tiling took a scratch");
         });
         Assert.True(expected.AsSpan().SequenceEqual(harness.ReadBack(tiled.Handle, 0, tiled.Size)), $"{name}: the tiled bytes differ");
+        return tiled;
+    }
+
+    private static void CompareWithTheLinearPath(ImageTestHarness harness, Surface surface, uint seed, string name)
+    {
+        var (image, regions, tiles) = (surface.Image, surface.Regions, surface.Tiles);
+        var tiled = CompareTiling(harness, surface, seed, name);
 
         // Other texels first, so that the ones a partial transfer leaves out are seen to stay.
-        var old = ImageTestHarness.Pattern(texels.Length, seed + 2);
+        var old = ImageTestHarness.Pattern((int)ImageTestHarness.WholeImageBytes(image.Description), seed + 2);
         harness.UploadImage(image, old, ImageTestHarness.WholeImageCopies(image.Description, 0));
         harness.Run(() => surface.Image.UploadFromBuffer(CollectionsMarshal.AsSpan(regions),
             harness.Tiler.Detile(tiled.Handle, 0, tiled.Size, surface.LinearSize, CollectionsMarshal.AsSpan(tiles)).Buffer, 0, surface.LinearSize));
@@ -200,6 +208,30 @@ public sealed class DirectTilingTests : IClassFixture<HeadlessVulkanFixture>
             }
         }
 
+        harness.AssertNoValidationMessages();
+    }
+
+    // A depth plane cannot take stores, so only its way out is direct. The memory behind it can hold any bits, those of no depth included.
+    [Theory]
+    [InlineData(Format.D32Sfloat, 1u)]
+    [InlineData(Format.D32Sfloat, 3u)]
+    [InlineData(Format.D32SfloatS8Uint, 1u)]
+    [InlineData(Format.D32SfloatS8Uint, 3u)]
+    public void FloatDepthLeavesItsImageWithoutALinearBuffer(Format format, uint layers)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var surface = Create(harness, format, GuestPixelFormat.Bits32Float, GuestTileMode.Depth, 301, 179, layers, 1, volume: false);
+        for (var index = 0; index < surface.Regions.Count; index++)
+        {
+            var region = surface.Regions[index];
+            region.ImageSubresource.AspectMask = ImageAspectFlags.DepthBit;
+            surface.Regions[index] = region;
+        }
+
+        var tiled = CompareTiling(harness, surface, 500, $"{format} layers={layers}");
+        Assert.False(harness.Run(() => harness.Tiler.TryDetileImage(surface.Image, CollectionsMarshal.AsSpan(surface.Regions), tiled.Handle, 0, tiled.Size, surface.LinearSize,
+            CollectionsMarshal.AsSpan(surface.Tiles), expandBlocks: false)));
         harness.AssertNoValidationMessages();
     }
 

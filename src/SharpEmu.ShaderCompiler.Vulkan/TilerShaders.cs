@@ -29,6 +29,8 @@ public enum TilerLinearSide
     Buffer,
     ArrayImage,
     VolumeImage,
+    // The 32-bit float depth of an array, which a program samples and cannot store.
+    DepthImage,
 }
 
 public enum HtileDepthEncoding
@@ -552,6 +554,14 @@ public static class TilerShaders
     private static uint CopyImageElement(ShaderModuleContext shaderModule, TilerLinearSide side, uint coord, uint tiled, uint bytes, bool toTiled)
     {
         var builder = shaderModule.Builder;
+        if (side == TilerLinearSide.DepthImage)
+        {
+            var depths = shaderModule.Plane(shaderModule.FloatType, 3, out var sampled, arrayed: true);
+            var bits = builder.AddInstruction(SpirvOp.Bitcast, shaderModule.UintType, shaderModule.Fetch(depths, shaderModule.FloatType, coord));
+            builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, shaderModule.ShiftRight(tiled, 2)), bits);
+            return sampled;
+        }
+
         var format = bytes switch
         {
             1 => SpirvImageFormat.R8ui,
@@ -593,9 +603,14 @@ public static class TilerShaders
     // Create one module for each block shape, element size, transfer direction and linear side.
     public static byte[] CreateBlockCopy(TilerBlockShape shape, uint elementBytes, bool toTiled, TilerLinearSide side = TilerLinearSide.Buffer)
     {
-        if (elementBytes is not (1 or 2 or 4 or 8 or 16))
+        if (elementBytes is not (1 or 2 or 4 or 8 or 16) || (side == TilerLinearSide.DepthImage && elementBytes != 4))
         {
             throw new ArgumentOutOfRangeException(nameof(elementBytes));
+        }
+
+        if (side == TilerLinearSide.DepthImage && !toTiled)
+        {
+            throw new ArgumentOutOfRangeException(nameof(side));
         }
 
         var shaderModule = new ShaderModuleContext(pushConstants: false);
