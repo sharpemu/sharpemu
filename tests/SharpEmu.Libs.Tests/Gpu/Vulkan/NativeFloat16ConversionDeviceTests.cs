@@ -269,6 +269,43 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         output.WriteLine($"{negativeNans} of {4 * 2046} NaN results are negative");
     }
 
+    // Results that a program widens right after it made them, and doubles as floats: each has to be the rounded half's float,
+    // not the value from before its conversion.
+    [Fact]
+    public void AWidenedResultIsTheRoundedHalf()
+    {
+        if (!Ready()) return;
+        const uint count = 1u << 14, words = 8;
+        Gen5Operand V(uint register) => Gen5Operand.Vector(register);
+        Gen5Operand Literal(uint bits) => new(Gen5OperandKind.LiteralConstant, bits);
+        Gen5Operand[] mixed = [V(4), V(5), V(5)];
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+        [
+            // v4 = index / 65536 as a float, v5 = a half in [0.125, 0.25) below the half 1.0.
+            Vop1(0, "VCvtF32U32", 4, V(1)),
+            Vop2(0, "VMulF32", 4, Literal(0x3780_0000), V(4)),
+            Vop2(0, "VAndB32", 5, Literal(0x03FF), V(1)),
+            Vop2(0, "VOrB32", 5, Literal(0x3C00_3000), V(5)),
+            Mix("VFmaMixloF16", 10, mixed, new Gen5Vop3pControl(4, 6, 0, 0, false)),
+            Mix("VFmaMixhiF16", 11, mixed, new Gen5Vop3pControl(4, 6, 0, 0, false)),
+            Vop2(0, "VLshrrevB32", 11, Operand(16), V(11)),
+            Mix("VFmaMixloF16", 12, mixed, new Gen5Vop3pControl(0, 6, 0, 0, true)),
+            Vop1(0, "VSqrtF16", 13, V(5)),
+            Vop1(0, "VRcpF16", 14, V(5)),
+            Vop1(0, "VCvtF16F32", 15, V(4)),
+            Vop1(0, "VCvtF16U16", 16, V(1)),
+            Vop3With("VMulF16", 17, Modifiers(outputModifier: 1), V(5), V(5)),
+            .. Enumerable.Range(10, (int)words).SelectMany(register => new[]
+            {
+                Vop1(0, "VCvtF32F16", (uint)register, V((uint)register)),
+                Vop2(0, "VAddF32", (uint)register, V((uint)register), V((uint)register)),
+            }),
+        ]), new byte[count * words * 4], preserveNan: true);
+        pair.Dispatch(0, count / Lanes);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"index {word / words} result {word % words}", _ => true);
+    }
+
     // Every ordered triple (a, b, c) of the value set, one 64-byte row each: the inputs, then 13 results.
     [Theory]
     [InlineData(false)]
@@ -393,6 +430,25 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[4..]));
             Assert.Equal(fused | (uint)fused << 16, BinaryPrimitives.ReadUInt32LittleEndian(results[8..]));
         }
+    }
+
+    [Fact]
+    public void HalfProductsRoundBeforeFusedMultiplyAdd()
+    {
+        if (!Ready()) return;
+        // Combining the two scale factors loses ties in 1 - 0.5 * roundToHalf(scale * input).
+        const ushort first = 0x5800;
+        var factor = new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x1C04);
+        var program = Kernel(2,
+            Mix("VPkMulF16", 4, [factor, Gen5Operand.Vector(1)], new Gen5Vop3pControl(0, 0, 0, 0, false)),
+            Mix("VPkFmaF16", 10, [Gen5Operand.Source(241), Gen5Operand.Vector(4), Gen5Operand.Source(242)],
+                new Gen5Vop3pControl(0, 2, 0, 0, false)),
+            Vop2(0, "VMulF16", 5, factor, Gen5Operand.Vector(1)),
+            Vop3(0, "VFmaF16", 11, Gen5Operand.Source(241), Gen5Operand.Vector(5), Gen5Operand.Source(242)));
+        using var pair = new KernelPair(fixture.Vulkan!, program, new byte[Lanes * 8], preserveNan: true);
+        pair.Dispatch(first, 1);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"lane {word / 2} result {word % 2}");
     }
 
     // Inline constant 248 of an f16 operand is the half 0x3118, not the f32 1/(2 pi) 0x3E22F983: the f32 value makes the
