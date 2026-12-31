@@ -1357,6 +1357,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 _segmentsKeptAcrossMaps.Increment();
             }
 
+            // In front of everything that a flush could take back.
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.NativeColorUses)) _imageCache.SynchronizeColorMetadata(use.Request);
+            foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries)) _imageCache.SynchronizeColorMetadata(entry.Request);
+
             // First, because it can make or replace images the checks below look at.
             if (requests.Heaps.Count != 0 && !PrepareSliceHeaps(segment))
             {
@@ -2635,11 +2639,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             StopBeforePendingMetadataWrite(request, image: null);
-            if (_bufferCache.HasGpuDirtyBytes(request.Description.Metadata.Range.Address, request.Description.Metadata.Range.Size) ||
-                Requests.WritesRange(request.Description.Metadata.Range))
-            {
-                throw Serial("native color metadata", resumable: true);
-            }
+            // The join reads back what the GPU wrote there in front of the segment.
+            if (Requests.WritesRange(request.Description.Metadata.Range)) throw NextSegment("native color metadata");
         }
 
         private SerialRequiredException NextSegment(string reason) => new(reason, resumable: true, beginsSegment: _segment is not { Count: 0, Draws: 0 });
@@ -2674,7 +2675,10 @@ internal static unsafe partial class VulkanVideoPresenter
             if (Requests.HasNativeColor(imageIdentifier, request)) return;
             // A clear whose only change would be its registration passes: no slice holds a clear code, so the serial
             // apply records nothing, and the join runs it in stream order. Its use is not part of the join's settled check.
-            switch (_imageCache.PredictNativeColorClear(imageIdentifier, request))
+            // Keys that the GPU wrote can hold a clear code: the join tells.
+            var keys = request.Description.Metadata.Range;
+            switch (_bufferCache.HasGpuDirtyBytes(keys.Address, keys.Size) ? NativeColorClearPrediction.ClearCode
+                : _imageCache.PredictNativeColorClear(imageIdentifier, request))
             {
                 case NativeColorClearPrediction.Settled:
                     NoteClearToCome(imageIdentifier, request);

@@ -158,10 +158,13 @@ public sealed unsafe partial class RenderHostDeviceTests
 
     // The keys of two surfaces say "cleared" when a worker records the first draws to them. The join clears them in front of the recording, each with its own
     // color and of the second one only the layer that is drawn to, and leaves nothing to the render thread. A refused recording clears with its draws.
+    // Keys that a program of the card wrote are known only when the recording joins.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void TheJoinClearsTheSurfacesARecordingDrawsTo(bool refused)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TheJoinClearsTheSurfacesARecordingDrawsTo(bool refused, bool writtenByTheCard)
     {
         if (!Ready()) return;
         using var fatal = new FatalScope();
@@ -189,7 +192,12 @@ public sealed unsafe partial class RenderHostDeviceTests
             foreach (var target in targets) new RenderExecutor(presenter.RenderHost, provider).DrawAuto(1, Banks(target), Draw());
             harness.Cache.ObtainBuffer(keys, 0x20000, isWritten: false, allowStream: false);
             harness.Cache.RefreshSnapshot();
-            harness.Write(keys, Enumerable.Repeat((byte)0x20, 0x20000).ToArray());
+            if (writtenByTheCard)
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(keys, 0x20000, isWritten: true);
+                buffer.Fill(offset, 0x20000, 0x20202020);
+            }
+            else harness.Write(keys, Enumerable.Repeat((byte)0x20, 0x20000).ToArray());
             var inline = 0;
             var sink = new SliceDrawSink();
             var resolve = new RenderExecutor(presenter.RenderHost, provider, sink);

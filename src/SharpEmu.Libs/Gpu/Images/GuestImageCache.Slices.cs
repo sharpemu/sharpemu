@@ -196,7 +196,8 @@ public sealed partial class GuestImageCache
             result = ResourceSlotIdentifier.Invalid;
         }
 
-        if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
+        var readsKeysBack = nativeClearFollows && request.Description.Metadata.NativeColorClear;
+        if (request.Role == ImageRole.ColorTarget && !readsKeysBack && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
             GuestDccMetadataNeedsSync(request.Description.Metadata.Range.Address, targetSliceSize, request.View.BaseLayer, request.View.LayerCount))
         {
             return SliceLookupFailed(SliceLookupFailure.TargetDccSync, request.Role);
@@ -305,8 +306,7 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.TextureMetadata, request.Role);
             }
 
-            var sliceSize = image.Description.DccSliceSize;
-            if (sliceSize != 0 && GuestDccMetadataNeedsSync(image.Description.Metadata.Range.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount))
+            if (TextureKeysNeedSync(image, in request, readsKeysBack))
             {
                 return SliceLookupFailed(SliceLookupFailure.TextureDccSync, request.Role);
             }
@@ -590,6 +590,14 @@ public sealed partial class GuestImageCache
         return result;
     }
 
+    // The join reads the keys of a native clear back in front of its item (SynchronizeColorMetadata).
+    private bool TextureKeysNeedSync(CachedImage image, in ImageRequest request, bool readsKeysBack)
+    {
+        var keys = image.Description.Metadata.Range;
+        return image.Description.DccSliceSize is var sliceSize and not 0 && !(readsKeysBack && keys == request.Description.Metadata.Range) &&
+            GuestDccMetadataNeedsSync(keys.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount);
+    }
+
     private bool GuestDccMetadataNeedsSync(ulong metadataAddress, ulong sliceSize, uint baseLayer, uint layerCount)
     {
         if (metadataAddress == 0 || sliceSize == 0 || layerCount == 0 ||
@@ -753,8 +761,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            var sliceSize = image.Description.DccSliceSize;
-            if (sliceSize != 0 && GuestDccMetadataNeedsSync(image.Description.Metadata.Range.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount))
+            if (TextureKeysNeedSync(image, in request, request.Description.Metadata.NativeColorClear))
             {
                 return false;
             }
@@ -765,7 +772,8 @@ public sealed partial class GuestImageCache
             return false;
         }
 
-        if (DccClearMaterializationIsNoop(image, in request))
+        // The native clear check that follows takes the rest, as in TryFindImageForSlice.
+        if (request.Description.Metadata is { NativeColorClear: true, Kind: MetadataKind.Dcc } || DccClearMaterializationIsNoop(image, in request))
         {
             return true;
         }
