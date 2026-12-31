@@ -118,13 +118,26 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
             translation.PendingWrites!.Mark(word, 128, 2);
             Assert.True(host.Memory.TryWrite(word, [5, 6, 7, 8]));
             Assert.True(host.Memory.TryWrite(word + 1, [9]));
-            Assert.False(shader.TryPeekResidentGuestBytes(word, new byte[8]));
+            var filled = new byte[8];
+            Assert.True(shader.TryPeekResidentGuestBytes(word, filled));
+            Assert.Equal([5, 9, 7, 8, 0, 0, 0, 0], filled);
             Assert.True(shader.TryPeekResidentGuestBytes(word, bytes));
             Assert.Equal([5, 9, 7, 8], bytes);
             Assert.True(shader.TryReadGuestWord(word, out var value));
             Assert.Equal(0x08070905u, value);
             translation.PendingWrites.Mark(word + 2, 1, 5);
             Assert.False(shader.TryPeekResidentGuestBytes(word, bytes));
+
+            var partial = word + 0x200;
+            host.FillBuffer(partial, 126, 0, false);
+            Assert.True(host.Memory.TryWrite(partial, [5, 6, 7, 8]));
+            Assert.False(shader.TryPeekResidentGuestBytes(partial, new byte[8]));
+            Assert.True(shader.TryPeekResidentGuestBytes(partial, bytes));
+            Assert.Equal([5, 6, 7, 8], bytes);
+
+            Assert.True(shader.TryPeekResidentGuestBytes(word + 0x40, filled));
+            translation.PendingWrites.Mark(0, 1, 100, PendingWriteKind.Unplaced);
+            Assert.False(shader.TryPeekResidentGuestBytes(word + 0x40, filled));
         })).WaitAsync(TimeSpan.FromSeconds(20));
     }
 

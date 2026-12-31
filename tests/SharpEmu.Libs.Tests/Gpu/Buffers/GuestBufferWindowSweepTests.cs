@@ -177,6 +177,40 @@ public sealed class GuestBufferWindowSweepTests : IClassFixture<HeadlessVulkanFi
     }
 
     [Fact]
+    public void ReplacedWindowsMarkTheirBuffersAsUsedOnlyNowAndThen()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const int count = 24;
+        const int frames = 200;
+        var address = harness.MapBacked(count * 0x10000, ReadWrite);
+        var mapped = new List<GuestSpan> { new(address, count * 0x10000) };
+        var mapping = GuestBufferCache.MappingKey(mapped);
+        var windows = Enumerable.Range(0, count).Select(index => new List<GuestSpan> { new(address + (ulong)index * 0x10000, 0x8000) }).ToArray();
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.RunGarbageCollector();
+            foreach (var window in windows) _ = harness.Cache.ObtainBuffer(window[0].Address, 0x4000, isWritten: false, allowStream: false);
+            harness.Cache.SetCollectionThresholds(1, ulong.MaxValue);
+        });
+        var touches = Interlocked.Read(ref GuestBufferCache.BdaTouches);
+        for (var frame = 0; frame < frames; frame++)
+        {
+            harness.Worker.Run(() =>
+            {
+                foreach (var window in windows) harness.Cache.PrepareWindowedBda(window, GuestBufferCache.MappingKey(window), mapping);
+                harness.Cache.RunGarbageCollector();
+            });
+        }
+
+        Assert.InRange(Interlocked.Read(ref GuestBufferCache.BdaTouches) - touches, 1, frames / 32);
+        Assert.All(windows, window => Assert.True(harness.Cache.IsRegionRegistered(window[0].Address, 0x4000)));
+        for (var frame = 0; frame < frames; frame++) harness.Worker.Run(() => harness.Cache.RunGarbageCollector());
+        Assert.All(windows, window => Assert.False(harness.Cache.IsRegionRegistered(window[0].Address, 0x4000)));
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void BatchedRangeSyncObservesACpuWriteAfterACleanProof()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

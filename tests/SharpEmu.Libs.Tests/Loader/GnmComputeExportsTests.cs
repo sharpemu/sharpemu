@@ -1171,6 +1171,31 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(1088u, target.Height + 1);
     }
 
+    [Fact]
+    public void AGcnColorTargetsCmaskHasTheSizeItsSliceRegisterGives()
+    {
+        var context = Context();
+        var id = Map(context);
+        const uint cmask = 0x00600008;
+        Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+            0x00400000, 479, 130559, 0, 10u << 2 | 1u << 13, 14, 0, cmask, 575, 0, 0, 0xFF000000, 0, 0,
+            PacketHeader.Make(2, PacketOpcode.Nop), 3840u | (2160u << 16));
+        Assert.Equal(0, Ding(context, id, 18));
+        var registers = AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters;
+        var target = registers.Context.ColorTargets[0];
+        Assert.Equal(GuestTileMode.RenderTarget, target.TileMode);
+        Assert.Equal(2160u, target.Height + 1);
+        var metadata = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value.Request.Description.Metadata;
+        Assert.Equal(MetadataKind.Cmask, metadata.Kind);
+        Assert.True(metadata.NativeColorClear);
+        Assert.Equal(new SharpEmu.HLE.GpuMemory.GuestSpan((ulong)cmask << 8, 0x12000), metadata.Range);
+
+        Write(context, Ring + 18 * 4, PacketHeader.Make(6, PacketOpcode.SetContextRegister), 0x318 + 7, cmask, 319, 0, 0);
+        Assert.Equal(0, Ding(context, id, 24));
+        target = registers.Context.ColorTargets[0];
+        Assert.Equal(320u * 128, target.CmaskSliceBytes);
+    }
+
     [Theory]
     [InlineData(10u)]
     [InlineData(14u)]

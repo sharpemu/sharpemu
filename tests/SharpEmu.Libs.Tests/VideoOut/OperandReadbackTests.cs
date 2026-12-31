@@ -96,7 +96,7 @@ public sealed class OperandReadbackTests(HeadlessVulkanFixture fixture) : IClass
             var shadowSource = CommandThreadType.GetNestedType("ShadowSource", BindingFlags.NonPublic)!;
             PresenterUnderTest.AsCommandProducer(thread, () =>
             {
-                var sequence = CommandThreadType.GetMethod("PostRange")!.Invoke(thread, [new Action(static () => { }), address, 8UL, Enum.Parse(rangeKind, "Fill")])!;
+                var sequence = CommandThreadType.GetMethod("PostRange")!.Invoke(thread, [new Action(static () => { }), address, 8UL, Enum.Parse(rangeKind, "Fill"), null])!;
                 CommandThreadType.GetMethod("NoteKnownWrite", [typeof(KnownGpuWrite), typeof(long), shadowSource])!
                     .Invoke(thread, [new KnownGpuWrite(address, [0u, 0u], 2), sequence, Enum.Parse(shadowSource, "Fill")]);
 
@@ -105,6 +105,60 @@ public sealed class OperandReadbackTests(HeadlessVulkanFixture fixture) : IClass
                 Assert.True(host.TryPeekGuest(address, value));
                 Assert.Equal(0u, BitConverter.ToUInt32(value));
                 Assert.Equal(5u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
+            });
+        }
+        finally
+        {
+            presenter.SetField("_commandThread", null!);
+        }
+
+        harness.Shutdown();
+    }
+
+    private delegate bool PendingFillReader(ulong address, Span<byte> destination, out long sequence);
+
+    [Fact]
+    public void AWordOfALargeFillStillToRunIsReadWithoutAWait()
+    {
+        if (fixture.Vulkan is not { } vulkan || !OperatingSystem.IsWindows()) return;
+        using var presenter = new PresenterUnderTest(vulkan);
+        var harness = presenter.Harness;
+        var host = (ICommandStreamHost)presenter.Instance;
+        var thread = Activator.CreateInstance(CommandThreadType, Members, null, [presenter.Instance, null, harness.Memory, null, null], null)!;
+        presenter.SetField("_commandThread", thread);
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(harness.Memory, host));
+        try
+        {
+            const ulong size = 0x10000;
+            var address = harness.MapBacked((int)size * 2, ImageCacheTestSupport.ReadWrite);
+            harness.Write(address + size, BitConverter.GetBytes(5u));
+            uint? Peek(ulong at)
+            {
+                var value = new byte[4];
+                return host.TryPeekGuest(at, value) ? BitConverter.ToUInt32(value) : null;
+            }
+
+            PresenterUnderTest.AsCommandProducer(thread, () =>
+            {
+                host.FillBuffer(address, size, 0x11223344, isGds: false);
+                Assert.Equal(0x11223344u, Peek(address + size - 4));
+                Assert.Equal(0x33441122u, Peek(address + 2));
+                Assert.Equal(5u, Peek(address + size));
+
+                CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [address + 0x100, new byte[] { 1, 2, 3, 4 }, false]);
+                Assert.Equal(0x04030201u, Peek(address + 0x100));
+                Assert.Equal(0x11223344u, Peek(address + 0x104));
+
+                host.FillBuffer(address + 0x8000, 0x4000, 7, isGds: false);
+                Assert.Equal(7u, Peek(address + 0x8000));
+                Assert.Equal(0x11223344u, Peek(address + 0x7FFC));
+
+                var rangeKind = CommandThreadType.GetNestedType("RangeKind", BindingFlags.NonPublic)!;
+                CommandThreadType.GetMethod("PostRange")!
+                    .Invoke(thread, [new Action(static () => { }), address + 0xC000, 0x1000UL, Enum.Parse(rangeKind, "Copy"), null]);
+                var pendingFill = CommandThreadType.GetMethod("TryReadPendingFill")!.CreateDelegate<PendingFillReader>(thread);
+                Assert.False(pendingFill(address + 0xC000, new byte[4], out _));
+                Assert.True(pendingFill(address + 0xD000, new byte[4], out _));
             });
         }
         finally

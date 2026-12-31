@@ -300,7 +300,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                 var hash = 0xD1EC_7000 + id;
                 var reads = heap && stage == ShaderStage.Pixel;
                 var plan = known ? entry.Info.Plan! : ShaderResourcePlan.Extract(decoded, stage, hash, 0, (uint)user.Length, waveSize: 64, bindlessHeap: reads,
-                    scalarDataOnDevice: reads ? false : null, preferHeapRecords: true);
+                    scalarDataOnDevice: reads ? false : null, preferHeapRecords: true, hostBoundsConstants: reads);
                 var snapshot = new ResourceSnapshot();
                 var specialization = new ResourceSpecialization();
                 Assert.True(ResourceMaterializer.Materialize(plan, Inputs(user), ref snapshot, ref specialization));
@@ -309,6 +309,7 @@ public sealed unsafe partial class RenderHostDeviceTests
                     var resources = ResourceMaterializer.ApplyTo(plan, specialization);
                     var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(decoded, 0, (uint)user.Length, plan.Graph.ExcludedUserDataRegisters),
                         false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(decoded), 0, usesObjectId: objectId, tableBlock: heap);
+                    var reach = new ShaderCompileRequest(plan, resources, layout).ConstantReach;
                     var spirv = _descriptor is null ? SpirvFixedShaders.CreateFullscreenVertex(0) : CreateInputVertex();
                     if (stage == ShaderStage.Pixel)
                     {
@@ -327,7 +328,8 @@ public sealed unsafe partial class RenderHostDeviceTests
                         DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes,
                         Images = [.. resources.Info.Images.Select(static image =>
                             new ImageResourceInfo(image.Written ? Libs.Gpu.Rendering.ImageResourceClass.Storage : Libs.Gpu.Rendering.ImageResourceClass.Sampled, image.Written))],
-                        Buffers = [.. resources.Info.Buffers.Select(static buffer => new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent))],
+                        Buffers = [.. resources.Info.Buffers.Select((buffer, index) => new BufferResourceInfo(buffer.Read, buffer.Written, buffer.Atomic, buffer.Formatted, buffer.Scalar,
+                            buffer.MaxByteExtent, index < reach.Length ? reach[index] : 0))],
                     });
                     _stages.Add((stage, targets), entry);
                 }
@@ -498,6 +500,72 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.NotNull(image.HeapChanged);
         Assert.Same(image, TargetImage(draws.Presenter, target));
         Assert.True((access & AccessFlags.ColorAttachmentWriteBit) != 0, $"access={access}");
+    }
+
+    [Theory]
+    [InlineData("general")]
+    [InlineData("recipe")]
+    [InlineData("strand")]
+    public void ConstantsPastTheEndOfTheirBufferReadZero(string path)
+    {
+        const uint yellow = 0xFF00FFFF;
+        const uint black = 0xFF000000;
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || !vulkan.SupportsDynamicRendering || (path == "strand" && !vulkan.SupportsSecondaryScopes)) return;
+        using var draws = new RepeatedDraws(vulkan, true, ScalarBufferLoad(0, 0, 16), ScalarBufferLoad(0, 0, 17, immediateOffset: 16), MoveVectorFromScalar(0, 0, 16),
+            MoveVectorFromScalar(0, 1, 17), MoveVector(0, 2, 0), MoveVector(0, 3, 0x3F800000), ExportColor(0, 1, 2, 3));
+        var words = draws.Map(0x3F800000, 0, 0, 0, 0x3F800000);
+        uint[] Constants(uint bytes) => bytes == 0 ? [0, 0, 0, 0] : [(uint)words, (uint)(words >> 32), bytes, 0];
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var (left, right) = (draws.Add(HalfBanks(target, right: false), Constants(20)), draws.Add(HalfBanks(target, right: true), Constants(4)));
+        for (var pass = 0; pass < 3; pass++)
+        {
+            draws.Submit(() => Array.ForEach([left, right], draw => draws.Record(draw, path == "general")));
+            Assert.Equal((yellow, Red), draws.Halves(target));
+        }
+
+        foreach (var (first, second, seen) in new[] { (4u, 20u, (Red, yellow)), (0u, 4u, (black, Red)), (20u, 0u, (yellow, black)), (4u, 0u, (Red, black)) })
+        {
+            int[] order = [.. Enumerable.Range(0, 8).Select(index => index % 2 == 0 ? draws.Again(left, Constants(first)) : draws.Again(right, Constants(second)))];
+            draws.Submit(() =>
+            {
+                if (path == "strand") Assert.Equal(1, draws.RecordStrand(order));
+                else if (path == "recipe") draws.RecordTogether(order[0], order[^1] + 1);
+                else Array.ForEach(order, draw => draws.Record(draw, general: true));
+            });
+            Assert.Equal(seen, draws.Halves(target));
+        }
+    }
+
+    [Theory]
+    [InlineData(4u, Red)]
+    [InlineData(20u, 0xFF00FFFF)]
+    public void ConstantsOfTheGpuPastTheEndOfTheirBufferReadZero(uint bytes, uint seen)
+    {
+        using var vulkan = HeadlessVulkan.TryCreate(bindlessHeap: true);
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true) || !vulkan.SupportsDynamicRendering) return;
+        using var draws = new RepeatedDraws(vulkan, true, ScalarBufferLoad(0, 0, 16), ScalarBufferLoad(0, 0, 17, immediateOffset: 16), MoveVectorFromScalar(0, 0, 16),
+            MoveVectorFromScalar(0, 1, 17), MoveVector(0, 2, 0), MoveVector(0, 3, 0x3F800000), ExportColor(0, 1, 2, 3));
+        var words = draws.Map(0, 0, 0, 0, 0);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var draw = draws.Add(Banks(target), (uint)words, (uint)(words >> 32), bytes, 0);
+        for (var pass = 0; pass < 3; pass++)
+        {
+            draws.Submit(() => draws.Record(draw));
+            Assert.Equal(0xFF000000, draws.Halves(target).Left);
+        }
+
+        var ones = draws.Map([.. Enumerable.Repeat(0x3F800000u, 5)]);
+        draws.Submit(() =>
+        {
+            var command = draws.Harness.Scheduler.Current;
+            var (source, sourceOffset) = draws.Harness.Cache.ObtainBuffer(ones, 20, false);
+            var (written, offset) = draws.Harness.Cache.ObtainBuffer(words, 20, true);
+            written.CopyFrom(command, source, sourceOffset, offset, 20);
+            Assert.True(draws.Harness.Cache.HasGpuDirtyPages(words, 20));
+            draws.Record(draw, general: true);
+        });
+        Assert.Equal(seen, draws.Halves(target).Left);
     }
 
     // Draws of a strand read the records of their tables as they are when the strand runs.

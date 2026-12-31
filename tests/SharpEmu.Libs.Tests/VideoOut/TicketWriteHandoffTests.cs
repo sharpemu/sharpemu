@@ -90,7 +90,7 @@ public sealed class TicketWriteHandoffTests
                 {
                     PresenterProbeHost.BecomeProducer(command);
                     Assert.True(locked.Wait(Timeout));
-                    post.Invoke(command, [record, destination, copyBytes, copy]);
+                    post.Invoke(command, [record, destination, copyBytes, copy, null]);
                     posted.Set();
                     if (host.ValidateTicketReads(reads)) staleAcceptances++;
                     Assert.True(host.HasGpuWrittenCommandData(operand, 4));
