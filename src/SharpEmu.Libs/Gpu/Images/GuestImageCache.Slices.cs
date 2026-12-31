@@ -1227,7 +1227,7 @@ public sealed partial class GuestImageCache
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from
     // guest memory, GPU ownership, metadata registration and readback scheduling.
-    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
+    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null, float? depthClear = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         if (_slots.TryGet(imageIdentifier) is { Parked: true }) TakeTurn(in request, imageIdentifier);
@@ -1251,7 +1251,7 @@ public sealed partial class GuestImageCache
         try
         {
             using var held = _lock.Hold();
-            ApplySliceUseLocked(imageIdentifier, in request, depth);
+            ApplySliceUseLocked(imageIdentifier, in request, depth, depthClear);
         }
         finally
         {
@@ -1259,7 +1259,7 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth, bool alone = false)
+    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth, float? depthClear = null, bool alone = false)
     {
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)
@@ -1279,7 +1279,7 @@ public sealed partial class GuestImageCache
                 AcquireColorTargetCore(imageIdentifier, image, in request);
                 break;
             case ImageRole.DepthTarget:
-                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true);
+                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true, depthClear);
                 break;
             default:
                 throw SubmissionScheduler.Fatal($"The slice image role is invalid: role={request.Role}.");

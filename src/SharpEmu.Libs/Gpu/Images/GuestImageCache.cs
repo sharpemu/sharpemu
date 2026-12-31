@@ -1113,7 +1113,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // A bind that writes neither aspect (a depth test without depth or stencil writes) leaves the write order
     // alone: after a colour write over the same memory, the colour target stays the newer of a kept pair (NewerKeptAlias).
     // The stencil plane is claimed only by a bind that tests or writes stencil (DepthTargetUse).
-    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use)
+    // depthClear: what the pass loads where the HTile reads as cleared.
+    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use, float? depthClear = null)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -1138,7 +1139,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
 
             TouchImage(image);
-            AcquireDepthTargetCore(imageIdentifier, image, in request, use, use.WritesAnyAspect);
+            AcquireDepthTargetCore(imageIdentifier, image, in request, use, use.WritesAnyAspect, depthClear);
             return image.GetOrCreateView(request.View);
         }
         finally
@@ -1163,7 +1164,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         if (stencil) TakeStencilOwnership(imageIdentifier, image);
     }
 
-    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
+    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes, float? depthClear)
     {
         // Before the sequence below moves on, and before the new plane's bytes replace the aspect.
         if (request.Description.HasStencil && image.Description.HasStencil &&
@@ -1182,7 +1183,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         image.Uses.DepthTarget = true;
         image.DepthStorageCopies = 0;
         TraceVolumeState("depth-acquire", image, request);
-        RefreshFromGuest(imageIdentifier, request);
+        var stale = NeedsRefresh(imageIdentifier, out _);
+        // A registration made here can start as cleared without a fill that says so.
+        var filled = false;
+        SurfaceMetadata? metadata = null;
         TraceMetadataBinding(request);
         if (request.Description.HasMetadata)
         {
@@ -1190,7 +1194,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             var address = request.Description.Metadata.Range.Address;
             IncludeMetadataWriteRange(address, request.Description.Metadata.Range.Size);
             var filledBefore = false;
-            if (!_surfaceMetadata.TryGetValue(address, out var metadata))
+            if (!_surfaceMetadata.TryGetValue(address, out metadata))
             {
                 metadata = new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask };
                 _surfaceMetadata.Add(address, metadata);
@@ -1220,6 +1224,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata = ReplaceSurfaceMetadata(address, metadata,
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
             }
+            else
+            {
+                filled = true;
+            }
             metadata.SliceCount = image.Description.Resources.Layers;
             // The bound size alone: the registration outlives the other sizes of its surface. A view of the first layers names their part.
             metadata.RangeSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers) * image.Description.Resources.Layers;
@@ -1232,10 +1240,15 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata.StaleSliceSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers);
             }
 
-            if (filledBefore) TakeFilledHtile(address, metadata);
+            if (filledBefore) filled = TakeFilledHtile(address, metadata);
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
+        }
+
+        if (stale)
+        {
+            RefreshDepth(imageIdentifier, image, request, filled && ClearsImage(metadata!, image, request) ? depthClear : null);
         }
 
         if (request.Description.HasStencil)

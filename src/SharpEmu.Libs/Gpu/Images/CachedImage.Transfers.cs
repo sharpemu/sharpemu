@@ -371,6 +371,20 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
+    // Gives every layer's depth the value. The stencil plane stays.
+    internal void ClearDepth(float depth)
+    {
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        Transition(AccessFlags.TransferWriteBit, null, command);
+        var value = new ClearDepthStencilValue(depth, 0);
+        var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, Backing.Layers);
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            _device.Vk.CmdClearDepthStencilImage(command, Backing.Handle, ImageLayout.General, &value, 1, &range);
+        }
+    }
+
     // For a program that stores an upload's texels. EndTexelStores returns the image to the ready state, so this is no change for the bindless heap either.
     internal void BeginTexelStores(CommandBuffer command)
     {

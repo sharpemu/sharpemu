@@ -1120,11 +1120,12 @@ public sealed partial class GuestImageCache
         return clear;
     }
 
-    // A fill that came before the depth target of its HTile: every layer that holds one word throughout takes it.
-    private void TakeFilledHtile(ulong address, SurfaceMetadata htile)
+    // A fill that came before the depth target of its HTile: every layer that holds one word throughout takes it. Returns whether all did.
+    private bool TakeFilledHtile(ulong address, SurfaceMetadata htile)
     {
         var size = htile.StaleSliceSize;
-        if (size == 0 || !CanInspectDccKeys(address, htile.RangeSize)) return;
+        if (size == 0 || !CanInspectDccKeys(address, htile.RangeSize)) return false;
+        var taken = 0u;
         var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)size);
         try
         {
@@ -1132,13 +1133,37 @@ public sealed partial class GuestImageCache
             for (var slice = 0u; slice < htile.SliceCount; slice++)
             {
                 if (_backing.TryReadBacking(address + slice * size, bytes.AsSpan(0, (int)size)) && !words.ContainsAnyExcept(words[0]))
+                {
                     _ = FillMetadata(address, htile, words[0], size, slice);
+                    taken++;
+                }
             }
+
+            return taken == htile.SliceCount;
         }
         finally
         {
             System.Buffers.ArrayPool<byte>.Shared.Return(bytes);
         }
+    }
+
+    // Whether the view binds the whole image, and every layer of it reads as cleared through the HTile.
+    private static bool ClearsImage(SurfaceMetadata htile, CachedImage image, in ImageRequest request)
+    {
+        ref readonly var info = ref image.Description;
+        var view = request.View;
+        if (!htile.StartsImage || info.Resources.Levels != 1 || image.Backing.Samples != 1 || !info.Extent.Equals(request.Description.Extent) ||
+            view.BaseLevel != 0 || view.BaseLayer != 0 || view.LayerCount != info.Resources.Layers)
+        {
+            return false;
+        }
+
+        for (var layer = 0u; layer < view.LayerCount; layer++)
+        {
+            if (!htile.IsSliceClear(layer)) return false;
+        }
+
+        return true;
     }
 
     // The guest can fill a complete layer through its own address while the depth target binds the array's HTile base.

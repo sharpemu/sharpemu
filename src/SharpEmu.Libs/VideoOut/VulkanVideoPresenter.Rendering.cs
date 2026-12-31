@@ -738,7 +738,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // the metadata). A bind that writes neither aspect leaves the write order alone (GuestImageCache.NewerKeptAlias).
             var use = DepthUseOf(in depth);
             var writes = use.WritesAnyAspect;
-            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
+            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use, depth.Target.State.DepthClearValue);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             var layers = resolution.Request.View.LayerCount;

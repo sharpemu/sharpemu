@@ -62,6 +62,8 @@ public sealed class DirectTilingTests : IClassFixture<HeadlessVulkanFixture>
 
         var tiled = harness.Upload(before);
         harness.Finish();
+        // One left in the pool would serve without a new allocation.
+        harness.Run(() => harness.Tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue));
         var allocations = harness.Device.LiveAllocations;
         harness.Run(() =>
         {
@@ -121,8 +123,52 @@ public sealed class DirectTilingTests : IClassFixture<HeadlessVulkanFixture>
                 new Extent3D(transfer.Width, transfer.Height, transfer.Depth), volume ? 1 : transfer.SurfaceZ + 1, transfer.BytesPerElement, 1);
             var surface = new Surface(harness.CreateImage(request.Description), regions, [transfer], transfer.LinearSize, transfer.TiledSize);
             CompareWithTheLinearPath(harness, surface, seed += 3, tilerCase.Name);
+            if (volume || transfer.Tail || transfer.Height <= tilerCase.Block.BlockHeight) continue;
+
+            // Without the first row of blocks, as the cache moves the rows under a small write.
+            var rowBytes = (ulong)tilerCase.Columns * tilerCase.Block.BlockSize;
+            var window = transfer with
+            {
+                OriginY = tilerCase.Block.BlockHeight, Height = transfer.Height - tilerCase.Block.BlockHeight, TiledHeight = transfer.TiledHeight - tilerCase.Block.BlockHeight,
+                TiledOffset = rowBytes, TiledSize = transfer.TiledSize - rowBytes,
+            };
+            window.LinearSize = (ulong)tilerCase.PitchBytes * window.Height;
+            var region = regions[0];
+            region.ImageOffset.Y = (int)window.OriginY;
+            region.ImageExtent.Height = window.Height;
+            CompareWithTheLinearPath(harness, surface with { Regions = [region], Tiles = [window], LinearSize = window.LinearSize }, seed += 3, tilerCase.Name + "/Rows");
         }
 
+        harness.AssertNoValidationMessages();
+    }
+
+    // Every color format of a descriptor in either guest mode whose image takes stores moves by its bits, whatever they mean.
+    [Fact]
+    public void EveryUncompressedColorFormatKeepsItsBits()
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || !_vulkan.StorageImageExtendedFormats) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        uint seed = 1000;
+        var moved = new HashSet<Format>();
+        var refused = new HashSet<Format>();
+        foreach (var guestFormat in Enum.GetValues<GuestPixelFormat>())
+        {
+            var format = GuestPixelFormats.HostFormat(guestFormat);
+            if (ViewFormatRules.TexelBitsFormat(format) == Format.Undefined || !TileGeometry.TryGetElementLayout(guestFormat, out var element) ||
+                element.TexelWidth != 1 || element.Bytes != ViewFormatRules.BlockBytes(format) ||
+                (harness.Device.GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.SampledImageBit) == 0) continue;
+            var surface = Create(harness, format, guestFormat, GuestTileMode.RenderTarget, 61, 37, 2, 1, volume: false);
+            if ((surface.Image.Backing.Usage & ImageUsageFlags.StorageBit) == 0)
+            {
+                refused.Add(format);
+                continue;
+            }
+
+            CompareWithTheLinearPath(harness, surface, seed += 3, $"{guestFormat} {format}");
+            moved.Add(format);
+        }
+
+        Assert.True(moved.Count >= 30, $"moved={moved.Count} refused={string.Join(',', refused)}");
         harness.AssertNoValidationMessages();
     }
 

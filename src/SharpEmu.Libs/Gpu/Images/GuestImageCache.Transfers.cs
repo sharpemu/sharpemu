@@ -740,10 +740,33 @@ public sealed unsafe partial class GuestImageCache
         }
     }
 
-    // A maybe-dirty image resolves through its edge hash first; a dirty one is populated again.
     private bool RefreshFromGuest(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageRefresh);
+        if (!NeedsRefresh(imageIdentifier, out var cpuWritten)) return false;
+        PopulateFromGuest(imageIdentifier, request, "refresh");
+        return cpuWritten;
+    }
+
+    // The depth of a target. Where the HTile reads as cleared, the memory behind it does not count, whoever wrote it.
+    private void RefreshDepth(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, float? clearedTo)
+    {
+        using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageRefresh);
+        if (clearedTo is not { } depth)
+        {
+            PopulateFromGuest(imageIdentifier, request, "refresh");
+            return;
+        }
+
+        image.ClearDepth(depth);
+        image.ClearBufferModified();
+        if (image.IsCpuDirty) image.RefreshComplete();
+    }
+
+    // A maybe-dirty image resolves through its edge hash first; a dirty one is populated again.
+    private bool NeedsRefresh(ResourceSlotIdentifier imageIdentifier, out bool cpuWritten)
+    {
+        cpuWritten = false;
         WatchImage(imageIdentifier);
         var image = _slots[imageIdentifier];
         if (image.IsMaybeCpuDirty)
@@ -758,7 +781,7 @@ public sealed unsafe partial class GuestImageCache
             _ = image.ResolveMaybeCpuHash(hash);
         }
 
-        var cpuWritten = image.IsDefinitelyCpuDirty;
+        cpuWritten = image.IsDefinitelyCpuDirty;
         var cpuDirty = image.IsBufferModified || cpuWritten;
         if (image.Description.Metadata.Compression != DisplayCompression.Uncompressed)
         {
@@ -776,8 +799,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         image.HtileClear = default;
-        PopulateFromGuest(imageIdentifier, request, "refresh");
-        return cpuWritten;
+        return true;
     }
 
     private void DownloadDepthToBuffer(CachedImage image, GpuBuffer destination, ulong destinationOffset)

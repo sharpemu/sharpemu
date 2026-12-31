@@ -512,6 +512,16 @@ internal static unsafe partial class VulkanVideoPresenter
         // One clear entry per depth view with HTILE first acquired in the segment, and their keys for the join's image check.
         public readonly List<SliceDepthClear> DepthClears = new();
         public readonly List<(ResourceSlotIdentifier Image, ImageViewDescription View)> DepthClearKeys = new();
+        internal float? DepthClearOf(in ImageSliceUse use)
+        {
+            foreach (var entry in DepthClears)
+            {
+                if (entry.Image == use.Image && entry.View == use.Request.View) return BitConverter.UInt32BitsToSingle(entry.ClearWord);
+            }
+
+            return null;
+        }
+
         // The depth binds that write a maintained HTile, applied at the join in stream order (GuestImageCache.MarkHtileStale).
         public readonly List<SliceHtileMark> HtileMarks = new();
 
@@ -1906,7 +1916,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 images = images[_imageCache.TouchSliceTextures(images)..];
                 if (images.IsEmpty) break;
                 ref readonly var use = ref images[0];
-                _imageCache.ApplySliceUse(use.Image, use.Request, use.Depth);
+                _imageCache.ApplySliceUse(use.Image, use.Request, use.Depth, requests.DepthClearOf(in use));
                 images = images[1..];
             }
 

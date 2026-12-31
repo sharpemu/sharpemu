@@ -372,6 +372,36 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Harness.Shutdown();
     }
 
+    // A bind that loads the clear of its HTile gives the whole image the pass's clear value: the bytes written over the depth
+    // since are not what the DB reads. A worker's join takes the value of the draw that it recorded.
+    [Fact]
+    public void ABindThatLoadsAnHtileClear_LeavesTheMemoryBehindItUnread()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var (address, htile) = Prepare(presenter, out var depth);
+        var image = presenter.Run(() =>
+        {
+            var images = presenter.Harness.Images;
+            var attachment = Bind(presenter, depth, address, htile, writes: true);
+            _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
+            images.InvalidateMemoryFromGpu(address, Width * Height * 4);
+            Assert.True(images.ClearMetadata(htile));
+
+            var worker = WorkerHost(presenter, out var requests);
+            _ = ((IRenderHost)worker).AcquireDepthAttachment(in attachment);
+            var use = Assert.Single((List<ImageSliceUse>)requests.GetType().GetField("Images")!.GetValue(requests)!);
+            Assert.Equal(1f, (float?)requests.GetType().GetMethod("DepthClearOf", PresenterUnderTest.InstanceMembers)!.Invoke(requests, [use]));
+
+            Assert.True(presenter.RenderHost.AcquireDepthAttachment(in attachment).MetadataClear);
+            return images.GetImage(attachment.Image);
+        });
+        Assert.All(System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(presenter.Harness.ReadImageBytes(image, ImageAspectFlags.DepthBit)).ToArray(),
+            texel => Assert.Equal(1f, texel));
+        presenter.Harness.Shutdown();
+    }
+
     // The record ends with the last image that held the depth: nothing at the address is HTile any more.
     [Fact]
     public void TheHtileOfAMovedDepth_IsForgottenWithTheImageThatHoldsIt()
