@@ -1121,6 +1121,7 @@ public sealed partial class ShortSliceTests
         {
             Stage = ShaderStageKind.Compute, Hash = Hash, Plan = plan, UserDataCount = (uint)words.Length, Resources = resources, Bindings = layout,
             UsesDeviceAddresses = resources.Info.UsesDeviceAddresses, WritesDeviceAddresses = resources.Info.WritesDeviceAddresses,
+            DeviceAddressReadsBounded = plan.DeviceAddressReadsBounded,
             Buffers = resources.Info.Buffers.Select(buffer => new BufferResourceInfo(buffer.Read, buffer.Written,
                 buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),
         };

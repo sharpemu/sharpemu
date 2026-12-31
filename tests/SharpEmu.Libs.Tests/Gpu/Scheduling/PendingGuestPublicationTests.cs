@@ -46,6 +46,21 @@ public sealed class PendingGuestPublicationTests
         Assert.Equal(PendingGuestPublications.Place.Clear, Place(0x1000));
     }
 
+    // A read by the GPU goes on past a deferred label, but not past a held-back store or a dump.
+    [Fact]
+    public void ADeferredLabelStandsInTheWayOfWritesAlone()
+    {
+        var pending = new PendingGuestPublications();
+        PendingGuestPublications.Place Place(bool labels) => pending.PlaceOf(0x1000, 0x10, first: 5, sequence: 10, labels);
+        var label = pending.AddAfterPending(1, 0x1004, 4, requireCompletion: true, sequence: 4)!;
+        Assert.Equal((PendingGuestPublications.Place.AheadOfRecording, PendingGuestPublications.Place.Clear), (Place(true), Place(false)));
+        var store = pending.AddWrite(1, 0x1000, 4, sequence: 3);
+        Assert.Equal((PendingGuestPublications.Place.AheadOfRecording, PendingGuestPublications.Place.AheadOfRecording), (Place(true), Place(false)));
+        var inside = pending.AddAfterPending(1, 0x1008, 4, requireCompletion: true, sequence: 7)!;
+        Assert.Equal((PendingGuestPublications.Place.InRecording, PendingGuestPublications.Place.AheadOfRecording), (Place(true), Place(false)));
+        foreach (var entry in new[] { label, store, inside }) pending.Publish(entry, static () => { });
+    }
+
     [Fact]
     public void PlainBufferReadTracksLateGpuOverlaysAndPropagatesPublicationFailure()
     {

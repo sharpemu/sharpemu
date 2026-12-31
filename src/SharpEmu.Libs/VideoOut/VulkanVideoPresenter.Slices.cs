@@ -291,6 +291,8 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         public readonly List<(ulong Address, ulong Size)> SyncRanges = new();
+        // What the segment reads under publications in front of it, which the join completes first. A refused item can leave its own.
+        public readonly List<(ulong Address, ulong Size, bool IncludeLabels)> PublicationsInFront = [];
         public readonly List<(GuestSpan Range, GuestBufferCache.SparseBinding Binding)> SparseBindings = [];
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
@@ -687,6 +689,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ArenaReads?.Clear();
             ReturnArenaCopies();
             SyncRanges.Clear();
+            PublicationsInFront.Clear();
             SparseBindings.Clear();
             Stores.Clear();
             Images.Clear();
@@ -1343,6 +1346,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 var validateStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 // The segment's items take the mapping changes handed to the GPU queue before them, as items recorded here do.
                 RunPendingCommands();
+                // The checks look at the memory that these leave.
+                foreach (var (address, size, includeLabels) in segment.Requests.PublicationsInFront)
+                    CompleteOverlappingPublications(address, size, includeLabels);
                 var valid = ValidateSegment(slice, segment);
                 if (RenderPhaseProfile.Enabled) _validateTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - validateStarted);
                 if (!valid)
@@ -2825,10 +2831,18 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_worker)
             {
                 _presenter.CompleteOverlappingPublications(address, size, includeLabels);
+                return;
             }
-            else if (_presenter.HasOverlappingPublications(address, size, includeLabels))
+
+            switch (_presenter.PlaceOfPublications(address, size, _segmentFirstSequence, _itemSequence, includeLabels))
             {
-                throw Serial("pending publication", resumable: true);
+                case PendingGuestPublications.Place.AheadOfRecording:
+                    Requests.PublicationsInFront.Add((address, size, includeLabels));
+                    break;
+                case PendingGuestPublications.Place.InRecording:
+                    throw NextSegment("publication in segment");
+                case PendingGuestPublications.Place.Unknown:
+                    throw Serial("pending publication", resumable: true);
             }
         }
 

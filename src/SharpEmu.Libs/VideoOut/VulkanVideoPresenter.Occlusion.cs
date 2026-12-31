@@ -45,8 +45,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal bool LandsWithinSegment(ulong address, ulong size, long first, long item) => _guestPublications.LandsWithin(address, size, first, item);
 
-        internal PendingGuestPublications.Place PlaceOfPublications(ulong address, ulong size, long first, long sequence) =>
-            _guestPublications.PlaceOf(address, size, first, sequence);
+        internal PendingGuestPublications.Place PlaceOfPublications(ulong address, ulong size, long first, long sequence, bool includeLabels = true) =>
+            _guestPublications.PlaceOf(address, size, first, sequence, includeLabels);
 
         internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
         {

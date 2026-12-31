@@ -352,16 +352,18 @@ internal sealed class PendingGuestPublications
         Unknown,
     }
 
-    // first: the first item of the recording. A time of NoteTimeRead does not count.
-    internal Place PlaceOf(ulong address, ulong size, long first, long sequence)
+    // first: the first item of the recording. A time of NoteTimeRead does not count. includeLabels as in HasOverlap.
+    internal Place PlaceOf(ulong address, ulong size, long first, long sequence, bool includeLabels = true)
     {
-        if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return Place.Clear;
+        if (size == 0 || address > ulong.MaxValue - size || (!includeLabels && !HoldsGpuReads && _failure is null) ||
+            !MayOverlap(address, size)) return Place.Clear;
         var latest = Place.Clear;
         lock (_gate)
         {
             ThrowIfFailed();
             foreach (var entry in FindOverlaps(address, size, ordered: false))
             {
+                if (!includeLabels && !entry.HeldFromGpu) continue;
                 var place = entry.Sequence == 0 ? Place.Unknown : entry.Sequence >= sequence ? Place.Clear
                     : entry.Sequence < first ? Place.AheadOfRecording : Place.InRecording;
                 if (place > latest) latest = place;

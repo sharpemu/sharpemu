@@ -429,6 +429,92 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.AssertNoValidationMessages();
     }
 
+    // The queue's store is held back behind the label of another queue. A worker records the dispatch that loads there, wherever the store stands: the
+    // join lands it in front of the segment, and what comes behind the dispatch is not seen by it.
+    [Theory]
+    [InlineData("in front of the slice", 9u)]
+    [InlineData("in the slice", 9u)]
+    [InlineData("behind the dispatch", 5u)]
+    public void ADispatchInASliceLoadsWhatTheHeldStoreInFrontOfItLeaves(string place, uint expected)
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var label = harness.MapBacked(0x10000, ReadWrite);
+        var (held, output) = (harness.MapBacked(0x10000, ReadWrite) + 0x40, harness.MapBacked(0x10000, ReadWrite));
+        harness.Write(held, [5, 0, 0, 0]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        harness.Cache.GpuMemory = harness.Gpu;
+        try
+        {
+            presenter.Run(() =>
+            {
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module,
+                    Program(MoveVector(0, 2, 0), GlobalMemory(8, "GlobalLoadDword", 4, 2, 4, 4), BufferStore(16, 0), EndProgram(24)),
+                    userData: [(uint)output, (uint)(output >> 32), sizeof(uint), 0, (uint)held, (uint)(held >> 32)], programId: 50);
+                Assert.True(stage.Program!.DeviceAddressReadsBounded);
+                // What a worker cannot make.
+                _ = harness.Cache.DeviceAddressFallbackBuffer;
+                _ = harness.Cache.FaultBuffer;
+                foreach (var range in new[] { held, output }) _ = harness.Cache.ObtainBuffer(range, 0x100, isWritten: false, allowStream: false);
+                var inline = 0;
+                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                {
+                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                    else
+                    {
+                        inline++;
+                        translation.RunDeferred(item);
+                    }
+                });
+                cutter.BindToPresenter();
+                try
+                {
+                    void StoreAt(string here)
+                    {
+                        if (here == place) cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, held, [9, 0, 0, 0])));
+                    }
+
+                    cutter.AsProducer(() =>
+                    {
+                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                        Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                    });
+                    StoreAt("in front of the slice");
+                    cutter.Call(() => { });
+                    for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    StoreAt("in the slice");
+                    cutter.Add(ShortSliceTests.DispatchOf(stage, module));
+                    StoreAt("behind the dispatch");
+                    for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    foreach (var slice in cutter.Cut()) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                    cutter.Run();
+                    Assert.Equal(0, inline);
+                    harness.Scheduler.Finish();
+                }
+                finally
+                {
+                    presenter.SetField("_commandThread", null!);
+                }
+            });
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(output, sizeof(uint)));
+            Assert.Equal((expected, 9u), (harness.ReadUInt32(output), harness.ReadUInt32(held)));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+
+        harness.Shutdown();
+    }
+
     // The card has run a held-back transfer in a recording that is still open. What the queue, or another one that has read its bytes, stores or releases behind it
     // lands with the label they follow, and a processor that has seen it must not read the bytes from before.
     [Theory]
