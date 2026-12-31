@@ -7900,7 +7900,7 @@ public static partial class KernelMemoryCompatExports
         }
 
         var size = isDirectory ? 65536L : (long)archive.GetFileSize(node);
-        var archiveTime = InheritedFiles.GetStamp(archive.Path).LastWriteTimeUtc;
+        var archiveTime = InheritedFiles.GetLastWriteTimeUtc(archive.Path);
         return TryWriteKernelStat(ctx, statAddress, isDirectory, size, archiveTime, archiveTime, archiveTime, hostPath);
     }
 

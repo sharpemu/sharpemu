@@ -171,6 +171,61 @@ public sealed class GameFileOverlayTests : IDisposable
     }
 
     [Fact]
+    public void FilesOfAPatchedGameFolderCanBeStatted()
+    {
+        var game = Path.Combine(_directory, "base");
+        var patch = Path.Combine(_directory, "update");
+        Write(game, "data/base.bin", [1, 2, 3]);
+        Write(patch, "data/patched.bin", [4, 5]);
+        var written = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+        Directory.SetLastWriteTimeUtc(game, written);
+        App0Archive.Mount(new PatchedApp0Source(new FolderApp0Source(game), new FolderApp0Source(patch)), Root);
+        try
+        {
+            const ulong address = 0x1_0000_0000;
+            var memory = new FakeCpuMemory(address, 0x2000);
+            var context = new CpuContext(memory, Generation.Gen4);
+            foreach (var (path, size) in new[] { ("/app0/data/base.bin", 3L), ("/app0/data/patched.bin", 2L), ("/app0/data", 65536L) })
+            {
+                memory.WriteCString(address + 0x100, path);
+                context[CpuRegister.Rdi] = address + 0x100;
+                context[CpuRegister.Rsi] = address + 0x300;
+                Assert.Equal(0, KernelMemoryCompatExports.KernelStat(context));
+                AssertStat(size);
+
+                context[CpuRegister.Rsi] = 0;
+                Assert.Equal(0, KernelExports.KernelOpen(context));
+                var fd = context[CpuRegister.Rax];
+                try
+                {
+                    context[CpuRegister.Rdi] = fd;
+                    context[CpuRegister.Rsi] = address + 0x300;
+                    Assert.Equal(0, KernelMemoryCompatExports.KernelFstat(context));
+                    AssertStat(size);
+                }
+                finally
+                {
+                    context[CpuRegister.Rdi] = fd;
+                    KernelMemoryCompatExports.KernelClose(context);
+                }
+            }
+
+            void AssertStat(long size)
+            {
+                var stat = new byte[120];
+                Assert.True(memory.TryRead(address + 0x300, stat));
+                Assert.Equal(size, BinaryPrimitives.ReadInt64LittleEndian(stat.AsSpan(72)));
+                Assert.Equal(new DateTimeOffset(written).ToUnixTimeSeconds(), BinaryPrimitives.ReadInt64LittleEndian(stat.AsSpan(40)));
+                Assert.True(memory.TryWrite(address + 0x300, new byte[120]));
+            }
+        }
+        finally
+        {
+            App0Archive.Unmount();
+        }
+    }
+
+    [Fact]
     public void ModOnlyDirectoriesCanBeStattedAndOpenedAndListingsMergeAllSources()
     {
         Write(Root, "data/base.bin", [1]);
