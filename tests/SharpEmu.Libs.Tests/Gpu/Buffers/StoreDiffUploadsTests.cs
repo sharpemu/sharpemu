@@ -1123,6 +1123,14 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         queued.Apply(address, copies, ref total);
         Assert.Equal([new Silk.NET.Vulkan.BufferCopy(0, 4, 4)], copies);
 
+        // The CPU changed the four bytes beside those that a shader stored: each stays.
+        var beside = Tracked();
+        Send(beside, new byte[size]);
+        begin = beside.BeginMerge(address, out shadow)!;
+        harness.Write(address + 4, Filled(4, 4));
+        Assert.True(beside.TryMergeShaderBytes(address, shadow!, begin, [.. Filled(3, 4), .. new byte[size - 4]], harness.Memory));
+        Assert.Equal([.. Filled(3, 4), .. Filled(4, 4), .. new byte[size - 8]], harness.Read(address, size));
+
         using var start = new Barrier(2);
         for (var round = 0; round < 500; round++)
         {

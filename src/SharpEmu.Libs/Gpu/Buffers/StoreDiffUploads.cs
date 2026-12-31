@@ -676,12 +676,13 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 if (!backing.TryResolveBackingAlias(page, PageBytes, out var alias))
                     return true;
 
-                var current = new Span<long>((void*)alias, PageBytes / sizeof(long));
-                var uploaded = MemoryMarshal.Cast<byte, long>(shadow.Bytes.AsSpan());
-                var before = MemoryMarshal.Cast<byte, long>(begin);
-                var stored = MemoryMarshal.Cast<byte, long>(read);
-                var sent = MemoryMarshal.Cast<byte, long>(shadow.Sent.AsSpan());
-                var replaced = MemoryMarshal.Cast<byte, long>(shadow.Replaced.AsSpan());
+                // A shader stores words, and the CPU may have changed the one beside.
+                var current = new Span<int>((void*)alias, PageBytes / sizeof(int));
+                var uploaded = MemoryMarshal.Cast<byte, int>(shadow.Bytes.AsSpan());
+                var before = MemoryMarshal.Cast<byte, int>(begin);
+                var stored = MemoryMarshal.Cast<byte, int>(read);
+                var sent = MemoryMarshal.Cast<byte, int>(shadow.Sent.AsSpan());
+                var replaced = MemoryMarshal.Cast<byte, int>(shadow.Replaced.AsSpan());
                 for (var unit = 0; unit < before.Length; unit++)
                 {
                     var newer = replaced.IsEmpty ? sent[unit] : sent[unit] | replaced[unit];
