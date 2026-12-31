@@ -467,10 +467,11 @@ public sealed unsafe partial class CachedImage
             // The region is the part both images have: a copy past the smaller one writes outside its memory (Little
             // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here). The extent counts
             // source texels, so the destination's is scaled when one format is block-compressed and the other is not.
+            // A partial block at the destination edge still consumes a whole uncompressed source texel.
             var width = Math.Min(Math.Max(source.Backing.Extent.Width >> (int)level, 1),
-                Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock / destinationBlock);
+                (Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock + destinationBlock - 1) / destinationBlock);
             var height = Math.Min(Math.Max(source.Backing.Extent.Height >> (int)level, 1),
-                Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock / destinationBlock);
+                (Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock + destinationBlock - 1) / destinationBlock);
             var depth = Math.Max(baseDepth >> (int)level, 1);
             var (sourceLayers, destinationLayers) = SanitizeCopyLayers(source, this, depth);
             var copy = new ImageCopy
