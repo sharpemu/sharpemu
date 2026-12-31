@@ -340,9 +340,10 @@ public sealed class GcnShaderTests
     [Fact]
     public void BufferAddressNormalizationDoesNotTreatLegacyMemoryTypeAsAddressBits()
     {
-        uint[] descriptor = [0x3943FFE0, 0x0010B001, 2, 0x00027204];
+        uint[] descriptor = [0x3943FFE0, 0x0010B001, 2, 0x38027204];
         var normalized = GcnBufferDescriptor.Normalize(descriptor);
         Assert.Equal(0x00100001u, normalized[1]);
+        Assert.Equal(0u, normalized[3] >> 28);
         Assert.Equal(0x0010B001u, descriptor[1]);
     }
 

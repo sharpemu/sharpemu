@@ -492,16 +492,18 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
     public uint ShaderDataDwordCount => PositionClipPlanesDword + PositionClipPlaneCount * 4;
 
     // Word 3 of each buffer whose format the shader reads (BufferResource.FormatSlot), as the materializer reads the V#: one
-    // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did.
+    // with its type bits set, or an absent one, reads as null (word 3 zero), as the module with the word baked in did. Behind
+    // them the record counts of the buffers whose index the shader checks (BufferResource.RecordSlot).
     public void WriteBufferFormats(uint[] data, IReadOnlyList<BufferResource> buffers, IReadOnlyList<uint[]> descriptors)
     {
         if (BufferFormatCount == 0) return;
         for (var i = 0; i < buffers.Count; i++)
         {
-            var slot = buffers[i].FormatSlot;
+            var (slot, records) = (buffers[i].FormatSlot, buffers[i].RecordSlot);
+            var words = i < descriptors.Count && descriptors[i] is { Length: 4 } found && found[3] >> 30 == 0 ? found : null;
             if (slot >= 0)
-                data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
-                    ? buffers[i].ReportsPages ? ReportedBase(words) : words[3] : 0;
+                data[BufferFormatsDword + slot] = words is null ? 0 : buffers[i].ReportsPages ? ReportedBase(words) : words[3];
+            if (records >= 0) data[BufferFormatsDword + records] = words is null ? 0 : words[2];
         }
     }
 
@@ -795,7 +797,7 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
         var compareSamplerCount = info.Images.Any(image => image.EmulatedCompareFunction == RuntimeDepthCompare.SamplerFunction)
             ? (uint)info.Samplers.Count : 0;
         var compareImageCount = info.Images.Any(image => image.ColorCompareView >= 0) ? (uint)info.Images.Count : 0;
-        var bufferFormatCount = (uint)info.Buffers.Count(buffer => buffer.FormatSlot >= 0);
+        var bufferFormatCount = (uint)(info.Buffers.Count(buffer => buffer.FormatSlot >= 0) + info.Buffers.Count(buffer => buffer.RecordSlot >= 0));
         var shaderDataDwords = memoryOffsetDword + (usesTableBlock ? 2u : (memoryOffsetCount + 3) / 4) + (usesBufferLengths ? memoryOffsetCount : 0) +
             (usesDispatchThreadLimits ? 3u : 0u) + mipStatisticsCount + (usesMeshDrawParameters ? MeshDrawParameterCount : 0u) +
             (usesMeshLocalDataPool ? 1u : 0u) + (usesTessellationData ? Gen5TessellationData.DwordCount : 0u) + callArgumentCount * 2 + callTargetCount * 2 +

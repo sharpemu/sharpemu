@@ -1591,6 +1591,9 @@ public sealed class RenderExecutorDrawTests : IDisposable
         var templates = new AgcExports.HeldWriterTemplates(memory.Read, null);
         templates.Learn(pair, inputs, record);
         Assert.Equal(new PendingMark(0x20000, 64, PendingWriteKind.Buffer), Assert.Single(templates.Predict(pair, inputs, banks, out _)!));
+        // The V# bounds the index alone, and the store stays in its record.
+        memory.Words[3] |= 1u << 28;
+        Assert.Equal(new PendingMark(0x20000, 64, PendingWriteKind.Buffer), Assert.Single(templates.Predict(pair, inputs, banks, out _)!));
         memory.FailAddress = 0x1008;
         Assert.Null(templates.Predict(pair, inputs, banks, out _));
         memory.FailAddress = ulong.MaxValue;

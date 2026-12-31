@@ -24,7 +24,8 @@ public static partial class ResourceMaterializer
     private static uint BufferGuardKey(ShaderResourcePlan plan, int index, uint[] words) =>
         (words[3] & BufferGuardFlags(plan, index)) |
         (plan.Info.Buffers[index].Formatted && PredictsNullBuffer(words) ? 1u << 29 : 0u) |
-        (ReportsPages(plan, index, words) ? 1u << 28 : 0u);
+        (ReportsPages(plan, index, words) ? 1u << 28 : 0u) |
+        (plan.Info.Buffers[index].BoundsIndexOnly(words) ? 1u << 27 : 0u);
 
     private static SpecializationGuard? CaptureGuard(ShaderResourcePlan plan, MaterializedSnapshot snapshot)
     {

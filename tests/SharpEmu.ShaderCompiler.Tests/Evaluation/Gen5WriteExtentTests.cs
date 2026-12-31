@@ -55,5 +55,11 @@ public sealed class Gen5WriteExtentTests
         Assert.True(extent.Dense);
         Assert.Equal((DestinationAddress, 6400ul * sizeof(uint)), (extent.Address, extent.ByteCount));
         Assert.Null(extent.Fill);
+
+        // Behind the records of a descriptor that bounds the index alone an offset still reaches memory.
+        var data = CopyUserData(6400, 6000);
+        Assert.Equal(Gen5WriteExtentLoss.OutOfBounds, Gen5WriteExtentAnalysis.Resolve(program, CopyRequest(data, 100), new EvaluationMemory()).Loss);
+        data[7] |= 1u << 28;
+        Assert.False(Gen5WriteExtentAnalysis.Resolve(program, CopyRequest(data, 100), new EvaluationMemory()).Bounded);
     }
 }

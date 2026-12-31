@@ -572,4 +572,11 @@ public readonly record struct BufferDescriptorWords(uint Word0, uint Word1, uint
 
         return stride == 0 ? records : records * stride;
     }
+
+    // With this mode the GPU checks the index alone, so an offset can run past the last record. Memory this far behind it is followed.
+    private const uint RecordOverrun = 256;
+
+    // The bytes the accesses of the buffer can reach. Those that end in their record end in the last one, too; without a buffer that is not known.
+    public ulong? Reach(ShaderCompiler.Resources.BufferResource? buffer) => Footprint() is { } size
+        ? size != 0 && Stride != 0 && OutOfBounds == 1 && !(buffer?.RecordExtent <= Stride) ? size + RecordOverrun : size : null;
 }

@@ -2364,8 +2364,8 @@ public static partial class ResourceMaterializer
 
             var format = (words[3] >> 12) & 0x7F;
             buffers.Add(info.Buffers[index].Formatted && !HasRuntimeFormat(info.Buffers[index], format)
-                ? new BufferSpecialization(format, words[3] & 0xFFF)
-                : RuntimeBufferFormat with { ReportsPages = ReportsPages(plan, index, words) });
+                ? new BufferSpecialization(format, words[3] & 0xFFF, ChecksIndex: info.Buffers[index].BoundsIndexOnly(words))
+                : RuntimeBufferFormat with { ReportsPages = ReportsPages(plan, index, words), ChecksIndex = info.Buffers[index].BoundsIndexOnly(words) });
         }
 
         if (PredictNullBufferFormats && plan.Stage != ShaderStage.Mesh)
@@ -2814,10 +2814,11 @@ public static partial class ResourceMaterializer
         // A record written with a run-time format baked in translates the module the session now uses.
         for (var index = 0; index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
         {
-            if (canonical.Buffers[index] == RuntimeBufferFormat || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
+            var runtime = RuntimeBufferFormat with { ChecksIndex = canonical.Buffers[index].ChecksIndex };
+            if (canonical.Buffers[index] == runtime || !HasRuntimeFormat(plan.Info.Buffers[index], canonical.Buffers[index].DescriptorFormat))
                 continue;
             if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
-            canonical.Buffers[index] = RuntimeBufferFormat;
+            canonical.Buffers[index] = runtime;
         }
         // So does one of a long program from when its buffers' sizes chose the module.
         for (var index = 0; IsLong(plan) && index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
@@ -3017,6 +3018,10 @@ public static partial class ResourceMaterializer
             if (specialization.Buffers[index].ReportsPages)
                 info.Buffers[index].FormatSlot = info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
         }
+
+        var slot = info.Buffers.Count(static buffer => buffer.FormatSlot >= 0);
+        for (var index = 0; index < info.Buffers.Count; index++)
+            if (specialization.Buffers[index].ChecksIndex) info.Buffers[index].RecordSlot = slot++;
 
         // Candidate buffers follow the plan's buffers, one native binding each.
         for (var index = source.Buffers.Count; index < specialization.Buffers.Count; index++)

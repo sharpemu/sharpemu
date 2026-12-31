@@ -4672,6 +4672,14 @@ public static partial class Gen5SpirvTranslator
             }
 
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);
+            if (control.IndexEnabled && specialized.RecordSlot >= 0)
+            {
+                // The view reaches past the last record, so an index behind it needs a check of its own.
+                var records = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)specialized.RecordSlot);
+                byteAddress = _module.AddInstruction(SpirvOp.Select, _uintType,
+                    _module.AddInstruction(SpirvOp.ULessThan, _boolType, vectorIndex, records), byteAddress, UInt(0xFFFF_FF00));
+            }
+
             var dwordAddress = ShiftRightLogical(byteAddress, UInt(2));
 
             if (instruction.Opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) &&

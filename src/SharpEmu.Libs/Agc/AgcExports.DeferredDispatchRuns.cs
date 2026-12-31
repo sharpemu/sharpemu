@@ -488,7 +488,7 @@ public static partial class AgcExports
                     }
 
                     var descriptor = BufferDescriptorWords.From(words);
-                    if (descriptor.Type == 0 && descriptor.Address != 0 && descriptor.Footprint() is { } size and not 0)
+                    if (descriptor.Type == 0 && descriptor.Address != 0 && descriptor.Reach(buffer) is { } size and not 0)
                         item.Marks.Add(new(descriptor.Address, size, PendingWriteKind.Buffer));
                 }
 

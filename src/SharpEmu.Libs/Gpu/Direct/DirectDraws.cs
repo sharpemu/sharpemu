@@ -424,6 +424,7 @@ internal static unsafe class DirectDraws
         if (program.WritesDeviceAddresses || (program.Frontend is not null && (program.UsesDeviceAddresses || layout.UsesBindlessHeap))) return "device_addresses";
         if (layout.UsesBufferLengths || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";
+        if (program.Resources?.Info.Buffers.Exists(static buffer => buffer.RecordSlot >= 0) == true) return "record_counts";
         if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)
         {

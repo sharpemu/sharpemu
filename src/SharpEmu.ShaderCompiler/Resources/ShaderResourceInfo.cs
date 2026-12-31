@@ -66,6 +66,16 @@ public sealed class BufferResource
     public static bool ReportsRange(ulong address, ulong size) => (address & 3) == 0 && (uint)(address >> 2) != 0 && size >= 1 << 20;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
+    // The farthest MemoryAccessInfo.RecordExtent of its accesses.
+    public uint RecordExtent { get; set; }
+    // The shader data dword with the V#'s record count when the module checks the index of its accesses (BoundsIndexOnly).
+    public int RecordSlot { get; set; } = -1;
+
+    public bool BoundsIndexOnly(ReadOnlySpan<uint> words) => BoundsIndexOnly(RecordExtent, words[1], words[3]);
+
+    // The V# bounds the index alone, and an access that reaches this far passes the end of its record.
+    internal static bool BoundsIndexOnly(uint extent, uint word1, uint word3) =>
+        (word3 >> 28 & 3) == 1 && (word1 >> 16 & 0x3FFF) is not 0 and var stride && extent > stride;
 
     public BufferResource Clone() => (BufferResource)MemberwiseClone();
 }

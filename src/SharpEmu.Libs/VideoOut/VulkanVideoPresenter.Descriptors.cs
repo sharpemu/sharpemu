@@ -1683,7 +1683,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var descriptor = BufferDescriptorWords.From(words);
-                var requested = descriptor.Footprint() ?? throw SubmissionScheduler.Fatal(
+                var requested = descriptor.Reach(prepared.Resources.Info.Buffers[index]) ?? throw SubmissionScheduler.Fatal(
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
@@ -1700,15 +1700,22 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // A remembered range was readable, and any unmap since would have changed the span version.
                     // A worker can lose the mapping between its start probe and the full range check.
-                    var startMapped = !_worker || remembered || _guestMemory.CanRead(descriptor.Address, 1);
-                    if (!startMapped && requested > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
-                        _guestBacking.MayHoldBackedBytes(descriptor.Address, requested))
+                    if (remembered) size = memo.Size;
+                    else
                     {
-                        _ = KnownSparseBinding(descriptor.Address, requested);
-                        (size, sparse) = (requested, true);
+                        // The memory behind the records need not be mapped. Without it the range is not one mapped in pieces.
+                        var footprint = descriptor.Footprint()!.Value;
+                        var reach = footprint == requested || _guestMemory.CanRead(descriptor.Address, requested) ? requested : footprint;
+                        if (!_worker || _guestMemory.CanRead(descriptor.Address, 1))
+                            size = ClampMappedSize(descriptor.Address, reach, prepared, index, out sparse, allowUnmappedStart: !_worker);
+                        else if (reach > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
+                                 _guestBacking.MayHoldBackedBytes(descriptor.Address, reach))
+                        {
+                            _ = KnownSparseBinding(descriptor.Address, reach);
+                            (size, sparse) = (reach, true);
+                        }
                     }
-                    else if (startMapped)
-                        size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
+
                     if (size == 0)
                     {
                         NoteUnmappedBufferStart(prepared, index, descriptor.Address);

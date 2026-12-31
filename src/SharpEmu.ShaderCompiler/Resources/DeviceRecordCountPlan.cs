@@ -81,9 +81,10 @@ public sealed class DeviceRecordCountPlan
     {
         using var scratch = RuntimeEvaluationScratch.Rent();
         var evaluator = new RuntimeValueEvaluator(scratch, plan, inputs);
-        foreach (var handle in _handles.Values)
+        foreach (var (index, handle) in _handles)
             if (!evaluator.Evaluate(handle.Operands[1], out var high) || !evaluator.Evaluate(handle.Operands[3], out var format) ||
-                (high & 0x80000000) != 0 || (format & (1u << 23)) != 0) return false;
+                (high & 0x80000000) != 0 || (format & (1u << 23)) != 0 ||
+                BufferResource.BoundsIndexOnly(plan.Memory[index].RecordExtent, high, format)) return false;
         return true;
     }
 

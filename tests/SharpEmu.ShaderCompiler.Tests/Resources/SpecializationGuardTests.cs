@@ -56,12 +56,30 @@ public sealed class SpecializationGuardTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    public void EveryBufferBitMatchesFullSpecialization(bool formatted, bool stored)
+    [InlineData(1, 64, 60, false, false)] // The access ends with its record.
+    [InlineData(1, 64, 64, false, true)]
+    [InlineData(1, 64, 0, true, true)]
+    [InlineData(1, 0, 64, true, false)]
+    [InlineData(0, 64, 64, true, false)]
+    public void AnIndexIsCheckedWhereTheDescriptorLetsOffsetsPassTheirRecord(uint mode, uint stride, int offset, bool register, bool checks)
     {
-        var plan = Extract(Program(stored ? BufferStore(0, 0) : BufferLoad(0, 0, formatted: formatted), EndProgram(8)), userDataCount: 4);
+        var plan = Extract(Program(BufferAccess(0, "BufferStoreDword", 0, offset, indexEnabled: true, offsetEnabled: register), EndProgram(8)), userDataCount: 4);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x8000, stride << 16, 4, mode << 28 | 0xFAC]), ref snapshot, ref specialization));
+        Assert.Equal(checks, Assert.Single(specialization.Buffers).ChecksIndex);
+        Assert.Equal(checks, Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Buffers).RecordSlot == 0);
+    }
+
+    [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, false)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    public void EveryBufferBitMatchesFullSpecialization(bool formatted, bool stored, bool indexed)
+    {
+        var plan = Extract(Program(!stored ? BufferLoad(0, 0, formatted: formatted)
+            : BufferAccess(0, "BufferStoreDword", 0, indexEnabled: indexed, offsetEnabled: indexed), EndProgram(8)), userDataCount: 4);
         uint[] original = [0x8000, 16u << 16, 64, 0xFAC];
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();

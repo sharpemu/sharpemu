@@ -112,6 +112,27 @@ public sealed class RenderExecutorPendingWritesTests : IDisposable
         Assert.Equal(sequence, _pending.Released);
     }
 
+    // The V# bounds the index alone. What lies right behind its records waits for the writer only if a store of the program can pass its record.
+    [Theory]
+    [InlineData(16, false)]
+    [InlineData(20, true)]
+    public void AWriterHoldsTheBytesBehindItsRecordsOnlyIfItCanReachThem(uint extent, bool holds)
+    {
+        var descriptor = BufferDescriptor(WrittenBuffer, 16, 4);
+        descriptor[3] |= 1u << 28;
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Buffers = [Written],
+            Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Buffers = [new BufferResource { Written = true, RecordExtent = extent }] } },
+        };
+        _pipelines.Compute = ComputeProgram(Stage(program, buffers: [descriptor]));
+        _executor.Dispatch(7, Banks(), 1, 1, 1, 0x41);
+
+        Assert.True(_pending.TryGetPending(WrittenBuffer + 0x3C, 4, out _));
+        Assert.Equal(holds, _pending.TryGetPending(WrittenBuffer + 0x40, 4, out _));
+        Assert.False(_pending.TryGetPending(WrittenBuffer + 0x140, 4, out _));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]

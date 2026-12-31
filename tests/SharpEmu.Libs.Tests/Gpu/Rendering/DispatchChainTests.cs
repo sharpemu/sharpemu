@@ -260,6 +260,27 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(1, HazardBarriers);
     }
 
+    // Two slices of a buffer, each dispatch writes its own. The V# bounds the index alone, but only a store that passes its record leaves its slice.
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(8, 2)]
+    public void NeighbouringSlicesOfABufferNeedNoBarrierUnlessAStorePassesItsRecord(uint extent, int barriers)
+    {
+        for (var slice = 0UL; slice < 2; slice++)
+        {
+            var words = BufferDescriptor(BufferA + 64 * slice, 4, 16);
+            words[3] |= 1u << 28;
+            DispatchStage(slice + 1, Stage(new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Hash = 0x51_1CE5, Buffers = [Written],
+                Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Buffers = [new BufferResource { Written = true, RecordExtent = extent }] } },
+            }, buffers: [words]));
+            _executor.NoteGuestSync();
+        }
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
     [Theory]
     [InlineData(0x40, true)]
     [InlineData(0x3C, false)]

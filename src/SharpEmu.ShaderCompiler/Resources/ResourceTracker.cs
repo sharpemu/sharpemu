@@ -960,6 +960,7 @@ public sealed partial class ResourceTracker
         var write = memory.Access == MemoryAccess.Write || atomic;
         resource.FirstUsePc = Math.Min(resource.FirstUsePc, pc);
         resource.MaxByteExtent = Math.Max(resource.MaxByteExtent, ByteExtent(memory));
+        resource.RecordExtent = Math.Max(resource.RecordExtent, memory.RecordExtent);
         resource.Read |= !write || atomic;
         resource.Written |= write;
         resource.Atomic |= atomic;

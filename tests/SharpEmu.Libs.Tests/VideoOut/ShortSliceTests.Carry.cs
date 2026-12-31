@@ -656,6 +656,95 @@ public sealed partial class ShortSliceTests
         fixture.Vulkan!.AssertNoValidationMessages();
     }
 
+    // A buffer of records ends where its mapping ends, as the last one of a heap does. Nothing of it is unmapped, so a worker binds it whatever the
+    // bounds mode of the V# is, and the join has no mapping table to ask.
+    [Theory]
+    [InlineData(0u, true)]
+    [InlineData(1u, true)]
+    [InlineData(0u, false)]
+    [InlineData(1u, false)]
+    public void ABufferThatEndsWithItsMappingStaysOnTheWorker(uint bounds, bool span)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan) || !SparseGuestArena.IsSupported(fixture.Vulkan!.DeviceInfo)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        var result = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var (first, granule, _) = harness.MapBackedSandwich();
+        harness.Write(first, [3, 0, 0, 0]);
+        harness.Write(result, new byte[8]);
+        presenter.SetField("_guestMemory", new HoledMemory(harness.Memory, new GuestSpan(first + granule, granule)));
+        var asked = 0;
+        // As the kernel's table answers for a range that runs out of its mapping. Without a span the device or the table has none.
+        cache.ResolveSparseSpan = (ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end) =>
+        {
+            asked++;
+            mapped.Clear();
+            (begin, end) = (first, address + size);
+            if (!span || address + size <= first + granule) return false;
+            mapped.Add(new GuestSpan(first, granule));
+            return true;
+        };
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var inline = 0;
+        var (cutter, stage, module) = presenter.Run(() =>
+        {
+            cache.FindBuffer(result, 0x100);
+            cache.ObtainBuffer(first, granule, isWritten: false);
+            var program = Program(MoveVector(0, 0, 0), MoveVector(8, 1, 0),
+                BufferAccess(16, "BufferLoadDword", 0, vectorData: 4, indexEnabled: true, offsetEnabled: true), BufferAtomicAdd(24, 4), EndProgram(32));
+            var stage = MakeAtomicAddStage(presenter, first, out var module, program,
+                userData: [(uint)first, (uint)(first >> 32) | 16u << 16, (uint)(granule / 16), bounds << 28, (uint)result, (uint)(result >> 32), 8, 0]);
+            Assert.Equal(bounds == 1, stage.Program!.Resources!.Info.Buffers[0].RecordSlot >= 0);
+            var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                else translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            return (cutter, stage, module);
+        });
+        var seen = new List<string>();
+        try
+        {
+            for (var round = 0; round < 3; round++)
+            {
+                (inline, asked) = (0, 0);
+                var reason = presenter.Run(() =>
+                {
+                    cache.RefreshSnapshot();
+                    cutter.Call(() => { });
+                    cutter.Add(DispatchOf(stage, module));
+                    for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    var (_, done, slice) = Assert.Single(cutter.Cut());
+                    Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                    var segments = (System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!;
+                    var segment = segments.Cast<object>().First();
+                    cutter.Run();
+                    harness.Scheduler.Finish();
+                    return (string?)segment.GetType().GetField("SerialReason")!.GetValue(segment);
+                });
+                seen.Add($"inline={inline} reason={reason ?? "none"} asked={asked}");
+            }
+        }
+        finally
+        {
+            presenter.Run(cutter.Dispose);
+            presenter.SetField("_commandThread", null!);
+        }
+
+        cache.TrySynchronizeCpuRead(result, 8);
+        Assert.Equal(9u, BitConverter.ToUInt32(harness.Read(result, 4)));
+        harness.Shutdown();
+        Assert.Equal(Enumerable.Repeat("inline=0 reason=none asked=0", 3), seen);
+    }
+
     // A program reads a range mapped in pieces: the data behind the hole in it, where the span has an arena, and zero there, where none can be made.
     // The render thread binds the range first; from then on a worker does it the same way, as long as that holds when its slice joins.
     [Theory]

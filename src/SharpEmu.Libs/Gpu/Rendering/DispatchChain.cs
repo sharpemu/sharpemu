@@ -337,7 +337,7 @@ internal sealed class DispatchChain
                 continue;
             }
 
-            if (descriptor.Footprint() is not { } footprint || footprint == 0)
+            if (descriptor.Reach(program.Resources?.Info.Buffers[index]) is not { } footprint || footprint == 0)
             {
                 // No records (a zero footprint): every access is out of range, so loads return zero and stores drop.
                 _recordConservative = true;
