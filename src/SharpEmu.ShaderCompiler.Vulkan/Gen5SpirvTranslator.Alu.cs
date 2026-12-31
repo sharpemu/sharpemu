@@ -4534,7 +4534,7 @@ public static partial class Gen5SpirvTranslator
 
                 StoreS64(destination, writeExec ? newExec : oldExec);
                 StoreS64(126, newExec);
-                Store(_scc, IsNotZero64(newExec));
+                Store(_scc, ScalarConditionOf(instruction, newExec));
                 return true;
             }
 
@@ -4819,7 +4819,7 @@ public static partial class Gen5SpirvTranslator
                 "SXnorB64" or
                 "SWqmB64")
             {
-                Store(_scc, IsNotZero64(value));
+                Store(_scc, ScalarConditionOf(instruction, value));
             }
 
             return true;

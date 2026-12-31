@@ -3144,8 +3144,8 @@ public static partial class Gen5SpirvTranslator
             _halfWaveBranchPc = terminator.Pc;
             condition = terminator.Opcode switch
             {
-                "SCbranchScc0" => LogicalNot(Load(_boolType, _scc)),
-                "SCbranchScc1" => Load(_boolType, _scc),
+                "SCbranchScc0" => LogicalNot(BranchedScalarCondition()),
+                "SCbranchScc1" => BranchedScalarCondition(),
                 "SCbranchVccz" => LogicalNot(WaveMaskHasLanes(106)),
                 "SCbranchVccnz" => WaveMaskHasLanes(106),
                 "SCbranchExecz" => LogicalNot(WaveMaskHasLanes(126)),

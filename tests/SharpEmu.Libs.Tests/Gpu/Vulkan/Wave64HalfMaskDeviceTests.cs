@@ -174,6 +174,119 @@ public partial class Wave64HalfMaskDeviceTests(HeadlessVulkanFixture fixture) : 
         return lanes;
     }
 
+    // A loop over the values the lanes hold, by the first lane left (S_FF1 and V_READLANE) until S_ANDN2_B64 leaves none. The
+    // halves run out of lanes at different times, but SCC is the wave's: both count every round, and see every round's value.
+    [Theory]
+    [InlineData(3u, 63u, 8u)]
+    [InlineData(0u, 3u, 4u)]
+    [InlineData(5u, 63u, 2u)]
+    public void AWaterfallEndsWhenNoLaneOfTheWaveIsLeft(uint shift, uint mask, uint rounds)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(Vop2(0, "VLshrrevB32", 3, Operand(shift), Gen5Operand.Vector(2)));
+        Add(Vop2(0, "VAndB32", 3, Operand(mask), Gen5Operand.Vector(3)));
+        Add(Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(Exec)));
+        Add(MoveScalar(0, 40, 0));
+        Add(MoveVector(0, 4, 0));
+        Add(MoveVector(0, 6, 0));
+        var loop = Add(Sop1(0, "SFF1I32B64", 12, Gen5Operand.Scalar(20)));
+        Add(Vop3(0, "VReadlaneB32", 0, Gen5Operand.Vector(3), Gen5Operand.Scalar(12)) with { Destinations = [Gen5Operand.Scalar(13)] });
+        // Every lane sees the value of every round.
+        Add(Vop2(0, "VAddU32", 6, Gen5Operand.Scalar(13), Gen5Operand.Vector(6)));
+        CompareTo("VCmpEqU32", 24, Gen5Operand.Scalar(13), Gen5Operand.Vector(3));
+        Add(Sop1(0, "SAndSaveexecB64", 26, Gen5Operand.Scalar(24)));
+        Add(Vop1(0, "VMovB32", 4, Gen5Operand.Scalar(40)));
+        Add(Sop2(0, "SAddU32", 40, Gen5Operand.Scalar(40), Operand(1)));
+        Add(Sop2(0, "SAndn2B64", 20, Gen5Operand.Scalar(20), Gen5Operand.Scalar(24)));
+        Add(Sop1(0, "SMovB64", Exec, Gen5Operand.Scalar(26)));
+        var back = Add(Branch(0, "SCbranchScc1", 0));
+        Point(back, loop);
+        Add(Vop2(0, "VLshlrevB32", 6, Operand(8), Gen5Operand.Vector(6)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Vector(4), Gen5Operand.Vector(6)));
+        Add(Sop2(0, "SLshlB32", 40, Gen5Operand.Scalar(40), Operand(24)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(40), Gen5Operand.Vector(4)));
+
+        var lanes = Run();
+        for (var lane = 0u; lane < 64; lane++)
+            Assert.Equal((lane >> (int)shift & mask) | rounds * (rounds - 1) / 2 << 8 | rounds << 24, lanes[lane]);
+    }
+
+    // The rank of a lane among the active ones and their number, from EXEC and copies of it that the halves exchange once.
+    [Theory]
+    [InlineData(0u, 63u)]
+    [InlineData(10u, 45u)]
+    [InlineData(33u, 60u)]
+    public void CountsOfOneMaskAgreeInBothHalves(uint first, uint last)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveVector(0, 4, 0));
+        CompareTo("VCmpLeU32", 20, Operand(first), Gen5Operand.Vector(2));
+        CompareTo("VCmpGeU32", 22, Operand(last), Gen5Operand.Vector(2));
+        Add(Sop2(0, "SAndB64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(22)));
+        Add(Vop3(0, "VMbcntHiU32B32", 6, Gen5Operand.Scalar(Exec + 1), Operand(0)));
+        Add(Sop1(0, "SMovB64", 24, Gen5Operand.Scalar(Exec)));
+        Add(Vop3(0, "VMbcntLoU32B32", 6, Gen5Operand.Scalar(Exec), Gen5Operand.Vector(6)));
+        Add(Sop1(0, "SBcnt1I32B64", 30, Gen5Operand.Scalar(24)));
+        CompareTo("VCmpLtU32", 26, Gen5Operand.Vector(2), Operand(40));
+        Add(Sop2(0, "SAndB64", 28, Gen5Operand.Scalar(24), Gen5Operand.Scalar(26)));
+        Add(Sop1(0, "SBcnt1I32B64", 31, Gen5Operand.Scalar(28)));
+        Add(Sop2(0, "SLshlB32", 30, Gen5Operand.Scalar(30), Operand(8)));
+        Add(Sop2(0, "SLshlB32", 31, Gen5Operand.Scalar(31), Operand(16)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(30), Gen5Operand.Vector(6)));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(31), Gen5Operand.Vector(4)));
+        Add(Sop1(0, "SMovB64", Exec, AllLanes));
+
+        var lanes = Run();
+        var below = first >= 40 ? 0 : Math.Min(last, 39) - first + 1;
+        for (var lane = 0u; lane < 64; lane++)
+            Assert.Equal(lane < first || lane > last ? 0 : lane - first | last - first + 1 << 8 | below << 16, lanes[lane]);
+    }
+
+    // SCC of a mask that only one half, both or neither has lanes in sends the whole wave one way.
+    [Theory]
+    [InlineData(0u, 7u, 1u)]
+    [InlineData(40u, 63u, 1u)]
+    [InlineData(20u, 50u, 1u)]
+    [InlineData(64u, 64u, 0u)]
+    public void AScalarBranchOnAMaskAsksBothHalves(uint first, uint last, uint expected)
+    {
+        if (!Ready()) return;
+        Lane();
+        Add(MoveScalar(0, 40, 0));
+        Add(MoveScalar(0, 41, 0));
+        CompareTo("VCmpLeU32", 20, Operand(first), Gen5Operand.Vector(2));
+        CompareTo("VCmpGeU32", 22, Operand(last), Gen5Operand.Vector(2));
+        Add(Sop2(0, "SAndB64", 24, Gen5Operand.Scalar(20), Gen5Operand.Scalar(22)));
+        var skip = Add(Branch(0, "SCbranchScc0", 0));
+        Add(MoveScalar(0, 40, 1));
+        Point(skip, Add(Sop1(0, "SNotB64", 26, Gen5Operand.Scalar(24))));
+        var skipNot = Add(Branch(0, "SCbranchScc0", 0));
+        Add(MoveScalar(0, 41, 2));
+        Point(skipNot, Add(Vop1(0, "VMovB32", 4, Gen5Operand.Scalar(40))));
+        Add(Vop2(0, "VOrB32", 4, Gen5Operand.Scalar(41), Gen5Operand.Vector(4)));
+
+        Assert.All(Run(), value => Assert.Equal(expected | 2, value));
+    }
+
+    // V_MOVRELS_B32 reads one of the lane's own registers.
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(3u)]
+    public void ARelativeReadStaysInItsLane(uint offset)
+    {
+        if (!Ready()) return;
+        Lane();
+        for (var register = 0u; register < 4; register++)
+            Add(Vop2(0, "VAddU32", 10 + register, Operand(register * 16), Gen5Operand.Vector(2)));
+        Add(MoveScalar(0, 124, offset));
+        Add(Vop1(0, "VMovrelsB32", 4, Gen5Operand.Vector(10)));
+
+        var lanes = Run(laneLocal: true);
+        for (var lane = 0u; lane < 64; lane++) Assert.Equal(lane + offset * 16, lanes[lane]);
+    }
+
     [Fact]
     public void AnExchangeThatCannotFitReportsTheRequiredDeviceStorage()
     {
