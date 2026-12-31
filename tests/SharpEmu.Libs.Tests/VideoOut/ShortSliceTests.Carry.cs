@@ -389,7 +389,7 @@ public sealed partial class ShortSliceTests
             Assert.Equal(2, harness.Read(args, 1)[0]);
             try
             {
-                Assert.Equal(28, cutter.Run());
+                Assert.Equal(27, cutter.Run());
                 Assert.Equal(new (byte, long)[] { (7, 1), (11, 5), (0, 0) }, calls);
                 Assert.Equal(workers ? (refuseSecond ? 1 : 0) : 2, inlineDispatches);
             }
@@ -407,6 +407,32 @@ public sealed partial class ShortSliceTests
         Assert.Equal(new[] { (3, 9u) }, interrupts);
         harness.Shutdown();
         fixture.Vulkan!.AssertNoValidationMessages();
+    }
+
+    // The store of a label is an item of its own. The label becomes another one only where a landing waits for its tick, or an interrupt comes with it.
+    [Theory]
+    [InlineData(EndOfPipeWriteKind.Write32, false, 0)]
+    [InlineData(EndOfPipeWriteKind.WriteBack64, false, 0)]
+    [InlineData(EndOfPipeWriteKind.ClockWrite, false, 0)]
+    [InlineData(EndOfPipeWriteKind.Write64, true, 1)]
+    [InlineData(EndOfPipeWriteKind.InterruptOnly, false, 1)]
+    public void ALabelStoredAtOnceIsNoItemOfTheStream(EndOfPipeWriteKind kind, bool lands, int items)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_endOfPipe", new EndOfPipe(new InterruptProbe(static (_, _) => { }), (IFlipSubmitter)presenter.Instance));
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter);
+            cutter.BindToPresenter();
+            var landing = lands ? new EndOfPipeLanding(0, 0x1000, sizeof(ulong), 7, 1) : null;
+            cutter.AsProducer(() => host.RecordEndOfPipe(new(kind, 1, kind == EndOfPipeWriteKind.InterruptOnly ? 0ul : 0x1000, 7, Landing: landing)));
+            Assert.Equal(items, cutter.Run());
+            presenter.Harness.Scheduler.Finish();
+            presenter.SetField("_commandThread", null!);
+        });
     }
 
     [Fact]

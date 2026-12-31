@@ -183,8 +183,8 @@ public sealed class PresenterEndOfPipeClockTests(HeadlessVulkanFixture fixture) 
                 cutter.Call(() => { });
                 var slices = cutter.Cut();
                 var workers = presenter.GetField<object?>("_workers") is not null;
-                // The store of the label and the packet's note.
-                Assert.Equal(workers ? [13 + 2 * 4] : [], slices.Select(slice => slice.Count));
+                // The passes and the stores of the labels.
+                Assert.Equal(workers ? [13 + 4] : [], slices.Select(slice => slice.Count));
                 foreach (var slice in slices) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
                 Assert.All(Enumerable.Range(0, 4), index => Assert.Equal(0ul, Word(label + (ulong)index * 8)));
                 cutter.Run();
