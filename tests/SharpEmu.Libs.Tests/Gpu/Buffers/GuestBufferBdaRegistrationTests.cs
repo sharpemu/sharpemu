@@ -60,6 +60,59 @@ public sealed class GuestBufferBdaRegistrationTests : IClassFixture<HeadlessVulk
         harness.Shutdown();
     }
 
+    // The command stream stores to many pages between two programs. The second one finds all of it, and what the guest itself has stored without ordering it
+    // stays open to the guest. With more stores than the cache remembers all of guest memory is looked at.
+    [Theory]
+    [InlineData(3, 2, false)]
+    [InlineData(100, 2, false)]
+    [InlineData(100, 2, true)]
+    [InlineData(100, 42, false)]
+    public void TheStoresOfTheStreamBringInNoOtherPages(int pages, int rounds, bool windowed)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.ObservationGated = true;
+        // The page of the guest lies beside none of them.
+        const ulong distance = 2 * TrackerLayout.PageBytes;
+        var own = ((ulong)pages + 1) * distance;
+        var size = (own + 0x1FFFF) & ~0xFFFFUL;
+        var address = harness.MapBacked(size, ReadWrite);
+        var spans = new List<GuestSpan> { new(address, size) };
+        var (buffer, offset) = harness.Worker.Run(() => cache.ObtainBuffer(address, size, isWritten: false, allowStream: false));
+        void Sweep() => harness.Worker.Run(() =>
+        {
+            if (windowed) cache.PrepareWindowedBda(spans, 1, 1);
+            else cache.PrepareBda(spans);
+        });
+        void Store(ulong at, int value)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address + at, sizeof(int)));
+            harness.Write(address + at, BitConverter.GetBytes(value));
+        }
+
+        Sweep();
+        Store(own, 7);
+        // In no order.
+        var expected = new Dictionary<ulong, int>();
+        for (var index = 0; index < pages * rounds; index++)
+        {
+            var at = (ulong)(index * 7 % pages) * distance + (ulong)(index / pages % 2 * 8);
+            Store(at, expected[at] = 100 + index);
+            harness.Worker.Run(() => cache.NoteOwnStore(address + at, sizeof(int)));
+        }
+
+        Sweep();
+        var bytes = harness.ReadBack(buffer, offset, size);
+        foreach (var (at, value) in expected) Assert.Equal(value, BitConverter.ToInt32(bytes, (int)at));
+        Assert.Equal(rounds == 2, cache.HasCpuDirtyPages(address + own, sizeof(int)));
+
+        cache.NoteGuestStores(SharpEmu.Libs.Gpu.GpuCommands.GuestClock.Step());
+        Sweep();
+        Assert.Equal(7, BitConverter.ToInt32(harness.ReadBack(buffer, offset + own, sizeof(int))));
+        harness.Shutdown();
+    }
+
     // Behind a sweep the guest stores to a page, and orders nothing. New buffers get their bytes, and that page stays open to the guest until a program relies
     // on it. With more new buffers than the cache remembers all of guest memory is looked at.
     [Theory]

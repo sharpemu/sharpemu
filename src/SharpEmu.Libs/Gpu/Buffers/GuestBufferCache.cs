@@ -2625,6 +2625,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         {
             TouchDeviceAddressBuffers(spans, state);
             // An upload can run queued work, and that can store again.
+            while (_ownStores.Count > MaxSingleOwnStores) SweepOwnStores();
             for (var index = 0; index < _ownStores.Count; index++) SynchronizeBuffersInRange(_ownStores[index].Address, _ownStores[index].Size);
             _ownStores.Clear();
 
@@ -2691,15 +2692,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private const int MaxNewOwners = 256;
     // What the last buffers registered cover, the newest at the end (_registrationGeneration).
     private readonly List<GuestSpan> _newOwners = [];
-    private readonly List<(ulong Start, ulong End)> _newOwnerWindows = [];
-    private readonly List<GuestSpan> _newOwnerSpans = [];
 
-    private void SweepNewOwners(IReadOnlyList<GuestSpan> spans, int count)
+    private void SweepNewOwners(IReadOnlyList<GuestSpan> spans, int count) => SweepWithin(spans, CollectionsMarshal.AsSpan(_newOwners)[^count..]);
+
+    private static readonly GuestSpan[] AllOfMemory = [new(0, TrackerLayout.SpaceBytes)];
+
+    private void SweepOwnStores()
     {
-        _newOwnerWindows.Clear();
-        foreach (var owner in CollectionsMarshal.AsSpan(_newOwners)[^count..]) _newOwnerWindows.Add((owner.Address, owner.End));
-        ClipSpansToWindows(spans, _newOwnerWindows, _newOwnerSpans);
-        SweepDirtyPages(GuestPageTracker.PlanSweep(_newOwnerSpans), _newOwnerSpans, onHelper: false);
+        var stores = _ownStores.ToArray();
+        _ownStores.Clear();
+        SweepWithin(AllOfMemory, stores);
+    }
+
+    private readonly List<(ulong Start, ulong End)> _sweepWindows = [];
+    private readonly List<GuestSpan> _sweepSpans = [];
+
+    // Any order, and they may overlap.
+    private void SweepWithin(IReadOnlyList<GuestSpan> spans, ReadOnlySpan<GuestSpan> places)
+    {
+        _sweepWindows.Clear();
+        foreach (var place in places) _sweepWindows.Add((place.Address, place.End));
+        ClipSpansToWindows(spans, _sweepWindows, _sweepSpans);
+        SweepDirtyPages(GuestPageTracker.PlanSweep(_sweepSpans), _sweepSpans, onHelper: false);
     }
 
     private void SweepDirtyPages(GuestPageTracker.SweepPlan? plan, IReadOnlyList<GuestSpan> spans, bool onHelper)
@@ -2919,7 +2933,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // The items from here on rely on what the guest stored before this time (GuestClock).
     internal void NoteGuestStores(long before) => _guestStores = Math.Max(_guestStores, before);
 
-    private const int MaxOwnStores = 64;
+    private const int MaxOwnStores = 4096;
+    // So many are looked at one by one, more of them in one sweep of their pages.
+    private const int MaxSingleOwnStores = 64;
     // The pages the stream stored into since the last device-address use.
     private readonly List<GuestSpan> _ownStores = [];
 
@@ -2928,7 +2944,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (!_tracker.MayHaveCpuDirtyPages(address, size)) return;
         const ulong mask = TrackerLayout.PageBytes - 1;
         var pages = new GuestSpan(address & ~mask, ((address & mask) + size + mask) & ~mask);
-        if (_ownStores.Exists(store => pages.Address >= store.Address && pages.End <= store.End)) return;
+        foreach (ref readonly var store in CollectionsMarshal.AsSpan(_ownStores)[Math.Max(0, _ownStores.Count - MaxSingleOwnStores)..])
+            if (pages.Address >= store.Address && pages.End <= store.End) return;
         // With too many the next use looks at all of guest memory.
         if (_ownStores.Count < MaxOwnStores) _ownStores.Add(pages);
         else NoteGuestStores(GpuCommands.GuestClock.Step());
