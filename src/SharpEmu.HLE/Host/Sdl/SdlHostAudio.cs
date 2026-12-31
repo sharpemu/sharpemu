@@ -156,8 +156,7 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
             SDL_AudioSpec spec;
             int frames;
             if (name is not null &&
-                (name.Contains("DualSense", StringComparison.OrdinalIgnoreCase) ||
-                 name.Contains("Wireless Controller", StringComparison.OrdinalIgnoreCase)) &&
+                IsControllerDeviceName(name) &&
                 SDL_GetAudioDeviceFormat(devices[index], &spec, &frames) &&
                 spec.channels == 4)
             {
@@ -168,6 +167,10 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
 
         return found == 1;
     }
+
+    internal static bool IsControllerDeviceName(string name) =>
+        name.Contains("DualSense", StringComparison.OrdinalIgnoreCase) ||
+        name.Contains("Wireless Controller", StringComparison.OrdinalIgnoreCase);
 
     private sealed class ControllerAudioStream(
         IHostAudioStream inner, IHostControllerLink link, HostControllerPads pad, bool speakerRouted) : IHostAudioStream

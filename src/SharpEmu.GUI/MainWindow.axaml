@@ -1284,6 +1284,12 @@ SPDX-License-Identifier: GPL-2.0-or-later
                         <StackPanel x:Name="GameAudioControllerHost" />
                       </StackPanel>
                     </Border>
+                    <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Audio.Group.Microphone], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    <Border Classes="optionsGroup">
+                      <StackPanel>
+                        <StackPanel x:Name="GameAudioMicrophoneHost" />
+                      </StackPanel>
+                    </Border>
                     <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Audio.Group.AudioOut2], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                     <Border Classes="optionsGroup">
                       <StackPanel>
