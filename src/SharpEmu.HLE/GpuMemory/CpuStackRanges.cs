@@ -71,6 +71,9 @@ public sealed class CpuStackRanges
         return low;
     }
 
+    public bool Overlaps(ulong start, ulong end) =>
+        Snapshot is var ranges && FirstEndingAfter(ranges, start) is var index && index < ranges.Length && ranges[index].Start < end;
+
     private void Publish()
     {
         var merged = new List<(ulong Start, ulong End)>(_owners.Count);
