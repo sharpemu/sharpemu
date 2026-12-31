@@ -132,6 +132,40 @@ public sealed class GuestBufferSparseSpanTests : IClassFixture<HeadlessVulkanFix
         harness.Shutdown();
     }
 
+    // Small spans lie side by side, and a title binds them in any order. One that comes after its upper neighbour still reads the part behind its hole.
+    [Fact]
+    public void ASpanInFrontOfAnotherReadsThePartBehindItsHole()
+    {
+        if (!Ready()) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var cache = harness.Cache;
+        var (lower, granule, _) = harness.MapBackedSandwich();
+        var (upper, _, _) = harness.MapBackedSandwich();
+        Assert.InRange(upper, lower + 3 * granule, lower + (1UL << 20));
+        cache.ResolveSparseSpan = (ulong address, ulong size, ulong limit, List<GuestSpan> mapped, out ulong begin, out ulong end) =>
+        {
+            mapped.Clear();
+            mapped.Add(new GuestSpan(address, granule));
+            mapped.Add(new GuestSpan(address + 2 * granule, granule));
+            (begin, end) = (address, address + size);
+            return true;
+        };
+        foreach (var span in new[] { upper, lower })
+        {
+            var (head, tail) = (Pattern(granule, (int)(span >> 16) + 3), Pattern(granule, (int)(span >> 16) + 11));
+            harness.Write(span, head);
+            harness.Write(span + 2 * granule, tail);
+            var bound = harness.Worker.Run(() => cache.ObtainSparseBinding(span, 3 * granule));
+            Assert.NotNull(bound);
+            var (buffer, offset, _) = bound.Value;
+            Assert.Equal(head, harness.ReadBack(buffer, offset, granule));
+            Assert.Equal(new byte[granule], harness.ReadBack(buffer, offset + granule, granule));
+            Assert.Equal(tail, harness.ReadBack(buffer, offset + 2 * granule, granule));
+        }
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void AStandaloneBufferOverARunMovesIntoTheArenaWithItsData()
     {

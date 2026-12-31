@@ -19,7 +19,7 @@ internal sealed unsafe class SparseGuestArena
 {
     // Memory is bound, and the zero block is shared, in units of this size at least.
     // 2 MiB keeps a 1 GiB range at 512 binds and one allocation per contiguous run, far below maxMemoryAllocationCount.
-    private const ulong MinGranule = 2UL << 20;
+    internal const ulong MinGranule = 2UL << 20;
     // One allocation never exceeds this, whatever the run.
     private const ulong MaxAllocation = 1UL << 30;
 

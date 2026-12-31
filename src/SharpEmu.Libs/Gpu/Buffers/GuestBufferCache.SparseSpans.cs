@@ -214,7 +214,11 @@ public sealed unsafe partial class GuestBufferCache
             return null;
         }
 
-        var created = SparseGuestArena.TryCreate(_device, _scheduler, begin, end);
+        // Small spans lie side by side, and an arena is some blocks long. From the start of its first block it also holds the spans in front of
+        // this one, for which there would be no room before it.
+        var first = begin & ~(SparseGuestArena.MinGranule - 1);
+        if (OverlapsArena(first, begin)) first = begin;
+        var created = SparseGuestArena.TryCreate(_device, _scheduler, first, end);
         if (created is null || OverlapsArena(created.Base, created.Base + created.Size))
         {
             created?.Release();
@@ -224,7 +228,7 @@ public sealed unsafe partial class GuestBufferCache
             return null;
         }
 
-        _arenas[begin] = created;
+        _arenas[created.Base] = created;
         Console.Error.WriteLine(
             $"[GPU][INFO] Sparse arena for the partly mapped span 0x{begin:X}-0x{end:X}: size=0x{created.Size:X} device_address=0x{created.DeviceAddress:X}");
         return created;
