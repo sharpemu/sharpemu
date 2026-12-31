@@ -146,11 +146,6 @@ public sealed partial class GuestBufferCacheTests
             var (partial, offset) = harness.Cache.ObtainBufferForImage(address, 2 * ImageBytes, [new(ImageBytes, ImageBytes)]);
             expected.AsSpan(ImageBytes).Clear();
             Assert.True(partial.Mapped.Slice((int)offset, 2 * ImageBytes).SequenceEqual(expected));
-            if (Environment.GetEnvironmentVariable("SHARPEMU_DIAG_IMAGE_COPY") == "0")
-            {
-                var (whole, at) = harness.Cache.ObtainBufferForImage(address, ImageBytes);
-                Assert.True(whole.Mapped.Slice((int)at, ImageBytes).SequenceEqual(expected.AsSpan(0, ImageBytes)));
-            }
         });
         if (VideoOutExports.LogFrameRate) Assert.Contains("started=0 bytes=0 ", ParallelGuestCopy.TakeImageReport());
         harness.Shutdown();

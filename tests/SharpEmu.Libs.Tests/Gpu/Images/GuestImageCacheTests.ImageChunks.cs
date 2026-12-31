@@ -121,7 +121,7 @@ public sealed partial class GuestImageCacheTests
     [Fact]
     public void ImageChunksKeepNeighboursIntactAndReuseOnlyAfterRetirement()
     {
-        if (!GatePrerequisites.Ready(_vulkan) || !ImageMemoryChunks.Enabled) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x40000, ReadWrite);
         ResourceSlotIdentifier Make(ulong offset, byte value)
@@ -158,7 +158,7 @@ public sealed partial class GuestImageCacheTests
     [Fact]
     public void ImageChunksReclaimOnlyWholeColdChunksAndSealThemUntilCompletion()
     {
-        if (!GatePrerequisites.Ready(_vulkan) || !ImageMemoryChunks.Enabled) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x30000, ReadWrite);
         var first = ChunkTexture(address);
@@ -198,7 +198,7 @@ public sealed partial class GuestImageCacheTests
     [Fact]
     public void ImageChunksFollowTheHandleThroughExchangeAndDispose()
     {
-        if (!GatePrerequisites.Ready(_vulkan) || !ImageMemoryChunks.Enabled) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var request = ChunkTexture(harness.MapBacked(0x10000, ReadWrite));
         var image = harness.Image(harness.Acquire(ref request));
@@ -224,7 +224,7 @@ public sealed partial class GuestImageCacheTests
     [Fact]
     public void ImageChunksFillEveryBcMipOnCreation()
     {
-        if (!GatePrerequisites.Ready(_vulkan) || !ImageMemoryChunks.Enabled) return;
+        if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x100000, ReadWrite);
         var request = ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bc1UNorm, 256, 256,
@@ -265,7 +265,7 @@ public sealed partial class GuestImageCacheTests
         var request = GrowthRequest(address, 2, GuestTileMode.Linear);
         var first = harness.Image(harness.Acquire(ref request));
         if (DriverWantsDedicated(_vulkan.DeviceInfo, first)) return;
-        Assert.Equal(ImageMemoryChunks.Enabled, first.Backing.Block.HasValue);
+        Assert.True(first.Backing.Block.HasValue);
         Assert.Equal(bytes, harness.ReadImageBytes(first));
         var allocations = new HashSet<DeviceMemory> { first.Backing.Memory };
         for (int i = 1; i < count; i++)
@@ -273,7 +273,7 @@ public sealed partial class GuestImageCacheTests
             request = GrowthRequest(address + (ulong)i * 131072, 2, GuestTileMode.Linear);
             allocations.Add(harness.Image(harness.Find(ref request)).Backing.Memory);
         }
-        if (ImageMemoryChunks.Enabled) Assert.True(allocations.Count < 10);
+        Assert.True(allocations.Count < 10);
         else Assert.Equal(count, allocations.Count);
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();

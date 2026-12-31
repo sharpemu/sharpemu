@@ -1521,7 +1521,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         if (notResident is not { Count: > 0 })
         {
-            return ReadImageBytes(guestAddress, destination, coherent && ObservationGated && DeferImageCopies);
+            return ReadImageBytes(guestAddress, destination, coherent && ObservationGated);
         }
 
         var read = 0;
@@ -1539,8 +1539,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         destination[read..].Clear();
         return true;
     }
-
-    private static readonly bool DeferImageCopies = Environment.GetEnvironmentVariable("SHARPEMU_DIAG_IMAGE_COPY") != "0";
 
     // Sparse reads fill gaps under one lock. Only a whole, backed image can outlive this call.
     private bool ReadImageBytes(ulong guestAddress, Span<byte> destination, bool defer = false) =>

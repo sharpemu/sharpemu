@@ -12,8 +12,6 @@ internal sealed class ImageMemoryChunks(GpuDeviceInfo device) : IDisposable
     internal const ulong Capacity = 32UL << 20;
     internal const ulong MaximumImage = 2UL << 20;
     private const ulong UnusedLimit = 2 * Capacity;
-    // DIAG: set to 0 to compare with dedicated allocations.
-    internal static readonly bool Enabled = Environment.GetEnvironmentVariable("SHARPEMU_DIAG_IMAGE_CHUNKS") != "0";
 
     private readonly Lock _gate = new();
     private readonly List<Chunk> _chunks = [];

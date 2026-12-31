@@ -668,7 +668,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     }
                 }
             }
-            var place = ImageMemoryChunks.Enabled && candidates.Count == 0 && CanUploadWholeTexture(request) &&
+            var place = candidates.Count == 0 && CanUploadWholeTexture(request) &&
                 _backing.IsBackedRange(request.Description.Data.Address, request.Description.Data.Size);
             result = InsertImage(request.Description, place ? _chunks : null);
             var inserted = _slots[result];
