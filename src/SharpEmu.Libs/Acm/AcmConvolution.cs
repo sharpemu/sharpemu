@@ -105,29 +105,54 @@ internal static class AcmConvolution
         }
     }
 
+    /// <summary>
+    /// Adds gain * input * filter to the accumulator. Both spectra stay in their storage format and are widened here: a
+    /// title runs thousands of partitions per block, and a widened copy of them would push every other thread's data out
+    /// of the shared cache.
+    /// </summary>
     internal static void MultiplyAccumulate(
-        ReadOnlySpan<float> input,
-        ReadOnlySpan<float> filter,
+        ReadOnlySpan<byte> input,
+        uint inputFormat,
+        ReadOnlySpan<byte> filter,
+        uint filterFormat,
         float gain,
         Span<float> accumulator)
     {
-        var values = accumulator.Length;
-        if (input.Length != values || filter.Length != values)
+        if (input.Length * 2 != accumulator.Length * BinBytes(inputFormat) ||
+            filter.Length * 2 != accumulator.Length * BinBytes(filterFormat))
         {
             throw new ArgumentException("The spectra and the accumulator must hold the same number of bins.");
         }
 
+        switch (inputFormat, filterFormat)
+        {
+            case (FormatFloat, FormatFloat): MultiplyAccumulate<FloatBins, FloatBins>(input, filter, gain, accumulator); break;
+            case (FormatFloat, _): MultiplyAccumulate<FloatBins, HalfBins>(input, filter, gain, accumulator); break;
+            case (_, FormatFloat): MultiplyAccumulate<HalfBins, FloatBins>(input, filter, gain, accumulator); break;
+            default: MultiplyAccumulate<HalfBins, HalfBins>(input, filter, gain, accumulator); break;
+        }
+    }
+
+    private static void MultiplyAccumulate<TInput, TFilter>(
+        ReadOnlySpan<byte> input,
+        ReadOnlySpan<byte> filter,
+        float gain,
+        Span<float> accumulator)
+        where TInput : struct, IBins
+        where TFilter : struct, IBins
+    {
         ref var x = ref MemoryMarshal.GetReference(input);
         ref var h = ref MemoryMarshal.GetReference(filter);
         ref var acc = ref MemoryMarshal.GetReference(accumulator);
+        var values = (nuint)accumulator.Length;
         nuint index = 0;
-        if (Avx.IsSupported && Fma.IsSupported)
+        if (Avx2.IsSupported && Fma.IsSupported)
         {
             var scale = Vector256.Create(gain);
-            for (; index + (nuint)Vector256<float>.Count <= (nuint)values; index += (nuint)Vector256<float>.Count)
+            for (; index + (nuint)Vector256<float>.Count <= values; index += (nuint)Vector256<float>.Count)
             {
-                var xv = Vector256.LoadUnsafe(ref x, index);
-                var hv = Vector256.LoadUnsafe(ref h, index) * scale;
+                var xv = TInput.Load(ref x, index);
+                var hv = TFilter.Load(ref h, index) * scale;
                 var product = Fma.MultiplyAddSubtract(
                     xv,
                     Avx.DuplicateEvenIndexed(hv),
@@ -136,42 +161,49 @@ internal static class AcmConvolution
             }
         }
 
-        for (; index < (nuint)values; index += 2)
+        for (; index < values; index += 2)
         {
-            var xReal = Unsafe.Add(ref x, index);
-            var xImaginary = Unsafe.Add(ref x, index + 1);
-            var hReal = gain * Unsafe.Add(ref h, index);
-            var hImaginary = gain * Unsafe.Add(ref h, index + 1);
+            var xReal = TInput.Read(ref x, index);
+            var xImaginary = TInput.Read(ref x, index + 1);
+            var hReal = gain * TFilter.Read(ref h, index);
+            var hImaginary = gain * TFilter.Read(ref h, index + 1);
             Unsafe.Add(ref acc, index) += (xReal * hReal) - (xImaginary * hImaginary);
             Unsafe.Add(ref acc, index + 1) += (xImaginary * hReal) + (xReal * hImaginary);
         }
     }
 
-    internal static void ConvertBins(ReadOnlySpan<byte> source, uint format, Span<float> destination)
+    /// <summary>Reads the values of a stored spectrum as single precision.</summary>
+    private interface IBins
     {
-        if (format == FormatFloat)
-        {
-            MemoryMarshal.Cast<byte, float>(source).CopyTo(destination);
-            return;
-        }
+        static abstract Vector256<float> Load(ref byte source, nuint value);
 
-        var halves = MemoryMarshal.Cast<byte, ushort>(source);
-        var index = 0;
-        if (Vector256.IsHardwareAccelerated)
-        {
-            for (; index <= halves.Length - Vector128<ushort>.Count; index += Vector128<ushort>.Count)
-            {
-                HalfToSingle(Vector256.WidenLower(Vector128.Create(halves.Slice(index, Vector128<ushort>.Count)).ToVector256Unsafe()))
-                    .CopyTo(destination.Slice(index, Vector256<float>.Count));
-            }
-        }
-
-        for (; index < halves.Length; index++)
-        {
-            destination[index] = (float)BitConverter.UInt16BitsToHalf(halves[index]);
-        }
+        static abstract float Read(ref byte source, nuint value);
     }
 
+    private readonly struct FloatBins : IBins
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector256<float> Load(ref byte source, nuint value) =>
+            Vector256.LoadUnsafe(ref source, value * sizeof(float)).AsSingle();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Read(ref byte source, nuint value) =>
+            Unsafe.ReadUnaligned<float>(ref Unsafe.Add(ref source, value * sizeof(float)));
+    }
+
+    private readonly struct HalfBins : IBins
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static Vector256<float> Load(ref byte source, nuint value) =>
+            HalfToSingle(Avx2.ConvertToVector256Int32(
+                Vector128.LoadUnsafe(ref source, value * sizeof(ushort)).AsUInt16()).AsUInt32());
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static float Read(ref byte source, nuint value) =>
+            (float)Unsafe.ReadUnaligned<Half>(ref Unsafe.Add(ref source, value * sizeof(ushort)));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector256<float> HalfToSingle(Vector256<uint> half)
     {
         var exponentMask = Vector256.Create(0x0F80_0000u);

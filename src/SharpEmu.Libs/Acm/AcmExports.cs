@@ -348,7 +348,7 @@ public static class AcmExports
     {
         // A long impulse response moves megabytes per block, so the job reuses its working buffers on each thread.
         var scratch = t_convScratch ??= new ConvolutionScratch();
-        var shadow = GetHistoryShadow(ctx, job.Input, scratch);
+        var shadow = GetHistoryShadow(ctx, job.Input);
         if (shadow is null)
         {
             return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
@@ -376,7 +376,7 @@ public static class AcmExports
         var block = ConvolutionScratch.Fit(ref scratch.Block, n).AsSpan(0, n);
         var real = ConvolutionScratch.Fit(ref scratch.Real, n).AsSpan(0, n);
         var imaginary = ConvolutionScratch.Fit(ref scratch.Imaginary, n).AsSpan(0, n);
-        var newestSpectrum = ConvolutionScratch.Fit(ref scratch.Histories, spectrumBytes).AsSpan(0, spectrumBytes);
+        var newestSpectrum = ConvolutionScratch.Fit(ref scratch.NewestSpectrum, spectrumBytes).AsSpan(0, spectrumBytes);
         for (var channel = 0; channel < (int)channels; channel++)
         {
             if (!ctx.Memory.TryRead(blockAddresses[channel], System.Runtime.InteropServices.MemoryMarshal.AsBytes(block)))
@@ -391,10 +391,9 @@ public static class AcmExports
                 return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
             }
 
-            AcmConvolution.ConvertBins(newestSpectrum, format, shadow.Slot(channel, (int)newestBlock));
+            newestSpectrum.CopyTo(shadow.Slot(channel, (int)newestBlock));
         }
 
-        FilterSpectra? lastFilter = null;
         var accumulator = ConvolutionScratch.Fit(ref scratch.Accumulator, n * 2).AsSpan(0, n * 2);
         var accReal = ConvolutionScratch.Fit(ref scratch.AccumulatorReal, n).AsSpan(0, n);
         var accImaginary = ConvolutionScratch.Fit(ref scratch.AccumulatorImaginary, n).AsSpan(0, n);
@@ -433,7 +432,6 @@ public static class AcmExports
                     return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
                 }
 
-                var filterByteCount = 0L;
                 for (var partition = 0; partition < filterPartitions; partition++)
                 {
                     partitionBytes[partition] = partitionSizes == 0
@@ -444,30 +442,40 @@ public static class AcmExports
                     {
                         return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
                     }
-
-                    filterByteCount += partitionBytes[partition];
                 }
 
-                if (filterByteCount > Array.MaxLength)
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
-                }
-
-                var filter = lastFilter is { } previous && previous.Address == impulseBase &&
-                    previous.Matches(output.Format, partitionBytes)
-                    ? previous
-                    : GetFilterSpectra(ctx, impulseBase, output.Format, partitionBytes, (int)filterByteCount);
-                if (filter is null)
-                {
-                    return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
-                }
-
-                lastFilter = filter;
                 accumulator.Clear();
+                var filterAddress = impulseBase;
+                int offset = 0, buffered = 0;
                 for (var partition = 0; partition < partitionsToMix; partition++)
                 {
+                    var bytes = partitionBytes[partition];
+                    if (offset + bytes > buffered)
+                    {
+                        // The filter is read from guest memory in every block, in pieces that stay in the core's own cache.
+                        // It can hold megabytes and the title can rewrite it, so a kept copy costs more than it saves.
+                        (offset, buffered) = (0, bytes);
+                        for (var next = partition + 1;
+                             next < partitionsToMix && buffered + partitionBytes[next] <= FilterReadBytes;
+                             next++)
+                        {
+                            buffered += partitionBytes[next];
+                        }
+
+                        if (!ctx.Memory.TryRead(
+                                filterAddress, ConvolutionScratch.Fit(ref scratch.Filter, buffered).AsSpan(0, buffered)))
+                        {
+                            return OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+                        }
+
+                        filterAddress += (ulong)buffered;
+                    }
+
+                    var spectrum = scratch.Filter.AsSpan(offset, bytes);
+                    offset += bytes;
                     var partitionGain = partitionGains[partition];
-                    if (!float.IsFinite(partitionGain) || (partitionGain != 0 && filter.NonFinite[partition]))
+                    if (!float.IsFinite(partitionGain) ||
+                        (partitionGain != 0 && !AcmConvolution.IsFiniteSpectrum(spectrum, output.Format)))
                     {
                         // Keep the valid prefix of the filter. Data beyond a malformed partition cannot be
                         // trusted, and a NaN in the accumulator would also persist in the next block's tail.
@@ -482,7 +490,7 @@ public static class AcmExports
                         break;
                     }
 
-                    var values = partitionBytes[partition] * 2 / impulseBinBytes;
+                    var values = bytes * 2 / impulseBinBytes;
                     if (partitionGain == 0 || values == 0)
                     {
                         continue;
@@ -490,8 +498,10 @@ public static class AcmExports
 
                     var slot = (int)((newestBlock + (uint)partition) % partitions);
                     AcmConvolution.MultiplyAccumulate(
-                        shadow.Slot(inputChannel, slot)[..values],
-                        filter.Spectra.AsSpan(filter.Offsets[partition], values),
+                        shadow.Slot(inputChannel, slot)[..(values * AcmConvolution.BinBytes(format) / 2)],
+                        format,
+                        spectrum,
+                        output.Format,
                         partitionGain,
                         accumulator[..values]);
                 }
@@ -527,42 +537,23 @@ public static class AcmExports
         public uint Channels { get; } = (uint)bases.Length;
         public uint Format { get; } = format;
         public ulong[] Bases { get; } = bases;
-        public float[] Spectra { get; } = new float[bases.Length * (long)partitions * blockSize * 2];
+        // In the title's storage format, like the guest's own ring.
+        private readonly int _slotBytes = (int)blockSize * AcmConvolution.BinBytes(format);
+        public byte[] Spectra { get; } = new byte[bases.Length * (long)partitions * blockSize * AcmConvolution.BinBytes(format)];
 
-        public Span<float> Slot(int channel, int slot) =>
-            Spectra.AsSpan((int)((((long)channel * Partitions) + slot) * BlockSize * 2), (int)BlockSize * 2);
+        public Span<byte> Slot(int channel, int slot) =>
+            Spectra.AsSpan((int)((((long)channel * Partitions) + slot) * _slotBytes), _slotBytes);
 
         public bool Matches(uint blockSize, uint partitions, uint format, ReadOnlySpan<ulong> bases) =>
             BlockSize == blockSize && Partitions == partitions && Format == format && Bases.AsSpan().SequenceEqual(bases);
     }
 
-    private sealed class FilterSpectra(ulong address, uint format, int[] partitionBytes, byte[] raw)
-    {
-        public ulong Address { get; } = address;
-        public uint Format { get; } = format;
-        public int[] PartitionBytes { get; } = partitionBytes;
-        public byte[] Raw { get; } = raw;
-        public float[] Spectra { get; } = new float[raw.Length * 2 / AcmConvolution.BinBytes(format)];
-        public int[] Offsets { get; } = new int[partitionBytes.Length];
-        public bool[] NonFinite { get; } = new bool[partitionBytes.Length];
-        public long Bytes => Raw.Length + ((long)Spectra.Length * sizeof(float)) + (PartitionBytes.Length * 9L);
-
-        public bool Matches(uint format, ReadOnlySpan<int> partitionBytes) =>
-            Format == format && PartitionBytes.AsSpan().SequenceEqual(partitionBytes);
-    }
-
     private static readonly ConcurrentDictionary<ulong, HistoryShadow> HistoryShadows = new();
-    // Bounded by size: a title can run more filters in a block than any small entry count, and a cache emptied within a
-    // block misses on every filter of the next one.
-    private const long MaxFilterCacheBytes = 128L << 20;
-    private static readonly ConcurrentDictionary<ulong, FilterSpectra> FilterCaches = new();
-    private static long _filterCacheBytes;
-    internal static int CachedFilterCount => FilterCaches.Count;
+    private const int FilterReadBytes = 16 << 10;
 
     private static HistoryShadow? GetHistoryShadow(
         CpuContext ctx,
-        ReverbInput input,
-        ConvolutionScratch scratch)
+        ReverbInput input)
     {
         var (blockSize, partitions, format, historyBases) = (input.BlockSize, input.Partitions, input.Format, input.HistoryBases);
         if (HistoryShadows.TryGetValue(historyBases[0], out var shadow) &&
@@ -573,18 +564,12 @@ public static class AcmExports
 
         shadow = new HistoryShadow(blockSize, partitions, format, historyBases);
         var historyBytes = (int)(partitions * blockSize * (uint)AcmConvolution.BinBytes(format));
-        var history = ConvolutionScratch.Fit(ref scratch.Histories, historyBytes).AsSpan(0, historyBytes);
         for (var channel = 0; channel < historyBases.Length; channel++)
         {
-            if (!ctx.Memory.TryRead(historyBases[channel], history))
+            if (!ctx.Memory.TryRead(historyBases[channel], shadow.Spectra.AsSpan(channel * historyBytes, historyBytes)))
             {
                 return null;
             }
-
-            AcmConvolution.ConvertBins(
-                history,
-                format,
-                shadow.Spectra.AsSpan(channel * (int)(partitions * blockSize * 2), (int)(partitions * blockSize * 2)));
         }
 
         if (HistoryShadows.Count >= 32)
@@ -594,62 +579,6 @@ public static class AcmExports
 
         HistoryShadows[historyBases[0]] = shadow;
         return shadow;
-    }
-
-    private static FilterSpectra? GetFilterSpectra(
-        CpuContext ctx,
-        ulong address,
-        uint format,
-        ReadOnlySpan<int> partitionBytes,
-        int byteCount)
-    {
-        if (FilterCaches.TryGetValue(address, out var cached) && cached.Matches(format, partitionBytes) &&
-            ctx.Memory.TryCompare(address, cached.Raw, out var equal) && equal)
-        {
-            return cached;
-        }
-
-        var raw = new byte[byteCount];
-        if (!ctx.Memory.TryRead(address, raw))
-        {
-            return null;
-        }
-
-        var filter = new FilterSpectra(address, format, partitionBytes.ToArray(), raw);
-        AcmConvolution.ConvertBins(raw, format, filter.Spectra);
-        var binBytes = AcmConvolution.BinBytes(format);
-        var byteOffset = 0;
-        for (var partition = 0; partition < partitionBytes.Length; partition++)
-        {
-            filter.Offsets[partition] = byteOffset * 2 / binBytes;
-            filter.NonFinite[partition] = !AcmConvolution.IsFiniteSpectrum(
-                raw.AsSpan(byteOffset, partitionBytes[partition]), format);
-            byteOffset += partitionBytes[partition];
-        }
-
-        if (filter.Bytes > MaxFilterCacheBytes)
-        {
-            return filter;
-        }
-
-        lock (FilterCaches)
-        {
-            if (FilterCaches.TryRemove(address, out var replaced))
-            {
-                _filterCacheBytes -= replaced.Bytes;
-            }
-
-            if (_filterCacheBytes + filter.Bytes > MaxFilterCacheBytes)
-            {
-                FilterCaches.Clear();
-                _filterCacheBytes = 0;
-            }
-
-            FilterCaches[address] = filter;
-            _filterCacheBytes += filter.Bytes;
-        }
-
-        return filter;
     }
 
     private static bool IsValidReverbInput(ReadOnlySpan<byte> input)
@@ -926,7 +855,8 @@ public static class AcmExports
 
     private sealed class ConvolutionScratch
     {
-        public byte[] Histories = [];
+        public byte[] NewestSpectrum = [];
+        public byte[] Filter = [];
         public float[] Block = [];
         public float[] Real = [];
         public float[] Imaginary = [];
@@ -956,12 +886,6 @@ public static class AcmExports
         StagedReverbJobs.Clear();
         StartedReverbBatches.Clear();
         HistoryShadows.Clear();
-        lock (FilterCaches)
-        {
-            FilterCaches.Clear();
-            _filterCacheBytes = 0;
-        }
-
         Interlocked.Exchange(ref _nextContextHandle, 0);
         Interlocked.Exchange(ref _nextBatchHandle, 0);
     }
