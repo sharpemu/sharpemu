@@ -5566,11 +5566,79 @@ public static partial class Gen5SpirvTranslator
             var descriptorWord3 = _module.AddFunctionParameter(_uintType);
             var componentCount = _module.AddFunctionParameter(_uintType);
             _module.AddLabel();
-            if (load) words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
-            ReturnAlignedHalfFloats(words, byteAddress, size, descriptorWord3, componentCount);
+            if (load)
+            {
+                InitializeDeviceAddressFallback();
+                ReturnCommonElement(baseAddress, byteAddress, size, descriptorWord3, componentCount);
+                words = ReadTypedElement(baseAddress, size, byteAddress, descriptorWord3);
+            }
+            else
+            {
+                ReturnAlignedHalfFloats(words, byteAddress, size, descriptorWord3, componentCount);
+            }
+
             var values = DecodeTypedElement(words, byteAddress, size, descriptorWord3, componentCount, 4);
             _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
             _module.EndFunction();
+        }
+
+        // The two formats of nearly every read through a run-time V#: a dword-aligned 16_16_16_16_FLOAT element in component
+        // order and the X of an 8_UNORM. Either lies in at most two dwords of one page, so one page lookup and one range test
+        // read it, and the reads are issued ahead of the only branch. Behind it stay the general range read and decode, with
+        // the same results, for every other format and for an element that is unaligned, crosses a page or is on a missing one,
+        // which that read reports. An element past the buffer reads zero and reports nothing.
+        private void ReturnCommonElement(uint baseAddress, uint byteAddress, uint size, uint descriptorWord3, uint componentCount)
+        {
+            const uint halfFloats = 71u << 12 | 0xFAC; // 16_16_16_16_FLOAT, XYZW
+            const uint unormByte = 1u << 12 | 4;       // 8_UNORM, X
+
+            // The selectors of destinations the read does not have do not matter.
+            var used = BitwiseOr(UInt(0x7F000), ISubU(ShiftLeftLogical(UInt(1),
+                _module.AddInstruction(SpirvOp.IMul, _uintType, componentCount, UInt(3))), UInt(1)));
+            var address = And64(IAdd64(baseAddress, Widen(BitwiseAnd(byteAddress, UInt(~3u)))), ULong(DeviceAddressMask & ~3ul));
+            // The second dword must follow the first in its page and in the 32-bit offsets.
+            const uint lastDword = (uint)DeviceAddressPageSize - sizeof(uint);
+            var follows = LogicalAnd(_module.AddInstruction(SpirvOp.INotEqual, _boolType, BitwiseAnd(Narrow(address), UInt(lastDword)), UInt(lastDword)),
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, byteAddress, UInt(~3u)));
+            var isHalves = LogicalAnd(LogicalAnd(Equal(BitwiseAnd(byteAddress, UInt(3)), 0), follows),
+                Equal(BitwiseAnd(BitwiseXor(descriptorWord3, UInt(halfFloats)), used), 0));
+            var isByte = LogicalAnd(Equal(BitwiseAnd(descriptorWord3, UInt(0x7F007)), unormByte), Equal(componentCount, 1));
+            var isCommon = LogicalOr(isHalves, isByte);
+
+            var inside = IsDeviceBufferElementInRange(size, byteAddress,
+                SelectU(isByte, UInt(0), ISubU(ShiftLeftLogical(componentCount, UInt(1)), UInt(1))));
+            var (pointer, mapped) = LookUpDevicePage(address);
+            var readable = LogicalAnd(isCommon, LogicalAnd(inside, mapped));
+            uint Word(uint at, uint allowed) => LoadPhysicalDword(
+                _module.AddInstruction(SpirvOp.Select, _ulongType, allowed, at, _deviceFallbackPointer), false);
+            var first = Word(pointer, readable);
+            var second = Word(IAdd64(pointer, ULong(sizeof(uint))), LogicalAnd(readable, isHalves));
+
+            var values = new uint[4];
+            for (var destination = 0; destination < values.Length; destination++)
+            {
+                values[destination] = Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeExtract, _floatType,
+                    Ext(62, _vec2Type, destination < 2 ? first : second), (uint)destination & 1));
+            }
+
+            // As DecodeFormatComponent normalizes eight bits.
+            var raw = _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, first,
+                ShiftLeftLogical(BitwiseAnd(byteAddress, UInt(3)), UInt(3)), UInt(8));
+            var scale = SpirvNormalized.DecodeScale(8);
+            var digits = _module.AddInstruction(SpirvOp.ConvertUToF, _floatType,
+                _module.AddInstruction(SpirvOp.IMul, _uintType, raw, UInt(scale.Copies)));
+            var unorm = EmitPreciseFloat(SpirvOp.FAdd,
+                EmitPreciseFloat(SpirvOp.FMul, digits, Float(scale.High)), EmitPreciseFloat(SpirvOp.FMul, digits, Float(scale.Low)));
+            values[0] = SelectU(isByte, Bitcast(_uintType, unorm), values[0]);
+
+            var done = LogicalAnd(isCommon, LogicalOr(mapped, LogicalNot(inside)));
+            var commonLabel = _module.AllocateId();
+            var generalLabel = _module.AllocateId();
+            _module.AddStatement(SpirvOp.SelectionMerge, generalLabel, 0);
+            _module.AddStatement(SpirvOp.BranchConditional, done, commonLabel, generalLabel);
+            _module.AddLabel(commonLabel);
+            _module.AddStatement(SpirvOp.ReturnValue, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, values));
+            _module.AddLabel(generalLabel);
         }
 
         // A dword-aligned 16_16_16_16_FLOAT element read in component order needs none of the general decode: its halves are the
