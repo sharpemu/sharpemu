@@ -584,6 +584,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             var count = Math.Min((uint)faults[0], MaxPageFaults - 1);
             for (var index = 1; index <= count; index++)
             {
+                if (_cache.NotePageRead(faults[index])) continue;
                 var range = _cache.DeviceAddressFaultRange(faults[index], _pageSize);
                 _faultWindows.Add(range);
                 GuestGpuMemoryHook.SelectDeviceFaultTracePage(faults[index]);

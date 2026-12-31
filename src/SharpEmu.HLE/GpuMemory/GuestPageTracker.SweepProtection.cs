@@ -31,6 +31,7 @@ public sealed partial class GuestPageTracker
                 var dirty = region is null ? covered.Pages : region.CpuDirtyPages(in covered.Pages);
                 if (dirty.None) continue;
                 dirty &= SpanPages(plan.Spans, ref nextSpan, block);
+                if (region is not null) dirty &= ~region.LeftAlone;
                 var count = dirty.CountPages();
                 if (count == 0) continue;
                 pages += count;
