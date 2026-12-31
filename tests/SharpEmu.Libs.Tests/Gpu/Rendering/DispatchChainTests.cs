@@ -455,6 +455,32 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(barriers, HazardBarriers);
     }
 
+    // Only the bounded case proves that the reader cannot also read A through a raw descriptor.
+    [Theory]
+    [InlineData(true, true, false, 2)]
+    [InlineData(false, true, false, 2)]
+    [InlineData(true, false, false, 1)]
+    [InlineData(false, false, false, 1)]
+    [InlineData(true, true, true, 1)]
+    [InlineData(false, true, true, 1)]
+    public void APlannedRangeOnlyProvesDisjointReadsWhenBounded(bool readerFirst, bool wait, bool bounded, int barriers)
+    {
+        var reader = new ShaderStageResources(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true, DeviceAddressReadsBounded = bounded,
+        }, new ResourceSnapshot
+        {
+            Buffers = [BufferDescriptor(BufferB, 4, 16)],
+            DeviceAddressRanges = [new(0, BufferB + 0x1000, 4, Planned: true, Written: false)],
+        });
+        var writer = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);
+        DispatchStage(1, readerFirst ? reader : writer);
+        if (wait) _executor.NoteGuestSync();
+        DispatchStage(2, readerFirst ? writer : reader);
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
     private void DispatchWithHiddenAccesses(ShaderStageResources hidden, bool hiddenFirst, bool wait)
     {
         var ordinary = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);

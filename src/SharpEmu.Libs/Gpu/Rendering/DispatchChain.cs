@@ -401,8 +401,10 @@ internal sealed class DispatchChain
             }
         }
 
-        // The ranges leave out what a program stores through descriptors it finds at run time.
-        if (program.WritesDeviceAddresses || (program.UsesDeviceAddresses && resources.DeviceAddressRanges.Length == 0))
+        // A runtime descriptor can read or write outside the listed ranges. Only a bounded
+        // read plan proves that those ranges cover every device-address access.
+        if (program.WritesDeviceAddresses || (program.UsesDeviceAddresses &&
+            (!program.DeviceAddressReadsBounded || resources.DeviceAddressRanges.Length == 0)))
         {
             _recordConservative = true;
             _recordUnknownAccesses |= program.WritesDeviceAddresses;

@@ -12,6 +12,26 @@ namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 
 public sealed class ActiveAddressWindowTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABufferWithALaneComputedCountCanReachOutsideTheGlobalReads(bool constantOffset)
+    {
+        var plan = Extract(Program(
+            Vop1(0, "VRcpIflagF32", 1, Gen5Operand.Vector(0)),
+            ReadFirstLane(4, 6, 1),
+            BufferAccess(8, "BufferLoadDword", 4, indexEnabled: true),
+            MoveVector(16, 2, 0),
+            GlobalAccess(20, "GlobalLoadDword", 0, vectorAddress: constantOffset ? 2u : 3u),
+            EndProgram(28)));
+
+        Assert.True(plan.Info.UsesDeviceAddresses);
+        Assert.Empty(plan.Info.Buffers);
+        Assert.Single(plan.DeviceAddressRanges);
+        Assert.False(plan.DeviceAddressReadsBounded);
+        Assert.False(plan.DeviceAddressReadsWindowed);
+    }
+
     private static Gen5ShaderInstruction Select(uint pc) =>
         Vop3(pc, "VCndmaskB32", 4, Gen5Operand.Source(128), Gen5Operand.Source(193), Gen5Operand.Scalar(6));
 
