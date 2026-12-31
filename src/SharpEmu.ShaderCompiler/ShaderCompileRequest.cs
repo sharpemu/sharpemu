@@ -441,7 +441,7 @@ public sealed class ShaderCompileRequest
     public bool OrdersFloat16Zeros { get; init; }
     public bool PreserveFloat32Denormals { get; init; }
 
-    // The guest flushes 32-bit denormals (the default FP_DENORM) and the device has a mode that does (DenormFlushToZero), so no
+    // The guest flushes 32-bit denormals of inputs and results (the default FP_DENORM) and the device has a mode that does (DenormFlushToZero), so no
     // operand needs a flush of its own.
     public bool FlushFloat32Denormals { get; init; }
 

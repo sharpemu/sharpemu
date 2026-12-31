@@ -6,6 +6,7 @@ using System.Numerics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -66,6 +67,31 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, 1));
         Assert.Equal(610u, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(buffer, 0, 4)));
         harness.AssertNoValidationMessages();
+    }
+
+    // FP_DENORM (bits 5:4 for 32 bits): only the mode that flushes inputs and results is the module's DenormFlushToZero. The modes
+    // that flush one side compile as on a device without it.
+    [Theory]
+    [InlineData(0xC0, true)]
+    [InlineData(0xD0, false)]
+    [InlineData(0xE0, false)]
+    [InlineData(0xF0, false)]
+    public void OnlyTheModeThatFlushesBothSidesFlushesTheModule(byte floatMode, bool flushes)
+    {
+        var compute = new ComputeStageRegisters { FloatMode = floatMode, ThreadsX = Lanes, ThreadsY = 1, ThreadsZ = 1 };
+        var info = ComputeStageInputResolver.Resolve(compute, new RegisteredShader(0, 0, 0, 0, 0, 0, 0), 1u << 15, false, 1, 1, 1);
+        Assert.Equal(info.FloatMode, ShaderFloatMode.Unpack(info.FloatMode.Packed));
+        var program = Kernel(2, Vop2(0, "VMulF32", 10, Gen5Operand.Vector(1), Gen5Operand.Vector(1)), Vop1(0, "VRcpF32", 11, Gen5Operand.Vector(1)));
+        var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
+        byte[] Module(bool supported)
+        {
+            var request = ShaderProgramCache.BuildComputeRequest(plan, resources, layout, info,
+                new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null), false, false, true, denormFlushFloat32: supported);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader.Spirv;
+        }
+
+        Assert.Equal(!flushes, Module(true).AsSpan().SequenceEqual(Module(false)));
     }
 
     // The denormal mode of the module flushes what the selects written out flush: v_rcp, v_rsq, v_sqrt and v_exp of 2^19 patterns, half
