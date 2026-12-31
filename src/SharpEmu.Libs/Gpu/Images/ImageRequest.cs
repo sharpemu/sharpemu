@@ -28,6 +28,10 @@ public struct ImageRequest
     // The metadata (DCC or HTile) a texture is read through: its descriptor's address with compression enabled, or 0.
     internal ulong MetadataAddress;
 
+    // For a target of a draw that selects no slice: the layers up to the first slice of the view, the only one the draw reaches.
+    // 0 when the draw can reach all of them.
+    internal uint ReachedLayers;
+
     // A shader can access a color texel through an integer storage view, or decode it in a narrow sRGB one. DCC describes the
     // original texel.
     internal readonly Format ColorMetadataFormat =>

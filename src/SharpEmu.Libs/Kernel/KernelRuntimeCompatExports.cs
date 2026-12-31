@@ -408,6 +408,8 @@ public static partial class KernelRuntimeCompatExports
 
     internal static ulong GuestTscMultiplier => _guestTscMultiplier;
 
+    internal static ulong ProcessTimeOrigin => _processTimeOrigin;
+
     internal static bool HostTscIsRdtsc => _rdtscReader is not null;
 
     // The host counter at the console rate. It keeps running while the guest clock is held: guest code reads it natively

@@ -148,12 +148,13 @@ public sealed partial class RenderExecutor
         {
             var pixel = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
             var export = _host.SupportsShaderStencilExport && banks.Context.ShaderInterface.DepthShaderControl.StencilRefExportEnable;
+            var selectsSlice = banks.Context.ShaderInterface.SelectsTargetSlice;
             var prior = _priorLayouts ??= new DrawResolution?[3];
             for (var slot = -1; slot < prior.Length; slot++)
             {
                 var hit = slot < 0 ? current : prior[slot];
                 if (hit is null || !hit.DepthInputsValid || hit.ColorStamp != color || hit.PixelActive != pixel ||
-                    hit.StencilExport != export || !hit.DepthInputs.Matches(in key)) continue;
+                    hit.StencilExport != export || hit.SelectsSlice != selectsSlice || !hit.DepthInputs.Matches(in key)) continue;
                 if (slot < 0 && hit.DepthStamp != depth) hit.Targets = hit.Targets.Next();
                 hit.DepthStamp = depth;
                 hit.TargetInterfaceStamp = shaderInterface;
@@ -179,7 +180,8 @@ public sealed partial class RenderExecutor
     {
         resolution.DepthInputsValid = false;
         resolution.TargetWriteCount = -1;
-        var resolveColors = color != resolution.ColorStamp || RenderTrace.Enabled;
+        var selectsSlice = banks.Context.ShaderInterface.SelectsTargetSlice;
+        var resolveColors = color != resolution.ColorStamp || selectsSlice != resolution.SelectsSlice || RenderTrace.Enabled;
         var resolveDepth = depth != resolution.DepthStamp || shaderInterface != resolution.TargetInterfaceStamp || RenderTrace.Enabled;
         if (resolveColors)
         {
@@ -198,6 +200,7 @@ public sealed partial class RenderExecutor
 
         resolution.PixelActive = HasActivePixelShader(banks, _host.SupportsShaderStencilExport);
         resolution.StencilExport = _host.SupportsShaderStencilExport && banks.Context.ShaderInterface.DepthShaderControl.StencilRefExportEnable;
+        resolution.SelectsSlice = selectsSlice;
         resolution.ColorStamp = color;
         resolution.DepthStamp = depth;
         resolution.TargetInterfaceStamp = shaderInterface;

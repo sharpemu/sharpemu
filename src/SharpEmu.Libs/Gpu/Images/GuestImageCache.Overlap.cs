@@ -417,11 +417,48 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private static bool GrowImageToLayers(ref ImageDescription info, uint layers)
+    // The last slice of a target's view is an upper limit that can lie past the end of the array. A draw that selects no slice
+    // reaches the first one alone, so the later ones are left out where the target's image lacks them or where they are not mapped.
+    public void LeaveOutUnreachedLayers(ref ImageRequest request)
+    {
+        var fitted = request.Description;
+        if (request.ReachedLayers == 0 || request.ReachedLayers >= fitted.Resources.Layers ||
+            (!FitsHeldLayers(request, ref fitted) &&
+             (!LacksTexels(request.Description) || !TrySetLayers(ref fitted, request.ReachedLayers))))
+        {
+            return;
+        }
+
+        request.Description = fitted;
+        request.View = request.View with { LayerCount = 1 };
+    }
+
+    private bool FitsHeldLayers(in ImageRequest request, ref ImageDescription fitted)
+    {
+        using var held = _lock.Read();
+        foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+        {
+            ref readonly var image = ref _slots[candidate].Description;
+            var resized = request.Description;
+            if (image.Resources.Layers >= request.ReachedLayers && image.Resources.Layers < resized.Resources.Layers &&
+                TrySetLayers(ref resized, image.Resources.Layers) && HasSameBacking(image, resized, exactFormat: false))
+            {
+                fitted = resized;
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool GrowImageToLayers(ref ImageDescription info, uint layers) =>
+        info.Resources.Levels == 1 && layers > info.Resources.Layers &&
+        info.MipLayout[0].Offset == 0 && info.MipLayout[0].Size == info.Data.Size && TrySetLayers(ref info, layers);
+
+    private static bool TrySetLayers(ref ImageDescription info, uint layers)
     {
         var current = info.Resources.Layers;
-        if (info.Resources.Levels != 1 || current == 0 || layers <= current ||
-            info.MipLayout[0].Offset != 0 || info.MipLayout[0].Size != info.Data.Size)
+        if (current == 0)
         {
             return false;
         }
@@ -450,7 +487,11 @@ public sealed partial class GuestImageCache
             return false;
         }
 
-        grown.MipLayout[0].Size = grown.Data.Size;
+        for (var level = 0; level < grown.Resources.Levels; level++)
+        {
+            grown.MipLayout[level].Size = grown.MipLayout[level].Size / current * layers;
+        }
+
         grown.Resources = grown.Resources with { Layers = layers };
         info = grown;
         return true;

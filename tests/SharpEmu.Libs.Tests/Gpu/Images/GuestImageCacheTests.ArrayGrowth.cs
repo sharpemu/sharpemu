@@ -21,6 +21,49 @@ public sealed partial class GuestImageCacheTests
         return request;
     }
 
+    // The views of a cube's faces can name last slices past its end (5, 11, 17, ... 35) when their draws select no slice. The memory
+    // after the cube is not the cube's.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SlicesNoDrawReaches_DoNotEnlargeTheTarget(bool depth)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        const uint slice = 0x10000;
+        ImageRequest View(ulong address, uint first, uint last)
+        {
+            var request = depth
+                ? ImageRequestBuilders.DepthTarget(RegisterWords.Depth(address, 128, 128) with { DepthView = first | (last << 13) },
+                    harness.Vulkan.DeviceInfo)!.Value.Request
+                : ImageRequestBuilders.ColorTarget(RegisterWords.Color(address, 128, 128, GuestTileMode.RenderTarget, sliceStart: first, sliceMax: last),
+                    0xF, 0, false)!.Value.Request;
+            request.ReachedLayers = first + 1;
+            harness.Images.LeaveOutUnreachedLayers(ref request);
+            Assert.Equal(request.Description.Resources.Layers * slice, request.Description.Data.Size);
+            return request;
+        }
+
+        var cube = harness.MapBackedPrefix(36 * slice, 12 * slice);
+        var whole = View(cube, 0, 5);
+        var image = harness.Acquire(ref whole);
+        Assert.Equal((6u, 6u), (whole.Description.Resources.Layers, whole.View.LayerCount));
+        for (var face = 1u; face < 6; face++)
+        {
+            var view = View(cube, face, face * 6 + 5);
+            Assert.Equal((6u, face, 1u), (view.Description.Resources.Layers, view.View.BaseLayer, view.View.LayerCount));
+            Assert.Equal(image, harness.Acquire(ref view));
+        }
+
+        // Without an image, a view keeps its slices while all of them are mapped.
+        var other = harness.MapBackedPrefix(36 * slice, 12 * slice);
+        Assert.Equal(12u, View(other, 1, 11).Description.Resources.Layers);
+        Assert.Equal(3u, View(other, 2, 17).Description.Resources.Layers);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Theory]
     [InlineData(GuestTileMode.Linear, false)]
     [InlineData(GuestTileMode.RenderTarget, false)]

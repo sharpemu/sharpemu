@@ -417,6 +417,46 @@ public sealed unsafe class GuestFastPathStubTests
         Assert.Equal(0UL, harness.Call(4, time, 0, 0, 0));
     }
 
+    [Fact]
+    public void TheProcessTimeCounterStubFollowsTheExportAndItsHolds()
+    {
+        const string nid = DirectExecutionBackend.ProcessTimeCounterStubNid;
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 || !KernelRuntimeCompatExports.HostTscIsRdtsc)
+        {
+            return;
+        }
+
+        using var harness = new GuestStubTests.GuestStubHarness(fallback => DirectExecutionBackend.TryEmitGuestQueryStub(nid, fallback)!);
+        var manager = CreateManager();
+        var memory = new GuestMutexStubTests.DirectMemory();
+        void CountsUp()
+        {
+            var last = KernelRuntimeCompatExports.ReadProcessTimeCounter();
+            for (var iteration = 0; iteration < 200; iteration++)
+            {
+                var stub = harness.Call(0, 0, 0, 0, 0);
+                var managed = Dispatch(manager, memory, nid, 0);
+                Assert.True(stub > last, $"{stub} after {last}");
+                Assert.True(managed > stub, $"{managed} after {stub}");
+                last = managed;
+            }
+        }
+
+        CountsUp();
+        GuestClockHold.Pause();
+        try
+        {
+            Assert.Equal(Sentinel, harness.Call(0, 0, 0, 0, 0));
+            Thread.Sleep(20);
+        }
+        finally
+        {
+            GuestClockHold.Resume();
+        }
+
+        CountsUp();
+    }
+
     [Theory]
     [InlineData(DirectExecutionBackend.SchedYieldStubNid)]
     [InlineData(DirectExecutionBackend.PosixPthreadYieldStubNid)]

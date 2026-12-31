@@ -49,6 +49,10 @@ public sealed class ShaderInterfaceRegisters
     // DB_SHADER_CONTROL.ALPHA_TO_MASK_DISABLE turns alpha to mask off for the bound pixel shader.
     public bool AlphaToMask => AlphaToMaskEnable && !DepthShaderControl.AlphaToMaskDisable;
 
+    // PA_CL_VS_OUT_CNTL.USE_VTX_RENDER_TARGET_INDX or VGT_DRAW_PAYLOAD_CNTL.EN_REG_RT_INDEX. Without either, every primitive goes
+    // to the first slice of a target's view, whatever last slice the view names.
+    public bool SelectsTargetSlice => (VertexOutputControl & (1u << 18)) != 0 || (DrawPayloadControl & (1u << 1)) != 0;
+
     public uint ExportCount => 1u + ((VertexOutputConfiguration >> 1) & 0x1Fu);
 
     public uint ExportVerticesPerSubgroup => GeometryOnChipControl & 0x7FFu;

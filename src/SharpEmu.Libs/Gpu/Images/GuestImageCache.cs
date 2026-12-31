@@ -181,6 +181,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         if (ImageClearTrace.Enabled) _volumeTraceStates.WriteTo(Console.Error, "VolumeImageHistory");
         PrintRangeResourceHistory();
         _slots.ForEach((_, image) => image.Dispose());
+        DisposeStagedMove();
         _chunks.Dispose();
         _backingPool?.Dispose();
         _packedColors?.Dispose();

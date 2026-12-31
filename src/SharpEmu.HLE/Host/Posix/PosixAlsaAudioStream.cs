@@ -31,7 +31,12 @@ internal sealed unsafe class PosixAlsaAudioStream : IHostAudioStream
             throw new PlatformNotSupportedException("ALSA audio is only available on Linux.");
         }
 
-        var device = Environment.GetEnvironmentVariable("SHARPEMU_ALSA_DEVICE");
+        var device = HostAudioSettings.ReadDeviceName();
+        if (string.IsNullOrWhiteSpace(device))
+        {
+            device = Environment.GetEnvironmentVariable("SHARPEMU_ALSA_DEVICE");
+        }
+
         if (string.IsNullOrWhiteSpace(device))
         {
             device = "default";

@@ -157,7 +157,7 @@ public static class EnvironmentOverrides
         {
             return setting.Kind == EnvironmentSettingKind.Toggle
                 ? $"{setting.Variable}={(setting.DefaultEnabled ? "1" : setting.OffValue)}"
-                : $"{setting.Variable}={setting.DefaultChoice}";
+                : $"{setting.Variable}={EnvironmentSettings.GetChoice([], setting)}";
         }
 
         return NameComparer.Equals(variable, StrictComputeSettings.VariableName) ? variable : variable + "=0";

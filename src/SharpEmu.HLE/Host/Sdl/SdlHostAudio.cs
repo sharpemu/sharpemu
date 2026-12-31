@@ -25,7 +25,15 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
 
     private const int MaximumWaitMilliseconds = 250;
     private static readonly object InitGate = new();
+    private static readonly object DeviceGate = new();
     private static bool _initialized;
+    private static string? _lastLoggedPlaybackDevice;
+
+    /// <summary>
+    /// Controller audio always runs through SDL so it is reachable independently of the selected
+    /// main audio backend (WinMM and ALSA do not expose the controller's four-channel device).
+    /// </summary>
+    internal static SdlHostAudio Shared { get; } = new();
 
     public string BackendName => "sdl3";
 
@@ -63,6 +71,25 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
     /// else (no pad, two pads, two candidate devices) gives no stream rather than a guess. While the
     /// stream is open the pad's speaker plays the front pair; the back pair drives its actuators.
     /// </summary>
+    internal static IHostAudioStream? TryOpenControllerStream(
+        IHostAudioOutput audio,
+        uint sampleRate,
+        int maxQueuedBytes,
+        out int channels,
+        bool routeSpeaker = true)
+    {
+        if (audio is IHostPcmAudioOutput pcm)
+        {
+            var stream = pcm.TryOpenControllerStream(sampleRate, maxQueuedBytes, out channels, routeSpeaker);
+            if (stream is not null || audio is SdlHostAudio)
+            {
+                return stream;
+            }
+        }
+
+        return Shared.TryOpenControllerStream(sampleRate, maxQueuedBytes, out channels, routeSpeaker);
+    }
+
     public IHostAudioStream? TryOpenControllerStream(uint sampleRate, int maxQueuedBytes, out int channels, bool routeSpeaker = true)
     {
         channels = 0;
@@ -89,12 +116,13 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
         switch (kind)
         {
             case ControllerOutputKind.WiredDevice:
-                stream = new AudioStream(device, sampleRate, 4, HostPcmFormat.Float32, maxQueuedBytes, reportsClock: false, dropOldest: true);
+                stream = HostAudioSettings.WrapController(
+                    new AudioStream(device, sampleRate, 4, HostPcmFormat.Float32, maxQueuedBytes, reportsClock: false, dropOldest: true));
                 outputName = $"\"{deviceName}\"";
                 pad = HostControllerPads.WiredDualSense;
                 break;
             case ControllerOutputKind.Bluetooth:
-                stream = bluetooth!;
+                stream = HostAudioSettings.WrapController(bluetooth!);
                 outputName = "DualSense over Bluetooth";
                 pad = HostControllerPads.BluetoothDualSense;
                 break;
@@ -171,10 +199,110 @@ internal sealed unsafe class SdlHostAudio : IHostPcmAudioOutput
         }
 
         EnsureInitialized();
-        return new AudioStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, sampleRate, channels, format, maximumQueuedBytes, reportsClock: true, dropOldest: false);
+        var stream = new AudioStream(
+            PlaybackDevice(),
+            sampleRate,
+            channels,
+            format,
+            maximumQueuedBytes,
+            reportsClock: true,
+            dropOldest: false);
+        return HostAudioSettings.Wrap(stream, format);
     }
 
-    private static void EnsureInitialized()
+    internal static IReadOnlyList<AudioDeviceInfo> GetPlaybackDevices()
+    {
+        EnsureInitialized();
+        var devices = EnumeratePlaybackDevices();
+        var result = new List<AudioDeviceInfo>(devices.Count);
+        foreach (var device in devices)
+        {
+            result.Add(device.Info);
+        }
+
+        return result;
+    }
+
+    private static List<(AudioDeviceInfo Info, SDL_AudioDeviceID Id)> EnumeratePlaybackDevices()
+    {
+        var devices = new List<(AudioDeviceInfo Info, SDL_AudioDeviceID Id)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using var playbackDevices = SDL_GetAudioPlaybackDevices();
+        for (var index = 0; playbackDevices is not null && index < playbackDevices.Count; index++)
+        {
+            var name = SDL_GetAudioDeviceName(playbackDevices[index]);
+            if (string.IsNullOrWhiteSpace(name) || !seen.Add(name))
+            {
+                continue;
+            }
+
+            devices.Add((new AudioDeviceInfo(name, name), playbackDevices[index]));
+        }
+
+        return devices;
+    }
+
+    private static SDL_AudioDeviceID PlaybackDevice()
+    {
+        lock (DeviceGate)
+        {
+            return ResolvePlaybackDevice();
+        }
+    }
+
+    private static SDL_AudioDeviceID ResolvePlaybackDevice()
+    {
+        var requested = HostAudioSettings.ReadDeviceName();
+        if (requested is null)
+        {
+            LogPlaybackDeviceSelection(null, "system default");
+            return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+        }
+
+        var devices = EnumeratePlaybackDevices();
+        var names = new List<string>(devices.Count);
+        foreach (var device in devices)
+        {
+            names.Add(device.Info.Value);
+        }
+
+        var matched = HostAudioSettings.MatchDevice(names, requested);
+        if (matched is not null)
+        {
+            for (var index = 0; index < devices.Count; index++)
+            {
+                if (string.Equals(devices[index].Info.Value, matched, StringComparison.OrdinalIgnoreCase))
+                {
+                    LogPlaybackDeviceSelection(matched, $"\"{matched}\"");
+                    return devices[index].Id;
+                }
+            }
+        }
+
+        LogPlaybackDeviceSelection(requested, "system default", missing: requested);
+        return SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
+    }
+
+    private static void LogPlaybackDeviceSelection(string? key, string label, string? missing = null)
+    {
+        var logKey = missing is null ? key ?? "<default>" : $"missing:{key}";
+        if (string.Equals(_lastLoggedPlaybackDevice, logKey, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        _lastLoggedPlaybackDevice = logKey;
+        if (missing is not null)
+        {
+            Console.Error.WriteLine(
+                $"[LOADER][WARN] Audio output device \"{missing}\" was not found; using the system default.");
+            return;
+        }
+
+        Console.Error.WriteLine($"[LOADER][INFO] Audio output device: {label}");
+    }
+
+    internal static void EnsureInitialized()
     {
         lock (InitGate)
         {

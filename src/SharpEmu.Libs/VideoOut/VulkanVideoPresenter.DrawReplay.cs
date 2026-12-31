@@ -70,7 +70,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _replayTextures0 = null;
             _replayTextures1 = null;
             if (!DrawReplayCapture || bindPoint != PipelineBindPoint.Graphics || entry.UsesBindlessHeap || stages.Length is < 1 or > 2 ||
-                _preparation is { HasWorkingImages: true } || _preparation?.FeedbackSnapshots is { Count: > 0 } || _preparationBoundUnreadableBuffer)
+                _preparation is { HasWorkingImages: true } || _preparation?.FeedbackSnapshots is { Count: > 0 } || _preparationBoundUnreadable)
             {
                 return;
             }
@@ -286,7 +286,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // A replay checks buffer owners, which a map into unowned memory leaves unchanged: a null binding of an unreadable
             // buffer would outlive the map, so such a dispatch is prepared again.
             if (!DispatchReplayCapture || entry.UsesBindlessHeap || stages.Length != 1 || _preparation is { HasWorkingImages: true } ||
-                _preparationBoundUnreadableBuffer)
+                _preparationBoundUnreadable)
             {
                 return;
             }

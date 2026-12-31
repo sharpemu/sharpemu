@@ -383,7 +383,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             MipLevels = Math.Min(description.Resources.Levels, MipChainLevels(type, description.HostExtent)),
             ArrayLayers = description.IsVolume ? 1 : description.Resources.Layers,
             Format = description.PixelFormat,
-            Tiling = ImageTiling.Optimal,
+            Tiling = HostTiling(description),
             InitialLayout = ImageAccessState.Initial.Layout,
             Usage = UsageFlags(device, description, multisampleStorage),
             SharingMode = SharingMode.Exclusive,
@@ -475,9 +475,14 @@ public sealed unsafe partial class CachedImage : IDisposable
         return flags;
     }
 
+    // Devices sample 96-bit texels from linear images only, as the guest does.
+    private static ImageTiling HostTiling(in ImageDescription description) =>
+        description.BytesPerBlock == 12 ? ImageTiling.Linear : ImageTiling.Optimal;
+
     private static ImageUsageFlags UsageFlags(GpuDeviceInfo device, in ImageDescription description, bool multisampleStorage)
     {
-        var features = device.GetFormatProperties(description.PixelFormat).OptimalTilingFeatures;
+        var properties = device.GetFormatProperties(description.PixelFormat);
+        var features = HostTiling(description) == ImageTiling.Linear ? properties.LinearTilingFeatures : properties.OptimalTilingFeatures;
         var usage = ImageUsageFlags.TransferSrcBit | ImageUsageFlags.TransferDstBit;
         if ((features & FormatFeatureFlags.SampledImageBit) != 0)
         {

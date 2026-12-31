@@ -1774,6 +1774,33 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Equal(3, _pipelines.PipelineRequests.Count);
     }
 
+    // A draw reaches the slices after the first one of a view only when the shader or the draw selects a slice.
+    [Theory]
+    [InlineData(5u, 35u, 6u)]
+    [InlineData(0x1005u, 0x1FFFu, 0x1006u)]
+    [InlineData(5u, 5u, 0u)]
+    public void TargetLayout_KnowsTheSlicesTheDrawCanReach(uint first, uint last, uint reachedLayers)
+    {
+        var banks = Banks(withDepth: true);
+        banks.Context.ColorTargets[0] = RegisterWords.Color(ColorBase, 64, 64, sliceStart: first, sliceMax: last);
+        banks.Context.DepthTarget = banks.Context.DepthTarget with
+        {
+            DepthView = (first & 0x1FFF) | ((last & 0x7FF) << 13) | ((last >> 11) << 30),
+        };
+        foreach (var (vertexOutput, drawPayload, reached) in new[] { (0u, 0u, reachedLayers), (1u << 18, 0u, 0u), (0u, 1u, reachedLayers), (0u, 1u << 1, 0u) })
+        {
+            banks.Context.ShaderInterface.VertexOutputControl = vertexOutput;
+            banks.Context.ShaderInterface.DrawPayloadControl = drawPayload;
+            banks.MarkWritten(1u << (int)RegisterStamp.ShaderInterface);
+            Assert.True(_executor.DrawHasTargets(banks));
+            var layout = (DrawResolution)typeof(RenderExecutor).GetField("_drawResolution", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(_executor)!;
+            foreach (var request in new[] { layout.Colors[0].Request, layout.Depth!.Value.Target.Request })
+            {
+                Assert.Equal((reached, last + 1), (request.ReachedLayers, request.Description.Resources.Layers));
+            }
+        }
+    }
+
     [Fact]
     public void TargetLayout_BelongsToItsBanks()
     {

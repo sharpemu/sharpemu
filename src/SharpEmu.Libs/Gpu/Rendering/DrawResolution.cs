@@ -35,7 +35,7 @@ internal sealed class DrawResolution
 {
     public GuestSpan[]? TargetWrites;
     public int TargetWriteCount = -1;
-    public bool StencilExport, DepthInputsValid;
+    public bool StencilExport, DepthInputsValid, SelectsSlice;
     public LayoutDepthInputs DepthInputs;
 
     public ulong ColorStamp;

@@ -42,7 +42,13 @@ public static partial class AgcExports
     // This partial exposes the shader headers the create export registered.
 
     internal static ShaderDescriptorSnapshot? GetShaderSnapshot(ulong codeAddress) =>
-        _shaderHeadersByCode.TryGetValue(codeAddress, out var snapshot) ? snapshot : null;
+        Gpu.Pipelines.ShaderHeaderRegistry.ReadHeader(_shaderHeadersByCode, codeAddress);
+
+    private static FusedProgramParts JoinedParts(ulong continuation, ShaderCompiler.FusedProgramDescriptor descriptor)
+    {
+        ShaderHeaderRegistry.NoteContinuation(continuation);
+        return new FusedProgramParts(continuation, descriptor.ContinuationSizeBytes, descriptor.ContinuationScratchDwords);
+    }
 
     internal static ShaderHeaderRegistry CreateShaderHeaderRegistry(CpuContext context) =>
         new(
@@ -50,7 +56,7 @@ public static partial class AgcExports
             GetShaderSnapshot,
             codeAddress => ShaderCompiler.Gen5ShaderTranslator.TryGetFusedProgramDescriptor(context, codeAddress, out var descriptor) &&
                 ShaderCompiler.Gen5ShaderTranslator.TryGetFusedProgramParts(context, codeAddress, out var continuation, out _)
-                ? new FusedProgramParts(continuation, descriptor.ContinuationSizeBytes, descriptor.ContinuationScratchDwords)
+                ? JoinedParts(continuation, descriptor)
                 : null,
             ShaderFrontendOf(context.Memory));
 }

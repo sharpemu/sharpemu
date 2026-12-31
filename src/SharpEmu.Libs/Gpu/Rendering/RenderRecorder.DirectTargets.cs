@@ -65,7 +65,7 @@ internal sealed partial class RenderRecorder
 
     private static unsafe void AddRequest(ref DirectDigest digest, in ImageRequest request)
     {
-        digest.Add((ulong)request.Role, 0);
+        digest.Add((ulong)request.Role, request.ReachedLayers);
         fixed (ImageDescription* description = &request.Description) digest.Add((byte*)description, sizeof(ImageDescription));
         fixed (ImageViewDescription* view = &request.View) digest.Add((byte*)view, sizeof(ImageViewDescription));
     }

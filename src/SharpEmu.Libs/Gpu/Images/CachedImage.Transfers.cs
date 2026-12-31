@@ -390,7 +390,7 @@ public sealed unsafe partial class CachedImage
     }
 
     // The texels on a side of one block: 4 for the BC formats, 1 for the others.
-    private static uint CompressedBlockSide(Format format) =>
+    internal static uint CompressedBlockSide(Format format) =>
         format is >= Format.BC1RgbUnormBlock and <= Format.BC7SrgbBlock ? 4u : 1u;
 
     private static (uint SourceLayers, uint DestinationLayers) SanitizeCopyLayers(CachedImage source, CachedImage destination, uint depth)
@@ -500,6 +500,25 @@ public sealed unsafe partial class CachedImage
         }
 
         Transition(ReadyAccess, null, command);
+    }
+
+    internal void CopyRowsFrom(CachedImage source, uint firstRow, uint rows)
+    {
+        _scheduler.EndRendering();
+        var layers = new ImageSubresourceLayers(ViewFormatRules.FullAspects(Backing.Format), 0, 0, 1);
+        var copy = new ImageCopy
+        {
+            SrcSubresource = layers,
+            DstSubresource = layers,
+            SrcOffset = new Offset3D(0, (int)firstRow, 0),
+            DstOffset = new Offset3D(0, (int)firstRow, 0),
+            Extent = new Extent3D(Backing.Extent.Width, rows, 1),
+        };
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        source.Transition(AccessFlags.TransferReadBit, null, command);
+        Transition(AccessFlags.TransferWriteBit, null, command);
+        _device.Vk.CmdCopyImage(command, source.Backing.Handle, ImageLayout.General, Backing.Handle, ImageLayout.General, 1, &copy);
+        if (firstRow + rows == Backing.Extent.Height) Transition(ReadyAccess, null, command);
     }
 
     // Resolves or copies one mip of the source into one mip of this single-sample image.

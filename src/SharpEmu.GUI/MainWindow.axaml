@@ -884,6 +884,22 @@ SPDX-License-Identifier: GPL-2.0-or-later
                                                       x:CompileBindings=False}" />
                           </Grid>
                         </Button>
+                        <Button x:Name="GameOptionsAudioNav"
+                                Classes="optionsNav"
+                                AutomationProperties.Name="{Binding [Options.Audio],
+                                                                    Source={x:Static local:Localization.Instance},
+                                                                    x:CompileBindings=False}">
+                          <Grid ColumnDefinitions="36,*">
+                            <TextBlock Grid.Column="0"
+                                       Classes="materialSymbol optionsNavIcon"
+                                       Text="volume_up" />
+                            <TextBlock Grid.Column="1"
+                                       Classes="optionsNavLabel"
+                                       Text="{Binding [Options.Audio],
+                                                      Source={x:Static local:Localization.Instance},
+                                                      x:CompileBindings=False}" />
+                          </Grid>
+                        </Button>
                         <Button x:Name="GameOptionsEnvironmentNav"
                                 Classes="optionsNav"
                                 AutomationProperties.Name="{Binding [Options.Env.Tab],
@@ -1247,6 +1263,36 @@ SPDX-License-Identifier: GPL-2.0-or-later
                   </StackPanel>
                 </ScrollViewer>
 
+                <ScrollViewer x:Name="GameOptionsAudioPanel"
+                              Classes="optionsSectionPanel">
+                  <StackPanel>
+                    <StackPanel Classes="optionsSectionHeader">
+                      <TextBlock Classes="optionsSectionTitle"
+                                 Text="{Binding [Options.Audio], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                      <TextBlock Classes="optionsSectionDesc"
+                                 Text="{Binding [Options.Section.Audio.Desc], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    </StackPanel>
+                    <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Audio.Group.Playback], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    <Border Classes="optionsGroup">
+                      <StackPanel>
+                        <StackPanel x:Name="GameAudioPlaybackHost" />
+                      </StackPanel>
+                    </Border>
+                    <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Audio.Group.Controller], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    <Border Classes="optionsGroup">
+                      <StackPanel>
+                        <StackPanel x:Name="GameAudioControllerHost" />
+                      </StackPanel>
+                    </Border>
+                    <TextBlock Classes="optionsGroupHeader" Text="{Binding [Options.Audio.Group.AudioOut2], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    <Border Classes="optionsGroup">
+                      <StackPanel>
+                        <StackPanel x:Name="GameAudioOut2Host" />
+                      </StackPanel>
+                    </Border>
+                  </StackPanel>
+                </ScrollViewer>
+
                 <ScrollViewer x:Name="GameOptionsEnvironmentPanel"
                               Classes="optionsSectionPanel">
                   <StackPanel>
@@ -1394,13 +1440,6 @@ SPDX-License-Identifier: GPL-2.0-or-later
                       </StackPanel>
                     </Border>
 
-                    <TextBlock Classes="optionsGroupHeader" Text="{Binding [Setting.Group.Audio], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
-                    <Border Classes="optionsGroup">
-                      <StackPanel>
-                        <StackPanel x:Name="GameAudioHost" />
-                      </StackPanel>
-                    </Border>
-
                     <TextBlock x:Name="GameCustomEnvironmentHeader"
                                Classes="optionsGroupHeader"
                                Text="{Binding [Setting.Group.EnvironmentVariables], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
@@ -1475,6 +1514,14 @@ SPDX-License-Identifier: GPL-2.0-or-later
                       <TextBlock Grid.Column="0" Classes="materialSymbol optionsNavIcon" Text="monitor" />
                       <TextBlock Grid.Column="1" Classes="optionsNavLabel"
                                  Text="{Binding [Options.Graphics], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
+                    </Grid>
+                  </Button>
+                  <Button x:Name="OptionsAudioNav" Classes="optionsNav"
+                          AutomationProperties.Name="{Binding [Options.Audio], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}">
+                    <Grid ColumnDefinitions="36,*">
+                      <TextBlock Grid.Column="0" Classes="materialSymbol optionsNavIcon" Text="volume_up" />
+                      <TextBlock Grid.Column="1" Classes="optionsNavLabel"
+                                 Text="{Binding [Options.Audio], Source={x:Static local:Localization.Instance}, x:CompileBindings=False}" />
                     </Grid>
                   </Button>
                   <Button x:Name="OptionsControllersNav" Classes="optionsNav"
@@ -1627,6 +1674,7 @@ SPDX-License-Identifier: GPL-2.0-or-later
               </ScrollViewer>
 
               <ScrollViewer x:Name="OptionsGraphicsPanel" Classes="optionsSectionPanel" />
+              <ScrollViewer x:Name="OptionsAudioPanel" Classes="optionsSectionPanel" />
               <ScrollViewer x:Name="OptionsControllersPanel" Classes="optionsSectionPanel">
                 <StackPanel>
                   <StackPanel Classes="optionsSectionHeader">

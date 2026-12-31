@@ -178,6 +178,7 @@ public partial class MainWindow
         (GameOptionsGeneralPanel, GlobalGeneralSettingsHost),
         (GameOptionsLoggingPanel, GlobalLoggingSettingsHost),
         (GameOptionsRenderingPanel, OptionsGraphicsPanel),
+        (GameOptionsAudioPanel, OptionsAudioPanel),
         (GameOptionsEnvironmentPanel, OptionsEnvironmentPanel),
     ];
 
@@ -201,6 +202,7 @@ public partial class MainWindow
     private void DetachGlobalGameSettings()
     {
         if (!_globalGameSettingsAttached) return;
+        FlushPendingEnvironmentSliderSave();
         foreach (var (source, target) in GlobalGameSettingsHosts())
         {
             var content = target.Content;

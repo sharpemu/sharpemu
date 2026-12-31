@@ -271,7 +271,7 @@ public sealed partial class GuestImageCache
     }
 
     internal static bool SameRequest(in ImageRequest left, in ImageRequest right) =>
-        SameDescription(left.Description, right.Description) && left.View == right.View && left.Role == right.Role &&
+        SameDescription(left.Description, right.Description) && left.View == right.View && left.Role == right.Role && left.ReachedLayers == right.ReachedLayers &&
         left.TraceTextureMetadataAddress == right.TraceTextureMetadataAddress &&
         string.Equals(left.TraceTextureDescriptor, right.TraceTextureDescriptor, StringComparison.Ordinal) &&
         left.TraceMetadataCompress == right.TraceMetadataCompress && left.TraceWriteCompress == right.TraceWriteCompress;
