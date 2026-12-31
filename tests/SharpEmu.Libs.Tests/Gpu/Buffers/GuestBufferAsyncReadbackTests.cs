@@ -9,6 +9,7 @@ using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.VideoOut;
 using Silk.NET.Vulkan;
 using Xunit;
+using ReadbackSource = SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -445,14 +446,183 @@ public sealed class GuestBufferAsyncReadbackTests(HeadlessVulkanFixture fixture)
         harness.Shutdown();
     }
 
-    private static void GpuWrite(CacheHarness harness, ulong address, uint value) => harness.Worker.Run(() =>
+    private static void GpuWrite(CacheHarness harness, ulong address, uint value, ulong size = 0x100) => harness.Worker.Run(() =>
     {
-        var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x100, isWritten: true);
-        buffer.Fill(offset, 0x100, value);
+        var (buffer, offset) = harness.Cache.ObtainBuffer(address, size, isWritten: true);
+        buffer.Fill(offset, size, value);
     });
 
     private static void QueueRead(CacheHarness harness, ulong address) => harness.Worker.Run(() =>
-        Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 4, SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead)));
+        Assert.True(harness.Cache.TrySynchronizeCpuRead(address, 4, ReadbackSource.ShaderResourceRead)));
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void RepeatedShaderWordsBringBackCurrentValuesAcrossBuffers(bool onQueue, bool wordOnly)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan, eagerReadbacks: false);
+        var cache = harness.Cache;
+        var first = harness.MapBacked(0x400000, ReadWrite);
+        var second = first + 0x100000;
+        var other = first + 0x200000;
+        var cold = first + 0x300000;
+        void ReadWord(ulong address)
+        {
+            if (onQueue) QueueRead(harness, address);
+            else Assert.True(cache.TrySynchronizeCpuRead(address, 4, ReadbackSource.ShaderResourceRead));
+        }
+
+        try
+        {
+            GpuWrite(harness, second, 1);
+            ReadWord(second + 12);
+            GpuWrite(harness, other, 1);
+            ReadWord(other + 32);
+            GpuWrite(harness, second, 2);
+            GpuWrite(harness, first, 2);
+            ReadWord(first + 12);
+            Assert.True(cache.HasGpuDirtyBytes(second + 12, 4));
+            ReadWord(second + 12);
+
+            GpuWrite(harness, first, 3);
+            GpuWrite(harness, second, 3);
+            Assert.True(cache.TrySynchronizeCpuRead(first + 12, 4, ReadbackSource.CommandMemoryRead));
+            Assert.True(cache.HasGpuDirtyBytes(second + 12, 4));
+            ReadWord(second + 12);
+
+            for (uint frame = 4; frame <= 6; frame++)
+            {
+                GpuWrite(harness, first, frame);
+                GpuWrite(harness, other, frame);
+                GpuWrite(harness, cold, frame);
+                if (wordOnly) GpuWrite(harness, second + 12, frame + 100, 4);
+                else GpuWrite(harness, second, frame + 100);
+
+                ReadWord(first + 12);
+                Assert.False(cache.HasGpuDirtyBytes(second + 12, 4));
+                Assert.Equal(frame + 100, BitConverter.ToUInt32(harness.ReadBacking(second + 12, 4)));
+                Assert.Equal(wordOnly ? 3u : frame + 100, BitConverter.ToUInt32(harness.ReadBacking(second, 4)));
+                Assert.True(cache.HasGpuDirtyBytes(other + 32, 4));
+                Assert.True(cache.HasGpuDirtyBytes(cold + 12, 4));
+            }
+
+            GpuWrite(harness, second, 22);
+            ReadWord(second + 12);
+            Assert.Equal(22u, BitConverter.ToUInt32(harness.ReadBacking(second + 12, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+        }
+        harness.Shutdown();
+    }
+
+    [Fact]
+    public void ARepeatedShaderWordLeavesAnEarlierReadAheadForItsConsumer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        var first = harness.MapBacked(0x200000, ReadWrite);
+        var second = first + 0x100000;
+        try
+        {
+            GpuWrite(harness, first, 1);
+            QueueRead(harness, first);
+            GpuWrite(harness, second, 1);
+            QueueRead(harness, second);
+            GpuWrite(harness, second, 2);
+            SubmitBatch(harness);
+            Assert.Equal(1, harness.Cache.EagerReadbacksStarted);
+            GpuWrite(harness, first, 3);
+            QueueRead(harness, first);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(second, 4));
+            QueueRead(harness, second);
+            Assert.Equal(1, harness.Cache.EagerReadbacksUsed);
+            Assert.Equal(2u, BitConverter.ToUInt32(harness.ReadBacking(second, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+        }
+        harness.Shutdown();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AShaderWordDoesNotWaitForANewerWriterOrOverwriteAPublication(bool onQueue)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        using var fatal = new FatalScope();
+        Attach(harness, _vulkan);
+        var cache = harness.Cache;
+        var first = harness.MapBacked(0x500000, ReadWrite);
+        var later = first + 0x100000;
+        var before = first + 0x200000;
+        var during = first + 0x300000;
+        var partial = first + 0x400000;
+        try
+        {
+            foreach (var address in new[] { first, later, before, during, partial })
+            {
+                GpuWrite(harness, address, 1);
+                QueueRead(harness, address);
+            }
+
+            GpuWrite(harness, first, 2);
+            GpuWrite(harness, before, 3);
+            GpuWrite(harness, during, 4);
+            GpuWrite(harness, partial + 4, 5, 4);
+
+            // One publication is pending. Another and a later writer appear after the transfer was planned.
+            GpuWrite(harness, later, 5);
+            var owner = harness.Worker.Run(() => cache.MarkContents(later, 4).Buffer!);
+            var writer = harness.Scheduler.CurrentTick;
+            var submitted = false;
+            cache.HasGuestPublication = (address, _) => address == before || (submitted && address == during);
+            harness.Worker.PrepareSubmit += () =>
+            {
+                if (submitted) return;
+                submitted = true;
+                owner.HoldReadbacks(owner.Offset(later), 4, writer + 1);
+            };
+            if (onQueue) QueueRead(harness, first);
+            else Assert.True(cache.TrySynchronizeCpuRead(first, 4, ReadbackSource.ShaderResourceRead));
+            Assert.True(submitted);
+            Assert.Equal(writer + 1, harness.Scheduler.CurrentTick);
+            Assert.True(cache.HasGpuDirtyBytes(later, 4));
+            Assert.True(cache.HasGpuDirtyBytes(before, 4));
+            Assert.True(cache.HasGpuDirtyBytes(during, 4));
+            Assert.True(cache.HasGpuDirtyBytes(partial + 4, 4));
+            Assert.Equal(1u, BitConverter.ToUInt32(harness.ReadBacking(during, 4)));
+            if (!onQueue && cache.WaitsForReadbacksOffQueue) Assert.Equal(2, cache.StalePiecesKept);
+            cache.HasGuestPublication = null;
+
+            GpuWrite(harness, first, 6);
+            harness.Worker.Run(() => harness.Scheduler.Flush());
+            GpuWrite(harness, later, 7);
+            var tick = harness.Scheduler.CurrentTick;
+            if (onQueue) QueueRead(harness, first);
+            else Assert.True(cache.TrySynchronizeCpuRead(first, 4, ReadbackSource.ShaderResourceRead));
+            Assert.Equal(tick, harness.Scheduler.CurrentTick);
+            Assert.True(cache.HasGpuDirtyBytes(later, 4));
+            QueueRead(harness, later);
+            Assert.Equal(7u, BitConverter.ToUInt32(harness.ReadBacking(later, 4)));
+        }
+        finally
+        {
+            Detach(harness);
+        }
+        harness.Shutdown();
+    }
 
     // The batch's GPU work completes before the hook runs: a read-ahead starts only once its writer has finished.
     private static void SubmitBatch(CacheHarness harness) => harness.Worker.Run(() =>

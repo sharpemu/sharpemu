@@ -960,7 +960,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private byte[] _renderReadBuffer = new byte[256];
         private ulong _renderReadAddress;
         private int _renderReadLength;
-        private bool _renderReadOperand;
+        private RenderReadSource _renderReadSource;
         private ulong _renderReadSpanAddress;
         private ulong _renderReadSpanBytes;
         private bool _renderReadResult;
@@ -974,11 +974,11 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var buffer = _renderReadBuffer.AsSpan(0, _renderReadLength);
-            _renderReadResult = _renderReadOperand ? TryReadGuestOperand(_renderReadAddress, buffer) : TryReadGuest(_renderReadAddress, buffer);
+            _renderReadResult = TryReadGuest(_renderReadAddress, buffer, _renderReadSource);
         }
 
         // A read the render thread runs after everything queued before it, for the command thread.
-        private bool ReadOnRenderThread(ulong address, Span<byte> destination, bool operand, RenderReadSource source, bool publication)
+        private bool ReadOnRenderThread(ulong address, Span<byte> destination, RenderReadSource source, bool publication)
         {
             var started = System.Diagnostics.Stopwatch.GetTimestamp();
             if (_renderReadBuffer.Length < destination.Length)
@@ -988,7 +988,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             _renderReadAddress = address;
             _renderReadLength = destination.Length;
-            _renderReadOperand = operand;
+            _renderReadSource = source;
             _renderReadSpanAddress = _commandSpanAddress;
             _renderReadSpanBytes = _commandSpanBytes;
             _commandSpanBytes = 0;
@@ -1015,7 +1015,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var size = (ulong)destination.Length;
             if (HasPendingMemoryPublication(address, size))
             {
-                return TryReadHeldWrite(address, destination) || ReadOnRenderThread(address, destination, operand: false, source, publication: true);
+                return TryReadHeldWrite(address, destination) || ReadOnRenderThread(address, destination, source, publication: true);
             }
 
             if (IsCleanReadPage(address, size) && TryReadAliasBytes(address, destination))
@@ -1038,7 +1038,7 @@ internal static unsafe partial class VulkanVideoPresenter
             if ((source == RenderReadSource.Word ? _bufferCache.HasGpuDirtyBytes(address, size) : HasDirtyCommandBytes(address, size)) &&
                 !TryDownloadOnCommandThread(address, size, source))
             {
-                return ReadOnRenderThread(address, destination, operand: false, source, publication: false);
+                return ReadOnRenderThread(address, destination, source, publication: false);
             }
 
             if (!thread.ReadOverlay(address, destination))
@@ -1086,10 +1086,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 SynchronizeCommandSpan(_commandSpanAddress, _commandSpanBytes);
             }
 
-            return _bufferCache.TrySynchronizeCpuRead(address, size, source == RenderReadSource.Word
-                ? SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead
-                : SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+            return _bufferCache.TrySynchronizeCpuRead(address, size, ReadbackSourceFor(source));
         }
+
+        private static SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource ReadbackSourceFor(RenderReadSource source) =>
+            source == RenderReadSource.Word
+                ? SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead
+                : SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead;
 
         private void AwaitPendingGpuWrite(ulong address, ulong size)
         {
@@ -1181,7 +1184,11 @@ internal static unsafe partial class VulkanVideoPresenter
             return needsRenderThread && _commandThread!.ReadOverlay(address, destination);
         }
 
-        public bool TryReadGuestOperand(ulong address, Span<byte> destination)
+        public bool TryReadGuestOperand(ulong address, Span<byte> destination) => TryReadGuest(address, destination, RenderReadSource.Operand);
+
+        public bool TryReadGuest(ulong address, Span<byte> destination) => TryReadGuest(address, destination, RenderReadSource.Memory);
+
+        private bool TryReadGuest(ulong address, Span<byte> destination, RenderReadSource source)
         {
             if (OnResolveWorker)
             {
@@ -1190,29 +1197,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (OnCommandThread)
             {
-                return ReadOnCommandThread(address, destination, RenderReadSource.Operand);
-            }
-            return TryReadGuest(address, destination);
-        }
-
-        public bool TryReadGuest(ulong address, Span<byte> destination)
-        {
-            if (OnResolveWorker)
-            {
-                return ReadOnResolveWorker(address, destination);
-            }
-
-            if (OnCommandThread)
-            {
-                return ReadOnCommandThread(address, destination);
+                return ReadOnCommandThread(address, destination, source);
             }
 
             using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.CommandMemorySync))
             {
                 if (HasPendingMemoryPublication(address, (ulong)destination.Length))
                     CompleteOverlappingPublications(address, (ulong)destination.Length);
-                if (!_bufferCache.TrySynchronizeCpuRead(address, (ulong)destination.Length,
-                    SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead))
+                if (!_bufferCache.TrySynchronizeCpuRead(address, (ulong)destination.Length, ReadbackSourceFor(source)))
                 {
                     return false;
                 }

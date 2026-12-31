@@ -4338,6 +4338,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         public long Writes;
         public bool OfferWithdrawn;
         public bool SubmittedWindow;
+        // Words outside of the window came along (IncludeShaderWords).
+        public bool ShaderWords;
         public volatile bool NeedsQueue;
         public volatile Exception? Failure;
         public bool HandedOver; // A read-ahead that lands without a reader.
@@ -4413,10 +4415,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             buffer.NoteReadback();
         }
 
+        var demandCount = copies.Count;
+        var streamRead = allowPending && demandCount != 0 &&
+            source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead &&
+            !KnownReadBack(guestAddress, size);
+
+        // Leave a single mapped read on the queue eligible for direct access.
+        if (source == GuestMemoryProfile.ReadbackSource.ShaderResourceRead && size == sizeof(uint) && demandCount != 0 &&
+            (markHot || !GuestReadsAwaitOffQueue) && AsyncReadback is not null &&
+            !(useEager && buffer.IsMapped && demandCount == 1 && copies[0].Size <= MaxMappedReadbackBytes))
+            IncludeShaderWords(guestAddress, windowBegin, windowEnd, copies, allowPending, streamRead);
+
         var busy = false;
-        if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy,
-            submitOnWait: true, streamRead: source is GuestMemoryProfile.ReadbackSource.CommandMemoryRead or GuestMemoryProfile.ReadbackSource.ShaderResourceRead &&
-                !KnownReadBack(guestAddress, size)))
+        if (copies.Count != 0 && allowPending && TryBeginDownloadAsync(copies, out var ticket, out var writeTicks, out busy, submitOnWait: true, streamRead))
         {
             foreach (var copy in copies)
             {
@@ -4427,6 +4438,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             {
                 Ticket = ticket,
                 Copies = copies,
+                ShaderWords = copies.Count > demandCount,
                 WriteTicks = writeTicks,
                 WindowBegin = windowBegin,
                 WindowEnd = windowEnd,
@@ -4449,10 +4461,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             Interlocked.Increment(ref ReadbacksSynchronous);
             for (;;)
             {
-                DownloadBufferMemory(copies, allowMappedRead: useEager && !isWrite);
+                DownloadBufferMemory(copies, useEager && !isWrite, demandCount);
                 if (!_tracker.HasGpuDirtyPages(guestAddress, size)) break;
                 copies = CollectReadbackWindow(guestAddress, size, out windowBegin, out windowEnd);
-                if (copies.Count == 0) break;
+                demandCount = copies.Count;
+                if (demandCount == 0) break;
             }
         }
 
@@ -4682,6 +4695,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         var copy = pending.Copies[index];
         if (pending.SubmittedWindow) return copy.Buffer.GpuWrites == pending.Writes;
+        // Only the extra shader words lie outside the demand window.
+        if ((copy.Address < pending.WindowBegin || copy.Address >= pending.WindowEnd) && !CanReadShaderWord(copy.Address, copy.Size)) return false;
         return copy.Buffer.LastReadbackWriteTickIn(copy.SourceOffset, copy.Size) == pending.WriteTicks[index] &&
                ReferenceEquals(FindOwner(copy.Address, copy.Size), copy.Buffer);
     }
@@ -4728,6 +4743,59 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 }
             });
         return copies;
+    }
+
+    // Dispatches often read the same field in separate records written together. Remember missed
+    // addresses on the GPU queue, never their contents or owners. A first miss only trains the list.
+    private readonly ulong[] _shaderWords = new ulong[256];
+    private uint _nextShaderWord;
+
+    private void IncludeShaderWords(ulong address, ulong windowBegin, ulong windowEnd, List<DownloadPiece> copies, bool pending, bool streamRead)
+    {
+        if ((address & (sizeof(uint) - 1)) != 0) return;
+        if (!_shaderWords.AsSpan().Contains(address))
+        {
+            _shaderWords[_nextShaderWord++ % _shaderWords.Length] = address;
+            return;
+        }
+
+        // Limit the extra copies to writers the demand already waits for on this route.
+        var through = pending ? _scheduler.CompletedTick : 0;
+        if (!pending || streamRead) through = Math.Max(through, _faults.UnpublishedWriterTick);
+        var bytes = 0UL;
+        foreach (var copy in copies)
+        {
+            var tick = copy.Buffer.LastReadbackWriteTickIn(copy.SourceOffset, copy.Size);
+            if (tick == 0) return;
+            through = Math.Max(through, tick);
+            bytes += copy.Size;
+        }
+        if (through < _faults.UnpublishedWriterTick || bytes + (ulong)_shaderWords.Length * StoredBlockBytes > AsyncReadbackLimit) return;
+
+        foreach (var word in _shaderWords)
+        {
+            if (word == 0 || ((word ^ address) & (TrackerLayout.PageBytes - 1)) != 0 ||
+                (word >= windowBegin && word < windowEnd) || !_gpuModifiedRanges.PublishedContains(word, sizeof(uint))) continue;
+
+            // Neighbouring fields can come too only when the GPU owns every byte.
+            var start = word & ~(StoredBlockBytes - 1);
+            var size = StoredBlockBytes;
+            if (!_gpuModifiedRanges.PublishedContains(start, size)) (start, size) = (word, sizeof(uint));
+            if (FindOwner(start, size) is not { } owner) continue;
+            var offset = owner.Offset(start);
+            var writer = owner.LastReadbackWriteTickIn(offset, size);
+            if (writer != 0 && writer <= through && CanReadShaderWord(start, size)) copies.Add(new(owner, offset, start, size));
+        }
+    }
+
+    private bool CanReadShaderWord(ulong address, ulong size)
+    {
+        // A guest fault can take an eager ticket out of the read-ahead list before it lands.
+        foreach (var pending in _landings)
+            if (pending is not null && address < pending.WindowEnd && pending.WindowBegin < address + size) return false;
+
+        return _beingBound.Count == 0 && _tracker.HasGpuDirtyPages(address, size) &&
+            !IsGuestMemoryBehind(address, size) && _backing.IsBackedRange(address, size);
     }
 
     private void CollectDirtyPieces(GpuBuffer buffer, List<DownloadPiece> copies, string operation)
@@ -4958,14 +5026,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private const ulong AsyncReadbackLimit = 64UL << 20;
 
     // Packs pieces into the download ring, waits for the copy, then writes each through the backing alias.
-    private void DownloadBufferMemory(List<DownloadPiece> copies, bool allowMappedRead = false)
+    private void DownloadBufferMemory(List<DownloadPiece> copies, bool allowMappedRead = false, int demandCount = int.MaxValue)
     {
         for (;;)
         {
             var retry = new List<DownloadPiece>();
-            if (!TryDownloadAsync(copies, retry, allowMappedRead)) DownloadOnMainQueue(copies, retry);
+            if (!TryDownloadAsync(copies, retry, allowMappedRead, demandCount))
+            {
+                if (copies.Count > demandCount) copies.RemoveRange(demandCount, copies.Count - demandCount);
+                DownloadOnMainQueue(copies, retry);
+            }
             if (retry.Count == 0) return;
             copies = retry;
+            demandCount = copies.Count;
         }
     }
 
@@ -5381,7 +5454,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Copies the pieces on the readback queue after only the tick that last wrote their
     // buffers, instead of appending the copy to the main queue and draining all of it.
-    private bool TryDownloadAsync(List<DownloadPiece> copies, List<DownloadPiece> retry, bool allowMappedRead)
+    private bool TryDownloadAsync(List<DownloadPiece> copies, List<DownloadPiece> retry, bool allowMappedRead, int demandCount)
     {
         if (AsyncReadback is not { } readback || copies.Count == 0)
         {
@@ -5448,7 +5521,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         readback.Read(pieces, waitTick, (index, bytes) =>
         {
-            PublishCurrentDownload(copies[index].Buffer, copies[index].Address, writers[index], bytes, retry);
+            var copy = copies[index];
+            // An optional copy that went stale must not make the demand wait for its replacement.
+            if (index < demandCount) PublishCurrentDownload(copy.Buffer, copy.Address, writers[index], bytes, retry);
+            else if (CanReadShaderWord(copy.Address, copy.Size)) _ = TryPublishCurrentDownload(copy.Buffer, copy.Address, writers[index], bytes);
         });
         return true;
     }

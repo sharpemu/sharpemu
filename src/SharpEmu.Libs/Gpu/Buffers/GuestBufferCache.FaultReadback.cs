@@ -127,7 +127,7 @@ public sealed partial class GuestBufferCache
         // before MayLackStore decides which of those pages may be opened.
         if (pending.FaultState == FaultReadbackState.Pending && (_stoppingLandings || !pending.Landing!.Copied ||
             !pending.SubmittedWindow && pending.Copies[0].Buffer.GpuWrites != pending.Writes ||
-            !pending.HandedOver && HasTrackedNeighbours(pending)))
+            !pending.HandedOver && (pending.ShaderWords || HasTrackedNeighbours(pending))))
         {
             pending.NeedsQueue = true;
             return null;
