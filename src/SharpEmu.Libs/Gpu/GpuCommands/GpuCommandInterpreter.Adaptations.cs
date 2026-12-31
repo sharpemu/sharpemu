@@ -323,6 +323,8 @@ public sealed partial class GpuCommandInterpreter
         return 3;
     }
 
+    // A taken branch jumps: its target replaces the current buffer as a chain does, from any place in it. The rest of the
+    // buffer does not run. A list the GPU builds ends this way behind its last entry, before what an earlier list left there.
     internal uint BranchPacket(in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         var compareAddress = (payload[1] & 0xFFFF_FFF8u) | ((ulong)payload[2] << 32);
@@ -335,20 +337,13 @@ public sealed partial class GpuCommandInterpreter
         var elseBuffer = (payload[10] & 0xFFFF_FFFCu) | ((ulong)payload[11] << 32);
         var elseDwords = payload[12] & 0xFFFFFu;
         // A branch without a predicate (mode 0, the "always" function or no compare address) is how a title links a full
-        // command buffer to its continuation. Its then buffer runs as a 4-dword INDIRECT_BUFFER call runs, and no memory is
-        // read; a then record that still has no target runs nothing, as an INDIRECT_BUFFER without one does.
+        // command buffer to its continuation. No memory is read; a then record that still has no target runs nothing, as an
+        // INDIRECT_BUFFER without one does.
         if (mode == 0 || function == 0 || compareAddress == 0)
         {
             if (thenBuffer != 0 && thenDwords != 0)
             {
-                if (packet.Remaining > packet.Length)
-                {
-                    RunIndirectBuffer(thenBuffer, thenDwords);
-                }
-                else
-                {
-                    ChainToBuffer(thenBuffer, thenDwords);
-                }
+                ChainToBuffer(thenBuffer, thenDwords);
             }
 
             return 13;
@@ -364,7 +359,7 @@ public sealed partial class GpuCommandInterpreter
         _ = WaitOperation.TryCompare(ReadQword(compareAddress), reference, mask, function, out var takeThen);
         if (takeThen)
         {
-            RunIndirectBuffer(thenBuffer, thenDwords);
+            ChainToBuffer(thenBuffer, thenDwords);
         }
         else if (mode == 2 && elseDwords != 0)
         {
@@ -373,7 +368,7 @@ public sealed partial class GpuCommandInterpreter
                 throw _host.Fatal($"The branch else buffer is zero: dwords={elseDwords} address=0x{packet.PacketAddress:X16}.");
             }
 
-            RunIndirectBuffer(elseBuffer, elseDwords);
+            ChainToBuffer(elseBuffer, elseDwords);
         }
 
         return 13;

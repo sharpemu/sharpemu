@@ -382,13 +382,13 @@ public sealed class AgcCommandBufferChainTests
         Assert.Equal(0xDEAD_BEEFul, ReadUInt64(memory, FirstLinkAddress + 4));
     }
 
-    // What a title runs to start a continuation: size a branch and a one-dword NOP with the GetSize exports, write the branch with no
-    // target yet, write the NOP right after it, and patch the branch to call the NOP. The command processor calls the NOP, returns past
-    // the branch and reaches what the title writes next, also for a branch without a predicate (mode 0 and no compare address).
+    // What a title runs to end a called list early: size a branch and a one-dword NOP with the GetSize exports, write the branch with no
+    // target yet, write the NOP right after it, and patch the branch to jump to the NOP. The command processor leaves the list there and
+    // reaches what the caller holds next, also for a branch without a predicate (mode 0 and no compare address).
     [Theory]
     [InlineData(1u, WaitLabelAddress)]
     [InlineData(0u, 0ul)]
-    public void BranchPatchedToItsFollowingNop_LetsTheStreamReachWhatFollows(uint mode, ulong compareAddress)
+    public void BranchPatchedToItsFollowingNop_EndsTheCalledList(uint mode, ulong compareAddress)
     {
         var memory = new FakeCpuMemory(BaseAddress, MemorySize);
         var ctx = new CpuContext(memory, Generation.Gen5);
@@ -396,7 +396,7 @@ public sealed class AgcCommandBufferChainTests
         var branchBytes = (uint)AgcExports.CbBranchGetSize(ctx);
         ctx[CpuRegister.Rdi] = 1;
         var nopBytes = (uint)AgcExports.CbNopGetSize(ctx);
-        var branch = WriteBranch(ctx, memory, FirstLinkAddress, mode, compareAddress);
+        var branch = WriteBranch(ctx, memory, SecondLinkAddress, mode, compareAddress);
         ctx[CpuRegister.Rdi] = CommandBufferAddress;
         ctx[CpuRegister.Rsi] = 1;
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.CbNop(ctx));
@@ -409,13 +409,15 @@ public sealed class AgcCommandBufferChainTests
         ctx[CpuRegister.Rcx] = nopBytes / sizeof(uint);
         Assert.Equal((int)OrbisGen2Result.ORBIS_GEN2_OK, AgcExports.Unknown7Wa3ae(ctx));
 
-        var afterNop = nop + nopBytes;
-        var waitDwords = WriteUnsatisfiedWait(ctx, memory, afterNop);
-        var totalDwords = ((uint)(afterNop - FirstLinkAddress) / sizeof(uint)) + waitDwords;
-        SubmitDcb(ctx, memory, FirstLinkAddress, totalDwords);
+        // Two words of an earlier, longer list are still behind the NOP; they are no packet.
+        WriteUInt64(memory, nop + nopBytes, 1UL << 32);
+        var listDwords = (uint)(nop + nopBytes + sizeof(ulong) - SecondLinkAddress) / sizeof(uint);
+        var callDwords = WriteJump(ctx, memory, FirstLinkAddress, 0, SecondLinkAddress, listDwords);
+        var wait = FirstLinkAddress + (callDwords * sizeof(uint));
+        SubmitDcb(ctx, memory, FirstLinkAddress, callDwords + WriteUnsatisfiedWait(ctx, memory, wait));
 
         Assert.Equal(1, StreamOf(memory).BlockedQueueCount);
-        Assert.Equal(afterNop, StreamOf(memory).SnapshotBlocked().SampleWaitAddress);
+        Assert.Equal(wait, StreamOf(memory).SnapshotBlocked().SampleWaitAddress);
     }
 
     // The branch takes six register arguments and six stack arguments. By default it uses mode 1, an always-true

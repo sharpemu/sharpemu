@@ -189,8 +189,8 @@ public sealed class GpuCommandInterpreterLoopTests
 
     // A branch with a predicate (label 5 compared with 5) runs then when the compare holds, and else (if-then-else, mode 2)
     // or nothing (if-then, mode 1) when it fails. One without a predicate (mode 0, the "always" function 0 or no compare
-    // address) runs then and reads no memory, not even an unmapped compare address. The stream continues after the branch,
-    // and a branch that ends its buffer runs then too.
+    // address) runs then and reads no memory, not even an unmapped compare address. A taken branch does not come back: the
+    // rest of its buffer runs only when nothing is taken, and a buffer that called it continues.
     [Theory]
     [InlineData(2u, 3u, Label, 11u)]
     [InlineData(2u, 4u, Label, 22u)]
@@ -216,10 +216,17 @@ public sealed class GpuCommandInterpreterLoopTests
             StreamRunner.Low(thenBuffer), StreamRunner.High(thenBuffer), 2,
             StreamRunner.Low(elseBuffer), StreamRunner.High(elseBuffer), 2);
 
-        runner.Run(CreateInstanceCountPacket(7), branch, WriteData(Label + 0x40, 1));
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(CreateInstanceCountPacket(7), branch, WriteData(Label + 0x40, 1)));
         Assert.Equal(expected, runner.Interpreter.InstanceCount);
-        Assert.Equal(1u, runner.Host.ReadDword(Label + 0x40));
+        Assert.Equal(expected == 7 ? 1u : 0u, runner.Host.ReadDword(Label + 0x40));
         Assert.Equal(compare == Label, runner.Host.OperandReads.Contains(compare));
+
+        // Words an earlier, longer list left behind the branch are no packets.
+        var list = StreamRunner.Concat(branch, expected == 7 ? CreateInstanceCountPacket(7) : [0, 1]);
+        runner.Host.WriteWords(Nested + 0x200, list);
+        runner.Run(IndirectBuffer(Nested + 0x200, (uint)list.Length), WriteData(Label + 0x44, 2));
+        Assert.Equal(expected, runner.Interpreter.InstanceCount);
+        Assert.Equal(2u, runner.Host.ReadDword(Label + 0x44));
 
         runner.Run(CreateInstanceCountPacket(7), branch);
         Assert.Equal(expected, runner.Interpreter.InstanceCount);
