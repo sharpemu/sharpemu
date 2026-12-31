@@ -1789,7 +1789,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_segmentStores.Count != 0 &&
                     (preparation.WritesDeviceAddresses || (!bounded && DeviceAddressesReachUnbackedStores(windowed))))
                 {
-                    throw Serial("slice store bda", resumable: true);
+                    throw NextSegment("slice store bda");
                 }
 
                 if (bounded)

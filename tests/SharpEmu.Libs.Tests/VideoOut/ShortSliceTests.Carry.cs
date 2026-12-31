@@ -837,6 +837,78 @@ public sealed partial class ShortSliceTests
         }
     }
 
+    // Programs that load and store through addresses, each behind a store of the stream to the word it reads. A worker records them all the same: each begins
+    // a segment, so that the store in front of it has landed when the join brings guest memory in, and the one behind it has not.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AProgramOfAWorkerFindsTheStoreInFrontOfItThroughAddresses(bool worker)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        var word = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var (inline, reasons) = (0, "");
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                cache.ObtainBuffer(word, 0x8000, isWritten: false, allowStream: false);
+                using var cutter = new Cutter(presenter, record: work =>
+                {
+                    inline++;
+                    if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                    else translation.RunDeferred(work);
+                });
+                if (!worker) presenter.InvokeMethod("StopRenderWorkers");
+                cutter.BindToPresenter();
+                try
+                {
+                    // Adds the word to a sum. The first program that uses addresses runs on this thread.
+                    var stage = MakeAtomicAddStage(presenter, word, out var module, Program(MoveVector(0, 0, 0), GlobalMemory(4, "GlobalLoadDword", 0, 0, 1, 1),
+                        GlobalMemory(12, "GlobalAtomicAdd", 0, 0, 1, 1, offset: 0x100), EndProgram(20)));
+                    translation.RunDeferred(DispatchOf(stage, module));
+                    cutter.Call(() => { });
+                    for (var value = 5u; value < 7; value++)
+                    {
+                        cutter.Write(word, BitConverter.GetBytes(value));
+                        cutter.Add(DispatchOf(stage, module));
+                    }
+
+                    cutter.Write(word, BitConverter.GetBytes(9u));
+                    for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    foreach (var slice in cutter.Cut())
+                    {
+                        Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                        foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
+                            reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
+                    }
+
+                    cutter.Run();
+                    cache.ProcessPendingFaultBuffer();
+                    harness.Scheduler.Finish();
+                }
+                finally { presenter.SetField("_commandThread", null!); }
+            });
+            Assert.Equal((worker ? 0 : 10, worker ? ";;;" : ""), (inline, reasons));
+            Assert.True(cache.TrySynchronizeCpuRead(word, 0x104));
+            Assert.Equal(5u + 6u, BitConverter.ToUInt32(harness.Read(word + 0x100, 4)));
+            Assert.Equal(9, harness.Read(word, 1)[0]);
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+
+        harness.Shutdown();
+        fixture.Vulkan!.AssertNoValidationMessages();
+    }
+
     private sealed class HoledMemory(ICpuMemory memory, GuestSpan hole) : ICpuMemory
     {
         public bool CanRead(ulong address, ulong size) => memory.CanRead(address, size) && (address >= hole.End || address + size <= hole.Address);
