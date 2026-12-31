@@ -439,7 +439,7 @@ public unsafe class GpuBuffer : IDisposable
 
     internal void InheritFills(GpuBuffer from)
     {
-        foreach (var (begin, end, value, tick) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value, tick);
+        foreach (var (begin, end, value, tick, order) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value, tick, order);
     }
 
     public void AddStreamScore(int score) => StreamScore += score;
@@ -472,7 +472,7 @@ public unsafe class GpuBuffer : IDisposable
 
     public void NoteGpuWrite(ulong offset, ulong size) => NoteGpuWrite(offset, size, PipelineStageFlags.AllCommandsBit);
 
-    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false)
+    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false, long imageWritten = long.MaxValue)
     {
         TouchResidency();
         var tick = _scheduler.CurrentTick;
@@ -495,7 +495,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         size = Math.Min(size, Size - offset);
-        _fills?.Remove(RangeBegin + offset - Offset(RangeBegin), size);
+        _fills?.Remove(RangeBegin + offset - Offset(RangeBegin), size, imageWritten);
         _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
         if (alsoInGuestMemory)
         {

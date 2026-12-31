@@ -1184,6 +1184,50 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The join marks the images before what the segment filled, and does not know which of the two came last.
+    [Fact]
+    public void AnImageThatASegmentWritesIsNotOlderThanWhatTheSegmentFilled()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x77, 0x10000).ToArray());
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var id = harness.Acquire(ref target);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        SetUpArenaCommandThread(presenter);
+        var joiner = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(joiner, "_scheduler", harness.Scheduler);
+        SetHostField(joiner, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
+        presenter.Run(() =>
+        {
+            var buffer = cache.ObtainBuffer(address, 0x4000, isWritten: true).Buffer;
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial, new BufferSliceUse(address, 0x4000, Written: true, Texel: false, InvalidateImages: false, buffer, false));
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            ((System.Collections.IList)requests.GetType().GetField("Images")!.GetValue(requests)!).Add(new ImageSliceUse(id, harness.Image(id), target));
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize));
+            ((IRenderHost)host).NoteGpuFill(address, 0x4000, 0x80808080);
+            var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+            harness.Scheduler.BeginRecording(worker);
+            _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), buffer.Handle, buffer.Offset(address), 0x4000, 0x80808080);
+            harness.Scheduler.EndRecording(worker);
+            SliceType.GetField("Host")!.SetValue(slice, joiner);
+            SegmentType.GetField("Count")!.SetValue(segment, 1);
+            SegmentType.GetField("Buffer")!.SetValue(segment, worker);
+            Assert.True((bool)presenter.InvokeMethod("JoinSegment", slice, segment)!);
+
+            harness.Images.PublishImagesUnderRawWrite(address + 0x2000, 0x1000);
+            Assert.False(harness.Image(id).IsGpuModified);
+            cache.ReadMemory(address, 0x1000);
+        });
+        Assert.All(harness.ReadBacking(address, 0x1000), value => Assert.Equal(0x77, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ABoundedWriteLeavesTheWorkerOnlyWhenAnImageMayLieUnderItsBinding()
     {

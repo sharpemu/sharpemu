@@ -9,26 +9,34 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 internal sealed class FilledRanges
 {
     private const int Capacity = 256;
-    private readonly List<(ulong Begin, ulong End, uint Value, ulong Tick)> _ranges = [];
+    private readonly List<(ulong Begin, ulong End, uint Value, ulong Tick, long Order)> _ranges = [];
 
-    internal IReadOnlyList<(ulong Begin, ulong End, uint Value, ulong Tick)> All => _ranges;
+    internal IReadOnlyList<(ulong Begin, ulong End, uint Value, ulong Tick, long Order)> All => _ranges;
 
-    // tick: the submission with the write.
-    internal void Add(ulong address, ulong size, uint value, ulong tick = 0)
+    // tick: the submission with the write. order: the last GPU write of an image in front of it (CachedImage.GpuWriteSequence).
+    internal void Add(ulong address, ulong size, uint value, ulong tick = 0, long order = 0)
     {
         Remove(address, size);
         var begin = (address + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1);
         var end = (address + size) & ~(TrackerLayout.PageBytes - 1);
         if (begin >= end) return;
         if (_ranges.Count >= Capacity) _ranges.Clear();
-        _ranges.Insert(FirstEndingAfter(begin), (begin, end, value, tick));
+        _ranges.Insert(FirstEndingAfter(begin), (begin, end, value, tick, order));
     }
 
-    internal void Remove(ulong address, ulong size)
+    // imageWritten: a copy of an image wrote there, whose last GPU write this is. What was filled since, the image has taken back
+    // (GuestImageCache.CompletePendingRows), so the copy leaves it as it is.
+    internal void Remove(ulong address, ulong size, long imageWritten = long.MaxValue)
     {
         for (var index = FirstEndingAfter(address); index < _ranges.Count && _ranges[index].Begin < address + size;)
         {
             var range = _ranges[index];
+            if (range.Order >= imageWritten)
+            {
+                index++;
+                continue;
+            }
+
             _ranges.RemoveAt(index);
             if (range.Begin < address) _ranges.Insert(index++, range with { End = address });
             if (range.End > address + size) _ranges.Insert(index++, range with { Begin = address + size });
@@ -39,7 +47,7 @@ internal sealed class FilledRanges
     internal bool TryGet(ulong address, out ulong end, out uint value, ulong behind = 0)
     {
         var index = FirstEndingAfter(address);
-        (var begin, end, value, var tick) = index < _ranges.Count ? _ranges[index] : (ulong.MaxValue, 0, 0, 0);
+        (var begin, end, value, var tick, _) = index < _ranges.Count ? _ranges[index] : (ulong.MaxValue, 0, 0, 0, 0);
         return begin <= address && (behind == 0 || tick > behind);
     }
 

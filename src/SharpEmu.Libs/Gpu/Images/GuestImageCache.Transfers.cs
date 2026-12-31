@@ -1069,7 +1069,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
-        buffer.NoteGpuWrite(bufferOffset, copySize);
+        buffer.NoteGpuWrite(bufferOffset, copySize, PipelineStageFlags.AllCommandsBit, imageWritten: image.GpuWriteSequence);
         _bufferCache.NoteBufferDiffers(image.Description.Data.Address, copySize);
         image.MarkBufferHoldsGpuContents();
         NoteBytesChangedUnderOtherImages(image, info.Data.Address, copySize);

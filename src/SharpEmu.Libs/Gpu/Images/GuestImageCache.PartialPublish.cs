@@ -360,7 +360,7 @@ public sealed partial class GuestImageCache
 
         var rowsAddress = range.Address + planned.TiledBegin;
         var rowsSize = planned.TiledEnd - planned.TiledBegin;
-        if (_bufferCache.ObtainBufferForImageWriteBack(rowsAddress, rowsSize) is not { } buffer)
+        if (_bufferCache.ObtainBufferForImageWriteBack(rowsAddress, rowsSize, image.GpuWriteSequence) is not { } buffer)
         {
             return false;
         }
@@ -512,7 +512,7 @@ public sealed partial class GuestImageCache
 
         var rowsAddress = range.Address + planned.TiledBegin;
         var rowsSize = planned.TiledEnd - planned.TiledBegin;
-        if (_bufferCache.ObtainBufferForImageWriteBack(rowsAddress, rowsSize) is not { } buffer)
+        if (_bufferCache.ObtainBufferForImageWriteBack(rowsAddress, rowsSize, image.GpuWriteSequence) is not { } buffer)
         {
             return false;
         }

@@ -1302,7 +1302,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var prologueStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 if (segment.Requests.WritesDeviceAddresses) _bufferCache.ExpectDeviceAddressWriter(RecordingHost.StoresFirst(segment.Requests.NewWriters));
-                var owners = _bufferCache.OwnerGeneration;
+                var (owners, imageWrites) = (_bufferCache.OwnerGeneration, CachedImage.CurrentGpuWriteSequence);
                 RecordSlicePrologue(segment.Requests);
                 if (RenderPhaseProfile.Enabled) _prologueTicks.Add(System.Diagnostics.Stopwatch.GetTimestamp() - prologueStarted);
                 // The prologue can wait for a label, which runs what else has completed, or give an image its source: both can merge a buffer the segment
@@ -1319,8 +1319,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return RefuseSegment(13);
                 }
 
-                // Only a segment that runs leaves them: the items of a refused one run again from the first.
-                foreach (var (begin, end, value, _) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
+                // Only a segment that runs leaves them: the items of a refused one run again from the first. The segment can write an image behind the fill.
+                foreach (var (begin, end, value, _, _) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value, imageWrites);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);

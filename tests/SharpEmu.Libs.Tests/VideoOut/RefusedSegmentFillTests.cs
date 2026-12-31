@@ -64,8 +64,7 @@ public sealed class RefusedSegmentFillTests(HeadlessVulkanFixture fixture) : ICl
             ((List<BufferSliceUse>)requests.GetType().GetField("Buffers")!.GetValue(requests)!)
                 .Add(new BufferSliceUse(address, 2 * page, Written: true, Texel: false, InvalidateImages: false, old));
             // What the dispatch of the worker notes behind itself.
-            if (requests.GetType().GetField("Fills")?.GetValue(requests) is { } fills)
-                fills.GetType().GetMethod("Add", PresenterUnderTest.InstanceMembers)!.Invoke(fills, [address, 2 * page, 0x80808080u, 0UL]);
+            if (requests.GetType().GetField("Fills")?.GetValue(requests) is FilledRanges fills) fills.Add(address, 2 * page, 0x80808080);
 
             var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
             harness.Scheduler.BeginRecording(worker);

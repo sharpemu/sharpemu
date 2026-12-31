@@ -523,7 +523,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public (GpuBuffer Buffer, ulong Offset) ObtainBuffer(ulong guestAddress, ulong size, bool isWritten, bool isTexelBuffer = false,
         ResourceSlotIdentifier bufferIdentifier = default, ulong traceShaderHash = 0, bool allowStream = true, bool requiresDeviceAddress = false,
-        bool reportsPages = false, bool alsoInGuestMemory = false)
+        bool reportsPages = false, bool alsoInGuestMemory = false, long imageWritten = long.MaxValue)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -622,7 +622,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ = SynchronizeBuffer(buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages: false);
         if (isWritten)
         {
-            buffer.NoteGpuWrite(buffer.Offset(guestAddress), size, PipelineStageFlags.AllCommandsBit, alsoInGuestMemory);
+            buffer.NoteGpuWrite(buffer.Offset(guestAddress), size, PipelineStageFlags.AllCommandsBit, alsoInGuestMemory, imageWritten);
             if (Diagnostics.DccWriterTrace.Enabled)
             {
                 if (traceShaderHash != 0)
@@ -1252,7 +1252,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     [ThreadStatic]
     internal static string? LastWriteBackRefusal;
 
-    public GpuBuffer? ObtainBufferForImageWriteBack(ulong guestAddress, ulong size)
+    // written: the last GPU write of the image (CachedImage.GpuWriteSequence). What was filled in its range since is in guest memory still where it was before
+    // the copy (FilledRanges.Remove).
+    public GpuBuffer? ObtainBufferForImageWriteBack(ulong guestAddress, ulong size, long written = long.MaxValue)
     {
         if (!IsValidRange(guestAddress, size) || !_backing.IsBackedRange(guestAddress, size))
         {
@@ -1264,7 +1266,28 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             return null;
         }
 
-        return ObtainBuffer(guestAddress, size, isWritten: true).Buffer;
+        CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
+        var bufferIdentifier = FindBuffer(guestAddress, size);
+        List<GuestSpan>? inMemory = null;
+        foreach (var fill in _registry.GetBuffer(bufferIdentifier).Fills.All)
+        {
+            var first = Math.Max(fill.Begin, guestAddress);
+            var last = Math.Min(fill.End, guestAddress + size);
+            if (first < last && fill.Order >= written && !HasGpuDirtyBytes(first, last - first) && !_tracker.HasCpuDirtyPages(first, last - first) &&
+                !IsGuestMemoryBehind(first, last - first))
+                (inMemory ??= []).Add(new GuestSpan(first, last - first));
+        }
+
+        var buffer = ObtainBuffer(guestAddress, size, isWritten: true, bufferIdentifier: bufferIdentifier, imageWritten: written).Buffer;
+        foreach (var range in inMemory ?? [])
+        {
+            using (WriteGpuModified())
+                _gpuModifiedRanges.Remove(range.Address, range.Size);
+            BumpGpuModifiedVersion(range.Address, range.Size);
+            ClearGpuDirtyPagesOfRemovedRange(range.Address, range.Size);
+        }
+
+        return buffer;
     }
 
     private const int UploadRunBudgetPages = 256;
@@ -1710,7 +1733,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         var (destination, destinationOffset) = ObtainBuffer(guestAddress, size, true, true, bufferIdentifier);
         destination.Fill(destinationOffset, size, value);
-        destination.Fills.Add(guestAddress, size, value, _scheduler.CurrentTick);
+        destination.Fills.Add(guestAddress, size, value, _scheduler.CurrentTick, CachedImage.CurrentGpuWriteSequence);
         images.CompleteFilledRows();
         // An image that takes the fill as its clear holds the bytes; a published fill still writes guest memory, which a
         // later metadata inspection reads.
@@ -5029,15 +5052,19 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         });
     }
 
-    // The write of the GPU noted last fills the range with the word.
-    public void NoteGpuFill(ulong address, ulong size, uint value) => FindOwner(address, size)?.Fills.Add(address, size, value, _scheduler.CurrentTick);
+    // The write of the GPU noted last fills the range with the word. order: for a write that came before images were written.
+    public void NoteGpuFill(ulong address, ulong size, uint value, long? order = null) =>
+        FindOwner(address, size)?.Fills.Add(address, size, value, _scheduler.CurrentTick, order ?? CachedImage.CurrentGpuWriteSequence);
+
+    // Guest memory lacks stores that the buffer holds, or has yet to take older bytes.
+    private bool IsGuestMemoryBehind(ulong address, ulong size) => _storeDiff.AnyTracked(address, size) ||
+        HasGuestPublication?.Invoke(address, size) == true || ImageCache?.AwaitsGuestWrites(address, size) == true;
 
     // A title clears the metadata of a surface on the GPU and uses the surface next. What it cleared is known, so the use need not wait for the GPU.
     private bool TryLandFills(ulong address, ulong size)
     {
         LandReports();
-        if (FindOwner(address, size) is not { } owner || _storeDiff.AnyTracked(address, size) ||
-            HasGuestPublication?.Invoke(address, size) == true || ImageCache?.AwaitsGuestWrites(address, size) == true) return false;
+        if (FindOwner(address, size) is not { } owner || IsGuestMemoryBehind(address, size)) return false;
         using var gate = _reportGate.EnterScope();
         foreach (var span in _gpuModifiedRanges.GetOverlappingRanges(address, size))
         {
