@@ -983,73 +983,35 @@ public sealed partial class GuestImageCache
         return new GuestSpan(begin, end - begin);
     }
 
-    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "", bool includeParked = false)
+    // The images that PublishPartlyWrittenImages would publish for this access, without publishing them. The parked ones among them it only publishes once a
+    // use has brought them back.
+    internal void FindImagesToPublish(ulong address, ulong size, bool wholeImages, List<CachedImage> found, string caller = "")
     {
-        if (OverlapsRegisteredHtile(address, size))
-        {
-            return true;
-        }
-
+        found.Clear();
         if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
         {
-            return false;
+            return;
         }
 
         using var held = _lock.Read();
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
+        List<ResourceSlotIdentifier>? traced = SharpEmu.HLE.BranchPathCounters.Enabled ? [] : null;
+        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
         {
-            return false;
-        }
-
-        List<ResourceSlotIdentifier>? predicted = null;
-        for (var page = first; page < lastExclusive; page++)
-        {
-            var owners = _pageOwners.Find(page);
-            if (owners == null)
+            var image = _slots[imageIdentifier];
+            if (IsPublishedBy(imageIdentifier, image, address, size, wholeImages, exactImages: true))
             {
-                continue;
-            }
-
-            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
-            {
-                var imageIdentifier = owners[ownerIndex];
-                var image = _slots.TryGet(imageIdentifier);
-                if (image == null || (image.Parked && !includeParked))
-                {
-                    continue;
-                }
-
-                var range = image.Description.Data;
-                if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                    (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
-                        address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
-                    (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
-                {
-                    if (!SharpEmu.HLE.BranchPathCounters.Enabled)
-                    {
-                        return true;
-                    }
-
-                    // Diagnostics keep scanning so every image that made the predicate true is named.
-                    predicted ??= [];
-                    if (!predicted.Contains(imageIdentifier))
-                    {
-                        predicted.Add(imageIdentifier);
-                    }
-                }
+                found.Add(image);
+                traced?.Add(imageIdentifier);
             }
         }
 
-        if (predicted is null)
-        {
-            return false;
-        }
-
-        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
-        return true;
+        if (traced is { Count: not 0 }) TracePredicted(caller, address, size, [.. traced], [.. found]);
     }
+
+    // Grows when a page gets the first image ever, or HTILE words get registered: from then on an access there can publish.
+    internal long PublishingPlaces => _pageOwners.EverOwnedPageCount + Volatile.Read(ref _htileRangesBuilt);
+
+    internal bool MayPublishUnder(ulong address, ulong size) => MayHaveGpuImageBytes(address, size) || OverlapsRegisteredHtile(address, size);
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {

@@ -61,6 +61,8 @@ public sealed partial class GuestImageCache
 
     internal static DenseWriteScope DenseWrite(ulong address, ulong size) => new(address, size);
 
+    internal static GuestSpan DenseWriteNow => t_denseWriteEnd > t_denseWriteBegin ? new(t_denseWriteBegin, t_denseWriteEnd - t_denseWriteBegin) : default;
+
     private static (ulong Begin, ulong End) DenseCover(ulong address, ulong size)
     {
         if ((PartialPublishMode & PartialPublishFeatures.DenseWrites) == 0 || t_denseWriteEnd <= t_denseWriteBegin)

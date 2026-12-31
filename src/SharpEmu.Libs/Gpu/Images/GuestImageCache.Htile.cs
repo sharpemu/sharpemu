@@ -97,6 +97,7 @@ public sealed partial class GuestImageCache
     // read without it: a worker decides on this, never on the stale state, which a read the render thread has yet to record
     // may still clear (or a bind it has yet to record mark).
     private HtileRange[] _htileRanges = [];
+    private long _htileRangesBuilt;
 
     // Called under the lock after the bind registered (or kept) the HTile at the address.
     private void NoteHtileRegistered(ulong address, SurfaceMetadata metadata)
@@ -142,6 +143,7 @@ public sealed partial class GuestImageCache
         }
 
         Volatile.Write(ref _htileRanges, ranges?.ToArray() ?? []);
+        Interlocked.Increment(ref _htileRangesBuilt);
         foreach (var (address, metadata) in _staleHtiles)
         {
             if (metadata.Invalidated || !_surfaceMetadata.TryGetValue(address, out var registered) || !ReferenceEquals(registered, metadata))

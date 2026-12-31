@@ -667,15 +667,15 @@ public sealed class PresenterHtilePublicationTests : IClassFixture<HeadlessVulka
         presenter.Run(() =>
         {
             var images = presenter.Harness.Images;
-            Assert.False(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            Assert.False(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false));
             var attachment = Bind(presenter, depth, address, htile, writes: true);
             _ = presenter.RenderHost.AcquireDepthAttachment(in attachment);
             Assert.True(images.HasStaleHtile(htile, HtileBytes));
-            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false));
             images.PublishImagesUnderRawRead(htile, HtileBytes);
             Assert.False(images.HasStaleHtile(htile, HtileBytes));
             Assert.True(images.OverlapsRegisteredHtile(htile + HtileBytes - 4, 4));
-            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false, exactImages: true));
+            Assert.True(images.WouldPublishImagesUnderWrite(htile, HtileBytes, wholeImages: false));
             Assert.False(images.OverlapsRegisteredHtile(address, 0x1000));
             Assert.False(images.OverlapsRegisteredHtile(htile + HtileBytes, 0x100));
 

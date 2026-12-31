@@ -1619,24 +1619,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The join refuses a segment that uses an image registered here after it began.
                 if (!_imageCache.MayHaveImageBytes(address, size))
                 {
+                    Requests.AccessesWithoutImages.Add(new GuestSpan(address, size));
                     if (known) (use.LookedIn, use.LookedImages) = (SegmentSerial, -1);
                     return;
                 }
 
-                if (Requests.WritesImageUnder(new GuestSpan(address, size), written, formatted) ||
-                    _imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
-                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead", includeParked: true))
-                {
-                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
-                        SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
-                    throw Serial("image publication", resumable: true);
-                }
+                PublishAtJoin(new ImagePublication(address, size, formatted, written, GuestImageCache.DenseWriteNow, _mark), computeStage);
 
                 if (written && Requests.SamplesImageUnder(new GuestSpan(address, size))) throw NextSegment("sampled image overwrite");
                 if (written) Requests.NoteWriteOverImages(new GuestSpan(address, size));
 
-                // The join does not look for images again, and work in front of the segment can still write one.
-                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, ImagesToLookAt(written));
+                // The join looks for images again: work in front of the segment can still write one.
+                if (known) (use.LookedIn, use.LookedImages) = (SegmentSerial, ImagesToLookAt(written));
             }
             else if (wholeImages)
             {

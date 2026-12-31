@@ -112,6 +112,9 @@ public sealed class ImagePageOwnerTable
 
     public int AllocatedBucketCount { get; private set; }
 
+    private long _everOwnedPageCount;
+    public long EverOwnedPageCount => Volatile.Read(ref _everOwnedPageCount);
+
     public static bool IsValidPage(ulong page) => page < PageCount;
 
     public PageOwnerList? Find(ulong page) =>
@@ -132,7 +135,8 @@ public sealed class ImagePageOwnerTable
         }
 
         var owners = bucket[page & (BucketEntries - 1)] ??= new PageOwnerList();
-        Interlocked.Or(ref _everOwnedPages[page / 64], 1L << (int)(page % 64));
+        var bit = 1L << (int)(page % 64);
+        if ((Interlocked.Or(ref _everOwnedPages[page / 64], bit) & bit) == 0) Interlocked.Increment(ref _everOwnedPageCount);
         return owners;
     }
 

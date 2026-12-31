@@ -1101,7 +1101,7 @@ public sealed partial class ShortSliceTests
                 Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } })!;
 
     internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint),
-        uint[]? userData = null)
+        uint[]? userData = null, ulong programId = 3)
     {
         decoded ??= Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
         uint[] words = userData ?? [(uint)output, (uint)(output >> 32), bytes, 0];
@@ -1125,7 +1125,7 @@ public sealed partial class ShortSliceTests
                 buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),
         };
         var pipelines = (IShaderPipelineHost)presenter.Instance;
-        program = new ShaderProgram(3, pipelines.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, 3));
+        program = new ShaderProgram(programId, pipelines.CreateShaderModule(new VulkanCompiledGuestShader(shader.Spirv), ShaderStage.Compute, Hash, programId));
         return new ShaderStageResources(info, snapshot) { CallTargets = Gen5ShaderCallLinker.CallTargets(decoded) };
     }
 }

@@ -1239,6 +1239,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_worker", true);
         SetHostField(host, "_imageCache", harness.Images);
+        SetHostField(host, "_segment", Activator.CreateInstance(SegmentType, nonPublic: true)!);
         var publish = PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess", PresenterUnderTest.InstanceMembers,
             [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!;
         Exception? Publish()
@@ -1312,7 +1313,10 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             harness.Image(image).ClearGpuModified();
             Assert.Null(Look());
             harness.Images.MarkGpuWritten(image);
-            Assert.Equal("image publication", Look());
+            Assert.Null(Look());
+            Assert.True((bool)presenter.InvokeMethod("PublishInFront", requests)!);
+            Assert.False(harness.Image(image).IsGpuModified);
+            Assert.True(harness.Image(image).BufferHoldsGpuContents);
         });
         harness.Shutdown();
 

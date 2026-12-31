@@ -126,12 +126,16 @@ public sealed unsafe class BindlessHeapDeviceTests
     // between the dispatches rewrites the record. Each dispatch binds a storage image of its own. The heap does not hold them, so none
     // of them needs a barrier, unless a record names one of them before the join. The dispatches mark calls too, and the
     // join takes the marks once. A write of the GPU to their call record sends them to the render thread as well.
+    // One dispatch reads the bytes of an image that stands aside as a buffer. When a record names that image before the join, the heap brings it back,
+    // and the render thread publishes it in front of the read. As long as none does, the read finds what the memory holds.
     [Theory]
     [InlineData("record", false, 2u, 2u)]
     [InlineData("run", true, 1u, 1u)]
     [InlineData("store", true, 1u, 2u)]
     [InlineData("image", true, 0u, 0u)]
     [InlineData("call", true, 1u, 1u)]
+    [InlineData("back", true, 3u, 3u)]
+    [InlineData("aside", false, 1u, 1u)]
     public void AWorkerRecordsDispatchesThatReadTheHeap(string changes, bool refused, uint first, uint last)
     {
         using var device = HeadlessVulkan.TryCreate(bindlessHeap: true);
@@ -141,14 +145,16 @@ public sealed unsafe class BindlessHeapDeviceTests
         var harness = presenter.Harness;
         const GuestPageProtection access = GuestPageProtection.Read | GuestPageProtection.Write;
         var (table, output, images) = (harness.MapBacked(0x10000, access), harness.MapBacked(0x10000, access), harness.MapBacked(0x10000, access));
-        byte[] Record(uint texel)
+        var texture = 0ul;
+        byte[] Record(uint texel, uint size = 4)
         {
-            var texture = harness.MapBacked(0x10000, access);
+            texture = harness.MapBacked(0x10000, access);
             harness.Write(texture, MemoryMarshal.AsBytes(Enumerable.Repeat(texel, 0x400).ToArray().AsSpan()).ToArray());
-            return MemoryMarshal.AsBytes(RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray();
+            return MemoryMarshal.AsBytes(RegisterWords.Texture(texture, GuestPixelFormat.Bits8_8_8_8UNorm, size, size).AsSpan()).ToArray();
         }
 
-        var (red, green) = (Record(0xFF0000FF), Record(0xFF00FF00));
+        var overlaid = changes is "back" or "aside";
+        var (red, green) = (Record(0xFF0000FF), Record(0xFF00FF00, overlaid ? 64u : 4u));
         harness.Write(table, red);
         // A buffer descriptor is all the callee's record holds.
         var call = harness.MapBacked(0x10000, access);
@@ -181,6 +187,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                 CreateTextureReadShader(sizeof(uint) * (layout.PushDataStartDword + layout.HeapViewsDword))), ShaderStage.Compute, info.Hash, 1));
             var work = typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!;
             _ = harness.Cache.ObtainBuffer(output, 0x10000, isWritten: true);
+            if (overlaid) _ = harness.Cache.ObtainBuffer(texture, 0x10000, isWritten: false, allowStream: false);
             var (inline, sequence) = (0, 0);
             using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
             {
@@ -217,19 +224,22 @@ public sealed unsafe class BindlessHeapDeviceTests
                 for (var index = 0; index < 16; index++) Dispatch(index);
                 cutter.Run();
                 Assert.Equal(1u, Result(0));
+                if (overlaid) RenderHostDeviceTests.MakeFilledImage(harness, texture, 1f, aside: true);
                 harness.Scheduler.Finish();
                 inline = 0;
                 var barriers = ImageAccessState.Barriers.Total;
                 for (var index = 0; index < 16; index++)
                 {
                     if (changes == "store" && index == 8) cutter.Write(table, green);
+                    if (overlaid && index == 8)
+                        cutter.Add(ShortSliceTests.DispatchOf(RenderHostDeviceTests.MakeAddWordStage(presenter, texture, 4, output + 0x8000, 2, out var module), module));
                     Dispatch(index);
                 }
 
                 cutter.AsProducer(host.FlushSlice);
                 Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
                 Assert.Equal(0, ImageAccessState.Barriers.Total - barriers);
-                if (changes == "record") harness.Write(table, green);
+                if (changes is "record" or "back") harness.Write(table, green);
                 if (changes == "image") harness.Write(table, MemoryMarshal.AsBytes(RegisterWords.Texture(images, GuestPixelFormat.Bits8_8_8_8UNorm, 4, 4).AsSpan()).ToArray());
                 if (changes == "call")
                 {
@@ -240,6 +250,7 @@ public sealed unsafe class BindlessHeapDeviceTests
                 if (changes == "run") presenter.GetField<BindlessHeapViewTable>("_heapImageViews").Request(heap.Demand, 100);
                 presenter.InvokeMethod("NoteHeapMemoryChanged");
                 cutter.Run();
+                if (overlaid) Assert.Equal(refused ? 0xFFFFFFFF : 0xFF00FF00, Result(0x80));
                 Assert.Equal((refused, first, last), (inline != 0, Result(0), Result(15)));
                 harness.Scheduler.Finish();
                 Assert.Equal(2L, presenter.GetField<long>("_callMarkSnapshots"));

@@ -870,6 +870,17 @@ public sealed partial class GuestImageCache
     [ThreadStatic]
     private static long _lastPublishedBytes;
 
+    private bool IsPublishedBy(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size, bool wholeImages, bool exactImages) =>
+        image.IsGpuModified && ReachesImage(image, address, size, wholeImages, exactImages) &&
+        image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image);
+
+    internal static bool ReachesImage(CachedImage image, ulong address, ulong size, bool wholeImages, bool exactImages)
+    {
+        var range = image.Description.Data;
+        return image.Overlaps(address, size) &&
+            (wholeImages || (exactImages && address == range.Address && size == range.Size) || address > range.Address || address + size < range.End);
+    }
+
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool rows = false,
         (ulong Begin, ulong End) dense = default, bool isRead = false, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
@@ -885,12 +896,7 @@ public sealed partial class GuestImageCache
         {
             foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
             {
-                var image = _slots[imageIdentifier];
-                var range = image.Description.Data;
-                var exact = exactImages && address == range.Address && size == range.Size;
-                if (image.IsGpuModified && image.Overlaps(address, size) &&
-                    (wholeImages || exact || address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image))
+                if (IsPublishedBy(imageIdentifier, _slots[imageIdentifier], address, size, wholeImages, exactImages))
                 {
                     (partlyWritten ??= []).Add(imageIdentifier);
                 }
@@ -997,7 +1003,8 @@ public sealed partial class GuestImageCache
     private bool HasNewerHandedOverImage(ResourceSlotIdentifier imageIdentifier, CachedImage image)
     {
         var range = image.Description.Data;
-        foreach (var otherIdentifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false))
+        // Workers ask as well, and share the lock.
+        foreach (var otherIdentifier in CollectImagesInRange(range.Address, range.Size))
         {
             if (otherIdentifier != imageIdentifier && _slots.TryGet(otherIdentifier) is { IsGpuModified: false } other &&
                 other.DepthOwner != imageIdentifier && other.GpuWriteSequence > image.GpuWriteSequence && other.Overlaps(range.Address, range.Size))

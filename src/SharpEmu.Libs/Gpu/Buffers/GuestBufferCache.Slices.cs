@@ -23,8 +23,8 @@ internal sealed class RecordedBufferReadPlan
     private List<BufferSliceUse>? _journal;
     private int _length;
 
-    internal bool Matches(List<BufferSliceUse> journal) =>
-        ReferenceEquals(_journal, journal) && _length == journal.Count && Runs.Count != 0;
+    internal bool Matches(List<BufferSliceUse> journal, int left) =>
+        ReferenceEquals(_journal, journal) && _length == journal.Count - left && Runs.Count != 0;
 
     internal void Clear()
     {
@@ -38,12 +38,13 @@ internal sealed class RecordedBufferReadPlan
         use.Address != 0 && use.Size != 0 && use.Size <= ulong.MaxValue - use.Address &&
         use.Buffer is not null && use.Buffer.IsInBounds(use.Address, use.Size);
 
-    internal void Build(List<BufferSliceUse> journal)
+    // left: the last uses, which the join does not apply.
+    internal void Build(List<BufferSliceUse> journal, int left = 0)
     {
         Clear();
         _journal = journal;
-        _length = journal.Count;
-        var uses = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(journal);
+        _length = journal.Count - left;
+        var uses = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(journal)[.._length];
         for (var first = 0; first + 1 < uses.Length;)
         {
             if (!CanGroup(uses[first]) || !CanGroup(uses[first + 1]))
@@ -361,19 +362,19 @@ public sealed unsafe partial class GuestBufferCache
     // Only the presenter supplies this proof. Its two read callbacks complete or overlay
     // overlapping dumps. Writes, texel reads and invalidations retain their ordered effects.
     internal int ApplyRecordedBufferUses(List<BufferSliceUse> uses, long serial, long? cleanEpoch,
-        PendingGuestPublications publications, bool graphics = false, RecordedBufferReadPlan? readPlan = null)
+        PendingGuestPublications publications, bool graphics = false, RecordedBufferReadPlan? readPlan = null, int left = 0)
     {
+        var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses)[..^left];
         if (!cleanEpoch.HasValue || !HeldSliceUses || ObtainMemoUse != ObtainMemoMode.On)
         {
-            foreach (var use in uses) ApplySliceUse(in use);
+            foreach (ref readonly var use in journal) ApplySliceUse(in use);
             return 0;
         }
 
         var held = 0;
         var previousOwner = ResourceSlotIdentifier.Invalid;
-        var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses);
         var start = 0;
-        if (readPlan is not null && readPlan.Matches(uses))
+        if (readPlan is not null && readPlan.Matches(uses, left))
         {
             foreach (var run in readPlan.Runs)
             {

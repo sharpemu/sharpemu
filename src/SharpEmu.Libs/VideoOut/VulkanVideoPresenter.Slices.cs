@@ -464,6 +464,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // The last of the images are those of an item that failed. It runs behind the segment and looks at them anew.
         public int LeftImages;
         public ReadOnlySpan<ImageSliceUse> ItemImages => CollectionsMarshal.AsSpan(Images)[..^LeftImages];
+        // So are the last of the buffers. The commands in front of its failure can name them, so the join checks them with the others, but applies none.
+        public int LeftBuffers;
         public List<GuestSpan>? GpuWordCopies;
         // What the last write of the segment to a range filled it with.
         public readonly FilledRanges Fills = new();
@@ -588,21 +590,62 @@ internal static unsafe partial class VulkanVideoPresenter
             bool Covers(GuestSpan span) => RangesOverlap(data, span) || RangesOverlap(keys, span);
         }
 
-        // The same for a span and what stands in front of the last item, which has used only what follows the counts so far.
-        public bool SeesInFront(GuestSpan span, int buffers, int syncRanges, int images)
+        // The same for a span and what stands in front of an item.
+        public bool SeesInFront(GuestSpan span, in RecordingHost.RequestMark front)
         {
-            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Buffers)[..buffers])
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Buffers)[..front.Buffers])
                 if (RangesOverlap(span, new GuestSpan(use.Address, use.Size))) return true;
-            foreach (ref readonly var range in CollectionsMarshal.AsSpan(SyncRanges)[..syncRanges])
+            foreach (ref readonly var range in CollectionsMarshal.AsSpan(SyncRanges)[..front.SyncRanges])
                 if (RangesOverlap(span, new GuestSpan(range.Address, range.Size))) return true;
-            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images)[..images])
-                if (CoversImage(use.Expected.Description) || CoversImage(use.Request.Description)) return true;
-            foreach (var store in Stores)
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images)[..front.Images])
+                if (CoversImage(span, use.Expected.Description) || CoversImage(span, use.Request.Description)) return true;
+            foreach (ref readonly var store in CollectionsMarshal.AsSpan(Stores)[..front.Stores])
                 if (RangesOverlap(span, new GuestSpan(store.Address, store.Size))) return true;
-            return GpuWordCopies is { Count: not 0 };
+            return front.WordCopies != 0;
+        }
 
-            bool CoversImage(in ImageDescription description) =>
-                RangesOverlap(span, description.Data) || RangesOverlap(span, description.Stencil) || RangesOverlap(span, ColorMetadataRange(description));
+        private static bool CoversImage(GuestSpan span, in ImageDescription description) =>
+            RangesOverlap(span, description.Data) || RangesOverlap(span, description.Stencil) || RangesOverlap(span, ColorMetadataRange(description));
+
+        // The accesses of the segment over images. The join publishes the images in front of it.
+        public readonly List<ImagePublication> Publications = [];
+        // Those where no image had ever been, and the state of the cache in which that was so.
+        public readonly List<GuestSpan> AccessesWithoutImages = [];
+        public long PublishingPlaces;
+
+        // Whether something in front of an item uses bytes of an image, except as that image or by an access that publishes it itself. A parked image has bytes
+        // to publish once a use brings it back, and the join applies the uses of the segment behind what it publishes.
+        public bool UsesBytesInFront(CachedImage image, in RecordingHost.RequestMark front)
+        {
+            if (image.Parked) return UsesImage(image);
+            if (front.DeviceAddresses || front.Heaps != 0) return true;
+            var bytes = image.Description.Data;
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Buffers)[..front.Buffers])
+                if (RangesOverlap(bytes, new GuestSpan(use.Address, use.Size)) && !Publishes(use, image, front.Publications)) return true;
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images)[..front.Images])
+                if (!ReferenceEquals(use.Expected, image) && (CoversImage(bytes, use.Expected.Description) || CoversImage(bytes, use.Request.Description))) return true;
+            return SeesInFront(bytes, front with { Buffers = 0, Images = 0 });
+        }
+
+        private bool UsesImage(CachedImage image)
+        {
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images))
+                if (ReferenceEquals(use.Expected, image)) return true;
+            return false;
+        }
+
+        public bool AccessesImageBytes(CachedImage image)
+        {
+            foreach (ref readonly var publication in CollectionsMarshal.AsSpan(Publications))
+                if (RangesOverlap(publication.Span, image.Description.Data)) return true;
+            return false;
+        }
+
+        private bool Publishes(in BufferSliceUse use, CachedImage image, int publications)
+        {
+            foreach (ref readonly var publication in CollectionsMarshal.AsSpan(Publications)[..publications])
+                if (publication.IsOf(use) && GuestImageCache.ReachesImage(image, use.Address, use.Size, publication.WholeImages, exactImages: true)) return true;
+            return false;
         }
 
         public bool WritesImageRange(GuestSpan range)
@@ -666,6 +709,7 @@ internal static unsafe partial class VulkanVideoPresenter
             PendingColorMetadataUses?.Clear();
             PendingMetadataWriter = 0;
             LeftImages = 0;
+            LeftBuffers = 0;
             GpuWordCopies?.Clear();
             Fills.Clear();
             BufferSerial = 0;
@@ -682,6 +726,9 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorEntries.Clear();
             NativeColorClears.Clear();
             NativeClearReaches.Clear();
+            Publications.Clear();
+            AccessesWithoutImages.Clear();
+            PublishingPlaces = 0;
             DccRedescriptions.Clear();
             NativeKeys.Clear();
             DepthClears.Clear();
@@ -697,6 +744,16 @@ internal static unsafe partial class VulkanVideoPresenter
             FiniteProof = WindowProof.None;
             BdaFullSweep = false;
         }
+    }
+
+    // A buffer access over images whose contents go to the buffer first (PublishImagesUnderAccess), and what its segment has in front of the item.
+    private readonly record struct ImagePublication(ulong Address, ulong Size, bool Formatted, bool Written, GuestSpan Dense, RecordingHost.RequestMark InFront)
+    {
+        // Only a formatted write takes whole images.
+        public bool WholeImages => Formatted && Written;
+        public GuestSpan Span => new(Address, Size);
+
+        public bool IsOf(in BufferSliceUse use) => Address == use.Address && Size == use.Size && Written == use.Written && Formatted == use.Texel;
     }
 
     // A depth view with HTILE that a render worker acquired in a segment, and what the render thread's first acquisition of
@@ -1410,9 +1467,10 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries)) _imageCache.SynchronizeColorMetadata(entry.Request);
 
             if (requests.NativeColorClears.Count != 0) ClearUnderImages(requests);
+            if (!PublishInFront(requests)) return RefuseSegment(3);
 
             // First, because it can make or replace images the checks below look at.
-            if (requests.Heaps.Count != 0 && !PrepareSliceHeaps(segment))
+            if (requests.Heaps.Count != 0 && (!PrepareSliceHeaps(segment) || _parkedUnderAccesses!.Exists(static image => image is { Registered: true, Parked: false })))
             {
                 return RefuseSegment(12);
             }
@@ -1767,6 +1825,44 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private List<CachedImage>? _imagesToPublish;
+        // What PublishInFront left aside. The heap can bring one of them back.
+        private List<CachedImage>? _parkedUnderAccesses;
+
+        // Work in front of the segment can have written an image since the worker looked, or made one. False when the segment uses its bytes in front of the item
+        // that publishes it.
+        private bool PublishInFront(SliceRequests requests)
+        {
+            var parked = _parkedUnderAccesses ??= [];
+            parked.Clear();
+            if (requests.PublishingPlaces != _imageCache.PublishingPlaces)
+                foreach (var access in requests.AccessesWithoutImages)
+                    if (_imageCache.MayPublishUnder(access.Address, access.Size)) return false;
+
+            var found = _imagesToPublish ??= [];
+            foreach (ref readonly var publication in CollectionsMarshal.AsSpan(requests.Publications))
+            {
+                _imageCache.FindImagesToPublish(publication.Address, publication.Size, publication.WholeImages, found, "Join");
+                foreach (var image in found)
+                {
+                    if (requests.UsesBytesInFront(image, publication.InFront)) return false;
+                    if (image.Parked) parked.Add(image);
+                }
+
+                if (found.TrueForAll(static image => image.Parked) && !_imageCache.OverlapsRegisteredHtile(publication.Address, publication.Size)) continue;
+                Recording.EndRendering();
+                EnsureBatchedGuestCommands();
+                var dense = publication.Dense;
+                using var scope = dense.Size != 0 ? GuestImageCache.DenseWrite(dense.Address, dense.Size) : default;
+                // Not by rows: they would have to return to the image behind the program.
+                if (publication.WholeImages) _imageCache.PublishImagesUnderFormattedWrite(publication.Address, publication.Size);
+                else if (publication.Written) _imageCache.PublishImagesUnderRawWrite(publication.Address, publication.Size);
+                else _imageCache.PublishImagesUnderRawRead(publication.Address, publication.Size);
+            }
+
+            return true;
+        }
+
         private static ImageSliceUse? FindNativeUse(SliceRequests requests, in NativeClearKey key)
         {
             foreach (ref readonly var use in requests.ItemImages)
@@ -1970,7 +2066,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 _bufferCache.ApplyRecordedBufferUses(requests.Buffers, requests.BufferSerial, requests.CleanBufferEpoch,
-                    _guestPublications, requests.Graphics, requests.BufferReadPlan);
+                    _guestPublications, requests.Graphics, requests.BufferReadPlan, requests.LeftBuffers);
             }
             finally
             {
@@ -2004,7 +2100,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             // The trailing command buffer executes in the tick that submits the completed prologue.
             if (prologueTick != _scheduler.CurrentTick)
-                foreach (var use in requests.Buffers)
+                foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.Buffers)[..^requests.LeftBuffers])
                     if (use.Written) _bufferCache.NoteShaderWriteAfterSubmit(use.Buffer, use.Address, use.Size, use.ReportsPages);
 
             foreach (var store in requests.Stores)
@@ -2242,12 +2338,14 @@ internal static unsafe partial class VulkanVideoPresenter
             _workerRecorder!.RecordHullRun();
         }
 
-        private readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
-            int ColorClears, int DccRedescriptions, int Images, int Buffers, int SyncRanges, int NewWriters, bool DeviceAddresses)
+        internal readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
+            int ColorClears, int DccRedescriptions, int Images, int Buffers, int SyncRanges, int NewWriters, int Publications,
+            int AccessesWithoutImages, int Stores, int WordCopies, int Heaps, bool DeviceAddresses)
         {
             public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
                 requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count, requests.NativeColorClears.Count,
                 requests.DccRedescriptions.Count, requests.Images.Count, requests.Buffers.Count, requests.SyncRanges.Count, requests.NewWriters.Count,
+                requests.Publications.Count, requests.AccessesWithoutImages.Count, requests.Stores.Count, requests.GpuWordCopies?.Count ?? 0, requests.Heaps.Count,
                 requests.UsesDeviceAddresses)
             {
             }
@@ -2269,8 +2367,11 @@ internal static unsafe partial class VulkanVideoPresenter
             requests.NativeClearReaches.RemoveRange(_mark.ColorClears, requests.NativeClearReaches.Count - _mark.ColorClears);
             requests.DccRedescriptions.RemoveRange(_mark.DccRedescriptions, requests.DccRedescriptions.Count - _mark.DccRedescriptions);
             requests.NewWriters.RemoveRange(_mark.NewWriters, requests.NewWriters.Count - _mark.NewWriters);
+            requests.Publications.RemoveRange(_mark.Publications, requests.Publications.Count - _mark.Publications);
+            requests.AccessesWithoutImages.RemoveRange(_mark.AccessesWithoutImages, requests.AccessesWithoutImages.Count - _mark.AccessesWithoutImages);
             DropPendingColorMetadata(requests, _mark.MetadataUses, _mark.MetadataWriter);
             requests.LeftImages = requests.Images.Count - _mark.Images;
+            requests.LeftBuffers = requests.Buffers.Count - _mark.Buffers;
         }
 
         private readonly ResolvedDraw _batchDraw = new();
@@ -2510,6 +2611,7 @@ internal static unsafe partial class VulkanVideoPresenter
             segment.Requests.BufferSerial = _buffers.Serial;
             segment.Requests.CleanBufferEpoch = _bufferCache.CpuDirtyEpoch;
             segment.Requests.LookupGeneration = _imageCache.LookupGeneration;
+            segment.Requests.PublishingPlaces = _imageCache.PublishingPlaces;
             segment.Requests.MetadataGeneration = _imageCache.MetadataGeneration;
             _segment = segment;
             _workerPools ??= new WorkerCommandPools(_scheduler, this);
@@ -2547,7 +2649,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var requests = segment.Requests;
             requests.OutsideHeap.AddRange(_hazards!.OutsideHeap);
             if (segment.Count != 0 && requests.Buffers.Count >= 2)
-                (requests.BufferReadPlan ??= new()).Build(requests.Buffers);
+                (requests.BufferReadPlan ??= new()).Build(requests.Buffers, requests.LeftBuffers);
             slice.Segments.Enqueue(segment);
             slice.Progress.Set();
         }
@@ -2810,6 +2912,31 @@ internal static unsafe partial class VulkanVideoPresenter
                 Requests.AddNativeClear(PendingNativeClears.KeyOf(identifier, request), reach);
         }
 
+        private List<CachedImage>? _imagesToPublish;
+
+        // The join publishes the images under an access in front of the segment. One that the segment itself has written, or uses, goes in front of the next one.
+        // The rows that a formatted write of a program changes return to their image behind the program, so the render thread runs it.
+        private void PublishAtJoin(in ImagePublication publication, bool computeStage)
+        {
+            var requests = Requests;
+            if (requests.WritesImageUnder(publication.Span, publication.Written, publication.Formatted)) throw LeavePublication(NextSegment("image publication"));
+            var found = _imagesToPublish ??= [];
+            _imageCache.FindImagesToPublish(publication.Address, publication.Size, publication.WholeImages, found,
+                publication.WholeImages ? "FormattedWrite" : publication.Written ? "RawWrite" : "RawRead");
+            if (publication.WholeImages && computeStage && found.Exists(static image => !image.Parked))
+                throw LeavePublication(Serial("image publication", resumable: true));
+            foreach (var image in found)
+                if (requests.UsesBytesInFront(image, publication.InFront)) throw LeavePublication(NextSegment("image publication"));
+            requests.Publications.Add(publication);
+        }
+
+        private static SerialRequiredException LeavePublication(SerialRequiredException refusal)
+        {
+            if (SharpEmu.HLE.BranchPathCounters.Enabled && !refusal.BeginsSegment)
+                SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
+            return refusal;
+        }
+
         // Whether the join can clear a surface in front of the segment: nothing in front of the item sees the surface, its keys or an image that the clear
         // hands to the buffer (ClearUnderImages), and the clear registers no buffer.
         private bool ClearsAhead(ResourceSlotIdentifier identifier, in ImageRequest request, out GuestSpan reach)
@@ -2820,7 +2947,7 @@ internal static unsafe partial class VulkanVideoPresenter
             var alone = reach == keys;
             if (!_mark.DeviceAddresses && !(_hazards!.AfterHeapRead && (!alone || Image(identifier).HeapChanged is not null)) &&
                 !Requests.Sees(request.Description.Data, keys) &&
-                (alone || !Requests.SeesInFront(reach, _mark.Buffers, _mark.SyncRanges, _mark.Images))) return true;
+                (alone || !Requests.SeesInFront(reach, _mark))) return true;
             return _segment is { Count: 0, Draws: 0 } ? false : throw new SerialRequiredException("native color clear", resumable: true, beginsSegment: true);
         }
 
@@ -3226,10 +3353,10 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         // The join fills an image from the buffers as they are in front of the segment and calls it current, so one over bytes that the
-        // segment wrote waits for the join of that write.
+        // segment wrote waits for the join of that write. A parked image waits for the join of every access to its bytes (UsesBytesInFront).
         private void NoteImageUse(ResourceSlotIdentifier identifier, CachedImage image, in ImageRequest request, DepthTargetUse? depth = null)
         {
-            if (Requests.WritesBytesOf(image.Description))
+            if (Requests.WritesBytesOf(image.Description) || (image is { Parked: true, IsGpuModified: true } && Requests.AccessesImageBytes(image)))
                 throw NextSegment("image over a buffer write");
             Requests.AddImageUse(identifier, image, request, depth);
         }
