@@ -2663,7 +2663,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal void PrepareFiniteWindowedBda(List<GuestSpan> wide, ulong key, ulong mapping, List<GuestSpan> finite) =>
         PrepareBda(wide, WindowBdaState(key, mapping), finite);
 
-    private GuestPageTracker.WindowProtection? _windowProtection;
+    // A sweep waits for the helpers that have begun a part, also while the guest's threads have their processors. So few processors get few.
+    // Outside of Windows one lock orders all changes of a page's protection, so helpers would only wait for each other.
+    private static readonly int SweepHelpers = OperatingSystem.IsWindows() ? Math.Clamp(Environment.ProcessorCount / 4 - 1, 1, 3) : 0;
+    private GuestPageTracker.SharedSweep? _sharedSweep;
     private Thread? _protectionThread;
 
     private void ProtectQuietPages()
@@ -2824,10 +2827,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 // Only a registered buffer has anything to upload, so only the pages buffers cover are looked at.
                 _uploadClearedRun ??= UploadClearedRun;
                 _flushClearedRuns ??= FlushClearedRuns;
-                if (!onHelper)
-                    _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
-                else
-                    (_windowProtection ??= new(_tracker)).Sweep(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
+                (_sharedSweep ??= new(_tracker, SweepHelpers, _sweepCopy.Run)).Sweep(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns, onHelper);
             }
             else
             {
@@ -3678,7 +3678,6 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _download.Dispose();
         _stream.Dispose();
         _staging.Dispose();
-        _windowProtection?.Dispose();
         if (_sparseTable is null) _bdaPageTable.Dispose();
         else _sparseTable.Dispose();
         _bdaFallback?.Dispose();
