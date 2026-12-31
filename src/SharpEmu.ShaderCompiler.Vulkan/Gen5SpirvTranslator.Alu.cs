@@ -2950,7 +2950,10 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A native f16 result as the low half of a word for EmitHalfResult. The clamp is EmitClampToUnitInterval's.
+        // A native f16 result in its half of the destination, EmitHalfResult built from halves: the half that stays is copied, not
+        // masked and shifted. A half converted from f32 (V_FMA_MIXLO_F16) keeps the integer merge: seen as a half, NVIDIA's
+        // compiler takes the f32 value in its place where it is read again, without the rounding. The clamp is
+        // EmitClampToUnitInterval's.
         private uint EmitNativeHalfResult(Gen5ShaderInstruction instruction, uint destination, uint value)
         {
             if (instruction.Control is Gen5Vop3Control { Clamp: true })
@@ -2958,8 +2961,25 @@ public static partial class Gen5SpirvTranslator
                 value = ClampHalvesToUnitInterval(value, _halfType, _boolType, HalfConstant(0), HalfConstant(0x3C00));
             }
 
-            return EmitHalfResult(instruction, destination,
-                Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0))));
+            if (instruction.Control is Gen5SdwaControl)
+            {
+                // ApplySdwaDestination places it.
+                _sdwaHalf = (Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0))), value);
+                return _sdwaHalf.Word;
+            }
+
+            return ReplaceHalf(LoadV(destination), value,
+                instruction.Control is Gen5Vop3Control { OperandSelect: var select } && (select & 8) != 0);
+        }
+
+        // The last native f16 result of an SDWA instruction, and the half it was made from.
+        private (uint Word, uint Half) _sdwaHalf;
+
+        private uint ReplaceHalf(uint word, uint half, bool high)
+        {
+            var kept = _module.AddInstruction(SpirvOp.CompositeExtract, _halfType, Bitcast(_half2Type, word), high ? 0u : 1u);
+            return Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type,
+                high ? kept : half, high ? half : kept));
         }
 
         // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 Fma of the pairs
@@ -5151,6 +5171,11 @@ public static partial class Gen5SpirvTranslator
             if (width == 32)
             {
                 return value;
+            }
+
+            if (width == 16 && value == _sdwaHalf.Word && control.DestinationUnused is 0 or 2)
+            {
+                return ReplaceHalf(control.DestinationUnused == 0 ? UInt(0) : previous, _sdwaHalf.Half, high: shift != 0);
             }
 
             var lowMask = width == 8 ? 0xFFu : 0xFFFFu;

@@ -618,6 +618,40 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         }
     }
 
+    // A 16-bit result leaves the other half of its register as it was, bit for bit, whatever it holds: 2^19 patterns with all
+    // 2^16 halves (NaN payloads and denormals among them) on each side, for VOP2, VOP3 op_sel and SDWA destinations.
+    [Fact]
+    public void HalfResultsKeepTheOtherHalf()
+    {
+        if (!Ready()) return;
+        const uint groups = 512, count = groups * Lanes, words = 4;
+        var value = Gen5Operand.Vector(6);
+        var one = Gen5Operand.Vector(7);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+        [
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop1(0, "VMovB32", 7, Gen5Operand.Source(242)),
+            .. Enumerable.Range(10, 4).Select(register => Vop1(0, "VMovB32", (uint)register, value)),
+            Vop2(0, "VAddF16", 10, one, value),
+            Vop3With("VMulF16", 11, Modifiers(select: 8), one, value),
+            Vop2(0, "VAddF16", 12, one, value) with { Control = Sdwa(5, 6, 5) },
+            Vop2(0, "VMaxF16", 13, one, value) with { Control = Sdwa(4, 6, 5) },
+        ]), new byte[count * words * 4], preserveNan: true);
+        pair.Dispatch(0, groups);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"row {word / words} result {word % words}");
+        for (var row = 0u; row < count; row++)
+        {
+            var bits = row * 0x9E37_79B1u;
+            for (var result = 0; result < words; result++)
+            {
+                var word = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan((int)(row * words + result) * 4));
+                var kept = result is 0 or 3 ? 0xFFFF_0000u : 0xFFFFu;
+                Assert.True(((word ^ bits) & kept) == 0, $"0x{bits:X8} result {result}: 0x{word:X8}");
+            }
+        }
+    }
+
     private static Gen5Vop3Control Modifiers(
         uint absolute = 0, uint negate = 0, uint outputModifier = 0, bool clamp = false, uint select = 0) =>
         new(absolute, negate, outputModifier, clamp, select, null);

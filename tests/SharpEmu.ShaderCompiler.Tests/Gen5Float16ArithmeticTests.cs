@@ -184,6 +184,8 @@ public sealed class Gen5Float16ArithmeticTests
         var opcodes = ReadOpcodes(shader.Spirv);
         Assert.Equal(preserveNan ? 0 : 3, opcodes.Count(opcode => opcode == (ushort)SpirvOp.FConvert));
         Assert.Equal(1, opcodes.Count(opcode => opcode == (ushort)SpirvOp.FAdd));
+        // The half that stays is copied, not masked.
+        Assert.Equal(preserveNan ? 0 : 1, opcodes.Count(opcode => opcode == (ushort)SpirvOp.BitwiseOr));
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
     }
 
