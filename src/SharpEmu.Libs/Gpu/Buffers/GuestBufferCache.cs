@@ -5075,9 +5075,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         CompleteGuestPublications?.Invoke(guestAddress, size, PublicationAccess.Write);
         using var managedWriteClaim = ReserveGpuWrite(guestAddress, size);
-        if (RequireImageCache().MayHaveImageBytes(guestAddress, size) && RequireImageCache().QueryRegion(guestAddress, size).ImageBytes)
+        if (RequireImageCache().MayHaveImageBytes(guestAddress, size))
         {
-            return false;
+            // What an image owns goes to guest memory in front of the store. One that owns nothing here reads the bytes again.
+            var region = RequireImageCache().QueryRegion(guestAddress, size);
+            if (region.GpuImageBytes) return false;
+            if (region.ImageBytes) RequireImageCache().InvalidateMemory(guestAddress, size);
         }
 
         var (destination, _) = ObtainBuffer(guestAddress, size, isWritten: true, alsoInGuestMemory: true);
