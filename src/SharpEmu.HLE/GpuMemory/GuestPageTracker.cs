@@ -169,6 +169,30 @@ public sealed partial class GuestPageTracker
     }
 
     internal volatile bool PrearmTracking;
+
+    public UnreadPageRule? UnreadPages { get; set; }
+
+    internal bool LeavePages(ulong vaddr, ulong size) => !VisitRegions(vaddr, size, create: false, (region, offset, bytes) =>
+    {
+        using var held = region.Lock.Hold();
+        return !region.LeavePages(offset, bytes);
+    });
+
+    internal void TakePagesBack(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, (region, offset, bytes) =>
+    {
+        using var held = region.Lock.Hold();
+        region.TakePagesBack(offset, bytes);
+        return false;
+    });
+
+    public void NoteLeftPagesUsed(ulong vaddr, ulong size) => VisitRegions(vaddr, size, create: false, (region, offset, bytes) =>
+    {
+        if (!region.LeavesAny(offset, bytes)) return false;
+        using var held = region.Lock.Hold();
+        region.NoteLeftPagesUsed((int)(offset / PageBytes), (int)((offset + bytes + PageBytes - 1) / PageBytes));
+        return false;
+    });
+
     // Called with each clean page that a store of the CPU, not landed yet, is about to turn dirty. The region is locked, the page still closed.
     internal Action<ulong>? BeforeCpuStore { get; set; }
 
@@ -1096,6 +1120,7 @@ public sealed partial class GuestPageTracker
                 }
 
                 var candidates = covered.Pages & SpanPages(plan.Spans, ref nextSpan, block);
+                if (region is not null) candidates &= ~region.LeftAlone;
                 if (region is not null && region.CpuDirtyPages(in candidates).None)
                 {
                     continue;
@@ -1111,6 +1136,7 @@ public sealed partial class GuestPageTracker
                 if (taken.Any)
                 {
                     SweepBlocksTaken.Increment();
+                    UnreadPages?.NoteSwept(block, in taken);
                 }
 
                 try

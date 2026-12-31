@@ -161,6 +161,8 @@ public static partial class Gen5SpirvTranslator
             .TryCompile(out shader, out error, ref profile);
     }
 
+    public const ulong WatchedPageBit = 1;
+
     private sealed partial class CompilationContext
     {
         private readonly ShaderCompileRequest _request;
@@ -1208,8 +1210,7 @@ public static partial class Gen5SpirvTranslator
 
         // Resolves a guest address through the page table. A missing page records a
         // fault and resolves to an invalid pointer; an address past the table reads as unmapped. In a program that is not
-        // compact, whenMapped emits what uses the pointer of a mapped page, and the fault's report goes on the other side of
-        // that branch.
+        // compact, whenMapped emits what uses the pointer of a mapped page. A watched page works and is reported all the same.
         private uint _deviceAddressInstructionPc;
 
         private (uint Pointer, uint Valid) ResolveDeviceAddress(uint address64, Action<uint>? whenMapped = null)
@@ -1224,19 +1225,18 @@ public static partial class Gen5SpirvTranslator
             var inTable = ULessThan64(pageIndex64, DevicePageCount());
             var pageIndex = Narrow(pageIndex64);
             // An address past the table reads entry 0 and drops it, which takes no branch.
-            var entry = _module.AddInstruction(SpirvOp.Select, _ulongType, inTable,
+            var marked = _module.AddInstruction(SpirvOp.Select, _ulongType, inTable,
                 Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0),
                     _module.AddInstruction(SpirvOp.Select, _uintType, inTable, pageIndex, UInt(0)))), ULong(0));
-            var mapped = _module.AddInstruction(SpirvOp.INotEqual, _boolType, entry, ULong(0));
-            var pointer = IAdd64(entry, And64(masked, ULong(DeviceAddressPageSize - 1)));
+            var mapped = _module.AddInstruction(SpirvOp.INotEqual, _boolType, marked, ULong(0));
+            var pointer = IAdd64(And64(marked, ULong(~WatchedPageBit)), And64(masked, ULong(DeviceAddressPageSize - 1)));
             if (whenMapped is not null)
             {
-                EmitConditional(mapped, () => whenMapped(pointer), () => EmitConditional(inTable, ReportMissing));
+                EmitConditional(mapped, () => whenMapped(pointer));
             }
-            else
-            {
-                EmitConditional(LogicalAnd(inTable, LogicalNot(mapped)), ReportMissing);
-            }
+
+            var reported = _request.TraceDeviceAddressFaults ? LogicalNot(mapped) : LogicalOr(LogicalNot(mapped), IsWatchedPage(marked));
+            EmitConditional(LogicalAnd(inTable, reported), ReportMissing);
 
             return (pointer, mapped);
 
@@ -1269,6 +1269,9 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        private uint IsWatchedPage(uint entry) =>
+            _module.AddInstruction(SpirvOp.INotEqual, _boolType, And64(entry, ULong(WatchedPageBit)), ULong(0));
+
         // Page zero never maps. Only loads substitute a fallback for a missing page.
         private (uint Pointer, uint Valid) ResolveCompactDeviceAddress(uint address64, uint reportFault = 0)
         {
@@ -1279,13 +1282,14 @@ public static partial class Gen5SpirvTranslator
                 : DevicePageCount();
             var inTable = ULessThan64(pageIndex64, tableLength);
             var pageIndex = _module.AddInstruction(SpirvOp.Select, _uintType, inTable, Narrow(pageIndex64), UInt(0));
-            var entry = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0), pageIndex));
+            var marked = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0), pageIndex));
+            var entry = And64(marked, ULong(~WatchedPageBit));
             var validPage = _module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0));
             var absent = _module.AddInstruction(SpirvOp.IEqual, _boolType, entry, ULong(0));
             var mapped = LogicalAnd(validPage, LogicalNot(absent));
             var missing = _request.TraceDeviceAddressFaults
                 ? LogicalAnd(inTable, LogicalNot(mapped))
-                : LogicalAnd(validPage, absent);
+                : LogicalAnd(validPage, LogicalOr(absent, IsWatchedPage(marked)));
             if (reportFault != 0)
             {
                 missing = LogicalAnd(missing, reportFault);
