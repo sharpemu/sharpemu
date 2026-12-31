@@ -123,6 +123,7 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         var address = harness.MapBacked(0x40000, ReadWrite);
         ResourceSlotIdentifier Make(ulong offset, byte value)
         {
@@ -160,6 +161,7 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         var address = harness.MapBacked(0x30000, ReadWrite);
         var first = ChunkTexture(address);
         var second = ChunkTexture(address + 0x10000);
@@ -195,12 +197,21 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    [Theory]
+    [InlineData(8UL << 30, false)]
+    [InlineData((8UL << 30) - (16UL << 20), false)]
+    [InlineData(10UL << 30, true)]
+    [InlineData(12UL << 30, true)]
+    public void SmallCardsKeepAnAllocationPerTexture(ulong deviceMemory, bool shares) =>
+        Assert.Equal(shares, GuestImageCache.SharesTextureMemoryAt(deviceMemory));
+
     // A budget scan sees only a part of the images. The images of one allocation can fall into different scans.
     [Fact]
     public void ImageChunksAreReclaimedAcrossScansButNotWithAnImageInUseAgain()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         var address = harness.MapBacked(0x20000, ReadWrite);
         var first = ChunkTexture(address);
         var second = ChunkTexture(address + 0x10000);
@@ -230,6 +241,7 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         var request = ChunkTexture(harness.MapBacked(0x10000, ReadWrite));
         var image = harness.Image(harness.Acquire(ref request));
         harness.Finish();
@@ -256,6 +268,7 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         var address = harness.MapBacked(0x100000, ReadWrite);
         var request = ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bc1UNorm, 256, 256,
             tile: GuestTileMode.Standard64KB, lastLevel: 8, maxMip: 8), StreamedShape).Request;
@@ -287,6 +300,7 @@ public sealed partial class GuestImageCacheTests
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
+        harness.Images.SharesTextureMemory = true;
         const int count = 200;
         var address = harness.MapBacked(count * 131072, ReadWrite);
         var bytes = new byte[131072];

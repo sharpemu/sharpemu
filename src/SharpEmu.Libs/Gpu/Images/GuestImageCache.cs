@@ -40,6 +40,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
     private readonly ImageMemoryChunks _chunks;
+    // The holes that live textures leave in the shared allocations cost up to 200 MiB. A card of 8 GB has no room for them.
+    internal bool SharesTextureMemory;
     private readonly ImagePageOwnerTable _pageOwners = new();
     private readonly Dictionary<(Format Format, GuestImageType Type, uint Layers, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
@@ -72,6 +74,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
         _chunks = new ImageMemoryChunks(device);
+        for (uint heap = 0; heap < device.MemoryHeapCount; heap++)
+        {
+            SharesTextureMemory |= device.IsDeviceLocalHeap(heap) && SharesTextureMemoryAt(device.GetMemoryHeapSize(heap));
+        }
+
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
     }
 
@@ -668,7 +675,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     }
                 }
             }
-            var place = candidates.Count == 0 && CanUploadWholeTexture(request) &&
+            var place = SharesTextureMemory && candidates.Count == 0 && CanUploadWholeTexture(request) &&
                 _backing.IsBackedRange(request.Description.Data.Address, request.Description.Data.Size);
             result = InsertImage(request.Description, place ? _chunks : null);
             var inserted = _slots[result];
@@ -1527,6 +1534,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             request.Role == ImageRole.StorageImage);
 
     // The smallest texture in the placement benchmark was a 128 x 128 BC1 image.
+    internal static bool SharesTextureMemoryAt(ulong deviceMemory) => deviceMemory >= 10UL << 30;
+
     internal static bool CanUploadWholeTexture(in ImageRequest request)
     {
         ref readonly var info = ref request.Description;
