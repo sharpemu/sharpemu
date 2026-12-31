@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.VideoOut;
@@ -94,6 +95,7 @@ public sealed partial class GuestImageCache
         GoneAtJoin,
         UnregisteredAtJoin,
         MovedOut,
+        ResidentLevels,
     }
 
     private static readonly string[] SliceLookupFailureNames =
@@ -101,7 +103,7 @@ public sealed partial class GuestImageCache
         "display", "target_dcc_sync", "no_candidate", "format", "resources", "view_type", "unregistered", "texture_metadata", "texture_dcc_sync", "dcc_clear",
         "null_image", "depth_recreate", "grow", "park", "unresolved", "changed_at_join", "metadata_changed_at_join",
         "depth_unregistered", "depth_owner", "depth_rebind", "depth_metadata_address", "depth_metadata_size", "depth_metadata_kind", "depth_metadata_compression", "depth_metadata_unregistered", "depth_stencil", "depth_stencil_association",
-        "target_alias", "gone_at_join", "unregistered_at_join", "moved_out",
+        "target_alias", "gone_at_join", "unregistered_at_join", "moved_out", "resident_levels",
     ];
     private static readonly string[] SliceLookupRoleNames = ["texture", "storage", "color", "depth", "display"];
     private static readonly long[] SliceLookupFailures = new long[SliceLookupFailureNames.Length];
@@ -216,7 +218,13 @@ public sealed partial class GuestImageCache
             var viewLayer = -1;
             if (!result.IsValid && !TryResolveOverlapsForSlice(request.Description, request.Role, candidates, exactFormat, out result, out viewMip, out viewLayer, out var failure))
             {
-                return SliceLookupFailed(failure, request.Role);
+                if (failure is not (SliceLookupFailure.Park or SliceLookupFailure.Unresolved or SliceLookupFailure.NoCandidate) ||
+                    FindParkedImage(in request, exactFormat) is not { IsValid: true } parked || !ServesAlone(in request, parked))
+                {
+                    return SliceLookupFailed(failure, request.Role);
+                }
+
+                (result, viewMip, viewLayer) = (parked, -1, -1);
             }
 
             var resolved = _slots[result];
@@ -262,7 +270,7 @@ public sealed partial class GuestImageCache
         }
 
         var image = _slots[result];
-        if (!image.Registered || image.Parked)
+        if (!image.Registered)
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
@@ -370,9 +378,9 @@ public sealed partial class GuestImageCache
         ref readonly var cachedInfo = ref cached.Description;
         if (requested.FirstLevel != 0 || cachedInfo.FirstLevel != 0)
         {
-            if (ReplacesResidentLevels(requested, cached))
+            if (role != ImageRole.Texture && ReplacesResidentLevels(requested, cached))
             {
-                failure = SliceLookupFailure.Park;
+                failure = SliceLookupFailure.ResidentLevels;
                 return false;
             }
 
@@ -405,6 +413,22 @@ public sealed partial class GuestImageCache
                 return true;
             }
 
+            if (requested.IsBlock != cachedInfo.IsBlock &&
+                (!requested.SameTiling(cachedInfo) ||
+                 !SameMipLayout(requested, cachedInfo, (int)Math.Min(requested.Resources.Levels, cachedInfo.Resources.Levels))))
+            {
+                if (requested.FindMatchingMipLevel(cachedInfo) is var viewMip and >= 0)
+                {
+                    mip = viewMip;
+                    layer = requested.FindMatchingArraySlice(cachedInfo, viewMip);
+                    resolved = candidate;
+                    return true;
+                }
+
+                failure = SliceLookupFailure.Park;
+                return !safeToDelete;
+            }
+
             if ((requested.IsBlock && !cachedInfo.IsBlock) || (requested.Data.Size == cachedInfo.Data.Size && (requested.IsVolume || cachedInfo.IsVolume)))
             {
                 failure = SliceLookupFailure.Grow;
@@ -429,6 +453,18 @@ public sealed partial class GuestImageCache
             {
                 failure = SliceLookupFailure.Grow;
                 return false;
+            }
+
+            if (IsResizeSibling(requested, cachedInfo))
+            {
+                resolved = ResourceSlotIdentifier.Invalid;
+                return true;
+            }
+
+            if (requested.Type == cachedInfo.Type && LieApart(requested.Resources, cachedInfo.Resources))
+            {
+                failure = SliceLookupFailure.Park;
+                return !safeToDelete;
             }
 
             if (requested.PixelFormat != cachedInfo.PixelFormat || requested.Data.Size <= cachedInfo.Data.Size)
@@ -468,6 +504,38 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    private bool ServesAlone(in ImageRequest request, ResourceSlotIdentifier imageIdentifier)
+    {
+        if (request.Description.FirstLevel != 0 || _slots[imageIdentifier].DimensionTwin is not null) return false;
+        foreach (var other in CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size, includeParked: true))
+        {
+            if (other == imageIdentifier) continue;
+            var stays = TryResolveOverlapForSlice(request.Description, request.Role, other, ResourceSlotIdentifier.Invalid, exactFormat: false,
+                out var resolved, out _, out _, out var failure);
+            if (stays ? resolved.IsValid : failure != SliceLookupFailure.Park) return false;
+        }
+
+        return true;
+    }
+
+    private bool CanTakeTurn(in ImageRequest request, ResourceSlotIdentifier imageIdentifier, CachedImage image) =>
+        CanPark(image) && image is { MovedOutIdle: false, KeptAlias: not { Registered: true } } && ServesParked(image, in request, exactFormat: false) &&
+        ServesAlone(in request, imageIdentifier);
+
+    private void TakeTurn(in ImageRequest request, ResourceSlotIdentifier imageIdentifier)
+    {
+        using var held = _lock.Hold();
+        Unpark(imageIdentifier);
+        foreach (var other in FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false))
+        {
+            if (other != imageIdentifier && !TryResolveOverlapForSlice(request.Description, request.Role, other, ResourceSlotIdentifier.Invalid,
+                    exactFormat: false, out _, out _, out _, out var failure) && failure == SliceLookupFailure.Park)
+            {
+                ParkOrReleaseImage(other);
+            }
+        }
+    }
+
     private bool TryReuseLookupForSlice(ref ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result)
     {
         result = ResourceSlotIdentifier.Invalid;
@@ -478,7 +546,7 @@ public sealed partial class GuestImageCache
 
         ref var memo = ref lookups[LookupSlot(request, exactFormat)];
         if (memo.ExactFormat != exactFormat || !SameRequest(memo.Request, request) || !LookupUnchangedSince(memo.Generation, memo.Begin, memo.End) ||
-            _slots.TryGet(memo.Result) is not { Registered: true, Parked: false })
+            _slots.TryGet(memo.Result) is not { Registered: true } image || (image.Parked && !CanTakeTurn(in request, memo.Result, image)))
         {
             return false;
         }
@@ -509,7 +577,8 @@ public sealed partial class GuestImageCache
             {
                 var imageIdentifier = owners[ownerIndex];
                 var image = _slots.TryGet(imageIdentifier);
-                if (image == null || (image.Parked && !includeParked) || result.Contains(imageIdentifier) || !image.Overlaps(address, size))
+                if (image == null || (image.Parked && !includeParked) || page != Math.Max(first, image.Description.Data.Address >> ImagePageOwnerTable.PageBits) ||
+                    !image.Overlaps(address, size))
                 {
                     continue;
                 }
@@ -890,7 +959,7 @@ public sealed partial class GuestImageCache
     internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
 
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "")
+    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "", bool includeParked = false)
     {
         if (OverlapsRegisteredHtile(address, size))
         {
@@ -921,7 +990,7 @@ public sealed partial class GuestImageCache
             {
                 var imageIdentifier = owners[ownerIndex];
                 var image = _slots.TryGet(imageIdentifier);
-                if (image == null || image.Parked)
+                if (image == null || (image.Parked && !includeParked))
                 {
                     continue;
                 }
@@ -1036,6 +1105,7 @@ public sealed partial class GuestImageCache
             return true;
 
         InertDccKeys lastInert = default;
+        _returning?.Clear();
         foreach (ref readonly var use in CollectionsMarshal.AsSpan(uses))
         {
             var image = _slots.TryGet(use.Image);
@@ -1049,10 +1119,13 @@ public sealed partial class GuestImageCache
                 continue;
             }
 
-            if (!image.Registered || image.Parked || image.Binding.NeedsRebind || image.DepthOwner.IsValid)
+            if (!image.Registered || image.Binding.NeedsRebind || image.DepthOwner.IsValid ||
+                ((image.Parked || LosesTurn(image)) && !CanTakeTurn(in use.Request, use.Image, image)))
             {
                 return SliceLookupFailed(SliceLookupFailure.UnregisteredAtJoin, use.Request.Role);
             }
+
+            if (image.Parked) (_returning ??= []).Add(image.Description.Data);
 
             var range = UnionRange(use.Request.Description.Data, image.Description.Data);
             if (!LookupUnchangedSince(lookupGeneration, range.Address, range.End))
@@ -1083,6 +1156,16 @@ public sealed partial class GuestImageCache
         }
 
         return true;
+    }
+
+    private List<GuestSpan>? _returning;
+
+    private bool LosesTurn(CachedImage image)
+    {
+        if (_returning is not { Count: > 0 } || UsedThisFrameForOverlap(image)) return false;
+        foreach (var range in _returning)
+            if (range.Address >= image.Description.Data.Address && image.Overlaps(range.Address, range.Size)) return true;
+        return false;
     }
 
     private static readonly bool UnreadCmaskKeepsJoins = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_UNREAD_CMASK") != "0";
@@ -1119,7 +1202,7 @@ public sealed partial class GuestImageCache
         var count = 0;
         foreach (ref readonly var use in uses)
         {
-            if (use.Request.Role != ImageRole.Texture || _slots.TryGet(use.Image) is not { } image) break;
+            if (use.Request.Role != ImageRole.Texture || _slots.TryGet(use.Image) is not { Parked: false } image) break;
             ref readonly var info = ref image.Description;
             var watched = image.WatchedRange;
             if (!ImageDescription.IsEmptyRange(info.Data) &&
@@ -1139,6 +1222,7 @@ public sealed partial class GuestImageCache
     public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
+        if (_slots.TryGet(imageIdentifier) is { Parked: true }) TakeTurn(in request, imageIdentifier);
         PublishHtilesPartlyUnder(in request);
         _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
         if (request.Role == ImageRole.Texture)

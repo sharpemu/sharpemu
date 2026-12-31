@@ -36,7 +36,7 @@ public sealed unsafe partial class GuestBufferCache
     // Binds [guestAddress, guestAddress + size) as one range of its span's arena. Every mapped run is brought into the
     // arena and synchronized as for a read binding. Null when the span or a run cannot be placed in an arena; the caller
     // then binds the mapped prefix.
-    public (GpuBuffer Buffer, ulong Offset, ulong Available)? ObtainSparseBinding(ulong guestAddress, ulong size)
+    public (GpuBuffer Buffer, ulong Offset, ulong Available)? ObtainSparseBinding(ulong guestAddress, ulong size, bool isTexelBuffer = false)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -70,7 +70,7 @@ public sealed unsafe partial class GuestBufferCache
 
             var buffer = _registry.GetBuffer(identifier);
             TouchBuffer(identifier);
-            _ = SynchronizeBuffer(buffer, run.Address, run.Size, isWritten: false, isTexelBuffer: false, preserveCpuWriteHotPages: false);
+            _ = SynchronizeBuffer(buffer, run.Address, run.Size, isWritten: false, isTexelBuffer, preserveCpuWriteHotPages: false);
             OverlayGuestPublications?.Invoke(buffer, buffer.Offset(run.Address), run.Address, run.Size);
             owner = buffer;
         }

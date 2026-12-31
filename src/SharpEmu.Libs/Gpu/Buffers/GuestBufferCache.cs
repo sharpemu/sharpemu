@@ -1534,8 +1534,18 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.Fatal($"Could not write the required direct backing: addr=0x{guestAddress:X16} size=0x{data.Length:X16}");
         }
 
-        NoteWrittenBehindStores(guestAddress, (ulong)data.Length);
-        HostWrites.Note(guestAddress, (ulong)data.Length);
+        NoteHostWrite(guestAddress, (ulong)data.Length);
+        WriteRegisteredBuffers(guestAddress, data);
+    }
+
+    private void NoteHostWrite(ulong guestAddress, ulong size)
+    {
+        NoteWrittenBehindStores(guestAddress, size);
+        HostWrites.Note(guestAddress, size);
+    }
+
+    private void WriteRegisteredBuffers(ulong guestAddress, ReadOnlySpan<byte> data)
+    {
         // Registered buffers are ordered and disjoint: walk only the ones the write overlaps.
         var end = guestAddress + (ulong)data.Length;
         for (var index = _registry.FindFirstOverlappingIndex(guestAddress);
@@ -2048,6 +2058,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                 images.InvalidateMemory(dstVaddr, size);
             }
 
+            if (TryShareHostCopy(dstVaddr, srcVaddr, size))
+            {
+                PublishSharedCopy(dstVaddr, size);
+                return;
+            }
+
             var bytes = System.Buffers.ArrayPool<byte>.Shared.Rent((int)Math.Min(size, 64UL * 1024));
             try
             {
@@ -2147,6 +2163,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // Readbacks and predicted words under way land only over bytes that the GPU copy still owns.
     bool IGuestBufferStore.AwaitsGuestWrites(ulong address, ulong size) =>
         HasGpuDirtyPages(address, size) || HasGuestPublication?.Invoke(address, size) == true;
+
+    bool IGuestBufferStore.MayTakeShaderStores(ulong address, ulong size) =>
+        !_faults.HasPublishedWrites(_scheduler.CurrentTick) || MayHoldShaderStores(address, size);
 
     public bool HasGpuDirtyPages(ulong guestAddress, ulong size) => _tracker.HasGpuDirtyPages(guestAddress, size);
 

@@ -328,6 +328,90 @@ public sealed class KernelBackedMemoryTests
         }
     }
 
+    [NativePageProtectionFact]
+    public void MunmapReportsTouchingMappingsToTheGpuOnce()
+    {
+        const ulong Piece = 0x10000;
+        const int Pieces = 8;
+        using var test = new BackedKernelMemory();
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, Pieces * Piece);
+        using var memory = new GuestGpuMemory(test.Memory);
+        GuestGpuMemoryHook.Attach(memory);
+        try
+        {
+            test.Allocate(0, Pieces * Piece);
+            Assert.Equal(address, test.Map(0, Piece, address));
+            var before = memory.UnmapVersion;
+            Assert.Equal(0, test.Unmap(address, Piece));
+            var single = memory.UnmapVersion - before;
+
+            for (var index = 0; index < Pieces; index++)
+                Assert.Equal(address + (ulong)index * Piece, test.Map((ulong)(Pieces - 1 - index) * Piece, Piece, address + (ulong)index * Piece));
+            Assert.True(memory.Covers(address, Pieces * Piece));
+            before = memory.UnmapVersion;
+            Assert.Equal(0, test.Unmap(address, Pieces * Piece));
+
+            Assert.Equal(single, memory.UnmapVersion - before);
+            Assert.False(memory.OverlapsRegistered(address, Pieces * Piece));
+            Assert.False(test.Memory.IsBackedView(address));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+    }
+
+    private sealed class SettlingStores(bool awaitsWrites, bool mayTakeStores) : IGuestBufferStore, IGuestImageStore
+    {
+        bool IGuestBufferStore.MarkCpuWrite(ulong address, ulong size) => false;
+        bool IGuestImageStore.MarkCpuWrite(ulong address, ulong size) => false;
+        public bool DownloadToCpu(ulong address, ulong size) => false;
+        public void Unregister(ulong address, ulong size) { }
+        bool IGuestBufferStore.AwaitsGuestWrites(ulong address, ulong size) => false;
+        bool IGuestImageStore.AwaitsGuestWrites(ulong address, ulong size) => awaitsWrites;
+        bool IGuestBufferStore.MayTakeShaderStores(ulong address, ulong size) => mayTakeStores;
+    }
+
+    private sealed class DrainCountingScheduler : IGpuTickScheduler
+    {
+        public int Drains { get; private set; }
+        public bool Active => true;
+        public ulong CurrentTick => 1;
+        public bool InsideTickCallback => false;
+        public void Finish() { }
+        public void WaitForPriorityOperations(ulong tick) { }
+        public void FinishMemoryAccess() => Drains++;
+    }
+
+    [NativePageProtectionTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    public void MunmapWaitsForTheGpuOnlyWhereItHasStillToWrite(bool awaitsWrites, bool mayTakeStores)
+    {
+        using var test = new BackedKernelMemory();
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, 0x10000);
+        using var memory = new GuestGpuMemory(test.Memory);
+        GuestGpuMemoryHook.Attach(memory);
+        var stores = new SettlingStores(awaitsWrites, mayTakeStores);
+        var scheduler = new DrainCountingScheduler();
+        try
+        {
+            test.Allocate(0, 0x10000);
+            Assert.Equal(address, test.Map(0, 0x10000, address));
+            memory.AttachStores(stores, stores);
+            memory.AttachGpuQueue(new PendingReadRelay(static () => { }), scheduler);
+            Assert.Equal(0, test.Unmap(address, 0x10000));
+            Assert.Equal(awaitsWrites || mayTakeStores, scheduler.Drains != 0);
+            Assert.False(test.Memory.IsBackedView(address));
+        }
+        finally
+        {
+            memory.AttachGpuQueue(null, null);
+            GuestGpuMemoryHook.Attach(null);
+        }
+    }
+
     // A guest munmap of a piece of a larger direct mapping maps the rest of its view again. The pages on both sides of the
     // hole keep the protection the GPU memory gave them, so a CPU store to a page the GPU owns still faults.
     [NativePageProtectionFact]
@@ -606,9 +690,15 @@ public sealed class KernelBackedMemoryTests
         Assert.True(begin <= start);
         Assert.True(end >= start + size);
 
-        // A range mapped throughout, one that starts in a hole, and a span over the limit keep their mapped prefix.
+        // A range that starts in a hole finds the pieces after it.
+        Assert.True(KernelMemoryCompatExports.TryResolveSparseSpan(start + 0x10000, 0x30000, 1UL << 34, runs, out begin, out end));
+        Assert.Equal([new GuestSpan(start + 0x30000, 0x10000)], runs);
+        Assert.True(begin <= start + 0x10000);
+        Assert.True(end >= start + size);
+
+        // A range mapped throughout, one without a mapped page, and a span over the limit keep their mapped prefix.
         Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x10000, 1UL << 34, runs, out _, out _));
-        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start + 0x10000, 0x30000, 1UL << 34, runs, out _, out _));
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start + 0x10000, 0x20000, 1UL << 34, runs, out _, out _));
         Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x40000, 0x100000, runs, out _, out _));
     }
 
