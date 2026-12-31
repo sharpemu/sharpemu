@@ -295,8 +295,9 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
-        // The bytes of the images its items write.
+        // The bytes of the images its items write, and of those they sample.
         public readonly List<GuestSpan> ImageWrites = [];
+        public readonly List<GuestSpan> ImageSamples = [];
         public SliceImageValidationProof ImageProof;
         private const int BufferSlotBits = 8;
         private readonly byte[] _bufferSlots = new byte[1 << BufferSlotBits];
@@ -376,7 +377,12 @@ internal static unsafe partial class VulkanVideoPresenter
             _previousImageUses.Add(previous);
             ImageProof.Add(image, expected);
             Images.Add(new ImageSliceUse(image, expected, request, depth));
-            if (request.Role == ImageRole.Texture) return;
+            if (request.Role == ImageRole.Texture)
+            {
+                if (expected.Description.Data.Size != 0) ImageSamples.Add(expected.Description.Data);
+                return;
+            }
+
             NoteImageWrite(expected.Description.Data);
             if (depth is { WritesStencil: true }) NoteImageWrite(expected.Description.Stencil);
         }
@@ -398,6 +404,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     return true;
                 }
+            }
+
+            return false;
+        }
+
+        // Whether a buffer write gives an image its items sampled other bytes. The join would mark the image behind the write, and
+        // its use would then fill it from the buffer in front of the sample.
+        public bool SamplesImageUnder(GuestSpan write)
+        {
+            foreach (var image in ImageSamples)
+            {
+                if (RangesOverlap(write, image)) return true;
             }
 
             return false;
@@ -573,6 +591,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Stores.Clear();
             Images.Clear();
             ImageWrites.Clear();
+            ImageSamples.Clear();
             ImageProof = default;
             Array.Clear(_bufferSlots);
             _bufferSet?.Clear();
@@ -2598,6 +2617,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
+        private SerialRequiredException NextSegment(string reason) => new(reason, resumable: true, beginsSegment: _segment is not { Count: 0, Draws: 0 });
+
         private void ApplyNativeColorClear(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
         {
             if (!request.Description.Metadata.NativeColorClear) return;
@@ -2744,8 +2765,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private record struct SliceUseEntry(ulong Address, ulong Size, bool Written, bool Texel, bool InvalidateImages, BufferSnapshot Snapshot, GpuBuffer Buffer)
         {
-            // The last segment that holds the use, and the last that looked for images over it: the number it had written by then,
-            // or -1 where no image lies on the pages.
+            // The last segment that holds the use, and the last that looked for images over it: the number it had written by then, for
+            // a write also sampled, or -1 where no image lies on the pages.
             public long NotedIn;
             public long LookedIn;
             public int LookedImages;
@@ -2756,7 +2777,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool LookedForImages(in SliceUseEntry use) =>
-            use.LookedIn == SegmentSerial && (use.LookedImages < 0 || use.LookedImages == Requests.ImageWrites.Count);
+            use.LookedIn == SegmentSerial && (use.LookedImages < 0 || use.LookedImages == ImagesToLookAt(use.Written));
+
+        private int ImagesToLookAt(bool written) => Requests.ImageWrites.Count + (written ? Requests.ImageSamples.Count : 0);
 
         private bool HoldsUse(ulong address, ulong size, BufferResource resource)
         {

@@ -1278,7 +1278,8 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     // The join applies a segment's image uses behind its buffer uses, so an access that takes the bytes or the ownership of an image
-    // the segment wrote waits for the join. Super Meat Boy 3D writes a volume and then counts in the same memory.
+    // the segment wrote waits for the join, and so does a write to the bytes of an image it sampled: the join would fill the image
+    // from the buffer in front of the sample. Super Meat Boy 3D writes a volume and then counts in the same memory.
     [Theory]
     [InlineData(ImageRole.StorageImage, true, true, 0x0000UL, 0x0004UL, true)]
     [InlineData(ImageRole.StorageImage, false, true, 0x1000UL, 0x0004UL, true)]
@@ -1288,8 +1289,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     [InlineData(ImageRole.StorageImage, false, true, 0x0000UL, 0x8000UL, true)]
     [InlineData(ImageRole.StorageImage, false, false, 0x0000UL, 0x8000UL, false)]
     [InlineData(ImageRole.StorageImage, true, true, 0x8000UL, 0x0004UL, false)]
-    [InlineData(ImageRole.Texture, true, true, 0x0000UL, 0x0004UL, false)]
-    public void ABufferAccessWaitsForTheJoinOfAnImageItsSegmentWrote(ImageRole role, bool formatted, bool written, ulong offset, ulong size, bool waits)
+    [InlineData(ImageRole.Texture, true, true, 0x0000UL, 0x0004UL, true)]
+    [InlineData(ImageRole.Texture, false, true, 0x0000UL, 0x8000UL, true)]
+    [InlineData(ImageRole.Texture, true, true, 0x8000UL, 0x0004UL, false)]
+    [InlineData(ImageRole.Texture, true, false, 0x0000UL, 0x4000UL, false)]
+    public void ABufferAccessWaitsForTheJoinOfAnImageItsSegmentUsed(ImageRole role, bool formatted, bool written, ulong offset, ulong size, bool waits)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1317,7 +1321,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             add.Invoke(requests, [new ResourceSlotIdentifier(7, 1), (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage)), request, null]);
             Assert.Null(Access());
             add.Invoke(requests, [image, harness.Image(image), request, null]);
-            Assert.Equal(waits ? "image publication" : null, Access());
+            Assert.Equal(!waits ? null : role == ImageRole.Texture ? "sampled image overwrite" : "image publication", Access());
 
             // The next segment takes the emptied lists over.
             requests.GetType().GetMethod("Reset")!.Invoke(requests, null);

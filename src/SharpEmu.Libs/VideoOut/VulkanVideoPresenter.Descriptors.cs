@@ -1632,8 +1632,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     throw Serial("image publication", resumable: true);
                 }
 
+                if (written && Requests.SamplesImageUnder(new GuestSpan(address, size))) throw NextSegment("sampled image overwrite");
+
                 // The join does not look for images again, and work in front of the segment can still write one.
-                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, Requests.ImageWrites.Count);
+                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, ImagesToLookAt(written));
             }
             else if (wholeImages)
             {
