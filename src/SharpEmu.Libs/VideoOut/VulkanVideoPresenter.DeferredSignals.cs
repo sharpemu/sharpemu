@@ -420,10 +420,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (hasSignal || write.WaitForGpu || entry.Clock)
                 {
                     EnsureBatchedGuestCommands();
-                    // Include scheduled image readbacks in this completion before publishing its label. Without any, a slice that has
-                    // the time is submitted.
+                    // Include scheduled image readbacks in this completion before publishing its label, and the scan of the stores behind uncounted buffers.
+                    // Without any, a slice that has the time is submitted.
                     var readbacks = _imageCache?.FlushScheduledReadbacks() == true;
-                    dependency = entry.Stamped && !readbacks ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
+                    dependency = entry.Stamped && !readbacks && !_bufferCache.AwaitsBoundStores ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
                 }
                 if (entry is { Clock: true, Stamped: false }) _endOfPipeClock!.Record(_scheduler.Current, entry.Query);
                 var isFlip = write.FlipRequestId != 0;

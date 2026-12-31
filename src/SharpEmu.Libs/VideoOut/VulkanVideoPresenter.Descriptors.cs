@@ -1395,6 +1395,18 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void FindDeviceAddressBuffers(PreparedStageBindings prepared)
         {
+            // No native binding covers the pages behind a GPU-counted descriptor.
+            foreach (var buffer in prepared.Program.UncountedBuffers)
+            {
+                if (!SnapshotAddressWindows.TryGetStart(buffer, prepared.ShaderData, prepared.Stage.Resources.FlattenedResourceTable, out var start)) continue;
+                // As under a binding. Where the buffer ends is not known here, so the images that a binding would cover whole go to the buffer, too.
+                if (_bufferCache.DeviceAddressWindowEnd(start) is var end && end > start)
+                    PublishImagesUnderAccess(formatted: true, written: true, start, end - start, prepared.Program.Stage == ShaderStageKind.Compute);
+                if (!_worker) _bufferCache.HoldDeviceAddressWindow(start);
+                else if (!_bufferCache.HoldsDeviceAddressWindow(start, _buffers)) throw Serial("buffer lookup", resumable: true);
+                else (Requests.UncountedStarts ??= []).Add(start);
+            }
+
             DeviceAddressRange[] ranges = prepared.CallRecordRanges.Length == 0
                 ? prepared.Stage.Resources.DeviceAddressRanges
                 : [.. prepared.Stage.Resources.DeviceAddressRanges, .. prepared.CallRecordRanges];
@@ -1743,6 +1755,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var preparation = RequirePreparation();
             preparation.WritesDeviceAddresses = preparation.Stages.Exists(static stage => stage.Program.WritesDeviceAddresses);
+            preparation.StoresForBindings = preparation.Stages.Exists(static stage => stage.Program.StoresForBindings);
             ulong vertexProgramHash = 0, pixelProgramHash = 0, computeProgramHash = 0;
             if (BufferUploadProfile.Enabled)
             {

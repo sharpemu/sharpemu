@@ -13,9 +13,10 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 internal static class SnapshotAddressWindows
 {
     private const int MaxSteps = 32;
-    private readonly record struct Step(ScalarValueKind Kind, uint Word, ScalarOperation Operation, int Arity);
+    private const int MaxSettledSteps = 4 * MaxSteps;
+    internal readonly record struct Step(ScalarValueKind Kind, ulong Word, ScalarOperation Operation, int Arity);
     private sealed record Access(Step[] Steps, long Displacement, uint Width);
-    private sealed record AddressBase(Step[] Low, Step[] High);
+    internal sealed record AddressBase(Step[] Low, Step[] High);
     private static readonly ConditionalWeakTable<ShaderProgramInfo, Access[]?[]> Cache = new();
     private static readonly ConditionalWeakTable<ShaderProgramInfo, AddressBase?[]> Bases = new();
 
@@ -67,6 +68,31 @@ internal static class SnapshotAddressWindows
                 result[range.Handle] = new(low.ToArray(), high.ToArray());
         }
         return result;
+    }
+
+    // The plan's uncounted buffers whose start follows from the words handed to the program.
+    internal static AddressBase[] FindUncountedBuffers(ShaderProgramInfo program)
+    {
+        if (program is not { Plan.UncountedBuffers: { Count: not 0 } buffers, Bindings: not null }) return [];
+        var found = new List<AddressBase>();
+        foreach (var (baseLow, baseHigh) in buffers)
+        {
+            List<Step> low = [], high = [];
+            if (Compile(program, baseLow, low, 0, settles: true) && Compile(program, baseHigh, high, 0, settles: true) &&
+                !found.Exists(other => other.Low.SequenceEqual(low) && other.High.SequenceEqual(high)))
+                found.Add(new([.. low], [.. high]));
+        }
+
+        return [.. found];
+    }
+
+    internal static bool TryGetStart(AddressBase buffer, ReadOnlySpan<uint> data, ReadOnlySpan<uint> table, out ulong start)
+    {
+        Span<ulong> stack = stackalloc ulong[MaxSettledSteps];
+        start = 0;
+        if (!Evaluate(buffer.Low, stack, data, table, out var low) || !Evaluate(buffer.High, stack, data, table, out var high)) return false;
+        start = low | ((ulong)(high & 0xFFFF) << 32);
+        return true;
     }
 
     // The word handed to the program that the value is on every path, or null. In a scalar register the mask has no part in it.
@@ -139,15 +165,23 @@ internal static class SnapshotAddressWindows
         return result;
     }
 
-    private static bool Compile(ShaderProgramInfo program, ScalarValue value, List<Step> steps, int depth)
+    // settles: the value as a lane that runs has it, so what a loop keeps and what comes from the first lane compile, too. active: the mask of
+    // that first lane.
+    private static bool Compile(ShaderProgramInfo program, ScalarValue value, List<Step> steps, int depth, bool settles = false, ScalarValue? active = null)
     {
-        if (depth > 12 || steps.Count == MaxSteps || value.Type != ScalarValueType.U32) return false;
-        var word = (uint)value.Payload;
+        var maxSteps = settles ? MaxSettledSteps : MaxSteps;
+        if (depth > (settles ? 24 : 12) || steps.Count == maxSteps || (value.Type != ScalarValueType.U32 && !settles)) return false;
+        // An address word may be extracted from a computation on a 64-bit constant.
+        var word = value.Payload;
         var plan = program.Plan!;
         var layout = program.Bindings!;
         switch (value.Kind)
         {
             case ScalarValueKind.Constant:
+                break;
+            // S_GETPC uses the current stage address. Linked functions have separate call targets.
+            case ScalarValueKind.ShaderBase when settles && layout.UsesShaderBase && !Gen5ShaderCallLinker.IsLinked(plan.Graph.Program):
+                word = layout.ShaderBaseDword;
                 break;
             case ScalarValueKind.UserData:
                 // Workgroup IDs and sizes are installed by the GPU after the packed user SGPRs.
@@ -162,10 +196,22 @@ internal static class SnapshotAddressWindows
                 word = (uint)index;
                 break;
             case ScalarValueKind.ResourceTableWord:
-                if (!layout.UsesFlattenedTable || word >= plan.TableReads.Count) return false;
+                if (!layout.UsesFlattenedTable || word >= (ulong)plan.TableReads.Count) return false;
                 var memory = plan.TableReads[(int)word].Value.MemoryIndex;
                 if ((uint)memory >= plan.Memory.Count || !plan.Memory[memory].PlanningOnly ||
                     !plan.FlattenedSlotByMemoryIndex.TryGetValue(memory, out var slot) || slot != word) return false;
+                break;
+            case ScalarValueKind.Phi when settles:
+                return plan.Graph.ResolveInvariantPhi(value) is { } settled && Compile(program, settled, steps, depth + 1, settles, active);
+            case ScalarValueKind.FirstLane when settles:
+                return Compile(program, value.Operands[0], steps, depth + 1, settles, value.Operands[1]);
+            case ScalarValueKind.Select when settles && ReferenceEquals(value.Operands[0], active):
+                return Compile(program, value.Operands[1], steps, depth + 1, settles, active);
+            case ScalarValueKind.Select or ScalarValueKind.Operation when settles:
+                if (value.Kind == ScalarValueKind.Operation && !RuntimeValueValidator.IsUniformOperation(value.Operation)) return false;
+                foreach (var operand in value.Operands)
+                    if (!Compile(program, operand, steps, depth + 1, settles, active)) return false;
+                if (steps.Count == maxSteps) return false;
                 break;
             case ScalarValueKind.Operation:
                 if (value.Operation is not (ScalarOperation.IAdd32 or ScalarOperation.ISub32 or ScalarOperation.IMul32 or
@@ -194,12 +240,19 @@ internal static class SnapshotAddressWindows
             switch (step.Kind)
             {
                 case ScalarValueKind.Constant: stack[top++] = step.Word; break;
-                case ScalarValueKind.UserData when step.Word < data.Length: stack[top++] = data[(int)step.Word]; break;
-                case ScalarValueKind.ResourceTableWord when step.Word < table.Length: stack[top++] = table[(int)step.Word]; break;
+                case ScalarValueKind.UserData when step.Word < (ulong)data.Length: stack[top++] = data[(int)step.Word]; break;
+                case ScalarValueKind.ResourceTableWord when step.Word < (ulong)table.Length: stack[top++] = table[(int)step.Word]; break;
                 case ScalarValueKind.Operation:
                     top -= step.Arity;
                     if (!ScalarOperationSemantics.TryEvaluate(step.Operation, stack.Slice(top, step.Arity), out var result)) return false;
                     stack[top++] = result;
+                    break;
+                case ScalarValueKind.Select:
+                    top -= 2;
+                    stack[top - 1] = stack[top - 1] != 0 ? stack[top] : stack[top + 1];
+                    break;
+                case ScalarValueKind.ShaderBase when step.Word + 1 < (ulong)data.Length:
+                    stack[top++] = data[(int)step.Word] | ((ulong)data[(int)step.Word + 1] << 32);
                     break;
                 default: return false;
             }

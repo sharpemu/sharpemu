@@ -136,6 +136,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (!stage.Program.UsesDeviceAddresses) return;
                 digest.Add((byte*)(words + stage.WordOffset + stage.Source.Table.RangeOffset), stage.Source.RangeCount * 2 * sizeof(uint));
                 if (stage.Program.DeviceAddressReadsBounded) return;
+                if (stage.Layout.UsesShaderBase) digest.Add(stage.Layout.ShaderBaseDword, stage.Source.ShaderBase);
                 digest.Add((byte*)(words + stage.FlattenedSource), stage.Source.Table.TableWords * sizeof(uint));
                 foreach (var (target, source) in stage.UserData) digest.Add((ulong)target, words[source]);
             }
@@ -171,6 +172,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 var prepared = RentStage(template with { Resources = new ResourceSnapshot { DeviceAddressRanges = ranges, FlattenedResourceTable = table } }, stage.Program);
                 prepared.ShaderData = Scratch.ShaderData.Rent((int)stage.Layout.ShaderDataDwordCount);
                 foreach (var (target, source) in stage.UserData) prepared.ShaderData[target] = words[source];
+                if (stage.Layout.UsesShaderBase)
+                {
+                    prepared.ShaderData[stage.Layout.ShaderBaseDword] = (uint)stage.Source.ShaderBase;
+                    prepared.ShaderData[stage.Layout.ShaderBaseDword + 1] = (uint)(stage.Source.ShaderBase >> 32);
+                }
                 FindDeviceAddressBuffers(prepared);
                 stages.Add(prepared);
             }

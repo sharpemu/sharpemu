@@ -452,6 +452,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool NeedsBdaSweep;
         public bool NeedsBdaTouch;
         public bool WritesDeviceAddresses;
+        public bool StoresForBindings;
         // Those that have not stored through addresses before.
         public readonly List<ShaderProgramInfo> NewWriters = [];
         public bool ReadsUnmappedMemory;
@@ -671,6 +672,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public long MetadataGeneration;
         public IReadOnlyList<GuestSpan>? BdaSpans;
         public ulong BdaMapping;
+        public long MappingVersion;
+        public List<ulong>? UncountedStarts;
         // The windows of the segment's windowed device-address programs; one program that is not windowed sweeps every
         // mapped span.
         public readonly List<(ulong Start, ulong End)> BdaWindows = new();
@@ -701,6 +704,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
+            StoresForBindings = false;
             NewWriters.Clear();
             ReadsUnmappedMemory = false;
             CopiedIndirectArguments = false;
@@ -739,6 +743,8 @@ internal static unsafe partial class VulkanVideoPresenter
             MetadataGeneration = 0;
             BdaSpans = null;
             BdaMapping = 0;
+            MappingVersion = 0;
+            UncountedStarts?.Clear();
             BdaWindows.Clear();
             FiniteWindows.Clear();
             FiniteProof = WindowProof.None;
@@ -1394,7 +1400,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 using (RenderPhaseProfile.Measure(RenderPhaseProfile.Phase.QueueSubmit))
                 {
-                    if (segment.Requests.WritesDeviceAddresses) _bufferCache.NoteDeviceAddressWriter();
+                    if (segment.Requests.WritesDeviceAddresses) _bufferCache.NoteDeviceAddressWriter(segment.Requests.StoresForBindings);
                     NoteSliceHeapUse(segment.Requests);
                     _ = _scheduler.FlushDeferred([segment.Buffer!]);
                     _bufferCache.ReportsRunLater = false;
@@ -2023,6 +2029,13 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Recording.EndRendering();
             EnsureBatchedGuestCommands();
+            // A page can be mapped or its buffer retired after the worker checked its snapshot.
+            // Restore coverage before the sweep uploads new buffers. The shader uses the live page table.
+            if (requests.UncountedStarts is { Count: > 0 } starts &&
+                (requests.BufferSerial != _bufferCache.RegistrationSerial || requests.MappingVersion != (GuestGpuMemoryHook.Current?.SpanVersion ?? 0)))
+            {
+                foreach (var start in starts) _bufferCache.HoldDeviceAddressWindow(start);
+            }
             if (requests.MarksCalls) PollCallMarks();
             RequestGuestMemoryBarrier(RecordingHost.GlobalMemoryBarrier);
             _bufferCache.CopyStoredPages();
@@ -2216,6 +2229,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             _segmentFirstSequence = slice.Items[index].Sequence;
                             segment = BeginSegment(index);
+                            segment.Requests.MappingVersion = slice.MappingVersion;
                             segment.Requests.Graphics = slice.Items[0].Graphics;
                             _writerScopes = segment.Requests.Graphics;
                             if (segment.Requests.Graphics) segment.Requests.ImageProof = new SliceImageValidationProof(_imageCache);
@@ -2340,13 +2354,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
             int ColorClears, int DccRedescriptions, int Images, int Buffers, int SyncRanges, int NewWriters, int Publications,
-            int AccessesWithoutImages, int Stores, int WordCopies, int Heaps, bool DeviceAddresses)
+            int AccessesWithoutImages, int Stores, int WordCopies, int Heaps, bool DeviceAddresses, int UncountedStarts)
         {
             public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
                 requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count, requests.NativeColorClears.Count,
                 requests.DccRedescriptions.Count, requests.Images.Count, requests.Buffers.Count, requests.SyncRanges.Count, requests.NewWriters.Count,
                 requests.Publications.Count, requests.AccessesWithoutImages.Count, requests.Stores.Count, requests.GpuWordCopies?.Count ?? 0, requests.Heaps.Count,
-                requests.UsesDeviceAddresses)
+                requests.UsesDeviceAddresses, requests.UncountedStarts?.Count ?? 0)
             {
             }
         }
@@ -2367,6 +2381,7 @@ internal static unsafe partial class VulkanVideoPresenter
             requests.NativeClearReaches.RemoveRange(_mark.ColorClears, requests.NativeClearReaches.Count - _mark.ColorClears);
             requests.DccRedescriptions.RemoveRange(_mark.DccRedescriptions, requests.DccRedescriptions.Count - _mark.DccRedescriptions);
             requests.NewWriters.RemoveRange(_mark.NewWriters, requests.NewWriters.Count - _mark.NewWriters);
+            if (requests.UncountedStarts is { } starts) starts.RemoveRange(_mark.UncountedStarts, starts.Count - _mark.UncountedStarts);
             requests.Publications.RemoveRange(_mark.Publications, requests.Publications.Count - _mark.Publications);
             requests.AccessesWithoutImages.RemoveRange(_mark.AccessesWithoutImages, requests.AccessesWithoutImages.Count - _mark.AccessesWithoutImages);
             DropPendingColorMetadata(requests, _mark.MetadataUses, _mark.MetadataWriter);

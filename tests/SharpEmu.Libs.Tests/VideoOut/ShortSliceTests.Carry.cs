@@ -27,7 +27,7 @@ namespace SharpEmu.Libs.Tests.VideoOut;
 
 public sealed partial class ShortSliceTests
 {
-    private sealed class InterruptProbe(Action<int, uint> observe) : IEndOfPipeSink
+    internal sealed class InterruptProbe(Action<int, uint> observe) : IEndOfPipeSink
     {
         public void TriggerInterrupt(int eventId, uint contextId) => observe(eventId, contextId);
     }
@@ -1095,9 +1095,9 @@ public sealed partial class ShortSliceTests
         return DispatchOf(stage, module, clear);
     }
 
-    internal static AgcExports.DeferredWork DispatchOf(ShaderStageResources stage, ShaderProgram module, ComputeImageClear? clear = null) =>
+    internal static AgcExports.DeferredWork DispatchOf(ShaderStageResources stage, ShaderProgram module, ComputeImageClear? clear = null, long guestSyncs = 0) =>
         (AgcExports.DeferredWork)Activator.CreateInstance(typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!,
-            new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear,
+            new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear, GuestSyncs = guestSyncs,
                 Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } })!;
 
     internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint),
@@ -1119,7 +1119,7 @@ public sealed partial class ShortSliceTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var info = new ShaderProgramInfo
         {
-            Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = (uint)words.Length, Resources = resources, Bindings = layout,
+            Stage = ShaderStageKind.Compute, Hash = Hash, Plan = plan, UserDataCount = (uint)words.Length, Resources = resources, Bindings = layout,
             UsesDeviceAddresses = resources.Info.UsesDeviceAddresses, WritesDeviceAddresses = resources.Info.WritesDeviceAddresses,
             Buffers = resources.Info.Buffers.Select(buffer => new BufferResourceInfo(buffer.Read, buffer.Written,
                 buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),

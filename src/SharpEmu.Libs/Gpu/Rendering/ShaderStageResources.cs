@@ -4,6 +4,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -57,6 +58,10 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     internal ShaderResourcePlan? Plan { get; init; }
+    private SnapshotAddressWindows.AddressBase[]? _uncountedBuffers;
+    // Where the V#s start whose record count only the running program knows (ShaderResourcePlan.UncountedBuffers).
+    internal ReadOnlySpan<SnapshotAddressWindows.AddressBase> UncountedBuffers =>
+        _uncountedBuffers ??= SnapshotAddressWindows.FindUncountedBuffers(this);
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
 
@@ -70,6 +75,8 @@ public class ShaderProgramInfo
     public int InstanceOffsetScalarRegister { get; init; } = NoScalarRegister;
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
+    // Its stores through addresses are those of a binding whose record count the host lacked.
+    internal bool StoresForBindings => WritesDeviceAddresses && !UncountedBuffers.IsEmpty;
     public bool CountsThroughDeviceAddresses { get; init; }
     public bool IsLinked { get; init; }
     // A draw or dispatch of it has stored through addresses before.

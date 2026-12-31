@@ -489,8 +489,26 @@ public sealed partial class ShaderResourcePlan
         plan.UserDataLoads = [.. graph.Values.Where(static value =>
             value.Kind is ScalarValueKind.ScalarAddressWord or ScalarValueKind.ScalarBufferWord &&
             value.Operands is [{ Operands: [{ Kind: ScalarValueKind.UserData }, _, ..] }, _, ..])];
+        plan.UncountedBuffers = FindUncountedBuffers(plan);
         graph.ReleasePlanningTables(finished);
         return plan;
+    }
+
+    // Where the V#s start whose record count only the running program knows, as far as the host can tell. No binding names their memory.
+    internal IReadOnlyList<(ScalarValue Low, ScalarValue High)> UncountedBuffers { get; private set; } = [];
+
+    private static List<(ScalarValue Low, ScalarValue High)> FindUncountedBuffers(ShaderResourcePlan plan)
+    {
+        var found = new List<(ScalarValue Low, ScalarValue High)>();
+        for (var index = 0; index < plan.Memory.Count; index++)
+        {
+            if (plan.Memory[index] is { DeviceDescriptor: true } or { BufferDescriptor.Provenance: BufferDescriptorProvenance.Runtime } &&
+                plan.Accesses[index]?.Handle is { Kind: ScalarValueKind.BufferHandle, Operands: [var low, var high, var records, _] } &&
+                !found.Contains((low, high)) && !plan.ValidateRuntimeValue(records) && plan.ValidateRuntimeValue(low) && plan.ValidateRuntimeValue(high))
+                found.Add((low, high));
+        }
+
+        return found;
     }
 
     // Every scalar load of the program through a pointer whose low dword is user data, whether the plan reads it or not.

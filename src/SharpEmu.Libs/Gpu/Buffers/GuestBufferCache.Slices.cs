@@ -136,6 +136,14 @@ public sealed class BufferSnapshot
         return index < Count && _addresses[index] < address + size;
     }
 
+    // The first address that no buffer holds, or the end.
+    internal ulong FindGap(ulong address, ulong end)
+    {
+        var index = Array.BinarySearch(_ends, address);
+        for (index = index < 0 ? ~index : index + 1; address < end && index < Count && _addresses[index] <= address; index++) address = _ends[index];
+        return Math.Min(address, end);
+    }
+
     public bool TryFind(ulong address, ulong size, out GpuBuffer buffer, out ResourceSlotIdentifier identifier)
     {
         buffer = null!;

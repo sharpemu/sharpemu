@@ -162,6 +162,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Committed = false;
                 CommandsRecorded = false;
                 WritesDeviceAddresses = false;
+                StoresForBindings = false;
                 GpuCountedDispatch = false;
                 BindTick = owner._scheduler.CurrentTick;
                 return this;
@@ -189,6 +190,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public bool CommandsRecorded { get; set; }
             public bool WritesDeviceAddresses { get; set; }
+            public bool StoresForBindings { get; set; }
 
             // The dispatch reads group or thread counts only the GPU knows (PrepareIndirectDispatchArguments): it may run no
             // group, so a device-address range that starts unmapped binds nothing (ObtainDeviceAddressRanges).
@@ -2039,8 +2041,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 preparation.CommandsRecorded = true;
                 if (preparation.WritesDeviceAddresses)
                 {
-                    if (_worker) Requests.WritesDeviceAddresses = true;
-                    else _bufferCache.NoteDeviceAddressWriter();
+                    if (_worker) (Requests.WritesDeviceAddresses, Requests.StoresForBindings) = (true, Requests.StoresForBindings | preparation.StoresForBindings);
+                    else _bufferCache.NoteDeviceAddressWriter(preparation.StoresForBindings);
                 }
             }
             _perfDrawCount.Increment();

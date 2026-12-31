@@ -27,6 +27,19 @@ public sealed class ActiveAddressWindowTests
             DeviceAddressReadsWindowed = plan.DeviceAddressReadsWindowed, DeviceAddressWindowBytes = plan.DeviceAddressWindowBytes };
 
     [Fact]
+    public void UncountedBufferKeepsBothHalvesOfAShiftedConstant()
+    {
+        var plan = Extract(Program(BufferLoad(0, 0), ReadFirstLane(8, 10, 4), MoveScalar(12, 11, 0),
+            MoveScalar(16, 8, 0), MoveScalar(20, 9, 1),
+            Sop2(24, "SLshrB64", 8, Gen5Operand.Scalar(8), Gen5Operand.Scalar(4)),
+            BufferStore(28, 8), EndProgram(36)));
+        var buffers = Module(plan, [4]).UncountedBuffers;
+        Assert.Equal(1, buffers.Length);
+        Assert.True(SnapshotAddressWindows.TryGetStart(buffers[0], [16], [], out var start));
+        Assert.Equal(1ul << 16, start);
+    }
+
+    [Fact]
     public void SnapshotUsesCurrentPackedWordsAndChecksTheExactPointer()
     {
         var plan = Extract(Program(Sop2(0, "SMulI32", 18, Gen5Operand.Scalar(4), Gen5Operand.Scalar(5)),
@@ -50,6 +63,25 @@ public sealed class ActiveAddressWindowTests
     }
 
     [Fact]
+    public void UncountedBufferFollowsTheCurrentShaderBase()
+    {
+        var plan = Extract(Program(BufferLoad(0, 0), ReadFirstLane(8, 10, 4), MoveScalar(12, 11, 0),
+            new Gen5ShaderInstruction(16, Gen5ShaderEncoding.Sop1, "SGetpcB64", [0u], [], [Gen5Operand.Scalar(8)], null),
+            BufferLoad(20, 8), EndProgram(28)));
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Plan = plan, Bindings = new() { ShaderBaseDword = 1 },
+        };
+        var buffers = program.UncountedBuffers;
+        Assert.Equal(1, buffers.Length);
+        Assert.True(SnapshotAddressWindows.TryGetStart(buffers[0], [0, 0x8000, 3], [], out var start));
+        Assert.Equal(0x3_0000_8014ul, start);
+        Assert.True(SnapshotAddressWindows.TryGetStart(buffers[0], [0, 0x9000, 4], [], out var moved));
+        Assert.Equal(0x4_0000_9014ul, moved);
+        Assert.False(SnapshotAddressWindows.TryGetStart(buffers[0], [0, 0x8000], [], out _));
+    }
+
+    [Fact]
     public void ExecAndOverlappingImageWritesInvalidateTheBound()
     {
         foreach (var change in new[] { Sop1(20, "SMovB64", 126, Gen5Operand.Scalar(8)), Image(20, "ImageLoad", 8) })
@@ -68,6 +100,41 @@ public sealed class ActiveAddressWindowTests
             Assert.False(narrowed);
             Assert.Equal((ranges[0].Base, ranges[0].Base + program.DeviceAddressWindowBytes), Assert.Single(windows));
         }
+    }
+
+    // A sort picks one of two arrays by a bit of its user data, and keeps sums behind a pointer of the table. Only the program knows how many
+    // records each has.
+    [Theory]
+    [InlineData(0u, 0x1_0000_4000ul, 0x2_0000_8010ul)]
+    [InlineData(1u, 0x2_0000_8010ul, 0x1_0000_4000ul)]
+    public void UncountedBuffersStartWhereTheHandedWordsSay(uint pass, ulong first, ulong second)
+    {
+        Gen5ShaderInstruction Pick(uint pc, uint register, uint one, uint other) => Sop2(pc, "SCselectB32", register, Gen5Operand.Scalar(one), Gen5Operand.Scalar(other));
+        var plan = Extract(Program(BufferLoad(0, 0), ReadFirstLane(8, 10, 4), MoveScalar(12, 11, 0), Sop2(16, "SAndB32", 12, Gen5Operand.Scalar(18), Operand(1)),
+            Sopc(20, "SCmpLgU32", Gen5Operand.Scalar(12), Operand(0)), Pick(24, 8, 6, 4), Pick(28, 9, 7, 5), Pick(32, 20, 4, 6), Pick(36, 21, 5, 7),
+            BufferStore(40, 8), MoveScalarRegister(48, 8, 20), MoveScalarRegister(52, 9, 21), BufferStore(56, 8),
+            ScalarLoad(64, 16, 8, count: 2), Sop2(72, "SOrB32", 9, Gen5Operand.Scalar(9), Operand(1024u << 16)), BufferStore(80, 8), EndProgram(88)));
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Plan = plan, UserDataCount = 64,
+            Bindings = new() { UsesFlattenedTable = true, UserDataRegisters = [18, 4, 5, 6, 7] },
+        };
+        uint[] data = [pass, 0x4000, 1, 0x8010, 2];
+        var table = new uint[plan.TableReads.Count];
+        table[^2] = 0xC348;
+        table[^1] = 3;
+        var starts = new List<ulong>();
+        foreach (var buffer in program.UncountedBuffers)
+        {
+            Assert.True(SnapshotAddressWindows.TryGetStart(buffer, data, table, out var start));
+            starts.Add(start);
+            Assert.False(SnapshotAddressWindows.TryGetStart(buffer, [], [], out _));
+        }
+
+        Assert.Equal([first, second, 0x3_0000_C348ul], starts);
+        table[^1] = 5;
+        Assert.True(SnapshotAddressWindows.TryGetStart(program.UncountedBuffers[^1], data, table, out var moved));
+        Assert.Equal(0x5_0000_C348ul, moved);
     }
 
     // Reads anywhere behind its first pointer, and at two places behind the second.

@@ -3178,6 +3178,58 @@ public sealed partial class GuestBufferCacheTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    // The pages behind an address get their buffers before a program runs that uses them, with what guest memory holds. Only those without one
+    // do, no further than a fault would go, and not past the mapped span.
+    [Fact]
+    public void HoldingAnAddressFillsOnlyTheGapsBehindIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow;
+        var mapped = harness.MapBacked(2 * window, ReadWrite);
+        var end = mapped + 2 * window;
+        var start = mapped + 5 * Page + 0x348;
+        var bytes = Pattern(64, 3);
+        harness.Write(mapped + 7 * Page, bytes);
+        GpuBuffer? Owner(ulong address) => cache.MarkContents(address, 1).Buffer;
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(mapped + 4 * Page, 2 * Page, isWritten: false, allowStream: false);
+            _ = cache.ObtainBuffer(mapped + 8 * Page, Page, isWritten: false, allowStream: false);
+            var (first, second) = (Owner(start), Owner(mapped + 8 * Page));
+            Assert.False(cache.HoldsDeviceAddressWindow(start, cache.RefreshSnapshot()));
+
+            cache.HoldDeviceAddressWindow(start);
+            cache.PrepareBda([new GuestSpan(mapped, 2 * window)]);
+            Assert.True(cache.HoldsDeviceAddressWindow(start, cache.RefreshSnapshot()));
+            Assert.Same(first, Owner(start));
+            Assert.Same(second, Owner(mapped + 8 * Page));
+            Assert.Null(Owner(mapped + 3 * Page));
+            for (var page = mapped + 4 * Page; page < start + window; page += Page) Assert.NotNull(Owner(page));
+            Assert.Null(Owner(start + window + Page));
+
+            // Nothing is left to do for the same address, and nothing at all without memory.
+            var buffers = cache.BufferCount;
+            foreach (var address in (ulong[])[start, 0, end, end + window, ulong.MaxValue])
+            {
+                cache.HoldDeviceAddressWindow(address);
+                Assert.True(cache.HoldsDeviceAddressWindow(address, cache.RefreshSnapshot()));
+            }
+
+            Assert.Equal(buffers, cache.BufferCount);
+            cache.HoldDeviceAddressWindow(end - Page);
+            Assert.NotNull(Owner(end - 1));
+            Assert.Equal(buffers + 1, cache.BufferCount);
+        });
+        var filled = Owner(mapped + 7 * Page)!;
+        Assert.Equal(bytes, harness.ReadBack(filled, filled.Offset(mapped + 7 * Page), 64));
+        Assert.Equal(filled.DeviceAddress + filled.Offset(mapped + 7 * Page), BitConverter.ToUInt64(harness.ReadBack(cache.BdaPageTableBuffer,
+            ((mapped + 7 * Page) >> GuestBufferCache.CachingPageBits) * sizeof(ulong), sizeof(ulong))));
+        harness.Shutdown();
+    }
+
     // Backed memory followed by private memory is one registered span, but no single read covers both:
     // the uploader would fail on the window, so the fault keeps its page.
     [Fact]
