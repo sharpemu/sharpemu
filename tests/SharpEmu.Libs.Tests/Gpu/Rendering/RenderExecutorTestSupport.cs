@@ -505,7 +505,7 @@ internal sealed class RecordingRenderHost : IRenderHost
         return slots;
     }
 
-    public void DispatchLocalDataShareSpillChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
+    public void DispatchChunk(in SharpEmu.ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious) =>
         Calls.Add($"dispatch_base {chunk.BaseX} {chunk.BaseY} {chunk.BaseZ} {chunk.GroupsX} {chunk.GroupsY} {chunk.GroupsZ}{(afterPrevious ? " after" : "")}");
 
 

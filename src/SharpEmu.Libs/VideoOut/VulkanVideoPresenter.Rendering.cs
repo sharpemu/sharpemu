@@ -2306,7 +2306,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => _deviceInfo.MaxComputeWorkGroupCount;
 
-        public void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
+        public void DispatchChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             if (afterPrevious)

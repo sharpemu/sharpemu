@@ -279,6 +279,10 @@ internal sealed partial class RenderRecorder
             {
                 threadDispatch.Dispatch();
             }
+            else if (record.InWaveOrder && RunsGroupByGroup(record))
+            {
+                DispatchInWaveOrder(input, record);
+            }
             else if (spillSlots != 0)
             {
                 DispatchLocalDataShareSpill(spillGroups, spillSlots);
@@ -642,9 +646,36 @@ internal sealed partial class RenderRecorder
                 return;
             }
 
-            _host.DispatchLocalDataShareSpillChunk(chunk, afterPrevious);
+            _host.DispatchChunk(chunk, afterPrevious);
             afterPrevious = true;
         }
+
+        _host.CompletePendingImageRows();
+    }
+
+    // Each group then costs a dispatch and a barrier. A dispatch with more of them runs whole, and its waves take their ranges
+    // in the order they arrive.
+    private const ulong MaximumOrderedGroups = 1024;
+
+    private static bool RunsGroupByGroup(ResolvedDispatch record)
+    {
+        var groups = ShaderCompiler.LocalDataShareSpill.GroupCount(record.GroupsX, record.GroupsY, record.GroupsZ);
+        if (groups <= MaximumOrderedGroups) return groups > 1;
+        RenderExecutor.WarnDispatchLimit($"{groups} groups are too many to run in launch order: shader=0x{record.ShaderAddress:X16}");
+        return false;
+    }
+
+    // The guest launches the groups over X first, then Y, then Z. Each group waits for the one before, so the waves reach
+    // the ordered counter in that order.
+    private void DispatchInWaveOrder(ComputeInputInfo input, ResolvedDispatch record)
+    {
+        for (var z = 0u; z < record.GroupsZ; z++)
+            for (var y = 0u; y < record.GroupsY; y++)
+                for (var x = 0u; x < record.GroupsX; x++)
+                {
+                    var group = PhysicalGroups(input, x, y, z);
+                    _host.DispatchChunk(new(group.X, group.Y, group.Z, 1, 1, 1), afterPrevious: (x | y | z) != 0);
+                }
 
         _host.CompletePendingImageRows();
     }

@@ -2688,10 +2688,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline PipelineOf(PipelineHandle handle) =>
             _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
-        // A program whose LDS is in device memory may run in chunks at a group base (DispatchLocalDataShareSpillChunk), so
-        // every pipeline of it, however created, takes the dispatch base flag.
+        // A program whose LDS is in device memory, or that may use the ordered counter, may run in parts at a group base
+        // (DispatchChunk), so every pipeline of it, however created, takes the dispatch base flag.
         private static PipelineCreateFlags ComputePipelineFlags(ShaderCompiler.Resources.BindingLayout? bindings) =>
-            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
+            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null || bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null
+                ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
 
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.

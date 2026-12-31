@@ -318,6 +318,8 @@ internal sealed class ResolvedDispatch
     public bool WritesFetchedArguments;
     // The indirect arguments count threads the GPU converts to groups (IRenderHost.PrepareThreadDispatch).
     public bool GpuThreadCounts;
+    // The guest numbers the waves for DS_ORDERED_COUNT (RenderExecutor.RunsInWaveOrder).
+    public bool InWaveOrder;
     public MetadataBufferProbe[]? MetadataClear;
     public bool MetadataClearHasExclusiveOr;
     public ConstantFillCandidate? ConstantFill;
@@ -348,6 +350,7 @@ internal sealed class ResolvedDispatch
         FetchedArguments = null;
         WritesFetchedArguments = false;
         GpuThreadCounts = false;
+        InWaveOrder = false;
         MetadataClear = null;
         MetadataClearHasExclusiveOr = false;
         ConstantFill = null;
