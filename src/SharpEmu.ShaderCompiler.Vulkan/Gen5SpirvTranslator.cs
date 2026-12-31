@@ -2730,6 +2730,7 @@ public static partial class Gen5SpirvTranslator
         // its latch. Under a conditional latch such a continue sets _structuredLoopContinued, so the continue block
         // goes back to the header whatever the latch condition.
         private int _structuredLoopHeader = -1;
+        private uint _structuredLoopStartPc;
         private uint _structuredLoopContinue;
         private bool _structuredLoopLatchConditional;
         private uint _structuredLoopContinued;
@@ -2798,6 +2799,8 @@ public static partial class Gen5SpirvTranslator
             var outerExit = _structuredLoopExit;
             var outerMerge = _structuredLoopMerge;
             var outerHeader = _structuredLoopHeader;
+            var outerStartPc = _structuredLoopStartPc;
+            var outerHeapReads = _loopHeapReads;
             var outerContinue = _structuredLoopContinue;
             var outerLatchConditional = _structuredLoopLatchConditional;
             var outerContinued = _structuredLoopContinued;
@@ -2819,6 +2822,8 @@ public static partial class Gen5SpirvTranslator
                 _structuredLoopExit = outerExit;
                 _structuredLoopMerge = outerMerge;
                 _structuredLoopHeader = outerHeader;
+                _structuredLoopStartPc = outerStartPc;
+                _loopHeapReads = outerHeapReads;
                 _structuredLoopContinue = outerContinue;
                 _structuredLoopLatchConditional = outerLatchConditional;
                 _structuredLoopContinued = outerContinued;
@@ -2829,6 +2834,7 @@ public static partial class Gen5SpirvTranslator
         {
             _structuredLoopExit = latch + 1;
             _structuredLoopHeader = header;
+            _structuredLoopStartPc = blocks[header].StartPc;
             _structuredLoopLatchConditional = TerminatorOf(blocks[latch]).Opcode != "SBranch";
             _structuredLoopContinued = 0;
             if (!emit)
@@ -2838,6 +2844,9 @@ public static partial class Gen5SpirvTranslator
                 return TryStructureRange(blocks, header, latch + 1, latch + 1, emit: false, out error, latch);
             }
 
+            // A loop that calls or ends the program may leave without passing its merge block.
+            _loopHeapReads = _hasIndirectControlFlow ||
+                Enumerable.Range(header, latch + 1 - header).Any(block => TerminatorOf(blocks[block]).Opcode == "SEndpgm") ? null : [];
             var headerLabel = _module.AllocateId();
             var bodyLabel = _module.AllocateId();
             var continueLabel = _module.AllocateId();
@@ -2887,6 +2896,7 @@ public static partial class Gen5SpirvTranslator
 
             _module.AddStatement(SpirvOp.BranchConditional, again, headerLabel, mergeLabel);
             _module.AddLabel(mergeLabel);
+            MarkLoopHeapReads();
             return true;
         }
 
