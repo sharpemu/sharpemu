@@ -113,24 +113,27 @@ public sealed partial class GuestImageCache
             return false;
 
         if (source.Backing.Samples != 1 || destination.Backing.Samples != 1 ||
-            source.Description.Resources.Levels != 1 || destination.Description.Resources.Levels != 1 ||
-            !SameExtent(source.Description.Extent, destination.Description.Extent) ||
-            source.Description.Resources.Layers != destination.Description.Resources.Layers)
+            source.Description.Resources.Levels != 1 || destination.Description.Resources.Levels != 1)
         {
             throw SubmissionScheduler.Fatal(
-                $"A 16-bit depth conversion copy needs single-sample, single-level images of one extent and layer count: sourceSamples={source.Backing.Samples} destinationSamples={destination.Backing.Samples} " +
-                $"sourceLevels={source.Description.Resources.Levels} destinationLevels={destination.Description.Resources.Levels} sourceLayers={source.Description.Resources.Layers} destinationLayers={destination.Description.Resources.Layers}.");
+                $"A 16-bit depth conversion copy needs single-sample, single-level images: sourceSamples={source.Backing.Samples} destinationSamples={destination.Backing.Samples} " +
+                $"sourceLevels={source.Description.Resources.Levels} destinationLevels={destination.Description.Resources.Levels}.");
         }
 
-        var layers = wide.Description.Resources.Layers;
-        var wideSlice = (ulong)wide.Description.Pitch * wide.Description.Extent.Height * transferBytes;
-        var narrowSlice = ((ulong)narrow.Description.Pitch * narrow.Description.Extent.Height * sizeof(ushort) + 3) & ~3UL;
+        // The part that both images have, as in CachedImage.CopyFrom: rows of one pitch hold surfaces of several widths.
+        var (wideInfo, narrowInfo) = (wide.Description, narrow.Description);
+        var whole = SameExtent(wideInfo.Extent, narrowInfo.Extent);
+        var layers = Math.Min(wideInfo.Resources.Layers, narrowInfo.Resources.Layers);
+        wideInfo.Extent = narrowInfo.Extent = new Extent3D(Math.Min(wideInfo.Extent.Width, narrowInfo.Extent.Width), Math.Min(wideInfo.Extent.Height, narrowInfo.Extent.Height), 1);
+        wideInfo.Resources = narrowInfo.Resources = new SubresourceCount(1, layers);
+        var wideSlice = (ulong)wideInfo.Pitch * wideInfo.Extent.Height * transferBytes;
+        var narrowSlice = ((ulong)narrowInfo.Pitch * narrowInfo.Extent.Height * sizeof(ushort) + 3) & ~3UL;
         if (layers == 0 || wideSlice > ulong.MaxValue / layers || narrowSlice > ulong.MaxValue / layers)
         {
             throw SubmissionScheduler.Fatal($"The 16-bit depth conversion size overflows: layers={layers} wideSlice={wideSlice} narrowSlice={narrowSlice}.");
         }
 
-        if (!sourceWide && layers == 1 && !narrow.Description.IsDepth && narrow.Backing.ImageType == ImageType.Type2D &&
+        if (!sourceWide && whole && wide.Description.Resources.Layers == 1 && !narrow.Description.IsDepth && narrow.Backing.ImageType == ImageType.Type2D &&
             wide.Backing.ImageType == ImageType.Type2D && (narrow.Backing.Usage & ImageUsageFlags.SampledBit) != 0 &&
             ViewFormatRules.AreImageViewFormatsCompatible(narrow.Backing.Format, Format.R16Uint, narrow.Backing.Flags))
         {
@@ -140,12 +143,12 @@ public sealed partial class GuestImageCache
 
         var wideSize = wideSlice * layers;
         var narrowSize = narrowSlice * layers;
-        var narrowCopies = DepthCopies(narrow.Description, narrowSlice, narrow.Description.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);
+        var narrowCopies = DepthCopies(narrowInfo, narrowSlice, narrowInfo.IsDepth ? ImageAspectFlags.DepthBit : ImageAspectFlags.ColorBit);
         var narrowBuffer = _tiler.GetScratchBuffer(narrowSize);
         var useFloat32Depth = DepthFormatRule.AspectTransferFormat(wide.Backing.Format) == Format.D32Sfloat;
         if (sourceWide)
         {
-            _tiler.NarrowDepth(source, narrowBuffer, useFloat32Depth, narrow.Description.Pitch, narrowSlice);
+            _tiler.NarrowDepth(source, narrowBuffer, useFloat32Depth, narrowInfo.Pitch, narrowSlice, wideInfo.Extent, layers);
             destination.UploadFromBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
         }
         else
@@ -154,15 +157,15 @@ public sealed partial class GuestImageCache
             source.DownloadToBuffer(narrowCopies, narrowBuffer.Buffer, narrowBuffer.Offset, narrowBuffer.Size);
             _tiler.WidenDepth(narrowBuffer, wideBuffer, useFloat32Depth, new DepthConversionLayout
             {
-                Width = wide.Description.Extent.Width,
-                Height = wide.Description.Extent.Height,
+                Width = wideInfo.Extent.Width,
+                Height = wideInfo.Extent.Height,
                 Layers = layers,
-                SourceRowStride = (ulong)narrow.Description.Pitch * sizeof(ushort),
-                TargetRowStride = (ulong)wide.Description.Pitch * transferBytes,
+                SourceRowStride = (ulong)narrowInfo.Pitch * sizeof(ushort),
+                TargetRowStride = (ulong)wideInfo.Pitch * transferBytes,
                 SourceSliceStride = narrowSlice,
                 TargetSliceStride = wideSlice,
             });
-            destination.UploadFromBuffer(DepthCopies(wide.Description, wideSlice), wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
+            destination.UploadFromBuffer(DepthCopies(wideInfo, wideSlice), wideBuffer.Buffer, wideBuffer.Offset, wideBuffer.Size);
         }
 
         return true;

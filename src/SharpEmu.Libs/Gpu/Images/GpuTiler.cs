@@ -1261,14 +1261,15 @@ public sealed unsafe class GpuTiler : IDisposable
         });
     }
 
-    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride)
+    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride) =>
+        NarrowDepth(source, target, d32, pitch, sliceStride, source.Description.Extent, source.Description.Resources.Layers);
+
+    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride, Extent3D extent, uint layers)
     {
         ref var pipeline = ref (d32 ? ref _sampleD32 : ref _sampleD24);
         if (pipeline.Handle == 0)
             pipeline = CreateComputePipeline(TilerShaders.CreateDepthNarrow(d32), $"sample depth16 d32={d32}");
 
-        var extent = source.Description.Extent;
-        var layers = source.Description.Resources.Layers;
         var stride = (ulong)pitch * sizeof(ushort);
         var active = (ulong)extent.Width * sizeof(ushort);
         var groups = (extent.Width + 63) / 64;
