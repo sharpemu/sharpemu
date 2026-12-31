@@ -101,7 +101,7 @@ public sealed partial class GuestImageCache
         if (image.Parked)
         {
             image.Parked = false;
-            _parked.Remove(imageIdentifier);
+            RemoveParked(ParkedIndexOf(imageIdentifier));
         }
 
         if (image.DimensionTwin is { } twin)
@@ -204,11 +204,14 @@ public sealed partial class GuestImageCache
         DeleteImage(imageIdentifier, discardBacking);
     }
 
+    private readonly record struct ParkedImage(ResourceSlotIdentifier Image, ulong Address, ulong End, ulong Bytes);
+
+    private static bool CanPark(CachedImage image) => !image.DepthOwner.IsValid && image.Description.Samples <= 1;
+
     private void ParkOrReleaseImage(ResourceSlotIdentifier imageIdentifier)
     {
         var image = _slots[imageIdentifier];
-        var park = !image.Parked && !image.DepthOwner.IsValid && image.Description.Samples <= 1;
-        if (!park)
+        if (image.Parked || !CanPark(image))
         {
             Interlocked.Increment(ref _parkReleases);
             ReleaseImage(imageIdentifier);
@@ -220,39 +223,66 @@ public sealed partial class GuestImageCache
         BumpStateEpoch();
         image.ParkedTick = _collectionTick;
         image.ParkedAtMilliseconds = Environment.TickCount64;
-        _parked.Add(imageIdentifier);
+        var parked = new ParkedImage(imageIdentifier, image.Description.Data.Address, image.Description.Data.End, image.Backing.AllocationSize);
+        _parked.Add(parked);
+        _parkedBytes += parked.Bytes;
+        _uncheckedParks++;
     }
 
-    private bool TryUnparkImage(in ImageDescription requested, out ResourceSlotIdentifier result)
+    private int ParkedIndexOf(ResourceSlotIdentifier imageIdentifier) => _parked.FindIndex(parked => parked.Image == imageIdentifier);
+
+    private void RemoveParked(int index)
     {
-        result = ResourceSlotIdentifier.Invalid;
+        if (index >= _parked.Count - _uncheckedParks) _uncheckedParks--;
+        _parkedBytes -= _parked[index].Bytes;
+        _parked.RemoveAt(index);
+    }
+
+    private bool ServesParked(CachedImage image, in ImageRequest request, bool exactFormat) =>
+        HasSameBacking(image.Description, request.Description, exactFormat) && image.Description.Resources == request.Description.Resources &&
+        image.Description.Type == request.Description.Type && image.Description.FirstLevel == request.Description.FirstLevel &&
+        (image.Description.PixelFormat == request.Description.PixelFormat ||
+            (image.SupportsViewType(request.View) && (request.Role != ImageRole.ColorTarget || !ColorTargetNeedsNewBacking(image, request))));
+
+    private ResourceSlotIdentifier FindParkedImage(in ImageRequest request, bool exactFormat)
+    {
+        var found = ResourceSlotIdentifier.Invalid;
         for (var index = _parked.Count - 1; index >= 0; index--)
         {
-            var imageIdentifier = _parked[index];
-            var image = _slots.TryGet(imageIdentifier);
-            if (image == null || !image.Registered || !image.Parked)
-            {
-                _parked.RemoveAt(index);
-                continue;
-            }
-
-            if (!HasSameBacking(image.Description, requested, exactFormat: true) || image.Description.Resources != requested.Resources ||
-                image.Description.Type != requested.Type)
+            var parked = _parked[index];
+            if (parked.Address != request.Description.Data.Address || parked.End != request.Description.Data.End ||
+                _slots.TryGet(parked.Image) is not { Registered: true, Parked: true } image || !ServesParked(image, request, exactFormat))
             {
                 continue;
             }
 
-            _parked.RemoveAt(index);
-            Interlocked.Increment(ref _unparks);
-            image.Parked = false;
-            image.LastAccessTick = _scheduler.CurrentTick;
-            TouchImage(image);
-            InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
-            result = imageIdentifier;
-            return true;
+            if (image.Description.PixelFormat == request.Description.PixelFormat) return parked.Image;
+            if (!found.IsValid) found = parked.Image;
         }
 
-        return false;
+        return found;
+    }
+
+    private bool TryUnparkImage(in ImageRequest request, bool exactFormat, out ResourceSlotIdentifier result)
+    {
+        result = FindParkedImage(in request, exactFormat);
+        if (!result.IsValid) return false;
+        var alone = ServesAlone(in request, result);
+        var image = Unpark(result);
+        if (!alone) InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
+        return true;
+    }
+
+    private CachedImage Unpark(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        RemoveParked(ParkedIndexOf(imageIdentifier));
+        Interlocked.Increment(ref _unparks);
+        image.Parked = false;
+        BumpStateEpoch();
+        image.LastAccessTick = _scheduler.CurrentTick;
+        TouchImage(image);
+        return image;
     }
 
     internal void ExpireParkedImagesForTest(ulong tick, long now, bool nearBudget)
@@ -262,30 +292,47 @@ public sealed partial class GuestImageCache
         ExpireParkedImages(tick, now);
     }
 
+    private ulong ParkedBytesAllowed => Math.Min(ParkedBytesLimit, _hasBudget ? _sampledBudget / (_nearBudget ? 12u : 6u) : _collectionStartBytes / 4);
+
     private void ExpireParkedImages(ulong tick, long now)
     {
-        for (var index = _parked.Count - 1; index >= 0; index--)
+        var frames = _nearBudget ? ParkedFramesNearBudget : ParkedFramesBeforeRemoval;
+        while (_parked.Count != 0)
         {
-            var imageIdentifier = _parked[index];
-            var image = _slots.TryGet(imageIdentifier);
-            if (image == null || !image.Registered || !image.Parked)
+            var oldest = _slots[_parked[0].Image];
+            if (tick - Math.Min(tick, oldest.ParkedTick) <= frames && _parked.Count <= ParkedImageLimit && _parkedBytes <= ParkedBytesAllowed &&
+                !(_nearBudget && now - oldest.ParkedAtMilliseconds >= ParkedMillisecondsNearBudget))
             {
-                _parked.RemoveAt(index);
-                continue;
+                break;
             }
 
-            var expired = tick - Math.Min(tick, image.ParkedTick) > ParkedFramesBeforeRemoval ||
-                (_nearBudget && now - image.ParkedAtMilliseconds >= ParkedMillisecondsNearBudget);
-            if (!expired && _parked.Count <= ParkedImageLimit)
-            {
-                continue;
-            }
-
-            _parked.RemoveAt(index);
-            Interlocked.Increment(ref _parkExpiries);
-            image.Parked = false;
-            ReleaseImage(imageIdentifier, discardBacking: _nearBudget);
+            ReleaseParked(0);
         }
+
+        LimitParkedOverlaps();
+    }
+
+    private void LimitParkedOverlaps()
+    {
+        while (_uncheckedParks != 0)
+        {
+            var latest = _parked[^_uncheckedParks--];
+            var over = 0;
+            for (var index = _parked.Count - 1; index >= 0; index--)
+            {
+                var parked = _parked[index];
+                if (parked.Address < latest.End && latest.Address < parked.End && ++over > ParkedOverlapLimit) ReleaseParked(index);
+            }
+        }
+    }
+
+    private void ReleaseParked(int index)
+    {
+        var imageIdentifier = _parked[index].Image;
+        RemoveParked(index);
+        Interlocked.Increment(ref _parkExpiries);
+        _slots[imageIdentifier].Parked = false;
+        ReleaseImage(imageIdentifier, discardBacking: _nearBudget);
     }
 
     // A replaced image can still occupy its slot until the last heap descriptor retires.

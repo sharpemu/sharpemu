@@ -1480,7 +1480,8 @@ internal static unsafe partial class VulkanVideoPresenter
             GpuBuffer? touched = null;
             foreach (var store in requests.Stores)
             {
-                if (HoldsImageBytes(store.Address, store.Size) || _imageCache.MayOverlapMetadata(store.Address, store.Size))
+                if (HoldsImageBytes(store.Address, store.Size) || _imageCache.MayOverlapMetadata(store.Address, store.Size) ||
+                    TakesParkedImageUnder(requests, store.Address, store.Size))
                 {
                     return false;
                 }
@@ -1508,6 +1509,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return true;
+        }
+
+        private static bool TakesParkedImageUnder(SliceRequests requests, ulong address, ulong size)
+        {
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.Images))
+                if (use.Expected.Parked && use.Expected.Overlaps(address, size)) return true;
+            return false;
         }
 
         internal bool HoldsImageBytes(ulong address, ulong size) =>
