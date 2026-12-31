@@ -302,6 +302,54 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A title puts other textures into the memory of a depth target it no longer uses. One of stencil-sized texels at the start
+    // of the former plane whose view the depth image cannot give is no view of the plane, and gets an image of its own.
+    [Theory]
+    [InlineData("volume")]
+    [InlineData("volume a shader writes")]
+    [InlineData("row of texels")]
+    [InlineData("cube map")]
+    public void StencilPlaneTexture_AViewTheDepthImageCannotGiveGetsAnImageOfItsOwn(string texture)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var stencilAddress = address + 0xd000;
+        var layers = texture == "cube map" ? 6u : 1u;
+        var depth = AsDepthTarget(LinearRequest(address + 0x8000, layers * 512, Format.D32SfloatS8Uint,
+            GuestPixelFormat.Bits32Float, GuestImageType.Color2D, new Extent3D(4, 2, 1), layers, 4, 1), Format.D32SfloatS8Uint);
+        depth.Description.Stencil = new GuestSpan(stencilAddress, layers * 512);
+        depth.View = depth.View with { Aspect = ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit };
+        var depthId = harness.Acquire(ref depth);
+        Assert.Equal(depthId, harness.Image(harness.ProxyAt(stencilAddress, layers * 512)).DepthOwner);
+
+        ImageRequest Texels(GuestImageType type, Extent3D extent, ImageViewType view)
+        {
+            var request = LinearRequest(stencilAddress, layers * 512, Format.R8Uint, GuestPixelFormat.Bits8UInt, type, extent, layers, 1, 1);
+            request.View = request.View with { Type = view };
+            return request;
+        }
+
+        var request = texture switch
+        {
+            "row of texels" => Texels(GuestImageType.Color1D, new Extent3D(4, 1, 1), ImageViewType.Type1D),
+            "cube map" => Texels(GuestImageType.Color2D, new Extent3D(2, 2, 1), ImageViewType.TypeCubeArray),
+            _ => Texels(GuestImageType.Color3D, new Extent3D(2, 2, 2), ImageViewType.Type3D),
+        };
+        if (texture == "volume a shader writes") request = AsStorage(request);
+        var worker = request;
+        var found = harness.Find(ref request);
+        var resolution = new TextureRequestResolution(request, false, Format.R8Uint, 0x924);
+        Assert.Equal(found, ImageRequestBuilders.ValidateTextureOwner(harness.Images, found, resolution));
+        Assert.True(harness.Image(found).SupportsViewType(request.View));
+
+        // A recording worker finds the same image.
+        Assert.True(harness.Images.TryFindImageForSlice(ref worker, false, out var workerFound));
+        Assert.Equal(found, workerFound);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // A recording worker looks a stencil view up while the render thread replaces images. When the depth image goes between
     // the worker's lookup and its look at what was found, its plane's record goes with it: the item goes to the render
     // thread, whose own lookup finds an image that serves the view.

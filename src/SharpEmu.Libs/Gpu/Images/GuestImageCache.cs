@@ -845,7 +845,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // A stencil view (R8 or S8) of a registered depth image's stencil plane reads the stencil the GPU wrote there. The
     // plane's record (AssociateStencilRange) holds no format of its own, so a backing match never selects it, and an
     // ordinary image made over the plane holds the guest's older bytes. The record leads to the depth image
-    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage).
+    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage). A view the depth
+    // image cannot give (of a volume, a row of texels) is one of another texture, in memory the depth target no longer uses.
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
@@ -861,7 +862,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
-            depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
+            wanted.Type == GuestImageType.Color2D && depth.SupportsViewType(request.View) && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
             wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
     }
