@@ -436,6 +436,9 @@ public sealed class ShaderCompileRequest
 
     // Some drivers keep half denormals by default and apply an explicit 16-bit mode to 32-bit operations too.
     public bool KeepsFloat16Denormals { get; init; }
+
+    // The driver's 16-bit NMin and NMax put -0 below +0, as the guest does. SPIR-V leaves that open.
+    public bool OrdersFloat16Zeros { get; init; }
     public bool PreserveFloat32Denormals { get; init; }
 
     // The device rounds an f16 multiply-add once (VK_KHR_shader_fma shaderFmaFloat16), so with NativeFloat16Conversions the

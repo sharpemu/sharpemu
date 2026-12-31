@@ -800,6 +800,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties2);
             _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
             _keepsFloat16Denormals = KeepsFloat16DenormalsFor(driver.DriverID);
+            _ordersFloat16Zeros = OrdersFloat16ZerosFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
             _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;

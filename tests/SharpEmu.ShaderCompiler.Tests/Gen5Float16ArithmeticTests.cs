@@ -187,6 +187,27 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
     }
 
+    // Where the driver's f16 NMin orders -0 below +0, v_min_f16 is that instruction alone. IEEE mode, whose minimum quiets a
+    // signaling NaN, and other drivers keep the written-out order.
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(true, true, false)]
+    [InlineData(false, false, false)]
+    public void NativeFloat16MinimumIsOneInstruction(bool ordersZeros, bool ieeeMode, bool single)
+    {
+        var (plan, resources, layout) = ResourceTestProgram.Prepare(Decode([0x74000501, SEndpgm]), userDataCount: 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            NativeFloat16Conversions = true, ShaderSignedZeroInfNanPreserveFloat32Supported = true,
+            OrdersFloat16Zeros = ordersZeros, IeeeMode = ieeeMode,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        // Beside the minimum only the EXEC guard of the write selects.
+        var selects = ReadOpcodes(shader.Spirv).Count(opcode => opcode == (ushort)SpirvOp.Select);
+        if (single) Assert.Equal(1, selects);
+        else Assert.True(selects > 3, $"{selects} selects");
+    }
+
     // With NativeFloat16Conversions and shaderFmaFloat16 v_fma_f16, v_pk_fma_f16 and v_pk_fmac_f16 are one OpFmaKHR, without
     // the conversions and the round-to-odd sequence of the f32 form. Without SignedZeroInfNanPreserve for 32 bits, or without
     // shaderFmaFloat16, they keep the f32 form: Vulkan lets GLSL Fma round the product and the sum apart.

@@ -524,6 +524,13 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             ("sdwa mul a.hi b.lo", d => Vop2(0, "VMulF16", d, ca, bc) with { Control = Sdwa(4, 5, 6) }),
             ("sdwa sub c a.hi to the high half", d => Vop2(0, "VSubF16", d, c, ca) with { Control = Sdwa(5, 6, 5) }),
             ("sdwa max b.hi c.lo", d => Vop2(0, "VMaxF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
+            ("min a b", d => Vop2(0, "VMinF16", d, a, b)),
+            ("min -a |b| clamp", d => Vop3With("VMinF16", d, Modifiers(absolute: 2, negate: 1, clamp: true), a, b)),
+            ("min3 a b c", d => Vop3With("VMin3F16", d, Modifiers(), a, b, c)),
+            ("min3 -a b.hi -c to the high half", d => Vop3With("VMin3F16", d, Modifiers(negate: 5, select: 10), a, bc, c)),
+            ("sdwa min b.hi c.lo", d => Vop2(0, "VMinF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
+            ("min a -a", d => Vop3With("VMinF16", d, Modifiers(negate: 2), a, a)),
+            ("pk_min -ab -bc", d => Mix("VPkMinF16", d, [ab, bc], Packed(negateLow: 3, negateHigh: 3))),
         ];
         string[] fastMath = ["mul a -0", "add a -0", "pk_add ab 1.0", "add a -a", "sub a a", "subrev -a -a", "max a -a",
             "pk_add -ab ab", "pk_mul ab -ab", "pk_add ab ab", "pk_add ab -ab", "pk_max ab -ab"];
@@ -586,6 +593,28 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
         Assert.True(differences.Count == 0, string.Join(", ", unequal.Select((n, i) => (n, i)).Where(c => c.n > 0)
             .Select(c => $"{cases[c.i].Name}: {c.n}")) + Environment.NewLine + string.Join(Environment.NewLine, differences));
+    }
+
+    // The minimum and maximum of 2^20 pairs of halves spread over all of them, and of their negations: V_MIN_F16, V_MIN3_F16,
+    // V_PK_MIN_F16 and V_PK_MAX_F16.
+    [Fact]
+    public void HalfMinimumOrdersZerosAndDropsNan()
+    {
+        if (!Ready()) return;
+        const uint groups = 512, count = groups * Lanes, words = 4;
+        var value = Gen5Operand.Vector(6);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop3With("VMinF16", 10, Modifiers(select: 2), value, value),
+            Vop3With("VMin3F16", 11, Modifiers(negate: 2, select: 2), value, value, Gen5Operand.Source(242)),
+            Mix("VPkMinF16", 12, [value, value], new Gen5Vop3pControl(2, 1, 1, 0, false)),
+            Mix("VPkMaxF16", 13, [value, value], new Gen5Vop3pControl(2, 1, 0, 3, false))), new byte[count * words * 4], preserveNan: true);
+        foreach (var first in new[] { 0u, 0x8000_0000u })
+        {
+            pair.Dispatch(first, groups);
+            var (integer, native) = pair.Read();
+            AssertSame(integer, native, word => $"row 0x{first + (uint)word / words:X8} result {word % words}");
+        }
     }
 
     private static Gen5Vop3Control Modifiers(
@@ -700,7 +729,7 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
                     NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
-                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals,
+                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals, OrdersFloat16Zeros = native && vulkan.OrdersFloat16Zeros,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));

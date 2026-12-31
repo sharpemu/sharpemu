@@ -490,6 +490,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _nativeFloat16Conversions,
                 _supportsFmaFloat16,
                 _keepsFloat16Denormals,
+                _ordersFloat16Zeros,
                 _supportsDenormPreserveFloat32,
                 _computeSubgroupQuad,
                 _maximalReconvergence,
@@ -548,6 +549,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     robustBufferAccess2: _robustBufferAccess2Enabled,
                     nativeFloat16Conversions: _nativeFloat16Conversions,
                     keepsFloat16Denormals: _keepsFloat16Denormals,
+                    ordersFloat16Zeros: _ordersFloat16Zeros,
                     denormPreserveFloat32: _supportsDenormPreserveFloat32,
                     fmaFloat16: _supportsFmaFloat16,
                     subgroupQuad: _computeSubgroupQuad,
@@ -877,6 +879,7 @@ internal static unsafe partial class VulkanVideoPresenter
             public bool RobustBufferAccess2Enabled => _inner.RobustBufferAccess2Enabled;
             public bool NativeFloat16Conversions => _inner.NativeFloat16Conversions;
             public bool KeepsFloat16Denormals => _inner.KeepsFloat16Denormals;
+            public bool OrdersFloat16Zeros => _inner.OrdersFloat16Zeros;
             public bool ShaderDenormPreserveFloat32Supported => _inner.ShaderDenormPreserveFloat32Supported;
             public bool SupportsFmaFloat16 => _inner.SupportsFmaFloat16;
             public bool ComputeSubgroupQuad => _inner.ComputeSubgroupQuad;

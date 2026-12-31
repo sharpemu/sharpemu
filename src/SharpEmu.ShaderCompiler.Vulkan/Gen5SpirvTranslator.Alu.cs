@@ -2675,6 +2675,15 @@ public static partial class Gen5SpirvTranslator
 
         private uint EmitMinimumHalfResult(Gen5ShaderInstruction instruction, uint destination, bool ternary)
         {
+            // IEEE mode quiets a signaling NaN instead of dropping it, which NMin does not do.
+            if (_request.OrdersFloat16Zeros && !_request.IeeeMode &&
+                TryGetNativeHalfSources(instruction, ternary ? 3 : 2, selects: false, out var halves))
+            {
+                var minimum = NanIgnoringMinMax(37, halves[0], halves[1], _halfType);
+                if (ternary) minimum = NanIgnoringMinMax(37, minimum, halves[2], _halfType);
+                return EmitNativeHalfResult(instruction, destination, minimum);
+            }
+
             var bits = MinimumHalfBits(ReadModifiedHalfBits(instruction, 0), ReadModifiedHalfBits(instruction, 1));
             if (ternary) bits = MinimumHalfBits(bits, ReadModifiedHalfBits(instruction, 2));
             var (outputModifier, clamp) = instruction.Control switch

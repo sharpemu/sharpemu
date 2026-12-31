@@ -95,6 +95,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
     // ShaderCompileRequest.NativeFloat16Conversions are available.
     public bool NativeFloat16Conversions { get; private init; }
     public bool KeepsFloat16Denormals { get; private init; }
+    public bool OrdersFloat16Zeros { get; private init; }
     public bool ShaderDenormPreserveFloat32 { get; private init; }
 
     // As on the presenter's device: VK_KHR_shader_fma shaderFmaFloat16 with NativeFloat16Conversions
@@ -831,6 +832,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
             SupportsNullDescriptor = nullDescriptor,
             NativeFloat16Conversions = nativeFloat16,
             KeepsFloat16Denormals = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.KeepsFloat16DenormalsFor(driver.DriverID),
+            OrdersFloat16Zeros = SharpEmu.Libs.VideoOut.VulkanVideoPresenter.OrdersFloat16ZerosFor(driver.DriverID),
             SupportsFmaFloat16 = fmaFloat16,
             MaximalReconvergence = maximalReconvergence,
             ShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32,

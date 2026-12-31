@@ -230,6 +230,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
     internal static bool KeepsFloat16DenormalsFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
 
+    // Measured over every pair of halves (NativeFloat16ConversionDeviceTests); other drivers keep the written-out rule.
+    internal static bool OrdersFloat16ZerosFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
+
     // Gradients made from a quad need shaderResourceMinLod where the guest gives a lower level bound.
     internal static bool ComputeSubgroupQuadFor(in PhysicalDeviceSubgroupProperties subgroup, in PhysicalDeviceFeatures features) =>
         features.ShaderResourceMinLod && (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&
