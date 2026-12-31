@@ -1014,7 +1014,7 @@ public sealed partial class GuestImageCache
         var image = _slots[selected];
         return aspect switch
         {
-            ImageAspectFlags.ColorBit => PackedClearValue.TryDecodeBufferColor(image.Description.PixelFormat, packedClear, out _),
+            ImageAspectFlags.ColorBit => TryDecodeWholeFill(image.Description, packedClear, out _),
             ImageAspectFlags.DepthBit => PackedClearValue.TryDecodeDepth(image.Description.PixelFormat, packedClear, out _),
             _ => PackedClearValue.TryDecodeStencil(packedClear, out _),
         };

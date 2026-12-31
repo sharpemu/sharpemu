@@ -1960,6 +1960,8 @@ public static partial class Gen5SpirvTranslator
             return _module.AddInstruction(SpirvOp.Load, _uvec4Type, pointer, 2u, 16u);
         }
 
+        private bool IsConstantInReach(int binding, uint dword) => binding < _request.ConstantReach.Length && dword < _request.ConstantReach[binding];
+
         private bool TryEmitLayoutScalarMemory(Gen5ShaderInstruction instruction, Gen5ScalarMemoryControl control, out string error)
         {
             _deviceAddressInstructionPc = instruction.Pc;
@@ -2030,7 +2032,13 @@ public static partial class Gen5SpirvTranslator
                     {
                         var bindingIndex = (int)entry.Resource;
                         var offset = IAdd(dynamicOffset, UInt(unchecked((uint)control.ImmediateOffsetBytes)));
-                        if (request.Bindings.UsesTableBlock && instruction.Destinations.Count > 1)
+                        if (control.DynamicOffsetRegister is null && control.ImmediateOffsetBytes >= 0 &&
+                            IsConstantInReach(bindingIndex, (uint)control.ImmediateOffsetBytes / sizeof(uint) + (uint)component))
+                        {
+                            var origin = TableBufferByteAddress(bindingIndex, UInt((uint)control.ImmediateOffsetBytes / sizeof(uint) + ((uint)component & ~3u)));
+                            value = Load(_uintType, TableWordPointer(origin, UInt((uint)component & 3), bindingIndex), _glcLoad);
+                        }
+                        else if (request.Bindings.UsesTableBlock && instruction.Destinations.Count > 1)
                         {
                             // A scalar load ignores both low bits, including the entire table bias.
                             var first = IAdd(ShiftRightLogical(offset, UInt(2)), UInt((uint)component & ~3u));

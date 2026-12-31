@@ -26,6 +26,7 @@ internal enum TexturePreparation
     GpuWritten,
     NoShadow,
     StaleEpoch,
+    Written,
 }
 
 internal static class GnmImageProfile
@@ -41,6 +42,8 @@ internal static class GnmImageProfile
     private static long _hashes;
     private static long _hashedBytes;
     private static long _hashTicks;
+    private static long _sourceWatches;
+    private static long _sourceRests;
     private static long _cpuDetiles;
     private static long _cpuDetileTicks;
     private static long _gpuDetiles;
@@ -70,6 +73,16 @@ internal static class GnmImageProfile
         Interlocked.Increment(ref _hashes);
         Interlocked.Add(ref _hashedBytes, (long)bytes);
         Interlocked.Add(ref _hashTicks, Stopwatch.GetTimestamp() - start);
+    }
+
+    internal static void SourceWatched()
+    {
+        if (Enabled) Interlocked.Increment(ref _sourceWatches);
+    }
+
+    internal static void SourceRested()
+    {
+        if (Enabled) Interlocked.Increment(ref _sourceRests);
     }
 
     internal static void CpuDetiled(long start)
@@ -139,6 +152,8 @@ internal static class GnmImageProfile
         var hashes = Interlocked.Exchange(ref _hashes, 0);
         var hashedMb = Interlocked.Exchange(ref _hashedBytes, 0) / (1024.0 * 1024.0);
         var hashMs = Milliseconds(Interlocked.Exchange(ref _hashTicks, 0));
+        var sourceWatches = Interlocked.Exchange(ref _sourceWatches, 0);
+        var sourceRests = Interlocked.Exchange(ref _sourceRests, 0);
         var cpuDetiles = Interlocked.Exchange(ref _cpuDetiles, 0);
         var cpuDetileMs = Milliseconds(Interlocked.Exchange(ref _cpuDetileTicks, 0));
         var gpuDetiles = Interlocked.Exchange(ref _gpuDetiles, 0);
@@ -149,7 +164,8 @@ internal static class GnmImageProfile
             invalidations == 0)
             return;
         Console.Error.WriteLine($"[PERF][GNM_IMAGES] window_s={WindowSeconds} normalize={normalizations}/{normalizeMs:F1}ms " +
-            $"detile_hits={hits} hashes={hashes}/{hashedMb:F1}MB/{hashMs:F1}ms cpu_detiles={cpuDetiles}/{cpuDetileMs:F1}ms " +
+            $"detile_hits={hits} hashes={hashes}/{hashedMb:F1}MB/{hashMs:F1}ms " +
+            $"source_watches=armed:{sourceWatches},rested:{sourceRests} cpu_detiles={cpuDetiles}/{cpuDetileMs:F1}ms " +
             $"gpu_detiles={gpuDetiles} gpu_reused={gpuReused} abandoned={abandoned} invalidations={invalidations} " +
             $"invalidation_reasons={TakeInvalidationReasons()} worker_unprepared={TakeUnprepared()}");
     }

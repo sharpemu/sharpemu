@@ -152,8 +152,17 @@ public static partial class AgcExports
     public static int SubmitGraphicsCommands(CpuContext ctx, ulong commandAddress, uint dwordCount, PacketHandler?[] packetHandlers) =>
         SubmitComputeCommands(ctx, 0, commandAddress, dwordCount, static () => { }, packetHandlers);
 
+    internal static int SubmitGraphicsCommands(CpuContext ctx, ulong commandAddress, uint dwordCount, byte[] pooledCommands, PacketHandler?[] packetHandlers) =>
+        SubmitCommands(ctx, 0, commandAddress, dwordCount, new CommandStreamCompletion(static () => { }, packetHandlers)
+        {
+            Commands = new SubmittedCommandBuffer(pooledCommands) { Length = (int)dwordCount * sizeof(uint), Pooled = true },
+        });
+
     public static int SubmitComputeCommands(CpuContext ctx, uint ownerHandle, ulong commandAddress, uint dwordCount,
-        Action? consumed = null, PacketHandler?[]? packetHandlers = null)
+        Action? consumed = null, PacketHandler?[]? packetHandlers = null) =>
+        SubmitCommands(ctx, ownerHandle, commandAddress, dwordCount, consumed is null ? null : new CommandStreamCompletion(consumed, packetHandlers));
+
+    private static int SubmitCommands(CpuContext ctx, uint ownerHandle, ulong commandAddress, uint dwordCount, CommandStreamCompletion? completion)
     {
         if (HostSessionControl.IsShutdownRequested)
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
@@ -170,7 +179,7 @@ public static partial class AgcExports
                 commandAddress,
                 dwordCount,
                 ++gpuState.SubmissionSequence,
-                consumed is null ? null : new CommandStreamCompletion(consumed, packetHandlers)))
+                completion))
             {
                 return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_CANCELED);
             }

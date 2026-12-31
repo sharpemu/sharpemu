@@ -140,7 +140,7 @@ public sealed class CommandLockTests(HeadlessVulkanFixture fixture) : IClassFixt
             await Task.WhenAll(writers).WaitAsync(timeout);
             Assert.Throws<InvalidOperationException>(() => sink.EnqueueDeferred(AgcExports.GlobalBarrierWork.Instance, false));
             Assert.Throws<InvalidOperationException>(() => write(0x1000, [42], false));
-            var error = Assert.Throws<TargetInvocationException>(() => range.Invoke(thread, [(Action)(() => { }), 0x1000UL, 4UL, rangeKind]));
+            var error = Assert.Throws<TargetInvocationException>(() => range.Invoke(thread, [(Action)(() => { }), 0x1000UL, 4UL, rangeKind, null]));
             Assert.IsType<InvalidOperationException>(error.InnerException);
             Assert.False((bool)type.GetMethod("HasPendingStores")!.Invoke(thread, [0x1000UL, 4UL])!);
             Assert.False((bool)type.GetMethod("HasPendingRange")!.Invoke(thread, [0x1000UL, 4UL])!);

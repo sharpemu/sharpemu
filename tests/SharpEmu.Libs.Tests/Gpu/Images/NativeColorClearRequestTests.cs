@@ -29,6 +29,18 @@ public sealed class NativeColorClearRequestTests
         Assert.Equal(MetadataKind.Dcc, ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request.Description.Metadata.Kind);
     }
 
+    [Fact]
+    public void ACmaskWithItsOwnSliceSizeEndsThere()
+    {
+        var words = RegisterWords.Color(0x100000, 3840, 2160, GuestTileMode.RenderTarget, sliceStart: 1, sliceMax: 2);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x4000800, CmaskSliceBytes = 73728 };
+        var metadata = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request.Description.Metadata;
+        Assert.Equal(MetadataKind.Cmask, metadata.Kind);
+        Assert.True(metadata.NativeColorClear);
+        Assert.Equal(new GuestSpan(0x4000800, 73728 * 3), metadata.Range);
+        Assert.False(ImageRequestBuilders.ColorTarget(words with { CmaskSliceBytes = 0 }, 0xF, 0, false)!.Value.Request.Description.Metadata.NativeColorClear);
+    }
+
     [Theory]
     [InlineData(1u << 14, 0u, 0u)]
     [InlineData(1u << 28, 0u, 0u)]

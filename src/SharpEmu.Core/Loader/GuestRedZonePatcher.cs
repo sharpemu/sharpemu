@@ -999,7 +999,7 @@ internal static partial class GuestRedZonePatcher
 
         Dictionary<ulong, int>? index = null;
         ulong tableAddress;
-        var leaIndex = FindDefinition(decoded, loadIndex - 1, tableRegister, Register.None, knownBranchTargets, factory);
+        var leaIndex = FindTableAddressDefinition(decoded, loadIndex - 1, tableRegister, knownBranchTargets, factory, out var addressRegister);
         if (leaIndex < 0 && bounded && resolvedJumps is not null)
         {
             index = new Dictionary<ulong, int>(decoded.Count);
@@ -1022,7 +1022,7 @@ internal static partial class GuestRedZonePatcher
 
             var lea = decoded[leaIndex].Instruction;
             if (lea.Mnemonic != Mnemonic.Lea || lea.OpCount != 2 || !lea.IsIPRelativeMemoryOperand ||
-                lea.GetOpRegister(0) != tableRegister)
+                lea.GetOpRegister(0) != addressRegister)
             {
                 return false;
             }
@@ -1085,8 +1085,8 @@ internal static partial class GuestRedZonePatcher
             if (instruction.Mnemonic == Mnemonic.Ja)
             {
                 // A branch into the JA skips the compare that set its flags.
-                return !knownBranchTargets.Contains(instruction.IP) &&
-                    TryReadSelectorBound(decoded[index - 1].Instruction, tracked, requiredCompareSize, out entryCount);
+                return TryFindFlagsDefinition(decoded, index, tracked, knownBranchTargets, factory, out var compareIndex) &&
+                    TryReadSelectorBound(decoded[compareIndex].Instruction, tracked, requiredCompareSize, out entryCount);
             }
 
             if (instruction.FlowControl != FlowControl.Next || knownBranchTargets.Contains(instruction.IP))
@@ -1107,6 +1107,38 @@ internal static partial class GuestRedZonePatcher
             }
 
             return TryFindReloadedSlotBound(decoded, index, tracked, knownBranchTargets, out entryCount);
+        }
+
+        return false;
+    }
+
+    private static bool TryFindFlagsDefinition(
+        IReadOnlyList<DecodedInstruction> decoded,
+        int branchIndex,
+        Register selector,
+        IReadOnlySet<ulong> knownBranchTargets,
+        InstructionInfoFactory factory,
+        out int definitionIndex)
+    {
+        for (definitionIndex = branchIndex - 1;
+             definitionIndex >= 0 && definitionIndex > branchIndex - MaximumJumpTableSetupInstructions;
+             definitionIndex--)
+        {
+            if (knownBranchTargets.Contains(decoded[definitionIndex + 1].Instruction.IP))
+            {
+                return false;
+            }
+
+            var instruction = decoded[definitionIndex].Instruction;
+            if (instruction.RflagsModified != RflagsBits.None)
+            {
+                return true;
+            }
+
+            if (instruction.FlowControl != FlowControl.Next || WritesRegister(instruction, selector, factory))
+            {
+                return false;
+            }
         }
 
         return false;
@@ -1514,6 +1546,30 @@ internal static partial class GuestRedZonePatcher
         }
 
         return -1;
+    }
+
+    private static int FindTableAddressDefinition(
+        IReadOnlyList<DecodedInstruction> decoded,
+        int from,
+        Register tableRegister,
+        IReadOnlySet<ulong> knownBranchTargets,
+        InstructionInfoFactory factory,
+        out Register addressRegister)
+    {
+        addressRegister = tableRegister;
+        var definition = FindDefinition(decoded, from, addressRegister, Register.None, knownBranchTargets, factory);
+        while (definition >= 0 && TryGetFullWidthCopy(decoded[definition].Instruction, out _, out var source))
+        {
+            if (knownBranchTargets.Contains(decoded[definition].Instruction.IP))
+            {
+                return -1;
+            }
+
+            addressRegister = source;
+            definition = FindDefinition(decoded, definition - 1, addressRegister, Register.None, knownBranchTargets, factory);
+        }
+
+        return definition;
     }
 
     private static bool IsStoreToMemory(in Instruction instruction) =>

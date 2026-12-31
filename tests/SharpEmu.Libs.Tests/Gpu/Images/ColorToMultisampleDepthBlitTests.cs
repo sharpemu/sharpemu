@@ -244,8 +244,8 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         var depthCopies = ImageTestHarness.WholeImageCopies(depthInfo, 0);
         var stencilCopies = ImageTestHarness.WholeImageCopies(depthInfo, 0);
         stencilCopies[0].ImageSubresource.AspectMask = ImageAspectFlags.StencilBit;
-        var first = DepthValues(3);
-        var second = DepthValues(4);
+        var first = DepthValues(3, (int)(width * height));
+        var second = DepthValues(4, (int)(width * height));
         var stencil = ImageTestHarness.Pattern((int)(width * height), 5);
         harness.UploadImage(depth, first, depthCopies);
         harness.UploadImage(depth, stencil, stencilCopies);
@@ -268,18 +268,55 @@ public sealed class ColorToMultisampleDepthBlitTests : IClassFixture<HeadlessVul
         depth.Backing.Usage &= ~ImageUsageFlags.SampledBit;
         Assert.False(harness.Run(() => planes.TryCopy(depth, color)));
         harness.AssertNoValidationMessages();
+    }
 
-        static byte[] DepthValues(int seed)
+    private static byte[] DepthValues(int seed, int count)
+    {
+        var random = new System.Random(seed);
+        var values = new float[count];
+        for (var index = 0; index < values.Length; index++)
         {
-            var random = new System.Random(seed);
-            var values = new float[width * height];
-            for (var index = 0; index < values.Length; index++)
-            {
-                values[index] = (index % 8) switch { 0 => 0f, 1 => 1f, 2 => MathF.BitDecrement(1f), 3 => 1e-30f, _ => (float)random.NextDouble() };
-            }
-
-            return MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
+            values[index] = (index % 8) switch { 0 => 0f, 1 => 1f, 2 => MathF.BitDecrement(1f), 3 => 1e-30f, _ => (float)random.NextDouble() };
         }
+
+        return MemoryMarshal.AsBytes(values.AsSpan()).ToArray();
+    }
+
+    [Fact]
+    public void DepthPlaneCopies_MoveTheDepthBitsBetweenDepthFormats()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, sampleRateShading: true)) return;
+        const uint width = 67, height = 35;
+        using var harness = new ImageTestHarness(_vulkan);
+        using var planes = new DepthPlaneCopies(harness.Device, harness.Scheduler, harness.Blit);
+        var combinedInfo = DepthTarget(width, height, 1);
+        combinedInfo.PixelFormat = Format.D32SfloatS8Uint;
+        var plainInfo = DepthTarget(width, height, 1);
+        var combined = harness.CreateImage(combinedInfo);
+        var plain = harness.CreateImage(plainInfo);
+        var depthCopies = ImageTestHarness.WholeImageCopies(combinedInfo, 0);
+        var stencilCopies = ImageTestHarness.WholeImageCopies(combinedInfo, 0);
+        stencilCopies[0].ImageSubresource.AspectMask = ImageAspectFlags.StencilBit;
+        var first = DepthValues(6, (int)(width * height));
+        var second = DepthValues(7, (int)(width * height));
+        var stencil = ImageTestHarness.Pattern((int)(width * height), 8);
+        harness.UploadImage(combined, first, depthCopies);
+        harness.UploadImage(combined, stencil, stencilCopies);
+        if ((combined.Backing.Usage & ImageUsageFlags.SampledBit) == 0)
+        {
+            Assert.False(harness.Run(() => planes.TryCopy(combined, plain)));
+            return;
+        }
+
+        Assert.True(harness.Run(() => planes.TryCopy(combined, plain)));
+        Assert.Equal(first, harness.ReadImage(plain, ImageTestHarness.WholeImageCopies(plainInfo, 0), (ulong)first.Length));
+        Assert.Equal(first, harness.ReadImage(combined, depthCopies, (ulong)first.Length));
+
+        harness.UploadImage(plain, second, ImageTestHarness.WholeImageCopies(plainInfo, 0));
+        Assert.True(harness.Run(() => planes.TryCopy(plain, combined)));
+        Assert.Equal(second, harness.ReadImage(combined, depthCopies, (ulong)second.Length));
+        Assert.Equal(stencil, harness.ReadImage(combined, stencilCopies, (ulong)stencil.Length));
+        harness.AssertNoValidationMessages();
     }
 
     // A copy of both planes moves both, and one of a single plane leaves the other plane of the destination as it is.

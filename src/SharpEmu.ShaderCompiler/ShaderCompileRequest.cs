@@ -157,6 +157,7 @@ public sealed class ShaderCompileRequest
         UserDataBase = plan.UserDataBase;
         UserDataCount = plan.UserDataCount;
         ExcludedUserDataRegisters = plan.Graph.ExcludedUserDataRegisters;
+        ConstantReach = plan.HostBoundsConstants && bindings.UsesTableBlock ? FindConstantReach(Program, Memory, resources.Info.Buffers) : [];
         UsesFlattenedTable = RequiresFlattenedTable(plan, resources);
         UsesGlobalDataShare = BindingLayout.UsesGlobalDataShare(Program);
         ReadsShaderBase = BindingLayout.ReadsShaderBase(Program);
@@ -230,6 +231,27 @@ public sealed class ShaderCompileRequest
         plan.BufferCandidateTables.Count == 0 &&
         resources.Info.Images.All(static image => image.IndirectSearchIterations is 0 or DescriptorConstants.DenseImageTable);
 
+    public const uint MaxConstantReach = 16 * 1024;
+
+    private static uint[] FindConstantReach(Gen5ShaderProgram program, MemoryAccessTable memory, IReadOnlyList<BufferResource> buffers)
+    {
+        var reach = new uint[buffers.Count];
+        foreach (var instruction in program.Instructions)
+        {
+            if (instruction.Control is not Gen5ScalarMemoryControl { DynamicOffsetRegister: null, ImmediateOffsetBytes: >= 0 } control) continue;
+            for (var component = 0; component < instruction.Destinations.Count; component++)
+            {
+                if (!memory.TryGetIndex(instruction.Pc, (uint)component, out var index) ||
+                    memory[index] is not { Kind: MemoryResourceKind.ScalarBuffer, PlanningOnly: false, DeviceDescriptor: false } entry ||
+                    entry.Resource >= (uint)reach.Length || buffers[(int)entry.Resource].Written) continue;
+                var end = (uint)control.ImmediateOffsetBytes / sizeof(uint) + (uint)component + 1;
+                if (end <= MaxConstantReach) reach[entry.Resource] = Math.Max(reach[entry.Resource], end);
+            }
+        }
+
+        return reach;
+    }
+
     public bool DynamicStorageImageIndexing { get; }
     public bool NonUniformStorageImageIndexing { get; }
 
@@ -264,6 +286,7 @@ public sealed class ShaderCompileRequest
     public uint UserDataBase { get; }
     public uint UserDataCount { get; }
     public ulong ExcludedUserDataRegisters { get; }
+    public uint[] ConstantReach { get; }
     public bool UsesFlattenedTable { get; }
     public bool UsesGlobalDataShare { get; }
     public bool ReadsShaderBase { get; }

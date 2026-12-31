@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
@@ -44,15 +43,14 @@ internal static class GnmCommandPackets
     private const uint ColorBase = 0x318;
     private const uint ColorStride = 15;
     private const uint ColorCmask = 7;
+    private const uint ColorCmaskSlice = 8;
+    private const uint CmaskSliceTileBytes = 128;
     private const uint ExtentHintHeader = 0xC0001000;
-    private const uint NopOverrunWindow = 0x400;
     private const uint DepthSetupValues = 8;
     private const ulong DepthHintDistance = 12;
     private const int SampleLocationRegisters = 16;
     private static readonly ConcurrentDictionary<string, byte> Reported = new();
     private static readonly ConcurrentDictionary<uint, byte> ReportedConsumption = new();
-    private static readonly ConditionalWeakTable<GpuCommandInterpreter, TargetExtents> Extents = new();
-    private static readonly ConditionalWeakTable<GpuCommandInterpreter, StageResources> HullResources = new();
     private const uint HullResource1 = 0x10A;
     private const uint HullResource2 = 0x10B;
     private const uint HullUserData = 0x10C;
@@ -74,13 +72,13 @@ internal static class GnmCommandPackets
         GnmCommandBufferCopies.Reset(memory);
     }
 
-    private sealed class StageResources
+    internal sealed class StageResources
     {
         public uint Local;
         public uint Hull;
     }
 
-    private sealed class TargetExtents
+    internal sealed class TargetExtents
     {
         private const int MaxKnownHints = 4096;
 
@@ -142,27 +140,45 @@ internal static class GnmCommandPackets
         (GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload) =>
         {
             // GNM uses EOP labels to retire the UI and vertex upload buffers.
-            interpreter.CompletionLabelsRequireGpu = true;
+            _ = GnmRegisterPackets.Of(interpreter);
             var consumed = handler(interpreter, in packet, payload);
             if (GnmDiagnostics.Log && consumed + 1 != packet.Length && ReportedConsumption.TryAdd(PacketHeader.Opcode(packet.Header), 0))
                 Console.Error.WriteLine($"[GNMMODE][TRACE] GNM packet consumed {consumed + 1} dwords " +
                     $"but its header holds {packet.Length}: opcode=0x{PacketHeader.Opcode(packet.Header):X2} address=0x{packet.PacketAddress:X16}. Further occurrences are omitted.");
-            if (consumed >= packet.Remaining || _memory is not { } memory)
-                return consumed;
-            var after = packet.Remaining - consumed - 1;
-            if (after is 0 or >= NopOverrunWindow)
-                return consumed;
-            Span<byte> next = stackalloc byte[sizeof(uint)];
-            var address = packet.PacketAddress + (consumed + 1UL) * sizeof(uint);
-            if (!memory.TryRead(address, next))
-                return consumed;
-            var header = BinaryPrimitives.ReadUInt32LittleEndian(next);
-            if (header >> 30 != 3 || PacketHeader.Opcode(header) != PacketOpcode.Nop || PacketHeader.Length(header) <= after)
-                return consumed;
-            Report("nop-overrun-runtime", $"[GNMMODE][WARN] GNM command buffer ends inside a NOP at execution: address=0x{address:X16} " +
-                $"header=0x{header:X8} length={PacketHeader.Length(header)} remaining={after}; the NOP is dropped. Further occurrences are omitted.");
-            return consumed + after;
+            return consumed;
         };
+
+    internal static bool DropsOverrunningNop(uint header, uint remaining, ulong address)
+    {
+        if (header >> 30 != 3 || PacketHeader.Opcode(header) != PacketOpcode.Nop || PacketHeader.Length(header) <= remaining)
+            return false;
+        Report("nop-overrun-runtime", $"[GNMMODE][WARN] GNM command buffer ends inside a NOP at execution: address=0x{address:X16} " +
+            $"header=0x{header:X8} length={PacketHeader.Length(header)} remaining={remaining}; the NOP is dropped. Further occurrences are omitted.");
+        return true;
+    }
+
+    internal static bool WritesAllSampleLocations(uint offset, int values) =>
+        offset == ContextRegisterOffset.PaScAaSampleLocations0 && values == SampleLocationRegisters;
+
+    internal static bool IsTranslated(uint offset) =>
+        offset is >= ColorBase and < 0x390 or 0x16 or 0x102 or 0x2A5 || TranslatesRepeatably(offset);
+
+    internal static bool TranslatesRepeatably(uint offset) =>
+        offset is ContextRegisterOffset.CbTargetMask or ContextRegisterOffset.CbShaderMask or ContextRegisterOffset.CbColorControl or
+            0x2A8 or 0x2A9 or ShaderStages || IsUnmodeledContextRegister(offset);
+
+    // GCN has a 21-bit count. DIS_WC and the two byte-swap fields occupy bits
+    // that the native DMA decoder includes in its wider byte count.
+    private const uint DmaCountMask = 0x1F_FFFF;
+    private const uint DmaDisableWriteConfirm = 1u << 21;
+    private const uint DmaL2ToL2 = (3u << 29) | (3u << 20);
+
+    // An asynchronous L2 read back to the same address without confirmation
+    // only warms the cache. It neither publishes new bytes nor orders a queue.
+    internal static bool OnlyWarmsCache(in PacketContext packet, ReadOnlySpan<uint> payload) =>
+        (packet.Header & ~2u) == PacketHeader.Make(7, PacketOpcode.DmaData) && payload.Length == 6 &&
+        payload[0] == DmaL2ToL2 && (payload[5] & ~DmaCountMask) == DmaDisableWriteConfirm &&
+        (payload[1] | payload[2]) != 0 && payload[1] == payload[3] && payload[2] == payload[4];
 
     private static uint DmaData(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {
@@ -171,26 +187,17 @@ internal static class GnmCommandPackets
         if (normalized.Header != PacketHeader.Make(7, PacketOpcode.DmaData) || payload.Length != 6)
             return handler(interpreter, in normalized, payload);
 
-        // GCN has a 21-bit count. DIS_WC and the two byte-swap fields occupy bits
-        // that the native DMA decoder includes in its wider byte count.
-        const uint countMask = 0x1F_FFFF;
-        const uint disableWriteConfirm = 1u << 21;
         const uint swapMask = 0xFu << 22;
-        const uint l2ToL2 = (3u << 29) | (3u << 20);
         var command = payload[5];
         if ((command & swapMask) != 0)
             throw new InvalidOperationException($"Unsupported GNM DMA byte swap at 0x{packet.PacketAddress:X16}: command=0x{command:X8}.");
-        if ((command & disableWriteConfirm) == 0)
+        if ((command & DmaDisableWriteConfirm) == 0)
             return handler(interpreter, in normalized, payload);
-
-        // An asynchronous L2 read back to the same address without confirmation
-        // only warms the cache. It neither publishes new bytes nor orders a queue.
-        if (payload[0] == l2ToL2 && (command & ~countMask) == disableWriteConfirm &&
-            (payload[1] | payload[2]) != 0 && payload[1] == payload[3] && payload[2] == payload[4])
+        if (OnlyWarmsCache(in packet, payload))
             return 6;
 
         return handler(interpreter, in normalized,
-            [payload[0], payload[1], payload[2], payload[3], payload[4], command & ~disableWriteConfirm]);
+            [payload[0], payload[1], payload[2], payload[3], payload[4], command & ~DmaDisableWriteConfirm]);
     }
 
     private static uint EventWriteEndOfShader(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
@@ -378,8 +385,9 @@ internal static class GnmCommandPackets
     {
         if (GnmConstantEngine.TryHandleMarker(interpreter, _memory, payload))
             return packet.Length - 1;
-        if (packet.Header == ExtentHintHeader && payload.Length == 1 && Extents.TryGetValue(interpreter, out var extents))
+        if (packet.Header == ExtentHintHeader && payload.Length == 1)
         {
+            var extents = GnmRegisterPackets.Of(interpreter).Extents;
             if (packet.PacketAddress == extents.ColorHintAddress)
             {
                 extents.ColorHintAddress = ulong.MaxValue;
@@ -500,11 +508,19 @@ internal static class GnmCommandPackets
     {
         var offset = RegisterBankLayout.Normalize(payload[0]);
         var normalized = packet with { Header = packet.Header & ~2u };
+        var packets = GnmRegisterPackets.Of(interpreter);
+        var run = packets.TryRunContext(interpreter, in normalized, payload);
+        if (run != 0)
+            return run - 1;
+        if (offset < RegisterBankLayout.ContextRegisterCount && (uint)payload.Length - 1 <= RegisterBankLayout.ContextRegisterCount - offset)
+            packets.Remember(interpreter, offset, payload[1..]);
+        if (GnmDepthTargets.Places(offset, (uint)payload.Length - 1))
+            packets.DepthPlanes.TranslatedGeneration = 0;
         var agcHandler = PacketDispatchTable.Opcodes[PacketOpcode.SetContextRegister]!;
         uint? knownDepthExtent = null;
         if (offset == ContextRegisterOffset.DbZInfo && payload.Length - 1 == DepthSetupValues)
         {
-            var depthExtents = Extents.GetOrCreateValue(interpreter);
+            var depthExtents = packets.Extents;
             depthExtents.DepthHintAddress = packet.PacketAddress + (packet.Length + DepthHintDistance) * sizeof(uint);
             depthExtents.DepthHintTarget = (ulong)payload[1 + (int)(ContextRegisterOffset.DbZReadBase - ContextRegisterOffset.DbZInfo)] << 8;
             if (depthExtents.DepthHints.TryGetValue(depthExtents.DepthHintTarget, out var knownDepth))
@@ -513,17 +529,14 @@ internal static class GnmCommandPackets
         var hasLegacyFields = false;
         for (var index = 1; index < payload.Length; index++)
         {
-            var fieldOffset = offset + (uint)index - 1;
-            if (fieldOffset is >= 0x318 and < 0x390 or ContextRegisterOffset.CbTargetMask or ContextRegisterOffset.CbShaderMask or
-                ContextRegisterOffset.CbColorControl or 0x16 or 0x102 or 0x2A5 or 0x2A8 or 0x2A9 or ShaderStages ||
-                IsUnmodeledContextRegister(fieldOffset))
+            if (IsTranslated(offset + (uint)index - 1))
             {
                 hasLegacyFields = true;
                 break;
             }
         }
 
-        if (offset == ContextRegisterOffset.PaScAaSampleLocations0 && payload.Length - 1 == SampleLocationRegisters)
+        if (WritesAllSampleLocations(offset, payload.Length - 1))
         {
             Span<uint> location = stackalloc uint[2];
             var single = normalized with { Header = PacketHeader.Make(3, PacketOpcode.SetContextRegister) };
@@ -645,7 +658,7 @@ internal static class GnmCommandPackets
             fields[1] = payload[index];
             _ = agcHandler(interpreter, in normalized, fields);
         }
-        var extents = Extents.GetOrCreateValue(interpreter);
+        var extents = packets.Extents;
         var values = (uint)payload.Length - 1;
         var hintedBaseSlot = -1;
         if (startOffset >= ColorBase && startOffset < 0x390 && (startOffset - ColorBase) % ColorStride is 0 or ColorCmask)
@@ -734,6 +747,7 @@ internal static class GnmCommandPackets
             GuestLayoutKey = target.SamplesLog2 == 0 && target.FragmentsLog2 == 0 &&
                 target.SliceStart == 0 && target.SliceMax == 0 && target.MipLevel == 0
                 ? GcnImageDescriptor.ColorLayoutKey(pitch, tileIndex, linear) : 0,
+            CmaskSliceBytes = raw.TryGetValue(start + ColorCmaskSlice, out var cmaskSlice) ? ((cmaskSlice & 0x3FFF) + 1) * CmaskSliceTileBytes : 0,
         };
         interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
         if (!linear && hostTile == GuestTileMode.Linear)
@@ -797,11 +811,19 @@ internal static class GnmCommandPackets
 
     private static uint SetShaderRegisters(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {
+        var packets = GnmRegisterPackets.Of(interpreter);
+        var normalized = packet with { Header = packet.Header & ~2u };
+        var run = packets.TryRunShader(interpreter, in normalized, payload);
+        if (run != 0)
+            return run - 1;
         var offset = payload[0] & 0xFFFF;
         Span<uint> field = stackalloc uint[2];
-        var normalized = packet with { Header = PacketHeader.Make(3, PacketOpcode.SetShaderRegister) };
+        normalized = normalized with { Header = PacketHeader.Make(3, PacketOpcode.SetShaderRegister) };
         for (var index = 1; index < payload.Length; index++, offset++)
         {
+            if (GnmRegisterPackets.TryGetProgramSlot(offset, out var slot))
+                _ = packets.RememberProgram(interpreter, slot, payload[index]);
+
             if (offset is 0x216 or 0x217 or 0x219 or 0x21A)
             {
                 // PS4 compute CU affinity masks are scheduled by the host GPU on Vulkan.
@@ -868,7 +890,7 @@ internal static class GnmCommandPackets
             case not (HullResource2 or LocalResource2):
                 return false;
         }
-        var resources = HullResources.GetOrCreateValue(interpreter);
+        var resources = GnmRegisterPackets.Of(interpreter).Stages;
         if (offset == HullResource2)
         {
             resources.Hull = value;

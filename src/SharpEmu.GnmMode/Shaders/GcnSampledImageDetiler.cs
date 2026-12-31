@@ -7,6 +7,7 @@ using System.IO.Hashing;
 using System.Numerics;
 using SharpEmu.GnmMode.Gpu;
 using SharpEmu.HLE;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -25,6 +26,8 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private const int SampleCount = 16;
     private const int SampleBytes = 64;
     private const int MaxVerifyInterval = 16;
+    private const int WatchPaysAfter = 8;
+    private const int MaxWatchRest = 512;
     private static readonly ConcurrentDictionary<ulong, byte> SynchronizedSources = new();
     private static long _synchronized;
     private static long _epoch;
@@ -35,6 +38,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private readonly ConcurrentDictionary<ulong, ShadowKey> _shadowKeys = new();
     private readonly ConcurrentDictionary<ShadowKey, ulong> _preparedShadows = new();
     private readonly ConcurrentDictionary<ulong, ShadowKey> _preparedKeys = new();
+    private readonly ConcurrentDictionary<ulong, SourceWatch> _sources = new();
     private ulong _reservedBytes;
 
     private readonly record struct ShadowKey(ulong Source, uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels,
@@ -43,6 +47,13 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
     private readonly record struct Shadow(ulong Address, ulong Sample, ulong Content, long Epoch, long Verified, int Interval);
 
     private readonly record struct GpuShadow(ulong Address, Geometry Geometry, GuestBufferCache.ContentMark Source);
+
+    private sealed record SourceWatch(ulong Address, ulong Size, GuestBufferCache Buffers, GuestContentWatch? Pages,
+        GuestBufferCache.GuestBytesMark Bytes, long Armed, long RestUntil, int Breaks)
+    {
+        public bool Holds => Pages is { Holds: true } && ReferenceEquals(GnmGpuWrites.Buffers, Buffers) &&
+            !Buffers.GuestBytesChangedSince(Address, Size, Bytes) && !GnmGpuWrites.Overlap(Address, Size);
+    }
 
     internal static void AdvanceEpoch() => Interlocked.Increment(ref _epoch);
 
@@ -112,6 +123,11 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         if (words.Length < 2)
             return true;
         var address = ((ulong)words[0] | ((ulong)words[1] & 63) << 32) << 8;
+        if (_sources.TryGetValue(address, out var watched) && watched.Holds)
+        {
+            GnmImageProfile.DetileHit();
+            return true;
+        }
         if (_preparedKeys.TryGetValue(address, out var prepared))
         {
             if (_gpuShadows.TryGetValue(prepared, out var existing) && existing.Address == address && existing.Source.Buffer is not null)
@@ -160,6 +176,12 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         if (words.Length < 2)
             return TexturePreparation.Ready;
         var address = ((ulong)words[0] | ((ulong)words[1] & 63) << 32) << 8;
+        if (_sources.TryGetValue(address, out var watched) && watched.Holds)
+        {
+            source = watched.Address;
+            sourceBytes = watched.Size;
+            return TexturePreparation.Ready;
+        }
         var prepared = _preparedKeys.TryGetValue(address, out var key);
         if (!prepared && !_shadowKeys.TryGetValue(address, out key))
             return TexturePreparation.Ready;
@@ -183,6 +205,8 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             return TexturePreparation.GpuWritten;
         if (!_shadows.TryGetValue(key, out var current) || current.Address != address)
             return TexturePreparation.NoShadow;
+        if (watched?.Pages is not null)
+            return TexturePreparation.Written;
         var epoch = Volatile.Read(ref _epoch);
         if (current.Epoch == epoch)
             return TexturePreparation.Ready;
@@ -240,8 +264,9 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
 
         var epoch = Volatile.Read(ref _epoch);
         // Published entries are immutable; ordinary cache reads need no allocation gate.
-        if (!gpuWritten && _shadows.TryGetValue(key, out var current) && current.Epoch == epoch &&
-            (preparedAddress == 0 || current.Address == preparedAddress))
+        SourceWatch? watched = null;
+        if (!gpuWritten && _shadows.TryGetValue(key, out var current) && (preparedAddress == 0 || current.Address == preparedAddress) &&
+            (_sources.TryGetValue(current.Address, out watched) && watched.Pages is not null ? watched.Holds : current.Epoch == epoch))
         {
             destination = current.Address;
             GnmImageProfile.DetileHit();
@@ -252,7 +277,8 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             failure = $"gcn-tile13-source-unreadable:0x{baseAddress:X16}+0x{sourceBytes:X}";
             return false;
         }
-        if (!gpuWritten && _shadows.TryGetValue(key, out var cached) && (preparedAddress == 0 || cached.Address == preparedAddress) && cached.Sample == sample &&
+        if (!gpuWritten && watched?.Pages is null && _shadows.TryGetValue(key, out var cached) &&
+            (preparedAddress == 0 || cached.Address == preparedAddress) && cached.Sample == sample &&
             epoch - cached.Verified < cached.Interval && _shadows.TryUpdate(key, cached with { Epoch = epoch }, cached))
         {
             destination = cached.Address;
@@ -261,6 +287,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         }
 
         var hashStart = GnmImageProfile.Start();
+        var watch = WatchSource(baseAddress, sourceBytes, watched, epoch);
         using var sourceOwner = MemoryPool<byte>.Shared.Rent((int)sourceBytes);
         var source = sourceOwner.Memory.Span[..(int)sourceBytes];
         if (!memory.TryRead(baseAddress, source))
@@ -278,6 +305,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             }, cached))
         {
             destination = cached.Address;
+            KeepSource(destination, watch);
             return true;
         }
 
@@ -326,7 +354,44 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
         }
         GnmImageProfile.CpuDetiled(detileStart);
 
-        return StoreShadow(key, sample, content, epoch, destBytes, linear, out destination, out failure, preparedAddress);
+        if (!StoreShadow(key, sample, content, epoch, destBytes, linear, out destination, out failure, preparedAddress))
+            return false;
+        KeepSource(destination, watch);
+        return true;
+    }
+
+    private void KeepSource(ulong shadow, SourceWatch? watch)
+    {
+        if (watch is null)
+            _sources.TryRemove(shadow, out _);
+        else
+            _sources[shadow] = watch;
+    }
+
+    private static SourceWatch? WatchSource(ulong address, ulong size, SourceWatch? previous, long epoch)
+    {
+        if (GuestGpuMemoryHook.Current is not { } memory || memory.Buffers is not GuestBufferCache buffers)
+            return null;
+        var breaks = previous?.Breaks ?? 0;
+        if (previous is { Pages: null })
+        {
+            if (epoch < previous.RestUntil)
+                return previous;
+        }
+        else if (previous is not null)
+        {
+            breaks = epoch - previous.Armed < WatchPaysAfter ? Math.Min(breaks + 1, 16) : 0;
+            if (breaks > 1)
+            {
+                GnmImageProfile.SourceRested();
+                return previous with { Pages = null, RestUntil = epoch + Math.Min(WatchPaysAfter << breaks, MaxWatchRest), Breaks = breaks };
+            }
+        }
+        var bytes = buffers.MarkGuestBytes();
+        if (memory.WatchContents(address, size) is not { } pages)
+            return null;
+        GnmImageProfile.SourceWatched();
+        return new SourceWatch(address, size, buffers, pages, bytes, epoch, 0, breaks);
     }
 
     private readonly record struct GeometryKey(uint Width, uint Height, uint Pitch, uint Layers, uint SourceLayers, uint Levels, bool Pow2,
@@ -519,6 +584,7 @@ internal sealed class GcnSampledImageDetiler(ICpuMemory memory, Func<ulong, ulon
             return false;
         lock (_gate)
             _gpuShadows[key] = new GpuShadow(address, geometry, buffers.MarkContents(key.Source, geometry.SourceBytes));
+        _sources.TryRemove(address, out _);
         GnmImageProfile.GpuDetiled();
         destination = address;
         return true;

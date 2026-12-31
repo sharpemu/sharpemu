@@ -189,11 +189,11 @@ internal static class ResourceTestProgram
         bool usesDispatchThreadLimits = false, bool bindlessNullDescriptors = false, bool bindlessHeap = false,
         bool callRecords = false, bool callMarks = false, bool scalarDataOnDevice = false, bool tableBlock = false,
         bool usesBufferLengths = false, StableImageDescriptorLimits stableImageLimits = default, bool usesLocalDataShareSpill = false,
-        bool uniformTables = false, bool tableAddress = false)
+        bool uniformTables = false, bool tableAddress = false, bool hostBoundsConstants = false)
     {
         var plan = ShaderResourcePlan.Extract(program, stage, Hash, userDataBase, userDataCount,
             bindlessNullDescriptors: bindlessNullDescriptors, bindlessHeap: bindlessHeap, callRecords: callRecords, callMarks: callMarks,
-            scalarDataOnDevice: scalarDataOnDevice, stableImageLimits: stableImageLimits);
+            scalarDataOnDevice: scalarDataOnDevice, stableImageLimits: stableImageLimits, hostBoundsConstants: hostBoundsConstants);
         var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
         var layout = BindingLayout.Allocate(
             resources.Info,

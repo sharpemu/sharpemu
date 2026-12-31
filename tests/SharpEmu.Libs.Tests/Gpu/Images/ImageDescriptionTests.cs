@@ -421,6 +421,36 @@ public sealed class ImageDescriptionTests
             (clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3));
     }
 
+    [Theory]
+    [InlineData(Format.R16G16B16A16Sfloat, new[] { 0x3C003800u, 0xBC000000u }, 0x3F000000u, 0x3F800000u, 0u, 0xBF800000u)]
+    [InlineData(Format.R16G16B16A16Unorm, new[] { 0xFFFF0000u, 0x0000FFFFu }, 0u, 0x3F800000u, 0x3F800000u, 0u)]
+    [InlineData(Format.R16G16B16A16Uint, new[] { 0x00020001u, 0x00040003u }, 1u, 2u, 3u, 4u)]
+    [InlineData(Format.R32G32B32A32Sfloat, new[] { 1u, 2u, 3u, 4u }, 1u, 2u, 3u, 4u)]
+    [InlineData(Format.R32G32B32A32Sfloat, new[] { 1u, 2u }, 1u, 2u, 1u, 2u)]
+    [InlineData(Format.R32G32Sfloat, new[] { 0x3F800000u }, 0x3F800000u, 0x3F800000u, 0u, 0u)]
+    [InlineData(Format.B10G11R11UfloatPack32, new[] { 0x3C0u | (0x3C0u << 11) | (0x1E0u << 22) }, 0x3F800000u, 0x3F800000u, 0x3F800000u, 0x3F800000u)]
+    [InlineData(Format.R8Unorm, new[] { 0xFFFFFFFFu }, 0x3F800000u, 0u, 0u, 0u)]
+    [InlineData(Format.R8G8B8A8Unorm, new[] { 0xFF0000FFu }, 0x3F800000u, 0u, 0u, 0x3F800000u)]
+    public void AFillOfWholeTexels_IsTheirClear(Format format, uint[] fill, uint red, uint green, uint blue, uint alpha)
+    {
+        Assert.True(PackedClearValue.TryDecodeFill(format, fill, out var clear));
+        Assert.Equal((red, green, blue, alpha), (clear.Uint32_0, clear.Uint32_1, clear.Uint32_2, clear.Uint32_3));
+    }
+
+    [Theory]
+    [InlineData(Format.R8G8B8A8Unorm, new[] { 1u, 2u })]
+    [InlineData(Format.R32G32Uint, new[] { 1u, 2u, 3u, 4u })]
+    [InlineData(Format.R16G16B16A16Sfloat, new[] { 1u, 2u, 3u })]
+    [InlineData(Format.R8Unorm, new[] { 0x01020102u })]
+    [InlineData(Format.R16Sfloat, new[] { 0x3C003800u })]
+    [InlineData(Format.R16G16B16A16Sfloat, new[] { 0x3C003C00u, 0x7E003C00u })]
+    [InlineData(Format.B10G11R11UfloatPack32, new[] { 0x7C1u })]
+    [InlineData(Format.R16G16B16A16SNorm, new[] { 1u, 2u })]
+    [InlineData(Format.BC1RgbaUnormBlock, new[] { 1u, 2u })]
+    [InlineData(Format.R8G8B8A8Unorm, new uint[0])]
+    public void AFillThatIsNotOneClearableTexel_IsLeftToTheBuffer(Format format, uint[] fill) =>
+        Assert.False(PackedClearValue.TryDecodeFill(format, fill, out _));
+
     [Fact]
     public void BufferFillPreservesEveryRepresentableHalfWord()
     {

@@ -515,6 +515,7 @@ public sealed class GuestRedZonePatcherTests
     [InlineData(SelectorShape.Copy32)]
     [InlineData(SelectorShape.SelfCopy32)]
     [InlineData(SelectorShape.StackReload)]
+    [InlineData(SelectorShape.MoveBeforeTheBranch)]
     public unsafe void ResolvesASwitchWhoseSelectorIsCopiedAfterTheBoundsCheck(SelectorShape shape)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -543,6 +544,7 @@ public sealed class GuestRedZonePatcherTests
     [Theory]
     [InlineData(SelectorShape.Copy64UnderCompare32)]
     [InlineData(SelectorShape.ReloadOtherSlot)]
+    [InlineData(SelectorShape.SelectorWrittenBeforeTheBranch)]
     public void KeepsRefusingASwitchWhoseCopiedSelectorIsNotBounded(SelectorShape shape)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
@@ -595,13 +597,15 @@ public sealed class GuestRedZonePatcherTests
     }
 
     // The table address reaches the load through a register copy of the one LEA that defines the copied register.
-    [Fact]
-    public unsafe void ResolvesASwitchWhoseTableAddressIsCopiedFromAnotherRegister()
+    [Theory]
+    [InlineData(TableBase.CopiedFromOneLea)]
+    [InlineData(TableBase.CopiedNextToTheLoad)]
+    public unsafe void ResolvesASwitchWhoseTableAddressIsCopiedFromAnotherRegister(TableBase tableBase)
     {
         if (RuntimeInformation.ProcessArchitecture != Architecture.X64)
             return;
 
-        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, TableBase.CopiedFromOneLea);
+        var function = BuildFarBaseSwitchFunction(SelectorShape.Copy32, tableBase);
         using var image = PatchedImage.Create(function.Code, [(0x2100, 100u)], (SwitchTableOffset, function.Table));
         if (!OperatingSystem.IsWindows())
             return;
@@ -643,6 +647,8 @@ public sealed class GuestRedZonePatcherTests
         StackReload,
         Copy64UnderCompare32,
         ReloadOtherSlot,
+        MoveBeforeTheBranch,
+        SelectorWrittenBeforeTheBranch,
     }
 
     public enum TableBase
@@ -653,6 +659,7 @@ public sealed class GuestRedZonePatcherTests
         CopiedFromOneLea,
         CopiedFromTwoOtherLeas,
         CopiedFromUnknown,
+        CopiedNextToTheLoad,
     }
 
     // switch (ecx) { case 0..3: return *rdx + ecx + 1; default: return 0; } with the table address in r8 loaded more than sixteen
@@ -694,7 +701,7 @@ public sealed class GuestRedZonePatcherTests
             code.AddRange([0x49, 0x89, 0xD3]);                      // mov r11, rdx
             code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
         }
-        else
+        else if (tableBase != TableBase.CopiedNextToTheLoad)
         {
             code.AddRange([0x48, 0x85, 0xD2]);                      // test rdx, rdx
             code.AddRange([0x74, 0x09]);                            // je second
@@ -711,11 +718,28 @@ public sealed class GuestRedZonePatcherTests
         }
 
         code.AddRange([0x83, 0xF9, 0x03]);                          // cmp ecx, 3
+        if (shape == SelectorShape.MoveBeforeTheBranch)
+        {
+            code.AddRange([0x41, 0x89, 0xD2]);                      // mov r10d, edx
+        }
+        else if (shape == SelectorShape.SelectorWrittenBeforeTheBranch)
+        {
+            code.AddRange([0x89, 0xD1]);                            // mov ecx, edx
+        }
+
         var boundsBranch = code.Count;
         code.AddRange([0x77, 0x00]);                                // ja default
+        if (tableBase == TableBase.CopiedNextToTheLoad)
+        {
+            AddLea(0, 1);
+            code.AddRange([0x4D, 0x89, 0xD8]);                      // mov r8, r11
+        }
+
         switch (shape)
         {
             case SelectorShape.Copy32:
+            case SelectorShape.MoveBeforeTheBranch:
+            case SelectorShape.SelectorWrittenBeforeTheBranch:
                 code.AddRange([0x41, 0x89, 0xC9]);                  // mov r9d, ecx
                 code.AddRange([0x4B, 0x63, 0x04, 0x88]);            // movsxd rax, [r8 + r9*4]
                 break;

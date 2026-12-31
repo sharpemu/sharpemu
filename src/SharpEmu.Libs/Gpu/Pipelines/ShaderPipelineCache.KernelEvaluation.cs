@@ -165,10 +165,15 @@ internal sealed partial class ShaderPipelineCache
         uint dimensionZ,
         bool indirect)
     {
-        if (source is null || !program.Available || program.Consumed ||
-            source.Registered.Frontend?.NormalizeBufferDescriptor is not null)
+        if (source is null || !program.Available || program.Consumed)
         {
             return program;
+        }
+
+        if (source.Registered.Frontend?.NormalizeBufferDescriptor is not null)
+        {
+            stores ??= kernel?.Evaluable;
+            kernel = null;
         }
 
         if (kernel is null)
@@ -326,8 +331,11 @@ internal sealed partial class ShaderPipelineCache
         uint dimensionX, uint dimensionY, uint dimensionZ)
     {
         var threadDimensions = input.DispatchThreadDimensions;
+        var frontend = source.Registered.Frontend;
         return new Gen5DispatchRequest
         {
+            NormalizeBuffer = frontend is null ? null : frontend.TryNormalizeBuffer,
+            ExactBufferBounds = frontend is { RequiresExplicitBufferLengths: true },
             UserData = source.UserData,
             SystemRegisters = systemRegisters,
             ThreadsX = input.ThreadsX,

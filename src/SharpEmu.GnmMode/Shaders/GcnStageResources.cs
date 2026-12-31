@@ -20,14 +20,14 @@ internal static class GcnStageResources
 
     internal static void ObserveResource1(ulong address, uint value)
     {
-        if (address != 0)
-            Resources.AddOrUpdate(address, new GcnStageResource(value, 0), (_, old) => old with { Resource1 = value });
+        if (address != 0 && !(Resources.TryGetValue(address, out var known) && known.Resource1 == value))
+            Resources.AddOrUpdate(address, static (_, value) => new GcnStageResource(value, 0), static (_, old, value) => old with { Resource1 = value }, value);
     }
 
     internal static void ObserveResource2(ulong address, uint value)
     {
-        if (address != 0)
-            Resources.AddOrUpdate(address, new GcnStageResource(0, value), (_, old) => old with { Resource2 = value });
+        if (address != 0 && !(Resources.TryGetValue(address, out var known) && known.Resource2 == value))
+            Resources.AddOrUpdate(address, static (_, value) => new GcnStageResource(0, value), static (_, old, value) => old with { Resource2 = value }, value);
     }
 
     internal static bool TryGet(ulong address, out GcnStageResource resource) => Resources.TryGetValue(address, out resource);
