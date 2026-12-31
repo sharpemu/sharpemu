@@ -73,6 +73,8 @@ public static class Gen5VectorObservationAnalysis
     private const uint ExecLow = 126;
     private const uint ExecHigh = 127;
     private const int RegisterCount = 256;
+    // The low halves of the registers, then the high ones.
+    private const int HalfCount = 2 * RegisterCount;
     private const int MaxSweeps = 64;
 
     // Cross-lane reads need every lane. Only a full write replaces the entire dword.
@@ -80,7 +82,16 @@ public static class Gen5VectorObservationAnalysis
         VectorRegisterSet Reads,
         VectorRegisterSet CrossReads,
         VectorRegisterSet Writes,
-        VectorRegisterSet FullWrites);
+        VectorRegisterSet FullWrites)
+    {
+        // The registers of which an instruction reads one half only.
+        public VectorRegisterSet LowReads { get; init; }
+        public VectorRegisterSet HighReads { get; init; }
+
+        // The half a D16 load fills, as an index of the wanted lanes, or -1. It keeps the other half and reads neither.
+        private readonly int _half;
+        public int FilledHalf { get => _half - 1; init => _half = value + 1; }
+    }
 
     // laneOwnLoad: whether the buffer load at a PC has no effect in a lane that does not run (it reads a bound buffer, or asks
     // EXEC before it reports a page). Nothing wants the address of such a lane then.
@@ -106,6 +117,8 @@ public static class Gen5VectorObservationAnalysis
             {
                 effects[index] = effects[index] with { CrossReads = default };
             }
+
+            effects[index] = WithHalves(instructions[index], effects[index]);
         }
 
         if (BuildSuccessors(instructions) is not { } successors ||
@@ -125,7 +138,7 @@ public static class Gen5VectorObservationAnalysis
 
         // The lanes that want each register as a block starts; null until the block has been walked.
         var wantedIn = new int[]?[masks.BlockCount];
-        var wanted = new int[RegisterCount];
+        var wanted = new int[HalfCount];
         var unobserved = new Dictionary<uint, VectorRegisterSet>();
         var settled = false;
         for (var sweep = 0; !settled; sweep++)
@@ -150,7 +163,7 @@ public static class Gen5VectorObservationAnalysis
 
                 if (wantedIn[block] is not { } known || !wanted.AsSpan().SequenceEqual(known))
                 {
-                    wanted.CopyTo(wantedIn[block] ??= new int[RegisterCount], 0);
+                    wanted.CopyTo(wantedIn[block] ??= new int[HalfCount], 0);
                     settled = false;
                 }
             }
@@ -169,11 +182,14 @@ public static class Gen5VectorObservationAnalysis
                 continue;
             }
 
-            for (var register = 0; register < RegisterCount; register++)
+            // The lanes a skipped arm would have run are none.
+            var none = masks.EmptyOnEdge(block, successor);
+            for (var register = 0; register < HalfCount; register++)
             {
                 if (next[register] != Gen5LaneMasks.Empty)
                 {
-                    wanted[register] = masks.Union(wanted[register], masks.BeforeJoin(block, successor, next[register]));
+                    wanted[register] = masks.Union(wanted[register],
+                        masks.Without(masks.BeforeJoin(block, successor, next[register]), none));
                 }
             }
         }
@@ -185,7 +201,7 @@ public static class Gen5VectorObservationAnalysis
     {
         if (masks.Makes(index))
         {
-            for (var register = 0; register < RegisterCount; register++)
+            for (var register = 0; register < HalfCount; register++)
             {
                 wanted[register] = masks.BeforeInstruction(index, wanted[register]);
             }
@@ -193,17 +209,21 @@ public static class Gen5VectorObservationAnalysis
 
         var exec = masks.ExecAt(index);
         var dead = default(VectorRegisterSet);
+        var filled = effect.FilledHalf;
         foreach (var register in effect.Writes)
         {
-            if (masks.Covers(exec, wanted[register]))
+            if (filled >= 0 ? masks.Covers(exec, wanted[filled])
+                : masks.Covers(exec, wanted[register]) && masks.Covers(exec, wanted[register + RegisterCount]))
             {
                 dead = dead.With((uint)register);
             }
         }
 
+        if (filled >= 0) wanted[filled] = masks.Without(wanted[filled], exec);
         foreach (var register in effect.FullWrites)
         {
             wanted[register] = masks.Without(wanted[register], exec);
+            wanted[register + RegisterCount] = masks.Without(wanted[register + RegisterCount], exec);
         }
 
         // V_CNDMASK only needs its second source in lanes that select it.
@@ -211,12 +231,15 @@ public static class Gen5VectorObservationAnalysis
             instruction.Sources is [var other, { Kind: Gen5OperandKind.VectorRegister } taken, ..] && other != taken ? (int)taken.Value : -1;
         foreach (var register in effect.Reads)
         {
-            wanted[register] = masks.Union(wanted[register], register == selected ? masks.SelectedAt(index) : exec);
+            var lanes = register == selected ? masks.SelectedAt(index) : exec;
+            if (!effect.HighReads.Contains((uint)register)) wanted[register] = masks.Union(wanted[register], lanes);
+            if (!effect.LowReads.Contains((uint)register))
+                wanted[register + RegisterCount] = masks.Union(wanted[register + RegisterCount], lanes);
         }
 
         foreach (var register in effect.CrossReads)
         {
-            wanted[register] = Gen5LaneMasks.Every;
+            wanted[register] = wanted[register + RegisterCount] = Gen5LaneMasks.Every;
         }
 
         return dead;
@@ -349,7 +372,9 @@ public static class Gen5VectorObservationAnalysis
             if (source.Kind == Gen5OperandKind.VectorRegister)
             {
                 reads = reads.With(source.Value);
-                if (opcode.Contains("64", StringComparison.Ordinal))
+                // The address of an LDS access and the count of a shift have 32 bits.
+                if (opcode.Contains("64", StringComparison.Ordinal) &&
+                    (index != 0 || instruction.Encoding != Gen5ShaderEncoding.Ds && opcode is not ("VLshlrevB64" or "VLshrrevB64" or "VAshrrevI64")))
                 {
                     reads = reads.With(source.Value + 1);
                 }
@@ -378,11 +403,60 @@ public static class Gen5VectorObservationAnalysis
                 new Effect(reads.Union(writes), reads, writes, default),
             // A FLAT address is a pair, and so is a GLOBAL one without a scalar base; the sources may name only its low half.
             Gen5ShaderEncoding.Flat when instruction.Control is Gen5GlobalMemoryControl memory =>
-                DescribeLoad(opcode, reads.With(memory.VectorAddress).With(memory.VectorAddress + 1), writes),
+                DescribeLoad(opcode, memory is { UsesFlatAddress: false, ScalarAddress: < 125 }
+                    ? reads.With(memory.VectorAddress) : reads.With(memory.VectorAddress).With(memory.VectorAddress + 1), writes),
             Gen5ShaderEncoding.Ds => DescribeLoad(opcode, reads, writes),
             _ => new Effect(reads.Union(writes), default, writes, default),
         };
         return true;
+    }
+
+    // For the walk back: the halves that an instruction reads or fills. Elsewhere a half counts as its register.
+    private static Effect WithHalves(Gen5ShaderInstruction instruction, in Effect effect)
+    {
+        var opcode = instruction.Opcode;
+        if (opcode.EndsWith("D16", StringComparison.Ordinal) || opcode.EndsWith("D16Hi", StringComparison.Ordinal))
+        {
+            // The sub-dword loads; a formatted one can fill both halves.
+            if (!opcode.Contains("Load", StringComparison.Ordinal) || opcode.Contains("Format", StringComparison.Ordinal) ||
+                instruction.Destinations is not [{ Kind: Gen5OperandKind.VectorRegister, Value: var target }]) return effect;
+            var address = instruction.Control switch
+            {
+                Gen5GlobalMemoryControl { UsesFlatAddress: false, ScalarAddress: < 125 } global => default(VectorRegisterSet).With(global.VectorAddress),
+                Gen5GlobalMemoryControl flat => default(VectorRegisterSet).With(flat.VectorAddress).With(flat.VectorAddress + 1),
+                Gen5BufferMemoryControl buffer => (buffer.IndexEnabled || buffer.OffsetEnabled ? default(VectorRegisterSet).With(buffer.VectorAddress) : default)
+                    .Union(buffer.IndexEnabled && buffer.OffsetEnabled ? default(VectorRegisterSet).With(buffer.VectorAddress + 1) : default),
+                _ => new VectorRegisterSet(UInt128.MaxValue, UInt128.MaxValue),
+            };
+            return effect with
+            {
+                Reads = effect.Reads.Except(default(VectorRegisterSet).With(target)).Union(address),
+                FilledHalf = (int)target + (opcode.EndsWith("Hi", StringComparison.Ordinal) ? RegisterCount : 0),
+            };
+        }
+
+        VectorRegisterSet low = default, high = default, whole = effect.Writes.Except(effect.FullWrites);
+        for (var index = 0; index < instruction.Sources.Count; index++)
+        {
+            if (instruction.Sources[index] is not { Kind: Gen5OperandKind.VectorRegister, Value: var register }) continue;
+
+            // Bytes 0 to 3, then the words; 6 is the dword.
+            var part = instruction.Control switch
+            {
+                Gen5SdwaControl sdwa when index < 2 => (index == 0 ? sdwa.Source0Select : sdwa.Source1Select) switch
+                {
+                    0 or 1 or 4 => 0, 2 or 3 or 5 => 1, _ => -1,
+                },
+                Gen5Vop3pControl mix when opcode == "VFmaMixF32" && (mix.OpSelHiMask >> index & 1) != 0 => (int)(mix.OpSelMask >> index & 1),
+                null when opcode == "VCvtF32F16" => 0,
+                _ => -1,
+            };
+            if (part == 0) low = low.With(register);
+            else if (part == 1) high = high.With(register);
+            else whole = whole.With(register);
+        }
+
+        return effect with { LowReads = low.Except(high.Union(whole)), HighReads = high.Except(low.Union(whole)) };
     }
 
     // A load fills its registers; the D16 forms keep a half of them, and so may anything else that returns a value.
@@ -451,16 +525,23 @@ public static class Gen5VectorObservationAnalysis
         var partial =
             opcode.Contains("mac", StringComparison.OrdinalIgnoreCase) ||
             opcode.StartsWith("VDot", StringComparison.Ordinal) ||
-            opcode.Contains("16", StringComparison.Ordinal) ||
-            opcode.Contains("Pk", StringComparison.Ordinal) ||
+            (!WritesDwordFromHalves(opcode) &&
+                (opcode.Contains("16", StringComparison.Ordinal) || opcode.Contains("Pk", StringComparison.Ordinal))) ||
             instruction.Encoding is Gen5ShaderEncoding.Vintrp ||
             instruction.Control is Gen5DppControl or Gen5SdwaControl { DestinationSelect: not 6 } or
-                Gen5SdwaControl { DestinationUnused: not 0 } or Gen5Vop3Control { OperandSelect: not 0 };
+                Gen5SdwaControl { DestinationUnused: not 0 } ||
+            // V_PERMLANE keeps its fetch and bound flags in these bits.
+            (instruction.Control is Gen5Vop3Control { OperandSelect: not 0 } && opcode is not ("VPermlane16B32" or "VPermlanex16B32"));
         // A lane write leaves the other lanes as they are, whether they run or not.
         return opcode == "VWritelaneB32" ? new Effect(reads, cross, writes, default)
             : partial ? new Effect(reads.Union(writes), cross, writes, default)
             : new Effect(reads, cross, writes, writes);
     }
+
+    // The name has a 16-bit type, but it is a source's, a lane count or one of two halves that both are written.
+    private static bool WritesDwordFromHalves(string opcode) =>
+        opcode is "VCvtF32F16" or "VMadU32U16" or "VMadI32I16" or "VPermlane16B32" or "VPermlanex16B32" ||
+        opcode.StartsWith("VCvtPk", StringComparison.Ordinal);
 
     private static Effect DescribeBuffer(Gen5ShaderInstruction instruction, VectorRegisterSet reads, VectorRegisterSet writes)
     {
