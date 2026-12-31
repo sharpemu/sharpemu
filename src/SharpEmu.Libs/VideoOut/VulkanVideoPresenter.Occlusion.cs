@@ -45,6 +45,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal bool LandsWithinSegment(ulong address, ulong size, long first, long item) => _guestPublications.LandsWithin(address, size, first, item);
 
+        internal PendingGuestPublications.Place PlaceOfPublications(ulong address, ulong size, long first, long sequence) =>
+            _guestPublications.PlaceOf(address, size, first, sequence);
+
         internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
         {
             if (OnCommandThread)
@@ -122,7 +125,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 else _scheduler.Finish();
             }
             var size = (ulong)System.Numerics.BitOperations.Log2(instanceMask) * strideBytes + sizeof(ulong);
-            var dump = _guestPublications.Add(queueId, address, size);
+            var dump = _guestPublications.Add(queueId, address, size, NextItemSequence);
             (dump.DumpMask, dump.DumpStride) = (instanceMask, strideBytes);
             try
             {

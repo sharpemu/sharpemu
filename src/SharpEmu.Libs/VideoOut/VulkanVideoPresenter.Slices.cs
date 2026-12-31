@@ -1589,7 +1589,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 // tell: a write inside a range already marked leaves it as it is.
                 var gpuWritten = _bufferCache.EverGpuWritten(address, size);
                 if ((gpuWritten && _bufferCache.HasGpuDirtyBytes(address, size)) ||
-                    (publicationsChanged && HasOverlappingPublications(address, size, includeLabels: true)))
+                    (publicationsChanged && PlaceOfPublications(address, size, 0, read.Sequence) != PendingGuestPublications.Place.Clear))
                 {
                     return false;
                 }
@@ -2523,12 +2523,16 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var publicationOrdinal = _presenter.GuestPublicationOrdinal;
+            // The join completes what is pending in front of the segment, not what the segment itself has.
+            var pending = _presenter.PlaceOfPublications(address, size, _segmentFirstSequence, _itemSequence);
+            if (pending == PendingGuestPublications.Place.InRecording) throw NextSegment("publication in segment");
             // The time of a clock is not known yet: not to a copy of the bytes, and not to the slice that has the clock itself.
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true) || _presenter.NoteTimeRead(address, size))
+            if (pending == PendingGuestPublications.Place.Unknown || _presenter.NoteTimeRead(address, size))
             {
                 throw Serial("pending publication", resumable: true);
             }
 
+            mayCopy &= pending == PendingGuestPublications.Place.Clear;
             if (isWritten)
             {
                 if (_segmentStores.Count != 0 && OverlapsSegmentStore(address, size)) throw Serial("slice store write", resumable: true);
@@ -2561,8 +2565,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var storedPages = _bufferCache.TrackedPages;
             // The render thread publishes GPU ownership before releasing its pending mark.
             // Observe the mark first so a release cannot hide the write from both checks.
-            if (mayCopy && !isWritten && !imageBytes && _presenter._translation.PendingWrites is { } pending &&
-                !pending.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer))
+            if (mayCopy && !isWritten && !imageBytes && _presenter._translation.PendingWrites is { } writes &&
+                !writes.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer))
             {
                 var thread = _presenter._commandThread!;
                 if (thread.HasPendingRange(address, size))

@@ -542,6 +542,118 @@ public sealed partial class ShortSliceTests
         harness.Shutdown();
     }
 
+    public static TheoryData<string, string, bool, bool> PublicationPlaces()
+    {
+        var data = new TheoryData<string, string, bool, bool>();
+        foreach (var place in new[] { "ahead", "inside", "behind" })
+            foreach (var what in new[] { "label", "store", "copy" })
+                for (var way = 0; way < 4; way++) data.Add(place, what, (way & 1) != 0, (way & 2) != 0);
+        return data;
+    }
+
+    // A label, a held-back store or a held-back copy of the stream lands under a binding of a program: in front of the program's slice, between the slice's
+    // first items and the program, or behind it. A worker records the program all the same, and it finds and leaves what it does from the render thread.
+    [Theory]
+    [MemberData(nameof(PublicationPlaces))]
+    public void AProgramOfAWorkerKeepsItsPlaceBesideAPublication(string place, string what, bool written, bool worker)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var (harness, cache) = (presenter.Harness, presenter.Harness.Cache);
+        var page = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var (word, result, foreign, source) = (page + 0x10, page + 0x8000, page + 0xC000, page + 0xE000);
+        var held = what != "label";
+        harness.Write(word, [5, 0, 0, 0]);
+        harness.Write(source, [7, 0, 0, 0]);
+        harness.Write(result, new byte[4]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var (inline, reasons) = (0, "");
+        uint[] Buffer(ulong address, uint bytes) => [(uint)address, (uint)(address >> 32), bytes, 0];
+        presenter.Run(() =>
+        {
+            foreach (var used in new[] { page, result }) cache.FindBuffer(used, 0x100);
+            var program = written ? Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0, 0x10), EndProgram(16))
+                : Program(BufferLoad(0, 0, 0x10), BufferStore(8, 4), EndProgram(16));
+            var stage = MakeAtomicAddStage(presenter, page, out var module, program, userData: [.. Buffer(page, 0x100), .. Buffer(result, 4)]);
+            using var cutter = new Cutter(presenter, record: work =>
+            {
+                inline++;
+                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                else translation.RunDeferred(work);
+            });
+            if (!worker) presenter.InvokeMethod("StopRenderWorkers");
+            cutter.BindToPresenter();
+            try
+            {
+                void Publish() => cutter.AsProducer(() =>
+                {
+                    if (what == "store") Assert.True(host.TryDeferOrderedWrite(0, word, [7, 0, 0, 0]));
+                    else if (what == "label") Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, word, 7, WaitForGpu: true)));
+                    else
+                    {
+                        Assert.False(host.MustHoldTransfer(0, word, 4));
+                        host.CopyBuffer(word, source, 4, false, false);
+                        Assert.True(host.HasPendingMemoryPublication(word, 4));
+                    }
+                });
+                void Barriers()
+                {
+                    for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                }
+
+                if (held)
+                    cutter.AsProducer(() =>
+                    {
+                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, foreign, 3, WaitForGpu: true)));
+                        Assert.True(host.TryReadDeferredLabel(0, foreign, 4, out _, out _));
+                    });
+                if (place == "ahead") Publish();
+                cutter.Call(() => { });
+                Barriers();
+                if (place == "inside") Publish();
+                cutter.Add(DispatchOf(stage, module));
+                if (place == "behind") Publish();
+                Barriers();
+                cutter.Call(() => { });
+                foreach (var slice in cutter.Cut())
+                {
+                    Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                    foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
+                        reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
+                }
+
+                cutter.Run();
+                harness.Scheduler.Finish();
+                harness.Scheduler.RunCompletedOperations();
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+
+        Assert.Equal((worker ? 0 : 17, worker ? ";" : ""), (inline, reasons.Replace(";;", ";")));
+        uint Word(ulong address)
+        {
+            cache.TrySynchronizeCpuRead(address, 4);
+            return BitConverter.ToUInt32(harness.Read(address, 4));
+        }
+
+        if (written) Assert.Equal(place == "behind" ? 7u : 8u, Word(word));
+        else
+        {
+            Assert.Equal(7u, Word(word));
+            // A read goes past a label that has not landed, not past a store.
+            if (place != "behind" && !held) Assert.Contains(Word(result), new[] { 5u, 7u });
+            else Assert.Equal(place == "behind" ? 5u : 7u, Word(result));
+        }
+
+        harness.Shutdown();
+        fixture.Vulkan!.AssertNoValidationMessages();
+    }
+
     // Records one dispatch and the barriers behind it on a worker. Returns how many of them were left to the render thread.
     private static int RunInASlice(PresenterUnderTest presenter, ulong output, uint bytes, ComputeImageClear? clear)
     {
@@ -567,22 +679,26 @@ public sealed partial class ShortSliceTests
     private static AgcExports.DeferredWork Dispatch(PresenterUnderTest presenter, ulong output, uint bytes, ComputeImageClear? clear)
     {
         var stage = MakeAtomicAddStage(presenter, output, out var module, bytes: bytes);
-        return (AgcExports.DeferredWork)Activator.CreateInstance(typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!,
-            new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear,
-                Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } })!;
+        return DispatchOf(stage, module, clear);
     }
 
-    internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint))
+    private static AgcExports.DeferredWork DispatchOf(ShaderStageResources stage, ShaderProgram module, ComputeImageClear? clear = null) =>
+        (AgcExports.DeferredWork)Activator.CreateInstance(typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!,
+            new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear,
+                Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } })!;
+
+    internal static ShaderStageResources MakeAtomicAddStage(PresenterUnderTest presenter, ulong output, out ShaderProgram program, Gen5ShaderProgram? decoded = null, uint bytes = sizeof(uint),
+        uint[]? userData = null)
     {
         decoded ??= Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0), EndProgram(16));
-        var plan = Extract(decoded, userDataCount: 4);
+        uint[] words = userData ?? [(uint)output, (uint)(output >> 32), bytes, 0];
+        var plan = Extract(decoded, userDataCount: (uint)words.Length);
         var snapshot = new ResourceSnapshot();
         var specialization = new ResourceSpecialization();
-        uint[] words = [(uint)output, (uint)(output >> 32), bytes, 0];
         Assert.True(ResourceMaterializer.Materialize(plan, Inputs(words), ref snapshot, ref specialization));
         var resources = ResourceMaterializer.ApplyTo(plan, specialization);
         var layout = BindingLayout.Allocate(resources.Info,
-            BindingLayout.CollectUserDataRegisters(decoded, 0, 4, plan.Graph.ExcludedUserDataRegisters),
+            BindingLayout.CollectUserDataRegisters(decoded, 0, (uint)words.Length, plan.Graph.ExcludedUserDataRegisters),
             BindingLayout.UsesGlobalDataShare(decoded), ShaderCompileRequest.RequiresFlattenedTable(plan, resources),
             BindingLayout.ReadsShaderBase(decoded), 0, false,
             callArgumentCount: BindingLayout.CountCallArguments(decoded), callTargetCount: BindingLayout.CountCallTargets(decoded));
@@ -590,7 +706,7 @@ public sealed partial class ShortSliceTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var info = new ShaderProgramInfo
         {
-            Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = 4, Resources = resources, Bindings = layout,
+            Stage = ShaderStageKind.Compute, Hash = Hash, UserDataCount = (uint)words.Length, Resources = resources, Bindings = layout,
             UsesDeviceAddresses = resources.Info.UsesDeviceAddresses, WritesDeviceAddresses = resources.Info.WritesDeviceAddresses,
             Buffers = resources.Info.Buffers.Select(buffer => new BufferResourceInfo(buffer.Read, buffer.Written,
                 buffer.Atomic, buffer.Formatted, buffer.Scalar, buffer.MaxByteExtent)).ToArray(),

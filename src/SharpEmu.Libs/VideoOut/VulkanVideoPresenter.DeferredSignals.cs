@@ -86,6 +86,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasOverlap(address, size);
 
+        // The place of what this thread posts next. A worker that finds a publication has to know it at once.
+        private long NextItemSequence => OnCommandThread ? _commandThread!.NextSequence : 0;
+
         public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
         {
             SettleFlipDecision(-1, address, size);
@@ -141,10 +144,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _crossQueueWindows is { } windows && windows.TryGetValue(queueId, out var entry) && !entry.Completed;
 
         // What the queue stores next follows a held-back write too.
-        private PendingGuestPublications.Entry HoldWrite(int queueId, ulong address, ulong size, byte[]? payload = null)
+        private PendingGuestPublications.Entry HoldWrite(int queueId, ulong address, ulong size, byte[]? payload = null, long sequence = 0)
         {
             SettleFlipDecision(-1, address, size);
-            var entry = _guestPublications.AddWrite(queueId, address, size, payload, _crossQueueWindows?.GetValueOrDefault(queueId));
+            var entry = _guestPublications.AddWrite(queueId, address, size, payload, _crossQueueWindows?.GetValueOrDefault(queueId), sequence);
             Follow(queueId, entry);
             return entry;
         }
@@ -257,14 +260,10 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
             if (!InCrossQueueOrderWindow(queueId)) return false;
-            var entry = HoldWrite(queueId, address, (ulong)source.Length, source.ToArray());
+            var entry = HoldWrite(queueId, address, (ulong)source.Length, source.ToArray(), NextItemSequence);
             try
             {
-                if (OnCommandThread)
-                {
-                    entry.Sequence = _commandThread!.NextSequence;
-                    _commandThread.PostHeldWrite(entry, () => RecordDeferredWrite(entry));
-                }
+                if (OnCommandThread) _commandThread!.PostHeldWrite(entry, () => RecordDeferredWrite(entry));
                 else RecordDeferredWrite(entry);
             }
             catch (Exception exception)
@@ -353,7 +352,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // The time of a clock is known by then.
             var clock = write.IsClock ? _endOfPipeClock : null;
             var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value,
-                write.WaitForGpu || (size != 0 && HasSignal(write.Kind)), clock: clock is not null);
+                write.WaitForGpu || (size != 0 && HasSignal(write.Kind)), clock: clock is not null, NextItemSequence);
             if (entry is null) return false;
             var captured = write;
             try
