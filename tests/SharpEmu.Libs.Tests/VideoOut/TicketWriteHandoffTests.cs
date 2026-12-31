@@ -177,8 +177,9 @@ public sealed class TicketWriteHandoffTests
         Set(images, "_lock", imageLock);
         Set(images, "_slots", slots);
         Set(host, "_imageCache", images);
-        owners.GetOrCreate(address >> ImagePageOwnerTable.PageBits)
-            .Add(slots.Insert((CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage))));
+        var page = owners.GetOrCreate(address >> ImagePageOwnerTable.PageBits);
+        page.Add(slots.Insert((CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage))));
+        page.Blocks = ulong.MaxValue;
         pages.ForEachUploadRange(address, sizeof(uint), false, (_, _) => { }, () => { });
         var reads = new ResolveReadLog();
         reads.Add(address, word, clean: true);

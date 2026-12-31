@@ -51,17 +51,19 @@ public static unsafe class HostLaneReservation
 
     private static int _renderThread;
 
-    // Whether the calling thread is the only one of the title that may run on the reserved lanes.
     internal static bool IsRenderThread => Volatile.Read(ref _renderThread) == Environment.CurrentManagedThreadId;
+
+    // Whether the calling thread is the only one of the title that may run on the reserved lanes.
+    internal static bool OwnsReservedLanes => Active && IsRenderThread;
 
     public static void ApplyToRenderThread()
     {
+        Volatile.Write(ref _renderThread, Environment.CurrentManagedThreadId);
         if (!Active)
         {
             return;
         }
 
-        Volatile.Write(ref _renderThread, Environment.CurrentManagedThreadId);
         var thread = GetCurrentThread();
         _ = SetThreadAffinityMask(thread, (nuint)ReservedMask);
         _ = SetThreadPriority(thread, ThreadPriorityHighest);

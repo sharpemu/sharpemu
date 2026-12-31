@@ -183,7 +183,7 @@ public sealed partial class GuestImageCache
         // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
             {
                 TakeNewerStencilPlaneRecord(candidate, request, ref result);
             }
@@ -205,7 +205,7 @@ public sealed partial class GuestImageCache
 
         if (!TryReuseLookupForSlice(ref request, exactFormat, out result))
         {
-            var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
+            var candidates = FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false);
             foreach (var candidate in candidates)
             {
                 if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat) &&
@@ -507,7 +507,7 @@ public sealed partial class GuestImageCache
     private bool ServesAlone(in ImageRequest request, ResourceSlotIdentifier imageIdentifier)
     {
         if (request.Description.FirstLevel != 0 || _slots[imageIdentifier].DimensionTwin is not null) return false;
-        foreach (var other in CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size, includeParked: true))
+        foreach (var other in FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false, includeParked: true))
         {
             if (other == imageIdentifier) continue;
             var stays = TryResolveOverlapForSlice(request.Description, request.Role, other, ResourceSlotIdentifier.Invalid, exactFormat: false,
@@ -555,39 +555,6 @@ public sealed partial class GuestImageCache
         request.View = memo.View;
         result = memo.Result;
         return true;
-    }
-
-    private ImageQueryResults CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
-    {
-        var result = new ImageQueryResults();
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
-        {
-            return result;
-        }
-
-        for (var page = first; page < lastExclusive; page++)
-        {
-            var owners = _pageOwners.Find(page);
-            if (owners == null)
-            {
-                continue;
-            }
-
-            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
-            {
-                var imageIdentifier = owners[ownerIndex];
-                var image = _slots.TryGet(imageIdentifier);
-                if (image == null || (image.Parked && !includeParked) || page != Math.Max(first, image.Description.Data.Address >> ImagePageOwnerTable.PageBits) ||
-                    !image.Overlaps(address, size))
-                {
-                    continue;
-                }
-
-                result.Add(imageIdentifier);
-            }
-        }
-
-        return result;
     }
 
     // The join reads the keys of a native clear back in front of its item (SynchronizeColorMetadata).
@@ -941,7 +908,7 @@ public sealed partial class GuestImageCache
             if (use.UsesStencil)
             {
                 var association = ResourceSlotIdentifier.Invalid;
-                foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
+                foreach (var candidate in FindImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size, pageOverlap: false))
                 {
                     if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
                     {
@@ -982,7 +949,7 @@ public sealed partial class GuestImageCache
         if (!IsValidRange(range.Address, range.Size) || !_pageOwners.MayHaveGpuWrites(range.Address, range.Size)) return range;
         var (begin, end) = (range.Address, range.End);
         using var held = _lock.Read();
-        foreach (var identifier in CollectImagesInRange(range.Address, range.Size, includeParked: true))
+        foreach (var identifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: true))
         {
             var image = _slots[identifier];
             if (!image.IsGpuModified) continue;
@@ -1003,7 +970,7 @@ public sealed partial class GuestImageCache
 
         using var held = _lock.Read();
         List<ResourceSlotIdentifier>? traced = SharpEmu.HLE.BranchPathCounters.Enabled ? [] : null;
-        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var image = _slots[imageIdentifier];
             if (IsPublishedBy(imageIdentifier, image, address, size, wholeImages, exactImages: true))
@@ -1032,7 +999,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Read();
         var selected = ResourceSlotIdentifier.Invalid;
         ImageAspectFlags aspect = 0;
-        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var owner = _slots.TryGet(imageIdentifier);
             if (owner == null)

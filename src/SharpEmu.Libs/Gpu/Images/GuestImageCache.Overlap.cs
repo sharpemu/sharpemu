@@ -441,7 +441,7 @@ public sealed partial class GuestImageCache
     private bool FitsHeldLayers(in ImageRequest request, ref ImageDescription fitted)
     {
         using var held = _lock.Read();
-        foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+        foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
         {
             ref readonly var image = ref _slots[candidate].Description;
             var resized = request.Description;

@@ -105,7 +105,7 @@ public sealed partial class GuestImageCache
     {
         var found = new HashSet<ResourceSlotIdentifier>();
         var candidates = new HashSet<ResourceSlotIdentifier>();
-        foreach (var id in CollectImagesInRange(address, size))
+        foreach (var id in FindImagesInRange(address, size, pageOverlap: false))
         {
             found.Add(id);
             var image = _slots[id];

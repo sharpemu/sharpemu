@@ -19,6 +19,15 @@ public sealed class PageOwnerList
 
     public bool IsEmpty => Count == 0;
 
+    // The blocks of the page that hold bytes of an owner (ImagePageOwnerTable.BlocksOn). Read without the lock.
+    private ulong _blocks;
+
+    public ulong Blocks
+    {
+        get => Volatile.Read(ref _blocks);
+        set => Volatile.Write(ref _blocks, value);
+    }
+
     public bool UsesOverflow => _overflow != null;
 
     public ResourceSlotIdentifier this[int index] => _overflow != null ? _overflow[index] : _inline[index];
@@ -116,6 +125,16 @@ public sealed class ImagePageOwnerTable
     public long EverOwnedPageCount => Volatile.Read(ref _everOwnedPageCount);
 
     public static bool IsValidPage(ulong page) => page < PageCount;
+
+    // One bit for each 16 KiB of the page that the range touches.
+    public static ulong BlocksOn(ulong page, ulong address, ulong size)
+    {
+        const int BlockBits = PageBits - 6;
+        var start = page << PageBits;
+        var first = Math.Max(address, start) - start >> BlockBits;
+        var last = Math.Min(address + size, start + (1UL << PageBits)) - 1 - start >> BlockBits;
+        return ulong.MaxValue << (int)first & ulong.MaxValue >> 63 - (int)last;
+    }
 
     public PageOwnerList? Find(ulong page) =>
         IsValidPage(page) && _firstLevel[page >> SecondLevelBits] is { } bucket ? bucket[page & (BucketEntries - 1)] : null;

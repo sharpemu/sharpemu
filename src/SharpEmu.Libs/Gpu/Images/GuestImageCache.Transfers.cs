@@ -907,7 +907,7 @@ public sealed unsafe partial class GuestImageCache
     public bool TrySynchronizeBufferFromImage(GpuBuffer buffer, ulong address, ulong size)
     {
         // Only an image beginning at address qualifies. Validate the entire caller range before narrowing the lookup.
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out _, out _) || !_pageOwners.MayHaveOwners(address, 1))
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out _, out _) || !MayOwnPages(address, 1))
         {
             return false;
         }
@@ -1195,6 +1195,7 @@ public sealed unsafe partial class GuestImageCache
 
         // The words beside the image are still read from the memory.
         PublishStaleHtiles(address, size);
+        if (!MayOwnPages(address, size)) return false;
         using var held = _lock.Hold();
         var selected = ResourceSlotIdentifier.Invalid;
         ImageAspectFlags aspect = 0;

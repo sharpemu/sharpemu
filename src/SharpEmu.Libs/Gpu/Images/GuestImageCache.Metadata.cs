@@ -1050,6 +1050,7 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.ReadOnlyViolation("metadata clear");
         }
 
+        if (!MayOverlapMetadata(address, Math.Max(size, 1UL))) return false;
         using var held = _lock.Hold();
         var fillStart = address;
         var firstSlice = 0u;

@@ -122,7 +122,7 @@ public sealed class GuestImageCacheLockTests : IClassFixture<HeadlessVulkanFixtu
         var address = harness.MapBacked(0x10000, ReadWrite);
         var fatal = Assert.Throws<SchedulerFatalException>(() => harness.Worker.Run(() =>
         {
-            harness.Scheduler.QueueCompletionAction(() => harness.Images.QueryRegion(address, 4));
+            harness.Scheduler.QueueCompletionAction(() => harness.Images.InvalidateMemory(address, 4));
             using var scope = harness.Images.HoldLockForTest();
             harness.Scheduler.Finish();
         }));

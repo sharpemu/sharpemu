@@ -66,10 +66,6 @@ public sealed partial class GuestImageCacheTests : IClassFixture<HeadlessVulkanF
         Assert.Equal(new[] { firstId }, harness.ImagesInRange(address, 4));
         Assert.True(harness.Images.RemovePageOwner(address, stale));
 
-        harness.Images.QueryEpoch = uint.MaxValue;
-        Assert.Equal(new[] { firstId }, harness.ImagesInRange(address, 4));
-        Assert.Equal(1u, harness.Images.QueryEpoch);
-
         var exact = compatible;
         var exactId = harness.Find(ref exact, exactFormat: true);
         Assert.True(exactId.IsValid);
@@ -98,6 +94,53 @@ public sealed partial class GuestImageCacheTests : IClassFixture<HeadlessVulkanF
         var comparedRequest = ImageRequestBuilders.NullTexture(new ShaderImageShape(false, true, true, false, false, TextureNumericClass.Float,
             DepthCompare: true, CubeView: true));
         Assert.NotEqual(0ul, harness.Image(harness.Find(ref comparedRequest)).GetOrCreateView(comparedRequest.View).Handle);
+        harness.Shutdown();
+    }
+
+    // The images are listed by the megabyte, and most stores of a title go to other data in one with an image. They do not wait for the lock. A store on a page
+    // of an image finds it, on those that it shares at its ends as well, and also when another image of the megabyte has gone.
+    [Fact]
+    public async Task AStoreBesideAnImageDoesNotWaitForTheImageLock()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var megabyte = (harness.MapBacked(0x300000, ReadWrite) + 0xfffff) & ~0xffffful;
+        harness.Images.InsertImageForTest(Ownership(megabyte + 0xfc100, 0x8000));
+        var small = harness.Images.InsertImageForTest(Ownership(megabyte + 0x40000, 0x1000));
+        bool Store(ulong offset) => harness.ImageStore.MarkCpuWrite(megabyte + offset, 8);
+        async Task StoresPass(params ulong[] offsets)
+        {
+            using var locked = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            harness.Worker.Post(() =>
+            {
+                using var held = harness.Images.HoldLockForTest();
+                locked.Set();
+                release.Wait();
+            });
+            var stores = Task.CompletedTask;
+            try
+            {
+                Assert.True(locked.Wait(5000));
+                stores = Task.Run(() => Assert.All(offsets, offset => Assert.False(Store(offset))));
+                await stores.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                release.Set();
+                await stores.WaitAsync(TimeSpan.FromSeconds(5));
+                harness.Worker.Run(() => { });
+            }
+        }
+
+        await StoresPass(0, 0x3bff8, 0x44000, 0xfbff8, 0x108000);
+        Assert.All((ulong[])[0x40ff8, 0xfc000, 0xffff8, 0x100000, 0x104ff8], offset => Assert.True(Store(offset)));
+        harness.Images.DeleteImageForTest(small);
+        // Until the frame ends another image can have taken its place.
+        Assert.False(harness.Images.IgnoresCpuWrites(megabyte + 0x40000, 8));
+        harness.Worker.Run(() => harness.Images.RunGarbageCollector());
+        await StoresPass(0x40000);
+        Assert.All((ulong[])[0xfc000, 0x100000], offset => Assert.True(Store(offset)));
         harness.Shutdown();
     }
 

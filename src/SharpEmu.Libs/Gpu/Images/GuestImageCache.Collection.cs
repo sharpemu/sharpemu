@@ -29,6 +29,7 @@ public sealed partial class GuestImageCache
     {
         using var held = _lock.Hold();
         var tick = endsFrame ? _collectionTick++ : _collectionTick;
+        if (endsFrame) UnmarkLeftBlocks();
         if (endsFrame && SharpEmu.Libs.VideoOut.RenderPhaseProfile.Enabled && tick % 300 == 0)
             ReportImageMemory("collection", true, tick);
         if (endsFrame) TrimExpiredPools(Environment.TickCount64);
@@ -387,20 +388,6 @@ public sealed partial class GuestImageCache
         var page = address >> ImagePageOwnerTable.PageBits;
         InvalidateLookups(page << ImagePageOwnerTable.PageBits, (page + 1) << ImagePageOwnerTable.PageBits);
         return _pageOwners.Find(page)?.Remove(imageIdentifier) == true;
-    }
-
-    internal uint QueryEpoch
-    {
-        get
-        {
-            using var held = _lock.Hold();
-            return _queryEpoch;
-        }
-        set
-        {
-            using var held = _lock.Hold();
-            _queryEpoch = value;
-        }
     }
 
     internal ResourceSlotIdentifier InsertImageForTest(in ImageDescription description)
