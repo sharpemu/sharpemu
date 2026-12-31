@@ -624,7 +624,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         {
             // Reuse a completed drain only while its next command buffer and callback queues stay unused.
             if (_lastMemoryDrainTick == CurrentTick && !_command.IsInvalid && !_command.HasPendingCommands &&
-                _pending.Count == 0 && _parked.Count == 0 && _priority.Count == 0 && !_priorityActive)
+                _pending.Count == 0 && _priority.Count == 0 && !_priorityActive)
             {
                 return;
             }

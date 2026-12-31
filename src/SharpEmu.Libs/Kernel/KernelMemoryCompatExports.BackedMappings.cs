@@ -455,10 +455,15 @@ public static partial class KernelMemoryCompatExports
         }
         using (GuestMemoryProfile.Measure(GuestMemoryProfile.Operation.KernelUnmapGpuNotification))
         {
-            foreach (var region in regions)
+            for (var index = 0; index < regions.Length;)
             {
-                if (_directMappingTransaction) UnregisterFreeRange(region.Address, region.Length);
-                else GuestGpuMemoryHook.NoteUnmapped(region.Address, region.Length);
+                var start = regions[index].Address;
+                var end = start + regions[index].Length;
+                var isReserved = regions[index].IsReserved;
+                while (++index < regions.Length && !isReserved && !regions[index].IsReserved && regions[index].Address == end)
+                    end += regions[index].Length;
+                if (_directMappingTransaction) UnregisterFreeRange(start, end - start);
+                else GuestGpuMemoryHook.NoteUnmapped(start, end - start);
             }
         }
         // Mappings that follow each other go in one host call: their views (one view may hold several mappings, see
