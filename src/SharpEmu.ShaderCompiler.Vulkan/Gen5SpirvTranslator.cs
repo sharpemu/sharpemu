@@ -5164,6 +5164,14 @@ public static partial class Gen5SpirvTranslator
                     IsDescriptorBound(descriptorWord3, control.SplitDescriptorFormat), size, ULong(0));
                 descriptorWord3 = UInt(TypedLoadWord3(control.TypedFormat));
             }
+
+            // A lane that does not run reads an empty buffer: it reports no page, whatever its address register holds
+            // (IsLaneOwnBufferLoad).
+            if (!_execKnownFull && instruction.Opcode.Contains("Load", StringComparison.Ordinal))
+            {
+                size = _module.AddInstruction(SpirvOp.Select, _ulongType, Load(_boolType, _exec), size, ULong(0));
+            }
+
             var scalarOffset = instruction.Sources.Count > 2
                 ? GetRawSource(instruction, 2)
                 : UInt(0);
@@ -11485,12 +11493,21 @@ public static partial class Gen5SpirvTranslator
                 _observationPlanBuilt = true;
                 _observationPlan = ExecSelectElimination && !_pixelExecExcludesHelpers
                     ? Ir.Gen5VectorObservationAnalysis.Analyze(AnalysisProgram, _waveLaneCount == 32, MoveRelativeOffsets(),
-                        launchIsFull: !_canExpandLaunchMask, quads: _stage == Gen5SpirvStage.Pixel || UseComputeQuad)
+                        launchIsFull: !_canExpandLaunchMask, quads: _stage == Gen5SpirvStage.Pixel || UseComputeQuad, IsLaneOwnBufferLoad)
                     : null;
             }
 
             return _observationPlan;
         }
+
+        // A buffer load that has no effect in a lane that does not run, whatever address the lane holds: one that
+        // TryEmitBufferMemory lowers to a bound buffer or to TryEmitDeviceDescriptorBufferMemory.
+        private bool IsLaneOwnBufferLoad(uint pc) =>
+            _request.Memory.TryGetIndex(pc, 0, out var index) &&
+            _request.Memory[index] is { PlanningOnly: false, Access: MemoryAccess.Read } memory &&
+            (memory.DeviceDescriptor ||
+             (memory.BufferDescriptor?.ChooseStrategy(memory.Typed, memory.Formatted, atomic: false) ?? BufferLoweringStrategy.NativeBinding) ==
+                 BufferLoweringStrategy.NativeBinding && TryResolveLayoutBuffer(pc, out _, out _));
 
         private void StoreV(uint register, uint value, bool guardWithExec = true, bool preserveSavedLanes = false)
         {

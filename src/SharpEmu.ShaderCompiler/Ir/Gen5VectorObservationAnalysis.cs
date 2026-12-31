@@ -82,8 +82,11 @@ public static class Gen5VectorObservationAnalysis
         VectorRegisterSet Writes,
         VectorRegisterSet FullWrites);
 
+    // laneOwnLoad: whether the buffer load at a PC has no effect in a lane that does not run (it reads a bound buffer, or asks
+    // EXEC before it reports a page). Nothing wants the address of such a lane then.
     public static Gen5VectorObservationPlan? Analyze(Gen5ShaderProgram program, bool wave32,
-        IReadOnlyDictionary<uint, uint[]>? relativeOffsets = null, bool launchIsFull = true, bool quads = true)
+        IReadOnlyDictionary<uint, uint[]>? relativeOffsets = null, bool launchIsFull = true, bool quads = true,
+        Func<uint, bool>? laneOwnLoad = null)
     {
         var instructions = program.Instructions;
         if (instructions.Count == 0)
@@ -97,6 +100,11 @@ public static class Gen5VectorObservationAnalysis
             if (!TryDescribe(instructions[index], relativeOffsets, out effects[index], quads))
             {
                 return null;
+            }
+
+            if (instructions[index].Control is Gen5BufferMemoryControl && laneOwnLoad?.Invoke(instructions[index].Pc) == true)
+            {
+                effects[index] = effects[index] with { CrossReads = default };
             }
         }
 
