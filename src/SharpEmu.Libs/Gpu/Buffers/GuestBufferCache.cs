@@ -2202,6 +2202,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         !ReferenceEquals(FindOwner(guestAddress, size), buffer) ||
         buffer.GpuWrites != mark.Writes && buffer.LastGpuWriteTickIn(buffer.Offset(guestAddress), size) >= mark.Tick;
 
+    public readonly record struct GuestBytesMark(long HostWrites, long GpuChanges);
+
+    public GuestBytesMark MarkGuestBytes() => new(HostWrites.Ordinal, GpuRangeChanges.Ordinal);
+
+    public bool GuestBytesChangedSince(ulong guestAddress, ulong size, in GuestBytesMark mark) =>
+        HostWrites.WrittenSince(guestAddress, size, mark.HostWrites) || GpuRangeChanges.WrittenSince(guestAddress, size, mark.GpuChanges);
+
     public void ProcessFaultBuffer() => _faults.ProcessFaultBuffer();
     internal ulong KeptStoreOffset => _faults.KeptStoreOffset;
 
