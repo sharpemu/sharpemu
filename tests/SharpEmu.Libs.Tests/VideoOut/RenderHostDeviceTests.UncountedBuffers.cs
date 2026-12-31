@@ -26,6 +26,7 @@ public sealed unsafe partial class RenderHostDeviceTests
     [InlineData(true, null)]
     [InlineData(true, "retire")]
     [InlineData(true, "map")]
+    [InlineData(true, "leave")]
     public void AStoreThroughAnUncountedBufferIsThereForTheNextDispatch(bool worker, string? change)
     {
         if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
@@ -77,6 +78,17 @@ public sealed unsafe partial class RenderHostDeviceTests
                 {
                     harness.Cache.HoldDeviceAddressWindow(target);
                     for (var tick = 0; tick < 161; tick++) harness.Cache.RunGarbageCollector();
+                }
+                if (change == "leave")
+                {
+                    harness.Cache.HoldDeviceAddressWindow(target);
+                    for (var frame = 0; frame < UnreadPageRule.WrittenStreak + UnreadPageRule.WatchFrames; frame++)
+                    {
+                        harness.Store.MarkCpuWrite(target, 4);
+                        harness.Cache.PrepareBda([new GuestSpan(mapping, 0x40000)]);
+                        harness.Cache.RunGarbageCollector();
+                    }
+                    Assert.True(harness.Cache.HasLeftPages);
                 }
                 _ = harness.Cache.ObtainBuffer(counts, 0x20000, isWritten: false, allowStream: false);
 

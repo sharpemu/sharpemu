@@ -2448,7 +2448,10 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // stores or loads, the pages there get their buffers before it runs. Those that have one keep it.
     internal void HoldDeviceAddressWindow(ulong address)
     {
-        for (var end = DeviceAddressWindowEnd(address); address < end;)
+        var end = DeviceAddressWindowEnd(address);
+        // A page that the sweeps leave alone has a buffer, but nothing in the page table.
+        if (address < end && HasLeftPages) _tracker.NoteLeftPagesUsed(address, end - address);
+        while (address < end)
         {
             if (FindOwner(address, 1) is { } owner)
             {
@@ -2463,7 +2466,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
-    // Whether that has nothing left to do, for a thread that cannot make buffers.
+    internal bool HasLeftPages => _tracker.UnreadPages is { LeavesPages: true };
+
+    // Whether that has nothing left to do, for a thread that cannot make buffers. Pages left alone are for the join.
     internal bool HoldsDeviceAddressWindow(ulong address, BufferSnapshot buffers)
     {
         for (var end = DeviceAddressWindowEnd(address); (address = buffers.FindGap(address, end)) < end; address = (address | (CachingPageSize - 1)) + 1)
@@ -2848,6 +2853,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public void EndUploadBatch()
     {
+        // The dispatch behind the batch can use a page that a binding has just taken back.
+        if (_uploadBatchDepth == 1) RestoreUsedPages();
         if (--_uploadBatchDepth == 0 && !_inDeviceAddressSweep)
         {
             CloseSweepBarrier();

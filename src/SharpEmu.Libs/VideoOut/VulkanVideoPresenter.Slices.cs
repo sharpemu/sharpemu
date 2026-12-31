@@ -2029,10 +2029,10 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             Recording.EndRendering();
             EnsureBatchedGuestCommands();
-            // A page can be mapped or its buffer retired after the worker checked its snapshot.
+            // A page can be mapped, its buffer retired or its entry taken out after the worker checked its snapshot.
             // Restore coverage before the sweep uploads new buffers. The shader uses the live page table.
             if (requests.UncountedStarts is { Count: > 0 } starts &&
-                (requests.BufferSerial != _bufferCache.RegistrationSerial || requests.MappingVersion != (GuestGpuMemoryHook.Current?.SpanVersion ?? 0)))
+                (_bufferCache.HasLeftPages || requests.BufferSerial != _bufferCache.RegistrationSerial || requests.MappingVersion != (GuestGpuMemoryHook.Current?.SpanVersion ?? 0)))
             {
                 foreach (var start in starts) _bufferCache.HoldDeviceAddressWindow(start);
             }
