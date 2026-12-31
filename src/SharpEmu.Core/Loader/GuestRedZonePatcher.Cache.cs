@@ -11,7 +11,7 @@ namespace SharpEmu.Core.Loader;
 
 internal static partial class GuestRedZonePatcher
 {
-    private const int PatchCacheVersion = 3;
+    private const int PatchCacheVersion = 4;
     private const int MaximumPatchCacheBytes = 32 << 20;
     private sealed record CachedSite(ulong Offset, int Length, bool TerminalBranch);
     private sealed record CachedTrap(ulong Offset, int Length, bool IsRdtscp);
@@ -73,7 +73,7 @@ internal static partial class GuestRedZonePatcher
             var previousEnd = 0UL;
             foreach (var entry in plan.Sites)
             {
-                if (entry is null || entry.Length is < MinimumJumpBytes or > MaximumGroupedBytes ||
+                if (entry is null || entry.Length is < ShortJumpBytes or > MaximumGroupedBytes ||
                     entry.Offset < previousEnd || entry.Offset > imageSize ||
                     (ulong)entry.Length > imageSize - entry.Offset || imageBase > ulong.MaxValue - entry.Offset ||
                     !headers.Any(header => header.HeaderType == ProgramHeaderType.Load &&

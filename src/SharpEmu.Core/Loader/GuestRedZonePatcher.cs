@@ -14,6 +14,7 @@ internal static partial class GuestRedZonePatcher
 {
     private const int GuestRedZoneBytes = 128;
     private const int MinimumJumpBytes = 5;
+    private const int ShortJumpBytes = 2;
     private const int MaximumGroupedBytes = 128;
     private const ulong FunctionAlignment = 16;
     private const ulong PageSize = 0x1000;
@@ -127,7 +128,6 @@ internal static partial class GuestRedZonePatcher
             sites = CollectPatchSites(
                 memory, programHeaders, imageBase, functionStarts, protectRedZone, rewriteInstructions, out scan,
                 out trapSites, large ? new Progress(hostName, "scan", functionStarts.Length) : null);
-            sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
             if (cachePath is not null)
                 WritePatchCache(cachePath, imageBase, sites, trapSites, scan);
         }
@@ -177,13 +177,15 @@ internal static partial class GuestRedZonePatcher
         var tscRewrites = 0;
         var previousEnd = 0UL;
         var patchProgress = large ? new Progress(hostName, "patch", sites.Count) : null;
-        foreach (var site in sites)
+        var relays = PlaceRelays(sites);
+        // A relay lies in bytes that the patch of a longer site frees, so those come first.
+        foreach (var site in sites.OrderBy(static site => site.ByteLength < MinimumJumpBytes))
         {
             patchProgress?.Report(patched + failed);
             // Sites are produced in increasing address order. Patching two that
             // overlap would write one jump over another and send the trampoline
             // into whatever follows, so refuse rather than corrupt guest code.
-            if (site.Address < previousEnd)
+            if (site.ByteLength >= MinimumJumpBytes && site.Address < previousEnd)
             {
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] {hostName} red-zone site 0x{site.Address:X16} overlaps the previous one " +
@@ -192,7 +194,8 @@ internal static partial class GuestRedZonePatcher
                 continue;
             }
 
-            if (!TryPatchSite(memory, site, ref trampolineCursor, trampolineEnd, rewriteInstructions))
+            if (!TryPatchSite(
+                    memory, site, relays.GetValueOrDefault(site.Address), ref trampolineCursor, trampolineEnd, rewriteInstructions))
             {
                 failed++;
                 continue;
@@ -269,6 +272,7 @@ internal static partial class GuestRedZonePatcher
         var scannedFunctions = 0;
         var unrelocatableSites = 0;
         var refusalCounts = new int[6];
+        var refused = new List<(Instruction Instruction, SpanRefusal Refusal, bool TakesRelay)>();
         var shaInstructionCount = 0;
         var sse4aCandidates = 0;
         var cacheLineCandidates = 0;
@@ -407,23 +411,25 @@ internal static partial class GuestRedZonePatcher
                     TryBuildEnclosingPatchSpan(decoded, instructionIndex, branchTargets, out span);
                 if (!forward && !backward)
                 {
-                    TrapUncoveredTscRead(trapped, instruction);
-                    unrelocatableSites++;
-                    refusalCounts[(int)refusal]++;
+                    refused.Add((instruction, refusal, !isRewriteSite));
                     continue;
                 }
 
                 // A backward span must not replace bytes already covered by an earlier jump.
                 if (span.Address < lastSiteEnd)
                 {
-                    TrapUncoveredTscRead(trapped, instruction);
-                    unrelocatableSites++;
-                    refusalCounts[(int)SpanRefusal.TooShort]++;
+                    refused.Add((instruction, SpanRefusal.TooShort, !isRewriteSite));
                     continue;
                 }
 
                 sites.Add(span);
                 lastSiteEnd = span.Address + (ulong)span.ByteLength;
+                // A backward span can start before instructions that earlier iterations refused, and relocates them too.
+                while (refused.Count != 0 && refused[^1].Instruction.IP >= span.Address)
+                {
+                    refused.RemoveAt(refused.Count - 1);
+                }
+
                 if (rewriteInstructions)
                 {
                     shaInstructionCount += span.Instructions.Count(static instruction =>
@@ -438,7 +444,19 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
-        RemoveTrapsInsideSpans(trapped, sites);
+        sites.AddRange(refused.Where(static entry => entry.TakesRelay && entry.Instruction.Length is >= ShortJumpBytes and < MinimumJumpBytes)
+            .Select(static entry => new PatchSite(entry.Instruction.IP, entry.Instruction.Length, [entry.Instruction], 0, 1)));
+        sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+        var relays = PlaceRelays(sites);
+        sites.RemoveAll(site => site.ByteLength < MinimumJumpBytes && !relays.ContainsKey(site.Address));
+        foreach (var (instruction, refusal, _) in refused.Where(entry => !relays.ContainsKey(entry.Instruction.IP)))
+        {
+            // Stays where it is, without protection; the log line counts it.
+            TrapUncoveredTscRead(trapped, instruction);
+            unrelocatableSites++;
+            refusalCounts[(int)refusal]++;
+        }
+
         result = new PatchResult
         {
             Functions = scans.Sum(static scan => scan.Functions),
@@ -458,6 +476,43 @@ internal static partial class GuestRedZonePatcher
             TscInstructionCount = tscInstructionCount,
         };
         return sites;
+    }
+
+    // An access too short for the jump, between instructions that have to stay, takes a two-byte jump to a relay: a full
+    // jump in bytes that the patch of a site nearby leaves unused. The sites are in address order; the result maps the
+    // address of each short one to its relay, unless none is in reach.
+    private static Dictionary<ulong, ulong> PlaceRelays(IReadOnlyList<PatchSite> sites)
+    {
+        var relays = new Dictionary<ulong, ulong>();
+        var free = sites.Select(static site => site.Address + MinimumJumpBytes).ToArray();
+        for (var index = 0; index < free.Length; index++)
+        {
+            if (sites[index].ByteLength >= MinimumJumpBytes)
+            {
+                continue;
+            }
+
+            var origin = sites[index].Address + ShortJumpBytes;
+            var lowest = origin + unchecked((ulong)sbyte.MinValue);
+            var owner = index;
+            while (owner > 0 && sites[owner - 1].Address + (ulong)sites[owner - 1].ByteLength > lowest)
+            {
+                owner--;
+            }
+
+            for (; owner < free.Length && free[owner] <= origin + (ulong)sbyte.MaxValue; owner++)
+            {
+                var relay = Math.Max(free[owner], lowest);
+                if (relay + MinimumJumpBytes <= sites[owner].Address + (ulong)sites[owner].ByteLength)
+                {
+                    free[owner] = relay + MinimumJumpBytes;
+                    relays.Add(sites[index].Address, relay);
+                    break;
+                }
+            }
+        }
+
+        return relays;
     }
 
     // What a thread finds in the functions that it scans: those that may get patches, and where the branches of all of them lead.
@@ -2218,6 +2273,7 @@ internal static partial class GuestRedZonePatcher
     private static bool TryPatchSite(
         IVirtualMemory memory,
         PatchSite site,
+        ulong relay,
         ref ulong trampolineCursor,
         ulong trampolineEnd,
         bool rewriteInstructions)
@@ -2300,9 +2356,28 @@ internal static partial class GuestRedZonePatcher
 
         var originalPatch = new byte[site.ByteLength];
         originalPatch.AsSpan().Fill(0x90);
-        if (!TryWriteRelativeJump(originalPatch.AsSpan(0, 5), site.Address, trampolineCursor) ||
-            !memory.TryWrite(trampolineCursor, trampoline) ||
-            !memory.TryWrite(site.Address, originalPatch))
+        if (site.ByteLength < MinimumJumpBytes)
+        {
+            Span<byte> jump = stackalloc byte[MinimumJumpBytes];
+            // Anything but NOPs there means that the site that frees these bytes was not patched.
+            if (!memory.TryRead(relay, jump) || jump.ContainsAnyExcept((byte)0x90) ||
+                !TryWriteRelativeJump(jump, relay, trampolineCursor) ||
+                !memory.TryWrite(trampolineCursor, trampoline) ||
+                !memory.TryWrite(relay, jump))
+            {
+                return false;
+            }
+
+            originalPatch[0] = 0xEB;
+            originalPatch[1] = unchecked((byte)(relay - (site.Address + ShortJumpBytes)));
+        }
+        else if (!TryWriteRelativeJump(originalPatch.AsSpan(0, 5), site.Address, trampolineCursor) ||
+            !memory.TryWrite(trampolineCursor, trampoline))
+        {
+            return false;
+        }
+
+        if (!memory.TryWrite(site.Address, originalPatch))
         {
             return false;
         }

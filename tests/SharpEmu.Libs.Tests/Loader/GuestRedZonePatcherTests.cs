@@ -455,9 +455,75 @@ public sealed class GuestRedZonePatcherTests
             Assert.Equal(image.Base + 0x100, call(image.Base + 0x100, image.Base + 0x200));
     }
 
-    // Windows saves the vector registers of a faulting thread right below its stack pointer.
     [Fact]
-    public unsafe void AFaultKeepsTheRedZoneOfAFunctionThatOnlyAPointerLeadsTo()
+    public unsafe void AShortAccessBetweenInstructionsThatStayTakesARelay()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        var code = GuestRedZoneCacheTests.ShortLoadFunction();
+        using var image = PatchedImage.Create(code, [(0x100, 1u)]);
+
+        Assert.Equal((2, 0, 0), (image.Result.PatchedSites, image.Result.FailedSites, image.Result.UnrelocatableSites));
+        // The span at 5 needs its first five bytes for its own jump.
+        Assert.Equal((0xE9, 0xE9, 0xEB, 0xF0), (image.ReadByte(5), image.ReadByte(10), image.ReadByte(24), image.ReadByte(25)));
+        Assert.Equal(image.Base + image.ReadUInt32(0), ((delegate* unmanaged<ulong, ulong>)image.Base)(image.Base));
+    }
+
+    // The second load has no room of its own, but the span that the third one builds backwards covers it.
+    [Fact]
+    public unsafe void AnAccessInsideALaterSpanTakesNoRelay()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        byte[] code =
+        [
+            0x48, 0x89, 0x4C, 0x24, 0xF8,                                // mov [rsp-8], rcx
+            0x8B, 0x81, 0x00, 0x01, 0x00, 0x00,                          // mov eax, [rcx+0x100]
+            0x8B, 0x91, 0x00, 0x01, 0x00, 0x00,                          // mov edx, [rcx+0x100]
+            0x85, 0xC0, 0x74, 0x00,                                      // test eax, eax; je first
+            0x89, 0xC2, 0x03, 0x01, 0x03, 0x11,                          // first: mov edx, eax; add eax, [rcx]; add edx, [rcx]
+            0x48, 0x8B, 0x4C, 0x24, 0xF8, 0x01, 0xD0, 0xC3,              // mov rcx, [rsp-8]; add eax, edx; ret
+        ];
+        using var image = PatchedImage.Create(code, [(0x100, 5u)]);
+
+        Assert.Equal((2, 0, 0), (image.Result.PatchedSites, image.Result.FailedSites, image.Result.UnrelocatableSites));
+        Assert.Equal((0xE9, 0x90), (image.ReadByte(21), image.ReadByte(26)));
+        Assert.Equal(unchecked(2 * (5 + image.ReadUInt32(0))),
+            (uint)((delegate* unmanaged<ulong, ulong>)image.Base)(image.Base));
+    }
+
+    // No freed bytes in reach, or an instruction of one byte: the access stays as it is and is counted.
+    [Theory]
+    [InlineData(200, 0x8B)]
+    [InlineData(3, 0xAC)]
+    public void AShortAccessThatNoRelayServesIsReported(int distance, byte opcode)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        byte[] code =
+        [
+            0x48, 0x89, 0x4C, 0x24, 0xF8,                                // mov [rsp-8], rcx
+            0x8B, 0x81, 0x00, 0x01, 0x00, 0x00,                          // mov eax, [rcx+0x100]
+            0x8B, 0x91, 0x00, 0x01, 0x00, 0x00,                          // mov edx, [rcx+0x100]
+            0xE9, 0, 0, 0, 0, .. Enumerable.Repeat((byte)0xCC, distance), // jmp load
+            .. opcode == 0xAC ? new byte[] { 0xAC } : [0x8B, 0x11],      // load: lodsb, or mov edx, [rcx]
+            0x48, 0x8B, 0x4C, 0x24, 0xF8, 0xC3,                          // mov rcx, [rsp-8]; ret
+        ];
+        code[18] = (byte)distance;
+        using var image = PatchedImage.Create(code, []);
+
+        Assert.Equal((1, 1, 1), (image.Result.PatchedSites, image.Result.UnrelocatableSites, image.Result.StackRefusals));
+        Assert.Equal(opcode, image.ReadByte((ulong)(22 + distance)));
+    }
+
+    // Windows saves the vector registers of a faulting thread right below its stack pointer.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public unsafe void AFaultKeepsTheRedZoneOfAFunctionThatOnlyAPointerLeadsTo(bool relayed)
     {
         if (!OperatingSystem.IsWindows() || !Avx2.IsSupported)
             return;
@@ -481,7 +547,11 @@ public sealed class GuestRedZonePatcherTests
         }
 
         for (var slot = 1; slot <= Slots; slot++) assembler.mov(__qword_ptr[rbp - 8 * slot], rcx);
+        var load = assembler.CreateLabel();
+        if (relayed) assembler.jmp(load);
+        assembler.Label(ref load);
         assembler.mov(rax, __qword_ptr[rcx]);
+        if (relayed) assembler.mov(rdx, __qword_ptr[rsp - 8]);
         for (var slot = 1; slot <= Slots; slot++)
         {
             assembler.mov(rdx, __qword_ptr[rbp - 8 * slot]);
