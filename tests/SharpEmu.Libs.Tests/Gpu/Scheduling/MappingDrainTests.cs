@@ -170,7 +170,8 @@ public sealed class MappingDrainTests
         scheduler.NoteSliceJoined(slice);
         scheduler.FinishMemoryAccess();
 
-        Assert.Equal(2, device.Submits.Count);
+        // The joined slice recorded nothing, so the release needs no further submission.
+        Assert.Single(device.Submits);
         Assert.True(released);
     }
 
