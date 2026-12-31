@@ -439,4 +439,54 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
         _vulkan.AssertNoValidationMessages();
     }
+
+    // A program has stored into the second page through an address. A store of the stream covers the end of the first page and the start of that one, the next
+    // store covers the first of these words again. The card has both in their order from the segment, so behind it only guest memory takes them.
+    [Fact]
+    public void StoresOverAPageThatAProgramStoredIntoKeepTheirOrder()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var memory = harness.MapBacked(0x10000, ReadWrite);
+        var second = memory + 0x5000;
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        harness.Cache.GpuMemory = harness.Gpu;
+        try
+        {
+            var buffer = presenter.Run(() =>
+            {
+                var made = harness.Cache.ObtainBuffer(memory, 0x10000, isWritten: false, allowStream: false).Buffer;
+                harness.Cache.NoteDeviceAddressWrites(second, 0x1000);
+                harness.Cache.RefreshSnapshot();
+                using var cutter = new ShortSliceTests.Cutter(presenter, record: _ => host.EmitGlobalBarrier());
+                cutter.BindToPresenter();
+                try
+                {
+                    cutter.Call(() => { });
+                    for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Write(second - 4, [1, 0, 0, 0, 2, 0, 0, 0]);
+                    cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Write(second - 4, [3, 0, 0, 0]);
+                    for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                    cutter.Run();
+                }
+                finally { presenter.SetField("_commandThread", null!); }
+
+                return made;
+            });
+            Assert.Equal([3, 0, 0, 0, 2, 0, 0, 0], harness.ReadBack(buffer, buffer.Offset(second - 4), 8));
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(second - 4, 8));
+            Assert.Equal([3, 0, 0, 0, 2, 0, 0, 0], harness.Read(second - 4, 8));
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
 }

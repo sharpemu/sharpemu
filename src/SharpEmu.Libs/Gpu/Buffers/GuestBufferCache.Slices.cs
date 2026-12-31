@@ -303,16 +303,11 @@ public sealed unsafe partial class GuestBufferCache
     internal bool TryLandRecordedStore(ulong address, ReadOnlySpan<byte> data)
     {
         var size = (ulong)data.Length;
-        if (_storeDiff.AnyTracked(address, size) || _storeDiff.AnyKept(address, size))
-        {
-            return false;
-        }
-
         CompleteGuestPublications?.Invoke(address, size, PublicationAccess.Write);
         using var claim = ReserveGpuWrite(address, size);
         WithdrawLandings(address, size);
         RequireImageCache().NoteStoreIntoBacking(address, size);
-        if (!_backing.TryWriteBacking(address, data))
+        if (!TryWriteBacking(address, data))
         {
             return false;
         }
