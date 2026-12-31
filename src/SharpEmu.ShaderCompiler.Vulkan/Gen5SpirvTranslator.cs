@@ -9077,17 +9077,32 @@ public static partial class Gen5SpirvTranslator
             }
 
             // A zero map stores the words as they are, which most images do: the branch is on shader data, so it costs a store
-            // nothing, while the picks below cost Ghost of Yotei's full-screen passes 7 to 20 % of their time.
+            // nothing, while the picks below cost Ghost of Yotei's full-screen passes 7 to 20 % of their time. An image of a 16-bit
+            // float format has its flag in the map and its channels in order as a rule, so the two are asked apart.
+            uint MapBits(uint offset, uint count) =>
+                _module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map, UInt(slot % 2 * 16 + offset), UInt(count));
             Store(_storeTexelScratch, words);
-            EmitConditional(IsNotZero(_module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map, UInt(slot % 2 * 16), UInt(16))), () =>
-                Store(_storeTexelScratch, MappedStoreTexel(resource, words, map, slot)));
+            EmitConditional(IsNotZero(MapBits(0, HalfFloatStoreBitOffset)), () =>
+                Store(_storeTexelScratch, MappedStoreTexel(words, map, slot)));
+            if (resource.ComponentKind == ImageComponentKind.Float)
+            {
+                // The bound image has a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit): keep the console's range.
+                EmitConditional(IsNotZero(MapBits(HalfFloatStoreBitOffset, 1)), () =>
+                {
+                    var stored = Load(_uvec4Type, _storeTexelScratch);
+                    Store(_storeTexelScratch, _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type,
+                        [.. Enumerable.Range(0, 4).Select(channel => SaturateToHalfRange(
+                            _module.AddInstruction(SpirvOp.CompositeExtract, _uintType, stored, (uint)channel)))]));
+                });
+            }
+
             var texel = Load(_uvec4Type, _storeTexelScratch);
             return resource.ComponentKind == ImageComponentKind.Uint ? texel : Bitcast(resource.VectorType, texel);
         }
 
         private uint _storeTexelScratch;
 
-        private uint MappedStoreTexel(SpirvImageResource resource, uint words, uint map, uint slot)
+        private uint MappedStoreTexel(uint words, uint map, uint slot)
         {
             var physical = new uint[4];
             for (var channel = 0u; channel < 4; channel++)
@@ -9101,17 +9116,6 @@ public static partial class Gen5SpirvTranslator
                 var stored = _module.AddInstruction(SpirvOp.ULessThan, _boolType, code, UInt(4));
                 var picked = _module.AddInstruction(SpirvOp.VectorExtractDynamic, _uintType, words, BitwiseAnd(code, UInt(3)));
                 physical[channel] = _module.AddInstruction(SpirvOp.Select, _uintType, stored, picked, UInt(0));
-            }
-
-            if (resource.ComponentKind == ImageComponentKind.Float)
-            {
-                // The bound image has a 16-bit float format (RuntimeImageSwizzle.HalfFloatStoreBit): keep the console's range.
-                var halfFloat = IsNotZero(_module.AddInstruction(SpirvOp.BitFieldUExtract, _uintType, map,
-                    UInt(slot % 2 * 16 + HalfFloatStoreBitOffset), UInt(1)));
-                for (var channel = 0; channel < physical.Length; channel++)
-                {
-                    physical[channel] = SelectU(halfFloat, SaturateToHalfRange(physical[channel]), physical[channel]);
-                }
             }
 
             return _module.AddInstruction(SpirvOp.CompositeConstruct, _uvec4Type, physical);
