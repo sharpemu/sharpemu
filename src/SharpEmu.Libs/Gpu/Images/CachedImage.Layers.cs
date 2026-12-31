@@ -21,6 +21,22 @@ public sealed unsafe partial class CachedImage
 
     internal ulong LayerBytes => Description.Data.Size / Description.Resources.Layers;
 
+    // While guest writes have reached only the levels from this offset on: the levels before it are neither dirty nor unwatched.
+    internal ulong KeptLevelBytes { get; private set; }
+
+    internal void InvalidateLevelsFrom(ulong offset, ulong address, ulong size)
+    {
+        if (RenderPhaseProfile.Enabled)
+        {
+            LastCpuWriteAddress = address;
+            LastCpuWriteSize = size;
+        }
+
+        KeptLevelBytes = _cpuDirty ? Math.Min(KeptLevelBytes, offset) : offset;
+        _cpuDirty = true;
+        HeapChanged?.Invoke(this);
+    }
+
     internal static bool HoldsSeparateLayers(in ImageDescription info)
     {
         var layers = info.Resources.Layers;

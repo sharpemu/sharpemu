@@ -727,7 +727,7 @@ public sealed partial class GuestImageCache
 
     private void InvalidateWrittenBytes(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size)
     {
-        if (TryInvalidateLayers(image, address, size))
+        if (TryInvalidateLayers(image, address, size) || TryInvalidateLevels(image, address, size))
         {
             return;
         }

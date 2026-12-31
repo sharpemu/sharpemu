@@ -577,6 +577,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _cpuDirty = true;
             _maybeCpuDirty = false;
             _maybeHashValid = false;
+            KeptLevelBytes = 0;
             DirtyLayers?.Clear();
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
@@ -651,6 +652,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         _cpuDirty = false;
         _maybeCpuDirty = false;
         _maybeHashValid = false;
+        KeptLevelBytes = 0;
         DirtyLayers?.Clear();
         LastCpuWriteAddress = 0;
         LastCpuWriteSize = 0;

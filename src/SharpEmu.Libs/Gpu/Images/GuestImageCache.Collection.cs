@@ -107,6 +107,13 @@ public sealed partial class GuestImageCache
                     _ = owner.ResolveMaybeCpuHash(owner.HashGuestEdges());
                 }
 
+                // What the GPU wrote into the levels that no guest write reached is only here.
+                if (owner.KeptLevelBytes != 0)
+                {
+                    if (profile) _collectionTiledRetentions++;
+                    continue;
+                }
+
                 var safe = CanReadBack(owner);
                 // After a raw write the contents are not written back, but pressure frees the image as it frees a readable one.
                 var superseded = owner.SafeToDownload && owner.RawWriteAfterGpuWrite;
