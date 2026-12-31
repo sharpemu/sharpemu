@@ -156,6 +156,47 @@ public sealed class PresenterEndOfPipeClockTests(HeadlessVulkanFixture fixture) 
         });
     }
 
+    // The packet completes nothing on the host: a pass between two of them is recorded with the passes around it.
+    [Theory]
+    [InlineData(0x00u)]
+    [InlineData(0x38u)]
+    public void TheClockPacket_StaysInTheSliceAroundIt(uint cacheAction)
+    {
+        Run((presenter, host, label) =>
+        {
+            presenter.LoadRenderingCommands();
+            presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+            var inline = 0;
+            using var cutter = new ShortSliceTests.Cutter(presenter, record: _ => inline++);
+            cutter.BindToPresenter();
+            try
+            {
+                var cp = new GpuCommandInterpreter(host, 0, 0);
+                for (var index = 0ul; index < 4; index++)
+                {
+                    for (var work = 0; work < 3; work++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    var address = label + index * 8;
+                    cutter.AsProducer(() => cp.WriteEndOfPipe(true, 0, 0, 4, cacheAction, 5, 4, address, 0, 0, 0));
+                }
+
+                cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                var slices = cutter.Cut();
+                var workers = presenter.GetField<object?>("_workers") is not null;
+                // The store of the label and the packet's note.
+                Assert.Equal(workers ? [13 + 2 * 4] : [], slices.Select(slice => slice.Count));
+                foreach (var slice in slices) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                Assert.All(Enumerable.Range(0, 4), index => Assert.Equal(0ul, Word(label + (ulong)index * 8)));
+                cutter.Run();
+                Assert.Equal(workers ? 0 : 13, inline);
+                var times = Enumerable.Range(0, 4).Select(index => Word(label + (ulong)index * 8)).ToArray();
+                Assert.All(times, time => Assert.NotEqual(0ul, time));
+                Assert.Equal(times.Order(), times);
+            }
+            finally { presenter.SetField("_commandThread", null!); }
+        });
+    }
+
     // A title stores hundreds of times in a frame that no program reads, and each would cost a query.
     [Fact]
     public void ALabelThatNoProgramReads_TakesNoTimeOfTheGpu()

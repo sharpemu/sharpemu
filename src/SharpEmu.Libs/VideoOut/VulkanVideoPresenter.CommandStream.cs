@@ -1548,7 +1548,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 // These forms annotate the recording. The actual guest store has its own
                 // ordered item. Keep completion actions as cuts.
                 if (write.Kind is EndOfPipeWriteKind.Write32 or EndOfPipeWriteKind.Write64 or
-                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64)
+                    EndOfPipeWriteKind.WriteBack32 or EndOfPipeWriteKind.WriteBack64 or
+                    EndOfPipeWriteKind.ClockWrite or EndOfPipeWriteKind.ClockWriteBack)
                     _commandThread!.PostInSlice(record);
                 else
                     _commandThread!.Post(record);
