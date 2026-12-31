@@ -208,7 +208,7 @@ public sealed partial class GpuCommandInterpreter
     internal uint SetShaderRegisterPacket(in PacketContext packet, ReadOnlySpan<uint> payload) =>
         WriteShaderRegisters(in packet, payload[0], payload);
 
-    private uint WriteShaderRegisters(in PacketContext packet, uint offset, ReadOnlySpan<uint> payload)
+    internal uint WriteShaderRegisters(in PacketContext packet, uint offset, ReadOnlySpan<uint> payload)
     {
         if (offset == RegisterBankLayout.ShaderRegisterNop)
         {
@@ -237,8 +237,7 @@ public sealed partial class GpuCommandInterpreter
         }
 
         Registers.Shader.SetRange(offset, values);
-        if (ReferenceEquals(_packetHandlers, PacketDispatchTable.Opcodes) && !Rendering.RenderTrace.Enabled &&
-            TypedRegisters.TryWritePrivateScalars(offset, values)) return count + 1;
+        if (!Rendering.RenderTrace.Enabled && TypedRegisters.TryWritePrivateScalars(offset, values)) return count + 1;
         return RegisterWriteTable.WriteShaderPacket(TypedRegisters, in packet, offset, values) + 1;
     }
 

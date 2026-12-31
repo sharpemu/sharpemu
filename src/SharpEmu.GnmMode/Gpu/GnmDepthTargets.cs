@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Collections.Concurrent;
-using System.Runtime.CompilerServices;
 using SharpEmu.HLE;
 using SharpEmu.GnmMode.Libraries.VideoOut;
 using SharpEmu.GnmMode.Shaders;
@@ -19,16 +18,16 @@ internal static class GnmDepthTargets
     private const uint DepthSlice = 0x017;
     private const uint RequestedDepthControl = 0x401;
     private const uint RequestedRenderControl = 0x402;
-    private static readonly ConditionalWeakTable<GpuCommandInterpreter, GuestPlanes> Guests = new();
     private static readonly ConcurrentDictionary<(ulong Guest, Plane Plane), Shadow> Shadows = new();
     private static readonly ConcurrentDictionary<string, byte> ReportedBindings = new();
     private static ICpuMemory? _memory;
+    private static int _layoutVersion;
 
     private enum Plane { Depth, Stencil, Htile }
 
     private readonly record struct Shadow(ulong Address, ulong Size);
 
-    private sealed class GuestPlanes
+    internal sealed class GuestPlanes
     {
         public ulong ZRead;
         public ulong ZWrite;
@@ -36,12 +35,17 @@ internal static class GnmDepthTargets
         public ulong StencilWrite;
         public ulong Htile;
         public uint SliceTiles;
+        public int TranslatedVersion;
+        public int TranslatedGeneration;
     }
+
+    internal static void NoteLayoutChange() => Interlocked.Increment(ref _layoutVersion);
 
     internal static void Reset(ICpuMemory memory)
     {
         _memory = memory;
         Shadows.Clear();
+        NoteLayoutChange();
         ReportedBindings.Clear();
     }
 
@@ -52,9 +56,22 @@ internal static class GnmDepthTargets
         Overlaps(start, count, ContextRegisterOffset.DbHtileDataBase, 1) ||
         Overlaps(start, count, DepthSetupFirst, DepthSetupCount);
 
+    internal static bool Places(uint start, uint count) =>
+        Overlaps(start, count, ContextRegisterOffset.DbDepthSizeXy, 1) ||
+        Overlaps(start, count, ContextRegisterOffset.DbZReadBaseHi, ContextRegisterOffset.DbHtileDataBaseHi - ContextRegisterOffset.DbZReadBaseHi + 1);
+
+    internal static bool TryWriteControl(GpuCommandInterpreter interpreter, in PacketContext packet, GuestPlanes guest, uint offset, uint value)
+    {
+        if (guest.TranslatedGeneration != interpreter.TypedRegisters.ContextGeneration || guest.TranslatedVersion != Volatile.Read(ref _layoutVersion))
+            return false;
+        GnmCommandPackets.KeepRawRegister(interpreter, offset == ContextRegisterOffset.DbDepthControl ? RequestedDepthControl : RequestedRenderControl, value);
+        WriteControls(interpreter, in packet);
+        return true;
+    }
+
     internal static void Observe(GpuCommandInterpreter interpreter, in PacketContext packet, uint start, ReadOnlySpan<uint> values)
     {
-        var guest = Guests.GetOrCreateValue(interpreter);
+        var guest = GnmRegisterPackets.Of(interpreter).DepthPlanes;
         for (var index = 0; index < values.Length; index++)
         {
             var address = (ulong)values[index] << 8;
@@ -77,9 +94,8 @@ internal static class GnmDepthTargets
         Translate(interpreter, in packet);
     }
 
-    internal static void Translate(GpuCommandInterpreter interpreter, in PacketContext packet)
+    private static void WriteControls(GpuCommandInterpreter interpreter, in PacketContext packet)
     {
-        var guest = Guests.GetOrCreateValue(interpreter);
         var depth = interpreter.TypedRegisters.Context.DepthTarget;
         var raw = interpreter.TypedRegisters.Context.UnmodeledTableRegisters;
         var hasDepth = depth.DepthFormat != GuestDepthFormat.Invalid;
@@ -90,6 +106,16 @@ internal static class GnmDepthTargets
         renderControl &= ~((hasDepth ? 0u : 5u) | (hasStencil ? 0u : 0xAu));
         Write(interpreter, in packet, ContextRegisterOffset.DbDepthControl, depth.DepthControl, depthControl);
         Write(interpreter, in packet, ContextRegisterOffset.DbRenderControl, depth.RenderControl, renderControl);
+    }
+
+    internal static void Translate(GpuCommandInterpreter interpreter, in PacketContext packet)
+    {
+        var guest = GnmRegisterPackets.Of(interpreter).DepthPlanes;
+        guest.TranslatedVersion = Volatile.Read(ref _layoutVersion);
+        guest.TranslatedGeneration = interpreter.TypedRegisters.ContextGeneration;
+        WriteControls(interpreter, in packet);
+        var depth = interpreter.TypedRegisters.Context.DepthTarget;
+        var hasStencil = depth.StencilFormat != GuestStencilFormat.Invalid;
         var zRead = Guest(guest.ZRead, depth.ZReadBase);
         var zWrite = Guest(guest.ZWrite, depth.ZWriteBase);
         var stencilRead = hasStencil ? Guest(guest.StencilRead, depth.StencilReadBase) : 0;
@@ -170,6 +196,7 @@ internal static class GnmDepthTargets
             return guest;
         }
         Shadows[(guest, plane)] = new Shadow(address, size);
+        NoteLayoutChange();
         if (GnmDiagnostics.Log)
             Console.Error.WriteLine($"[GNMMODE][TRACE] Depth {plane} plane guest=0x{guest:X16} host=0x{address:X16} size=0x{size:X} align=0x{align:X} gcnSize=0x{allocated:X}.");
         return address;
