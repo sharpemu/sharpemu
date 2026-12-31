@@ -113,7 +113,8 @@ public sealed class Gen5UnguardedWriteTests
     }
 
     // The values the running lanes compute, in order, and the registers at the end.
-    private static List<uint> Run(Gen5ShaderProgram program, Gen5VectorObservationPlan? plan, int seed)
+    private static List<uint> Run(Gen5ShaderProgram program, Gen5VectorObservationPlan? plan, int seed,
+        IReadOnlyDictionary<uint, uint>? offsets = null)
     {
         var garbage = new Random(seed);
         var start = new Random(7);
@@ -186,6 +187,7 @@ public sealed class Gen5UnguardedWriteTests
                 };
                 if (runs)
                 {
+                    if (offsets?.TryGetValue(instruction.Pc, out var offset) == true) Assert.Equal(offset, address);
                     seen.Add(result & ~kept);
                     registers[destination, lane] = result;
                 }
@@ -205,7 +207,7 @@ public sealed class Gen5UnguardedWriteTests
     [Fact]
     public void WritesCalledUnobservedChangeNothingInRandomPrograms()
     {
-        long free = 0, writes = 0;
+        long free = 0, writes = 0, constants = 0;
         for (var seed = 0; seed < 3000; seed++)
         {
             var writer = new Writer(new Random(seed));
@@ -215,11 +217,13 @@ public sealed class Gen5UnguardedWriteTests
             Assert.NotNull(plan);
             free += plan.WriteCount;
             writes += program.Instructions.Count(static instruction => instruction.Destinations is [{ Kind: Gen5OperandKind.VectorRegister }, ..]);
-            var expected = Run(program, null, seed);
+            var offsets = Gen5VectorObservationAnalysis.ConstantLoadOffsets(program, plan);
+            constants += offsets.Count;
+            var expected = Run(program, null, seed, offsets);
             Assert.True(expected.SequenceEqual(Run(program, plan, seed)), $"seed {seed}");
         }
 
         // The plan must be worth testing.
-        Assert.True(free * 8 > writes, $"{free} of {writes}");
+        Assert.True(free * 8 > writes && constants > 100, $"{free} of {writes}, {constants} constants");
     }
 }

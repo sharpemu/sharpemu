@@ -172,6 +172,92 @@ public static class Gen5VectorObservationAnalysis
         return new Gen5VectorObservationPlan(unobserved) { Masks = masks };
     }
 
+    // The global loads from a scalar base whose offset register holds one constant in every lane that runs them, by PC. The
+    // register was set by a V_MOV whose EXEC covers the load's, and nothing wrote it on any path between them.
+    public static IReadOnlyDictionary<uint, uint> ConstantLoadOffsets(Gen5ShaderProgram program, Gen5VectorObservationPlan plan)
+    {
+        var instructions = program.Instructions;
+        var result = new Dictionary<uint, uint>();
+        static bool IsLoad(Gen5ShaderInstruction instruction) =>
+            instruction.Control is Gen5GlobalMemoryControl { UsesFlatAddress: false, ScalarAddress: < 125 } &&
+            instruction.Opcode.StartsWith("GlobalLoad", StringComparison.Ordinal);
+        var offsets = instructions.Where(IsLoad).Select(static load => ((Gen5GlobalMemoryControl)load.Control!).VectorAddress).ToHashSet();
+        if (offsets.Count == 0 || plan.Masks is not { } masks)
+        {
+            return result;
+        }
+
+        var written = new VectorRegisterSet[instructions.Count];
+        for (var index = 0; index < instructions.Count; index++)
+        {
+            if (!TryDescribe(instructions[index], null, out var effect, quads: true)) return result;
+            written[index] = effect.Writes;
+        }
+
+        // Per register: the constant and the lanes that hold it.
+        var ends = new Dictionary<uint, (uint Value, int Lanes)>?[masks.BlockCount];
+        for (var settled = false; !settled;)
+        {
+            settled = true;
+            result.Clear();
+            foreach (var block in masks.Order)
+            {
+                var state = Enter(block);
+                for (var index = masks.BlockStart(block); index < masks.BlockEnd(block); index++)
+                {
+                    var instruction = instructions[index];
+                    if (IsLoad(instruction) && state.TryGetValue(((Gen5GlobalMemoryControl)instruction.Control!).VectorAddress, out var held) &&
+                        masks.Covers(held.Lanes, masks.ExecAt(index)))
+                    {
+                        result[instruction.Pc] = held.Value;
+                    }
+
+                    // A mask made again names other lanes.
+                    if (masks.Makes(index))
+                    {
+                        foreach (var register in state.Where(entry => masks.BeforeInstruction(index, entry.Value.Lanes) != entry.Value.Lanes)
+                                     .Select(static entry => entry.Key).ToArray())
+                            state.Remove(register);
+                    }
+
+                    foreach (var register in written[index]) state.Remove((uint)register);
+                    if (instruction is { Opcode: "VMovB32", Control: null, Destinations: [{ Kind: Gen5OperandKind.VectorRegister } target], Sources: [var source] } &&
+                        offsets.Contains(target.Value) && Constant(source) is { } value)
+                    {
+                        state[target.Value] = (value, masks.ExecAt(index));
+                    }
+                }
+
+                if (ends[block] is not { } known || known.Count != state.Count || state.Any(entry => !known.TryGetValue(entry.Key, out var old) || old != entry.Value))
+                {
+                    ends[block] = state;
+                    settled = false;
+                }
+            }
+        }
+
+        return result;
+
+        static uint? Constant(Gen5Operand source) => source.Kind == Gen5OperandKind.LiteralConstant ? source.Value
+            : source is { Kind: Gen5OperandKind.EncodedConstant, Value: >= 128 and <= 192 } ? source.Value - 128 : null;
+
+        // What every edge walked so far brings.
+        Dictionary<uint, (uint Value, int Lanes)> Enter(int block)
+        {
+            Dictionary<uint, (uint Value, int Lanes)>? state = null;
+            for (var predecessor = 0; predecessor < masks.BlockCount; predecessor++)
+            {
+                if (ends[predecessor] is not { } end || !masks.Successors(predecessor).Contains(block)) continue;
+
+                var kept = end.Where(entry => masks.BeforeJoin(predecessor, block, entry.Value.Lanes) == entry.Value.Lanes);
+                state = state is null ? kept.ToDictionary()
+                    : state.Where(entry => kept.Contains(entry)).ToDictionary();
+            }
+
+            return block == 0 ? [] : state ?? [];
+        }
+    }
+
     private static void WantedAtEnd(Gen5LaneMasks masks, int block, int[]?[] wantedIn, int[] wanted)
     {
         Array.Fill(wanted, Gen5LaneMasks.Empty);
