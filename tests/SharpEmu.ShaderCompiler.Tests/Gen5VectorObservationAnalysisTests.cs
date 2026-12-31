@@ -165,6 +165,71 @@ public sealed class Gen5VectorObservationAnalysisTests
         Assert.False(plan.UnobservedWrites(second).Contains(3));
     }
 
+    // The value is written in the first arm and in both arms of an if in the second one, each behind a skip.
+    [Fact]
+    public void NestedArmsThatAllWriteEndTheObservation()
+    {
+        uint Skip() => Add(Branch(0, "SCbranchExecz", 0));
+        void Land(uint branch) => _instructions[(int)branch / 8] = Branch(branch, "SCbranchExecz", (short)((_pc - branch - 4) / 4));
+
+        SaveExec();
+        Narrow();
+        var before = Add(Vop2(0, "VAddU32", 3, Operand(1), Gen5Operand.Vector(2)));
+        RestoreExec();
+        SaveExec();
+        Narrow();
+        var skip = Skip();
+        Add(MoveVector(0, 3, 1));
+        Land(skip);
+        Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(20), Gen5Operand.Scalar(Exec)));
+        var outer = Skip();
+        Add(Sop1(0, "SMovB64", 22, Gen5Operand.Scalar(Exec)));
+        Narrow();
+        skip = Skip();
+        Add(MoveVector(0, 3, 2));
+        Land(skip);
+        Add(Sop2(0, "SAndn2B64", Exec, Gen5Operand.Scalar(22), Gen5Operand.Scalar(Exec)));
+        skip = Skip();
+        Add(MoveVector(0, 3, 3));
+        Land(skip);
+        Land(outer);
+        RestoreExec();
+        Add(Vop2(0, "VAddU32", 4, Operand(1), Gen5Operand.Vector(3)));
+
+        Assert.True(Analyze().UnobservedWrites(before).Contains(3));
+    }
+
+    // A D16 load keeps the half it does not fill, so a value of which only the filled half is read later is not observed.
+    [Theory]
+    [InlineData("GlobalLoadShortD16", true)]
+    [InlineData("GlobalLoadShortD16Hi", false)]
+    public void AHalfThatIsReplacedEndsItsObservation(string opcode, bool unobserved)
+    {
+        SaveExec();
+        Narrow();
+        var write = Add(Vop2(0, "VAddU32", 3, Operand(1), Gen5Operand.Vector(2)));
+        RestoreExec();
+        Add(GlobalMemory(0, opcode, 8, 6, 3, 3));
+        Add(Vop1(0, "VCvtF32F16", 4, Gen5Operand.Vector(3)));
+
+        Assert.Equal(unobserved, Analyze().UnobservedWrites(write).Contains(3));
+    }
+
+    // The offset of a scalar base is one register; a FLAT address is two.
+    [Theory]
+    [InlineData(8u, true)]
+    [InlineData(125u, false)]
+    public void AScalarBaseTakesOneOffsetRegister(uint scalarAddress, bool unobserved)
+    {
+        SaveExec();
+        Narrow();
+        var write = Add(Vop2(0, "VAddU32", 7, Operand(1), Gen5Operand.Vector(2)));
+        RestoreExec();
+        Add(GlobalMemory(0, "GlobalLoadDword", scalarAddress, 6, 3, 3));
+
+        Assert.Equal(unobserved, Analyze().UnobservedWrites(write).Contains(7));
+    }
+
     [Fact]
     public void TheSecondArmMayStopCoveringTheOtherLanesOnALaterIteration()
     {

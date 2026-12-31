@@ -203,6 +203,12 @@ public static partial class Gen5SpirvTranslator
 
         private bool TryEmitPairedLaneInstruction(Gen5ShaderInstruction instruction, out string error)
         {
+            if (TryEmitSharedGlobalLoad(instruction))
+            {
+                error = string.Empty;
+                return true;
+            }
+
             _scalarSnapshot = SnapshotScalarSources(instruction);
             _inLanePass = true;
             try

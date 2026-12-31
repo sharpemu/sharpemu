@@ -1604,7 +1604,10 @@ public static partial class Gen5SpirvTranslator
             return BitwiseOr(ShiftRightLogical(low, shift), carry);
         }
 
-        private uint LoadSubdwordDeviceValue(uint address64, uint previous, uint byteCount, bool signExtend, bool d16, bool d16High)
+        private uint LoadSubdwordDeviceValue(uint address64, uint previous, uint byteCount, bool signExtend, bool d16, bool d16High) =>
+            KeepOtherHalf(LoadSubdwordDevice(address64, byteCount, signExtend), previous, d16, d16High);
+
+        private uint LoadSubdwordDevice(uint address64, uint byteCount, bool signExtend)
         {
             var width = byteCount * 8;
             var raw = BitwiseAnd(LoadUnalignedDeviceWord(address64, byteCount), UInt(byteCount == 1 ? 0xFFu : 0xFFFFu));
@@ -1615,6 +1618,12 @@ public static partial class Gen5SpirvTranslator
                     _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, raw), UInt(0), UInt(width)));
             }
 
+            return raw;
+        }
+
+        // A D16 load writes one half of its register.
+        private uint KeepOtherHalf(uint raw, uint previous, bool d16, bool d16High)
+        {
             if (!d16)
             {
                 return raw;
@@ -2348,6 +2357,46 @@ public static partial class Gen5SpirvTranslator
                 }
             });
 
+            return true;
+        }
+
+        private IReadOnlyDictionary<uint, uint>? _constantLoadOffsets;
+
+        // A load from a scalar base at an offset that is one constant in all lanes that run it (ConstantLoadOffsets) reads the
+        // same words in both halves of a paired wave: one read serves the pair when either of its lanes runs.
+        private bool TryEmitSharedGlobalLoad(Gen5ShaderInstruction instruction)
+        {
+            if (instruction.Control is not Gen5GlobalMemoryControl { Glc: false } control || ObservationPlan() is not { } plan ||
+                !(_constantLoadOffsets ??= Ir.Gen5VectorObservationAnalysis.ConstantLoadOffsets(AnalysisProgram, plan))
+                    .TryGetValue(instruction.Pc, out var offset) ||
+                !_request.Memory.TryGetIndex(instruction.Pc, 0, out _) || _request.TraceDeviceAddressFaults)
+            {
+                return false;
+            }
+
+            _deviceAddressInstructionPc = instruction.Pc;
+            var address = IAdd64(IAdd64(Pair64(LoadS(control.ScalarAddress), LoadS(control.ScalarAddress + 1)), ULong(offset)),
+                SignedOffset64(control.OffsetBytes));
+            EmitConditional(LogicalOr(Load(_boolType, _lowerExec), Load(_boolType, _upperExec)), () =>
+            {
+                var subdword = TryGetSubdwordLoadInfo(instruction.Opcode, out var byteCount, out var signExtend, out var d16, out var d16High);
+                var aligned = And64(address, ULong(~3ul));
+                var words = subdword ? [LoadSubdwordDevice(address, byteCount, signExtend)]
+                    : control.DwordCount > 1
+                        ? LoadDeviceBufferWords(aligned, ULong((ulong)control.DwordCount * sizeof(uint)), UInt(0), (int)control.DwordCount)
+                        : [LoadDeviceDword(aligned)];
+                for (var half = 0; half < 2; half++)
+                {
+                    SelectLaneHalf(half);
+                    for (uint index = 0; index < words.Length; index++)
+                    {
+                        var register = control.DestinationVectorRegister + index;
+                        StoreV(register, d16 ? KeepOtherHalf(words[index], LoadV(register), d16, d16High) : words[index]);
+                    }
+                }
+
+                SelectLaneHalf(0);
+            });
             return true;
         }
 

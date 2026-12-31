@@ -867,6 +867,102 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(MissingPage_KeepsTheStore));
     }
 
+    // Both halves of a paired wave read one address through a constant offset: every lane that runs gets the value, in its own
+    // half of the register for a D16 load, the others keep theirs, and a page is reported only when some lane runs.
+    [Theory]
+    [InlineData("GlobalLoadShortD16Hi", 6, 1u)]
+    [InlineData("GlobalLoadShortD16", 5, 1u)]
+    [InlineData("GlobalLoadSbyte", 7, 1u)]
+    [InlineData("GlobalLoadDword", 8, 1u)]
+    [InlineData("GlobalLoadDwordx3", 12, 3u)]
+    public void ALoadThatBothHalvesShare_ReachesTheLanesThatRun(string opcode, int offset, uint dwords)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        const uint preset = 0x11223344;
+        var program = Program(
+            Sop1(0, "SMovB64", 20, Gen5Operand.Scalar(126)),
+            MoveVector(4, OffsetRegister, 0),
+            MoveVector(12, 10, preset), MoveVector(20, 11, preset), MoveVector(28, 12, preset),
+            Vop2(36, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)),
+            // The lanes from s2 to s3 of the first wave.
+            Vopc(40, "VCmpxLeU32", Gen5Operand.Scalar(2), 0),
+            Vopc(44, "VCmpxGtU32", Gen5Operand.Scalar(3), 0),
+            GlobalMemory(48, opcode, AddressLow, OffsetRegister, 10, 10, offset, dwords),
+            Sop1(56, "SMovB64", 126, Gen5Operand.Scalar(20)),
+            BufferAccess(60, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 10 + dwords - 1, offsetEnabled: true, vectorAddress: 5),
+            // A read of another lane keeps the halves of the wave together.
+            ReadFirstLane(68, 30, 5),
+            MoveVectorFromScalar(72, 6, 30),
+            BufferAccess(76, "BufferStoreDword", ResultRegister, (int)ResultBytes - 4, 1, vectorData: 5, offsetEnabled: true, vectorAddress: 6),
+            EndProgram(84));
+        foreach (var (first, end) in new[] { (0u, 64u), (3u, 20u), (40u, 64u), (20u, 40u), (64u, 64u) })
+        {
+            foreach (var mapped in new[] { true, false })
+            {
+                var run = new Run(vulkan, program, threadCount: 128, waveSize: 64, subgroup32: true);
+                Assert.True(HasName(run.Spirv, "execUpperHalf"));
+                var page = Pattern(64);
+                if (mapped) run.MapPage(GuestBase, page);
+                run.Dispatch(GuestBase, lanes: (first, end));
+                var raw = mapped ? ReadWord(page, offset + 4 * ((int)dwords - 1)) : 0;
+                var loaded = opcode switch
+                {
+                    "GlobalLoadShortD16Hi" => raw << 16 | (preset & 0xFFFF),
+                    "GlobalLoadShortD16" => (raw & 0xFFFF) | (preset & 0xFFFF0000),
+                    "GlobalLoadSbyte" => (uint)(sbyte)raw,
+                    _ => raw,
+                };
+                for (uint lane = 0; lane < 63; lane++)
+                    Assert.Equal(lane >= first && lane < end ? loaded : preset, run.ResultWord(lane * 4));
+                Assert.Equal(!mapped && first < end, run.FaultWord(GuestBase) != 0);
+                run.Finish(output, nameof(ALoadThatBothHalvesShare_ReachesTheLanesThatRun));
+            }
+        }
+    }
+
+    // The address register of a lane that does not run can name any page. A load through a V# from memory asks EXEC first.
+    [Theory]
+    [InlineData("BufferLoadDwordx4", 4u)]
+    [InlineData("BufferLoadFormatXyzw", 4u)]
+    [InlineData("BufferLoadFormatX", 1u)]
+    [InlineData("BufferLoadUbyte", 1u)]
+    public void ALaneThatDoesNotRun_ReportsNoPageOfARunTimeBuffer(string opcode, uint dwords)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        var run = new Run(vulkan, Program(
+            Vop2(0, "VAddU32", 2, Operand((uint)GuestBase), Gen5Operand.Vector(0)),
+            ReadFirstLane(4, 12, 2),
+            MoveScalar(8, 13, (uint)(GuestBase >> 32)),
+            ScalarLoad(12, 12, 20, count: 4),
+            Sop1(20, "SMovB64", 24, Gen5Operand.Scalar(126)),
+            // Lanes from 24 on hold an offset in the next page, which has no buffer, and do not run.
+            MoveVector(24, 7, 64),
+            Vopc(32, "VCmpGtU32", Operand(24), 0),
+            Vop2(40, "VCndmaskB32", 6, Operand((uint)PageSize), Gen5Operand.Vector(7)),
+            Vopc(48, "VCmpxGtU32", Operand(24), 0),
+            BufferAccess(60, opcode, 20, dwords: dwords, vectorData: 8, offsetEnabled: true, vectorAddress: 6),
+            Sop1(68, "SMovB64", 126, Gen5Operand.Scalar(24)),
+            Vop2(72, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)),
+            BufferAccess(76, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 8, offsetEnabled: true, vectorAddress: 5),
+            EndProgram(84)), threadCount: 128, waveSize: 64, subgroup32: true);
+        Assert.True(HasName(run.Spirv, "execUpperHalf"));
+        var page = Pattern(256);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(0), (uint)GuestBase);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(4), (uint)(GuestBase >> 32));
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(8), (uint)PageSize * 2);
+        BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(12), 0xFACu | (75u << 12));
+        run.MapPage(GuestBase, page);
+        run.Dispatch(GuestBase);
+        var expected = opcode == "BufferLoadUbyte" ? page[64] : ReadWord(page, 64);
+        for (uint lane = 0; lane < 24; lane++) Assert.Equal(expected, run.ResultWord(lane * 4));
+        Assert.Equal(0u, run.FaultWord(GuestBase + PageSize));
+        run.Finish(output, nameof(ALaneThatDoesNotRun_ReportsNoPageOfARunTimeBuffer));
+    }
+
     // Lanes that store neighbouring bytes and shorts, half of them what is there already: every element arrives, the bytes
     // around them stay and the page is marked. Shorts at odd addresses lie in two dwords, the last one in two pages.
     [Theory]
@@ -1507,13 +1603,14 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         }
 
         public void Dispatch(ulong guestAddress, (ulong Base, ulong Size)? writtenRange = null, ulong shaderBase = 0,
-            ulong[]? callTargets = null)
+            ulong[]? callTargets = null, (uint First, uint End) lanes = default)
         {
             _pageTable = _runner.CreatePageTable(_tableEntries, _pages.Select(page => (page.Key, page.Value, 0ul)));
             var registers = new uint[256];
             registers[AddressLow] = (uint)guestAddress;
             registers[AddressHigh] = (uint)(guestAddress >> 32);
             registers[ResultRegister + 2] = ResultBytes;
+            (registers[2], registers[3]) = lanes;
             var table = new uint[Math.Max(Plan.FlattenedTableReservedCount, 1)];
             if (writtenRange is { } range)
             {
