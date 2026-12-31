@@ -6,7 +6,7 @@ using System.Buffers.Binary;
 
 namespace SharpEmu.Libs.Ime;
 
-public static class ImeExports
+public static partial class ImeExports
 {
     // libIme error space.
     private const int ImeErrorInvalidAddress = unchecked((int)0x80BC0031);
@@ -26,21 +26,6 @@ public static class ImeExports
     private const uint KeyboardStateDisconnected = 0;
     // The single local user this emulator exposes (see UserServiceExports).
     private const int PrimaryUserId = 0x10000000;
-
-    // Quake (KEX) calls this from its main loop and from the audio bring-up path with
-    // an event-handler pointer. No IME session ever exists here, so report success
-    // without invoking the handler ("no pending IME events"). This NID was previously
-    // misbound as an sceNgs2VoiceControl alias, which fed the game NGS2 errors.
-    [SysAbiExport(
-        Nid = "-4GCfYdNF1s",
-        ExportName = "sceImeUpdate",
-        Target = Generation.Gen4 | Generation.Gen5,
-        LibraryName = "libSceIme")]
-    public static int ImeUpdate(CpuContext ctx)
-    {
-        ctx[CpuRegister.Rax] = 0;
-        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
-    }
 
     [SysAbiExport(
         Nid = "eaFXjfJv3xs",
