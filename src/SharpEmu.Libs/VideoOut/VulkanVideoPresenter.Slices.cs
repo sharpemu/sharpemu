@@ -1568,6 +1568,15 @@ internal static unsafe partial class VulkanVideoPresenter
             }
             else
             {
+                // A read by address names no buffer, and the one the worker saw can be gone. Its successor can take in buffers that the segment names.
+                foreach (var (address, size) in requests.SyncRanges)
+                {
+                    if (_bufferCache.HasBufferOwner(new GuestSpan(address, size))) continue;
+                    Recording.EndRendering();
+                    EnsureBatchedGuestCommands();
+                    _ = _bufferCache.FindBuffer(address, size);
+                }
+
                 valid = _bufferCache.ValidateSliceBuffers(requests.Buffers);
             }
 
