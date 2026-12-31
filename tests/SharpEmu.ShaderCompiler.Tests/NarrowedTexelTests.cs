@@ -4,6 +4,7 @@
 using SharpEmu.ShaderCompiler.Ir;
 using SharpEmu.ShaderCompiler.Resources;
 using SharpEmu.ShaderCompiler.Tests.Resources;
+using SharpEmu.ShaderCompiler.Vulkan;
 using Xunit;
 using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
@@ -64,6 +65,47 @@ public sealed class NarrowedTexelTests
     {
         Assert.Equal(recorded, RawFormat(Program(Image(0, "ImageLoad", 4), Pack(8), EndProgram(16)), format));
         Assert.Equal(0u, RawFormat(Program(Image(0, "ImageLoad", 4), EndProgram(8)), format));
+    }
+
+    // The records of a call site share one conversion. It may skip the rounding only when every record loads halves.
+    [Theory]
+    [InlineData(71u, 71u, false)]
+    [InlineData(22u, 71u, true)]
+    [InlineData(71u, 22u, true)]
+    public void ASharedConversionRoundsWhenOneRecordLoadsOtherTexels(uint first, uint second, bool rounds)
+    {
+        var caller = Program(MoveScalar(0, 14, 0x2000), MoveScalar(4, 15, 0), Sop1(8, "SSwappcB64", 14, Gen5Operand.Scalar(14)),
+            BufferAccess(12, "BufferStoreDword", 4, vectorData: 10), EndProgram(20));
+        var load = Image(8, "ImageLoad", 4);
+        var callee = Program(ScalarLoad(0, 18, 20, count: 8),
+            load with
+            {
+                Sources = [Gen5Operand.Vector(0), Gen5Operand.Scalar(20), Gen5Operand.Scalar(0)],
+                Control = ((Gen5ImageControl)load.Control!) with { ScalarResource = 20 },
+            },
+            Pack(16), Sop1(24, "SSetpcB64", 0, Gen5Operand.Scalar(14)));
+        var program = Gen5ShaderCallLinker.Link(caller, [new(8, 14, 18, 14, 12, [new(0x2000, 0x3000, callee), new(0x2000, 0x3100, callee)])]);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, Hash, 0, 64);
+        bool Read(ulong address, out uint value)
+        {
+            var record = address >= 0x3100 ? second : first;
+            value = (address & 0xFF) switch { 0 => (uint)address, 4 => record << 20, 12 => (9u << 28) | 0xFAC, _ => 0 };
+            return true;
+        }
+
+        var userData = new uint[64];
+        userData[6] = 64;
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs(userData, Read).WithCallArguments(0, Gen5ShaderCallLinker.CallEntryArguments(program)), ref snapshot, ref specialization, out var failure), failure.ToString());
+        Assert.Equal([first == 71 ? 71u : 0u, second == 71 ? 71u : 0u], specialization.Images.Select(static image => image.RawFormat));
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 64, plan.Graph.ExcludedUserDataRegisters), false,
+            ShaderCompileRequest.RequiresFlattenedTable(plan, resources), BindingLayout.ReadsShaderBase(program),
+            callArgumentCount: BindingLayout.CountCallArguments(program), callTargetCount: BindingLayout.CountCallTargets(program));
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 }, out var shader, out var error), error);
+        // 2^24, by which the rounding scales a small value.
+        Assert.Equal(rounds, System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(shader.Spirv).Contains(BitConverter.SingleToUInt32Bits(16777216f)));
     }
 
     private static uint RawFormat(Gen5ShaderProgram program, uint format)

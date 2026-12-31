@@ -6690,8 +6690,11 @@ public static partial class Gen5SpirvTranslator
         private bool NarrowedTexelIsHalf(uint pc, int source)
         {
             _narrowedTexels ??= Ir.Gen5VectorObservationAnalysis.TexelsNarrowedToHalves(AnalysisProgram);
-            return _narrowedTexels.TryGetValue((pc, source), out var load) &&
-                _request.Memory.Find(load) is { Kind: MemoryResourceKind.Image } access &&
+            if (!_narrowedTexels.TryGetValue((pc, source), out var load)) return false;
+            // The conversion of a shared body takes the texels of all its records.
+            return _sharedCalls is { } shared && shared.TryGetRecordPcs(load, out var loads) ? loads.All(LoadsHalves) : LoadsHalves(load);
+
+            bool LoadsHalves(uint loadPc) => _request.Memory.Find(loadPc) is { Kind: MemoryResourceKind.Image } access &&
                 access.Resource < (uint)_request.Resources.Info.Images.Count &&
                 _request.Resources.Info.Images[(int)access.Resource] is { RawLoad: false, RawFormat: not 0, IndirectRoot: DescriptorConstants.NoIndex };
         }
