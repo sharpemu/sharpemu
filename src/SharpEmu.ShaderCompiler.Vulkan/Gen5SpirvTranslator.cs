@@ -11312,6 +11312,8 @@ public static partial class Gen5SpirvTranslator
         // so the lane's bit is tested on one dword instead of a composed 64-bit mask.
         private uint IsLaneSetInMaskRegisters(uint lowRegister)
         {
+            if (_pairedLanes) return IsPairedLaneSet(Load(_uintType, ScalarPointer(lowRegister + (uint)_laneHalf)));
+
             var low = Load(_uintType, ScalarPointer(lowRegister));
             if (_waveLaneCount != 32)
             {

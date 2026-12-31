@@ -275,6 +275,36 @@ public sealed class Gen5WaveLoweringTests
         Assert.All(scopes, scope => Assert.Equal(new[] { execution, 2u, 0x108u }, scope));
     }
 
+    // A paired lane selects by the comparison it just made: the ballots of the two halves make the mask words, but no lane
+    // looks its own bit up in them.
+    [Fact]
+    public void PairedLanes_SelectByTheirOwnComparison()
+    {
+        var program = Program(
+            Vop1(0, "VMovB32", 1, Gen5Operand.Vector(0)),
+            new Gen5ShaderInstruction(8, Gen5ShaderEncoding.Vopc, "VCmpGtU32", [0u], [Operand(5), Gen5Operand.Vector(0)], [], null),
+            Vop2(12, "VCndmaskB32", 2, Gen5Operand.Vector(0), Gen5Operand.Vector(1)),
+            // A lane read across the halves keeps the wave in one subgroup.
+            Vop3(16, "VReadlaneB32", 3, Gen5Operand.Vector(2), Operand(40)) with { Destinations = [Gen5Operand.Scalar(20)] },
+            Vop1(24, "VMovB32", 3, Gen5Operand.Scalar(20)),
+            DataShare(28, "DsWriteB32", false, [Gen5Operand.Vector(0), Gen5Operand.Vector(3)], []),
+            EndProgram(36));
+        var (plan, resources, layout) = Prepare(program);
+        var request = new ShaderCompileRequest(plan, resources, layout) { HostComputeSubgroup32 = true, WaveSize = 64, LocalSizeX = 128, LocalSizeY = 1 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        var opcodes = new List<SpirvOp>();
+        for (var offset = 20; offset < shader.Spirv.Length;)
+        {
+            var instruction = BinaryPrimitives.ReadUInt32LittleEndian(shader.Spirv.AsSpan(offset));
+            opcodes.Add((SpirvOp)(instruction & 0xFFFF));
+            offset += checked((int)(instruction >> 16) * 4);
+        }
+
+        var selection = opcodes.SkipWhile(opcode => opcode != SpirvOp.UGreaterThan).TakeWhile(opcode => opcode != SpirvOp.GroupNonUniformBroadcast).ToArray();
+        Assert.Equal(2, selection.Count(opcode => opcode == SpirvOp.UGreaterThan));
+        Assert.DoesNotContain(SpirvOp.BitwiseAnd, selection);
+    }
+
     // A guest wave finishes an LDS atomic in all its lanes before its next LDS instruction, so the atomics stand apart from
     // the reads and writes around them. The trace has one letter per run of accesses (R, W, A) and one per barrier (B).
     // The letters of `accesses` are the guest instructions: '/' starts a new block and 'S' is S_BARRIER.
