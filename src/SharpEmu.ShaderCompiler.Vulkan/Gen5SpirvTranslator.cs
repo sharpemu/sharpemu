@@ -6767,13 +6767,14 @@ public static partial class Gen5SpirvTranslator
         }
 
         // The masked bits of one word, kept with the other lanes' bits by a compare-exchange loop that retries until its
-        // exchange succeeds: a store that stopped early would lose its bytes (EmitAtomicWordUpdate). A fragment helper
+        // exchange succeeds: a store that stopped early would lose its bytes (EmitAtomicWordUpdate). A word that holds the bytes
+        // already needs no exchange: lanes that set one flag would otherwise take turns at its word. A fragment helper
         // invocation stores nothing, and its atomics have no effect and return undefined values, so its exchange might
         // never succeed: helpers skip the loop, on the buffer and the device-address paths alike.
         private void EmitMaskedWordExchange(uint pointer, uint value, uint mask)
         {
             void Exchange() => EmitAtomicWordUpdate(pointer, observed => BitwiseOr(
-                BitwiseAnd(observed, _module.AddInstruction(SpirvOp.Not, _uintType, mask)), value));
+                BitwiseAnd(observed, _module.AddInstruction(SpirvOp.Not, _uintType, mask)), value), stopWhenUnchanged: true);
             if (_stage == Gen5SpirvStage.Pixel)
                 EmitConditional(LogicalNot(Load(_boolType, HelperInvocationInput())), Exchange);
             else
@@ -6788,7 +6789,8 @@ public static partial class Gen5SpirvTranslator
         // comparand, so a lane fails again only after another write to the word succeeded in between. Among the lanes that
         // contend for a word one succeeds in each round, and every guest loop that keeps writing it is bounded
         // (_maxDispatcherSteps), so the retries are too.
-        private uint EmitAtomicWordUpdate(uint pointer, Func<uint, uint> merge, uint scope = 1)
+        // stopWhenUnchanged: a merge that gives the observed word back ends the loop without an exchange.
+        private uint EmitAtomicWordUpdate(uint pointer, Func<uint, uint> merge, uint scope = 1, bool stopWhenUnchanged = false)
         {
             var preheader = _module.AllocateId();
             var header = _module.AllocateId();
@@ -6808,6 +6810,15 @@ public static partial class Gen5SpirvTranslator
                 exchanged,
                 continueLabel);
             var next = merge(observed);
+            if (stopWhenUnchanged)
+            {
+                var exchangeLabel = _module.AllocateId();
+                var unchanged = _module.AddInstruction(SpirvOp.IEqual, _boolType, next, observed);
+                _module.AddStatement(SpirvOp.LoopMerge, mergeLabel, continueLabel, 0);
+                _module.AddStatement(SpirvOp.BranchConditional, unchanged, mergeLabel, exchangeLabel);
+                _module.AddLabel(exchangeLabel);
+            }
+
             // The phi above names this result before it is emitted.
             _module.AddStatement(
                 SpirvOp.AtomicCompareExchange,
@@ -6820,7 +6831,7 @@ public static partial class Gen5SpirvTranslator
                 next,
                 observed);
             var success = _module.AddInstruction(SpirvOp.IEqual, _boolType, exchanged, observed);
-            _module.AddStatement(SpirvOp.LoopMerge, mergeLabel, continueLabel, 0);
+            if (!stopWhenUnchanged) _module.AddStatement(SpirvOp.LoopMerge, mergeLabel, continueLabel, 0);
             _module.AddStatement(SpirvOp.BranchConditional, success, mergeLabel, continueLabel);
             _module.AddLabel(continueLabel);
             _module.AddStatement(SpirvOp.Branch, header);
