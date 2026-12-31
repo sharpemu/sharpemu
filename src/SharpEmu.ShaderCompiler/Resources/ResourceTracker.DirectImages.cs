@@ -162,7 +162,8 @@ public sealed partial class ResourceTracker
                     instruction.Opcode.Contains("GprIdx", StringComparison.Ordinal)) return false;
                 var allowedImage = instruction.Control is Gen5ImageControl &&
                     _plan.Memory.TryGetIndex(instruction.Pc, 0, out var imageIndex) &&
-                    ReferenceEquals(_plan.Accesses[imageIndex]?.Handle, handle);
+                    (ReferenceEquals(_plan.Accesses[imageIndex]?.Handle, handle) ||
+                        ReferenceEquals(_plan.Accesses[imageIndex]?.SamplerHandle, handle));
                 if (!allowedImage && (ReadsScalar(instruction, destination.Value) ||
                     (instruction.Encoding == Gen5ShaderEncoding.Sopk && instruction.Opcode is "SAddkI32" or "SMulkI32" &&
                         instruction.Destinations.Contains(destination)))) return false;

@@ -3120,9 +3120,10 @@ public static partial class Gen5SpirvTranslator
                     imageClass = HeapIntegerClass(imageClass, heapNumericClass);
                 }
 
+                var marksAfterLoop = resolvedHeapIndex == 0 && MarksAfterLoop(heapImage, heapImageSlot, heapNumericClass, sampler: false);
                 (elementPointer, imageValue) = LoadHeapElement(heapImageSlot, imageClass.ImageType,
-                    resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, heapImageSlot, heapNumericClass),
-                    numericClass: heapNumericClass);
+                    resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, heapImageSlot, heapNumericClass, report: !marksAfterLoop),
+                    mark: !marksAfterLoop, numericClass: heapNumericClass);
             }
             else if (fixedElement is null && heapImageSlot >= 0 &&
                 request.CallRecordImageByMemoryIndex.TryGetValue(memoryIndex, out var recordImage))
@@ -3155,7 +3156,9 @@ public static partial class Gen5SpirvTranslator
                 if (request.HeapSamplerByMemoryIndex.TryGetValue(memoryIndex, out var heapSampler))
                 {
                     var samplerSlot = imageInfo.DepthCompare ? BindlessHeap.CompareSamplerSlot : BindlessHeap.SamplerSlot;
-                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(), HeapRecordIndex(heapSampler, sampler: true));
+                    var marksAfterLoop = MarksAfterLoop(heapSampler, samplerSlot, ImageNumericClass.Float, sampler: true);
+                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(),
+                        HeapRecordIndex(heapSampler, sampler: true, report: !marksAfterLoop), mark: !marksAfterLoop);
                     fromHeap = true;
                 }
                 else if (request.CallRecordSamplerByMemoryIndex.TryGetValue(memoryIndex, out var recordSampler))
@@ -3279,9 +3282,9 @@ public static partial class Gen5SpirvTranslator
         // The element an image read takes through the declaration of one numeric class: the record's element when it
         // holds a texture of that class and the null element otherwise, so no declaration reads a view of another class.
         // A class without integer forms holds float views only.
-        private uint HeapImageIndex(HeapRecordUse use, int slot, ImageNumericClass numericClass = ImageNumericClass.Float)
+        private uint HeapImageIndex(HeapRecordUse use, int slot, ImageNumericClass numericClass = ImageNumericClass.Float, bool report = true)
         {
-            var index = HeapRecordIndex(use);
+            var index = HeapRecordIndex(use, report: report);
             if (!BindlessHeap.HoldsIntegers(slot))
             {
                 return index;
@@ -3296,7 +3299,7 @@ public static partial class Gen5SpirvTranslator
         // for. A read the view has no element for (past its records, or not at its descriptor's offset in a record)
         // reads the null element. A read at the view's descriptor offset past its records also tells the host how many
         // records it needs (ReportHeapRecordRequest), so the view the next draw gets holds them.
-        private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false)
+        private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false, bool report = true)
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
             var offset = IAdd(key, UInt(use.Immediate));
@@ -3313,7 +3316,11 @@ public static partial class Gen5SpirvTranslator
                 _module.AddInstruction(SpirvOp.ISub, _uintType, offset, _module.AddInstruction(SpirvOp.IMul, _uintType, record, stride)), fieldOffset);
             var belowRecords = _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records);
             var inView = LogicalAnd(atField, belowRecords);
-            ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
+            if (report)
+            {
+                ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
+            }
+
             // Whatever the view's words hold, the element stays inside set 1's arrays (a descriptor index past an array is
             // undefined and can lose the device): an element at or past BindlessHeap.Capacity reads the null element.
             var element = IAdd(first, record);
@@ -3371,6 +3378,55 @@ public static partial class Gen5SpirvTranslator
             _interfaces.Add(variable);
             _heapArrays[(slot, numericClass)] = variable;
             return variable;
+        }
+
+        // The heap reads of the innermost structured loop whose records the loop marks when it ends, each with the private
+        // flag that a lane which runs read it.
+        private Dictionary<(HeapRecordUse Use, int Slot, ImageNumericClass Class, bool Sampler), uint>? _loopHeapReads;
+
+        // A read in a loop whose key was read before the loop picks the same record in every iteration, so the record can be
+        // marked, and a longer view requested, once behind the loop. The atomics themselves rarely run, but as long as the
+        // loop holds them the driver reads the view, the element and the descriptor again in every iteration: they cost a
+        // culling program an eighth of its time in the walk over its depth pyramid.
+        private bool MarksAfterLoop(HeapRecordUse use, int slot, ImageNumericClass numericClass, bool sampler)
+        {
+            if (_loopHeapReads is null || !_indirectKeyScratch.ContainsKey(use.KeyMemoryIndex) ||
+                _request.Memory.Entries[use.KeyMemoryIndex].Pc >= _structuredLoopStartPc)
+            {
+                return false;
+            }
+
+            if (!_loopHeapReads.TryGetValue((use, slot, numericClass, sampler), out var read))
+            {
+                read = DeclarePrivateValue(_boolType);
+                _module.AddName(read, "loopReadHeapRecord");
+                _loopHeapReads.Add((use, slot, numericClass, sampler), read);
+            }
+
+            Store(read, _execKnownFull ? _module.ConstantBool(true) : LogicalOr(Load(_boolType, read), Load(_boolType, _exec)));
+            return true;
+        }
+
+        private void MarkLoopHeapReads()
+        {
+            if (_loopHeapReads is not { Count: > 0 } reads)
+            {
+                return;
+            }
+
+            // The flag stands for the lane mask of the read, which the loop has changed since.
+            var known = _execKnownFull;
+            _execKnownFull = true;
+            foreach (var ((use, slot, numericClass, sampler), read) in reads)
+            {
+                EmitConditional(Load(_boolType, read), () =>
+                {
+                    MarkHeapRecord(slot, sampler ? HeapRecordIndex(use, sampler: true) : HeapImageIndex(use, slot, numericClass));
+                    Store(read, _module.ConstantBool(false));
+                });
+            }
+
+            _execKnownFull = known;
         }
 
         // The native descriptor of a set-1 element: zero while the element is null.

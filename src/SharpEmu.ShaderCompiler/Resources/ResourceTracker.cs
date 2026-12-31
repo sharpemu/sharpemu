@@ -1675,9 +1675,8 @@ public sealed partial class ResourceTracker
         // An R128 descriptor is four words: the registers after it can hold anything (a shader packs samplers or another
         // descriptor there), so they need not be the next words of the record.
         var required = r128 ? 4 : width;
-        // A sampler's words still load: the image instructions read them as a sampler, which the consumer check does not allow.
         var memoryIndices = new int[width];
-        var suppress = !sampler;
+        var suppress = true;
         for (var dword = 0; dword < width; dword++)
         {
             var read = reads[dword];
