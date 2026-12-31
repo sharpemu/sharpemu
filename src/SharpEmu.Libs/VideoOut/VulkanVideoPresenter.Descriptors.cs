@@ -1191,6 +1191,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var info = resources.Info;
             if (layout.UsesBindlessHeap && _worker)
             {
+                if (Requests.WritesRowsOfHeap(_imageCache, Requests.PublicationsInFrontOfHeap, _mark.Publications)) throw NextSegment("heap over a buffer write");
+                Requests.PublicationsInFrontOfHeap = _mark.Publications;
                 TransitionForHeapRead();
             }
             else if (layout.UsesBindlessHeap)
@@ -1637,7 +1639,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return;
                 }
 
-                PublishAtJoin(new ImagePublication(address, size, formatted, written, GuestImageCache.DenseWriteNow, _mark), computeStage);
+                PublishAtJoin(new ImagePublication(address, size, formatted, written, computeStage, GuestImageCache.DenseWriteNow, _mark));
 
                 if (written && Requests.SamplesImageUnder(new GuestSpan(address, size))) throw NextSegment("sampled image overwrite");
                 if (written) Requests.NoteWriteOverImages(new GuestSpan(address, size));

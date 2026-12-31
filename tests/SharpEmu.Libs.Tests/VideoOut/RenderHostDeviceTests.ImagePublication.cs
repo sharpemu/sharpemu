@@ -30,8 +30,7 @@ public sealed partial class RenderHostDeviceTests
     [InlineData("read, others", ";", 0)]
     [InlineData("others, read", ";", 0)]
     [InlineData("others, write", ";", 0)]
-    // The rows of the image that a formatted write of a program changes return to it behind the program, which only the render thread does.
-    [InlineData("others, format", "image publication;", 1)]
+    [InlineData("others, format", ";", 0)]
     // The one in front reads more than the image. That leaves the image its contents, and finds what the memory held before.
     [InlineData("others, window, read", ";;", 0)]
     [InlineData("others, draw, read", ";;", 0)]
@@ -49,6 +48,25 @@ public sealed partial class RenderHostDeviceTests
         Assert.Equal(own.Words, joined.Words);
         Assert.Contains(items.Contains("cut") || items.Contains("draw") ? 0xFF0000FFu : 0x55555555u, joined.Words);
         Assert.Equal((reasons, inline), (joined.Reasons, joined.Inline));
+    }
+
+    // The card has drawn the image, three rows of blocks. The row that a program writes to goes to the buffer in front of the segment and returns to the image
+    // behind it. Accesses by buffer find it in between, a use of the image waits. The image keeps its bytes unless something else writes to them.
+    [Theory]
+    [InlineData("others, format start", ";", true, 3u)]
+    [InlineData("others, format, read, others, format start", ";", true, 3u)]
+    [InlineData("others, format start, sample", ";;", true, 3u)]
+    [InlineData("others, format, write", ";", false, 6u)]
+    public void ARowThatAProgramWritesReturnsToItsImageBehindTheSegment(string items, string reasons, bool owned, uint written)
+    {
+        if (!Ready()) return;
+        var own = RunOverImages(items, refused: true, tiled: true);
+        var joined = RunOverImages(items, refused: false, tiled: true);
+        Assert.Equal(own.Words, joined.Words);
+        Assert.Equal(owned ? 1u : 0, joined.Words[^1]);
+        Assert.Contains(written, joined.Words[3..]);
+        Assert.Equal(items.Contains("sample") ? BitConverter.SingleToUInt32Bits(3 / 255f) : 0, joined.Words[2]);
+        Assert.Equal((reasons, 0), (joined.Reasons, joined.Inline));
     }
 
     // A program adds a word to bytes of an image the card has written. The worker has bound that buffer when it finds a reason to leave the program to the
@@ -130,7 +148,8 @@ public sealed partial class RenderHostDeviceTests
         Assert.Equal((first + second, first + second), (RunOverImages(items, refused: true).Words[2], RunOverImages(items, refused: false).Words[2]));
     }
 
-    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false, bool row = false)
+    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false, bool row = false,
+        bool tiled = false)
     {
         using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -142,24 +161,26 @@ public sealed partial class RenderHostDeviceTests
         var (vertices, sums, word, apart, filled, drawn) = (Map(), Map(), Map(), Map(), Map(), Map());
         // Three rows of tiled blocks, so the render thread publishes some of them alone.
         var target = RegisterWords.Color(drawn, 128, 384, GuestTileMode.RenderTarget, sliceStart: 0, sliceMax: 0, depth: 1);
-        var image = items.Contains("draw") || items.Contains("make") ? drawn : filled;
+        var image = tiled || items.Contains("draw") || items.Contains("make") ? drawn : filled;
+        var owner = ResourceSlotIdentifier.Invalid;
         harness.Write(vertices, Triangle(-1f, -1f, 3f, -1f, -1f, 3f));
         harness.Write(filled, Enumerable.Repeat((byte)0x20, 0x8000).ToArray());
         harness.Write(word, BitConverter.GetBytes(3));
         var host = (ICommandStreamHost)presenter.Instance;
         var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
         presenter.SetField("_translation", translation);
-        var (inline, reasons, programs) = (0, "", 0);
+        var (inline, reasons, programs, kept) = (0, "", 0, 0u);
         presenter.Run(() =>
         {
             var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices, interpolationShader: SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f),
                 vertexShader: CreatePositionVertexShader());
-            if (items.Contains("draw"))
+            if (tiled || items.Contains("draw"))
             {
-                // As behind a frame that has published it.
                 new RenderExecutor(presenter.RenderHost, provider).DrawAuto(1, Banks(target), Draw());
                 var request = ImageRequestBuilders.ColorTarget(target, 0xF, 0, ignoreTargetMask: false)!.Value.Request;
-                harness.Images.GetImage(harness.Images.FindImage(ref request)).ClearGpuModified();
+                owner = harness.Images.FindImage(ref request);
+                // As behind a frame that has published it.
+                if (!tiled) harness.Images.GetImage(owner).ClearGpuModified();
             }
             else if (image == filled)
             {
@@ -184,16 +205,17 @@ public sealed partial class RenderHostDeviceTests
                 inline++;
                 translation.RunDeferred(item);
             });
+            // The guest waits between the items.
+            var syncs = 0;
             uint[] Word(ulong address) => [(uint)address, (uint)(address >> 32), 4, 0];
             void Add(ulong from, uint bytes, ulong to, int times = 1, bool formatted = false)
             {
                 var stage = MakeAddWordStage(presenter, from, bytes, to, (ulong)(3 + programs++), out var module, formatted);
-                for (; times > 0; times--) cutter.Add(ShortSliceTests.DispatchOf(stage, module));
+                for (syncs++; times > 0; times--) cutter.Add(ShortSliceTests.DispatchOf(stage, module, guestSyncs: syncs));
             }
 
             // An item that comes again has the same stage, whose uses its worker has noted in the segment.
             var stages = new Dictionary<string, (ShaderStageResources Stage, ShaderProgram Module)>();
-            var syncs = 0;
             void UseImages(string item)
             {
                 if (!stages.TryGetValue(item, out var made))
@@ -208,13 +230,13 @@ public sealed partial class RenderHostDeviceTests
                     };
                     uint[][] images = row
                         ? [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1, GuestImageType.Color1D), RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1)]
-                        : [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64), RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)];
+                        : [tiled ? RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 128, 384, tile: GuestTileMode.RenderTarget)
+                            : RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64), RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)];
                     if (item is "update" or "update raw" or "reflect") images[1] = [(uint)image, (uint)(image >> 32), 4, item == "update" ? 20u << 12 | 4 : 0];
                     stages[item] = made = (ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, program,
                         userData: [.. Word(item == "sample into itself" ? image + 0x100 : sums + 8), .. images[0], .. images[1]], programId: (ulong)(3 + programs++)), module);
                 }
 
-                // The guest waits between them.
                 cutter.Add(ShortSliceTests.DispatchOf(made.Stage, made.Module, guestSyncs: ++syncs));
             }
 
@@ -242,6 +264,7 @@ public sealed partial class RenderHostDeviceTests
                         case "read": Add(image + 0x100, 4, sums); break;
                         case "write": Add(word, 4, image + 0x100); break;
                         case "format": Add(word, 4, image + 0x100, formatted: true); break;
+                        case "format start": Add(word, 4, image, formatted: true); break;
                         case "window": Add(image, (uint)window, sums + 4); break;
                         case "sample" or "sample into itself" or "store" or "exchange" or "update" or "update raw" or "reflect": UseImages(item); break;
                         case "write beside a store":
@@ -265,11 +288,13 @@ public sealed partial class RenderHostDeviceTests
                 Join();
                 harness.Scheduler.Finish();
                 Assert.False(harness.Images.HasPendingRows);
+                kept = harness.Images.PeekImage(owner) is { IsGpuModified: true } ? 1u : 0;
             }
             finally { presenter.SetField("_commandThread", null!); }
         });
         foreach (var memory in new[] { sums, image }) Assert.True(harness.Cache.TrySynchronizeCpuRead(memory, 0x4000));
-        uint[] words = [harness.ReadUInt32(sums), harness.ReadUInt32(sums + 4), harness.ReadUInt32(sums + 8), harness.ReadUInt32(image + 0x100), harness.ReadUInt32(image + 0x104)];
+        uint[] words = [harness.ReadUInt32(sums), harness.ReadUInt32(sums + 4), harness.ReadUInt32(sums + 8), harness.ReadUInt32(image + 0x100), harness.ReadUInt32(image + 0x104),
+            harness.ReadUInt32(image), kept];
         harness.Shutdown();
         _vulkan!.AssertNoValidationMessages();
         return (reasons, inline, words);

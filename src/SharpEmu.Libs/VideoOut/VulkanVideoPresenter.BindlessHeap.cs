@@ -1596,7 +1596,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // Before a segment joins: the heap as the items of the segment need it. They hold only where the elements of their
         // views are, since a shader reads a descriptor when it runs. False when that has changed, or when the heap has taken in an image
-        // the segment writes without a barrier for it.
+        // the segment writes without a barrier for it, or by rows in front of an item that reads the heap.
         private bool PrepareSliceHeaps(SliceSegment segment)
         {
             PrepareBindlessHeap(segment);
@@ -1615,7 +1615,8 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             // After all of them, because two views can take one run by turns when the table is full.
-            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => HoldsHeapView(use.Heap, use.View));
+            return _heapMemoryEpoch == epoch && !segment.Requests.OutsideHeap.Exists(static image => image.HeapChanged is not null) && heaps.TrueForAll(use => HoldsHeapView(use.Heap, use.View)) &&
+                !segment.Requests.WritesRowsOfHeap(_imageCache, 0, segment.Requests.PublicationsInFrontOfHeap);
         }
 
         // The submission that holds a segment reads the heap, maybe a later one than the join looked at it for.

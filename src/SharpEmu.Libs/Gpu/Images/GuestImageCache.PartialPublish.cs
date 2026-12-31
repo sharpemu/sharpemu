@@ -107,7 +107,7 @@ public sealed partial class GuestImageCache
     private static readonly ThreadCounter _denseAvoidedBytes = new();
     private static readonly ThreadCounter _denseRows = new();
 
-    public bool HasPendingRows => _pendingRows.Count != 0;
+    public bool HasPendingRows => _pendingRows.Count != 0 || _heldRows.Count != 0;
 
     internal static (long Refreshes, long Bytes) TakeRangedRefreshTotals() => (_rangedRefreshes.Take(), _rangedRefreshBytes.Take());
 
@@ -540,17 +540,31 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    private bool IsPendingRows(ResourceSlotIdentifier imageIdentifier)
-    {
-        foreach (var pending in _pendingRows)
-        {
-            if (pending.Image == imageIdentifier)
-            {
-                return true;
-            }
-        }
+    private bool IsPendingRows(ResourceSlotIdentifier imageIdentifier) =>
+        _pendingRows.Exists(pending => pending.Image == imageIdentifier) || _heldRows.Exists(pending => pending.Image == imageIdentifier);
 
-        return false;
+    // The rows that the join of a segment published for its programs. They return behind the segment, not behind what the render thread records in front of it.
+    private readonly List<PendingRows> _heldRows = [];
+
+    internal void HoldRows()
+    {
+        _heldRows.AddRange(_pendingRows);
+        _pendingRows.Clear();
+    }
+
+    internal void ReturnHeldRows()
+    {
+        if (_heldRows.Count == 0) return;
+        _pendingRows.AddRange(_heldRows);
+        _heldRows.Clear();
+        CompletePendingRows();
+    }
+
+    // Of a segment that does not run. Its images own the rows still, and the buffer can lack them where a program was to overwrite all.
+    internal void ForgetRows()
+    {
+        _pendingRows.Clear();
+        _heldRows.Clear();
     }
 
     public void CompletePendingRows()

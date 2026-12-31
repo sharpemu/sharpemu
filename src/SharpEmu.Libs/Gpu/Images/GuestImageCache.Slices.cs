@@ -963,6 +963,16 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
+    // Whether the bindless heap reads an image over a part of the range.
+    internal bool HoldsHeapImage(ulong address, ulong size)
+    {
+        if (!MayOwnPages(address, size)) return false;
+        using var held = _lock.Read();
+        foreach (var identifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+            if (_slots[identifier] is { HeapChanged: not null } or { KeptAlias.HeapChanged: not null } or { DimensionTwin.HeapChanged: not null }) return true;
+        return false;
+    }
+
     // Whether the GPU ever wrote an image on the pages of the range.
     internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
 

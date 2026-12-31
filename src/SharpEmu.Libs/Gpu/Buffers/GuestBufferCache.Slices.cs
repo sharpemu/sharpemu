@@ -497,7 +497,8 @@ public sealed unsafe partial class GuestBufferCache
         _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false, reportsPages: use.ReportsPages);
         if (use.InvalidateImages)
         {
-            RequireImageCache().InvalidateMemoryFromGpu(use.Address, use.Size);
+            // The join has published them (PublishInFront).
+            RequireImageCache().InvalidateMemoryFromGpuAfterPublish(use.Address, use.Size);
         }
         else if (use.Written)
         {

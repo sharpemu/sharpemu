@@ -300,6 +300,8 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(GuestSpan Range, GuestBufferCache.SparseBinding Binding)> SparseBindings = [];
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
+        // How many of the publications stand in front of the last item that reads the heap.
+        public int PublicationsInFrontOfHeap;
         public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
         // The bytes of the images its items write, in the order of the first writes, and of those they sample.
@@ -612,6 +614,14 @@ internal static unsafe partial class VulkanVideoPresenter
             bool Covers(GuestSpan span) => RangesOverlap(data, span) || RangesOverlap(keys, span);
         }
 
+        // Whether a program writes rows of an image that the heap reads. They return to it behind the segment.
+        public bool WritesRowsOfHeap(GuestImageCache images, int first, int end)
+        {
+            foreach (ref readonly var publication in CollectionsMarshal.AsSpan(Publications)[first..end])
+                if (publication.WholeImages && images.HoldsHeapImage(publication.Address, publication.Size)) return true;
+            return false;
+        }
+
         // The same for a span and what stands in front of an item.
         public bool SeesInFront(GuestSpan span, in RecordingHost.RequestMark front)
         {
@@ -754,6 +764,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorClears.Clear();
             NativeClearReaches.Clear();
             ItemMarks.Clear();
+            PublicationsInFrontOfHeap = 0;
             Publications.Clear();
             AccessesWithoutImages.Clear();
             PublishingPlaces = 0;
@@ -778,8 +789,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
     // A buffer access over images whose contents go to the buffer first (PublishImagesUnderAccess), and what its segment has in front of the item.
     // OverImages: whether an image lay on its pages when the worker looked.
-    private readonly record struct ImagePublication(ulong Address, ulong Size, bool Formatted, bool Written, GuestSpan Dense, RecordingHost.RequestMark InFront,
-        bool OverImages = true)
+    private readonly record struct ImagePublication(ulong Address, ulong Size, bool Formatted, bool Written, bool ComputeStage, GuestSpan Dense,
+        RecordingHost.RequestMark InFront, bool OverImages = true)
     {
         // Only a formatted write takes whole images.
         public bool WholeImages => Formatted && Written;
@@ -1368,7 +1379,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 var validateStarted = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
                 // The segment's items take the mapping changes handed to the GPU queue before them, as items recorded here do.
-                RunPendingCommands();
+                Recording.RunPendingOperations();
                 // The checks look at the memory that these leave.
                 foreach (var (address, size, includeLabels) in segment.Requests.PublicationsInFront)
                     CompleteOverlappingPublications(address, size, includeLabels);
@@ -1443,6 +1454,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 slice.Submitted = true;
+                _imageCache.ReturnHeldRows();
                 _bufferCache.OnBatchSubmitted();
                 _segmentsRecorded.Increment();
                 _sliceItems.Add(segment.Count);
@@ -1692,6 +1704,8 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool RefuseSegment(int reason)
         {
             _refusal = reason;
+            // Its programs do not write them now.
+            _imageCache.ForgetRows();
             return false;
         }
 
@@ -1959,12 +1973,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 EnsureBatchedGuestCommands();
                 var dense = publication.Dense;
                 using var scope = dense.Size != 0 ? GuestImageCache.DenseWrite(dense.Address, dense.Size) : default;
-                // Not by rows: they would have to return to the image behind the program.
-                if (publication.WholeImages) _imageCache.PublishImagesUnderFormattedWrite(publication.Address, publication.Size);
+                if (publication.WholeImages) _imageCache.PublishImagesUnderFormattedWrite(publication.Address, publication.Size, publication.ComputeStage);
                 else if (publication.Written) _imageCache.PublishImagesUnderRawWrite(publication.Address, publication.Size);
                 else _imageCache.PublishImagesUnderRawRead(publication.Address, publication.Size);
             }
 
+            _imageCache.HoldRows();
             return true;
         }
 
@@ -3070,16 +3084,14 @@ internal static unsafe partial class VulkanVideoPresenter
         private List<CachedImage>? _imagesToPublish;
 
         // The join publishes the images under an access in front of the segment. One that the segment itself has written, or uses, goes in front of the next one.
-        // The rows that a formatted write of a program changes return to their image behind the program, so the render thread runs it.
-        private void PublishAtJoin(in ImagePublication publication, bool computeStage)
+        // The rows that a formatted write of a program changes return to their image behind the segment, and a later use of the image begins the next one.
+        private void PublishAtJoin(in ImagePublication publication)
         {
             var requests = Requests;
             if (requests.WritesImageUnder(publication.Span, publication.Written, publication.Formatted)) throw LeavePublication(NextSegment("image publication"));
             var found = _imagesToPublish ??= [];
             var overImages = _imageCache.FindImagesToPublish(publication.Address, publication.Size, publication.WholeImages, found,
                 publication.WholeImages ? "FormattedWrite" : publication.Written ? "RawWrite" : "RawRead");
-            if (publication.WholeImages && computeStage && found.Exists(static image => !image.Parked))
-                throw LeavePublication(Serial("image publication", resumable: true));
             foreach (var image in found)
                 if (requests.UsesBytesInFront(image, publication.InFront)) throw LeavePublication(NextSegment("image publication"));
             requests.Publications.Add(publication with { OverImages = overImages });
