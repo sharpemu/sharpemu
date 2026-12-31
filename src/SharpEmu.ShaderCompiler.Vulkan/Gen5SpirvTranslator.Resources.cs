@@ -1268,6 +1268,18 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        // Where a compact program finds an address and whether its page is mapped, without a report.
+        private (uint Pointer, uint Mapped) LookUpDevicePage(uint address64)
+        {
+            var masked = And64(address64, ULong(DeviceAddressMask));
+            var pageIndex64 = _module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(DeviceAddressPageBits));
+            var pageIndex = _module.AddInstruction(SpirvOp.Select, _uintType, ULessThan64(pageIndex64, _pageTableLength), Narrow(pageIndex64), UInt(0));
+            var entry = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0), pageIndex));
+            var mapped = LogicalAnd(_module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)),
+                _module.AddInstruction(SpirvOp.INotEqual, _boolType, entry, ULong(0)));
+            return (IAdd64(entry, And64(masked, ULong(DeviceAddressPageSize - 1))), mapped);
+        }
+
         // Page zero never maps. Only loads substitute a fallback for a missing page.
         private (uint Pointer, uint Valid) ResolveCompactDeviceAddress(uint address64, uint reportFault = 0)
         {

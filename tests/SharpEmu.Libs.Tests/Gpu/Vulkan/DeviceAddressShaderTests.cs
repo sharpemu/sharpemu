@@ -867,6 +867,80 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(MissingPage_KeepsTheStore));
     }
 
+    // Lanes that store neighbouring bytes and shorts, half of them what is there already: every element arrives, the bytes
+    // around them stay and the page is marked. Shorts at odd addresses lie in two dwords, the last one in two pages.
+    [Theory]
+    [InlineData("GlobalStoreByte", 1, 9u)]
+    [InlineData("GlobalStoreByte", 1, 512u)]
+    [InlineData("GlobalStoreShort", 2, 8u)]
+    [InlineData("GlobalStoreShort", 2, 511u)]
+    [InlineData("GlobalStoreShort", 2, (uint)PageSize - 63)]
+    public void NeighbouringSubwordStores_AllArrive(string opcode, int bytes, uint start)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        const int lanes = 32;
+        var run = new Run(vulkan, Program(
+            Vop2(0, "VMulU32U24", OffsetRegister, Operand((uint)bytes), Gen5Operand.Vector(0)),
+            Vop2(8, "VMulU32U24", 1, Operand(0x1357), Gen5Operand.Vector(0)),
+            GlobalMemory(16, opcode, AddressLow, OffsetRegister, 1, 1),
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 1),
+            EndProgram(32)), threadCount: lanes);
+        var before = Pattern((int)(2 * PageSize), seed: 5);
+        var expected = (byte[])before.Clone();
+        for (var lane = 0; lane < lanes; lane++)
+        {
+            for (var part = 0; part < bytes; part++)
+            {
+                var at = (int)start + lane * bytes + part;
+                expected[at] = (byte)((uint)lane * 0x1357 >> (8 * part));
+                if (lane % 2 == 0) before[at] = expected[at];
+            }
+        }
+
+        run.MapPage(GuestBase, before[..(int)PageSize]);
+        run.MapPage(GuestBase + PageSize, before[(int)PageSize..]);
+        run.Dispatch(GuestBase + start, writtenRange: (GuestBase, 2 * PageSize));
+        Assert.Equal(expected[..(int)PageSize], run.PageBytes(GuestBase));
+        Assert.Equal(expected[(int)PageSize..], run.PageBytes(GuestBase + PageSize));
+        Assert.True(run.PageWritten(GuestBase));
+        Assert.Equal(start + (uint)(lanes * bytes) > PageSize, run.PageWritten(GuestBase + PageSize));
+        run.Finish(output, nameof(NeighbouringSubwordStores_AllArrive));
+    }
+
+    // All lanes store one byte: the same value, over another one and over itself. The page is marked either way.
+    [Theory]
+    [InlineData(0xA5, 1)]
+    [InlineData(1, 1)]
+    public void OneByteFromEveryLane_ArrivesOnce(byte before, byte value)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        var run = new Run(vulkan, Program(
+            MoveVector(0, OffsetRegister, 6),
+            MoveVector(8, 1, value),
+            GlobalMemory(16, "GlobalStoreByte", AddressLow, OffsetRegister, 1, 1),
+            BufferAccess(24, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 1),
+            EndProgram(32)), threadCount: 64, waveSize: 64, subgroup32: true);
+        var page = Pattern((int)PageSize, seed: 6);
+        page[6] = before;
+        run.MapPage(GuestBase, page);
+        run.Dispatch(GuestBase, writtenRange: (GuestBase, PageSize));
+        page[6] = value;
+        Assert.Equal(page, run.PageBytes(GuestBase));
+        Assert.True(run.PageWritten(GuestBase));
+
+        // The compare-exchange lies behind the loop's first exit, which a word that holds the value takes.
+        var opcodes = new List<SpirvOp>();
+        for (var word = 5; word < run.Spirv.Length; word += (int)(run.Spirv[word] >> 16)) opcodes.Add((SpirvOp)(run.Spirv[word] & 0xFFFF));
+        var exchange = opcodes.IndexOf(SpirvOp.AtomicCompareExchange);
+        Assert.True(exchange > 0);
+        Assert.True(opcodes.LastIndexOf(SpirvOp.LoopMerge, exchange) > opcodes.LastIndexOf(SpirvOp.Phi, exchange));
+        run.Finish(output, nameof(OneByteFromEveryLane_ArrivesOnce));
+    }
+
     [Fact]
     public void MissingPagesSharingOneBitmapWord_AllRecordFaults()
     {
@@ -1469,6 +1543,8 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
             var inPage = guestAddress - page + offset;
             return ReadWord(_runner.ReadBack(_pages[page], 0, _pages[page].Size), (int)inPage);
         }
+
+        public byte[] PageBytes(ulong guestPage) => _runner.ReadBack(_pages[guestPage], 0, PageSize);
 
         public uint FaultWord(ulong guestAddress)
         {
