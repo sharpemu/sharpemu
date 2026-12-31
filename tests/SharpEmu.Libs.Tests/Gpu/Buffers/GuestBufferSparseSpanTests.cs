@@ -64,8 +64,10 @@ public sealed class GuestBufferSparseSpanTests : IClassFixture<HeadlessVulkanFix
         };
     }
 
-    [Fact]
-    public void MappedRunsReadTheirDataAndTheHoleReadsZeros()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MappedRunsReadTheirDataAndTheHoleReadsZeros(bool isTexelBuffer)
     {
         if (!Ready()) return;
         using var harness = new CacheHarness(_vulkan!);
@@ -78,7 +80,7 @@ public sealed class GuestBufferSparseSpanTests : IClassFixture<HeadlessVulkanFix
         UseSandwichSpan(cache, first, granule);
 
         Assert.Equal(3 * granule, cache.SparseBindingSize(first, 3 * granule));
-        var bound = harness.Worker.Run(() => cache.ObtainSparseBinding(first, 3 * granule));
+        var bound = harness.Worker.Run(() => cache.ObtainSparseBinding(first, 3 * granule, isTexelBuffer));
         Assert.NotNull(bound);
         var (buffer, offset, available) = bound.Value;
         Assert.True(buffer.IsArenaBacked);
