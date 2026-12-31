@@ -324,6 +324,109 @@ public sealed class GuestRedZonePatcherTests
         Assert.Equal(0UL, call(7, image.Base + 0x2100));
     }
 
+    // Only a pointer leads to the callback right behind the function that names it, and no padding is between them. As the first
+    // entry of a table its 'mov eax, -1' (B8 FF FF FF) would be the distance -72, which leads back into that function.
+    [Theory]
+    [InlineData(0xFF)]
+    [InlineData(0xF0)]
+    public unsafe void ACallbackThatBeginsWithANegativeNumberIsNoJumpTable(int low)
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        const int Callback = 96;
+        byte[] head =
+        [
+            0x48, 0x89, 0x4C, 0x24, 0xF8,                                // mov [rsp-8], rcx
+            0x48, 0x8D, 0x05, Callback - 12, 0, 0, 0,                    // lea rax, [rip + callback]
+        ];
+        byte[] tail = [0x48, 0x8B, 0x4C, 0x24, 0xF8, 0xC3];              // mov rcx, [rsp-8]; ret
+        byte[] callback =
+        [
+            0xB8, (byte)low, 0xFF, 0xFF, 0xFF,                           // mov eax, -1 (or -16)
+            0xF0, 0x0F, 0xC1, 0x41, 0x08,                                // lock xadd [rcx+8], eax
+            0x83, 0xE8, 0x01, 0xC3,                                      // sub eax, 1; ret
+        ];
+        using var image = PatchedImage.Create(
+            [.. head, .. Enumerable.Repeat((byte)0x90, Callback - head.Length - tail.Length), .. tail, .. callback], [(0x2008, 5u)]);
+
+        var bytes = string.Join(' ', Enumerable.Range(Callback, callback.Length).Select(offset => $"{image.ReadByte((ulong)offset):X2}"));
+        Assert.False(image.ReadByte(Callback + 5) == 0xF0 && image.ReadByte(Callback + 6) == 0xE9, "a jump lies inside 'lock xadd': " + bytes);
+        Assert.Equal(4UL, ((delegate* unmanaged<ulong, ulong>)(image.Base + Callback))(image.Base + 0x2000));
+    }
+
+    // With enough code in front of it, 'mov rdx, 0xFFFFFFFFFFFF' looks like two entries: the distances -17848 and -1.
+    [Fact]
+    public unsafe void ACallbackThatBeginsWithAWideConstantIsNoJumpTable()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        const int Callback = 0x5000;
+        byte[] head =
+        [
+            0x48, 0x89, 0x4C, 0x24, 0xF8,                                // mov [rsp-8], rcx
+            0x48, 0x8D, 0x05, 0xF4, 0x4F, 0, 0,                          // lea rax, [rip + callback]
+        ];
+        byte[] tail = [0x48, 0x8B, 0x4C, 0x24, 0xF8, 0xC3];              // mov rcx, [rsp-8]; ret
+        byte[] callback =
+        [
+            0x48, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0,        // mov rdx, 0xFFFFFFFFFFFF
+            0x48, 0x23, 0x11, 0x48, 0x89, 0xD0, 0xC3,                    // and rdx, [rcx]; mov rax, rdx; ret
+        ];
+        using var memory = new PhysicalVirtualMemory();
+        var imageBase = memory.AllocateAt(0, 0x10000);
+        PatchFunction(memory, imageBase,
+            [.. head, .. Enumerable.Repeat((byte)0x90, Callback - head.Length - tail.Length), .. tail, .. callback]);
+
+        Assert.Equal(0xFFFF_FFFF_FFFFUL, *(ulong*)(imageBase + Callback + 2));
+        *(ulong*)(imageBase + 0x9000) = 0x1234_5678_9ABC_DEF0;
+        Assert.Equal(0x5678_9ABC_DEF0UL, ((delegate* unmanaged<ulong, ulong>)(imageBase + Callback))(imageBase + 0x9000));
+    }
+
+    // Old toolchains put the table of a switch behind its code, where the first two entries decode as 'sar eax, 255' and
+    // 'inc dword ptr [rcx - ...]'.
+    [Fact]
+    public unsafe void KeepsAJumpTableBehindTheCode()
+    {
+        if (!OperatingSystem.IsWindows() || RuntimeInformation.ProcessArchitecture != Architecture.X64)
+            return;
+
+        const int Table = 0x800;
+        int[] entries = [unchecked((int)0xFFFFF8C1), unchecked((int)0xFFFFF981), unchecked((int)0xFFFFFA41), unchecked((int)0xFFFFFB01)];
+        var code = Enumerable.Repeat((byte)0x90, Table + 24).ToArray();
+        byte[] dispatch =
+        [
+            0x48, 0x89, 0x54, 0x24, 0xF8,                                // mov [rsp-8], rdx
+            0x83, 0xE1, 0x03,                                            // and ecx, 3
+            0x4C, 0x8D, 0x0D, 0, 0, 0, 0,                                // lea r9, [rip + table]
+            0x49, 0x63, 0x04, 0x89, 0x4C, 0x01, 0xC8, 0xFF, 0xE0,        // movsxd rax, [r9 + rcx*4]; add rax, r9; jmp rax
+        ];
+        BinaryPrimitives.WriteInt32LittleEndian(dispatch.AsSpan(11), Table - 15);
+        dispatch.CopyTo(code, 0);
+        for (var index = 0; index < entries.Length; index++)
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(code.AsSpan(Table + index * sizeof(int)), entries[index]);
+            byte[] body =
+            [
+                0x8B, 0x82, 0x00, 0x01, 0x00, 0x00,                      // mov eax, [rdx+0x100]
+                0x03, 0x82, 0x04, 0x01, 0x00, 0x00,                      // add eax, [rdx+0x104]
+                0x83, 0xC0, (byte)index,                                 // add eax, index
+                0x48, 0x8B, 0x54, 0x24, 0xF8, 0xC3,                      // mov rdx, [rsp-8]; ret
+            ];
+            body.CopyTo(code, Table + entries[index]);
+        }
+
+        using var image = PatchedImage.Create(code, [(0x2100, 100u), (0x2104, 20u)]);
+
+        Assert.Equal((0, 0), (image.Result.FailedSites, image.Result.UnrelocatableSites));
+        for (var index = 0; index < entries.Length; index++)
+            Assert.Equal(unchecked((uint)entries[index]), image.ReadUInt32((ulong)(Table + index * sizeof(int))));
+        var call = (delegate* unmanaged<ulong, ulong, ulong>)image.Base;
+        for (var index = 0UL; index < 4; index++)
+            Assert.Equal(120UL + index, call(index, image.Base + 0x2000));
+    }
+
     // Windows saves the vector registers of a faulting thread right below its stack pointer.
     [Fact]
     public unsafe void AFaultKeepsTheRedZoneOfAFunctionThatOnlyAPointerLeadsTo()

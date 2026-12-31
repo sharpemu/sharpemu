@@ -20,6 +20,8 @@ internal static partial class GuestRedZonePatcher
     private const ulong AllocationAlignment = 0x10000;
     private const ulong MaximumRelativeJumpDistance = 0x7FFF_FFFF;
     private const int MaximumJumpTableEntries = 4096;
+    // The first bytes of a function can look like one or two entries ('mov eax, -1', 'mov rax, 0x7FFFFFFFFFFFFFFF').
+    private const int MinimumJumpTableEntries = 3;
     private const int MaximumJumpTableSetupInstructions = 6;
     private const int MaximumJumpTableSliceInstructions = 16;
     private const ulong LargeExecutableBytes = 32UL << 20;
@@ -538,18 +540,55 @@ internal static partial class GuestRedZonePatcher
         var decoder = Decoder.Create(64, reader, DecoderOptions.None);
         decoder.IP = functionStart;
         (decoded ??= []).Clear();
+        var table = ulong.MaxValue;
         while (decoder.IP < functionEnd && reader.CanRead)
         {
             decoder.Decode(out var instruction);
+            // A jump table behind the code decodes as instructions too, and a patch there would send its switch astray.
+            if (instruction.NextIP > table)
+            {
+                var end = FindTableEnd(table);
+                decoder.IP = end;
+                reader.Position = checked((int)(end - segmentStart));
+                table = ulong.MaxValue;
+                foreach (var entry in decoded) NoteTable(entry.Instruction, end);
+                continue;
+            }
+
             if (instruction.Code == Code.INVALID || instruction.Length <= 0 || instruction.NextIP > functionEnd)
             {
                 break;
             }
 
             decoded.Add(new DecodedInstruction(instruction));
+            NoteTable(instruction, instruction.NextIP);
         }
 
         return decoded;
+
+        void NoteTable(in Instruction instruction, ulong from)
+        {
+            if (instruction.Mnemonic == Mnemonic.Lea && instruction.IsIPRelativeMemoryOperand &&
+                instruction.IPRelativeMemoryAddress is var address && address >= from && address < table &&
+                FindTableEnd(address) - address >= MinimumJumpTableEntries * sizeof(int))
+            {
+                table = address;
+            }
+        }
+
+        // A table holds signed distances from its own start back to the cases in front of it.
+        ulong FindTableEnd(ulong start)
+        {
+            var end = start;
+            while (end + sizeof(int) <= functionEnd &&
+                TryAddSignedOffset(start, BinaryPrimitives.ReadInt32LittleEndian(segmentBytes.AsSpan((int)(end - segmentStart))), out var target) &&
+                target >= functionStart && target < start)
+            {
+                end += sizeof(int);
+            }
+
+            return end;
+        }
     }
 
     private static void CollectBranchTargets(IReadOnlyList<DecodedInstruction> instructions, ICollection<ulong> targets)
@@ -2384,6 +2423,8 @@ internal static partial class GuestRedZonePatcher
         }
 
         public bool CanRead => _offset < _end;
+
+        public int Position { set => _offset = value; }
 
         public override int ReadByte() => _offset < _end ? _bytes[_offset++] : -1;
     }
