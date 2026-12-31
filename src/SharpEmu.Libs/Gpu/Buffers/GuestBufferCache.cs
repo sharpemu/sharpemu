@@ -2632,11 +2632,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             var time = GpuCommands.GuestClock.Now;
             var epoch = _tracker.CpuDirtyEpoch;
             var registrations = _registrationGeneration;
-            bool NeedsSweep(BdaSweepState previous) => !previous.Swept || registrations != previous.Registrations ||
+            bool NeedsSweep(BdaSweepState previous) => !previous.Swept || registrations - previous.Registrations > _newOwners.Count ||
                 (epoch != previous.Epoch && (!ObservationGated || _mustSweep || _guestStores > previous.SweptAt));
 
             var sweep = NeedsSweep(state);
-            if (sweep && finite is not null)
+            if ((sweep || registrations != state.Registrations) && finite is not null)
             {
                 // The ordinary window received its residency touches and would sweep at this
                 // observation. Leave its proof untouched: a later wide reader must see dirty
@@ -2663,59 +2663,20 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     epoch = _tracker.CpuDirtyEpoch;
                 }
 
-                // The buffers' copies are collected as the sweep visits them and staged when it ends.
-                _sweepActive = true;
-                _inDeviceAddressSweep = true;
-                try
-                {
-                    if (state.Plan is { } plan && _bufferPages.Complete)
-                    {
-                        _handleWindows.Sort();
-                        // Only a registered buffer has anything to upload, so only the pages buffers cover are looked at.
-                        _uploadClearedRun ??= UploadClearedRun;
-                        _flushClearedRuns ??= FlushClearedRuns;
-                        if (ReferenceEquals(state, _bdaFull))
-                            _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
-                        else
-                            (_windowProtection ??= new(_tracker)).Sweep(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
-                    }
-                    else
-                    {
-                        var upload = _uploadDirtyBuffersInRange ??= UploadDirtyBuffersInRange;
-                        for (var index = 0; index < spans.Count; index++)
-                            _tracker.ForEachPossiblyCpuDirtyRange(spans[index].Address, spans[index].Size, upload);
-                    }
-                }
-                finally
-                {
-                    DiscardClearedRuns();
-                    _sweepActive = false;
-                    try
-                    {
-                        FlushSweepUploads();
-                    }
-                    finally
-                    {
-                        _inDeviceAddressSweep = false;
-                        if (_uploadBatchDepth == 0)
-                        {
-                            CloseSweepBarrier();
-                        }
-                    }
-                }
-
+                SweepDirtyPages(state.Plan, spans, onHelper: !ReferenceEquals(state, _bdaFull));
                 state.Swept = true;
                 state.Epoch = epoch;
                 state.Plan?.SweptEpoch = epoch;
-                state.Registrations = registrations;
                 state.SweptAt = time;
-                Interlocked.Increment(ref BdaSweeps);
             }
-            else if (epoch != state.Epoch)
+            else
             {
-                Interlocked.Increment(ref BdaSweepsSkipped);
+                // The last sweep still holds for all other buffers.
+                if (registrations != state.Registrations) SweepNewOwners(spans, (int)(registrations - state.Registrations));
+                if (epoch != state.Epoch) Interlocked.Increment(ref BdaSweepsSkipped);
             }
 
+            state.Registrations = registrations;
             _mustSweep &= !ReferenceEquals(state, _bdaFull);
         }
 
@@ -2725,6 +2686,66 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             GuestGpuMemoryHook.Trace(traceAddress, 1,
                 $"device-address-preparation covered={traceCovered} registered={IsRegionRegistered(traceAddress, 1)} submission_tick={_scheduler.CurrentTick} collection_tick={_retirementPolicy.CurrentTick}");
         _faultProcessPending = true;
+    }
+
+    private const int MaxNewOwners = 256;
+    // What the last buffers registered cover, the newest at the end (_registrationGeneration).
+    private readonly List<GuestSpan> _newOwners = [];
+    private readonly List<(ulong Start, ulong End)> _newOwnerWindows = [];
+    private readonly List<GuestSpan> _newOwnerSpans = [];
+
+    private void SweepNewOwners(IReadOnlyList<GuestSpan> spans, int count)
+    {
+        _newOwnerWindows.Clear();
+        foreach (var owner in CollectionsMarshal.AsSpan(_newOwners)[^count..]) _newOwnerWindows.Add((owner.Address, owner.End));
+        ClipSpansToWindows(spans, _newOwnerWindows, _newOwnerSpans);
+        SweepDirtyPages(GuestPageTracker.PlanSweep(_newOwnerSpans), _newOwnerSpans, onHelper: false);
+    }
+
+    private void SweepDirtyPages(GuestPageTracker.SweepPlan? plan, IReadOnlyList<GuestSpan> spans, bool onHelper)
+    {
+        // The buffers' copies are collected as the sweep visits them and staged when it ends.
+        _sweepActive = true;
+        _inDeviceAddressSweep = true;
+        try
+        {
+            if (plan is not null && _bufferPages.Complete)
+            {
+                _handleWindows.Sort();
+                // Only a registered buffer has anything to upload, so only the pages buffers cover are looked at.
+                _uploadClearedRun ??= UploadClearedRun;
+                _flushClearedRuns ??= FlushClearedRuns;
+                if (!onHelper)
+                    _tracker.ForEachCoveredCpuDirtyPageRun(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
+                else
+                    (_windowProtection ??= new(_tracker)).Sweep(plan, _bufferPages, _uploadClearedRun, _flushClearedRuns);
+            }
+            else
+            {
+                var upload = _uploadDirtyBuffersInRange ??= UploadDirtyBuffersInRange;
+                for (var index = 0; index < spans.Count; index++)
+                    _tracker.ForEachPossiblyCpuDirtyRange(spans[index].Address, spans[index].Size, upload);
+            }
+        }
+        finally
+        {
+            DiscardClearedRuns();
+            _sweepActive = false;
+            try
+            {
+                FlushSweepUploads();
+            }
+            finally
+            {
+                _inDeviceAddressSweep = false;
+                if (_uploadBatchDepth == 0)
+                {
+                    CloseSweepBarrier();
+                }
+            }
+        }
+
+        Interlocked.Increment(ref BdaSweeps);
     }
 
     public void PrepareBoundedBda(IReadOnlyList<GuestSpan> spans, ulong mapping)
@@ -4741,6 +4762,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             lock (_reportGate) _registry.RegisterBuffer(bufferIdentifier, _retirementPolicy.CurrentTick);
             buffer.CacheIdentifier = bufferIdentifier;
             _registrationGeneration++;
+            if (_newOwners.Count == MaxNewOwners) _newOwners.RemoveRange(0, MaxNewOwners / 2);
+            _newOwners.Add(new GuestSpan(buffer.RangeBegin, buffer.RangeSize));
             if (_sparseTable is null && !_denseTableCleared)
             {
                 // A dense table's memory starts with whatever it held: it is zeroed before its first entry, so a page no

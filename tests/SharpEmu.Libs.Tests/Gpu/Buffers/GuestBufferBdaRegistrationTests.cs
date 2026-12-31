@@ -59,4 +59,50 @@ public sealed class GuestBufferBdaRegistrationTests : IClassFixture<HeadlessVulk
         Assert.Equal(expected, harness.ReadBack(buffer, buffer.Offset(address), size));
         harness.Shutdown();
     }
+
+    // Behind a sweep the guest stores to a page, and orders nothing. New buffers get their bytes, and that page stays open to the guest until a program relies
+    // on it. With more new buffers than the cache remembers all of guest memory is looked at.
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(300, false)]
+    public void ANewOwnerBringsInNoOtherPages(int owners, bool windowed)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.ObservationGated = true;
+        const ulong distance = 0x10000;
+        var size = (ulong)(owners + 1) * distance;
+        var address = harness.MapBacked(size, ReadWrite);
+        var spans = new List<GuestSpan> { new(address, size) };
+        var mapping = SharpEmu.Libs.Gpu.Buffers.GuestBufferCache.MappingKey(spans);
+        void Sweep() => harness.Worker.Run(() =>
+        {
+            if (windowed) cache.PrepareWindowedBda(spans, mapping, mapping);
+            else cache.PrepareBda(spans, mapping);
+        });
+        void Write(ulong offset, int value) => harness.Write(address + offset, BitConverter.GetBytes(value));
+        SharpEmu.Libs.Gpu.Buffers.GpuBuffer Owner(ulong offset) => harness.Worker.Run(() => cache.GetBuffer(cache.FindBuffer(address + offset, 0x1000)));
+        void Holds(SharpEmu.Libs.Gpu.Buffers.GpuBuffer buffer, ulong offset, int value) =>
+            Assert.Equal(BitConverter.GetBytes(value), harness.ReadBack(buffer, buffer.Offset(address + offset), sizeof(int)));
+
+        var old = Owner(0);
+        Sweep();
+        Assert.True(harness.Store.MarkCpuWrite(address, sizeof(int)));
+        Write(0, 7);
+        var added = Enumerable.Range(1, owners).Select(index =>
+        {
+            Write((ulong)index * distance, 100 + index);
+            return Owner((ulong)index * distance);
+        }).ToArray();
+        Sweep();
+        for (var index = 1; index <= owners; index++) Holds(added[index - 1], (ulong)index * distance, 100 + index);
+        Assert.Equal(owners == 1, cache.HasCpuDirtyPages(address, sizeof(int)));
+
+        cache.NoteGuestStores(SharpEmu.Libs.Gpu.GpuCommands.GuestClock.Step());
+        Sweep();
+        Holds(old, 0, 7);
+        harness.Shutdown();
+    }
 }
