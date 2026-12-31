@@ -158,11 +158,27 @@ public sealed class BindlessHeapTests
         Assert.True(record.Sampler);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
         Assert.Equal((0u, BindlessHeap.SamplerRecordBytes), (heap.Immediate, heap.RecordBytes));
+        // Only the sample reads the four dwords, and it takes its sampler from the heap: the program does not load them.
         Assert.True(plan.Memory.TryGetIndex(24, 0, out var index));
-        Assert.False(plan.Memory[index].PlanningOnly);
+        Assert.True(plan.Memory[index].PlanningOnly);
 
         var module = Compile(Request(program, ShaderStage.Pixel, bindlessHeap: true));
         Assert.Equal([(uint)BindlessHeap.SamplerSlot, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+    }
+
+    // A dword of the sampler that other code reads too is still loaded.
+    [Fact]
+    public void ASamplerDwordWithAnotherReaderIsLoaded()
+    {
+        var program = Program([.. ResourceTrackerTests.LaneIndexedSamplerProgram().Instructions.TakeWhile(i => i.Opcode != "SEndpgm"),
+            BufferAccess(48, "BufferStoreDword", 52, 0, 1, vectorData: 4) with { Pc = 48 },
+            Sop2(56, "SAddU32", 9, Gen5Operand.Scalar(24), Operand(1)), EndProgram(64)]);
+
+        var plan = Extract(program, stage: ShaderStage.Pixel, bindlessHeap: true);
+
+        Assert.True(Assert.Single(plan.HeapRecords).Sampler);
+        Assert.True(plan.Memory.TryGetIndex(24, 0, out var index));
+        Assert.False(plan.Memory[index].PlanningOnly);
     }
 
     // A loop over material records takes each record's texture from one table and its sampler from another. The texture is
