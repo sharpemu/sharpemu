@@ -963,6 +963,61 @@ public sealed partial class DeviceAddressShaderTests(HeadlessVulkanFixture fixtu
         run.Finish(output, nameof(ALaneThatDoesNotRun_ReportsNoPageOfARunTimeBuffer));
     }
 
+    // A D16 load through a V# from memory fills one half of its register. The other stays in the lanes that run, past the end
+    // of the buffer too, and in the others, whether later code reads the whole register or only that half.
+    [Theory]
+    [InlineData("BufferLoadShortD16Hi", 64, 0x5678u)]
+    [InlineData("BufferLoadShortD16", 64, 0x5678u)]
+    [InlineData("BufferLoadUbyteD16Hi", 65, 0x56u)]
+    [InlineData("BufferLoadSbyteD16", 66, 0xFF84u)]
+    [InlineData("BufferLoadShortD16Hi", 128, 0u)]
+    [InlineData("BufferLoadShortD16", 128, 0u)]
+    public void AHalfLoadThroughARunTimeBuffer_KeepsTheOtherHalfInEveryLane(string opcode, int offset, uint loaded)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+
+        const uint preset = 0x3C003C00;
+        var high = opcode.EndsWith("Hi", StringComparison.Ordinal);
+        foreach (var whole in new[] { true, false })
+        {
+            var run = new Run(vulkan, Program(
+                Vop2(0, "VAddU32", 2, Operand((uint)GuestBase), Gen5Operand.Vector(0)),
+                ReadFirstLane(4, 12, 2),
+                MoveScalar(8, 13, (uint)(GuestBase >> 32)),
+                ScalarLoad(12, 12, 20, count: 4),
+                MoveVector(20, 8, preset),
+                Vop2(28, "VLshlrevB32", 5, Operand(2), Gen5Operand.Vector(0)),
+                Sop1(36, "SMovB32", 24, Gen5Operand.Scalar(126)),
+                Vopc(40, "VCmpxGtU32", Operand(8), 0),
+                BufferAccess(48, opcode, 20, offset, vectorData: 8),
+                Sop1(56, "SMovB32", 126, Gen5Operand.Scalar(24)),
+                Vop1(60, "VMovB32", 10, Gen5Operand.Vector(8)) with
+                {
+                    Control = whole ? null : new Gen5SdwaControl(6, 0, high ? 4u : 5u, 6, false, false, 0, 0, 0, false, null),
+                },
+                BufferAccess(68, "BufferStoreDword", ResultRegister, 0, 1, vectorData: 10, offsetEnabled: true, vectorAddress: 5),
+                EndProgram(76)), threadCount: 32);
+            Assert.True(Assert.Single(run.Plan.Memory.Entries, access => access.Opcode == opcode).DeviceDescriptor);
+            var page = new byte[256];
+            WriteWord(page, 0, (uint)GuestBase);
+            WriteWord(page, 4, (uint)(GuestBase >> 32));
+            WriteWord(page, 8, 128);
+            WriteWord(page, 12, 0xFACu | (75u << 12));
+            WriteWord(page, 64, 0x12845678);
+            WriteWord(page, 128, 0x11111111);
+            run.MapPage(GuestBase, page);
+            run.Dispatch(GuestBase);
+            for (uint lane = 0; lane < 32; lane++)
+            {
+                var value = lane >= 8 ? preset : high ? loaded << 16 | (preset & 0xFFFF) : loaded | (preset & 0xFFFF0000);
+                Assert.Equal(whole ? value : 0x3C00u, run.ResultWord(lane * 4));
+            }
+
+            run.Finish(output, nameof(AHalfLoadThroughARunTimeBuffer_KeepsTheOtherHalfInEveryLane));
+        }
+    }
+
     // Lanes that store neighbouring bytes and shorts, half of them what is there already: every element arrives, the bytes
     // around them stay and the page is marked. Shorts at odd addresses lie in two dwords, the last one in two pages.
     [Theory]

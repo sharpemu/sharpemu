@@ -5277,16 +5277,9 @@ public static partial class Gen5SpirvTranslator
                 var inRange = IsDeviceBufferByteRangeInRange(size, byteAddress, loadByteCount);
                 var address = And64(IAdd64(baseAddress, Widen(byteAddress)), ULong(DeviceAddressMask));
                 Store(_deviceBufferWordScratch, UInt(0));
-                EmitConditional(inRange, () => Store(
-                    _deviceBufferWordScratch,
-                    LoadSubdwordDeviceValue(
-                        address,
-                        LoadV(control.VectorData),
-                        loadByteCount,
-                        signExtend,
-                        d16,
-                        d16High)));
-                StoreV(control.VectorData, Load(_uintType, _deviceBufferWordScratch));
+                EmitConditional(inRange, () => Store(_deviceBufferWordScratch, LoadSubdwordDevice(address, loadByteCount, signExtend)));
+                // A lane that reads nothing keeps the other half too: the write may have no guard.
+                StoreV(control.VectorData, KeepOtherHalf(Load(_uintType, _deviceBufferWordScratch), LoadV(control.VectorData), d16, d16High));
                 return true;
             }
 
