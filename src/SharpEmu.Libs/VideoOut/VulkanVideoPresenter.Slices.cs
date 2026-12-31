@@ -2909,7 +2909,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // The render thread publishes GPU ownership before releasing its pending mark.
             // Observe the mark first so a release cannot hide the write from both checks.
             if (mayCopy && !isWritten && !imageBytes && _presenter._translation.PendingWrites is { } writes &&
-                !writes.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer))
+                !writes.MayHavePending(address, size) && _bufferCache.PrefersStreamCopy(address, size, isTexelBuffer, writes.HasUnplaced))
             {
                 var thread = _presenter._commandThread!;
                 if (thread.HasPendingRange(address, size))

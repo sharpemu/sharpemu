@@ -360,4 +360,83 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         _vulkan.AssertNoValidationMessages();
     }
+
+    // The guest has written a word since the last upload of its page. A program stores there through a descriptor that it loads itself, and the next one reads the
+    // word by a binding. A recording thread copies such small reads out of guest memory, but not while the first program is still on its way.
+    [Fact]
+    public void AReadBehindAStoreThatNobodyCanPlaceYetTakesTheBuffer()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var (memory, sums) = (harness.MapBacked(0x10000, ReadWrite), harness.MapBacked(0x10000, ReadWrite));
+        var word = memory + 0x4100;
+        // The address and the value.
+        harness.Write(memory, [.. BitConverter.GetBytes(word), 7, 0, 0, 0]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        harness.Cache.GpuMemory = harness.Gpu;
+        try
+        {
+            presenter.Run(() =>
+            {
+                // What a worker cannot make.
+                _ = harness.Cache.DeviceAddressFallbackBuffer;
+                _ = harness.Cache.FaultBuffer;
+                foreach (var range in new[] { memory, sums }) _ = harness.Cache.ObtainBuffer(range, 0x10000, isWritten: false, allowStream: false);
+                // Programs store around there.
+                harness.Cache.NoteDeviceAddressWrites(memory + 0x8000, 0x1000);
+            });
+            Assert.True(harness.Store.MarkCpuStore(word, sizeof(uint)));
+            harness.Write(word, BitConverter.GetBytes(5));
+            presenter.Run(() =>
+            {
+                harness.Cache.RefreshSnapshot();
+                var store = ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var storeModule, Program(BufferLoad(0, 0, 0, 3), ReadFirstLane(8, 8, 4), ReadFirstLane(12, 9, 5),
+                    MoveScalar(16, 10, sizeof(uint)), MoveScalar(20, 11, 0), BufferAccess(24, "BufferStoreDword", 8, vectorData: 6), EndProgram(32)),
+                    userData: [(uint)memory, (uint)(memory >> 32), 12, 0], programId: 43);
+                Assert.True(store.Program!.WritesDeviceAddresses);
+                var read = MakeAddWordStage(presenter, word, sizeof(uint), sums, 44, out var readModule);
+                // As the parser announces the first one.
+                translation.PendingWrites!.Mark(0, 1, 1000, PendingWriteKind.Unreported);
+                var inline = 0;
+                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                {
+                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                    else
+                    {
+                        inline++;
+                        translation.RunDeferred(item);
+                    }
+                });
+                cutter.BindToPresenter();
+                try
+                {
+                    cutter.Call(() => { });
+                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Add(ShortSliceTests.DispatchOf(store, storeModule));
+                    cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Add(ShortSliceTests.DispatchOf(read, readModule, guestSyncs: 1));
+                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    Assert.All(cutter.Cut(), static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
+                    cutter.Run();
+                    Assert.Equal(0, inline);
+                    harness.Scheduler.Finish();
+                }
+                finally { presenter.SetField("_commandThread", null!); }
+            });
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(sums, sizeof(uint)));
+            Assert.Equal(7u, harness.ReadUInt32(sums));
+        }
+        finally { GuestGpuMemoryHook.Attach(previous); }
+
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
 }

@@ -245,15 +245,16 @@ public sealed unsafe partial class GuestBufferCache
 
     private readonly List<ulong> _snapshotChanges = [];
 
-    // Whether today's obtain would copy the range into the stream ring instead of binding the cache.
-    public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer) =>
+    // Whether today's obtain would copy the range into the stream ring instead of binding the cache. storesOnTheWay: the stream has a program in front of the
+    // reader that stores through addresses, and the render thread has not got to it.
+    public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer, bool storesOnTheWay = false) =>
         _tracker.MayHaveCpuDirtyPages(guestAddress, size) &&
         (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
-        GuestHoldsBytes(guestAddress, size);
+        GuestHoldsBytes(guestAddress, size, storesOnTheWay);
 
-    public bool GuestHoldsBytes(ulong guestAddress, ulong size) =>
+    public bool GuestHoldsBytes(ulong guestAddress, ulong size, bool storesOnTheWay = false) =>
         !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
-        !_storeDiff.AnyTracked(guestAddress, size) && !(_faults.HasUnpublishedWrites && _storeDiff.AnyKept(guestAddress, size));
+        !_storeDiff.AnyTracked(guestAddress, size) && !((storesOnTheWay || _faults.HasUnpublishedWrites) && _storeDiff.AnyKept(guestAddress, size));
 
     public bool MayHaveImageBytes(ulong guestAddress, ulong size) => RequireImageCache().MayHaveImageBytes(guestAddress, size);
 
