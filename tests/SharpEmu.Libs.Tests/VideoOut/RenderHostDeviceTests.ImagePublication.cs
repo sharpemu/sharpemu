@@ -93,17 +93,29 @@ public sealed partial class RenderHostDeviceTests
     // A program that uses both itself stays where it is.
     [InlineData("others, exchange", ";", 1f / 3)]
     [InlineData("others, exchange, sample", ";;", 1f / 3, 1f)]
-    public void AnImageTakesOverWhatTheOtherImageOfItsSurfaceGotInTheSameSlice(string items, string reasons, params float[] samples)
+    public void AnImageTakesOverWhatTheOtherImageOfItsSurfaceGotInTheSameSlice(string items, string reasons, params float[] samples) =>
+        SampleOneImageAndStoreToTheOther(items, reasons, 0, samples, row: false);
+
+    // The images are the 1D and the 2D one of a single row. A store to one leaves the other stale, so nobody takes that again: not the join of a use that was
+    // recorded in front of the store, not a worker behind it.
+    [Theory]
+    [InlineData("others, store, sample", ";;", 1, 1f)]
+    [InlineData("others, sample, cut, others, store, cut, others, sample", ";;;", 9, 32f / 255, 1f)]
+    [InlineData("others, sample, store, join, others, sample", ";image lookup;", 1, 32f / 255, 1f)]
+    public void TheStaleImageOfASingleRowIsNotSampledAgain(string items, string reasons, int inline, params float[] samples) =>
+        SampleOneImageAndStoreToTheOther(items, reasons, inline, samples, row: true);
+
+    private void SampleOneImageAndStoreToTheOther(string items, string reasons, int inline, float[] samples, bool row)
     {
         if (!Ready()) return;
-        var own = RunOverImages(items, refused: true, pair: true);
-        var joined = RunOverImages(items, refused: false, pair: true);
+        var own = RunOverImages(items, refused: true, pair: true, row: row);
+        var joined = RunOverImages(items, refused: false, pair: true, row: row);
         Assert.Equal(samples.Aggregate(0u, static (sum, value) => sum + BitConverter.SingleToUInt32Bits(value)), own.Words[2]);
         Assert.Equal(own.Words, joined.Words);
-        Assert.Equal((reasons, 0), (joined.Reasons, joined.Inline));
+        Assert.Equal((reasons, inline), (joined.Reasons, joined.Inline));
     }
 
-    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false)
+    private (string Reasons, int Inline, uint[] Words) RunOverImages(string items, bool refused, bool aside = false, bool pair = false, bool row = false)
     {
         using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -136,8 +148,16 @@ public sealed partial class RenderHostDeviceTests
             }
             else if (image == filled)
             {
-                if (pair) MakeImage(harness, filled, Format.R8Uint, GuestPixelFormat.Bits8UInt, 256, 1);
-                MakeFilledImage(harness, filled, 1f / 3, aside);
+                if (row)
+                {
+                    foreach (var type in new[] { GuestImageType.Color2D, GuestImageType.Color1D })
+                        MakeImage(harness, filled, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm, height: 1, type: type);
+                }
+                else
+                {
+                    if (pair) MakeImage(harness, filled, Format.R8Uint, GuestPixelFormat.Bits8UInt, 256, 1);
+                    MakeFilledImage(harness, filled, 1f / 3, aside);
+                }
             }
 
             foreach (var memory in new[] { sums, word, apart, filled, drawn }) harness.Cache.ObtainBuffer(memory, mapped, isWritten: false, allowStream: false);
@@ -165,17 +185,33 @@ public sealed partial class RenderHostDeviceTests
                 {
                     var program = item switch
                     {
-                        "sample" or "sample into itself" => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), EndProgram(16)),
-                        "store" => Program(MoveVector(0, 4, 0xFF), Image(8, "ImageStore", 12, dmask: 1), EndProgram(16)),
+                        "sample" or "sample into itself" => Program(Image(0, "ImageLoad", 4, dimension: row ? 0u : 1, dmask: 1), BufferAtomicAdd(8, 0), EndProgram(16)),
+                        "store" => Program(MoveVector(0, 4, row ? BitConverter.SingleToUInt32Bits(1f) : 0xFF), Image(8, "ImageStore", 12, dmask: 1), EndProgram(16)),
                         _ => Program(Image(0, "ImageLoad", 4, dmask: 1), BufferAtomicAdd(8, 0), MoveVector(16, 4, 0xFF), Image(24, "ImageStore", 12, dmask: 1), EndProgram(32)),
                     };
+                    uint[][] images = row
+                        ? [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1, GuestImageType.Color1D), RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 1)]
+                        : [RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64), RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)];
                     stages[item] = made = (ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, program,
-                        userData: [.. Word(item == "sample into itself" ? image + 0x100 : sums + 8), .. RegisterWords.Texture(image, GuestPixelFormat.Bits8_8_8_8UNorm, 64, 64),
-                            .. RegisterWords.Texture(image, GuestPixelFormat.Bits8UInt, 256, 64)], programId: (ulong)(3 + programs++)), module);
+                        userData: [.. Word(item == "sample into itself" ? image + 0x100 : sums + 8), .. images[0], .. images[1]], programId: (ulong)(3 + programs++)), module);
                 }
 
                 // The guest waits between them.
                 cutter.Add(ShortSliceTests.DispatchOf(made.Stage, made.Module, guestSyncs: ++syncs));
+            }
+
+            void Join()
+            {
+                cutter.AsProducer(host.FlushSlice);
+                foreach (var (_, done, slice) in cutter.Cut())
+                {
+                    Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                    foreach (var segment in (System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!)
+                        reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
+                    if (refused) RefuseRecordings(slice);
+                }
+
+                cutter.Run();
             }
 
             cutter.BindToPresenter();
@@ -199,6 +235,7 @@ public sealed partial class RenderHostDeviceTests
                         // The workers get no slice of fewer items.
                         case "others": Add(apart, 4, apart + 0x1000, times: 8); break;
                         case "cut": cutter.BetweenSegments(static () => { }); break;
+                        case "join": Join(); break;
                         default:
                             resolve.DrawAuto(2, Banks(target), Draw());
                             cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
@@ -207,16 +244,7 @@ public sealed partial class RenderHostDeviceTests
                     }
                 }
 
-                cutter.AsProducer(host.FlushSlice);
-                foreach (var (_, done, slice) in cutter.Cut())
-                {
-                    Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
-                    foreach (var segment in (System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!)
-                        reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
-                    if (refused) RefuseRecordings(slice);
-                }
-
-                cutter.Run();
+                Join();
                 harness.Scheduler.Finish();
                 Assert.False(harness.Images.HasPendingRows);
             }
@@ -250,9 +278,11 @@ public sealed partial class RenderHostDeviceTests
         Assert.True(image.Parked);
     }
 
-    private static ResourceSlotIdentifier MakeImage(CacheHarness harness, ulong address, Format format, GuestPixelFormat guest, uint width = 64, uint bytes = 4)
+    private static ResourceSlotIdentifier MakeImage(CacheHarness harness, ulong address, Format format, GuestPixelFormat guest, uint width = 64, uint bytes = 4,
+        uint height = 64, GuestImageType type = GuestImageType.Color2D)
     {
-        var request = LinearRequest(address, 0x4000, format, guest, GuestImageType.Color2D, new Extent3D(width, 64, 1), 1, bytes, 1);
+        var request = LinearRequest(address, width * height * bytes, format, guest, type, new Extent3D(width, height, 1), 1, bytes, 1);
+        if (type == GuestImageType.Color1D) request.View = request.View with { Type = ImageViewType.Type1D };
         var made = harness.Images.FindImage(ref request, exactFormat: true);
         harness.Images.AcquireTextureView(made, request);
         return made;

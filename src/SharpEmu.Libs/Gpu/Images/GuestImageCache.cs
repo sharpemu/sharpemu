@@ -1443,6 +1443,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
         _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
+        // So does the first write to one of two dimension twins: the other is stale from now on.
+        if (image.DimensionTwin is { DimensionTwinStale: false }) InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder, by);
         if (!advanceOrder)
         {

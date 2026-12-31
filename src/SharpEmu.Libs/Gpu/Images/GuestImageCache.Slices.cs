@@ -271,7 +271,7 @@ public sealed partial class GuestImageCache
         }
 
         var image = _slots[result];
-        if (!image.Registered)
+        if (!image.Registered || image.DimensionTwinStale)
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
