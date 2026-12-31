@@ -483,6 +483,14 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request)> NativeColorEntries = new();
         // The surfaces among them that the join clears in front of the segment. Nothing in front of their first use sees them or their keys.
         public readonly List<NativeClearKey> NativeColorClears = new();
+        // For each of them the bytes its clear may bring into play (ReachOfWrite).
+        public readonly List<GuestSpan> NativeClearReaches = [];
+
+        public void AddNativeClear(in NativeClearKey key, GuestSpan reach)
+        {
+            NativeColorClears.Add(key);
+            NativeClearReaches.Add(reach);
+        }
         // Lookups that only describe the DCC of their image again; the join does it.
         public readonly List<(ResourceSlotIdentifier Image, ImageRequest Request, uint MetadataBaseLayer)> DccRedescriptions = new();
 
@@ -580,6 +588,23 @@ internal static unsafe partial class VulkanVideoPresenter
             bool Covers(GuestSpan span) => RangesOverlap(data, span) || RangesOverlap(keys, span);
         }
 
+        // The same for a span and what stands in front of the last item, which has used only what follows the counts so far.
+        public bool SeesInFront(GuestSpan span, int buffers, int syncRanges, int images)
+        {
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Buffers)[..buffers])
+                if (RangesOverlap(span, new GuestSpan(use.Address, use.Size))) return true;
+            foreach (ref readonly var range in CollectionsMarshal.AsSpan(SyncRanges)[..syncRanges])
+                if (RangesOverlap(span, new GuestSpan(range.Address, range.Size))) return true;
+            foreach (ref readonly var use in CollectionsMarshal.AsSpan(Images)[..images])
+                if (CoversImage(use.Expected.Description) || CoversImage(use.Request.Description)) return true;
+            foreach (var store in Stores)
+                if (RangesOverlap(span, new GuestSpan(store.Address, store.Size))) return true;
+            return GpuWordCopies is { Count: not 0 };
+
+            bool CoversImage(in ImageDescription description) =>
+                RangesOverlap(span, description.Data) || RangesOverlap(span, description.Stencil) || RangesOverlap(span, ColorMetadataRange(description));
+        }
+
         public bool WritesImageRange(GuestSpan range)
         {
             if (WritesRange(range))
@@ -656,6 +681,7 @@ internal static unsafe partial class VulkanVideoPresenter
             NativeColorUses.Clear();
             NativeColorEntries.Clear();
             NativeColorClears.Clear();
+            NativeClearReaches.Clear();
             DccRedescriptions.Clear();
             NativeKeys.Clear();
             DepthClears.Clear();
@@ -1371,6 +1397,8 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (ref readonly var use in CollectionsMarshal.AsSpan(requests.NativeColorUses)) _imageCache.SynchronizeColorMetadata(use.Request);
             foreach (ref readonly var entry in CollectionsMarshal.AsSpan(requests.NativeColorEntries)) _imageCache.SynchronizeColorMetadata(entry.Request);
 
+            if (requests.NativeColorClears.Count != 0) ClearUnderImages(requests);
+
             // First, because it can make or replace images the checks below look at.
             if (requests.Heaps.Count != 0 && !PrepareSliceHeaps(segment))
             {
@@ -1699,6 +1727,39 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 _imageCache.ApplyNativeColorClear(image, request);
             }
+        }
+
+        private List<ImageSliceUse>? _clearedUse;
+
+        // A clear of keys that lie under other images can hand those to the buffer. It goes in front of the checks, which then find what it left.
+        private void ClearUnderImages(SliceRequests requests)
+        {
+            for (var index = 0; index < requests.NativeColorClears.Count; index++)
+            {
+                if (FindNativeUse(requests, requests.NativeColorClears[index]) is not { } use) continue;
+                var request = use.Request;
+                var keys = request.Description.Metadata.Range;
+                if (!HoldsImageBytes(keys.Address, keys.Size)) continue;
+                var (reach, known) = (_imageCache.ReachOfWrite(keys), requests.NativeClearReaches[index]);
+                if (reach.Address < known.Address || reach.End > known.End) continue;
+                (_clearedUse ??= []).Clear();
+                _clearedUse.Add(use);
+                CompleteOverlappingPublications(request.Description.Data.Address, request.Description.Data.Size, includeLabels: false);
+                // An image that the clear before it handed over can lie on these keys, too.
+                _imageCache.SynchronizeColorMetadata(request);
+                if (!_imageCache.ValidateSliceImages(_clearedUse, requests.LookupGeneration, requests.MetadataGeneration, null, out _) ||
+                    _imageCache.PredictNativeColorClear(use.Image, request) != NativeColorClearPrediction.ClearCode) continue;
+                Recording.EndRendering();
+                EnsureBatchedGuestCommands();
+                _imageCache.ApplyNativeColorClear(use.Image, request);
+            }
+        }
+
+        private static ImageSliceUse? FindNativeUse(SliceRequests requests, in NativeClearKey key)
+        {
+            foreach (ref readonly var use in requests.ItemImages)
+                if (use.Request.Description.Metadata.NativeColorClear && PendingNativeClears.KeyOf(use.Image, use.Request) == key) return use;
+            return null;
         }
 
         private static ImageSliceUse? FindImageUse(SliceRequests requests, ResourceSlotIdentifier image, in ImageRequest request)
@@ -2169,11 +2230,12 @@ internal static unsafe partial class VulkanVideoPresenter
         }
 
         private readonly record struct RequestMark(int DepthClears, int HtileMarks, int MetadataUses, long MetadataWriter, int ColorUses, int ColorEntries,
-            int ColorClears, int DccRedescriptions, int Images, int NewWriters, bool DeviceAddresses)
+            int ColorClears, int DccRedescriptions, int Images, int Buffers, int SyncRanges, int NewWriters, bool DeviceAddresses)
         {
             public RequestMark(SliceRequests requests) : this(requests.DepthClears.Count, requests.HtileMarks.Count, requests.PendingColorMetadataUses?.Count ?? 0,
                 requests.PendingMetadataWriter, requests.NativeColorUses.Count, requests.NativeColorEntries.Count, requests.NativeColorClears.Count,
-                requests.DccRedescriptions.Count, requests.Images.Count, requests.NewWriters.Count, requests.UsesDeviceAddresses)
+                requests.DccRedescriptions.Count, requests.Images.Count, requests.Buffers.Count, requests.SyncRanges.Count, requests.NewWriters.Count,
+                requests.UsesDeviceAddresses)
             {
             }
         }
@@ -2191,6 +2253,7 @@ internal static unsafe partial class VulkanVideoPresenter
             requests.NativeColorUses.RemoveRange(_mark.ColorUses, requests.NativeColorUses.Count - _mark.ColorUses);
             requests.NativeColorEntries.RemoveRange(_mark.ColorEntries, requests.NativeColorEntries.Count - _mark.ColorEntries);
             requests.NativeColorClears.RemoveRange(_mark.ColorClears, requests.NativeColorClears.Count - _mark.ColorClears);
+            requests.NativeClearReaches.RemoveRange(_mark.ColorClears, requests.NativeClearReaches.Count - _mark.ColorClears);
             requests.DccRedescriptions.RemoveRange(_mark.DccRedescriptions, requests.DccRedescriptions.Count - _mark.DccRedescriptions);
             requests.NewWriters.RemoveRange(_mark.NewWriters, requests.NewWriters.Count - _mark.NewWriters);
             DropPendingColorMetadata(requests, _mark.MetadataUses, _mark.MetadataWriter);
@@ -2710,10 +2773,10 @@ internal static unsafe partial class VulkanVideoPresenter
                             break;
                         }
 
-                        var clears = ClearsAhead(imageIdentifier, request);
+                        var clears = ClearsAhead(imageIdentifier, request, out var reach);
                         _presenter._pendingNativeClears.Note(key, _itemSequence, executed);
                         if (!clears) throw Serial("native color clear", resumable: true);
-                        Requests.NativeColorClears.Add(key);
+                        Requests.AddNativeClear(key, reach);
                     }
 
                     Requests.NativeColorEntries.Add((imageIdentifier, request));
@@ -2729,18 +2792,21 @@ internal static unsafe partial class VulkanVideoPresenter
             if (!_deferredMetadataForItem || Requests.NativeColorClears.Contains(PendingNativeClears.KeyOf(identifier, request))) return;
             var keys = request.Description.Metadata.Range;
             var write = _presenter._commandThread!.LatestPendingMetadataWrite(keys.Address, keys.Size, _segmentStartExecuted, _itemSequence);
-            if (write is { Sequence: not 0, Fill: not uint.MaxValue } && ClearsAhead(identifier, request))
-                Requests.NativeColorClears.Add(PendingNativeClears.KeyOf(identifier, request));
+            if (write is { Sequence: not 0, Fill: not uint.MaxValue } && ClearsAhead(identifier, request, out var reach))
+                Requests.AddNativeClear(PendingNativeClears.KeyOf(identifier, request), reach);
         }
 
-        // Whether the join can clear a surface in front of the segment: nothing in front of the item sees the surface or its keys, and the clear registers
-        // no buffer and touches no other image.
-        private bool ClearsAhead(ResourceSlotIdentifier identifier, in ImageRequest request)
+        // Whether the join can clear a surface in front of the segment: nothing in front of the item sees the surface, its keys or an image that the clear
+        // hands to the buffer (ClearUnderImages), and the clear registers no buffer.
+        private bool ClearsAhead(ResourceSlotIdentifier identifier, in ImageRequest request, out GuestSpan reach)
         {
             var keys = request.Description.Metadata.Range;
-            if (!_buffers.TryFind(keys.Address, keys.Size, out _, out _) || _presenter.HoldsImageBytes(keys.Address, keys.Size)) return false;
-            if (!_mark.DeviceAddresses && !(_hazards!.AfterHeapRead && Image(identifier).HeapChanged is not null) &&
-                !Requests.Sees(request.Description.Data, keys)) return true;
+            reach = _imageCache.ReachOfWrite(keys);
+            if (!_buffers.TryFind(keys.Address, keys.Size, out _, out _)) return false;
+            var alone = reach == keys;
+            if (!_mark.DeviceAddresses && !(_hazards!.AfterHeapRead && (!alone || Image(identifier).HeapChanged is not null)) &&
+                !Requests.Sees(request.Description.Data, keys) &&
+                (alone || !Requests.SeesInFront(reach, _mark.Buffers, _mark.SyncRanges, _mark.Images))) return true;
             return _segment is { Count: 0, Draws: 0 } ? false : throw new SerialRequiredException("native color clear", resumable: true, beginsSegment: true);
         }
 

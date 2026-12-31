@@ -966,6 +966,23 @@ public sealed partial class GuestImageCache
     // Whether the GPU ever wrote an image on the pages of the range.
     internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
 
+    // The bytes a write of the range brings into play: its own, and all of an image over them that the GPU wrote, which goes to the buffer first.
+    internal GuestSpan ReachOfWrite(GuestSpan range)
+    {
+        if (!IsValidRange(range.Address, range.Size) || !_pageOwners.MayHaveGpuWrites(range.Address, range.Size)) return range;
+        var (begin, end) = (range.Address, range.End);
+        using var held = _lock.Read();
+        foreach (var identifier in CollectImagesInRange(range.Address, range.Size, includeParked: true))
+        {
+            var image = _slots[identifier];
+            if (!image.IsGpuModified) continue;
+            begin = Math.Min(begin, image.Description.Data.Address);
+            end = Math.Max(end, image.Description.Data.End);
+        }
+
+        return new GuestSpan(begin, end - begin);
+    }
+
     // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
     public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "", bool includeParked = false)
     {

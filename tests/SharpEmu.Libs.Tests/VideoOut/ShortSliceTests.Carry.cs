@@ -874,7 +874,7 @@ public sealed partial class ShortSliceTests
         return DispatchOf(stage, module, clear);
     }
 
-    private static AgcExports.DeferredWork DispatchOf(ShaderStageResources stage, ShaderProgram module, ComputeImageClear? clear = null) =>
+    internal static AgcExports.DeferredWork DispatchOf(ShaderStageResources stage, ShaderProgram module, ComputeImageClear? clear = null) =>
         (AgcExports.DeferredWork)Activator.CreateInstance(typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!,
             new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, ImageClear = clear,
                 Program = new ComputeProgram { Program = module, Input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 } } })!;

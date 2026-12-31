@@ -9,12 +9,14 @@ using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Buffers;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Vulkan;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
+using static SharpEmu.ShaderCompiler.Tests.Resources.ResourceTestProgram;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
 
@@ -167,16 +169,53 @@ public sealed unsafe partial class RenderHostDeviceTests
     public void TheJoinClearsTheSurfacesARecordingDrawsTo(bool refused, bool writtenByTheCard)
     {
         if (!Ready()) return;
+        var (inline, _, drawn, cleared, _, _, _) = DrawToClearedSurfaces(refused, writtenByTheCard);
+        Assert.Equal(refused ? 12 : 0, inline);
+        Assert.Contains(0xFF0000FF, drawn);
+        for (var target = 0; target < 2; target++) Assert.Equal(drawn.Select(pixel => pixel == 0 ? SurfaceClears[target + 1] : pixel), cleared[target]);
+    }
+
+    // An old image of the memory lies over the keys, as of what used the memory before. It has contents of its own, or has long handed them over. The join
+    // clears the surfaces all the same, and everything ends as after the render thread's own recording: the surfaces, the keys and the old image. A program
+    // in front of the draws reads more than the old image, which leaves it its contents, and finds what the memory held before the clear hands them over.
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void TheJoinClearsSurfacesWhoseKeysLieUnderAnOldImage(bool writtenByTheCard, bool ownsItsBytes)
+    {
+        if (!Ready()) return;
+        var own = DrawToClearedSurfaces(refused: true, writtenByTheCard, ownsItsBytes);
+        var joined = DrawToClearedSurfaces(refused: false, writtenByTheCard, ownsItsBytes);
+        Assert.Equal((13, 0), (own.Inline, joined.Inline));
+        // The program sees the keys, so the first clear begins a segment. So does the second, whose keys lie under what the first one hands over.
+        Assert.Equal(ownsItsBytes ? ";;;" : ";;", joined.Reasons);
+        Assert.Equal(writtenByTheCard ? 0x20202020 : uint.MaxValue, own.ReadBefore);
+        Assert.Equal(own.ReadBefore, joined.ReadBefore);
+        Assert.Equal(own.Drawn, joined.Drawn);
+        Assert.Equal(own.Cleared[0], joined.Cleared[0]);
+        Assert.Equal(own.Cleared[1], joined.Cleared[1]);
+        Assert.Contains(SurfaceClears[1], joined.Cleared[0]);
+        Assert.Equal(own.Keys, joined.Keys);
+        Assert.Equal(own.Old, joined.Old);
+    }
+
+    private static readonly uint[] SurfaceClears = [0u, 0xFF33AA55, 0xFFCC7711];
+
+    private (int Inline, string Reasons, uint[] Drawn, uint[][] Cleared, byte[] Keys, byte[] Old, uint ReadBefore) DrawToClearedSurfaces(bool refused,
+        bool writtenByTheCard, bool? oldImage = null)
+    {
         using var fatal = new FatalScope();
-        using var presenter = new PresenterUnderTest(_vulkan);
+        using var presenter = new PresenterUnderTest(_vulkan!);
         presenter.LoadRenderingCommands();
         var harness = presenter.Harness;
         ulong Map() => harness.MapBacked(0x20000, ReadWrite);
-        var (vertices, keys) = (Map(), Map());
+        var (vertices, read, keys) = (Map(), Map(), harness.MapBacked(0x30000, ReadWrite));
         harness.Write(vertices, Triangle(-1f, -1f, 0f, -1f, -1f, 0f));
         harness.Write(keys, Enumerable.Repeat((byte)0xFF, 0x20000).ToArray());
-        var colors = new[] { 0u, 0xFF33AA55, 0xFFCC7711 };
-        var targets = colors.Select((color, layer) =>
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var targets = SurfaceClears.Select((color, layer) =>
         {
             var words = RegisterWords.Color(Map(), Size, Size, GuestTileMode.RenderTarget, sliceStart: (uint)layer / 2, sliceMax: (uint)layer / 2, depth: 1);
             var metadata = keys + (ulong)layer * 0x8000;
@@ -185,12 +224,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         var host = (ICommandStreamHost)presenter.Instance;
         var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
         presenter.SetField("_translation", translation);
+        var (inline, reasons) = (0, "");
+        var old = LinearRequest(keys, 0x20000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm, GuestImageType.Color2D, new Extent3D(256, 128, 1), 1, 4, 1);
         presenter.Run(() =>
         {
             var provider = new FixedProgramProvider((IShaderPipelineHost)presenter.Instance, vertices, interpolationShader: SpirvFixedShaders.CreateSolidFragment(1f, 0f, 0f, 1f),
                 vertexShader: CreatePositionVertexShader());
             foreach (var target in targets) new RenderExecutor(presenter.RenderHost, provider).DrawAuto(1, Banks(target), Draw());
-            harness.Cache.ObtainBuffer(keys, 0x20000, isWritten: false, allowStream: false);
+            harness.Cache.ObtainBuffer(keys, 0x30000, isWritten: false, allowStream: false);
+            harness.Cache.FindBuffer(read, 4);
             harness.Cache.RefreshSnapshot();
             if (writtenByTheCard)
             {
@@ -198,7 +240,18 @@ public sealed unsafe partial class RenderHostDeviceTests
                 buffer.Fill(offset, 0x20000, 0x20202020);
             }
             else harness.Write(keys, Enumerable.Repeat((byte)0x20, 0x20000).ToArray());
-            var inline = 0;
+            if (oldImage is { } ownsItsBytes)
+            {
+                var identifier = harness.Images.FindImage(ref old, exactFormat: false);
+                harness.Images.AcquireTextureView(identifier, old);
+                Assert.True(harness.Images.QueryRegion(keys + 0x8000, 0x1000).ImageBytes);
+                if (ownsItsBytes)
+                {
+                    FillImage(harness, harness.Images.GetImage(identifier), 1f / 3);
+                    harness.Images.MarkGpuWritten(identifier);
+                }
+            }
+
             var sink = new SliceDrawSink();
             var resolve = new RenderExecutor(presenter.RenderHost, provider, sink);
             using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
@@ -209,6 +262,13 @@ public sealed unsafe partial class RenderHostDeviceTests
             cutter.BindToPresenter();
             try
             {
+                if (oldImage is not null)
+                {
+                    var stage = ShortSliceTests.MakeAtomicAddStage(presenter, keys, out var module, Program(BufferLoad(0, 0), BufferAtomicAdd(8, 4), EndProgram(16)),
+                        userData: [(uint)keys, (uint)(keys >> 32), 0x30000, 0, (uint)read, (uint)(read >> 32), 4, 0]);
+                    cutter.Add(ShortSliceTests.DispatchOf(stage, module));
+                }
+
                 for (var i = 0; i < 12; i++)
                 {
                     resolve.DrawAuto((ulong)i + 2, Banks(targets[i / 4]), Draw());
@@ -219,22 +279,36 @@ public sealed unsafe partial class RenderHostDeviceTests
                 cutter.AsProducer(host.FlushSlice);
                 var (_, done, slice) = Assert.Single(cutter.Cut());
                 Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+                foreach (var segment in (System.Collections.IEnumerable)slice.GetType().GetField("Segments")!.GetValue(slice)!)
+                    reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
                 if (refused) RefuseRecordings(slice);
                 cutter.Run();
                 harness.Scheduler.Finish();
             }
             finally { presenter.SetField("_commandThread", null!); }
-            Assert.Equal(refused ? 12 : 0, inline);
         });
 
         uint[] Layer(int target, int layer) =>
             MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(TargetImage(presenter, targets[target])))[(int)(layer * Size * Size)..][..(int)(Size * Size)].ToArray();
-        var drawn = Layer(0, 0);
-        Assert.Contains(0xFF0000FF, drawn);
-        for (var target = 1; target < 3; target++) Assert.Equal(drawn.Select(pixel => pixel == 0 ? colors[target] : pixel), Layer(target, target / 2));
-        Assert.DoesNotContain(colors[2], Layer(2, 0));
+        var (drawn, cleared) = (Layer(0, 0), new[] { Layer(1, 0), Layer(2, 1) });
+        Assert.DoesNotContain(SurfaceClears[2], Layer(2, 0));
+        harness.Cache.TrySynchronizeCpuRead(keys, 0x20000);
+        harness.Cache.TrySynchronizeCpuRead(read, 4);
+        var (keyBytes, readBefore) = (harness.Read(keys, 0x20000), harness.ReadUInt32(read));
+        var oldBytes = Array.Empty<byte>();
+        if (oldImage is not null) oldBytes = harness.ReadImageBytes(harness.Image(harness.Acquire(ref old)));
         harness.Shutdown();
-        _vulkan.AssertNoValidationMessages();
+        _vulkan!.AssertNoValidationMessages();
+        return (inline, reasons, drawn, cleared, keyBytes, oldBytes, readBefore);
+    }
+
+    private static unsafe void FillImage(CacheHarness harness, CachedImage image, float value)
+    {
+        var command = new CommandBuffer(harness.Scheduler.Current.Handle);
+        image.Transition(AccessFlags.TransferWriteBit, null, command);
+        var color = new ClearColorValue(value, value, value, value);
+        var range = new ImageSubresourceRange(ImageAspectFlags.ColorBit, 0, 1, 0, 1);
+        harness.Vulkan.Vk.CmdClearColorImage(command, image.Backing.Handle, ImageLayout.General, &color, 1, &range);
     }
 
     // What the first recordings of a slice found unmapped has been mapped since, so they do not join.
