@@ -713,8 +713,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
         for (var page = address & ~(StoreDiffUploads.PageBytes - 1UL); page < end; page += StoreDiffUploads.PageBytes)
         {
-            if (AsyncReadback is not null && !accepted.Exists(span => span.Address < page + StoreDiffUploads.PageBytes && page < span.End))
-                _waitingMerges.Add(page);
+            if (accepted.Exists(span => span.Address < page + StoreDiffUploads.PageBytes && page < span.End)) continue;
+            _storeDiff.SetUnmerged(page, true);
+            if (AsyncReadback is not null) _waitingMerges.Add(page);
         }
 
         StartShaderByteMerges();
@@ -875,7 +876,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _waitingMerges.RemoveWhere(page =>
         {
             // Without a shadow the next upload is whole.
-            if (FindOwner(page, pageBytes) is not { } buffer || !_storeDiff.HasShadow(page)) return true;
+            if (FindOwner(page, pageBytes) is not { } buffer || !_storeDiff.HasShadow(page))
+            {
+                _storeDiff.SetUnmerged(page, false);
+                return true;
+            }
+
             // A page with a read in flight waits for it, too: two tickets of one page could land out of order.
             if (buffer.LastGpuWriteTickIn(buffer.Offset(page), pageBytes) > submitted || ShaderMergePending(page)) return false;
             if (_storeDiff.BeginMerge(page, out var shadow) is { } begin) pages.Add(new ShaderByteMerge(buffer, page, shadow!, begin));
@@ -919,6 +925,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
                     var (_, page, shadow, begin) = pages[piece];
                     WithdrawLandings(page, StoreDiffUploads.PageBytes);
                     if (!_storeDiff.TryMergeShaderBytes(page, shadow, begin, bytes, _backing)) _waitingMerges.Add(page);
+                    else if (!_waitingMerges.Contains(page)) _storeDiff.SetUnmerged(page, false);
                     BumpGpuModifiedVersion(page, StoreDiffUploads.PageBytes);
                 });
                 foreach (var merge in pages)
@@ -1961,7 +1968,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     {
         destinationRegion = default;
         var images = RequireImageCache();
-        if (MayHaveUnpublishedDeviceWrite(source, sourceSize, snapshot, recordedWriter) ||
+        if (MayHaveUnpublishedDeviceWrite(source, sourceSize, snapshot, recordedWriter) || _storeDiff.AnyUnmerged(source, sourceSize) ||
             MayHaveUnpublishedDeviceWrite(destination, size, snapshot, recordedWriter) ||
             HasGpuDirtyBytes(source, sourceSize) || HasGpuDirtyBytes(destination, size) ||
             images.MayOverlapMetadata(destination, size) || images.QueryRegion(source, sourceSize).GpuImageBytes)

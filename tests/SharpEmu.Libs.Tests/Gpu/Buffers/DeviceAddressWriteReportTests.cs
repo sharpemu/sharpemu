@@ -204,12 +204,14 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
-    // A copy of the command stream reads what a program has stored through an address. told: a scan has told of the store, and the page is the CPU's all the
-    // same, because that has written the word beside.
+    // A copy of the command stream, or one that a program asks for (asked), reads what a program has stored through an address. told: a scan has told of the
+    // store, and the page is the CPU's all the same, because that has written the word beside.
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public void ACopyReadsWhatAProgramStoredThroughAnAddress(bool told)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public void ACopyReadsWhatAProgramStoredThroughAnAddress(bool told, bool asked)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan!);
@@ -234,6 +236,15 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
             });
             Assert.False(harness.Cache.HasUnreportedStores);
             Assert.True(harness.Cache.HasCpuDirtyPages(source, 4));
+        }
+
+        if (asked)
+        {
+            // The program copies them itself then.
+            Assert.False(harness.Worker.Run(() => harness.Cache.TryCopyWordsOnHost(target, source + 8, 2, 2)));
+            Assert.True(harness.Worker.Run(() => harness.Cache.TryCopyWordsOnHost(target, source + 2 * Page, 2, 2)));
+            harness.Shutdown();
+            return;
         }
 
         harness.Worker.Run(() => harness.Cache.CopyBuffer(target, source + 8, 8, false, false));

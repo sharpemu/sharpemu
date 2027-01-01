@@ -171,6 +171,26 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         return false;
     }
 
+    // The pages that were the CPU's when a scan told of a store there. Only the buffer has it, until the page is merged.
+    private readonly HashSet<ulong> _unmerged = [];
+
+    internal bool AnyUnmerged(ulong address, ulong size)
+    {
+        if (IsUntracked(address, size)) return false;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+                if (_unmerged.Contains(page)) return true;
+        }
+
+        return false;
+    }
+
+    internal void SetUnmerged(ulong page, bool unmerged)
+    {
+        lock (_lock) _ = unmerged ? _unmerged.Add(page) : _unmerged.Remove(page);
+    }
+
     // The pages of the range that a shader stored to through a device address.
     internal void VisitTracked(ulong address, ulong size, Action<ulong> visit)
     {
