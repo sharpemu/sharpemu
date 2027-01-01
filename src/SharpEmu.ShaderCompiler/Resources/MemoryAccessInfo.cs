@@ -286,8 +286,9 @@ public sealed class MemoryAccessTable
             Slc = control.Slc,
             IndexEnabled = control.IndexEnabled,
             OffsetEnabled = control.OffsetEnabled,
+            // Only the format says how wide an element is, so a formatted access counts as one byte: where it starts in its record, it ends there, too.
             RecordExtent = !control.IndexEnabled ? 0 : addsRegister ? uint.MaxValue
-                : (uint)control.OffsetBytes + Math.Max(control.DwordCount, 1u) * sizeof(uint),
+                : (uint)control.OffsetBytes + (opcode.Contains("Format", StringComparison.Ordinal) ? 1 : bits < 32 ? bits / 8 : Math.Max(control.DwordCount, 1u) * sizeof(uint)),
         };
     }
 

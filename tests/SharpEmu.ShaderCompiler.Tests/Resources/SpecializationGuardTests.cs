@@ -71,6 +71,21 @@ public sealed class SpecializationGuardTests
         Assert.Equal(checks, Assert.Single(ResourceMaterializer.ApplyTo(plan, specialization).Info.Buffers).RecordSlot == 0);
     }
 
+    // The element of a formatted access is as large as its format, and a byte is one byte. These all end in their record.
+    [Theory]
+    [InlineData("BufferLoadFormatXyzw", 4u, 4u, 0, 56u)]
+    [InlineData("BufferLoadFormatXyzw", 4u, 16u, 12, 56u)]
+    [InlineData("BufferLoadFormatXyzw", 4u, 8u, 0, 71u)]
+    [InlineData("BufferLoadUbyte", 1u, 4u, 3, 20u)]
+    public void AnAccessThatEndsWithItsRecordNeedsNoCheckOfItsIndex(string opcode, uint dwords, uint stride, int offset, uint format)
+    {
+        var plan = Extract(Program(BufferAccess(0, opcode, 0, offset, dwords, indexEnabled: true), EndProgram(8)), userDataCount: 4);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, Inputs([0x8000, stride << 16, 64, 1u << 28 | format << 12 | 0xFAC]), ref snapshot, ref specialization));
+        Assert.False(Assert.Single(specialization.Buffers).ChecksIndex);
+    }
+
     [Theory]
     [InlineData(false, false, false)]
     [InlineData(true, false, false)]
