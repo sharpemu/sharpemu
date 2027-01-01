@@ -2172,9 +2172,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         if (ImageClearTrace.Enabled && dstMemory) images.TraceGuestWrite("command-copy", dstVaddr, size, srcGds ? 0 : srcVaddr);
         var srcRegion = srcMemory ? images.QueryRegion(srcVaddr, size) : default;
         var dstRegion = dstMemory ? images.QueryRegion(dstVaddr, size) : default;
-        // Only the buffer has what a program stored to the source through an address, until a scan tells of it and as long as the CPU owns the page.
+        // Only the buffer has what a program stored to the source through an address, until a scan tells of it, and on a page that the CPU owns until it is merged.
         if (!onGpu && srcMemory && dstMemory && !HasGpuDirtyBytes(srcVaddr, size) && !HasGpuDirtyBytes(dstVaddr, size) &&
-            !MayHaveUnpublishedDeviceWrite(srcVaddr, size) && !MayHoldShaderStores(srcVaddr, size) && !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
+            !MayHaveUnpublishedDeviceWrite(srcVaddr, size) && !_storeDiff.AnyUnmerged(srcVaddr, size) && !srcRegion.GpuImageBytes && !dstRegion.GpuImageBytes)
         {
             if (dstRegion.ImageBytes)
             {
@@ -2307,9 +2307,9 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     internal bool MayHoldShaderStores(ulong guestAddress, ulong size) => _storeDiff.AnyTracked(guestAddress, size);
 
     // Whether only the buffer may have what a program stored there through an address: where programs store, until a scan has told of all their stores, and on the
-    // pages that one named.
+    // pages that one named, until they are merged.
     internal bool MayHoldUnseenStores(ulong guestAddress, ulong size) =>
-        (HasUnreportedStores && _storeDiff.ExpectsStores(guestAddress, size)) || MayHoldShaderStores(guestAddress, size);
+        (HasUnreportedStores && _storeDiff.ExpectsStores(guestAddress, size)) || _storeDiff.AnyUnmerged(guestAddress, size);
 
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
     internal GuestPageTracker HistoryTracker => _tracker;

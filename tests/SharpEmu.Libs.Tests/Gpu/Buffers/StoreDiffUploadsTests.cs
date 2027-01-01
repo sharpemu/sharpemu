@@ -704,6 +704,47 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         StopReadbacks(harness);
     }
 
+    // Guest memory has a merged store, so the command stream copies it there, and the CPU can read the copy without waiting for the GPU.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ACopyFromAMergedPageLeavesItsTargetToTheCpu(bool stored)
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        harness.Cache.AsyncReadback = new VulkanAsyncReadback(_vulkan.DeviceInfo, harness.Scheduler, _vulkan.ReadbackQueue, _vulkan.QueueFamily, harness.Scheduler.QueueGate);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        var target = harness.MapBacked(0x10000, ReadWrite);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        harness.Cache.InvalidateMemory(address + 0x300, 4);
+        harness.Write(address + 0x300, [1, 2, 3, 4]);
+        if (stored)
+        {
+            harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
+            harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+            harness.Cache.InvalidateMemory(address + 0x800, 4);
+            harness.Write(address + 0x800, [9, 9, 9, 9]);
+            harness.Worker.Run(() =>
+            {
+                harness.StoreUnnoticed(buffer, offset + 0x310, 0xEEEEEEEE);
+                harness.Cache.ProcessPendingFaultBuffer();
+                harness.Scheduler.Finish();
+                harness.Scheduler.RunCompletedOperations();
+                harness.Cache.NoteDeviceAddressWrites(address + 0x310, 4);
+            });
+            harness.Worker.Run(() => harness.Scheduler.Finish());
+            LandMerges(harness);
+            Assert.Equal(0, harness.Cache.PendingShaderMerges);
+            Assert.Equal(0xEEEEEEEE, harness.ReadUInt32(address + 0x310));
+            Assert.False(harness.Cache.HasUnreportedStores);
+        }
+
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(target, address + 0x310, 4, false, false));
+        var onGpu = harness.Cache.HasGpuDirtyPages(target, 4);
+        StopReadbacks(harness);
+        Assert.False(onGpu);
+    }
+
     // Only some pages are read back at once. The others follow while nothing else is submitted.
     [Fact]
     public void EveryStoreOfManyPagesReachesGuestMemory()
