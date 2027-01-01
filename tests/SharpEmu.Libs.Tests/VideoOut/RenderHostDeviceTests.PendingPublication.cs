@@ -602,4 +602,100 @@ public sealed unsafe partial class RenderHostDeviceTests
 
         harness.Shutdown();
     }
+
+    // A label that need not wait for the card lands right behind an older one of its queue, and a held-back store with the label of another queue that it follows. Both
+    // can be in front of the submission of the work before them. A processor that has seen them must not read the bytes from before that work.
+    [Theory]
+    [InlineData("a copy of the processor's bytes", "a label")]
+    [InlineData("a copy of the card's bytes", "a label")]
+    [InlineData("a program", "a label")]
+    [InlineData("a program", "a held-back store")]
+    public void WhatTheCardWritesIsClosedBeforeTheGuestIsTold(string work, string told)
+    {
+        if (!Ready() || !OperatingSystem.IsWindows()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        harness.Cache.DefersGpuWriteProtection = true;
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        var (source, older, flag) = (address + 0x18000, address + 0x30000, address + 0x34000);
+        harness.Write(source, [8, 0, 0, 0]);
+        var host = (ICommandStreamHost)presenter.Instance;
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(host.Memory, host));
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            presenter.Run(() =>
+            {
+                _ = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: false);
+                var (buffer, offset) = harness.Cache.ObtainBuffer(source, 0x1000, isWritten: false, allowStream: false);
+                using var cutter = new ShortSliceTests.Cutter(presenter);
+                cutter.BindToPresenter();
+                // The card is not done before the test says so.
+                void Done(bool done) => typeof(SubmissionScheduler).GetField("_publishingMemory", PresenterUnderTest.InstanceMembers)!.SetValue(harness.Scheduler, !done);
+                void Stream(Action packets)
+                {
+                    cutter.AsProducer(packets);
+                    cutter.Run();
+                }
+
+                try
+                {
+                    var queue = told == "a label" ? 0 : 33;
+                    Stream(() => Assert.True(host.TryDeferEndOfPipe(queue, new(EndOfPipeWriteKind.Write32, 1, older, 7, WaitForGpu: true))));
+                    var sent = harness.Scheduler.CurrentTick;
+                    harness.Scheduler.Flush();
+                    Done(false);
+                    if (work == "a program") Write(address);
+                    else
+                    {
+                        // A store through an address is on its way, and nobody can tell where it goes.
+                        harness.StoreUnnoticed(buffer, offset + 0x100, 1);
+                        if (work == "a copy of the card's bytes") Write(source);
+                        Stream(() => host.CopyBuffer(address, source, 4, destinationIsGds: false, sourceIsGds: false));
+                    }
+
+                    void Write(ulong word)
+                    {
+                        var (target, at) = harness.Cache.ObtainBuffer(word, 0x1000, isWritten: true);
+                        target.Fill(at, 4, 8);
+                    }
+
+                    Stream(() =>
+                    {
+                        if (told == "a label")
+                        {
+                            Assert.True(host.TryDeferEndOfPipe(0, new(EndOfPipeWriteKind.Write32, 1, flag, 6, WaitForGpu: false)));
+                            return;
+                        }
+
+                        Assert.True(host.TryReadDeferredLabel(0, older, 4, out _, out _));
+                        Assert.True(host.TryDeferOrderedWrite(0, flag, BitConverter.GetBytes(6)));
+                    });
+                    Assert.Equal(0u, BitConverter.ToUInt32(harness.ReadBacking(flag, 4)));
+                    Done(true);
+                    harness.Scheduler.Wait(sent);
+                    harness.Scheduler.RunCompletedOperations();
+                    Assert.Equal((7u, 6u), (BitConverter.ToUInt32(harness.ReadBacking(older, 4)), BitConverter.ToUInt32(harness.ReadBacking(flag, 4))));
+                    Assert.Equal(sent + 1, harness.Scheduler.CurrentTick);
+                    // As a load of the guest: only one from a closed page asks for the bytes.
+                    if (harness.Protection(address) == HostPageProtection.NoAccess) harness.Cache.TrySynchronizeCpuRead(address, 4);
+                    Assert.Equal([8, 0, 0, 0], harness.ReadBacking(address, 4));
+                }
+                finally
+                {
+                    Done(true);
+                    presenter.SetField("_commandThread", null!);
+                    harness.Scheduler.Finish();
+                }
+            });
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+
+        harness.Shutdown();
+    }
 }

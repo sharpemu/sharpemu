@@ -279,6 +279,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             try
             {
+                // The label can land while this recording is still open, and the guest then reads what the work in front of the store wrote.
+                _bufferCache.ApplyPendingGpuProtections();
                 if (_guestPublications.TryLandAfter(entry, _landStores ??= LandStores)) NoteStreamWrite(entry.Address, entry.Size);
                 else LandStores([entry]);
             }
@@ -425,6 +427,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     var readbacks = _imageCache?.FlushScheduledReadbacks() == true;
                     dependency = entry.Stamped && !readbacks && !_bufferCache.AwaitsBoundStores ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
                 }
+                // It can land while this recording is still open, and the guest then reads what the work in front of it wrote.
+                else _bufferCache.ApplyPendingGpuProtections();
                 if (entry is { Clock: true, Stamped: false }) _endOfPipeClock!.Record(_scheduler.Current, entry.Query);
                 var isFlip = write.FlipRequestId != 0;
                 Action? publication = !hasSignal && !isFlip && entry.Size != 0 ? null : () => PublishDeferredSignal(entry, isFlip, () =>
