@@ -1401,9 +1401,10 @@ internal static unsafe partial class VulkanVideoPresenter
             foreach (var buffer in prepared.Program.UncountedBuffers)
             {
                 if (!SnapshotAddressWindows.TryGetStart(buffer, prepared.ShaderData, prepared.Stage.Resources.FlattenedResourceTable, out var start)) continue;
-                // As under a binding. Where the buffer ends is not known here, so the images that a binding would cover whole go to the buffer, too.
+                // As under a binding. Where the buffer ends is not known here, so a store takes the images that a binding would cover whole, too.
+                var stores = prepared.Program.WritesDeviceAddresses;
                 if (_bufferCache.DeviceAddressWindowEnd(start) is var end && end > start)
-                    PublishImagesUnderAccess(formatted: true, written: true, start, end - start, prepared.Program.Stage == ShaderStageKind.Compute);
+                    PublishImagesUnderAccess(formatted: stores, written: stores, start, end - start, prepared.Program.Stage == ShaderStageKind.Compute);
                 if (!_worker) _bufferCache.HoldDeviceAddressWindow(start);
                 else if (!_bufferCache.HoldsDeviceAddressWindow(start, _buffers) &&
                     (WaitsForStores || !_bufferCache.HoldDeviceAddressWindowAhead(start, _itemSequence, Requests.BuffersAhead))) throw Serial("buffer lookup", resumable: true);

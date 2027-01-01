@@ -361,6 +361,54 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    // A program loads a record through a descriptor whose count only it knows, and stores nothing through it. An image that the GPU wrote lies whole in the held
+    // memory behind the records. Nothing says that the program reads it, so it stays the GPU's, as under a binding that covers more than the image.
+    [Fact]
+    public void ALoadLeavesAnImageBehindItsBufferWithTheGpu()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true)) return;
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var start = harness.MapBacked(0x40000, ReadWrite);
+        harness.Write(start + 88, BitConverter.GetBytes(4));
+        harness.Write(start + 3 * 64 + 16, BitConverter.GetBytes(37));
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        harness.Cache.GpuMemory = harness.Gpu;
+        try
+        {
+            presenter.Run(() =>
+            {
+                var identifier = MakeImage(harness, start + 0x8000, Format.R8G8B8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm);
+                FillImage(harness, harness.Images.GetImage(identifier), 1f / 3);
+                harness.Images.MarkGpuWritten(identifier);
+                var load = Program(BufferLoad(0, 2, 88), ReadFirstLane(8, 10, 4), MoveScalarRegister(12, 8, 0), Sop2(16, "SOrB32", 9, Gen5Operand.Scalar(1), Operand(0x400000)),
+                    MoveScalar(24, 11, 0x16204), MoveVector(32, 0, 3), BufferAccess(40, "BufferLoadDword", 8, offset: 16, indexEnabled: true), BufferStore(48, 2), EndProgram(56));
+                var stage = ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var module, load,
+                    userData: [(uint)start, (uint)(start >> 32), (uint)start, (uint)(start >> 32), 0x100, 0], programId: 41);
+                Assert.Equal((1, false), (stage.Program!.UncountedBuffers.Length, stage.Program.WritesDeviceAddresses));
+                var host = (ICommandStreamHost)presenter.Instance;
+                var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+                presenter.SetField("_translation", translation);
+                translation.RunDeferred(ShortSliceTests.DispatchOf(stage, module));
+                Assert.True(harness.Images.GetImage(identifier).IsGpuModified);
+                host.Flush();
+                harness.Scheduler.Finish();
+            });
+            Assert.True(harness.Cache.TrySynchronizeCpuRead(start, sizeof(uint)));
+            Assert.Equal(37u, harness.ReadUInt32(start));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+            harness.Shutdown();
+        }
+
+        _vulkan.AssertNoValidationMessages();
+    }
+
     // The guest has written a word since the last upload of its page. A program stores there through a descriptor that it loads itself, and the next one reads the
     // word by a binding. A recording thread copies such small reads out of guest memory, but not while the first program is still on its way.
     [Fact]
