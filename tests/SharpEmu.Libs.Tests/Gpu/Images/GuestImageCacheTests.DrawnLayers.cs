@@ -28,14 +28,8 @@ public sealed partial class GuestImageCacheTests
     // A pass whose target names one layer.
     private static void DrawLayer(CacheHarness harness, ResourceSlotIdentifier id, in ImageRequest array, uint layer, uint value)
     {
-        var target = array;
-        target.Role = ImageRole.ColorTarget;
-        target.View = target.View with { Type = ImageViewType.Type2D, BaseLayer = layer, LayerCount = 1, Usage = ImageUsageFlags.ColorAttachmentBit };
-        harness.Worker.Run(() =>
-        {
-            _ = harness.Images.AcquireColorTargetView(id, target);
-            ClearLayer(harness, id, layer, value);
-        });
+        BindLayer(harness, id, array, layer);
+        harness.Worker.Run(() => ClearLayer(harness, id, layer, value));
     }
 
     private static unsafe void ClearLayer(CacheHarness harness, ResourceSlotIdentifier id, uint layer, uint value)

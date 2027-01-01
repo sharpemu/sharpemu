@@ -52,65 +52,49 @@ public sealed unsafe partial class RenderHostDeviceTests
                     Program(BufferLoad(0, 0, (int)bytes - 4), BufferStore(8, 4, (int)bytes - 4), EndProgram(16)),
                     userData: [.. BufferAt(memory[index]), .. BufferAt(memory[index + 1])], programId: 60u + (ulong)index), Module: module)).ToArray();
                 var inline = 0;
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                void Fill()
                 {
-                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else
-                    {
-                        inline++;
-                        translation.RunDeferred(item);
-                    }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    void Fill()
-                    {
-                        // Too few items for the workers to record a refused slice again.
-                        for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    }
+                    // Too few items for the workers to record a refused slice again.
+                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                }
 
-                    cutter.Call(() => { });
-                    Fill();
-                    if (kind == "a store in the slice") cutter.Write(memory[0] + bytes - 4, 9, 0, 0, 0);
+                cutter.Call(() => { });
+                Fill();
+                if (kind == "a store in the slice") cutter.Write(memory[0] + bytes - 4, 9, 0, 0, 0);
+                cutter.Add(ShortSliceTests.DispatchOf(copies[0].Stage, copies[0].Module));
+                cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                if (kind == "a store between the dispatches") cutter.Write(memory[1] + bytes - 4, 9, 0, 0, 0);
+                if (kind == "a store in front of the same dispatch")
+                {
+                    cutter.Write(memory[0] + bytes - 4, 9, 0, 0, 0);
                     cutter.Add(ShortSliceTests.DispatchOf(copies[0].Stage, copies[0].Module));
                     cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    if (kind == "a store between the dispatches") cutter.Write(memory[1] + bytes - 4, 9, 0, 0, 0);
-                    if (kind == "a store in front of the same dispatch")
-                    {
-                        cutter.Write(memory[0] + bytes - 4, 9, 0, 0, 0);
-                        cutter.Add(ShortSliceTests.DispatchOf(copies[0].Stage, copies[0].Module));
-                        cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    }
+                }
 
-                    if (kind == "two slices")
-                    {
-                        Fill();
-                        cutter.Call(() => { });
-                        Fill();
-                    }
-
-                    cutter.Add(ShortSliceTests.DispatchOf(copies[1].Stage, copies[1].Module));
+                if (kind == "two slices")
+                {
                     Fill();
                     cutter.Call(() => { });
-                    var slices = cutter.Cut();
-                    Assert.Equal(kind == "two slices" ? 2 : 1, slices.Count);
-                    Assert.All(slices, static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
-                    Assert.False(harness.Cache.IsRegionRegistered(memory[1], bytes));
-                    // It holds more than the buffer that a worker made there, and what is free in the two blocks.
-                    var since = kind == "another buffer since";
-                    if (since) _ = harness.Cache.ObtainBuffer(memory[1], 2 * bytes, isWritten: false, allowStream: false);
-                    if (kind == "dropped since") harness.Cache.DropUnusedBuffersAhead(long.MaxValue);
-                    cutter.Run();
-                    Assert.Equal(recordedInline, inline);
-                    Assert.Equal(since ? 4 * bytes : bytes, harness.Cache.GetBuffer(harness.Cache.FindBuffer(memory[1], bytes)).RangeSize);
-                    Assert.True(harness.Cache.IsRegionRegistered(memory[2], bytes));
-                    harness.Scheduler.Finish();
+                    Fill();
                 }
-                finally
-                {
-                    presenter.SetField("_commandThread", null!);
-                }
+
+                cutter.Add(ShortSliceTests.DispatchOf(copies[1].Stage, copies[1].Module));
+                Fill();
+                cutter.Call(() => { });
+                var slices = cutter.Cut();
+                Assert.Equal(kind == "two slices" ? 2 : 1, slices.Count);
+                Assert.All(slices, static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
+                Assert.False(harness.Cache.IsRegionRegistered(memory[1], bytes));
+                // It holds more than the buffer that a worker made there, and what is free in the two blocks.
+                var since = kind == "another buffer since";
+                if (since) _ = harness.Cache.ObtainBuffer(memory[1], 2 * bytes, isWritten: false, allowStream: false);
+                if (kind == "dropped since") harness.Cache.DropUnusedBuffersAhead(long.MaxValue);
+                cutter.Run();
+                Assert.Equal(recordedInline, inline);
+                Assert.Equal(since ? 4 * bytes : bytes, harness.Cache.GetBuffer(harness.Cache.FindBuffer(memory[1], bytes)).RangeSize);
+                Assert.True(harness.Cache.IsRegionRegistered(memory[2], bytes));
+                harness.Scheduler.Finish();
             });
             foreach (var address in memory) Assert.True(harness.Cache.TrySynchronizeCpuRead(address + bytes - 4, sizeof(uint)));
             Assert.Equal(expected, harness.ReadUInt32(memory[2] + bytes - 4));
@@ -156,52 +140,36 @@ public sealed unsafe partial class RenderHostDeviceTests
             {
                 _ = harness.Cache.ObtainBuffer(sums, 0x10000, isWritten: false, allowStream: false);
                 harness.Cache.RefreshSnapshot();
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                var stage = program == "writes" ? ShortSliceTests.MakeAtomicAddStage(presenter, used, out var module)
+                    : MakeAddWordStage(presenter, used, bytes, counted, 70, out module);
+                var syncs = 0;
+                void Use()
                 {
-                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else
-                    {
-                        inline++;
-                        translation.RunDeferred(item);
-                    }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    var stage = program == "writes" ? ShortSliceTests.MakeAtomicAddStage(presenter, used, out var module)
-                        : MakeAddWordStage(presenter, used, bytes, counted, 70, out module);
-                    var syncs = 0;
-                    void Use()
-                    {
-                        cutter.Add(ShortSliceTests.DispatchOf(stage, module, guestSyncs: ++syncs));
-                        cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    }
-
-                    void Fill()
-                    {
-                        for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    }
-
-                    cutter.Call(() => { });
-                    Fill();
-                    cutter.Write(word, BitConverter.GetBytes(1));
-                    Use();
-                    cutter.Write(word, [.. BitConverter.GetBytes(2), .. words == 2 ? BitConverter.GetBytes(7) : []]);
-                    Use();
-                    Fill();
-                    cutter.Call(() => { });
-                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
-                    cutter.Run();
-                    // What the card finds there from now on.
-                    translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, word, sizeof(uint), sums + 4, 71, out var reader), reader));
-                    translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, used, sizeof(uint), sums + 8, 72, out reader), reader));
-                    translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, counted, sizeof(uint), sums, 73, out reader), reader));
-                    harness.Scheduler.Finish();
+                    cutter.Add(ShortSliceTests.DispatchOf(stage, module, guestSyncs: ++syncs));
+                    cutter.Add(AgcExports.GlobalBarrierWork.Instance);
                 }
-                finally
+
+                void Fill()
                 {
-                    presenter.SetField("_commandThread", null!);
+                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
                 }
+
+                cutter.Call(() => { });
+                Fill();
+                cutter.Write(word, BitConverter.GetBytes(1));
+                Use();
+                cutter.Write(word, [.. BitConverter.GetBytes(2), .. words == 2 ? BitConverter.GetBytes(7) : []]);
+                Use();
+                Fill();
+                cutter.Call(() => { });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                cutter.Run();
+                // What the card finds there from now on.
+                translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, word, sizeof(uint), sums + 4, 71, out var reader), reader));
+                translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, used, sizeof(uint), sums + 8, 72, out reader), reader));
+                translation.RunDeferred(ShortSliceTests.DispatchOf(MakeAddWordStage(presenter, counted, sizeof(uint), sums, 73, out reader), reader));
+                harness.Scheduler.Finish();
             });
             foreach (var address in new[] { sums, word, used }) Assert.True(harness.Cache.TrySynchronizeCpuRead(address, sizeof(uint)));
             Assert.Equal((sum, 2u, last), (harness.ReadUInt32(sums), harness.ReadUInt32(sums + 4), harness.ReadUInt32(sums + 8)));

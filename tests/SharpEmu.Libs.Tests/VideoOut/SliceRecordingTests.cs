@@ -1372,7 +1372,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
 
     // The join applies a segment's image uses behind its buffer uses, so an access that takes the bytes or the ownership of an image
     // the segment wrote waits for the join, and so does a write to the bytes of an image it sampled: the join would fill the image
-    // from the buffer in front of the sample. Super Meat Boy 3D writes a volume and then counts in the same memory.
+    // from the buffer in front of the sample. A title writes a volume and then counts in the same memory.
     [Theory]
     [InlineData(ImageRole.StorageImage, true, true, 0x0000UL, 0x0004UL, true)]
     [InlineData(ImageRole.StorageImage, false, true, 0x1000UL, 0x0004UL, true)]

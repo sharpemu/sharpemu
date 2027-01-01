@@ -731,58 +731,48 @@ public sealed partial class ShortSliceTests
             var program = written ? Program(MoveVector(0, 4, 1), BufferAtomicAdd(8, 0, 0x10), EndProgram(16))
                 : Program(BufferLoad(0, 0, 0x10), BufferStore(8, 4), EndProgram(16));
             var stage = MakeAtomicAddStage(presenter, page, out var module, program, userData: [.. Buffer(page, 0x100), .. Buffer(result, 4)]);
-            using var cutter = new Cutter(presenter, record: work =>
-            {
-                inline++;
-                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                else translation.RunDeferred(work);
-            });
+            using var cutter = Cutter.Bound(presenter, translation, _ => inline++);
             if (!worker) presenter.InvokeMethod("StopRenderWorkers");
-            cutter.BindToPresenter();
-            try
+            void Publish() => cutter.AsProducer(() =>
             {
-                void Publish() => cutter.AsProducer(() =>
+                if (what == "store") Assert.True(host.TryDeferOrderedWrite(0, word, [7, 0, 0, 0]));
+                else if (what == "label") Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, word, 7, WaitForGpu: true)));
+                else
                 {
-                    if (what == "store") Assert.True(host.TryDeferOrderedWrite(0, word, [7, 0, 0, 0]));
-                    else if (what == "label") Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, word, 7, WaitForGpu: true)));
-                    else
-                    {
-                        Assert.False(host.MustHoldTransfer(0, word, 4));
-                        host.CopyBuffer(word, source, 4, false, false);
-                        Assert.True(host.HasPendingMemoryPublication(word, 4));
-                    }
-                });
-                void Barriers()
-                {
-                    for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    Assert.False(host.MustHoldTransfer(0, word, 4));
+                    host.CopyBuffer(word, source, 4, false, false);
+                    Assert.True(host.HasPendingMemoryPublication(word, 4));
                 }
-
-                if (held)
-                    cutter.AsProducer(() =>
-                    {
-                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, foreign, 3, WaitForGpu: true)));
-                        Assert.True(host.TryReadDeferredLabel(0, foreign, 4, out _, out _));
-                    });
-                if (place == "ahead") Publish();
-                cutter.Call(() => { });
-                Barriers();
-                if (place == "inside") Publish();
-                cutter.Add(DispatchOf(stage, module));
-                if (place == "behind") Publish();
-                Barriers();
-                cutter.Call(() => { });
-                foreach (var slice in cutter.Cut())
-                {
-                    Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
-                    foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
-                        reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
-                }
-
-                cutter.Run();
-                harness.Scheduler.Finish();
-                harness.Scheduler.RunCompletedOperations();
+            });
+            void Barriers()
+            {
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
             }
-            finally { presenter.SetField("_commandThread", null!); }
+
+            if (held)
+                cutter.AsProducer(() =>
+                {
+                    Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, foreign, 3, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, foreign, 4, out _, out _));
+                });
+            if (place == "ahead") Publish();
+            cutter.Call(() => { });
+            Barriers();
+            if (place == "inside") Publish();
+            cutter.Add(DispatchOf(stage, module));
+            if (place == "behind") Publish();
+            Barriers();
+            cutter.Call(() => { });
+            foreach (var slice in cutter.Cut())
+            {
+                Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
+                    reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
+            }
+
+            cutter.Run();
+            harness.Scheduler.Finish();
+            harness.Scheduler.RunCompletedOperations();
         });
 
         Assert.Equal((worker ? 0 : 17, worker ? ";" : ""), (inline, reasons.Replace(";;", ";")));
@@ -849,13 +839,7 @@ public sealed partial class ShortSliceTests
             var stage = MakeAtomicAddStage(presenter, first, out var module, program,
                 userData: [(uint)first, (uint)(first >> 32) | 16u << 16, (uint)(granule / 16), bounds << 28, (uint)result, (uint)(result >> 32), 8, 0]);
             Assert.Equal(bounds == 1, stage.Program!.Resources!.Info.Buffers[0].RecordSlot >= 0);
-            var cutter = new Cutter(presenter, record: work =>
-            {
-                inline++;
-                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                else translation.RunDeferred(work);
-            });
-            cutter.BindToPresenter();
+            var cutter = Cutter.Bound(presenter, translation, _ => inline++);
             return (cutter, stage, module);
         });
         var seen = new List<string>();
@@ -885,7 +869,6 @@ public sealed partial class ShortSliceTests
         finally
         {
             presenter.Run(cutter.Dispose);
-            presenter.SetField("_commandThread", null!);
         }
 
         cache.TrySynchronizeCpuRead(result, 8);
@@ -938,13 +921,7 @@ public sealed partial class ShortSliceTests
                 BufferAccess(24, "BufferLoadDword", 0, vectorData: 5, offsetEnabled: true), BufferAccess(32, "BufferAtomicAdd", 4, 4, vectorData: 5), EndProgram(40));
             var stage = MakeAtomicAddStage(presenter, first, out var module, program,
                 userData: [(uint)first, (uint)(first >> 32), (uint)(3 * granule), 0, (uint)result, (uint)(result >> 32), 8, 0]);
-            var cutter = new Cutter(presenter, record: work =>
-            {
-                inline++;
-                if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                else translation.RunDeferred(work);
-            });
-            cutter.BindToPresenter();
+            var cutter = Cutter.Bound(presenter, translation, _ => inline++);
             return (cutter, stage, module);
         });
         try
@@ -957,7 +934,6 @@ public sealed partial class ShortSliceTests
         finally
         {
             presenter.Run(cutter.Dispose);
-            presenter.SetField("_commandThread", null!);
         }
 
         harness.Shutdown();
@@ -1010,42 +986,32 @@ public sealed partial class ShortSliceTests
             presenter.Run(() =>
             {
                 cache.ObtainBuffer(word, 0x8000, isWritten: false, allowStream: false);
-                using var cutter = new Cutter(presenter, record: work =>
-                {
-                    inline++;
-                    if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else translation.RunDeferred(work);
-                });
+                using var cutter = Cutter.Bound(presenter, translation, _ => inline++);
                 if (!worker) presenter.InvokeMethod("StopRenderWorkers");
-                cutter.BindToPresenter();
-                try
+                // Adds the word to a sum. The first program that uses addresses runs on this thread.
+                var stage = MakeAtomicAddStage(presenter, word, out var module, Program(MoveVector(0, 0, 0), GlobalMemory(4, "GlobalLoadDword", 0, 0, 1, 1),
+                    GlobalMemory(12, "GlobalAtomicAdd", 0, 0, 1, 1, offset: 0x100), EndProgram(20)));
+                translation.RunDeferred(DispatchOf(stage, module));
+                cutter.Call(() => { });
+                for (var value = 5u; value < 7; value++)
                 {
-                    // Adds the word to a sum. The first program that uses addresses runs on this thread.
-                    var stage = MakeAtomicAddStage(presenter, word, out var module, Program(MoveVector(0, 0, 0), GlobalMemory(4, "GlobalLoadDword", 0, 0, 1, 1),
-                        GlobalMemory(12, "GlobalAtomicAdd", 0, 0, 1, 1, offset: 0x100), EndProgram(20)));
-                    translation.RunDeferred(DispatchOf(stage, module));
-                    cutter.Call(() => { });
-                    for (var value = 5u; value < 7; value++)
-                    {
-                        cutter.Write(word, BitConverter.GetBytes(value));
-                        cutter.Add(DispatchOf(stage, module));
-                    }
-
-                    cutter.Write(word, BitConverter.GetBytes(9u));
-                    for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Call(() => { });
-                    foreach (var slice in cutter.Cut())
-                    {
-                        Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
-                        foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
-                            reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
-                    }
-
-                    cutter.Run();
-                    cache.ProcessPendingFaultBuffer();
-                    harness.Scheduler.Finish();
+                    cutter.Write(word, BitConverter.GetBytes(value));
+                    cutter.Add(DispatchOf(stage, module));
                 }
-                finally { presenter.SetField("_commandThread", null!); }
+
+                cutter.Write(word, BitConverter.GetBytes(9u));
+                for (var i = 0; i < 8; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                foreach (var slice in cutter.Cut())
+                {
+                    Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                    foreach (var segment in (System.Collections.IEnumerable)slice.Slice.GetType().GetField("Segments")!.GetValue(slice.Slice)!)
+                        reasons += segment.GetType().GetField("SerialReason")!.GetValue(segment) + ";";
+                }
+
+                cutter.Run();
+                cache.ProcessPendingFaultBuffer();
+                harness.Scheduler.Finish();
             });
             Assert.Equal((worker ? 0 : 10, worker ? ";;;" : ""), (inline, reasons));
             Assert.True(cache.TrySynchronizeCpuRead(word, 0x104));

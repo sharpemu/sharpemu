@@ -57,31 +57,22 @@ public sealed unsafe partial class RenderHostDeviceTests
                     for (var tick = 0; tick < 161; tick++) cache.RunGarbageCollector();
                 }
                 _ = cache.ObtainBuffer(output, 4, isWritten: false, allowStream: false);
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: work =>
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                cutter.Call(() => { });
+                if (change == "store") cutter.Write(input, BitConverter.GetBytes(53u));
+                cutter.Add(ShortSliceTests.DispatchOf(stage, module));
+                for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                Assert.Equal(change == "retire", cache.IsRegionRegistered(input, 4));
+                if (change == "retire")
                 {
-                    if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else { inline++; translation.RunDeferred(work); }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    cutter.Call(() => { });
-                    if (change == "store") cutter.Write(input, BitConverter.GetBytes(53u));
-                    cutter.Add(ShortSliceTests.DispatchOf(stage, module));
-                    for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Call(() => { });
-                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
-                    Assert.Equal(change == "retire", cache.IsRegionRegistered(input, 4));
-                    if (change == "retire")
-                    {
-                        cache.SetCollectionThresholds(1, 1);
-                        cache.RunGarbageCollector();
-                        Assert.False(cache.IsRegionRegistered(input, 4));
-                    }
-                    cutter.Run();
-                    harness.Scheduler.Finish();
+                    cache.SetCollectionThresholds(1, 1);
+                    cache.RunGarbageCollector();
+                    Assert.False(cache.IsRegionRegistered(input, 4));
                 }
-                finally { presenter.SetField("_commandThread", null!); }
+                cutter.Run();
+                harness.Scheduler.Finish();
             });
             Assert.True(cache.TrySynchronizeCpuRead(output, 4));
             Assert.Equal(change == "store" ? 53u : 37u, harness.ReadUInt32(output));

@@ -464,45 +464,29 @@ public sealed unsafe partial class RenderHostDeviceTests
                 _ = harness.Cache.FaultBuffer;
                 foreach (var range in new[] { held, output }) _ = harness.Cache.ObtainBuffer(range, 0x100, isWritten: false, allowStream: false);
                 var inline = 0;
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                void StoreAt(string here)
                 {
-                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else
-                    {
-                        inline++;
-                        translation.RunDeferred(item);
-                    }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    void StoreAt(string here)
-                    {
-                        if (here == place) cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, held, [9, 0, 0, 0])));
-                    }
+                    if (here == place) cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, held, [9, 0, 0, 0])));
+                }
 
-                    cutter.AsProducer(() =>
-                    {
-                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
-                        Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
-                    });
-                    StoreAt("in front of the slice");
-                    cutter.Call(() => { });
-                    for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    StoreAt("in the slice");
-                    cutter.Add(ShortSliceTests.DispatchOf(stage, module));
-                    StoreAt("behind the dispatch");
-                    for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Call(() => { });
-                    foreach (var slice in cutter.Cut()) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
-                    cutter.Run();
-                    Assert.Equal(0, inline);
-                    harness.Scheduler.Finish();
-                }
-                finally
+                cutter.AsProducer(() =>
                 {
-                    presenter.SetField("_commandThread", null!);
-                }
+                    Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                });
+                StoreAt("in front of the slice");
+                cutter.Call(() => { });
+                for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                StoreAt("in the slice");
+                cutter.Add(ShortSliceTests.DispatchOf(stage, module));
+                StoreAt("behind the dispatch");
+                for (var fill = 0; fill < 4; fill++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                foreach (var slice in cutter.Cut()) Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10)));
+                cutter.Run();
+                Assert.Equal(0, inline);
+                harness.Scheduler.Finish();
             });
             Assert.True(harness.Cache.TrySynchronizeCpuRead(output, sizeof(uint)));
             Assert.Equal((expected, 9u), (harness.ReadUInt32(output), harness.ReadUInt32(held)));

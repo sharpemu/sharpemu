@@ -200,11 +200,7 @@ public sealed partial class RenderHostDeviceTests
             harness.Cache.RefreshSnapshot();
             var sink = new SliceDrawSink();
             var resolve = new RenderExecutor(presenter.RenderHost, provider, sink);
-            using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
-            {
-                inline++;
-                translation.RunDeferred(item);
-            });
+            using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, _ => inline++);
             // The guest waits between the items.
             var syncs = 0;
             uint[] Word(ulong address) => [(uint)address, (uint)(address >> 32), 4, 0];
@@ -254,43 +250,38 @@ public sealed partial class RenderHostDeviceTests
                 cutter.Run();
             }
 
-            cutter.BindToPresenter();
-            try
+            foreach (var item in items.Split(", "))
             {
-                foreach (var item in items.Split(", "))
+                switch (item)
                 {
-                    switch (item)
-                    {
-                        case "read": Add(image + 0x100, 4, sums); break;
-                        case "write": Add(word, 4, image + 0x100); break;
-                        case "format": Add(word, 4, image + 0x100, formatted: true); break;
-                        case "format start": Add(word, 4, image, formatted: true); break;
-                        case "window": Add(image, (uint)window, sums + 4); break;
-                        case "sample" or "sample into itself" or "store" or "exchange" or "update" or "update raw" or "reflect": UseImages(item); break;
-                        case "write beside a store":
-                            cutter.Write(apart + 0x2000, 7, 0, 0, 0);
-                            cutter.Add(ShortSliceTests.DispatchOf(ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var both,
-                                Program(BufferLoad(0, 0), BufferAtomicAdd(8, 4), BufferAtomicAdd(16, 8), EndProgram(24)),
-                                userData: [.. Word(word), .. Word(image + 0x100), .. Word(apart + 0x2000)], programId: (ulong)(3 + programs++)), both, guestSyncs: ++syncs));
-                            break;
-                        // The workers get no slice of fewer items.
-                        case "others": Add(apart, 4, apart + 0x1000, times: 8); break;
-                        case "cut": cutter.BetweenSegments(static () => { }); break;
-                        case "join": Join(); break;
-                        default:
-                            resolve.DrawAuto(2, Banks(target), Draw());
-                            cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
-                                typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!, sink.Draw)!);
-                            break;
-                    }
+                    case "read": Add(image + 0x100, 4, sums); break;
+                    case "write": Add(word, 4, image + 0x100); break;
+                    case "format": Add(word, 4, image + 0x100, formatted: true); break;
+                    case "format start": Add(word, 4, image, formatted: true); break;
+                    case "window": Add(image, (uint)window, sums + 4); break;
+                    case "sample" or "sample into itself" or "store" or "exchange" or "update" or "update raw" or "reflect": UseImages(item); break;
+                    case "write beside a store":
+                        cutter.Write(apart + 0x2000, 7, 0, 0, 0);
+                        cutter.Add(ShortSliceTests.DispatchOf(ShortSliceTests.MakeAtomicAddStage(presenter, 0, out var both,
+                            Program(BufferLoad(0, 0), BufferAtomicAdd(8, 4), BufferAtomicAdd(16, 8), EndProgram(24)),
+                            userData: [.. Word(word), .. Word(image + 0x100), .. Word(apart + 0x2000)], programId: (ulong)(3 + programs++)), both, guestSyncs: ++syncs));
+                        break;
+                    // The workers get no slice of fewer items.
+                    case "others": Add(apart, 4, apart + 0x1000, times: 8); break;
+                    case "cut": cutter.BetweenSegments(static () => { }); break;
+                    case "join": Join(); break;
+                    default:
+                        resolve.DrawAuto(2, Banks(target), Draw());
+                        cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(
+                            typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDrawWork", BindingFlags.NonPublic)!, sink.Draw)!);
+                        break;
                 }
-
-                Join();
-                harness.Scheduler.Finish();
-                Assert.False(harness.Images.HasPendingRows);
-                kept = harness.Images.PeekImage(owner) is { IsGpuModified: true } ? 1u : 0;
             }
-            finally { presenter.SetField("_commandThread", null!); }
+
+            Join();
+            harness.Scheduler.Finish();
+            Assert.False(harness.Images.HasPendingRows);
+            kept = harness.Images.PeekImage(owner) is { IsGpuModified: true } ? 1u : 0;
         });
         foreach (var memory in new[] { sums, image }) Assert.True(harness.Cache.TrySynchronizeCpuRead(memory, 0x4000));
         uint[] words = [harness.ReadUInt32(sums), harness.ReadUInt32(sums + 4), harness.ReadUInt32(sums + 8), harness.ReadUInt32(image + 0x100), harness.ReadUInt32(image + 0x104),

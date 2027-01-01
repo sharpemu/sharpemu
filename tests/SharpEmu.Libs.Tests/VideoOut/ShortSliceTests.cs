@@ -59,6 +59,19 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             _run = ThreadType.GetMethod("RunBatch")!.CreateDelegate<Func<long, int, Action, int>>(_thread);
         }
 
+        // Bound to the presenter until Dispose. What the workers leave to the render thread is told to left, and runs.
+        internal static Cutter Bound(PresenterUnderTest presenter, AgcExports.CommandStreamTranslation translation, Action<AgcExports.DeferredWork> left)
+        {
+            var cutter = new Cutter(presenter, record: work =>
+            {
+                left(work);
+                if (work is AgcExports.GlobalBarrierWork) ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+                else translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            return cutter;
+        }
+
         internal void Add(int position, bool dispatch = false) => AsProducer(() => _enqueue(new Marker(position, dispatch), !dispatch));
         internal void Add(AgcExports.DeferredWork work) => AsProducer(() =>
         {
@@ -127,6 +140,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
 
         public void Dispose()
         {
+            if (ReferenceEquals(_presenter.GetField<object?>("_commandThread"), _thread)) _presenter.SetField("_commandThread", null!);
             if (_available is null) _presenter.InvokeMethod("StopRenderWorkers");
             else
             {

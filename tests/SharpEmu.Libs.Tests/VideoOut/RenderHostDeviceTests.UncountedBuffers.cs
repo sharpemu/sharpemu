@@ -102,58 +102,49 @@ public sealed unsafe partial class RenderHostDeviceTests
                 if (change == "queued") translation.PendingWrites!.Mark(0, 0, 1, PendingWriteKind.Unreported);
 
                 // The worker makes the buffer that the store needs.
-                var inline = new List<AgcExports.DeferredWork>();
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
+                var inline = 0;
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                if (change == "remembered")
                 {
-                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else { inline.Add(item); translation.RunDeferred(item); }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    if (change == "remembered")
-                    {
-                        // Each worker remembers for itself.
-                        presenter.InvokeMethod("StopRenderWorkers");
-                        presenter.SetField("_workers", Activator.CreateInstance(
-                            typeof(VulkanVideoPresenter).GetNestedType("RenderWorkerPool", System.Reflection.BindingFlags.NonPublic)!, presenter.Instance, 1)!);
-                        cutter.Call(() => { });
-                        cutter.Add(Dispatches()[2]);
-                        for (var index = 0; index < 7; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                        cutter.Call(() => { });
-                        Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
-                        translation.PendingWrites!.Mark(0, 0, 1, PendingWriteKind.Unreported);
-                    }
-
-                    for (var round = 0; round < 2; round++)
-                    {
-                        var work = Dispatches();
-                        cutter.Call(() => { });
-                        foreach (var pass in work) cutter.Add(pass);
-                        for (var index = 0; index < 6; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                        cutter.Call(() => { });
-                        var cuts = cutter.Cut();
-                        Assert.Equal(change == "remembered" ? 2 : 1, cuts.Count);
-                        Assert.True(cuts[^1].Done.Wait(TimeSpan.FromSeconds(10)));
-                        if (change == "retire")
-                        {
-                            harness.Cache.SetCollectionThresholds(1, 1);
-                            harness.Cache.RunGarbageCollector();
-                            Assert.False(harness.Cache.IsRegionRegistered(target, 4));
-                        }
-                        if (change == "map")
-                        {
-                            harness.Gpu.Register(mapping, 0x40000, ReadWrite);
-                            Assert.False(harness.Cache.IsRegionRegistered(target, 4));
-                        }
-                        cutter.Run();
-                        Assert.Equal(change is "queued" or "remembered" ? 2 : 0, inline.Count);
-                        if (change is not null) break;
-                    }
-
-                    harness.Scheduler.Finish();
+                    // Each worker remembers for itself.
+                    presenter.InvokeMethod("StopRenderWorkers");
+                    presenter.SetField("_workers", Activator.CreateInstance(
+                        typeof(VulkanVideoPresenter).GetNestedType("RenderWorkerPool", System.Reflection.BindingFlags.NonPublic)!, presenter.Instance, 1)!);
+                    cutter.Call(() => { });
+                    cutter.Add(Dispatches()[2]);
+                    for (var index = 0; index < 7; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                    translation.PendingWrites!.Mark(0, 0, 1, PendingWriteKind.Unreported);
                 }
-                finally { presenter.SetField("_commandThread", null!); }
+
+                for (var round = 0; round < 2; round++)
+                {
+                    var work = Dispatches();
+                    cutter.Call(() => { });
+                    foreach (var pass in work) cutter.Add(pass);
+                    for (var index = 0; index < 6; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    var cuts = cutter.Cut();
+                    Assert.Equal(change == "remembered" ? 2 : 1, cuts.Count);
+                    Assert.True(cuts[^1].Done.Wait(TimeSpan.FromSeconds(10)));
+                    if (change == "retire")
+                    {
+                        harness.Cache.SetCollectionThresholds(1, 1);
+                        harness.Cache.RunGarbageCollector();
+                        Assert.False(harness.Cache.IsRegionRegistered(target, 4));
+                    }
+                    if (change == "map")
+                    {
+                        harness.Gpu.Register(mapping, 0x40000, ReadWrite);
+                        Assert.False(harness.Cache.IsRegionRegistered(target, 4));
+                    }
+                    cutter.Run();
+                    Assert.Equal(change is "queued" or "remembered" ? 2 : 0, inline);
+                    if (change is not null) break;
+                }
+
+                harness.Scheduler.Finish();
             });
             Assert.True(harness.Cache.TrySynchronizeCpuRead(counts + 0x10000, 4));
             Assert.Equal(37u, BitConverter.ToUInt32(harness.Read(counts + 0x10000, 4)));
@@ -453,31 +444,18 @@ public sealed unsafe partial class RenderHostDeviceTests
                 // As the parser announces the first one.
                 translation.PendingWrites!.Mark(0, 1, 1000, PendingWriteKind.Unreported);
                 var inline = 0;
-                using var cutter = new ShortSliceTests.Cutter(presenter, record: item =>
-                {
-                    if (item is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
-                    else
-                    {
-                        inline++;
-                        translation.RunDeferred(item);
-                    }
-                });
-                cutter.BindToPresenter();
-                try
-                {
-                    cutter.Call(() => { });
-                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Add(ShortSliceTests.DispatchOf(store, storeModule));
-                    cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Add(ShortSliceTests.DispatchOf(read, readModule, guestSyncs: 1));
-                    for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Call(() => { });
-                    Assert.All(cutter.Cut(), static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
-                    cutter.Run();
-                    Assert.Equal(0, inline);
-                    harness.Scheduler.Finish();
-                }
-                finally { presenter.SetField("_commandThread", null!); }
+                using var cutter = ShortSliceTests.Cutter.Bound(presenter, translation, work => inline += work is AgcExports.GlobalBarrierWork ? 0 : 1);
+                cutter.Call(() => { });
+                for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Add(ShortSliceTests.DispatchOf(store, storeModule));
+                cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Add(ShortSliceTests.DispatchOf(read, readModule, guestSyncs: 1));
+                for (var index = 0; index < 4; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                Assert.All(cutter.Cut(), static slice => Assert.True(slice.Done.Wait(TimeSpan.FromSeconds(10))));
+                cutter.Run();
+                Assert.Equal(0, inline);
+                harness.Scheduler.Finish();
             });
             Assert.True(harness.Cache.TrySynchronizeCpuRead(sums, sizeof(uint)));
             Assert.Equal(7u, harness.ReadUInt32(sums));
@@ -512,19 +490,15 @@ public sealed unsafe partial class RenderHostDeviceTests
                 harness.Cache.RefreshSnapshot();
                 using var cutter = new ShortSliceTests.Cutter(presenter, record: _ => host.EmitGlobalBarrier());
                 cutter.BindToPresenter();
-                try
-                {
-                    cutter.Call(() => { });
-                    for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Write(second - 4, [1, 0, 0, 0, 2, 0, 0, 0]);
-                    cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Write(second - 4, [3, 0, 0, 0]);
-                    for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
-                    cutter.Call(() => { });
-                    Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
-                    cutter.Run();
-                }
-                finally { presenter.SetField("_commandThread", null!); }
+                cutter.Call(() => { });
+                for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Write(second - 4, [1, 0, 0, 0, 2, 0, 0, 0]);
+                cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Write(second - 4, [3, 0, 0, 0]);
+                for (var index = 0; index < 8; index++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                cutter.Call(() => { });
+                Assert.True(Assert.Single(cutter.Cut()).Done.Wait(TimeSpan.FromSeconds(10)));
+                cutter.Run();
 
                 return made;
             });
