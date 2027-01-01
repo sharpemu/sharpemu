@@ -107,8 +107,8 @@ public sealed partial class GuestImageCache
                     _ = owner.ResolveMaybeCpuHash(owner.HashGuestEdges());
                 }
 
-                // What the GPU wrote into the levels that no guest write reached is only here.
-                if (owner.KeptLevelBytes != 0)
+                // What the GPU wrote into the levels that no guest write reached is only here. It goes when memory runs out.
+                if (owner.KeptLevelBytes != 0 && !aggressive)
                 {
                     if (profile) _collectionTiledRetentions++;
                     continue;

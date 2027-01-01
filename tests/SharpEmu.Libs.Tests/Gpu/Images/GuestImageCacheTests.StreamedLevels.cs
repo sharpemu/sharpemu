@@ -117,9 +117,11 @@ public sealed unsafe partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    // Memory pressure must not free the only copy of the small levels before the texture is first sampled.
-    [Fact]
-    public void Collection_KeepsTheSmallLevelsBesideAGuestWrite()
+    // Memory pressure must not free the only copy of the small levels before the texture is first sampled, unless it is critical.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Collection_KeepsTheSmallLevelsBesideAGuestWrite(bool critical)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -129,13 +131,14 @@ public sealed unsafe partial class GuestImageCacheTests
 
         harness.Worker.Run(() =>
         {
-            harness.Images.SetCollectionThresholds(1, 1, ulong.MaxValue, 1000);
+            harness.Images.SetCollectionThresholds(1, 1, critical ? 1 : ulong.MaxValue, 1000);
             harness.Images.ResetRecency([image], 1000);
             harness.Images.RunGarbageCollector();
         });
         harness.Finish();
 
-        AssertLevels(harness, address, compressed: true, GuestByte, GpuByte);
+        Assert.Equal(!critical, harness.Images.Contains(image));
+        if (!critical) AssertLevels(harness, address, compressed: true, GuestByte, GpuByte);
         harness.Shutdown();
     }
 }
