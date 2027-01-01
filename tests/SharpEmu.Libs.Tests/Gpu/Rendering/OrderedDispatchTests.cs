@@ -63,7 +63,7 @@ public sealed class OrderedDispatchTests : IDisposable
 
     // So many groups run whole. Thread counts (bit 5) are held to the device's group count there.
     [Theory]
-    [InlineData(0x49u, 1025u, 1u, "dispatch 1025 1 1")]
+    [InlineData(0x49u, 129u, 1u, "dispatch 129 1 1")]
     [InlineData(0x49u, 65535u, 2u, "dispatch 65535 2 1")]
     [InlineData(0x69u, 64u * 70000u, 1u, "dispatch 65535 1 1")]
     public void AnOrderedDispatchOfTooManyGroupsRunsWhole(uint initiator, uint x, uint y, string whole) =>

@@ -653,9 +653,9 @@ internal sealed partial class RenderRecorder
         _host.CompletePendingImageRows();
     }
 
-    // Each group then costs a dispatch and a barrier. A dispatch with more of them runs whole, and its waves take their ranges
-    // in the order they arrive.
-    private const ulong MaximumOrderedGroups = 1024;
+    // Each group then costs a dispatch and a barrier, about two microseconds of the recording thread. A dispatch with more of them
+    // runs whole, and its waves take their ranges in the order they arrive.
+    private const ulong MaximumOrderedGroups = 128;
 
     private static bool RunsGroupByGroup(ResolvedDispatch record)
     {
