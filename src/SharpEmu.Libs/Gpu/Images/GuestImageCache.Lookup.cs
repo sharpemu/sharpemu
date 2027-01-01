@@ -71,6 +71,10 @@ public sealed partial class GuestImageCache
     // that remembers a lookup's result can tell when it may have changed.
     public ulong LookupGeneration => _lookupGeneration;
 
+    // Changes whenever an image leaves. The generation stays the same then when no other image comes in its place.
+    private long _removals;
+    internal long Removals => Volatile.Read(ref _removals);
+
     internal ulong CollectionTick => Volatile.Read(ref _collectionTick);
 
     // Whether a lookup of the request would leave every image the GPU writes over its memory as it is: none of them holds the

@@ -101,6 +101,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong LookupGeneration;
         public ulong ProvenGeneration = ulong.MaxValue;
         public ulong ProvenCollection;
+        public long ProvenRemovals;
         public ulong ProvenTick;
         public long ProvenIn;
         public bool SharedSamplers, SharedSources;
@@ -520,9 +521,10 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker && memo.ProvenIn == SegmentSerial) return true;
             var proofGeneration = _imageCache.LookupGeneration;
             var proofCollection = _imageCache.CollectionTick;
+            var proofRemovals = _imageCache.Removals;
             var proofTick = _scheduler.CurrentTick;
             // The render thread also has to touch the textures again. Those of a recording are touched when it is joined.
-            if (memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
+            if (memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection && memo.ProvenRemovals == proofRemovals &&
                 (_worker || proofTick - memo.ProvenTick < ProvenMemoTicks))
             {
                 if (!_worker) Interlocked.Increment(ref _stageMemoProven);
@@ -569,6 +571,7 @@ internal static unsafe partial class VulkanVideoPresenter
             memo.LookupGeneration = generation;
             memo.ProvenGeneration = proofGeneration;
             memo.ProvenCollection = proofCollection;
+            memo.ProvenRemovals = proofRemovals;
             memo.ProvenTick = proofTick;
             memo.ProvenIn = SegmentSerial;
             return true;

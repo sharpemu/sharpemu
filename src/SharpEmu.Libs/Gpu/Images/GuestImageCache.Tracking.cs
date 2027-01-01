@@ -106,6 +106,7 @@ public sealed partial class GuestImageCache
 
         _totalUsedMemory -= accounted;
         image.Registered = false;
+        Volatile.Write(ref _removals, _removals + 1);
         BumpStateEpoch();
         image.HeapChanged?.Invoke(image);
     }
