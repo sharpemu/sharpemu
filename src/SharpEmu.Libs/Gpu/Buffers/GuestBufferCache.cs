@@ -2306,6 +2306,11 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     // while the CPU owns it, and only the resident buffer has the bytes of both.
     internal bool MayHoldShaderStores(ulong guestAddress, ulong size) => _storeDiff.AnyTracked(guestAddress, size);
 
+    // Whether only the buffer may have what a program stored there through an address: where programs store, until a scan has told of all their stores, and on the
+    // pages that one named.
+    internal bool MayHoldUnseenStores(ulong guestAddress, ulong size) =>
+        (HasUnreportedStores && _storeDiff.ExpectsStores(guestAddress, size)) || MayHoldShaderStores(guestAddress, size);
+
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
     internal GuestPageTracker HistoryTracker => _tracker;
 

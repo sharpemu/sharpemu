@@ -51,6 +51,13 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     internal bool ExpectsStores(ulong address) => address < TrackerLayout.SpaceBytes &&
         (Volatile.Read(ref _expected[address / ExpectedBlockBytes / 64]) >> (int)(address / ExpectedBlockBytes % 64) & 1) != 0;
 
+    internal bool ExpectsStores(ulong address, ulong size)
+    {
+        for (var block = address & ~(ExpectedBlockBytes - 1); block < address + size; block += ExpectedBlockBytes)
+            if (ExpectsStores(block)) return true;
+        return false;
+    }
+
     private void ExpectStores(ulong page)
     {
         if (page >= TrackerLayout.SpaceBytes || ExpectsStores(page)) return;
