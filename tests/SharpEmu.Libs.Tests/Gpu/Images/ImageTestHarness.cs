@@ -296,7 +296,7 @@ internal sealed unsafe class ImageTestHarness : IDisposable
         Run(() =>
         {
             image.UploadFromBuffer(copies, wide.Handle, 0, wide.Size);
-            Tiler.NarrowDepth(image, new(narrow.Handle, 0, narrow.Size), d32, pitch, narrow.Size / layers);
+            Tiler.NarrowDepth(image, new(narrow.Handle, 0, narrow.Size), d32, pitch, narrow.Size / layers, image.Description.Extent, layers);
         });
     }
 

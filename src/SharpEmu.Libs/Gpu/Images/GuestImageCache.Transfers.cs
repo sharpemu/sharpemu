@@ -846,7 +846,7 @@ public sealed unsafe partial class GuestImageCache
         var tiled = info.IsTiled;
         var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
         var d32 = DepthFormatRule.AspectTransferFormat(image.Backing.Format) == Format.D32Sfloat;
-        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize);
+        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize, info.Extent, info.Resources.Layers);
         if (!tiled)
         {
             return;

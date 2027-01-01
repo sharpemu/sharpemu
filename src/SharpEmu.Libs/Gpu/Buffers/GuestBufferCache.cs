@@ -1943,10 +1943,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _mustSweep |= _tracker.StopOpeningAhead() || storesFirst;
     }
 
-    internal void NoteDeviceAddressWriter() => NoteDeviceAddressWriter(forBindings: false);
-
     // forBindings: the stores are those of a binding that the host could not size (ShaderProgramInfo.UncountedBuffers).
-    internal void NoteDeviceAddressWriter(bool forBindings)
+    internal void NoteDeviceAddressWriter(bool forBindings = false)
     {
         _expectsWriter = false;
         _tracker.HasUnreportedStores = true;

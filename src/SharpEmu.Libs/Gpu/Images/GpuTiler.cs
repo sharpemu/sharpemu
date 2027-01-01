@@ -1261,9 +1261,6 @@ public sealed unsafe class GpuTiler : IDisposable
         });
     }
 
-    internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride) =>
-        NarrowDepth(source, target, d32, pitch, sliceStride, source.Description.Extent, source.Description.Resources.Layers);
-
     internal void NarrowDepth(CachedImage source, TilerBufferSpan target, bool d32, uint pitch, ulong sliceStride, Extent3D extent, uint layers)
     {
         ref var pipeline = ref (d32 ? ref _sampleD32 : ref _sampleD24);

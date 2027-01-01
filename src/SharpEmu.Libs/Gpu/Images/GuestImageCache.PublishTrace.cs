@@ -104,12 +104,10 @@ public sealed partial class GuestImageCache
     private void TraceSelection(string caller, ulong address, ulong size, bool wholeImages, bool exactImages, List<ResourceSlotIdentifier>? selected)
     {
         var found = new HashSet<ResourceSlotIdentifier>();
-        foreach (var id in FindImagesInRange(address, size, pageOverlap: false))
-            found.Add(id);
-
         var candidates = new HashSet<ResourceSlotIdentifier>();
         foreach (var id in CollectImagesInRange(address, size))
         {
+            found.Add(id);
             var image = _slots[id];
             var range = image.Description.Data;
             if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
