@@ -1152,6 +1152,54 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // A shader stores a pointer as two words. A guest thread that reads it while they come into guest memory finds the old one or the new one.
+    [Fact]
+    public unsafe void AMergeBringsTwoWordsInOneStep()
+    {
+        if (_vulkan is null) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        const int size = StoreDiffUploads.PageBytes;
+        const long old = 0x1111111122222222, stored = 0x3333333344444444;
+        var backing = (IGuestBackedSpace)harness.Memory;
+        Assert.True(backing.TryEnterBackingAliasAccess(out var lease));
+        Assert.True(backing.TryResolveBackingAlias(address, size, out var alias));
+        var (done, halves) = (false, 0L);
+        var guest = new Thread(() =>
+        {
+            for (var line = (long*)alias + 64; !Volatile.Read(ref done);)
+                for (var index = 0; index < 8; index++)
+                    if (Volatile.Read(ref line[index]) is var value && value is not (old or stored)) halves = value;
+        });
+        new Span<long>((void*)alias, size / sizeof(long)).Fill(old);
+        guest.Start();
+        var read = new byte[size];
+        System.Runtime.InteropServices.MemoryMarshal.Cast<byte, long>(read.AsSpan()).Fill(stored);
+        try
+        {
+            for (var round = 0; round < 4000; round++)
+            {
+                for (var index = 0; index < size / sizeof(long); index++) Volatile.Write(ref ((long*)alias)[index], old);
+                var uploads = new StoreDiffUploads(harness.Memory);
+                uploads.Track(address, size);
+                var total = (ulong)size;
+                uploads.Apply(address, [new Silk.NET.Vulkan.BufferCopy(0, 0, size)], ref total);
+                var begin = uploads.BeginMerge(address, out var shadow)!;
+                Assert.True(uploads.TryMergeShaderBytes(address, shadow!, begin, read, harness.Memory));
+                Assert.Equal(stored, ((long*)alias)[64]);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref done, true);
+            guest.Join();
+            backing.ExitBackingAliasAccess(lease);
+        }
+
+        Assert.Equal(0, halves);
+        harness.Shutdown();
+    }
+
     // A file is read again over a structure that shaders changed in place: its bytes equal the ones uploaded first, and the buffer must hold
     // them all the same, whatever happens around the moment they land. What the read did not touch stays the shader's, byte by byte, also
     // between it and another small write.
