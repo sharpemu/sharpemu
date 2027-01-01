@@ -37,6 +37,9 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.True(_handle > 0);
     }
 
+    private static ulong LastFlipRequest(StreamRunner stream) =>
+        stream.Host.EndOfPipeWrites.Last(write => write.Kind == EndOfPipeWriteKind.Flip).FlipRequestId;
+
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
@@ -88,7 +91,9 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.Equal(SubmissionProgress.Complete, wait.Run(firstWait)); // A reservation without a release never holds it.
         Assert.Equal(0xc0064900u, flip[10]);
         Assert.Equal(SubmissionProgress.Complete, stream.Run(flip));
-        Assert.Equal(first, Assert.Single(stream.Host.EndOfPipeWrites).FlipRequestId);
+        Assert.Equal([EndOfPipeWriteKind.Flip, EndOfPipeWriteKind.InterruptOnly], stream.Host.EndOfPipeWrites.Select(write => write.Kind));
+        Assert.Equal(first, LastFlipRequest(stream));
+        Assert.Equal(flip[17] & 0xff, stream.Host.EndOfPipeWrites[1].ContextId);
         var label = flip[13] | ((ulong)flip[14] << 32);
         Assert.True(_context.TryReadUInt64(label, out var busy));
         Assert.Equal(1ul, busy);
@@ -102,7 +107,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.True(_context.TryReadUInt64(label, out busy));
         Assert.Equal(nextBuffer == 0 ? 1ul : 0ul, busy);
         Assert.Equal(SubmissionProgress.Blocked, wait.Run(Record(false, nextBuffer)));
-        var latest = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+        var latest = LastFlipRequest(stream);
         VideoOutExports.CompleteFlip(latest);
         Assert.Equal(SubmissionProgress.Blocked, wait.Run());
         VideoOutExports.MarkFlipPresented(latest);
@@ -113,7 +118,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         Assert.Equal(SubmissionProgress.Blocked, stream.Run(blankPacket));
         stream.Host.FlipSlot = true;
         Assert.Equal(SubmissionProgress.Complete, stream.Run());
-        var blank = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+        var blank = LastFlipRequest(stream);
         var accepted = stream.Host.EndOfPipeWrites.Count;
         stream.Host.FlipSlot = false;
         Assert.Equal(SubmissionProgress.Complete, stream.Run(blankPacket));
@@ -752,7 +757,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         for (var i = 0; i < 255; i++)
         {
             Assert.Equal(SubmissionProgress.Complete, stream.Run(RecordFlip(-1)));
-            var request = stream.Host.EndOfPipeWrites[^1].FlipRequestId;
+            var request = LastFlipRequest(stream);
             VideoOutExports.CompleteFlip(request);
             VideoOutExports.MarkFlipPresented(request);
         }
@@ -760,9 +765,9 @@ public sealed class VideoOutFlipRequestTests : IDisposable
         var newer = RecordFlip(-2); // Both special indices have label zero.
         var newerId = VideoOutExports.NextFlipRequestId - 1;
         Assert.Equal(SubmissionProgress.Complete, stream.Run(newer));
-        Assert.Equal(newerId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+        Assert.Equal(newerId, LastFlipRequest(stream));
         Assert.Equal(SubmissionProgress.Complete, stream.Run(older));
-        Assert.Equal(olderId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+        Assert.Equal(olderId, LastFlipRequest(stream));
     }
 
     [Fact]
@@ -783,7 +788,7 @@ public sealed class VideoOutFlipRequestTests : IDisposable
 
         var stream = new StreamRunner();
         Assert.Equal(SubmissionProgress.Complete, stream.Run(words));
-        Assert.Equal(requestId, stream.Host.EndOfPipeWrites[^1].FlipRequestId);
+        Assert.Equal(requestId, LastFlipRequest(stream));
     }
 
     [Fact]

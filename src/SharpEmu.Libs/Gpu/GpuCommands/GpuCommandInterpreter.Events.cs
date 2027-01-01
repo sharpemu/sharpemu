@@ -120,6 +120,7 @@ public sealed partial class GpuCommandInterpreter
                 var completion = new EndOfPipeWrite(EndOfPipeWriteKind.Flip, SubmitId, FlipHandle: flip.Handle,
                     FlipIndex: flip.Index, FlipMode: flip.Mode, FlipArgument: flip.Arg, FlipRequestId: id);
                 if (!_host.TryDeferEndOfPipe(QueueId, completion)) _host.RecordEndOfPipe(completion);
+                TriggerReleaseInterrupt((payload[1] >> 24) & 0x7u, payload[6] & 0x07FF_FFFFu);
                 _host.Flush();
             }
             catch
