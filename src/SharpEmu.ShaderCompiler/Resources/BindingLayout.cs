@@ -501,9 +501,13 @@ public sealed class BindingLayout : IEquatable<BindingLayout>
             var slot = buffers[i].FormatSlot;
             if (slot >= 0)
                 data[BufferFormatsDword + slot] = i < descriptors.Count && descriptors[i] is { Length: 4 } words && words[3] >> 30 == 0
-                    ? buffers[i].ReportsPages ? words[0] >> 2 | words[1] << 30 : words[3] : 0;
+                    ? buffers[i].ReportsPages ? ReportedBase(words) : words[3] : 0;
         }
     }
+
+    private static uint ReportedBase(uint[] words) =>
+        BufferResource.ReportsRange(words[0] | (ulong)(words[1] & 0xFFFF) << 32, (ulong)words[2] * Math.Max(1, words[1] >> 16 & 0x3FFF))
+            ? words[0] >> 2 | words[1] << 30 : 0;
 
     public bool UsesPushData => PushDataStartDword != PushData.NoStart;
 

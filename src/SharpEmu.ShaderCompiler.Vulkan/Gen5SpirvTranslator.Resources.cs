@@ -1398,10 +1398,14 @@ public static partial class Gen5SpirvTranslator
             var first = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)slot);
             void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2)),
                 _storedPage, _storedPages, () => UInt(0));
-            Mark(byteAddress);
-            // An element of up to 16 bytes can end in the next block.
-            if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
-                Mark(IAdd(byteAddress, UInt(15)));
+            // A range without a report has no base here (BufferResource.ReportsRange).
+            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, first, UInt(0)), () =>
+            {
+                Mark(byteAddress);
+                // An element of up to 16 bytes can end in the next block.
+                if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
+                    Mark(IAdd(byteAddress, UInt(15)));
+            });
         }
 
         private uint _storedPages;

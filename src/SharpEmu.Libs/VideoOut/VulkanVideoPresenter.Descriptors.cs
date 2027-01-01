@@ -2255,11 +2255,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 bufferIdentifier = default;
             }
 
+            var reportsPages = resource.ReportsPages && BufferResource.ReportsRange(address, size);
             var obtained = _worker
                 ? ObtainBufferRangeForSlice(address, size, resource.Written, resource.Formatted, invalidateImages: resource.Formatted && resource.Written,
-                    resource.ReportsPages)
+                    reportsPages)
                 : (_bufferCache.ObtainBuffer(address, size, resource.Written, isTexelBuffer: resource.Formatted, bufferIdentifier, programHash,
-                    reportsPages: resource.ReportsPages) is var found
+                    reportsPages: reportsPages) is var found
                     ? (found.Buffer, found.Offset, found.Buffer.RangeEndOffset - found.Offset) : default);
             // The images a raw write covers in part, and all images under a formatted write, were published
             // when the stage was prepared (FindBuffers).
@@ -2277,7 +2278,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (!_worker && resource.Written)
-                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size, resource.ReportsPages));
+                _preparation?.WritableBuffers.Add((obtained.Buffer!, address, size, reportsPages));
 
             if (_holdingStorage && obtained.Buffer is not null)
             {

@@ -2819,6 +2819,13 @@ public static partial class ResourceMaterializer
             if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
             canonical.Buffers[index] = RuntimeBufferFormat;
         }
+        // So does one of a long program from when its buffers' sizes chose the module.
+        for (var index = 0; IsLong(plan) && index < Math.Min(plan.Info.Buffers.Count, canonical.Buffers.Count); index++)
+        {
+            if (canonical.Buffers[index].ReportsPages || !StoresRaw(plan, index)) continue;
+            if (ReferenceEquals(canonical, specialization)) canonical = canonical.Clone();
+            canonical.Buffers[index] = canonical.Buffers[index] with { ReportsPages = true };
+        }
         if (CanUseIndependentBindings(plan, canonical))
         {
             canonical = canonical.Clone();
@@ -2894,9 +2901,17 @@ public static partial class ResourceMaterializer
     private static uint BufferMemoKey(ReadOnlySpan<uint> words) =>
         (words[1] >> 16) | (PredictsNullBuffer(words) ? 1u << 16 : 0u) | (IsLarge(words) ? 1u << 17 : 0u);
 
-    // A compute program can bind a whole heap and store to a few pages of it: these it reports.
+    // A compute program can bind a whole heap and store to a few pages of it: these it reports. A driver can take a minute for
+    // one module of a long program, so that one has a single module, which sees at run time whether a buffer is large.
     private static bool ReportsPages(ShaderResourcePlan plan, int index, ReadOnlySpan<uint> words) =>
-        plan.Stage == ShaderStage.Compute && plan.Info.Buffers[index] is { Written: true, Formatted: false } && IsLarge(words);
+        StoresRaw(plan, index) && (IsLong(plan) || IsLarge(words));
+
+    private static bool StoresRaw(ShaderResourcePlan plan, int index) =>
+        plan.Stage == ShaderStage.Compute && plan.Info.Buffers[index] is { Written: true, Formatted: false };
+
+    internal const int LongProgramInstructions = 1024;
+
+    private static bool IsLong(ShaderResourcePlan plan) => plan.Graph.Program.Instructions.Count >= LongProgramInstructions;
 
     private static bool IsLarge(ReadOnlySpan<uint> words) =>
         (words[0] & 3) == 0 && (ulong)words[2] * Math.Max(1, words[1] >> 16 & 0x3FFF) >= 1 << 20;

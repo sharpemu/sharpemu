@@ -60,6 +60,10 @@ public sealed class BufferResource
     // The shader data dword with the V#'s word 3, or with bits 2 to 33 of its base when the module reports its pages.
     public int FormatSlot { get; set; } = -1;
     public bool ReportsPages => Written && !Formatted && FormatSlot >= 0;
+
+    // Whether a module that can report the pages of this range does: the stores to a small one are taken to reach all of it.
+    // The module sees it by the dword in its FormatSlot, which is zero for a range without a report.
+    public static bool ReportsRange(ulong address, ulong size) => (address & 3) == 0 && (uint)(address >> 2) != 0 && size >= 1 << 20;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
