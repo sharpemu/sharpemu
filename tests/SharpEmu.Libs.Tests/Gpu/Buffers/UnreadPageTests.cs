@@ -64,4 +64,44 @@ public sealed class UnreadPageTests(HeadlessVulkanFixture fixture) : IClassFixtu
         Assert.Equal(mapped, Entry());
         harness.Shutdown();
     }
+
+    // The guest writes to the page in every frame or in every second one. Or it pauses for most of the watch and writes again at the end of it, as a load does
+    // that fills memory in bursts: a shader can read those bytes next, so the page stays in the sweeps.
+    [Theory]
+    [InlineData(1, 0, true)]
+    [InlineData(2, 0, true)]
+    [InlineData(1, UnreadPageRule.WatchFrames - 5, false)]
+    [InlineData(1, UnreadPageRule.WatchFrames - 1, false)]
+    public void OnlyAPageThatTheGuestKeepsRewritingLeavesTheSweeps(int every, int pause, bool leaves)
+    {
+        if (fixture.Vulkan is not { } vulkan) return;
+        using var harness = new CacheHarness(vulkan);
+        const ulong size = 0x10000;
+        var address = harness.MapBacked(size, GuestPageProtection.Read | GuestPageProtection.Write);
+        _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, isWritten: false, allowStream: false));
+        ulong Entry() => BinaryPrimitives.ReadUInt64LittleEndian(
+            harness.ReadBack(harness.Cache.BdaPageTableBuffer, address / UnreadPageRule.GroupBytes * sizeof(ulong), sizeof(ulong)));
+        void Frame(bool written)
+        {
+            if (written)
+            {
+                Assert.True(harness.Store.MarkCpuWrite(address, 4));
+                harness.Write(address, [1, 1, 1, 1]);
+            }
+
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.PrepareBda([new GuestSpan(address, size)]);
+                harness.Cache.RunGarbageCollector();
+            });
+        }
+
+        var mapped = Entry();
+        var frame = 0;
+        for (; Entry() == mapped && frame < UnreadPageRule.WatchFrames; frame++) Frame(frame % every == 0);
+        Assert.Equal(mapped | Gen5SpirvTranslator.WatchedPageBit, Entry());
+        for (var watched = 0; watched < UnreadPageRule.WatchFrames; watched++, frame++) Frame(watched >= pause && frame % every == 0);
+        Assert.Equal(leaves ? 0UL : mapped, Entry());
+        harness.Shutdown();
+    }
 }

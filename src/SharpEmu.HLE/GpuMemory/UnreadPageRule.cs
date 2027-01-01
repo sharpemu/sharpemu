@@ -137,7 +137,10 @@ public sealed class UnreadPageRule(GuestPageTracker tracker)
             watched.Dequeue();
             var block = _blocks[entry.Group / BlockGroups]!;
             if (!Holds(block, entry, State.Watched)) continue;
-            if (_frame - block.LastFrame[entry.Group % BlockGroups] > StreakGap || !tracker.LeavePages(entry.Group * GroupBytes, GroupBytes))
+            // A group that is rewritten in every second frame at least has had this many sweeps in a row. A load that fills memory in bursts may have stored
+            // there just now, too, but a shader can read that next.
+            var index = entry.Group % BlockGroups;
+            if (_frame - block.LastFrame[index] > StreakGap || block.Streak[index] < frames / StreakGap || !tracker.LeavePages(entry.Group * GroupBytes, GroupBytes))
             {
                 Ended.Increment();
                 Restore(block, entry.Group, State.Watched, entries);
