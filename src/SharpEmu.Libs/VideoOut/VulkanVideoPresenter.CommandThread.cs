@@ -730,6 +730,18 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        // What a copy of the stream brought there (GuestBufferCache.TryReadCopiedBytes), with the stores applied that are queued in front of the reader. A store that lands
+        // meanwhile is still queued, or has taken its bytes out.
+        public bool TryReadCopied(ulong address, Span<byte> destination, long beforeSequence = long.MaxValue)
+        {
+            lock (_writeLock)
+            {
+                if (!_presenter._bufferCache.TryReadCopiedBytes(address, destination, _presenter._translation.PendingWrites is { HasUnplaced: true })) return false;
+                ApplyPendingStoresLocked(address, destination, 0, beforeSequence);
+                return true;
+            }
+        }
+
         private void SweepShadows()
         {
             var executed = Volatile.Read(ref _executed);

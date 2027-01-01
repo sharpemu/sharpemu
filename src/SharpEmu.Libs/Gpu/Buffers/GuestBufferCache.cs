@@ -114,7 +114,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _relay = relay;
         _backing = backing;
         _guest = guest;
-        _storeDiff = new StoreDiffUploads(guest);
+        _storeDiff = new StoreDiffUploads(guest) { BlockNamed = () => _copiedBytes?.Remove(0, ulong.MaxValue) };
         _faults = new BdaFaultProcessor(device, scheduler, this, CachingPageBits, CachingPageCount);
         scheduler.BeforeMemoryPublication = _faults.LandStores;
         _gds = new GpuBuffer(device, scheduler, GpuBufferUsage.Stream, 0, GpuBuffer.AllFlags, GdsBufferSize);
@@ -1235,6 +1235,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     private void TrackWrittenRange(GpuBuffer buffer, ulong address, ulong size, bool reported, bool alsoInGuestMemory = false)
     {
         WrittenRangeMarks++;
+        _copiedBytes?.Remove(address, size);
         if (!_gpuModifiedRanges.PublishedContains(address, size))
         {
             using (WriteGpuModified())
@@ -2145,6 +2146,16 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
     }
 
+    // What the GPU's copies for the command stream brought to their targets: the bytes that guest memory had at the source. The threads that read the stream and resolve
+    // its draws need them before the GPU has made the copy, and take them here until something else writes there. Everybody else gets the target from the GPU. A scan
+    // that names the first store of a block drops them all, since a source may lie in it.
+    private CopiedBytes? _copiedBytes;
+
+    // storesOnTheWay as for PrefersStreamCopy.
+    internal bool TryReadCopiedBytes(ulong address, Span<byte> destination, bool storesOnTheWay) =>
+        _copiedBytes?.TryRead(address, destination) == true && _gpuModifiedRanges.PublishedContains(address, (ulong)destination.Length) &&
+        !MayHoldUnseenStores(address, (ulong)destination.Length, storesOnTheWay);
+
     public void CopyBuffer(ulong dstVaddr, ulong srcVaddr, ulong size, bool dstGds, bool srcGds, bool onGpu = false)
     {
         if (!dstGds) CompleteGuestPublications?.Invoke(dstVaddr, size, PublicationAccess.Overwrite);
@@ -2254,6 +2265,13 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         }
 
         dst.CopyFrom(command, src, srcOffset, dstOffset, size);
+        // Guest memory has the same bytes at the source.
+        if (!onGpu && srcMemory && dstMemory && size <= CopiedBytes.MaxSize && !srcRegion.GpuImageBytes && !dstRegion.ImageBytes &&
+            !HasGpuDirtyBytes(srcVaddr, size) && !MayHoldUnseenStores(srcVaddr, size))
+        {
+            var copies = _copiedBytes ??= new CopiedBytes();
+            if (_backing.TryReadBacking(srcVaddr, copies.Reserve((int)size))) copies.Add(dstVaddr, (int)size);
+        }
     }
 
     internal bool TryReadBehindGpuWork(ulong address, Span<byte> destination)
@@ -2306,8 +2324,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Whether only the buffer may have what a program stored there through an address: where programs store, until a scan has told of all their stores, and on the
     // pages that one named, until they are merged.
-    internal bool MayHoldUnseenStores(ulong guestAddress, ulong size) =>
-        (HasUnreportedStores && _storeDiff.ExpectsStores(guestAddress, size)) || _storeDiff.AnyUnmerged(guestAddress, size);
+    internal bool MayHoldUnseenStores(ulong guestAddress, ulong size, bool storesOnTheWay = false) =>
+        ((storesOnTheWay || HasUnreportedStores) && _storeDiff.ExpectsStores(guestAddress, size)) || _storeDiff.AnyUnmerged(guestAddress, size);
 
     public bool EverGpuWritten(ulong guestAddress, ulong size) => _tracker.MayHaveGpuWrittenPages(guestAddress, size);
     internal GuestPageTracker HistoryTracker => _tracker;

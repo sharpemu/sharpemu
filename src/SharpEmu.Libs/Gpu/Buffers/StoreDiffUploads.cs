@@ -58,6 +58,9 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         return false;
     }
 
+    // Runs at the first store of a block. Whoever took the bytes of guest memory there for complete may lack it.
+    internal Action? BlockNamed { get; init; }
+
     private void ExpectStores(ulong page)
     {
         if (page >= TrackerLayout.SpaceBytes || ExpectsStores(page)) return;
@@ -69,6 +72,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         for (var other = block; other < block + ExpectedBlockBytes; other += PageBytes)
             if (!_shadows.ContainsKey(other)) _takenBare.Add(other);
         Interlocked.Or(ref _expected[block / ExpectedBlockBytes / 64], 1L << (int)(block / ExpectedBlockBytes % 64));
+        BlockNamed?.Invoke();
     }
 
     // The CPU is about to store to a page that has been clean since its upload or download: the bytes are those the buffer got from the CPU.

@@ -616,6 +616,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (IsGpuOwnedForWorkerRead(address, size))
             {
+                if (TryReadCopiedForWorker(address, destination)) return true;
                 worker.Reads.Blocked = new(address, size);
                 throw new SerialResolveRequiredException("gpu owned read");
             }
@@ -657,6 +658,17 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             AgcExports.NoteWorkerShadowRead((int)shadowSource);
+            return true;
+        }
+
+        // What a copy of the stream brought there, unless something queued in front of the draw writes there. The stream's thread no longer asks the GPU for such bytes,
+        // so without them the draw would be resolved in order. As with a known write, they are not in the log of the reads, and a ticket is refused.
+        private bool TryReadCopiedForWorker(ulong address, Span<byte> destination)
+        {
+            var (size, sequence) = ((ulong)destination.Length, _resolveWorker!.Sequence);
+            if (IsPendingForWorker(address, size) || _commandThread!.HasPendingRangeBetween(address, size, 0, sequence) ||
+                !_commandThread.TryReadCopied(address, destination, sequence) || TryRefuseStrictRead()) return false;
+            RefuseOnTicketWorker("copied");
             return true;
         }
 
@@ -1035,10 +1047,10 @@ internal static unsafe partial class VulkanVideoPresenter
             thread.WaitForPendingRange(address, size);
             AwaitPendingGpuWrite(address, size);
             // The words of a resource are read as in IsGpuOwnedForResidentRead.
-            if ((source == RenderReadSource.Word ? _bufferCache.HasGpuDirtyBytes(address, size) : HasDirtyCommandBytes(address, size)) &&
-                !TryDownloadOnCommandThread(address, size, source))
+            if (source == RenderReadSource.Word ? _bufferCache.HasGpuDirtyBytes(address, size) : HasDirtyCommandBytes(address, size))
             {
-                return ReadOnRenderThread(address, destination, source, publication: false);
+                if (thread.TryReadCopied(address, destination)) return true;
+                if (!TryDownloadOnCommandThread(address, size, source)) return ReadOnRenderThread(address, destination, source, publication: false);
             }
 
             if (!thread.ReadOverlay(address, destination))

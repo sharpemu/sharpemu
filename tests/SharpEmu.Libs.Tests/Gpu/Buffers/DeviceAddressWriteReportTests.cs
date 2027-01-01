@@ -204,6 +204,105 @@ public sealed class DeviceAddressWriteReportTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    // A program has stored through an address and no scan has told where yet, so the GPU makes the copy. Its bytes can be read until something else writes there, or until
+    // a scan names the first store of a block, in which the source may lie. part: the writer takes out its own word only, and the copy's other words stay.
+    [Theory]
+    [InlineData("a program", true)]
+    [InlineData("a fill", true)]
+    [InlineData("a store of the stream", true)]
+    [InlineData("a store that the GPU has already", true)]
+    [InlineData("another copy", true)]
+    [InlineData("the CPU", false)]
+    [InlineData("a program through an address", false)]
+    [InlineData("a first store at the source", false)]
+    public void WhatIsWrittenBehindACopyEndsItsBytes(string writer, bool part)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var (source, target) = MapBesideAStore(harness);
+        harness.Write(source, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        harness.Worker.Run(() => harness.Cache.CopyBuffer(target, source, 12, false, false));
+        Assert.True(harness.Cache.HasGpuDirtyBytes(target, 12));
+        // What the CPU stores at the source now comes too late for the copy.
+        harness.Write(source, new byte[12]);
+        Assert.Equal([5, 6, 7, 8], Kept(4));
+
+        var word = target + 4;
+        if (writer == "the CPU") Assert.True(harness.Store.MarkCpuStore(word, 4));
+        else
+            harness.Worker.Run(() =>
+            {
+                if (writer == "a program") _ = harness.Cache.ObtainBuffer(word, 4, isWritten: true);
+                else if (writer == "a fill") harness.Cache.FillBuffer(word, 4, 7, false);
+                else if (writer == "a store of the stream") Assert.True(harness.Cache.TryWriteOverGpuBytes(word, [7, 0, 0, 0]));
+                else if (writer == "a store that the GPU has already") Assert.True(harness.Cache.TryLandRecordedStore(word, [7, 0, 0, 0]));
+                else if (writer == "another copy") harness.Cache.CopyBuffer(word, source + 0x100, 4, false, false);
+                else harness.Cache.NoteDeviceAddressWrites(writer == "a first store at the source" ? source : target, TrackerLayout.PageBytes);
+            });
+
+        Assert.Equal(writer == "another copy" ? [0, 0, 0, 0] : null, Kept(4));
+        Assert.Equal(part ? [1, 2, 3, 4] : null, Kept(0));
+        Assert.Equal(part ? [9, 10, 11, 12] : null, Kept(8));
+        Assert.False(harness.Cache.TryReadCopiedBytes(target, new byte[12], false));
+        harness.Shutdown();
+
+        byte[]? Kept(ulong offset)
+        {
+            var bytes = new byte[4];
+            return harness.Cache.TryReadCopiedBytes(target + offset, bytes, false) ? bytes : null;
+        }
+    }
+
+    // Where programs store through addresses, guest memory may lack what the copy takes along, and the kept bytes may be out of date as soon as such a program is queued.
+    [Theory]
+    [InlineData("nowhere", true)]
+    [InlineData("at the source", false)]
+    [InlineData("at the target", false)]
+    public void NoBytesOfACopyAreTakenWhereProgramsStore(string place, bool taken)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan!);
+        var (source, target) = MapBesideAStore(harness);
+        harness.Worker.Run(() =>
+        {
+            if (place != "nowhere")
+            {
+                _ = harness.Cache.ObtainBuffer(target, 2 * Page, isWritten: false, allowStream: false);
+                harness.Cache.NoteDeviceAddressWrites((place == "at the source" ? source : target) + Page, TrackerLayout.PageBytes);
+            }
+
+            harness.Cache.CopyBuffer(target, source, 4, false, false);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(target, 4));
+        });
+        Assert.Equal(taken, harness.Cache.TryReadCopiedBytes(target, new byte[4], false));
+        harness.Worker.Run(() =>
+        {
+            harness.Cache.ProcessPendingFaultBuffer();
+            harness.Scheduler.Finish();
+            harness.Scheduler.RunCompletedOperations();
+        });
+        Assert.False(harness.Cache.HasUnreportedStores);
+        Assert.Equal(place != "at the source", harness.Cache.TryReadCopiedBytes(target, new byte[4], false));
+        Assert.Equal(taken, harness.Cache.TryReadCopiedBytes(target, new byte[4], storesOnTheWay: true));
+        harness.Shutdown();
+    }
+
+    // A program has stored to memory where programs are known to store, and no scan has told of it yet. Source and target lie elsewhere, and the source has a buffer.
+    private static (ulong Source, ulong Target) MapBesideAStore(CacheHarness harness)
+    {
+        var stored = harness.MapBacked(0x10000, ReadWrite);
+        var source = harness.MapBacked(0x10000, ReadWrite, stored + 0x400000);
+        var target = harness.MapBacked(0x10000, ReadWrite, source + 0x400000);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(stored, 2 * Page, isWritten: false, allowStream: false);
+            _ = harness.Cache.ObtainBuffer(source, 2 * Page, isWritten: false, allowStream: false);
+            harness.Cache.NoteDeviceAddressWrites(stored + Page, TrackerLayout.PageBytes);
+            harness.StoreUnnoticed(buffer, offset, 7);
+        });
+        return (source, target);
+    }
+
     // A copy of the command stream, or one that a program asks for (asked), reads what a program has stored through an address. told: a scan has told of the
     // store, and the page is the CPU's all the same, because that has written the word beside.
     [Theory]
