@@ -384,6 +384,14 @@ internal sealed class ImeKeyboardSession
         return inserted;
     }
 
+    internal void SetText(string text)
+    {
+        _text.Clear().Append(text);
+        Caret = _text.Length;
+    }
+
+    internal void SetCaret(uint index) => Caret = (int)Math.Min(index, (uint)_text.Length);
+
     internal bool DeleteBackward()
     {
         if (Caret == 0)
