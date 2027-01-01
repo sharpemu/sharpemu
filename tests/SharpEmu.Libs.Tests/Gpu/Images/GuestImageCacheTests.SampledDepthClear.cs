@@ -263,6 +263,34 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A title can clear the memory of another surface that lies where the HTile of an older depth surface did (Ghost of Yotei's
+    // second stencil plane). The clear of the HTile is noted, but the fill has to run: it is more than that clear.
+    [Theory]
+    [InlineData(0x8000u, false, true)]
+    [InlineData(0x10000u, false, false)]
+    [InlineData(0x8000u, true, false)]
+    public void AFillStandsForAnHtileClearOnlyOverTheHtileAlone(uint size, bool image, bool replaced)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var metadataAddress = address + 0x10000;
+        var depth = HtileDepth(address, metadataAddress, 1);
+        depth.Description.Metadata.Range = new GuestSpan(metadataAddress, 0x8000);
+        harness.Acquire(ref depth);
+        Assert.True(harness.Images.SetMetadataSlice(metadataAddress, 0, false));
+        if (image)
+        {
+            var storage = AsStorage(LinearRequest(metadataAddress, 256, Format.R8Unorm, GuestPixelFormat.Bits8UNorm,
+                GuestImageType.Color2D, new Extent3D(16, 16, 1), 1, 1, 1));
+            harness.Acquire(ref storage);
+        }
+
+        Assert.Equal(replaced, harness.Images.ClearMetadata(metadataAddress, 0, size));
+        Assert.True(harness.Images.IsMetadataCleared(metadataAddress, 0));
+        harness.Shutdown();
+    }
+
     // A rewrite clear replaces a masked clear pending before it: a sample before the next bind reads the value of the last
     // bind (DB_DEPTH_CLEAR 0.25), as after the rewrite alone, not the masked clear's 1.0. A masked clear alone reads 1.0.
     [Theory]

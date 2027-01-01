@@ -1050,6 +1050,7 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Hold();
+        var fillStart = address;
         var firstSlice = 0u;
         // A compute fill may have recorded a speculative DCC key at the slice address.
         // Only a live surface at that address takes precedence over the containing HTile.
@@ -1107,7 +1108,10 @@ public sealed partial class GuestImageCache
         _maskedHtileDepthClears.Remove(address);
         found.MaskedDepthClear = false;
         NoteMetadataChange(address, clearOnly: true);
-        return clear;
+        // True lets the caller leave the fill out. One that reaches past the HTile or over an image clears that memory too: a title
+        // can place another surface in its heap where the HTile of an older one lay (Ghost of Yotei's second stencil plane).
+        return clear && (found.Kind != SurfaceMetadataKind.HTile || size == 0 ||
+            (size <= found.RangeSize && FindImagesInRange(fillStart, size, pageOverlap: false).Count == 0));
     }
 
     // The guest can fill a complete layer through its own address while the depth target binds the array's HTile base.
