@@ -9,7 +9,7 @@ using System.Text;
 
 namespace SharpEmu.Libs.SaveData;
 
-public static class SaveDataExports
+public static partial class SaveDataExports
 {
     private const int OrbisSaveDataErrorParameter = unchecked((int)0x809F0000);
     private const int OrbisSaveDataErrorExists = unchecked((int)0x809F0007);
@@ -63,16 +63,16 @@ public static class SaveDataExports
             _nextTransactionResource = 1;
         }
 
-        lock (_eventGate)
-        {
-            _events.Clear();
-        }
-
         lock (_mountGate)
         {
             WaitForSlotOperationsLocked();
             _mounts.Clear();
             _memorySlots.Clear();
+        }
+
+        lock (_eventGate)
+        {
+            _events.Clear();
         }
     }
 
@@ -80,6 +80,7 @@ public static class SaveDataExports
     private const int OrbisSaveDataErrorNoEvent = unchecked((int)0x809F0008); // NOT_FOUND: no pending event
     private const int OrbisSaveDataErrorBadMounted = unchecked((int)0x809F0013);
     // SceSaveDataEventType
+    private const uint EventTypeUmountBackupEnd = 1;
     private const uint EventTypeBackupEnd = 2;
     private const uint EventTypeSaveDataMemorySyncEnd = 3;
     private const int SaveDataTitleIdStructSize = 0x10;
@@ -159,7 +160,7 @@ public static class SaveDataExports
             return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
 
-        if (string.IsNullOrWhiteSpace(dirName))
+        if (!IsPathComponent(dirName))
         {
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
         }
@@ -173,13 +174,12 @@ public static class SaveDataExports
         {
             return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
         }
-        else if (string.IsNullOrWhiteSpace(titleId))
+        else if (!IsPathComponent(titleId))
         {
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
         }
 
-        EnqueueEvent(EventTypeBackupEnd, userId, titleId, dirName);
-        return SetReturn(ctx, 0);
+        return SetReturn(ctx, BackUpSlot(userId, titleId, dirName));
     }
 
     [SysAbiExport(
@@ -356,26 +356,28 @@ public static class SaveDataExports
     [SysAbiExport(Nid = "SQWusLoK8Pw", ExportName = "sceSaveDataDelete5", Target = Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataDelete5(CpuContext ctx) => SaveDataDeleteCommon(ctx);
 
+    // The delete and backup requests share the same layout. The user ID is at +0x00, the title ID pointer at +0x08
+    // (null selects the current title), and the directory name pointer at +0x10. Each name must be a single path
+    // segment so deletion stays inside the title's save root.
+    private static bool TryReadSlotRequest(CpuContext ctx, ulong address, out int userId, out string titleId, out string dirName)
+    {
+        userId = 0;
+        dirName = string.Empty;
+        titleId = ResolveConfiguredTitleId();
+        return address != 0 &&
+            TryReadInt32(ctx, address, out userId) &&
+            ctx.TryReadUInt64(address + 0x08, out var titleIdAddress) &&
+            ctx.TryReadUInt64(address + 0x10, out var dirNameAddress) &&
+            dirNameAddress != 0 &&
+            TryReadFixedAscii(ctx, dirNameAddress, SaveDataDirNameSize, out dirName) &&
+            IsPathComponent(dirName) &&
+            (titleIdAddress == 0 ||
+             TryReadFixedAscii(ctx, titleIdAddress, SaveDataTitleIdSize, out titleId) && IsPathComponent(titleId));
+    }
+
     private static int SaveDataDeleteCommon(CpuContext ctx)
     {
-        // The delete and backup requests share the same layout. The user ID is at +0x00, the title ID pointer at +0x08
-        // (null selects the current title), and the directory name pointer at +0x10. Each name must be a single path
-        // segment so deletion stays inside the title's save root.
-        var deleteAddress = ctx[CpuRegister.Rdi];
-        if (deleteAddress == 0 ||
-            !TryReadInt32(ctx, deleteAddress, out var userId) ||
-            !ctx.TryReadUInt64(deleteAddress + 0x08, out var titleIdAddress) ||
-            !ctx.TryReadUInt64(deleteAddress + 0x10, out var dirNameAddress) ||
-            dirNameAddress == 0 ||
-            !TryReadFixedAscii(ctx, dirNameAddress, SaveDataDirNameSize, out var dirName) ||
-            !IsPathComponent(dirName))
-        {
-            return SetReturn(ctx, OrbisSaveDataErrorParameter);
-        }
-
-        var titleId = ResolveConfiguredTitleId();
-        if (titleIdAddress != 0 &&
-            (!TryReadFixedAscii(ctx, titleIdAddress, SaveDataTitleIdSize, out titleId) || !IsPathComponent(titleId)))
+        if (!TryReadSlotRequest(ctx, ctx[CpuRegister.Rdi], out var userId, out var titleId, out var dirName))
         {
             return SetReturn(ctx, OrbisSaveDataErrorParameter);
         }
@@ -473,6 +475,24 @@ public static class SaveDataExports
     [SysAbiExport(Nid = "cGjO3wM3V28", ExportName = "sceSaveDataLoadIcon", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSaveData")]
     public static int SaveDataLoadIcon(CpuContext ctx) => TransferIconForMount(ctx, write: false);
 
+    private static int LoadIcon(CpuContext ctx, string iconPath, ulong iconAddress, ulong bufferAddress, ulong bufferSize)
+    {
+        if (!File.Exists(iconPath))
+        {
+            return OrbisSaveDataErrorNotFound;
+        }
+
+        var data = File.ReadAllBytes(iconPath);
+        var copy = (int)Math.Min((ulong)data.Length, bufferSize);
+        if (bufferAddress != 0 && copy > 0 && !ctx.Memory.TryWrite(bufferAddress, data.AsSpan(0, copy)))
+        {
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+        }
+
+        TryWriteUInt32(ctx, iconAddress + 0x10, (uint)data.Length); // dataSize
+        return 0;
+    }
+
     private static int TransferIconForMount(CpuContext ctx, bool write)
     {
         // rdi: mount-point string. rsi: SceSaveDataIcon* {buf@+0x00, bufSize@+0x08, dataSize@+0x10}.
@@ -522,20 +542,7 @@ public static class SaveDataExports
                 return SetReturn(ctx, 0);
             }
 
-            if (!File.Exists(iconPath))
-            {
-                return SetReturn(ctx, OrbisSaveDataErrorNotFound);
-            }
-
-            var data = File.ReadAllBytes(iconPath);
-            var copy = (int)Math.Min((ulong)data.Length, bufferSize);
-            if (bufferAddress != 0 && copy > 0 && !ctx.Memory.TryWrite(bufferAddress, data.AsSpan(0, copy)))
-            {
-                return SetReturn(ctx, (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
-            }
-
-            TryWriteUInt32(ctx, iconAddress + 0x10, (uint)data.Length); // dataSize
-            return SetReturn(ctx, 0);
+            return SetReturn(ctx, LoadIcon(ctx, iconPath, iconAddress, bufferAddress, bufferSize));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -1247,7 +1254,8 @@ public static class SaveDataExports
     private const string CopyPrefix = "sce_update_";
 
     // The title knows nothing of the copy, nor of the space it takes.
-    private static bool IsCopy(string path) => Path.GetFileName(path).StartsWith(CopyPrefix, StringComparison.Ordinal);
+    private static bool IsCopy(string path) => Path.GetFileName(path) is var name &&
+        (name.StartsWith(CopyPrefix, StringComparison.Ordinal) || string.Equals(name, BackupFolder, StringComparison.Ordinal));
 
     // What cannot be deleted stays behind: it costs space, and must not hold up the update.
     private static void DropCopy(string? copy)
@@ -1854,6 +1862,7 @@ public static class SaveDataExports
 
             Directory.Delete(slotDir, recursive: true);
             ForgetCopies(operation.SlotDir);
+            DropCopy(BackupDir(operation.SlotDir));
             return 0;
         }
         catch (IOException exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
@@ -1982,7 +1991,7 @@ public static class SaveDataExports
     [SysAbiExport(
         Nid = "oQySEUfgXRA",
         ExportName = "sceSaveDataSetupSaveDataMemory2",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSaveData")]
     public static int SaveDataSetupSaveDataMemory2(CpuContext ctx)
     {
@@ -2070,7 +2079,7 @@ public static class SaveDataExports
     [SysAbiExport(
         Nid = "QwOO7vegnV8",
         ExportName = "sceSaveDataGetSaveDataMemory2",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSaveData")]
     public static int SaveDataGetSaveDataMemory2(CpuContext ctx) =>
         TransferSaveDataMemory(ctx, write: false);
@@ -2078,7 +2087,7 @@ public static class SaveDataExports
     [SysAbiExport(
         Nid = "cduy9v4YmT4",
         ExportName = "sceSaveDataSetSaveDataMemory2",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSaveData")]
     public static int SaveDataSetSaveDataMemory2(CpuContext ctx) =>
         TransferSaveDataMemory(ctx, write: true);
@@ -2088,7 +2097,7 @@ public static class SaveDataExports
     [SysAbiExport(
         Nid = "wiT9jeC7xPw",
         ExportName = "sceSaveDataSyncSaveDataMemory",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSaveData")]
     public static int SaveDataSyncSaveDataMemory(CpuContext ctx)
     {
