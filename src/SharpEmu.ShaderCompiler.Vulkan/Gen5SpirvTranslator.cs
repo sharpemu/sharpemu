@@ -405,6 +405,7 @@ public static partial class Gen5SpirvTranslator
                 FindLocalComparisonPredicates(blocks);
                 profile.Switch(ShaderTranslationProfile.Part.Declarations);
                 DeclareModule();
+                PlanStoredPageMarks(blocks);
                 var functionType = _module.TypeFunction(_voidType);
                 var main = _module.BeginFunction(_voidType, functionType);
                 _module.AddName(main, "main");
@@ -513,6 +514,7 @@ public static partial class Gen5SpirvTranslator
                     EmitInterlock(SpirvOp.EndInvocationInterlockExt);
                 profile.Switch(ShaderTranslationProfile.Part.Finalization);
                 FlushDeviceAddressFault();
+                FlushStoredPageMarks();
                 if (_stage == Gen5SpirvStage.Pixel &&
                     Environment.GetEnvironmentVariable(
                         "SHARPEMU_TRACE_TITLE_SHADER_STATE") == "1" &&
@@ -4666,7 +4668,7 @@ public static partial class Gen5SpirvTranslator
 
             if (specialized.ReportsPages && !instruction.Opcode.Contains("Load", StringComparison.Ordinal))
             {
-                EmitExecConditional(() => EmitStoredPageMarks(instruction.Opcode, specialized.FormatSlot, byteAddress));
+                EmitStoredPageMarks(instruction, specialized.FormatSlot, byteAddress);
             }
 
             byteAddress = ApplyGuestBufferByteBias(bindingIndex, byteAddress);

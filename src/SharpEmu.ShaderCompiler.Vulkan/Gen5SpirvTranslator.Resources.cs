@@ -1393,23 +1393,140 @@ public static partial class Gen5SpirvTranslator
             : ShiftRightLogical(IAdd(_module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0), UInt(31)), UInt(5));
 
         // Sets the bits of the guest blocks a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
-        private void EmitStoredPageMarks(string opcode, int slot, uint byteAddress)
+        private void EmitStoredPageMarks(Gen5ShaderInstruction instruction, int slot, uint byteAddress)
         {
+            var opcode = instruction.Opcode;
             var first = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)slot);
-            void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2)),
-                _storedPage, _storedPages, () => UInt(0));
-            // A range without a report has no base here (BufferResource.ReportsRange).
-            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, first, UInt(0)), () =>
+            uint Block(uint address) => ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2));
+            var start = Block(byteAddress);
+            var mark = ShiftLeftLogical(start, UInt(1));
+            // An element of up to 16 bytes can end in the next block.
+            if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
             {
-                Mark(byteAddress);
-                // An element of up to 16 bytes can end in the next block.
-                if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
-                    Mark(IAdd(byteAddress, UInt(15)));
-            });
+                var end = Block(IAdd(byteAddress, UInt(15)));
+                mark = BitwiseOr(mark, BitwiseAnd(_module.AddInstruction(SpirvOp.BitwiseXor, _uintType, start, end), UInt(1)));
+            }
+
+            // A range without a report has no base here (BufferResource.ReportsRange).
+            var reports = _module.AddInstruction(SpirvOp.INotEqual, _boolType, first, UInt(0));
+            if (!_emittingOutlinedBody && _storedPageMarkCount < _storedPageMarkCapacity && _singleRunStores.Contains(instruction.Pc))
+            {
+                var element = StoredPageMark(UInt(_storedPageMarkCount++));
+                Store(element, _module.AddInstruction(SpirvOp.Select, _uintType, ExecCondition(reports), IAdd(mark, UInt(1)), Load(_uintType, element)));
+                _storedPageMarkBases.Add(first);
+                return;
+            }
+
+            EmitExecConditional(() =>
+            {
+                Store(_storedPage, mark);
+                SetStoredPageBits(mark);
+            }, LogicalAnd(reports, _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, Load(_uintType, _storedPage))));
         }
 
         private uint _storedPages;
         private uint _storedPage;
+        private uint _storedPageMarks;
+        private uint _storedPageMarkCount;
+        private uint _storedPageMarkCapacity;
+        private const uint MinimumMemoryArrayLength = 64;
+        private readonly HashSet<uint> _storedPageMarkBases = [];
+        private readonly HashSet<uint> _singleRunStores = [];
+
+        private uint StoredPageMark(uint index) => _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _storedPageMarks, index);
+
+        private void PlanStoredPageMarks(IReadOnlyList<ShaderBlock> blocks)
+        {
+            if (_storedPages == 0 || _hasIndirectControlFlow || _request.CooperativeWave64Workgroup) return;
+            var instructions = _request.Program.Instructions;
+            var repeats = new bool[blocks.Count];
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                var terminator = instructions[blocks[index].EndIndex - 1];
+                if (!IsBranch(terminator.Opcode)) continue;
+                if (!TryGetBranchTargetPc(terminator, out var targetPc)) return;
+                if (IsExitBranchTarget(instructions, targetPc)) continue;
+                if (!TryFindBlock(blocks, targetPc, out var target)) return;
+                for (var block = target; block <= index; block++) repeats[block] = true;
+            }
+
+            var buffers = _request.Resources.Info.Buffers;
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                for (var at = blocks[index].StartIndex; !repeats[index] && at < blocks[index].EndIndex; at++)
+                {
+                    var instruction = instructions[at];
+                    if (instruction.Control is Gen5BufferMemoryControl && !instruction.Opcode.Contains("Load", StringComparison.Ordinal) &&
+                        TryResolveLayoutBuffer(instruction.Pc, out var binding, out _) && binding >= 0 && binding < buffers.Count && buffers[binding].ReportsPages)
+                    {
+                        _singleRunStores.Add(instruction.Pc);
+                    }
+                }
+            }
+
+            if (_singleRunStores.Count == 0) return;
+            _storedPageMarkCapacity = (uint)_singleRunStores.Count * (_upperExec != 0 ? 2u : 1u);
+            _storedPageMarks = DeclarePrivateValue(_module.TypeArray(_uintType, Math.Max(_storedPageMarkCapacity, MinimumMemoryArrayLength)));
+            _module.AddName(_storedPageMarks, "storedPageMarks");
+        }
+
+        private void FlushStoredPageMarks()
+        {
+            if (_storedPageMarkCount == 0) return;
+            var bases = UInt(0);
+            foreach (var first in _storedPageMarkBases) bases = BitwiseOr(bases, first);
+            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, bases, UInt(0)), () =>
+            {
+                const uint dontUnroll = 2;
+                var counter = DeclarePrivateValue(_uintType);
+                var (header, body, next, merge) = (_module.AllocateId(), _module.AllocateId(), _module.AllocateId(), _module.AllocateId());
+                Store(counter, UInt(0));
+                _module.AddStatement(SpirvOp.Branch, header);
+                _module.DeclareLoopHeader(header);
+                _module.AddLabel(header);
+                _module.AddStatement(SpirvOp.LoopMerge, merge, next, dontUnroll);
+                _module.AddStatement(SpirvOp.Branch, body);
+                _module.AddLabel(body);
+                var index = Load(_uintType, counter);
+                var recorded = Load(_uintType, StoredPageMark(index));
+                EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, recorded, UInt(0)), () =>
+                {
+                    _module.AddCapability(SpirvCapability.GroupNonUniform);
+                    _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+                    var mark = _module.AddInstruction(SpirvOp.ISub, _uintType, recorded, UInt(1));
+                    var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, Load(_uintType, _storedPage));
+                    var firstMark = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), mark);
+                    var marks = LogicalOr(_module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
+                        _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, firstMark));
+                    Store(_storedPage, mark);
+                    EmitConditional(LogicalAnd(fresh, marks), () => SetStoredPageBits(mark));
+                });
+                _module.AddStatement(SpirvOp.Branch, next);
+                _module.AddLabel(next);
+                var following = IAdd(index, UInt(1));
+                Store(counter, following);
+                _module.AddStatement(SpirvOp.BranchConditional,
+                    _module.AddInstruction(SpirvOp.ULessThan, _boolType, following, UInt(_storedPageMarkCount)), header, merge);
+                _module.AddLabel(merge);
+            });
+        }
+
+        private void SetStoredPageBits(uint mark)
+        {
+            const uint lastBlock = uint.MaxValue >> (BindingLayout.StoredBlockBits - 2);
+            var start = ShiftRightLogical(mark, UInt(1));
+            var end = BitwiseAnd(IAdd(start, BitwiseAnd(mark, UInt(1))), UInt(lastBlock));
+            (uint Word, uint Bit) Target(uint block) =>
+                (BlockWordPointer(_storedPages, ShiftRightLogical(block, UInt(5))), ShiftLeftLogical(UInt(1), BitwiseAnd(block, UInt(31))));
+            uint Clear((uint Word, uint Bit) target) => BitwiseAnd(_module.AddInstruction(SpirvOp.Not, _uintType,
+                _module.AddInstruction(SpirvOp.AtomicLoad, _uintType, target.Word, UInt(1), UInt(0))), target.Bit);
+            var (first, last) = (Target(start), Target(end));
+            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, BitwiseOr(Clear(first), Clear(last)), UInt(0)), () =>
+            {
+                _module.AddInstruction(SpirvOp.AtomicOr, _uintType, first.Word, UInt(1), UInt(0), first.Bit);
+                _module.AddInstruction(SpirvOp.AtomicOr, _uintType, last.Word, UInt(1), UInt(0), last.Bit);
+            });
+        }
 
         // last: the page the invocation marked last.
         private void EmitPageMark(uint page, uint last, uint bitmap, Func<uint> firstWord)
