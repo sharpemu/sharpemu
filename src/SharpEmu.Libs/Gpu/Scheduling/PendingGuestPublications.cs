@@ -50,6 +50,10 @@ internal sealed class PendingGuestPublications
         internal bool Counted;
         // A dump with a GPU slot can be copied into a reading buffer instead of waited for.
         internal long GpuSlot = -1;
+        internal int Overlays;
+        internal bool InStream;
+        internal bool IsGpuTime => Clock && GpuSlot >= 0;
+        internal bool IsInBuffer => InStream || (GpuSlot >= 0 && !Clock);
         // Add order across all queues; the scheduler publishes entries in this order.
         internal long Ordinal;
         internal LinkedListNode<Entry>? Node;
@@ -92,12 +96,12 @@ internal sealed class PendingGuestPublications
     private long _nextOrdinal;
 
     internal long Ordinal => Interlocked.Read(ref _nextOrdinal);
+    private long _unplacedOrdinal;
+    internal long UnplacedOrdinal => Interlocked.Read(ref _unplacedOrdinal);
     internal bool NoPendingRanges => _failure is null && Volatile.Read(ref _rangedEntries) == 0;
 
     private void Track(Entry entry)
     {
-    private long _unplacedOrdinal;
-    internal long UnplacedOrdinal => Interlocked.Read(ref _unplacedOrdinal);
         entry.Node = _entries.AddLast(entry);
         entry.Ordinal = _nextOrdinal + 1;
         _queueEntries[entry.Queue] = _queueEntries.GetValueOrDefault(entry.Queue) + 1;
@@ -106,11 +110,11 @@ internal sealed class PendingGuestPublications
         Index(entry, 1);
         // A worker that sees this ordinal must also see the new range in the overlap filters.
         Volatile.Write(ref _nextOrdinal, entry.Ordinal);
+        if (!entry.HeldWrite || entry.Payload is null) Volatile.Write(ref _unplacedOrdinal, entry.Ordinal);
     }
 
     // True when the queue has a pending entry added after the given one, so it publishes later.
     internal bool QueueFollows(int queue, long ordinal)
-        if (!entry.HeldWrite || entry.Payload is null) Volatile.Write(ref _unplacedOrdinal, entry.Ordinal);
     {
         lock (_gate) return _queueNewest.TryGetValue(queue, out var newest) && newest > ordinal;
     }
@@ -223,7 +227,7 @@ internal sealed class PendingGuestPublications
         {
             foreach (var entry in entries)
                 if (address < entry.Address + entry.Size && entry.Address < address + size &&
-                    (includeLabels ? !entry.Time : entry.HeldFromGpu && !(skipGpuSlots && entry.GpuSlot >= 0))) return true;
+                    (includeLabels ? !entry.Time && !(skipGpuSlots && entry.InStream) : entry.HeldFromGpu && !(skipGpuSlots && entry.IsInBuffer))) return true;
             return false;
         }
     }
@@ -263,6 +267,47 @@ internal sealed class PendingGuestPublications
     {
         if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
         lock (_gate) return [.. FindOverlaps(address, size).Where(static entry => !entry.DeferredLabel)];
+    }
+
+    internal bool HasPendingClocks => Volatile.Read(ref _pendingClocks) != 0;
+
+    internal Entry[] StoresWithClock(ulong address, ulong size)
+    {
+        if (!HasPendingClocks || size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            var stores = FindOverlaps(address, size, times: true);
+            return stores.Exists(static entry => entry is { Clock: true, Registered: true, InStream: false })
+                ? [.. stores.Where(static entry => entry is { Registered: true, InStream: false, Publishing: false })] : [];
+        }
+    }
+
+    internal string? DescribeOverlaps(ulong address, ulong size, bool includeLabels, bool skipGpuSlots)
+    {
+        if (!(includeLabels && HasOverlap(address, size, includeLabels: true, skipGpuSlots)) && !HasOverlap(address, size, includeLabels: false, skipGpuSlots)) return null;
+        lock (_gate)
+        {
+            return string.Join(",", FindOverlaps(address, size, times: true).Select(static entry =>
+                    (entry.Time ? "time" : entry.Clock ? "clock" : entry.DeferredLabel ? "label" : entry.HeldWrite ? "held_write" : entry.DumpMask != 0 ? "dump" : "other") +
+                    (entry.InStream ? "_in_stream" : entry.GpuSlot >= 0 ? "_on_gpu" : ""))
+                .CountBy(static kind => kind).OrderBy(static kind => kind.Key, StringComparer.Ordinal).Select(static kind => $"{kind.Key}:{Math.Min(kind.Value, 4)}"));
+        }
+    }
+
+    internal void TakeIntoStream(Entry entry)
+    {
+        lock (_gate)
+        {
+            entry.InStream = true;
+            if (entry.Time) ForgetTime(entry);
+            else if (entry.HeldWrite) _held.Remove(entry);
+        }
+    }
+
+    internal void EndTime(Entry entry)
+    {
+        lock (_gate) ForgetTime(entry);
     }
 
     // For an ordinary buffer read both callbacks are no-ops if no dump overlaps, GPU slots included, which need an overlay.
@@ -314,8 +359,13 @@ internal sealed class PendingGuestPublications
         {
             ThrowIfFailed();
             if (size == 0 || address > ulong.MaxValue - size) return true;
+            var overwritten = 0;
             foreach (var entry in FindOverlaps(address, size))
             {
+                var place = 0;
+                for (var at = Math.Max(address, entry.Address); at < Math.Min(address + size, entry.End); at++) place |= 1 << (int)(at - address);
+                overwritten = entry.InStream ? overwritten | place : overwritten & ~place;
+                if (entry.InStream) continue;
                 if (!entry.DeferredLabel)
                 {
                     // A command-processor reader may take a held write's known bytes; the CPU never does.
@@ -350,7 +400,7 @@ internal sealed class PendingGuestPublications
                     coveredMask |= 1 << index;
                 }
             }
-            return true;
+            return overwritten == 0;
         }
     }
 
@@ -439,7 +489,7 @@ internal sealed class PendingGuestPublications
             ThrowIfFailed();
             foreach (var entry in FindOverlaps(address, size))
             {
-                if (entry.Payload is null) return false;
+                if (entry.Payload is null || entry.InStream) return false;
                 if (entry.Queue != readerQueue) newestForeign = LastToLand(newestForeign, entry);
                 if (entry.Address <= address && address + size <= entry.Address + entry.Size) since = entry.Sequence;
                 entry.CopyTo(address, bytes);
@@ -456,7 +506,7 @@ internal sealed class PendingGuestPublications
         lock (_gate)
         {
             foreach (var entry in FindOverlaps(address, (ulong)bytes.Length))
-                if (entry is { HeldWrite: true, Registered: true, Payload: not null }) entry.CopyTo(address, bytes);
+                if (entry is { HeldWrite: true, Registered: true, Payload: not null, InStream: false }) entry.CopyTo(address, bytes);
         }
     }
 
@@ -623,7 +673,7 @@ internal sealed class PendingGuestPublications
         if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
         lock (_gate)
         {
-            Entry[] times = [.. FindOverlaps(address, size, ordered: false, times: true).Where(static entry => entry is { Time: true, Registered: true })];
+            Entry[] times = [.. FindOverlaps(address, size, ordered: false, times: true).Where(static entry => entry is { Time: true, Registered: true, Reached: not 0 })];
             foreach (var entry in times) ForgetTime(entry);
             return times;
         }
@@ -647,7 +697,7 @@ internal sealed class PendingGuestPublications
             ulong tick = 0;
             foreach (var entry in FindOverlaps(address, size, ordered: false, times: !includeLabels))
             {
-                if (!entry.Publishing && (includeLabels || (entry.HeldFromGpu && !(skipGpuSlots && entry.GpuSlot >= 0))))
+                if (!entry.Publishing && (includeLabels ? !(skipGpuSlots && entry.InStream) : entry.HeldFromGpu && !(skipGpuSlots && entry.IsInBuffer)))
                     tick = Math.Max(tick, entry.Tick);
             }
             return tick;

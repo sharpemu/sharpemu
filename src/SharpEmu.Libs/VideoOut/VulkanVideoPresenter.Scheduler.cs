@@ -67,6 +67,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 _ => WakeRenderThread()) { CompletionOnlyWakesRenderer = true, SubmissionCallbackOnlyRetiresResources = true };
             if (_endOfPipeClockExtension is not null)
                 _endOfPipeClock = EndOfPipeClock.Create(_vk, _physicalDevice, _device, _queueFamilyIndex, _endOfPipeClockExtension, PendingPublicationLimit);
+            _endOfPipeClock?.EnableGpuTimes(_deviceInfo, _scheduler);
         }
 
         private void PrepareSubmission(SubmitBundle bundle)
@@ -107,6 +108,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _bufferCache.CompleteGuestPublications = CompletePublicationsFor;
             _bufferCache.HasGuestPublication = HasPendingMemoryPublication;
             _bufferCache.OverlayGuestPublications = OverlayPendingDumps;
+            _bufferCache.StoreGuestPublications = StoreInProgramBuffer;
             _bufferCache.OverlayHeldWrites = OverlayHeldWrites;
             _bufferCache.PublicationOrdinal = () => _guestPublications.Ordinal;
             _bufferCache.StreamOffsetAlignment = Math.Max(_bufferCache.StreamOffsetAlignment, GuestStorageBufferOffsetAlignment);

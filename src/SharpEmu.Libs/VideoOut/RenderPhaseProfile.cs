@@ -562,6 +562,7 @@ internal static class RenderPhaseProfile
             string.Join(" ", parts.Select(part => $"{part.Phase}={part.Milliseconds:F2}ms/n{part.Entries}")));
 
         GpuWaitSiteProfile.Report();
+        PublicationWaitProfile.Report();
         ComputeCompileProfile.Report();
         SharpEmu.ShaderCompiler.Vulkan.ShaderTranslationProfile.Report();
         SharpEmu.Libs.Diagnostics.SubmitSiteTally.Report();

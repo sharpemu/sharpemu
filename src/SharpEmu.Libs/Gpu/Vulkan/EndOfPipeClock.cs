@@ -8,7 +8,7 @@ namespace SharpEmu.Libs.Gpu.Vulkan;
 
 // The times at which the GPU is done with the work in front of the guest's end-of-pipe clock writes, on the guest's reference clock.
 // The command processor passes such a packet long before.
-internal sealed unsafe class EndOfPipeClock : IDisposable
+internal sealed unsafe partial class EndOfPipeClock : IDisposable
 {
     internal static readonly string[] Extensions = ["VK_KHR_calibrated_timestamps", "VK_EXT_calibrated_timestamps"];
 
@@ -20,10 +20,8 @@ internal sealed unsafe class EndOfPipeClock : IDisposable
     private readonly delegate* unmanaged<Device, uint, CalibratedTimestampInfoKHR*, ulong*, ulong*, Result> _calibrate;
     private readonly QueryPool _pool;
     private readonly uint _capacity;
-    private readonly double _referenceTicks;
-    private readonly int _unusedBits;
+    private readonly DeviceTimeScale _scale;
     private uint _next;
-    private ulong _deviceTime;
     private ulong _referenceTime;
     private ulong _lastRead;
 
@@ -32,9 +30,9 @@ internal sealed unsafe class EndOfPipeClock : IDisposable
         _vk = vk;
         _device = device;
         _calibrate = (delegate* unmanaged<Device, uint, CalibratedTimestampInfoKHR*, ulong*, ulong*, Result>)calibrate;
-        _referenceTicks = nanoseconds * EndOfPipe.ReferenceClockFrequency / 1e9;
-        _unusedBits = 64 - (int)validBits;
+        _scale = new DeviceTimeScale(nanoseconds * EndOfPipe.ReferenceClockFrequency / 1e9, 64 - (int)validBits);
         _capacity = capacity;
+        _uses = new byte[capacity];
         var info = new QueryPoolCreateInfo { SType = StructureType.QueryPoolCreateInfo, QueryType = QueryType.Timestamp, QueryCount = capacity };
         var result = vk.CreateQueryPool(device, &info, null, out _pool);
         if (result != Result.Success) throw SubmissionScheduler.Fatal($"vkCreateQueryPool failed for the end-of-pipe clock: {result}.");
@@ -61,7 +59,8 @@ internal sealed unsafe class EndOfPipeClock : IDisposable
     public uint Take()
     {
         var query = _next;
-        _next = (_next + 1) % _capacity;
+        while (Volatile.Read(ref _uses[query]) != 0) query = (query + 1) % _capacity;
+        _next = (query + 1) % _capacity;
         _vk.ResetQueryPool(_device, _pool, query, 1);
         return query;
     }
@@ -70,22 +69,29 @@ internal sealed unsafe class EndOfPipeClock : IDisposable
         _vk.CmdWriteTimestamp2(new CommandBuffer(recording.StateHandle), PipelineStageFlags2.AllCommandsBit, _pool, query);
 
     // The two clocks run apart between calibrations: no time is before the one read last, or after now.
-    public ulong Read(uint query)
+    public ulong Read(uint query, bool storedByGpu = false)
     {
         ulong time;
         var result = _vk.GetQueryPoolResults(_device, _pool, query, 1, sizeof(ulong), &time, sizeof(ulong), QueryResultFlags.Result64Bit);
         if (result != Result.Success) throw SubmissionScheduler.Fatal($"vkGetQueryPoolResults failed for the end-of-pipe clock: {result}.");
+        CalibrateWhenOld();
+        var reached = _scale.Convert(time);
+        var read = Math.Max(_lastRead, Math.Min(reached, EndOfPipe.ReadReferenceClock()));
+        _lastRead = storedByGpu ? Math.Max(_lastRead, reached) : read;
+        if (storedByGpu) EndUse(query, Unread);
+        return read;
+    }
+
+    private void CalibrateWhenOld()
+    {
         if (EndOfPipe.ReadReferenceClock() - _referenceTime > CalibrationAge) TryCalibrate();
-        var steps = (long)((time - _deviceTime) << _unusedBits) >> _unusedBits;
-        var reached = _referenceTime + (ulong)(long)(steps * _referenceTicks);
-        return _lastRead = Math.Max(_lastRead, Math.Min(reached, EndOfPipe.ReadReferenceClock()));
     }
 
     // This thread can lose its core between the looks at the two clocks: the shortest of a few counts.
     private bool TryCalibrate()
     {
         var info = new CalibratedTimestampInfoKHR { SType = StructureType.CalibratedTimestampInfoKhr, TimeDomain = TimeDomainKHR.DeviceKhr };
-        var shortest = ulong.MaxValue;
+        var (shortest, device, reference) = (ulong.MaxValue, 0UL, 0UL);
         for (var look = 0; look < CalibrationLooks; look++)
         {
             ulong time, deviation;
@@ -93,11 +99,17 @@ internal sealed unsafe class EndOfPipeClock : IDisposable
             if (_calibrate(_device, 1, &info, &time, &deviation) != Result.Success) return false;
             var length = EndOfPipe.ReadReferenceClock() - before;
             if (length >= shortest) continue;
-            (shortest, _deviceTime, _referenceTime) = (length, time, before + length / 2);
+            (shortest, device, reference) = (length, time, before + length / 2);
         }
 
+        _referenceTime = reference;
+        _scale.Calibrate(device, reference);
         return true;
     }
 
-    public void Dispose() => _vk.DestroyQueryPool(_device, _pool, null);
+    public void Dispose()
+    {
+        DisposeGpuTimes();
+        _vk.DestroyQueryPool(_device, _pool, null);
+    }
 }

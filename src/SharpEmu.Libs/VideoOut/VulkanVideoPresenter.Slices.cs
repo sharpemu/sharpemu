@@ -295,12 +295,12 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
-        public readonly List<ImageSliceUse> Images = new();
         public readonly Dictionary<CachedImage, uint> StencilWrites = new(ReferenceEqualityComparer.Instance);
 
         public void NoteStencilWrites(CachedImage image, uint bits) =>
             CollectionsMarshal.GetValueRefOrAddDefault(StencilWrites, image, out _) |= bits;
 
+        public readonly List<ImageSliceUse> Images = new();
         // The bytes of the images its items write.
         public readonly List<GuestSpan> ImageWrites = [];
         public SliceImageValidationProof ImageProof;
@@ -586,8 +586,8 @@ internal static unsafe partial class VulkanVideoPresenter
             Resources.Clear();
             Heaps.Clear();
             OutsideHeap.Clear();
-            NeedsBdaSweep = false;
             StencilWrites.Clear();
+            NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
             NewWriters.Clear();
@@ -1001,8 +1001,8 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool SlicesEnabled => _workers is not null && !_deviceLost;
 
         internal long GuestPublicationOrdinal => _guestPublications.Ordinal;
-
         internal long UnplacedPublicationOrdinal => _guestPublications.UnplacedOrdinal;
+
         internal int WorkerCount => _workers?.Count ?? 0;
 
         internal void DispatchSlice(RenderSlice slice, bool urgent = false)
@@ -1240,9 +1240,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 // Only a segment that runs leaves them: the items of a refused one run again from the first.
                 foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
+                foreach (var (image, bits) in segment.Requests.StencilWrites) image.StencilCopy?.NoteWrites(bits);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
-                foreach (var (image, bits) in segment.Requests.StencilWrites) image.StencilCopy?.NoteWrites(bits);
                 _batchResources.Add(uploads);
                 _batchResources.AddRange(segment.Requests.Resources);
                 if (segment.DrawCount != 0)
@@ -2494,7 +2494,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var publicationOrdinal = _presenter.GuestPublicationOrdinal;
             // The time of a clock is not known yet: not to a copy of the bytes, and not to the slice that has the clock itself.
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true) || _presenter.NoteTimeRead(address, size))
+            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true, skipGpuSlots: true) || _presenter.NoteTimeRead(address, size))
             {
                 throw Serial("pending publication", resumable: true);
             }

@@ -28,7 +28,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 for (int first = 0, next; first < entries.Length; first = next)
                 {
                     var (start, end) = (entries[first].Address, entries[first].End);
-                    for (next = first + 1; next < entries.Length && !entries[next - 1].DeferredLabel; next++)
+                    for (next = first + 1; next < entries.Length && !entries[next - 1].DeferredLabel && !entries[next - 1].InStream && !entries[next].InStream; next++)
                     {
                         var entry = entries[next];
                         var low = Math.Min(start, entry.Address);
@@ -41,10 +41,10 @@ internal static unsafe partial class VulkanVideoPresenter
                     {
                         if (entry is { DumpMask: not 0, Counted: false }) throw SubmissionScheduler.Fatal("The occlusion result is not complete.");
                         entry.Publishing = true;
-                        wakes |= !entry.DeferredLabel;
+                        wakes |= !entry.DeferredLabel || entry.InStream;
                     }
 
-                    if (!TryStoreTogether(start, end - start, together))
+                    if (together[0].InStream || !TryStoreTogether(start, end - start, together))
                         foreach (var entry in together) StoreAlone(entry);
                     _guestPublications.Complete(together);
                     NoteStreamWrite(start, end - start);
@@ -87,9 +87,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
             Span<byte> value = stackalloc byte[sizeof(ulong)];
             BinaryPrimitives.WriteUInt64LittleEndian(value, entry.Value);
-            if (!TryWritePublication(entry.Address, entry.Payload is { } payload ? payload : value[..(int)entry.Size]))
+            if (!TryLand(entry, entry.Payload is { } payload ? payload : value[..(int)entry.Size]))
                 throw SubmissionScheduler.Fatal($"Cannot publish a deferred write of the queue: address=0x{entry.Address:X16}.");
         }
+
+        private bool TryLand(PendingGuestPublications.Entry entry, ReadOnlySpan<byte> bytes) =>
+            entry.InStream ? _bufferCache.TryLandBehindProgram(entry.Address, bytes) : TryWritePublication(entry.Address, bytes);
 
         private bool ReachesOnlyBuffers(ulong address, ulong size) =>
             !GuestWriteWatch.Armed && !_bufferCache.MayHaveGpuDirtyPages(address, size) && !_bufferCache.MayHoldShaderStores(address, size);

@@ -50,10 +50,15 @@ internal static unsafe partial class VulkanVideoPresenter
                     // Resolve queries in GPU order, even when the guest reads the labels in reverse.
                     if (entry.Time)
                     {
-                        if (!entry.Completed) entry.Reached = presenter._endOfPipeClock!.Read(entry.Query);
+                        if (entry.IsGpuTime || !entry.Completed) entry.Reached = presenter._endOfPipeClock!.Read(entry.Query, entry.IsGpuTime);
+                        if (!entry.IsGpuTime) continue;
+                        presenter.LandStores(CollectionsMarshal.AsSpan(stores));
+                        stores.Clear();
+                        presenter.LandTime(entry);
+                        presenter._guestPublications.EndTime(entry);
                         continue;
                     }
-                    if (entry.Clock) Volatile.Write(ref entry.Value, presenter._endOfPipeClock!.Read(entry.Query));
+                    if (entry.Clock) Volatile.Write(ref entry.Value, presenter._endOfPipeClock!.Read(entry.Query, entry.IsGpuTime));
                     if (signal is null)
                     {
                         stores.Add(entry);
@@ -278,12 +283,12 @@ internal static unsafe partial class VulkanVideoPresenter
         // Lands together with the foreign label it follows, so nothing the queue stores later lands first.
         private void RecordDeferredWrite(PendingGuestPublications.Entry entry)
         {
+            _recording?.NoteDirectStore(entry.Address, entry.Size);
             try
             {
                 if (_guestPublications.TryLandAfter(entry, _landStores ??= LandStores)) NoteStreamWrite(entry.Address, entry.Size);
                 else LandStores([entry]);
             }
-            _recording?.NoteDirectStore(entry.Address, entry.Size);
             catch (Exception exception)
             {
                 FailGuestPublications(exception);
@@ -397,14 +402,22 @@ internal static unsafe partial class VulkanVideoPresenter
         // A label that the guest has written since stays as it is.
         private void LandTimes(ulong address, ulong size)
         {
+            foreach (var entry in _guestPublications.TakeTimes(address, size)) LandTime(entry);
+        }
+
+        private void LandTime(PendingGuestPublications.Entry entry)
+        {
+            if (!HoldsPacketTime(entry)) return;
             Span<byte> bytes = stackalloc byte[sizeof(ulong)];
-            foreach (var entry in _guestPublications.TakeTimes(address, size))
-            {
-                if (!(TryReadAliasBytes(entry.Address, bytes) || _guestMemory.TryRead(entry.Address, bytes)) || BinaryPrimitives.ReadUInt64LittleEndian(bytes) != entry.Value) continue;
-                BinaryPrimitives.WriteUInt64LittleEndian(bytes, entry.Reached);
-                if (!TryWritePublication(entry.Address, bytes)) throw SubmissionScheduler.Fatal("Cannot write the time of an end-of-pipe clock.");
-                NoteStreamWrite(entry.Address, entry.Size);
-            }
+            BinaryPrimitives.WriteUInt64LittleEndian(bytes, entry.Reached);
+            if (!TryLand(entry, bytes)) throw SubmissionScheduler.Fatal("Cannot write the time of an end-of-pipe clock.");
+            NoteStreamWrite(entry.Address, entry.Size);
+        }
+
+        private bool HoldsPacketTime(PendingGuestPublications.Entry entry)
+        {
+            Span<byte> bytes = stackalloc byte[sizeof(ulong)];
+            return (TryReadAliasBytes(entry.Address, bytes) || _guestMemory.TryRead(entry.Address, bytes)) && BinaryPrimitives.ReadUInt64LittleEndian(bytes) == entry.Value;
         }
 
         private static bool HasSignal(EndOfPipeWriteKind kind) => kind is EndOfPipeWriteKind.InterruptOnly or EndOfPipeWriteKind.Interrupt32 or
@@ -437,7 +450,7 @@ internal static unsafe partial class VulkanVideoPresenter
                         {
                             Span<byte> bytes = stackalloc byte[8];
                             BinaryPrimitives.WriteUInt64LittleEndian(bytes, entry.Value);
-                            if (!TryWritePublication(write.Destination, bytes[..(int)entry.Size]))
+                            if (!TryLand(entry, bytes[..(int)entry.Size]))
                                 throw SubmissionScheduler.Fatal("Cannot publish a deferred end-of-pipe label.");
                         }
                         _endOfPipe.CompleteDeferred(in write);
@@ -499,7 +512,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             try { _guestPublications.Publish(entry, write); NoteStreamWrite(entry.Address, entry.Size); }
             catch (Exception exception) { FailGuestPublications(exception); throw; }
-            if (isFlip || Interlocked.Exchange(ref _partialLabelReadBlocked, 0) != 0 || !_guestPublications.HasQueue(entry.Queue))
+            if (isFlip || entry.InStream || Interlocked.Exchange(ref _partialLabelReadBlocked, 0) != 0 || !_guestPublications.HasQueue(entry.Queue))
                 WakePublicationConsumers();
         }
 

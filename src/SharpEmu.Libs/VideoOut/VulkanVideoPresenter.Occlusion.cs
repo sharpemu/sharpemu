@@ -40,8 +40,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal bool NoteTimeRead(ulong address, ulong size) => _guestPublications.NoteTimeRead(address, size);
 
-        internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels) =>
-            _guestPublications.HasOverlap(address, size, includeLabels);
+        internal bool HasOverlappingPublications(ulong address, ulong size, bool includeLabels, bool skipGpuSlots = false) =>
+            _guestPublications.HasOverlap(address, size, includeLabels, skipGpuSlots);
 
         internal void CompleteOverlappingPublications(ulong address, ulong size, bool includeLabels = true, bool skipGpuSlots = false)
         {
@@ -63,10 +63,16 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             // A program that writes a buffer can read it, too.
             if (access != GuestBufferCache.PublicationAccess.Overwrite) NoteTimeRead(address, size);
-            var includeLabels = access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.Overwrite
+            var isWritten = access == GuestBufferCache.PublicationAccess.OverlaidWrite;
+            var isProgram = isWritten || access == GuestBufferCache.PublicationAccess.OverlaidRead;
+            if (isProgram && TryHandOver(address, size, isWritten)) return;
+            var includeLabels = isWritten || access is GuestBufferCache.PublicationAccess.Write or GuestBufferCache.PublicationAccess.Overwrite
                 or GuestBufferCache.PublicationAccess.HostRead;
-            CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots: access == GuestBufferCache.PublicationAccess.OverlaidRead);
-            if (includeLabels) CompleteOverlappingPublications(address, size, includeLabels: false);
+            var profiled = RenderPhaseProfile.DetailMeasurementsEnabled && !_scheduler.PublishesMemory ? _guestPublications.DescribeOverlaps(address, size, includeLabels, skipGpuSlots: isProgram) : null;
+            var start = profiled is null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
+            CompleteOverlappingPublications(address, size, includeLabels, skipGpuSlots: isProgram);
+            if (includeLabels) CompleteOverlappingPublications(address, size, includeLabels: false, skipGpuSlots: isProgram);
+            if (profiled is not null) PublicationWaitProfile.Note(access.ToString(), profiled, isProgram ? _handOverRefusal : null, address, size, System.Diagnostics.Stopwatch.GetTimestamp() - start);
         }
 
         private void CompletePublicationsOnRenderThread(ulong address, ulong size, bool includeLabels, bool skipGpuSlots) =>
@@ -204,6 +210,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // A GPU read after a dump gets the GPU-computed value in stream order; guest memory gets it later.
         private void OverlayPendingDumps(GpuBuffer target, ulong targetOffset, ulong address, ulong size)
         {
+            if (TryOverlayStores(target, targetOffset, address, size)) return;
             var dumps = _guestPublications.DumpsOver(address, size);
             if (dumps.Length == 0 || _occlusionQueries is not { HasGpuResults: true } queries) return;
             Span<BufferCopy> regions = stackalloc BufferCopy[24];
