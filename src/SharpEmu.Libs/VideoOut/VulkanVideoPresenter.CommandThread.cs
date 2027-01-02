@@ -730,6 +730,18 @@ internal static partial class VulkanVideoPresenter
             }
         }
 
+        // What a copy of the stream brought there (GuestBufferCache.TryReadCopiedBytes), with the stores applied that are queued in front of the reader. A store that lands
+        // meanwhile is still queued, or has taken its bytes out.
+        public bool TryReadCopied(ulong address, Span<byte> destination, long beforeSequence = long.MaxValue)
+        {
+            lock (_writeLock)
+            {
+                if (!_presenter._bufferCache.TryReadCopiedBytes(address, destination, _presenter._translation.PendingWrites is { HasUnplaced: true })) return false;
+                ApplyPendingStoresLocked(address, destination, 0, beforeSequence);
+                return true;
+            }
+        }
+
         private void SweepShadows()
         {
             var executed = Volatile.Read(ref _executed);
@@ -1369,7 +1381,9 @@ internal static partial class VulkanVideoPresenter
                 var batch = item.Kind == Kind.Direct && slicing && (_cutting is not null || _unitHead < _units.Count) ? (Gpu.Direct.DirectBatch)item.Work! : null;
                 // Asked first, because the kind of a closed batch is settled.
                 var open = batch is { Open: true };
-                if (batch is { InSlice: false }) batch = null;
+                // A batch that is too short for a strand goes into a slice, too, if this thread has a full slice for every worker in front of it. Nearer to the end of
+                // the queue it would only wait for the worker, so there it records the draws at once, while the command thread still adds to them.
+                if (batch is { InSlice: false } && (batch.Published >= Gpu.Direct.DirectStrand.MinimumDraws || ItemsInFront(item) < SliceItems * workers)) batch = null;
                 if (batch is not null && open) break;
                 if (batch is { HasRecipes: false }) batch = null;
                 // Of a long batch each slice takes what makes it a full one.
@@ -1457,6 +1471,9 @@ internal static partial class VulkanVideoPresenter
                 _cutting = unfinished;
             }
         }
+
+        // What this thread has to run before it comes to the slice that the item would go to.
+        private long ItemsInFront(Item item) => (_cutting?.Items[0] ?? item).Sequence - _executed - 1;
 
         // End a recording at a guest flush without moving a store or leaving a short prefix.
         private static RenderSlice? TakeUnfinishedGroup(RenderSlice slice)
@@ -1750,7 +1767,7 @@ internal static partial class VulkanVideoPresenter
                     if (watchHead)
                     {
                         NoteHeadWait(joined && slice.HeadWaitTicks > _headJoinCost);
-                        if (joined) _headJoinCost = joinTicks;
+                        if (joined && !segment.RecordsNothing) _headJoinCost = joinTicks;
                         slice.WatchHead = watchHead = false;
                     }
                     if (joined)

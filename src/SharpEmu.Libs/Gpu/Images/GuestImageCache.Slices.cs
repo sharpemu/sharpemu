@@ -183,7 +183,7 @@ public sealed partial class GuestImageCache
         // the record leads to the depth image (ImageRequestBuilders.ValidateTextureOwner).
         if (ReadsStencilPlane(request))
         {
-            foreach (var candidate in CollectImagesInRange(request.Description.Data.Address, 1))
+            foreach (var candidate in FindImagesInRange(request.Description.Data.Address, 1, pageOverlap: false))
             {
                 TakeNewerStencilPlaneRecord(candidate, request, ref result);
             }
@@ -196,7 +196,8 @@ public sealed partial class GuestImageCache
             result = ResourceSlotIdentifier.Invalid;
         }
 
-        if (request.Role == ImageRole.ColorTarget && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
+        var readsKeysBack = nativeClearFollows && request.Description.Metadata.NativeColorClear;
+        if (request.Role == ImageRole.ColorTarget && !readsKeysBack && request.Description.DccSliceSize is var targetSliceSize and not 0 &&
             GuestDccMetadataNeedsSync(request.Description.Metadata.Range.Address, targetSliceSize, request.View.BaseLayer, request.View.LayerCount))
         {
             return SliceLookupFailed(SliceLookupFailure.TargetDccSync, request.Role);
@@ -204,7 +205,7 @@ public sealed partial class GuestImageCache
 
         if (!TryReuseLookupForSlice(ref request, exactFormat, out result))
         {
-            var candidates = CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size);
+            var candidates = FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false);
             foreach (var candidate in candidates)
             {
                 if (HasSameBacking(_slots[candidate].Description, request.Description, exactFormat) &&
@@ -270,7 +271,7 @@ public sealed partial class GuestImageCache
         }
 
         var image = _slots[result];
-        if (!image.Registered)
+        if (!image.Registered || image.DimensionTwinStale)
         {
             result = ResourceSlotIdentifier.Invalid;
             return SliceLookupFailed(SliceLookupFailure.Unregistered, request.Role);
@@ -305,8 +306,7 @@ public sealed partial class GuestImageCache
                 return SliceLookupFailed(SliceLookupFailure.TextureMetadata, request.Role);
             }
 
-            var sliceSize = image.Description.DccSliceSize;
-            if (sliceSize != 0 && GuestDccMetadataNeedsSync(image.Description.Metadata.Range.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount))
+            if (TextureKeysNeedSync(image, in request, readsKeysBack))
             {
                 return SliceLookupFailed(SliceLookupFailure.TextureDccSync, request.Role);
             }
@@ -507,7 +507,7 @@ public sealed partial class GuestImageCache
     private bool ServesAlone(in ImageRequest request, ResourceSlotIdentifier imageIdentifier)
     {
         if (request.Description.FirstLevel != 0 || _slots[imageIdentifier].DimensionTwin is not null) return false;
-        foreach (var other in CollectImagesInRange(request.Description.Data.Address, request.Description.Data.Size, includeParked: true))
+        foreach (var other in FindImagesInRange(request.Description.Data.Address, request.Description.Data.Size, pageOverlap: false, includeParked: true))
         {
             if (other == imageIdentifier) continue;
             var stays = TryResolveOverlapForSlice(request.Description, request.Role, other, ResourceSlotIdentifier.Invalid, exactFormat: false,
@@ -557,37 +557,12 @@ public sealed partial class GuestImageCache
         return true;
     }
 
-    private ImageQueryResults CollectImagesInRange(ulong address, ulong size, bool includeParked = false)
+    // The join reads the keys of a native clear back in front of its item (SynchronizeColorMetadata).
+    private bool TextureKeysNeedSync(CachedImage image, in ImageRequest request, bool readsKeysBack)
     {
-        var result = new ImageQueryResults();
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
-        {
-            return result;
-        }
-
-        for (var page = first; page < lastExclusive; page++)
-        {
-            var owners = _pageOwners.Find(page);
-            if (owners == null)
-            {
-                continue;
-            }
-
-            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
-            {
-                var imageIdentifier = owners[ownerIndex];
-                var image = _slots.TryGet(imageIdentifier);
-                if (image == null || (image.Parked && !includeParked) || page != Math.Max(first, image.Description.Data.Address >> ImagePageOwnerTable.PageBits) ||
-                    !image.Overlaps(address, size))
-                {
-                    continue;
-                }
-
-                result.Add(imageIdentifier);
-            }
-        }
-
-        return result;
+        var keys = image.Description.Metadata.Range;
+        return image.Description.DccSliceSize is var sliceSize and not 0 && !(readsKeysBack && keys == request.Description.Metadata.Range) &&
+            GuestDccMetadataNeedsSync(keys.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount);
     }
 
     private bool GuestDccMetadataNeedsSync(ulong metadataAddress, ulong sliceSize, uint baseLayer, uint layerCount)
@@ -753,8 +728,7 @@ public sealed partial class GuestImageCache
                 return false;
             }
 
-            var sliceSize = image.Description.DccSliceSize;
-            if (sliceSize != 0 && GuestDccMetadataNeedsSync(image.Description.Metadata.Range.Address, sliceSize, request.View.BaseLayer, request.View.LayerCount))
+            if (TextureKeysNeedSync(image, in request, request.Description.Metadata.NativeColorClear))
             {
                 return false;
             }
@@ -765,7 +739,8 @@ public sealed partial class GuestImageCache
             return false;
         }
 
-        if (DccClearMaterializationIsNoop(image, in request))
+        // The native clear check that follows takes the rest, as in TryFindImageForSlice.
+        if (request.Description.Metadata is { NativeColorClear: true, Kind: MetadataKind.Dcc } || DccClearMaterializationIsNoop(image, in request))
         {
             return true;
         }
@@ -933,7 +908,7 @@ public sealed partial class GuestImageCache
             if (use.UsesStencil)
             {
                 var association = ResourceSlotIdentifier.Invalid;
-                foreach (var candidate in CollectImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size))
+                foreach (var candidate in FindImagesInRange(request.Description.Stencil.Address, request.Description.Stencil.Size, pageOverlap: false))
                 {
                     if (_slots[candidate].Description.Data.Address == request.Description.Stencil.Address)
                     {
@@ -955,76 +930,64 @@ public sealed partial class GuestImageCache
     private static bool SameMetadataPlacement(in MetadataDescription cached, in MetadataDescription requested) =>
         cached.Range.Address == requested.Range.Address && cached.Kind == requested.Kind && cached.Compression == requested.Compression;
 
+    // Whether the bindless heap reads an image over a part of the range.
+    internal bool HoldsHeapImage(ulong address, ulong size)
+    {
+        if (!MayOwnPages(address, size)) return false;
+        using var held = _lock.Read();
+        foreach (var identifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
+            if (_slots[identifier] is { HeapChanged: not null } or { KeptAlias.HeapChanged: not null } or { DimensionTwin.HeapChanged: not null }) return true;
+        return false;
+    }
+
     // Whether the GPU ever wrote an image on the pages of the range.
     internal bool MayHaveGpuImageBytes(ulong address, ulong size) => _pageOwners.MayHaveGpuWrites(address, size);
 
-    // Whether PublishPartlyWrittenImages would publish an image for this binding, without publishing it.
-    public bool WouldPublishImagesUnderWrite(ulong address, ulong size, bool wholeImages, bool exactImages = false, string caller = "", bool includeParked = false)
+    // The bytes a write of the range brings into play: its own, and all of an image over them that the GPU wrote, which goes to the buffer first.
+    internal GuestSpan ReachOfWrite(GuestSpan range)
     {
-        if (OverlapsRegisteredHtile(address, size))
+        if (!IsValidRange(range.Address, range.Size) || !_pageOwners.MayHaveGpuWrites(range.Address, range.Size)) return range;
+        var (begin, end) = (range.Address, range.End);
+        using var held = _lock.Read();
+        foreach (var identifier in FindImagesInRange(range.Address, range.Size, pageOverlap: false, includeParked: true))
         {
-            return true;
+            var image = _slots[identifier];
+            if (!image.IsGpuModified) continue;
+            begin = Math.Min(begin, image.Description.Data.Address);
+            end = Math.Max(end, image.Description.Data.End);
         }
 
-        if (!IsValidRange(address, size) || !_pageOwners.MayHaveGpuWrites(address, size))
-        {
-            return false;
-        }
+        return new GuestSpan(begin, end - begin);
+    }
+
+    // The images that PublishPartlyWrittenImages would publish for this access, without publishing them. The parked ones among them it only publishes once a
+    // use has brought them back. False where no image lies on its pages, which holds until one registers (LookupGeneration).
+    internal bool FindImagesToPublish(ulong address, ulong size, bool wholeImages, List<CachedImage> found, string caller = "")
+    {
+        found.Clear();
+        if (!IsValidRange(address, size) || !MayOwnPages(address, size)) return false;
+        if (!_pageOwners.MayHaveGpuWrites(address, size)) return true;
 
         using var held = _lock.Read();
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
+        List<ResourceSlotIdentifier>? traced = SharpEmu.HLE.BranchPathCounters.Enabled ? [] : null;
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
-            return false;
-        }
-
-        List<ResourceSlotIdentifier>? predicted = null;
-        for (var page = first; page < lastExclusive; page++)
-        {
-            var owners = _pageOwners.Find(page);
-            if (owners == null)
+            var image = _slots[imageIdentifier];
+            if (IsPublishedBy(imageIdentifier, image, address, size, wholeImages, exactImages: true))
             {
-                continue;
-            }
-
-            for (var ownerIndex = 0; ownerIndex < owners.Count; ownerIndex++)
-            {
-                var imageIdentifier = owners[ownerIndex];
-                var image = _slots.TryGet(imageIdentifier);
-                if (image == null || (image.Parked && !includeParked))
-                {
-                    continue;
-                }
-
-                var range = image.Description.Data;
-                if (image.IsGpuModified && !image.DepthOwner.IsValid && image.Overlaps(address, size) &&
-                    (wholeImages || (exactImages && address == range.Address && size == range.Size) ||
-                        address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite &&
-                    (!exactImages || !HasNewerHandedOverImage(imageIdentifier, image)))
-                {
-                    if (!SharpEmu.HLE.BranchPathCounters.Enabled)
-                    {
-                        return true;
-                    }
-
-                    // Diagnostics keep scanning so every image that made the predicate true is named.
-                    predicted ??= [];
-                    if (!predicted.Contains(imageIdentifier))
-                    {
-                        predicted.Add(imageIdentifier);
-                    }
-                }
+                found.Add(image);
+                traced?.Add(imageIdentifier);
             }
         }
 
-        if (predicted is null)
-        {
-            return false;
-        }
-
-        TracePredicted(caller, address, size, predicted.ToArray(), predicted.Select(id => _slots.TryGet(id)).ToArray());
+        if (traced is { Count: not 0 }) TracePredicted(caller, address, size, [.. traced], [.. found]);
         return true;
     }
+
+    // Grows when a page gets the first image ever, or HTILE words get registered: from then on an access there can publish.
+    internal long PublishingPlaces => _pageOwners.EverOwnedPageCount + Volatile.Read(ref _htileRangesBuilt);
+
+    internal bool MayPublishUnder(ulong address, ulong size) => MayHaveGpuImageBytes(address, size) || OverlapsRegisteredHtile(address, size);
 
     public bool WouldClearImageFromBuffer(ulong address, ulong size, uint packedClear)
     {
@@ -1036,7 +999,7 @@ public sealed partial class GuestImageCache
         using var held = _lock.Read();
         var selected = ResourceSlotIdentifier.Invalid;
         ImageAspectFlags aspect = 0;
-        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             var owner = _slots.TryGet(imageIdentifier);
             if (owner == null)
@@ -1219,7 +1182,7 @@ public sealed partial class GuestImageCache
 
     // Applies in stream order what a slice's recording thread only read: recency, refreshes from
     // guest memory, GPU ownership, metadata registration and readback scheduling.
-    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null)
+    public void ApplySliceUse(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth = null, float? depthClear = null)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageAcquire);
         if (_slots.TryGet(imageIdentifier) is { Parked: true }) TakeTurn(in request, imageIdentifier);
@@ -1243,7 +1206,7 @@ public sealed partial class GuestImageCache
         try
         {
             using var held = _lock.Hold();
-            ApplySliceUseLocked(imageIdentifier, in request, depth);
+            ApplySliceUseLocked(imageIdentifier, in request, depth, depthClear);
         }
         finally
         {
@@ -1251,7 +1214,7 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth, bool alone = false)
+    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth, float? depthClear = null, bool alone = false)
     {
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)
@@ -1271,7 +1234,7 @@ public sealed partial class GuestImageCache
                 AcquireColorTargetCore(imageIdentifier, image, in request);
                 break;
             case ImageRole.DepthTarget:
-                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true);
+                AcquireDepthTargetCore(imageIdentifier, image, in request, depth ?? DepthTargetUse.Full, writes: true, depthClear);
                 break;
             default:
                 throw SubmissionScheduler.Fatal($"The slice image role is invalid: role={request.Role}.");

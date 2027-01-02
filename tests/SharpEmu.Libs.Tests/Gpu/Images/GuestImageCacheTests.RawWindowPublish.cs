@@ -103,7 +103,7 @@ public sealed partial class GuestImageCacheTests
         var maskAddress = address + 0x2000;
         var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
 
-        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress, MaskBytes, wholeImages: false, exactImages: true));
+        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress, MaskBytes, wholeImages: false));
         var start = GC.GetAllocatedBytesForCurrentThread();
         var publish = harness.Images.WouldPublishImagesUnderWrite(address, 0x10000, wholeImages: false);
         Assert.Equal(0, GC.GetAllocatedBytesForCurrentThread() - start);
@@ -125,7 +125,7 @@ public sealed partial class GuestImageCacheTests
         var maskAddress = address + 0x2000;
         var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
 
-        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress + 0x100, 0x400, wholeImages: false, exactImages: true));
+        Assert.True(harness.Images.WouldPublishImagesUnderWrite(maskAddress + 0x100, 0x400, wholeImages: false));
         harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(maskAddress + 0x100, 0x400));
 
         Assert.False(harness.Image(maskId).IsGpuModified);
@@ -142,7 +142,7 @@ public sealed partial class GuestImageCacheTests
         var maskAddress = address + 0x2000;
         var maskId = GpuWrittenMask(harness, maskAddress, 0x11111111);
 
-        Assert.False(harness.Images.WouldPublishImagesUnderWrite(address, 0x10000, wholeImages: false, exactImages: true));
+        Assert.False(harness.Images.WouldPublishImagesUnderWrite(address, 0x10000, wholeImages: false));
         harness.Worker.Run(() => harness.Images.PublishImagesUnderRawRead(address, 0x10000));
 
         Assert.True(harness.Image(maskId).IsGpuModified);

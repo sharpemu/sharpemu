@@ -551,7 +551,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             if (clean ? IsGpuOwnedForWorkerCleanRead(address, size) : IsGpuOwnedForWorkerRead(address, size))
             {
-                return RefuseResourceRead("gpu owned");
+                return (!clean && TryReadCopiedForWorker(address, destination)) || RefuseResourceRead("gpu owned");
             }
 
             if (IsPendingForWorker(address, size) || IsGpuOwnedForWorkerRead(address, size))
@@ -738,7 +738,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            return _bufferCache.HasGpuDirtyBytes(address, sizeof(uint));
+            Span<byte> copied = stackalloc byte[sizeof(uint)];
+            return _bufferCache.HasGpuDirtyBytes(address, sizeof(uint)) && !thread.TryReadCopied(address, copied);
         }
 
         // On the render thread: each prepared word as the read of its round trip would bring it in (TryReadGuest), without
@@ -757,7 +758,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_guestMemory.CanRead(address, sizeof(uint)))
                 {
                     _ = _bufferCache.TrySynchronizeCpuRead(address, sizeof(uint),
-                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.CommandMemoryRead);
+                        SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.ShaderResourceRead);
                 }
             }
         }
@@ -800,12 +801,11 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            // No clean read follows a read that does not wait.
-            if (IsPendingOnCommandThread(address, size) ||
-                (wait ? IsGpuOwnedForResidentRead(address, size, clean) : IsGpuOwnedForWorkerRead(address, size)) || !thread.ReadOverlay(address, destination))
-            {
-                return false;
-            }
+            if (IsPendingOnCommandThread(address, size)) return false;
+            // No clean read follows a read that does not wait. Such a read takes no bytes of a copy either: what a program makes of its input is stored for the guest.
+            if (wait ? IsGpuOwnedForResidentRead(address, size, clean) : IsGpuOwnedForWorkerRead(address, size))
+                return wait && !clean && thread.TryReadCopied(address, destination);
+            if (!thread.ReadOverlay(address, destination)) return false;
 
             if (!clean)
             {
@@ -2688,10 +2688,11 @@ internal static unsafe partial class VulkanVideoPresenter
         private Pipeline PipelineOf(PipelineHandle handle) =>
             _pipelineEntries.TryGetValue(handle.Pipeline, out var entry) ? entry.Pipeline : default;
 
-        // A program whose LDS is in device memory may run in chunks at a group base (DispatchLocalDataShareSpillChunk), so
-        // every pipeline of it, however created, takes the dispatch base flag.
+        // A program whose LDS is in device memory, or that may use the ordered counter, may run in parts at a group base
+        // (DispatchChunk), so every pipeline of it, however created, takes the dispatch base flag.
         private static PipelineCreateFlags ComputePipelineFlags(ShaderCompiler.Resources.BindingLayout? bindings) =>
-            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
+            bindings?.Find(DescriptorBindingKind.LocalDataShareSpill) is not null || bindings?.Find(DescriptorBindingKind.GlobalDataShare) is not null
+                ? PipelineCreateFlags.CreateDispatchBaseBit : 0;
 
         // vkCreateComputePipelines is the only call here; Vulkan synchronises host
         // access to the pipeline cache internally, so several may run at once.

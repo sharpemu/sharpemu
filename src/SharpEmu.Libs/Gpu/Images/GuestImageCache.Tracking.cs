@@ -13,6 +13,7 @@ namespace SharpEmu.Libs.Gpu.Images;
 public sealed partial class GuestImageCache
 {
     private readonly Dictionary<ulong, int> _registeredStarts = new();
+    private readonly HashSet<ulong> _leftPages = [];
 
     private void AddToIndex(ResourceSlotIdentifier imageIdentifier)
     {
@@ -29,7 +30,9 @@ public sealed partial class GuestImageCache
 
         for (var page = first; page < lastExclusive; page++)
         {
-            _pageOwners.GetOrCreate(page).Add(imageIdentifier);
+            var owners = _pageOwners.GetOrCreate(page);
+            owners.Add(imageIdentifier);
+            owners.Blocks |= ImagePageOwnerTable.BlocksOn(page, image.Description.Data.Address, image.Description.Data.Size);
         }
 
         _registeredStarts[image.Description.Data.Address] = _registeredStarts.GetValueOrDefault(image.Description.Data.Address) + 1;
@@ -40,6 +43,24 @@ public sealed partial class GuestImageCache
         image.RecencyEntryIndex = _recencyQueue.Insert(imageIdentifier, _collectionTick);
         image.PreviousUseTick = ulong.MaxValue;
         _totalUsedMemory += image.AccountedSize;
+    }
+
+    // Once a frame, not as an image leaves: another can take its place under the same hold, and a look without the lock must not miss both.
+    private void UnmarkLeftBlocks()
+    {
+        foreach (var page in _leftPages)
+        {
+            var owners = _pageOwners.Find(page)!;
+            var blocks = 0UL;
+            for (var index = 0; index < owners.Count; index++)
+            {
+                if (_slots.TryGet(owners[index]) is { Description.Data: var data }) blocks |= ImagePageOwnerTable.BlocksOn(page, data.Address, data.Size);
+            }
+
+            owners.Blocks = blocks;
+        }
+
+        _leftPages.Clear();
     }
 
     private void RemoveFromIndex(ResourceSlotIdentifier imageIdentifier)
@@ -63,6 +84,8 @@ public sealed partial class GuestImageCache
             {
                 throw SubmissionScheduler.Fatal($"The image is missing from the page owner index: address=0x{image.Description.Data.Address:X16} page={page}.");
             }
+
+            _leftPages.Add(page);
         }
 
         var start = image.Description.Data.Address;
@@ -83,6 +106,7 @@ public sealed partial class GuestImageCache
 
         _totalUsedMemory -= accounted;
         image.Registered = false;
+        Volatile.Write(ref _removals, _removals + 1);
         BumpStateEpoch();
         image.HeapChanged?.Invoke(image);
     }
@@ -587,20 +611,13 @@ public sealed partial class GuestImageCache
         }
     }
 
-    // Caller holds the lock; the query epoch marks each image once per query.
+    // Caller holds the lock, also shared: a query changes nothing.
     private ImageQueryResults FindImagesInRange(ulong address, ulong size, bool pageOverlap, bool includeParked = false)
     {
         var result = new ImageQueryResults();
         if (!ImagePageOwnerTable.TryGetPageRange(address, size, out var first, out var lastExclusive))
         {
             return result;
-        }
-
-        var queryEpoch = ++_queryEpoch;
-        if (queryEpoch == 0)
-        {
-            _slots.ForEach((_, image) => image.QueryEpoch = 0);
-            queryEpoch = ++_queryEpoch;
         }
 
         for (var page = first; page < lastExclusive; page++)
@@ -615,16 +632,14 @@ public sealed partial class GuestImageCache
             {
                 var imageIdentifier = owners[ownerIndex];
                 var image = _slots.TryGet(imageIdentifier);
-                if (image == null || image.QueryEpoch == queryEpoch || (image.Parked && !includeParked))
+                // Behind the first page an image that begins on another one has had its turn.
+                if (image == null || (page != first && image.Description.Data.Address >> ImagePageOwnerTable.PageBits != page) ||
+                    (image.Parked && !includeParked) || !image.Overlaps(address, size, pageOverlap))
                 {
                     continue;
                 }
 
-                image.QueryEpoch = queryEpoch;
-                if (image.Overlaps(address, size, pageOverlap))
-                {
-                    result.Add(imageIdentifier);
-                }
+                result.Add(imageIdentifier);
             }
         }
 
@@ -677,7 +692,7 @@ public sealed partial class GuestImageCache
 
         for (var page = first; page < lastExclusive; page++)
         {
-            if (_pageOwners.Find(page) is { IsEmpty: false })
+            if (_pageOwners.Find(page) is { } owners && (owners.Blocks & ImagePageOwnerTable.BlocksOn(page, address, size)) != 0)
             {
                 return true;
             }
@@ -727,7 +742,7 @@ public sealed partial class GuestImageCache
 
     private void InvalidateWrittenBytes(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size)
     {
-        if (TryInvalidateLayers(image, address, size))
+        if (TryInvalidateLayers(image, address, size) || TryInvalidateLevels(image, address, size))
         {
             return;
         }
@@ -814,7 +829,7 @@ public sealed partial class GuestImageCache
             throw SubmissionScheduler.ReadOnlyViolation("image invalidate");
         }
 
-        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !_pageOwners.MayHaveOwners(address, size)))
+        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !MayOwnPages(address, size)))
         {
             return;
         }
@@ -844,17 +859,18 @@ public sealed partial class GuestImageCache
 
             if (image.IsGpuModified && IsNestedAliasWrite(image, found, address, size))
             {
+                image.NoteLayersOverwritten(address, size);
                 continue;
             }
 
-            var heldGpuContents = image.IsGpuModified;
-            if (heldGpuContents)
+            if (image.IsGpuModified)
             {
                 image.ClearGpuModified();
+                image.MarkBufferWritesWhole();
             }
 
             image.NoteBufferBytesChanged(address, size);
-            image.MarkBufferModified(ranged: !heldGpuContents);
+            image.MarkBufferModified(ranged: true);
         }
     }
 
@@ -869,10 +885,21 @@ public sealed partial class GuestImageCache
     [ThreadStatic]
     private static long _lastPublishedBytes;
 
+    private bool IsPublishedBy(ResourceSlotIdentifier imageIdentifier, CachedImage image, ulong address, ulong size, bool wholeImages, bool exactImages) =>
+        image.IsGpuModified && ReachesImage(image, address, size, wholeImages, exactImages) &&
+        image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image);
+
+    internal static bool ReachesImage(CachedImage image, ulong address, ulong size, bool wholeImages, bool exactImages)
+    {
+        var range = image.Description.Data;
+        return image.Overlaps(address, size) &&
+            (wholeImages || (exactImages && address == range.Address && size == range.Size) || address > range.Address || address + size < range.End);
+    }
+
     private bool PublishPartlyWrittenImages(ulong address, ulong size, bool wholeImages = false, bool exactImages = false, bool rows = false,
         (ulong Begin, ulong End) dense = default, bool isRead = false, [System.Runtime.CompilerServices.CallerMemberName] string caller = "")
     {
-        if (!_pageOwners.MayHaveGpuWrites(address, size))
+        if (!_pageOwners.MayHaveGpuWrites(address, size) || !MayOwnPages(address, size))
         {
             return false;
         }
@@ -880,16 +907,11 @@ public sealed partial class GuestImageCache
         var published = false;
         var publishedBytes = 0L;
         List<ResourceSlotIdentifier>? partlyWritten = null;
-        using (var held = _lock.Hold())
+        using (var held = _lock.Read())
         {
             foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false))
             {
-                var image = _slots[imageIdentifier];
-                var range = image.Description.Data;
-                var exact = exactImages && address == range.Address && size == range.Size;
-                if (image.IsGpuModified && image.Overlaps(address, size) &&
-                    (wholeImages || exact || address > range.Address || address + size < range.Address + range.Size) &&
-                    image.SafeToDownload && !image.RawWriteAfterGpuWrite && !HasNewerHandedOverImage(imageIdentifier, image))
+                if (IsPublishedBy(imageIdentifier, _slots[imageIdentifier], address, size, wholeImages, exactImages))
                 {
                     (partlyWritten ??= []).Add(imageIdentifier);
                 }
@@ -905,7 +927,8 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in partlyWritten ?? [])
         {
             GuestSpan range;
-            using (var held = _lock.Hold())
+            long written;
+            using (var held = _lock.Read())
             {
                 if (_slots.TryGet(imageIdentifier) is not { IsGpuModified: true } image)
                 {
@@ -914,7 +937,7 @@ public sealed partial class GuestImageCache
                     continue;
                 }
 
-                range = image.Description.Data;
+                (range, written) = (image.Description.Data, image.GpuWriteSequence);
             }
 
             var partial = address > range.Address || address + size < range.Address + range.Size;
@@ -938,7 +961,7 @@ public sealed partial class GuestImageCache
 
             if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 GuestBufferCache.LastWriteBackRefusal = null;
-            if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size) is not { } buffer)
+            if (_bufferCache.ObtainBufferForImageWriteBack(range.Address, range.Size, written) is not { } buffer)
             {
                 if (SharpEmu.HLE.BranchPathCounters.Enabled)
                 {
@@ -984,6 +1007,7 @@ public sealed partial class GuestImageCache
             if (_slots.TryGet(otherIdentifier) is { } other && !ReferenceEquals(other, image))
             {
                 other.NoteBufferBytesChanged(address, size);
+                other.NoteLayersOverwritten(address, size);
             }
         }
     }
@@ -1081,7 +1105,7 @@ public sealed partial class GuestImageCache
     // A GPU-modified image owns its bytes; a raw binding can overlap it without writing there.
     public void InvalidateMemoryCopiesFromGpu(ulong address, ulong size)
     {
-        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !_pageOwners.MayHaveOwners(address, size)))
+        if (!IsValidRange(address, size) || (!ImageClearTrace.Enabled && !MayOwnPages(address, size)))
         {
             return;
         }
@@ -1100,6 +1124,7 @@ public sealed partial class GuestImageCache
             if (image.IsGpuModified)
             {
                 image.MarkRawWriteAfterGpuWrite();
+                image.NoteLayersOverwritten(address, size);
                 continue;
             }
 
@@ -1128,12 +1153,20 @@ public sealed partial class GuestImageCache
         foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: true, includeParked: true))
         {
             var image = _slots[imageIdentifier];
-            if (image.DepthOwner.IsValid || image.IsGpuModified || !image.Overlaps(address, size))
+            if (image.DepthOwner.IsValid || !image.Overlaps(address, size))
             {
                 continue;
             }
 
-            image.MarkBufferModified();
+            if (image.IsGpuModified)
+            {
+                image.NoteLayersOverwritten(address, size);
+                continue;
+            }
+
+            image.MarkBufferWritesWhole();
+            image.NoteBufferBytesChanged(address, size);
+            image.MarkBufferModified(ranged: true);
         }
     }
 
@@ -1172,7 +1205,7 @@ public sealed partial class GuestImageCache
         }
 
         using var held = _lock.Read();
-        foreach (var imageIdentifier in CollectImagesInRange(address, size, includeParked: true))
+        foreach (var imageIdentifier in FindImagesInRange(address, size, pageOverlap: false, includeParked: true))
         {
             if (_slots.TryGet(imageIdentifier) is { IsGpuModified: true } image && !image.DepthOwner.IsValid &&
                 IsInside(image.Description.Data, address, size))
@@ -1212,12 +1245,12 @@ public sealed partial class GuestImageCache
     public ImageRegionInfo QueryRegion(ulong address, ulong size)
     {
         GpuMemoryAccessProfile.CountImageQuery(gpuDirtyOnly: false);
-        if (!IsValidRange(address, size))
+        if (!IsValidRange(address, size) || !MayOwnPages(address, size))
         {
             return default;
         }
 
-        using var held = _lock.Hold();
+        using var held = _lock.Read();
         var imagePages = false;
         var imageBytes = false;
         var gpuImageBytes = false;

@@ -26,6 +26,41 @@ public sealed class PendingGuestPublicationTests
         Assert.False(pending.AddedSince(0x2000, 4, pending.Ordinal));
     }
 
+    // The item at 10 of a recording that begins at 5: the hardest of the entries over its range counts, and none behind it does.
+    [Fact]
+    public void APublicationStandsWhereItsItemDoes()
+    {
+        var pending = new PendingGuestPublications();
+        PendingGuestPublications.Place Place(ulong address) => pending.PlaceOf(address, 0x10, first: 5, sequence: 10);
+        Assert.Equal(PendingGuestPublications.Place.Clear, Place(0x1000));
+        var behind = pending.AddAfterPending(1, 0x1004, 4, requireCompletion: true, sequence: 12)!;
+        Assert.Equal(PendingGuestPublications.Place.Clear, Place(0x1000));
+        var ahead = pending.Add(1, 0x1008, 8, sequence: 4);
+        Assert.Equal(PendingGuestPublications.Place.AheadOfRecording, Place(0x1000));
+        var inside = pending.AddWrite(1, 0x1000, 4, sequence: 5);
+        Assert.Equal(PendingGuestPublications.Place.InRecording, Place(0x1000));
+        var unknown = pending.Add(1, 0x1000, 4);
+        Assert.Equal(PendingGuestPublications.Place.Unknown, Place(0x1000));
+        Assert.Equal(PendingGuestPublications.Place.Clear, Place(0x1010));
+        foreach (var entry in new[] { unknown, inside, ahead, behind }) pending.Publish(entry, static () => { });
+        Assert.Equal(PendingGuestPublications.Place.Clear, Place(0x1000));
+    }
+
+    // A read by the GPU goes on past a deferred label, but not past a held-back store or a dump.
+    [Fact]
+    public void ADeferredLabelStandsInTheWayOfWritesAlone()
+    {
+        var pending = new PendingGuestPublications();
+        PendingGuestPublications.Place Place(bool labels) => pending.PlaceOf(0x1000, 0x10, first: 5, sequence: 10, labels);
+        var label = pending.AddAfterPending(1, 0x1004, 4, requireCompletion: true, sequence: 4)!;
+        Assert.Equal((PendingGuestPublications.Place.AheadOfRecording, PendingGuestPublications.Place.Clear), (Place(true), Place(false)));
+        var store = pending.AddWrite(1, 0x1000, 4, sequence: 3);
+        Assert.Equal((PendingGuestPublications.Place.AheadOfRecording, PendingGuestPublications.Place.AheadOfRecording), (Place(true), Place(false)));
+        var inside = pending.AddAfterPending(1, 0x1008, 4, requireCompletion: true, sequence: 7)!;
+        Assert.Equal((PendingGuestPublications.Place.InRecording, PendingGuestPublications.Place.AheadOfRecording), (Place(true), Place(false)));
+        foreach (var entry in new[] { label, store, inside }) pending.Publish(entry, static () => { });
+    }
+
     [Fact]
     public void PlainBufferReadTracksLateGpuOverlaysAndPropagatesPublicationFailure()
     {

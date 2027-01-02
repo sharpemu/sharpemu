@@ -260,6 +260,27 @@ public sealed class DispatchChainTests : IDisposable
         Assert.Equal(1, HazardBarriers);
     }
 
+    // Two slices of a buffer, each dispatch writes its own. The V# bounds the index alone, but only a store that passes its record leaves its slice.
+    [Theory]
+    [InlineData(4, 1)]
+    [InlineData(8, 2)]
+    public void NeighbouringSlicesOfABufferNeedNoBarrierUnlessAStorePassesItsRecord(uint extent, int barriers)
+    {
+        for (var slice = 0UL; slice < 2; slice++)
+        {
+            var words = BufferDescriptor(BufferA + 64 * slice, 4, 16);
+            words[3] |= 1u << 28;
+            DispatchStage(slice + 1, Stage(new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Hash = 0x51_1CE5, Buffers = [Written],
+                Resources = new SpecializedResourceInfo { Info = new ShaderResourceInfo { Buffers = [new BufferResource { Written = true, RecordExtent = extent }] } },
+            }, buffers: [words]));
+            _executor.NoteGuestSync();
+        }
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
     [Theory]
     [InlineData(0x40, true)]
     [InlineData(0x3C, false)]
@@ -430,6 +451,32 @@ public sealed class DispatchChainTests : IDisposable
         DispatchStage(1, heapFirst ? heap : other);
         _executor.NoteGuestSync();
         DispatchStage(2, heapFirst ? other : heap);
+
+        Assert.Equal(barriers, HazardBarriers);
+    }
+
+    // Only the bounded case proves that the reader cannot also read A through a raw descriptor.
+    [Theory]
+    [InlineData(true, true, false, 2)]
+    [InlineData(false, true, false, 2)]
+    [InlineData(true, false, false, 1)]
+    [InlineData(false, false, false, 1)]
+    [InlineData(true, true, true, 1)]
+    [InlineData(false, true, true, 1)]
+    public void APlannedRangeOnlyProvesDisjointReadsWhenBounded(bool readerFirst, bool wait, bool bounded, int barriers)
+    {
+        var reader = new ShaderStageResources(new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Compute, Buffers = [Written], UsesDeviceAddresses = true, DeviceAddressReadsBounded = bounded,
+        }, new ResourceSnapshot
+        {
+            Buffers = [BufferDescriptor(BufferB, 4, 16)],
+            DeviceAddressRanges = [new(0, BufferB + 0x1000, 4, Planned: true, Written: false)],
+        });
+        var writer = Stage(Program(ShaderStageKind.Compute, buffers: [Written]), [BufferDescriptor(BufferA, 4, 16)]);
+        DispatchStage(1, readerFirst ? reader : writer);
+        if (wait) _executor.NoteGuestSync();
+        DispatchStage(2, readerFirst ? writer : reader);
 
         Assert.Equal(barriers, HazardBarriers);
     }

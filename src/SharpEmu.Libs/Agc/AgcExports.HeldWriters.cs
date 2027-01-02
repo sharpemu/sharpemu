@@ -33,7 +33,7 @@ public static partial class AgcExports
 
         // The sources of the written buffers, in buffer order, then of the written storage images, in image order: MarkStageWrites'.
         internal sealed record StageWrites(ShaderResourcePlan Plan, ShaderProgramInfo Program, ulong ShaderBase, int UserDataCount, uint[] Sources,
-            int BufferCount, ImageWrite[] Images);
+            BufferResource[] Buffers, ImageWrite[] Images);
 
         internal sealed class Template(Inputs inputs, StageWrites? vertex, StageWrites? pixel, bool supported)
         {
@@ -98,16 +98,17 @@ public static partial class AgcExports
             var planned = plan is not null && plan.ResourceBranches.Count == 0 && plan.BufferCandidateTables.Count == 0 && plan.DeviceRecordCounts is null &&
                 program.Buffers.Length == plan.Info.Buffers.Count;
             List<uint>? sources = null;
+            List<BufferResource> buffers = [];
             for (var index = 0; index < program.Buffers.Length; index++)
             {
                 if (!program.Buffers[index].Written) continue;
                 if (!planned || plan!.DescriptorSources[(int)plan.Info.Buffers[index].Source] is not { DwordCount: 4, IndirectImage: null, Heap: null, CallRecord: null })
                     return false;
 
+                buffers.Add(plan.Info.Buffers[index]);
                 (sources ??= []).Add(plan.Info.Buffers[index].Source);
             }
 
-            var bufferCount = sources?.Count ?? 0;
             List<ImageWrite>? images = null;
             for (var index = 0; index < program.Images.Length; index++)
             {
@@ -131,7 +132,7 @@ public static partial class AgcExports
             }
 
             if (sources is not null)
-                writes = new StageWrites(plan!, program, stage.ShaderBase, (int)program.UserDataCount, [.. sources], bufferCount, images is null ? [] : [.. images]);
+                writes = new StageWrites(plan!, program, stage.ShaderBase, (int)program.UserDataCount, [.. sources], [.. buffers], images is null ? [] : [.. images]);
             return true;
         }
 
@@ -180,15 +181,15 @@ public static partial class AgcExports
 
             for (var index = 0; index < results.Count; index++)
             {
-                if (index >= stage.BufferCount)
+                if (index >= stage.Buffers.Length)
                 {
-                    if (!MarkImage(stage, stage.Images[index - stage.BufferCount], results[index].Dwords, into)) return false;
+                    if (!MarkImage(stage, stage.Images[index - stage.Buffers.Length], results[index].Dwords, into)) return false;
                     continue;
                 }
 
                 var words = stage.Plan.NormalizeBufferDescriptor is { } normalize ? normalize(results[index].Dwords) : results[index].Dwords;
                 var descriptor = words.Length == 4 ? BufferDescriptorWords.From(words) : default;
-                if (words.Length != 4 || descriptor.Footprint() is not { } footprint)
+                if (words.Length != 4 || descriptor.Reach(stage.Buffers[index]) is not { } footprint)
                     return false;
 
                 if (words[3] >> 30 == 0 && descriptor.Address != 0 && footprint != 0)

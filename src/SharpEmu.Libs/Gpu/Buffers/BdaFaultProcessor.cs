@@ -17,7 +17,7 @@ internal readonly record struct KeptStore(ulong Address, uint Value, uint Mask);
 // Turns the GPU fault bitmap into buffers: a compute pass lists faulted pages per area.
 public sealed unsafe class BdaFaultProcessor : IDisposable
 {
-    private const int MaxPendingFaults = 8;
+    private const int MaxPendingFaults = 16;
     private const uint MaxPageFaults = 1024;
     private const ulong PageFaultAreaSize = MaxPageFaults * sizeof(ulong);
     // The write bitmap after the fault bitmap: pages that device-address stores and atomics wrote. Each scan lists them and
@@ -359,8 +359,12 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     // Whether the cache knows every store through a device address that was recorded up to the tick.
     internal bool HasPublishedWrites(ulong tick) => Volatile.Read(ref _oldestWriterTick) > tick;
 
-    internal void NoteDeviceAddressWriter()
+    // forBindings: a binding would have told of the stores when it was recorded.
+    internal void NoteDeviceAddressWriter(bool forBindings)
     {
+        SettleWriters();
+        if (_cache.ReportsRunLater) (_laterWriterTick, _laterForBindings) = (_scheduler.CurrentTick, _laterForBindings | forBindings);
+        else (_writerInFrontTick, _boundInFront) = (_scheduler.CurrentTick, _boundInFront | forBindings);
         _writerTick = _scheduler.CurrentTick;
         _firstWriterTick = Math.Min(_firstWriterTick, _writerTick);
         PublishOldestWriter();
@@ -384,9 +388,32 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
     // The submission of the last such program, zero when a scan has told of all their stores.
     internal ulong UnpublishedWriterTick => HasUnpublishedWrites ? _writerTick : 0;
 
-    // Whether the submission that ends now is behind all such programs, and its scan need not wait for an older one.
+    // The last submission with such a program in front of the end of the open command buffer, and whether stores for bindings (NoteDeviceAddressWriter) are
+    // there that no scan has yet. The program of a segment runs behind that end, in the same submission, and is in front from the next one on.
+    private ulong _writerInFrontTick;
+    private bool _boundInFront;
+    private ulong _laterWriterTick;
+    private bool _laterForBindings;
+
+    private void SettleWriters()
+    {
+        if (_laterWriterTick == 0 || _laterWriterTick == _scheduler.CurrentTick) return;
+        _writerInFrontTick = Math.Max(_writerInFrontTick, _laterWriterTick);
+        _boundInFront |= _laterForBindings;
+        (_laterWriterTick, _laterForBindings) = (0, false);
+    }
+
+    // Whether the scan of stores for a binding is still to come.
+    internal bool AwaitsBoundStores => _boundInFront || _laterForBindings;
+
+    // Whether a scan is due at the end of the command buffer: behind all such programs, or behind stores for a binding, since a label that comes after those
+    // may not pass their report. The scan need not wait for an older one.
     // Neither may it empty the kept stores: that runs completed work, and the buffers it merges can be those of what is submitted with this one.
-    internal bool EndsDeviceAddressWriters => _writeScanRequested && _writerTick != _scheduler.CurrentTick && _faultAreas[_currentArea] == 0 && !_keptListFilling;
+    internal bool ScansHere()
+    {
+        SettleWriters();
+        return _writeScanRequested && (_boundInFront || _writerTick != _scheduler.CurrentTick) && _faultAreas[_currentArea] == 0 && !_keptListFilling;
+    }
 
     // At the end of a submission.
     internal void CountKeptStores()
@@ -400,8 +427,27 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         _scheduler.QueueCompletionAction(() => LandKeptStores(tick), releases: false);
     }
 
-    // Puts the stores of the completed submissions into guest memory, in front of the first label or signal that tells the guest of their end.
-    internal void LandKeptStores(ulong completed)
+    // What the scans of the completed submissions found, once each.
+    private readonly Queue<(ulong Tick, Action Land)> _writeLists = new();
+
+    // In front of the first label or signal that tells the guest of the end of a submission.
+    internal void LandStores(ulong completed)
+    {
+        LandKeptStores(completed);
+        LandWriteLists(completed);
+    }
+
+    private void LandWriteLists(ulong completed)
+    {
+        while (_writeLists.TryPeek(out var list) && list.Tick <= completed)
+        {
+            _writeLists.Dequeue();
+            list.Land();
+        }
+    }
+
+    // Puts the stores of the completed submissions into guest memory.
+    private void LandKeptStores(ulong completed)
     {
         if (_landsKeptStores) return;
         _landsKeptStores = true;
@@ -513,20 +559,64 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
         var area = _currentArea;
         var scanTick = _scheduler.CurrentTick;
         var keptList = _keptListEmptied;
-        var writer = _writerTick;
+        // The stores of a program behind this command buffer are for the next scan.
+        SettleWriters();
+        var runsLater = _laterWriterTick != 0;
+        var writer = _writerInFrontTick;
+        uint keptStores = 0;
+        var inMemory = true;
+        var quiet = false;
         if (scanWrites)
         {
             LastRecordedScanTick = scanTick;
             _writeScansInFlight++;
-            _writeScanRequested = false;
+            _writeScanRequested = runsLater;
             _scannedWriterTicks.Enqueue(_firstWriterTick);
-            _firstWriterTick = ulong.MaxValue;
+            _firstWriterTick = runsLater ? scanTick : ulong.MaxValue;
+            _boundInFront = false;
+            _writeLists.Enqueue((scanTick, LandWrites));
         }
+
+        void LandWrites()
+        {
+            // Before the reports: a report names a page, and the kept stores beside the reported ones would then count as
+            // older than bytes the GPU wrote.
+            _traceDownloadBuffer.Invalidate(keptOffset, KeptStoreHeaderBytes);
+            keptStores = MemoryMarshal.Read<uint>(_traceDownloadBuffer.Mapped[(int)keptOffset..]);
+            if (keptList == _keptListEmptied)
+            {
+                var applied = _keptStoresApplied;
+                ApplyCompletedKeptStores(keptStores, scanTick, writer);
+                NoteLanded(writer);
+                quiet = keptStores != 0 && applied == _keptStoresApplied;
+                _keptListFilling = keptStores >= MaxKeptStores / 2;
+            }
+            else
+            {
+                inMemory = keptStores == 0;
+            }
+
+            _writeDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
+            var pages = MemoryMarshal.Cast<byte, ulong>(_writeDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
+            _writeListOverflowed = pages[0] >= MaxPageWrites;
+            if (_writeListOverflowed) _writeScanRequested = true;
+            var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
+            _writeRanges.Clear();
+            for (var index = 1; index <= written; index++)
+                _writeRanges.Add(pages[index], _pageSize);
+            Interlocked.Add(ref DeviceAddressWritePages, written);
+            _writeRanges.ForEach((start, size) => _cache.NoteDeviceAddressWrites(start, size));
+            _writeRanges.Clear();
+            LastProcessedScanTick = Math.Max(LastProcessedScanTick, scanTick);
+            _writeScansInFlight--;
+            var firstWriter = _scannedWriterTicks.Dequeue();
+            if (_writeListOverflowed) _firstWriterTick = Math.Min(_firstWriterTick, firstWriter);
+            PublishOldestWriter();
+            _cache.NoteStoresReported();
+        }
+
         _scheduler.QueueCompletionAction(() =>
         {
-            uint keptStores = 0;
-            var inMemory = true;
-            var quiet = false;
             _traceDownloadBuffer.Invalidate(area * 256UL, TraceRecordBytes);
             var record = MemoryMarshal.Cast<byte, uint>(_traceDownloadBuffer.Mapped.Slice((int)area * 256, (int)TraceRecordBytes));
             if (record[24] == 2)
@@ -541,43 +631,7 @@ public sealed unsafe class BdaFaultProcessor : IDisposable
             }
             if (record[16] != 0)
                 Console.Error.WriteLine($"[GPU][DEVICE_ADDRESS_FAULT] scan_tick={scanTick} hash=0x{((ulong)record[18] << 32 | record[17]):X16} pc=0x{record[19]:X} address=0x{((ulong)record[21] << 32 | record[20]):X16} stage={record[22]}");
-            if (scanWrites)
-            {
-                // Before the reports: a report names a page, and the kept stores beside the reported ones would then count as
-                // older than bytes the GPU wrote.
-                _traceDownloadBuffer.Invalidate(keptOffset, KeptStoreHeaderBytes);
-                keptStores = MemoryMarshal.Read<uint>(_traceDownloadBuffer.Mapped[(int)keptOffset..]);
-                if (keptList == _keptListEmptied)
-                {
-                    var applied = _keptStoresApplied;
-                    ApplyCompletedKeptStores(keptStores, scanTick, writer);
-                    NoteLanded(writer);
-                    quiet = keptStores != 0 && applied == _keptStoresApplied;
-                    _keptListFilling = keptStores >= MaxKeptStores / 2;
-                }
-                else
-                {
-                    inMemory = keptStores == 0;
-                }
-
-                _writeDownloadBuffer.Invalidate(writeOffset, PageWriteAreaSize);
-                var pages = MemoryMarshal.Cast<byte, ulong>(_writeDownloadBuffer.Mapped.Slice((int)writeOffset, (int)PageWriteAreaSize));
-                _writeListOverflowed = pages[0] >= MaxPageWrites;
-                if (_writeListOverflowed) _writeScanRequested = true;
-                var written = Math.Min((uint)pages[0], MaxPageWrites - 1);
-                _writeRanges.Clear();
-                for (var index = 1; index <= written; index++)
-                    _writeRanges.Add(pages[index], _pageSize);
-                Interlocked.Add(ref DeviceAddressWritePages, written);
-                _writeRanges.ForEach((start, size) => _cache.NoteDeviceAddressWrites(start, size));
-                _writeRanges.Clear();
-                LastProcessedScanTick = Math.Max(LastProcessedScanTick, scanTick);
-                _writeScansInFlight--;
-                var firstWriter = _scannedWriterTicks.Dequeue();
-                if (_writeListOverflowed) _firstWriterTick = Math.Min(_firstWriterTick, firstWriter);
-                PublishOldestWriter();
-                _cache.NoteStoresReported();
-            }
+            LandWriteLists(scanTick);
             _downloadBuffer.Invalidate(offset, PageFaultAreaSize);
             _faultWindows.Clear();
             var faults = MemoryMarshal.Cast<byte, ulong>(_downloadBuffer.Mapped.Slice((int)offset, (int)PageFaultAreaSize));

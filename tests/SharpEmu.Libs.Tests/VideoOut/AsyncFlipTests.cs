@@ -940,6 +940,39 @@ public sealed class AsyncFlipTests(HeadlessVulkanFixture fixture) : IClassFixtur
         }, static _ => { });
     }
 
+    // The V# bounds the index alone. The program stays in its record, so the bytes behind the last one do not wait for its dispatches. The second one
+    // loads another format, for which no module is there yet, so a worker resolves it.
+    [Theory]
+    [InlineData(20u)]
+    [InlineData(22u)]
+    public void ADeferredWriterLeavesTheBytesBehindItsRecords(uint format)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var stream = new FlipStream(fixture.Vulkan!);
+        // Load a value through s[4:7] and atomically add one through s[0:3].
+        var header = stream.RegisterCompute([0x7E000281, 0xE0000000, 0x80010100, 0xE0C80000, 0x80000000, 0xBF810000]);
+        var (first, second, loaded) = (header + 0x4000, header + 0x6000, header + 0x8000);
+        stream.Run(() =>
+        {
+            var compute = stream.Interpreter.TypedRegisters.Shader.Compute;
+            compute.Address = header + 0x1000;
+            compute.ThreadsX = compute.ThreadsY = compute.ThreadsZ = 1;
+            compute.UserScalarCount = 8;
+            compute.UserScalars.SetRange(0, [(uint)first, (uint)(first >> 32) | 4u << 16, 16, 1u << 28,
+                (uint)loaded, (uint)(loaded >> 32) | 4u << 16, 1, 20u << 12 | 4], UserScalarKind.Unknown);
+            stream.Translation.Dispatch(1, 1, 1, 1, 0x8041);
+            var runs = stream.Translation.DispatchRuns!;
+            compute.UserScalars.Set(0, (uint)second, UserScalarKind.Unknown);
+            compute.UserScalars.Set(7, format << 12 | 4, UserScalarKind.Unknown);
+            Assert.Equal(DeferredIssue.Issued, runs.TryIssue(new DeferredIssueSite(), 1, 1, 1, 0x8041, 0));
+            Assert.False(runs.IsOpen);
+            var pending = stream.Translation.PendingWrites!;
+            foreach (var output in new[] { first, second })
+                Assert.Equal((true, false), (pending.HasPending(output + 60, 4), pending.HasPending(output + 64, 4)));
+            Assert.Null(runs.Barrier());
+        }, static _ => { });
+    }
+
     [Theory]
     [InlineData(false, 0x8041u)]
     [InlineData(true, 0x8041u)]

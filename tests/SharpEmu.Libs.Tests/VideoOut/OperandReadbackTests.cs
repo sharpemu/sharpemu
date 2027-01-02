@@ -6,6 +6,7 @@ using System.Reflection;
 using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
 using SharpEmu.Libs.Gpu.GpuCommands;
+using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
@@ -106,6 +107,93 @@ public sealed class OperandReadbackTests(HeadlessVulkanFixture fixture) : IClass
                 Assert.Equal(0u, BitConverter.ToUInt32(value));
                 Assert.Equal(5u, BitConverter.ToUInt32(harness.ReadBacking(address, 4)));
             });
+        }
+        finally
+        {
+            presenter.SetField("_commandThread", null!);
+        }
+
+        harness.Shutdown();
+    }
+
+    // A copy runs on the GPU while a program's stores through an address are unreported. The stream reads what it brought without waiting for the GPU, and its own stores
+    // behind the copy over that. The bytes stay the GPU's, and guest memory stays as it was.
+    [Fact]
+    public void AWordThatACopyBroughtIsReadWithoutADownload()
+    {
+        if (fixture.Vulkan is not { } vulkan || !OperatingSystem.IsWindows()) return;
+        using var presenter = new PresenterUnderTest(vulkan);
+        var harness = presenter.Harness;
+        var host = (ICommandStreamHost)presenter.Instance;
+        var thread = Activator.CreateInstance(CommandThreadType, Members, null, [presenter.Instance, null, harness.Memory, null, null], null)!;
+        presenter.SetField("_commandThread", thread);
+        presenter.SetField("_translation", AgcExports.CreateCommandStreamTranslation(harness.Memory, host));
+        try
+        {
+            var stored = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+            var source = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite, stored + 0x400000);
+            var target = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite, source + 0x400000);
+            harness.Write(source, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+            harness.Worker.Run(() =>
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(stored, 0x8000, isWritten: false, allowStream: false);
+                _ = harness.Cache.ObtainBuffer(source, 0x8000, isWritten: false, allowStream: false);
+                harness.StoreUnnoticed(buffer, offset, 7);
+            });
+
+            PresenterUnderTest.AsCommandProducer(thread, () => host.CopyBuffer(target, source, 12, destinationIsGds: false, sourceIsGds: false));
+            Assert.True((bool)CommandThreadType.GetMethod("RefillDraining", Members)!.Invoke(thread, null)!);
+            var copy = Assert.Single(((IEnumerable)CommandThreadType.GetField("_draining", Members)!.GetValue(thread)!).Cast<object>());
+            harness.Worker.Run(() =>
+            {
+                CommandThreadType.GetMethod("Execute", Members)!.Invoke(thread, [copy]);
+                CommandThreadType.GetMethod("CompleteItem", Members)!.Invoke(thread, [copy]);
+            });
+            Assert.True(harness.Cache.HasGpuDirtyBytes(target, 12));
+
+            PresenterUnderTest.AsCommandProducer(thread, () =>
+            {
+                var shader = (IShaderPipelineHost)host;
+                var bytes = new byte[8];
+                Assert.True(host.TryReadGuestOperand(target + 4, bytes));
+                Assert.Equal([5, 6, 7, 8, 9, 10, 11, 12], bytes);
+                CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [target + 4, new byte[] { 0xA0, 0xA1 }, false]);
+                Assert.True(shader.TryReadGuestWord(target + 4, out var word));
+                Assert.Equal(0x0807A1A0u, word);
+                Assert.True(shader.TryReadResidentGuestBytes(target + 4, bytes, clean: false));
+                Assert.Equal([0xA0, 0xA1, 7, 8, 9, 10, 11, 12], bytes);
+                // A program that the command thread would run itself does not get them: what it stores is for the guest.
+                Assert.False(shader.TryPeekKernelInput(target, bytes));
+            });
+
+            // A draw that is resolved ahead sees the stores in front of it: none at 2, right behind the copy, and the one above at 3.
+            Assert.Equal(0x08070605u, Ahead(2));
+            Assert.Equal(0x0807A1A0u, Ahead(3));
+            // The strict resolve that comes first is refused, without a wait for the GPU.
+            var reads = new ResolveReadLog();
+            host.BeginStrictWorkerResolve(3, reads);
+            Assert.Throws<SerialResolveRequiredException>(() => ((IShaderPipelineHost)host).TryReadGuestWord(target + 4, out _));
+            host.EndWorkerResolve();
+            Assert.Equal(0UL, reads.Blocked.Size);
+            // With another copy on the way to the same place, the draw is resolved in order.
+            PresenterUnderTest.AsCommandProducer(thread, () => host.CopyBuffer(target, source + 0x100, 12, destinationIsGds: false, sourceIsGds: false));
+            Assert.Throws<SerialResolveRequiredException>(() => Ahead(4));
+            Assert.True(harness.Cache.HasGpuDirtyBytes(target, 12));
+            Assert.Equal(new byte[12], harness.ReadBacking(target, 12));
+
+            uint Ahead(long sequence)
+            {
+                host.BeginWorkerResolve(sequence, new ResolveReadLog());
+                try
+                {
+                    Assert.True(((IShaderPipelineHost)host).TryReadGuestWord(target + 4, out var word));
+                    return word;
+                }
+                finally
+                {
+                    host.EndWorkerResolve();
+                }
+            }
         }
         finally
         {

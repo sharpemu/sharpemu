@@ -371,6 +371,29 @@ public sealed unsafe partial class CachedImage
         Transition(ReadyAccess, null, command);
     }
 
+    // Gives every layer's depth the value. The stencil plane stays.
+    internal void ClearDepth(float depth)
+    {
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        Transition(AccessFlags.TransferWriteBit, null, command);
+        var value = new ClearDepthStencilValue(depth, 0);
+        var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit, 0, 1, 0, Backing.Layers);
+        using (RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.VulkanCommands))
+        {
+            _device.Vk.CmdClearDepthStencilImage(command, Backing.Handle, ImageLayout.General, &value, 1, &range);
+        }
+    }
+
+    // For a program that stores an upload's texels. EndTexelStores returns the image to the ready state, so this is no change for the bindless heap either.
+    internal void BeginTexelStores(CommandBuffer command)
+    {
+        var (barriers, sourceStages) = GetBarriers(AccessFlags.ShaderWriteBit, PipelineStageFlags.ComputeShaderBit, null);
+        RecordBarriers(command, sourceStages, PipelineStageFlags.ComputeShaderBit, null, barriers);
+    }
+
+    internal void EndTexelStores(CommandBuffer command) => Transition(ReadyAccess, null, command);
+
     public void DownloadToBuffer(ReadOnlySpan<BufferImageCopy> copies, VkBuffer buffer, ulong offset, ulong size, SubresourceRange? range = null)
     {
         var command = BeginTransfer(copies, buffer, size);
@@ -444,10 +467,11 @@ public sealed unsafe partial class CachedImage
             // The region is the part both images have: a copy past the smaller one writes outside its memory (Little
             // Nightmares II recreates a 251x141x64 volume at 136x77x64 and lost the device here). The extent counts
             // source texels, so the destination's is scaled when one format is block-compressed and the other is not.
+            // A partial block at the destination edge still consumes a whole uncompressed source texel.
             var width = Math.Min(Math.Max(source.Backing.Extent.Width >> (int)level, 1),
-                Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock / destinationBlock);
+                (Math.Max(Backing.Extent.Width >> (int)level, 1) * sourceBlock + destinationBlock - 1) / destinationBlock);
             var height = Math.Min(Math.Max(source.Backing.Extent.Height >> (int)level, 1),
-                Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock / destinationBlock);
+                (Math.Max(Backing.Extent.Height >> (int)level, 1) * sourceBlock + destinationBlock - 1) / destinationBlock);
             var depth = Math.Max(baseDepth >> (int)level, 1);
             var (sourceLayers, destinationLayers) = SanitizeCopyLayers(source, this, depth);
             var copy = new ImageCopy

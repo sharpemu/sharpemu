@@ -58,6 +58,36 @@ public sealed class GpuFillReadTests(HeadlessVulkanFixture fixture) : IClassFixt
         vulkan.AssertNoValidationMessages();
     }
 
+    // Which pages a program stored to through addresses is known once it has run. It cannot have changed what a later submission filled.
+    [Theory]
+    [InlineData(true, false, true)]
+    [InlineData(false, false, false)]
+    [InlineData(true, true, false)]
+    public void AFillBehindStoresThroughAddressesIsKnownBeforeTheyAreReported(bool filledLater, bool storesAgain, bool known)
+    {
+        if (fixture.Vulkan is not { } vulkan) return;
+        using var harness = new CacheHarness(vulkan);
+        var cache = harness.Cache;
+        var keys = harness.MapBacked(0x10000, ReadWrite);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = cache.ObtainBuffer(keys, 0x10000, isWritten: true);
+            cache.NoteDeviceAddressWriter();
+            if (filledLater) harness.Scheduler.Flush();
+            buffer.Fill(offset, 0x10000, Word);
+            cache.NoteGpuFill(keys, 0x10000, Word);
+            if (storesAgain) cache.NoteDeviceAddressWriter();
+            Assert.True(cache.HasUnreportedStores);
+            var tick = harness.Scheduler.CurrentTick;
+            cache.ReadMemory(keys, 0x1000);
+            Assert.Equal(known, tick == harness.Scheduler.CurrentTick);
+        });
+
+        Assert.All(MemoryMarshal.Cast<byte, uint>(harness.ReadBacking(keys, 0x1000)).ToArray(), static word => Assert.Equal(Word, word));
+        harness.Shutdown();
+        vulkan.AssertNoValidationMessages();
+    }
+
     // The memory was a surface before, whose picture is still on its way there. Memory holds the word already, so only the read can tell that it is newer.
     [Fact]
     public void AFillThatWasReadStaysWhenTheSurfaceBeforeItLands()

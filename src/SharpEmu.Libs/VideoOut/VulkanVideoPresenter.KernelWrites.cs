@@ -117,10 +117,11 @@ internal static partial class VulkanVideoPresenter
         private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storeBytesUnchanged = new();
         private static readonly SharpEmu.HLE.Diagnostics.ThreadCounter _storeBytesWritten = new();
 
+        // Leaves out the pages that guest memory has the bytes of already. Not where the buffer may have others: the ordinary write sends them there all the same.
         internal bool TryLandChangedStoreBytes(ulong address, ReadOnlySpan<byte> data)
         {
             var size = (ulong)data.Length;
-            if (size == 0 || size > ulong.MaxValue - address || _bufferCache.ImageCache is null || _bufferCache.MayHaveImageBytes(address, size) ||
+            if (size == 0 || size > ulong.MaxValue - address || _bufferCache.ImageCache is null || _bufferCache.MayHaveImageBytes(address, size) || _bufferCache.MayHoldUnseenStores(address, size) ||
                 (_bufferCache.MayHaveGpuDirtyPages(address, size) && _bufferCache.HasGpuDirtyPages(address, size)) || _bufferCache.HasGpuDirtyBytes(address, size))
             {
                 return false;

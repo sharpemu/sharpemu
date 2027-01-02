@@ -219,12 +219,84 @@ public sealed class CommandStreamStoreProtectionTests : IClassFixture<HeadlessVu
         harness.Shutdown();
     }
 
-    private static void LandStore(PresenterUnderTest presenter, ulong label)
+    // The stream resets a counter that a program has counted up through an address. Guest memory still holds the value of the reset, so only the buffer can tell that
+    // the store changes anything. What is bound next has to read it. told: a scan has told of the program's store, and the page stayed the CPU's, which had written
+    // the word beside.
+    [Theory]
+    [InlineData("a store", false)]
+    [InlineData("a store", true)]
+    [InlineData("a store of a kernel", false)]
+    [InlineData("a store of a kernel", true)]
+    [InlineData("a store behind another queue's label", false)]
+    [InlineData("a store behind another queue's label", true)]
+    public void AStoreOfTheOldValueReachesTheBufferWhereAProgramHasStored(string kind, bool told)
+    {
+        if (_vulkan is null || !OperatingSystem.IsWindows())
+            return;
+
+        using var presenter = new PresenterUnderTest(_vulkan);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var counter = address + 0x100;
+        harness.Write(counter, [1, 0, 0, 0]);
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var owner = harness.Worker.Run(() =>
+            {
+                var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false);
+                // Programs store there.
+                harness.Cache.NoteDeviceAddressWrites(address + 0x8000, 0x1000);
+                harness.StoreUnnoticed(buffer, offset + 0x100, 7);
+                return buffer;
+            });
+            if (told)
+            {
+                Assert.True(harness.Store.MarkCpuStore(counter + 4, 4));
+                harness.Write(counter + 4, [5, 0, 0, 0]);
+                harness.Worker.Run(() =>
+                {
+                    harness.Cache.ProcessPendingFaultBuffer();
+                    harness.Scheduler.Finish();
+                    harness.Scheduler.RunCompletedOperations();
+                    harness.Cache.NoteDeviceAddressWrites(address, 0x1000);
+                });
+                Assert.False(harness.Cache.HasUnreportedStores);
+                Assert.False(harness.Cache.HasGpuDirtyPages(address, 0x1000));
+            }
+
+            if (kind != "a store behind another queue's label") LandStore(presenter, counter, kernel: kind == "a store of a kernel");
+            else
+            {
+                harness.Worker.Run(() =>
+                {
+                    var host = (ICommandStreamHost)presenter.Instance;
+                    var label = address + 0xC000;
+                    Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 9, WaitForGpu: true)));
+                    Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                    Assert.True(host.TryDeferOrderedWrite(0, counter, [1, 0, 0, 0]));
+                    harness.Scheduler.FinishMemoryAccess();
+                });
+            }
+
+            _ = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 0x10000, isWritten: false, allowStream: false));
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.ReadBack(owner, owner.Offset(counter), 4));
+            Assert.Equal(new byte[] { 1, 0, 0, 0 }, harness.ReadBacking(counter, 4));
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(null);
+        }
+
+        harness.Shutdown();
+    }
+
+    private static void LandStore(PresenterUnderTest presenter, ulong label, bool kernel = false)
     {
         var harness = presenter.Harness;
         var thread = NewCommandThread(presenter);
         PresenterUnderTest.AsCommandProducer(thread, () =>
-            CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [label, new byte[] { 1, 0, 0, 0 }, false]));
+            CommandThreadType.GetMethod("PostOwnedWrite")!.Invoke(thread, [label, new byte[] { 1, 0, 0, 0 }, kernel]));
         var stores = (IEnumerable)CommandThreadType.GetField("_pendingWrites", PresenterUnderTest.InstanceMembers)!.GetValue(thread)!;
         var store = Assert.Single(stores.Cast<object>());
         harness.Worker.Run(() => CommandThreadType.GetMethod("Execute", PresenterUnderTest.InstanceMembers)!.Invoke(thread, [store]));

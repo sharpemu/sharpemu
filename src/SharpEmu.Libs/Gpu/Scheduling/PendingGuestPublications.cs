@@ -40,7 +40,7 @@ internal sealed class PendingGuestPublications
         internal Action<ReadOnlySpan<Entry>>? Land;
         internal Entry? LandsWith => HeldWrite ? After : this;
         internal long LandingOrdinal => LandsWith?.Ordinal ?? 0;
-        // The place of the write among the items of the command thread.
+        // The place of the item that records it among those of the command thread, 0 where that is not known.
         internal long Sequence;
         internal ulong Value;
         // A dump: one word for each bit of the mask, this far apart. The first takes Value, the samples, once they are counted.
@@ -342,6 +342,37 @@ internal sealed class PendingGuestPublications
         }
     }
 
+    // Where the entries over a range stand for an item of a recording, the hardest to deal with last.
+    internal enum Place
+    {
+        // None in front of the item. What the command thread has read since lands behind it.
+        Clear,
+        AheadOfRecording,
+        InRecording,
+        Unknown,
+    }
+
+    // first: the first item of the recording. A time of NoteTimeRead does not count. includeLabels as in HasOverlap.
+    internal Place PlaceOf(ulong address, ulong size, long first, long sequence, bool includeLabels = true)
+    {
+        if (size == 0 || address > ulong.MaxValue - size || (!includeLabels && !HoldsGpuReads && _failure is null) ||
+            !MayOverlap(address, size)) return Place.Clear;
+        var latest = Place.Clear;
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            foreach (var entry in FindOverlaps(address, size, ordered: false))
+            {
+                if (!includeLabels && !entry.HeldFromGpu) continue;
+                var place = entry.Sequence == 0 ? Place.Unknown : entry.Sequence >= sequence ? Place.Clear
+                    : entry.Sequence < first ? Place.AheadOfRecording : Place.InRecording;
+                if (place > latest) latest = place;
+            }
+        }
+
+        return latest;
+    }
+
     internal int Count { get { lock (_gate) return _entries.Count; } }
 
     // The command processor sees deferred label bytes at once; a pending dump hides the range.
@@ -403,14 +434,14 @@ internal sealed class PendingGuestPublications
         }
     }
 
-    internal Entry Add(int queue, ulong address, ulong size)
+    internal Entry Add(int queue, ulong address, ulong size, long sequence = 0)
     {
         if (size == 0 || address > ulong.MaxValue - size)
             throw new ArgumentOutOfRangeException(nameof(size));
         lock (_gate)
         {
             ThrowIfFailed();
-            var entry = new Entry(queue, address, size);
+            var entry = new Entry(queue, address, size) { Sequence = sequence };
             Track(entry);
             return entry;
         }
@@ -437,7 +468,7 @@ internal sealed class PendingGuestPublications
     internal bool ForwardHeldWrites { get; set; } = DefaultForwardHeldWrites;
 
     // It lands together with the newest of what the queue follows or has read, and what is still to land in its range.
-    internal Entry AddWrite(int queue, ulong address, ulong size, byte[]? payload = null, Entry? after = null)
+    internal Entry AddWrite(int queue, ulong address, ulong size, byte[]? payload = null, Entry? after = null, long sequence = 0)
     {
         if (size == 0 || address > ulong.MaxValue - size)
             throw new ArgumentOutOfRangeException(nameof(size));
@@ -448,7 +479,7 @@ internal sealed class PendingGuestPublications
             if (_ownRead.GetValueOrDefault(queue) is { Completed: false } own && !(after?.Ordinal > own.Ordinal)) after = own;
             foreach (var pending in FindOverlaps(address, size))
                 if (pending.LandsWith is { Completed: false } first && !(after?.Ordinal > first.Ordinal)) after = first;
-            var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload, After = after };
+            var entry = new Entry(queue, address, size) { HeldWrite = true, Payload = payload, After = after, Sequence = sequence };
             Track(entry);
             return entry;
         }
@@ -553,7 +584,8 @@ internal sealed class PendingGuestPublications
         }
     }
 
-    internal Entry? AddAfterPending(int queue, ulong address, ulong size, ulong value = 0, bool requireCompletion = false, bool clock = false)
+    internal Entry? AddAfterPending(int queue, ulong address, ulong size, ulong value = 0, bool requireCompletion = false, bool clock = false,
+        long sequence = 0)
     {
         if (address > ulong.MaxValue - size) throw new ArgumentOutOfRangeException(nameof(size));
         lock (_gate)
@@ -565,6 +597,7 @@ internal sealed class PendingGuestPublications
                 DeferredLabel = size != 0,
                 Value = size == sizeof(uint) ? (uint)value : value,
                 Clock = clock,
+                Sequence = sequence,
             };
             Track(entry);
             return entry;

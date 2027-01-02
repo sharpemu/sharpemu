@@ -291,6 +291,14 @@ public static class ViewFormatRules
         _ => Format.Undefined,
     };
 
+    // The integer format that loads and stores the bits of a whole color texel.
+    public static Format TexelBitsFormat(Format imageFormat) => FormatClass(imageFormat) switch
+    {
+        Bit64 => Format.R32G32Uint,
+        Bit128 => Format.R32G32B32A32Uint,
+        _ => PackedStorageFormat(imageFormat),
+    };
+
     public static bool IsSupportedSampledColorView(Format imageFormat, Format viewFormat, uint swizzle) =>
         IsValidSwizzle(swizzle) && AreCompatible(imageFormat, viewFormat);
 

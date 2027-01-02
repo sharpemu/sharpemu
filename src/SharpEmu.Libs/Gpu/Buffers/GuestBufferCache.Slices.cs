@@ -23,8 +23,8 @@ internal sealed class RecordedBufferReadPlan
     private List<BufferSliceUse>? _journal;
     private int _length;
 
-    internal bool Matches(List<BufferSliceUse> journal) =>
-        ReferenceEquals(_journal, journal) && _length == journal.Count && Runs.Count != 0;
+    internal bool Matches(List<BufferSliceUse> journal, int left) =>
+        ReferenceEquals(_journal, journal) && _length == journal.Count - left && Runs.Count != 0;
 
     internal void Clear()
     {
@@ -38,12 +38,13 @@ internal sealed class RecordedBufferReadPlan
         use.Address != 0 && use.Size != 0 && use.Size <= ulong.MaxValue - use.Address &&
         use.Buffer is not null && use.Buffer.IsInBounds(use.Address, use.Size);
 
-    internal void Build(List<BufferSliceUse> journal)
+    // left: the last uses, which the join does not apply.
+    internal void Build(List<BufferSliceUse> journal, int left = 0)
     {
         Clear();
         _journal = journal;
-        _length = journal.Count;
-        var uses = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(journal);
+        _length = journal.Count - left;
+        var uses = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(journal)[.._length];
         for (var first = 0; first + 1 < uses.Length;)
         {
             if (!CanGroup(uses[first]) || !CanGroup(uses[first + 1]))
@@ -135,6 +136,30 @@ public sealed class BufferSnapshot
         return index < Count && _addresses[index] < address + size;
     }
 
+    // Where the last buffer in front of the address ends, or zero.
+    internal ulong PreviousEnd(ulong address)
+    {
+        var index = Array.BinarySearch(_ends, address);
+        index = index < 0 ? ~index - 1 : index;
+        return index < 0 ? 0 : _ends[index];
+    }
+
+    // Where the first buffer behind the address begins, or the end.
+    internal ulong NextStart(ulong address, ulong end)
+    {
+        var index = Array.BinarySearch(_addresses, address);
+        index = index < 0 ? ~index : index + 1;
+        return index < Count ? Math.Min(_addresses[index], end) : end;
+    }
+
+    // The first address that no buffer holds, or the end.
+    internal ulong FindGap(ulong address, ulong end)
+    {
+        var index = Array.BinarySearch(_ends, address);
+        for (index = index < 0 ? ~index : index + 1; address < end && index < Count && _addresses[index] <= address; index++) address = _ends[index];
+        return Math.Min(address, end);
+    }
+
     public bool TryFind(ulong address, ulong size, out GpuBuffer buffer, out ResourceSlotIdentifier identifier)
     {
         buffer = null!;
@@ -214,20 +239,22 @@ public sealed unsafe partial class GuestBufferCache
         }
 
         Volatile.Write(ref _snapshot, snapshot);
+        ForgetPublishedAhead();
         return snapshot;
     }
 
     private readonly List<ulong> _snapshotChanges = [];
 
-    // Whether today's obtain would copy the range into the stream ring instead of binding the cache.
-    public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer) =>
+    // Whether today's obtain would copy the range into the stream ring instead of binding the cache. storesOnTheWay: the stream has a program in front of the
+    // reader that stores through addresses, and the render thread has not got to it.
+    public bool PrefersStreamCopy(ulong guestAddress, ulong size, bool isTexelBuffer, bool storesOnTheWay = false) =>
         _tracker.MayHaveCpuDirtyPages(guestAddress, size) &&
         (size <= CachingPageSize || (!isTexelBuffer && _tracker.IsCpuWriteHotRange(guestAddress, size))) &&
-        GuestHoldsBytes(guestAddress, size);
+        GuestHoldsBytes(guestAddress, size, storesOnTheWay);
 
-    public bool GuestHoldsBytes(ulong guestAddress, ulong size) =>
+    public bool GuestHoldsBytes(ulong guestAddress, ulong size, bool storesOnTheWay = false) =>
         !(_tracker.MayHaveGpuDirtyPages(guestAddress, size) && _tracker.HasGpuDirtyPages(guestAddress, size)) &&
-        !_storeDiff.AnyTracked(guestAddress, size) && !(_faults.HasUnpublishedWrites && _storeDiff.AnyKept(guestAddress, size));
+        !_storeDiff.AnyTracked(guestAddress, size) && !((storesOnTheWay || _faults.HasUnpublishedWrites) && _storeDiff.AnyKept(guestAddress, size));
 
     public bool MayHaveImageBytes(ulong guestAddress, ulong size) => RequireImageCache().MayHaveImageBytes(guestAddress, size);
 
@@ -276,16 +303,11 @@ public sealed unsafe partial class GuestBufferCache
     internal bool TryLandRecordedStore(ulong address, ReadOnlySpan<byte> data)
     {
         var size = (ulong)data.Length;
-        if (_storeDiff.AnyTracked(address, size) || _storeDiff.AnyKept(address, size))
-        {
-            return false;
-        }
-
         CompleteGuestPublications?.Invoke(address, size, PublicationAccess.Write);
         using var claim = ReserveGpuWrite(address, size);
         WithdrawLandings(address, size);
         RequireImageCache().NoteStoreIntoBacking(address, size);
-        if (!_backing.TryWriteBacking(address, data))
+        if (!TryWriteBacking(address, data))
         {
             return false;
         }
@@ -361,19 +383,19 @@ public sealed unsafe partial class GuestBufferCache
     // Only the presenter supplies this proof. Its two read callbacks complete or overlay
     // overlapping dumps. Writes, texel reads and invalidations retain their ordered effects.
     internal int ApplyRecordedBufferUses(List<BufferSliceUse> uses, long serial, long? cleanEpoch,
-        PendingGuestPublications publications, bool graphics = false, RecordedBufferReadPlan? readPlan = null)
+        PendingGuestPublications publications, bool graphics = false, RecordedBufferReadPlan? readPlan = null, int left = 0)
     {
+        var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses)[..^left];
         if (!cleanEpoch.HasValue || !HeldSliceUses || ObtainMemoUse != ObtainMemoMode.On)
         {
-            foreach (var use in uses) ApplySliceUse(in use);
+            foreach (ref readonly var use in journal) ApplySliceUse(in use);
             return 0;
         }
 
         var held = 0;
         var previousOwner = ResourceSlotIdentifier.Invalid;
-        var journal = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(uses);
         var start = 0;
-        if (readPlan is not null && readPlan.Matches(uses))
+        if (readPlan is not null && readPlan.Matches(uses, left))
         {
             foreach (var run in readPlan.Runs)
             {
@@ -475,7 +497,8 @@ public sealed unsafe partial class GuestBufferCache
         _ = ObtainBuffer(use.Address, use.Size, use.Written, use.Texel, allowStream: false, reportsPages: use.ReportsPages);
         if (use.InvalidateImages)
         {
-            RequireImageCache().InvalidateMemoryFromGpu(use.Address, use.Size);
+            // The join has published them (PublishInFront).
+            RequireImageCache().InvalidateMemoryFromGpuAfterPublish(use.Address, use.Size);
         }
         else if (use.Written)
         {

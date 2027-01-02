@@ -16,7 +16,8 @@ public sealed partial class GuestImageCacheTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public unsafe void AFormattedWriteOverPartOfAnImageEndsWithTheSameTexelsPublishedByRows(bool dccFill)
+    [InlineData(false, true)]
+    public unsafe void AFormattedWriteOverPartOfAnImageEndsWithTheSameTexelsPublishedByRows(bool dccFill, bool held = false)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         var saved = GuestImageCache.PartialPublish;
@@ -53,10 +54,18 @@ public sealed partial class GuestImageCacheTests
                 }
 
                 harness.Images.PublishImagesUnderFormattedWrite(window, windowSize, computeStage: true);
+                // A fill in front of the program returns its own rows only.
+                if (held)
+                {
+                    harness.Images.HoldRows();
+                    harness.Cache.FillDccMetadata(address + 3 * RowsBlockBytes, 0x1000, 0);
+                }
+
                 var (buffer, offset) = harness.Cache.ObtainBuffer(window, windowSize, isWritten: true, isTexelBuffer: true);
                 harness.Images.InvalidateMemoryFromGpuAfterPublish(window, windowSize);
                 buffer.Fill(offset, windowSize, 0x12345678);
-                harness.Images.CompletePendingRows();
+                if (held) harness.Images.ReturnHeldRows();
+                else harness.Images.CompletePendingRows();
             });
 
             Assert.True(image.IsGpuModified);
@@ -75,10 +84,8 @@ public sealed partial class GuestImageCacheTests
                 }
             }
 
-            // The rows leave the image and return through one scratch.
-            var tiler = harness.Images.TilerForTest;
-            Assert.True(harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
-            Assert.Equal(0UL, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
+            // The rows leave the image and return without a scratch.
+            Assert.Equal(0UL, harness.Worker.Run(() => harness.Images.TilerForTest.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
             harness.Shutdown();
             _vulkan.AssertNoValidationMessages();
         }
@@ -192,8 +199,12 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
-    [Fact]
-    public unsafe void ADenseWriteOverWholeRowsOfAnImageReturnsThemWithoutDownloadingThemFirst()
+    // The buffer never gets the rows of an image that a program overwrites as a whole. When the segment of the program is refused, the image keeps its own.
+    [Theory]
+    [InlineData("runs")]
+    [InlineData("refused")]
+    [InlineData("refused, held")]
+    public unsafe void ADenseWriteOverWholeRowsOfAnImageReturnsThemWithoutDownloadingThemFirst(string segment)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var harness = new CacheHarness(_vulkan);
@@ -219,6 +230,15 @@ public sealed partial class GuestImageCacheTests
         {
             using var dense = GuestImageCache.DenseWrite(window, RowsBlockBytes);
             harness.Images.PublishImagesUnderFormattedWrite(window, RowsBlockBytes, computeStage: true);
+            if (segment != "runs")
+            {
+                if (segment.Contains("held")) harness.Images.HoldRows();
+                harness.Images.ForgetRows();
+                harness.Images.CompletePendingRows();
+                harness.Images.ReturnHeldRows();
+                return;
+            }
+
             var (buffer, offset) = harness.Cache.ObtainBuffer(window, RowsBlockBytes, isWritten: true, isTexelBuffer: true);
             harness.Images.InvalidateMemoryFromGpuAfterPublish(window, RowsBlockBytes);
             buffer.Fill(offset, RowsBlockBytes, 0x12345678);
@@ -229,8 +249,9 @@ public sealed partial class GuestImageCacheTests
         Assert.True(image.IsGpuModified);
         Assert.False(image.IsBufferModified);
         var texels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, uint>(harness.ReadImageBytes(image)).ToArray();
-        Assert.Equal((int)(RowsBlockBytes / 4), texels.Count(texel => texel == 0x12345678u));
-        Assert.Equal((int)(2 * RowsBlockBytes / 4), texels.Count(texel => texel == 0x77777777u));
+        var rows = segment == "runs" ? 1 : 0;
+        Assert.Equal(rows * (int)(RowsBlockBytes / 4), texels.Count(texel => texel == 0x12345678u));
+        Assert.Equal((3 - rows) * (int)(RowsBlockBytes / 4), texels.Count(texel => texel == 0x77777777u));
         harness.Shutdown();
     }
 
@@ -265,5 +286,100 @@ public sealed partial class GuestImageCacheTests
         Assert.Equal((int)(RowsBlockBytes / 4), texels.Count(texel => texel == 0x12345678u));
         Assert.Equal((int)(2 * RowsBlockBytes / 4), texels.Count(texel => texel == 0x77777777u));
         harness.Shutdown();
+    }
+
+    // A title keeps the keys of a surface in the memory of an older target, which takes them over when they are filled. A copy of the target back to
+    // memory changes them only if it was written again.
+    [Theory]
+    [InlineData(true, true, false)]
+    [InlineData(true, true, true)]
+    [InlineData(true, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(false, true, true)]
+    [InlineData(false, false, false)]
+    [InlineData(false, false, true)]
+    public void WhatWasFilledInTheMemoryOfAnImageStaysKnownWhenTheImageIsPublished(bool rows, bool inGuestMemory, bool writtenAgain)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var (cache, images) = (harness.Cache, harness.Images);
+        var address = harness.MapBacked(8 * RowsBlockBytes, ReadWrite);
+        harness.Write(address, new byte[8 * RowsBlockBytes]);
+        var request = LinearRequest(address, 8 * RowsBlockBytes, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(128, 1024, 1), 1, 4, 1);
+        request.Description.TileMode = GuestTileMode.RenderTarget;
+        var id = harness.Acquire(ref request);
+        var image = harness.Image(id);
+        void Fill(ulong target, ulong size, uint value, bool formatted)
+        {
+            if (formatted) images.PublishImagesUnderFormattedWrite(target, size, computeStage: true);
+            else images.PublishImagesUnderRawWrite(target, size);
+            var (buffer, offset) = cache.ObtainBuffer(target, size, isWritten: true, isTexelBuffer: formatted);
+            if (formatted) images.InvalidateMemoryFromGpuAfterPublish(target, size);
+            else images.InvalidateMemoryCopiesFromGpu(target, size);
+            buffer.Fill(offset, size, value);
+            images.CompletePendingRows();
+            cache.NoteGpuFill(target, size, value);
+        }
+
+        const ulong size = 0x3000;
+        var keys = address + RowsBlockBytes + 0x1000;
+        ClearColor(harness, id, 0x77777777);
+        harness.Worker.Run(() =>
+        {
+            if (inGuestMemory) cache.FillDccMetadata(keys, size, 0x80808080);
+            else Fill(keys, size, 0x80808080, formatted: true);
+            Assert.Equal(!inGuestMemory, cache.HasGpuDirtyBytes(keys, size));
+        });
+        Assert.True(image.IsGpuModified);
+        if (writtenAgain) ClearColor(harness, id, 0x11111111);
+
+        harness.Worker.Run(() =>
+        {
+            Fill(keys + 0x8000, 0x1000, 5, formatted: rows);
+            Assert.Equal(rows, image.IsGpuModified);
+            Assert.Equal(writtenAgain || !inGuestMemory, cache.HasGpuDirtyBytes(keys, size));
+            Assert.True(cache.HasGpuDirtyBytes(keys + size, 0x1000));
+            var tick = harness.Scheduler.CurrentTick;
+            cache.ReadMemory(keys, size);
+            Assert.Equal(!writtenAgain, tick == harness.Scheduler.CurrentTick);
+        });
+
+        Assert.All(harness.ReadBacking(keys, (int)size), value => Assert.Equal(writtenAgain ? 0x11 : 0x80, value));
+        var (published, start) = harness.Worker.Run(() => cache.ObtainBuffer(keys, size, isWritten: false, allowStream: false));
+        Assert.All(harness.ReadBufferBytes(published, start, size), value => Assert.Equal(writtenAgain ? 0x11 : 0x80, value));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // The target was read back before the fill, and that lands behind it. Memory held the word already, so the landing cannot tell that the word is newer.
+    [Fact]
+    public void AnOlderReadbackOfAnImageDoesNotHideWhatWasFilledInItsMemory()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var (cache, images) = (harness.Cache, harness.Images);
+        var address = harness.MapBacked(8 * RowsBlockBytes, ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x80, (int)(8 * RowsBlockBytes)).ToArray());
+        var request = LinearRequest(address, 8 * RowsBlockBytes, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(128, 1024, 1), 1, 4, 1);
+        request.Description.TileMode = GuestTileMode.RenderTarget;
+        var id = harness.Acquire(ref request);
+        ClearColor(harness, id, 0x77777777);
+        const ulong size = 0x3000;
+        var keys = address + RowsBlockBytes + 0x1000;
+        harness.Worker.Run(() =>
+        {
+            Assert.True(images.TryDownloadForTest(id));
+            cache.FillDccMetadata(keys, size, 0x80808080);
+            images.PublishImagesUnderFormattedWrite(keys + 0x8000, 0x1000, computeStage: true);
+            images.CompletePendingRows();
+        });
+        harness.Finish();
+        harness.Worker.Run(() => cache.ReadMemory(keys, size));
+        Assert.All(harness.ReadBacking(keys, (int)size), value => Assert.Equal(0x80, value));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
     }
 }

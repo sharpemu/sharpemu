@@ -4,6 +4,7 @@
 using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -57,6 +58,10 @@ public class ShaderProgramInfo
     public uint UserDataCount { get; init; }
     internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }
     internal ShaderResourcePlan? Plan { get; init; }
+    private SnapshotAddressWindows.AddressBase[]? _uncountedBuffers;
+    // Where the V#s start whose record count only the running program knows (ShaderResourcePlan.UncountedBuffers).
+    internal ReadOnlySpan<SnapshotAddressWindows.AddressBase> UncountedBuffers =>
+        _uncountedBuffers ??= SnapshotAddressWindows.FindUncountedBuffers(this);
     public uint ParameterExportMask { get; init; }
     public uint? InputLocationMask { get; init; }
 
@@ -70,6 +75,8 @@ public class ShaderProgramInfo
     public int InstanceOffsetScalarRegister { get; init; } = NoScalarRegister;
     public bool UsesDeviceAddresses { get; init; }
     public bool WritesDeviceAddresses { get; init; }
+    // Its stores through addresses are those of a binding whose record count the host lacked.
+    internal bool StoresForBindings => WritesDeviceAddresses && !UncountedBuffers.IsEmpty;
     public bool CountsThroughDeviceAddresses { get; init; }
     public bool IsLinked { get; init; }
     // A draw or dispatch of it has stored through addresses before.
@@ -572,4 +579,11 @@ public readonly record struct BufferDescriptorWords(uint Word0, uint Word1, uint
 
         return stride == 0 ? records : records * stride;
     }
+
+    // With this mode the GPU checks the index alone, so an offset can run past the last record. Memory this far behind it is followed.
+    private const uint RecordOverrun = 256;
+
+    // The bytes the accesses of the buffer can reach. Those that end in their record end in the last one, too; without a buffer that is not known.
+    public ulong? Reach(ShaderCompiler.Resources.BufferResource? buffer) => Footprint() is { } size
+        ? size != 0 && Stride != 0 && OutOfBounds == 1 && !(buffer?.RecordExtent <= Stride) ? size + RecordOverrun : size : null;
 }

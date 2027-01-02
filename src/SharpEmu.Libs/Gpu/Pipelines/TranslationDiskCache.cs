@@ -640,12 +640,14 @@ internal static class TranslationDiskCache
     private static int Checked(int count) =>
         count is >= 0 and <= MaxEntryBytes ? count : throw new InvalidDataException("Translation cache entry count out of range.");
 
-    // A hit marks its entry used: Trim drops the entries used longest ago.
+    // A hit marks its entry used: Trim drops the entries used longest ago. The day is enough for that order, and writing the
+    // time opens the file once more for every shader of a start.
     private static void MarkUsed(string path)
     {
         try
         {
-            File.SetLastAccessTimeUtc(path, DateTime.UtcNow);
+            var now = DateTime.UtcNow;
+            if (File.GetLastAccessTimeUtc(path).Date != now.Date) File.SetLastAccessTimeUtc(path, now);
         }
         catch (Exception error) when (IsCacheFailure(error))
         {

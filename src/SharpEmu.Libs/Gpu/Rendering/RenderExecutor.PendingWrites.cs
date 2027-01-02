@@ -215,7 +215,7 @@ public sealed partial class RenderExecutor
             }
 
             var descriptor = BufferDescriptorWords.From(buffers[index]);
-            if (descriptor.Address != 0 && descriptor.Footprint() is { } footprint)
+            if (descriptor.Address != 0 && descriptor.Reach(program.Resources?.Info.Buffers[index]) is { } footprint)
             {
                 CollectRange(descriptor.Address, footprint, PendingWriteKind.Buffer, into);
             }

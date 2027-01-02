@@ -290,15 +290,12 @@ public static partial class Gen5SpirvTranslator
                 }
                 case "VCvtF16F32":
                 {
-                    var vector = _module.AddInstruction(
-                        SpirvOp.CompositeConstruct,
-                        _vec2Type,
-                        ApplyOutputModifiers(instruction, GetFloatSource(instruction, 0)),
-                        Float(0));
-                    result = EmitHalfResult(
-                        instruction,
-                        destination,
-                        BitwiseAnd(PackHalves(vector), UInt(0xFFFF)));
+                    var value = ApplyOutputModifiers(instruction, GetFloatSource(instruction, 0));
+                    var half = _request.NativeFloat16Conversions
+                        ? EmitNativeFloatToHalf(Bitcast(_uintType, value))
+                        : BitwiseAnd(PackHalves(_module.AddInstruction(
+                            SpirvOp.CompositeConstruct, _vec2Type, value, Float(0))), UInt(0xFFFF));
+                    result = EmitHalfResult(instruction, destination, half);
                     break;
                 }
                 case "VCvtF32F16":
@@ -2560,9 +2557,9 @@ public static partial class Gen5SpirvTranslator
         // f32 fma and simplify the rebuilt terms), collapsing the residual to
         // zero. Observed on AMD RDNA3 Windows: the pinned midpoint case decays
         // to the double-rounded result unless every op in the chain is marked.
-        private uint EmitPreciseFloat(SpirvOp operation, uint left, uint right)
+        private uint EmitPreciseFloat(SpirvOp operation, uint left, uint right, uint? resultType = null)
         {
-            var value = _module.AddInstruction(operation, _floatType, left, right);
+            var value = _module.AddInstruction(operation, resultType ?? _floatType, left, right);
             _module.AddDecoration(value, SpirvDecoration.NoContraction);
             return value;
         }
@@ -2834,13 +2831,14 @@ public static partial class Gen5SpirvTranslator
             return Bitcast(_uintType, _module.AddInstruction(SpirvOp.FConvert, _floatType, half));
         }
 
-        // EmitFloatToHalf with NativeFloat16Conversions. OpFConvert rounds to nearest even, makes f16 denormals and overflows
-        // to infinity.
+        // Some drivers bypass the f16 rounding when the next instruction widens the result.
+        // Adding -0 in f16 keeps the conversion and preserves both zero signs under round-to-nearest.
         private uint EmitNativeFloatToHalf(uint bits)
         {
             var half = HalfType();
+            var rounded = _module.AddInstruction(SpirvOp.FConvert, half, Bitcast(_floatType, bits));
             return Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type,
-                _module.AddInstruction(SpirvOp.FConvert, half, Bitcast(_floatType, bits)), _module.Constant(half, 0)));
+                _module.AddInstruction(SpirvOp.FAdd, half, rounded, HalfConstant(0x8000)), HalfConstant(0)));
         }
 
         private uint _packHalves;
@@ -3003,7 +3001,8 @@ public static partial class Gen5SpirvTranslator
             var value = instruction.Opcode switch
             {
                 "VPkAddF16" => _module.AddInstruction(SpirvOp.FAdd, _half2Type, left, right),
-                "VPkMulF16" => _module.AddInstruction(SpirvOp.FMul, _half2Type, left, right),
+                // Round both products to half before a later packed FMA can absorb the multiply.
+                "VPkMulF16" => EmitPreciseFloat(SpirvOp.FMul, left, right, _half2Type),
                 "VPkFmaF16" => FusedHalfMultiplyAdd(_half2Type, left, right, addend),
                 _ => EmitPackedF16MinMax(left, right, instruction.Opcode == "VPkMaxF16", _half2Type, bool2),
             };
@@ -5710,8 +5709,11 @@ public static partial class Gen5SpirvTranslator
         {
             if (TryGetNativeHalfSources(instruction, 2, selects: false, out var halves))
             {
-                return EmitNativeHalfResult(instruction, destination,
-                    _module.AddInstruction(operation, _halfType, halves[reverse ? 1 : 0], halves[reverse ? 0 : 1]));
+                // A mixed-precision consumer must widen the rounded half product.
+                var value = operation == SpirvOp.FMul
+                    ? EmitPreciseFloat(operation, halves[0], halves[1], _halfType)
+                    : _module.AddInstruction(operation, _halfType, halves[reverse ? 1 : 0], halves[reverse ? 0 : 1]);
+                return EmitNativeHalfResult(instruction, destination, value);
             }
 
             var left = GetFloat16Source(instruction, reverse ? 1 : 0);

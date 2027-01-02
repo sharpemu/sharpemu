@@ -58,7 +58,6 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private ulong _memoryPressureBytes = 1536 * MiB;
     private ulong _criticalMemoryBytes = 3072 * MiB;
     private ulong _collectionTick;
-    private uint _queryEpoch;
     private bool _readbackLinearImages;
     private bool _disposed;
     private readonly Action _reportAllocationFailure;
@@ -845,7 +844,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // A stencil view (R8 or S8) of a registered depth image's stencil plane reads the stencil the GPU wrote there. The
     // plane's record (AssociateStencilRange) holds no format of its own, so a backing match never selects it, and an
     // ordinary image made over the plane holds the guest's older bytes. The record leads to the depth image
-    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage).
+    // (ImageRequestBuilders.ValidateTextureOwner), whose stencil the binding copies (AcquireStencilStorage). A view the depth
+    // image cannot give (of a volume, a row of texels) is one of another texture, in memory the depth target no longer uses.
     private static bool ReadsStencilPlane(in ImageRequest request) =>
         request.Role is ImageRole.Texture or ImageRole.StorageImage && ViewFormatRules.IsStencilViewFormat(request.View.Format);
 
@@ -861,7 +861,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
 
         return depth.Description.IsDepth && depth.Description.HasStencil &&
             depth.Description.Stencil.Address == wanted.Data.Address && wanted.Data.Size <= depth.Description.Stencil.Size &&
-            depth.Backing.ImageType == ImageType.Type2D && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
+            wanted.Type == GuestImageType.Color2D && depth.SupportsViewType(request.View) && depth.Backing.Samples == 1 && depth.Backing.MipLevels == 1 &&
             wanted.Samples <= 1 && wanted.Resources.Levels == 1 && wanted.Resources.Layers == depth.Backing.Layers &&
             wanted.Extent.Width <= depth.Backing.Extent.Width && wanted.Extent.Height <= depth.Backing.Extent.Height;
     }
@@ -1113,7 +1113,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     // A bind that writes neither aspect (a depth test without depth or stencil writes) leaves the write order
     // alone: after a colour write over the same memory, the colour target stays the newer of a kept pair (NewerKeptAlias).
     // The stencil plane is claimed only by a bind that tests or writes stencil (DepthTargetUse).
-    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use)
+    // depthClear: what the pass loads where the HTile reads as cleared.
+    internal ImageView AcquireDepthTargetView(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse use, float? depthClear = null)
     {
         if (SubmissionScheduler.ReadOnlyThread)
         {
@@ -1138,7 +1139,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
 
             TouchImage(image);
-            AcquireDepthTargetCore(imageIdentifier, image, in request, use, use.WritesAnyAspect);
+            AcquireDepthTargetCore(imageIdentifier, image, in request, use, use.WritesAnyAspect, depthClear);
             return image.GetOrCreateView(request.View);
         }
         finally
@@ -1163,7 +1164,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         if (stencil) TakeStencilOwnership(imageIdentifier, image);
     }
 
-    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes)
+    private void AcquireDepthTargetCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, DepthTargetUse use, bool writes, float? depthClear)
     {
         // Before the sequence below moves on, and before the new plane's bytes replace the aspect.
         if (request.Description.HasStencil && image.Description.HasStencil &&
@@ -1182,14 +1183,18 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         image.Uses.DepthTarget = true;
         image.DepthStorageCopies = 0;
         TraceVolumeState("depth-acquire", image, request);
-        RefreshFromGuest(imageIdentifier, request);
+        var stale = NeedsRefresh(imageIdentifier, out _);
+        // A registration made here can start as cleared without a fill that says so.
+        var filled = false;
+        SurfaceMetadata? metadata = null;
         TraceMetadataBinding(request);
         if (request.Description.HasMetadata)
         {
             image.Description.Metadata = request.Description.Metadata;
             var address = request.Description.Metadata.Range.Address;
             IncludeMetadataWriteRange(address, request.Description.Metadata.Range.Size);
-            if (!_surfaceMetadata.TryGetValue(address, out var metadata))
+            var filledBefore = false;
+            if (!_surfaceMetadata.TryGetValue(address, out metadata))
             {
                 metadata = new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask };
                 _surfaceMetadata.Add(address, metadata);
@@ -1203,7 +1208,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
             else if (metadata.Kind == SurfaceMetadataKind.PendingDcc)
             {
-                // A pending DCC fill uses the DCC encoding; known or not, it must not become HTile state.
+                // The DCC clear state of the fill says nothing here. Its words in memory are the HTile the guest cleared before this bind.
+                filledBefore = true;
                 metadata.Invalidated = false;
                 metadata.Kind = SurfaceMetadataKind.HTile;
                 metadata.ClearMask = image.Description.HtileClearMask;
@@ -1213,8 +1219,14 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             }
             else if (metadata.Kind != SurfaceMetadataKind.HTile)
             {
+                // A fill of native color metadata leaves its words in memory, too.
+                filledBefore = metadata.NativeColorClear;
                 metadata = ReplaceSurfaceMetadata(address, metadata,
                     new SurfaceMetadata { Kind = SurfaceMetadataKind.HTile, ClearMask = image.Description.HtileClearMask });
+            }
+            else
+            {
+                filled = true;
             }
             metadata.SliceCount = image.Description.Resources.Layers;
             // The bound size alone: the registration outlives the other sizes of its surface. A view of the first layers names their part.
@@ -1228,9 +1240,15 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                 metadata.StaleSliceSize = request.Description.Metadata.Range.Size / Math.Max(1u, request.Description.Resources.Layers);
             }
 
+            if (filledBefore) filled = TakeFilledHtile(address, metadata);
             ApplyMaskedHtileDepthClear(address, metadata);
             image.MetadataRegistration = metadata;
             NoteHtileRegistered(address, metadata);
+        }
+
+        if (stale)
+        {
+            RefreshDepth(imageIdentifier, image, request, filled && ClearsImage(metadata!, image, request) ? depthClear : null);
         }
 
         if (request.Description.HasStencil)
@@ -1424,6 +1442,8 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         // lookups and in the bindless heap elements of either image (VulkanVideoPresenter.RefreshChangedHeapImages).
         var newest = advanceOrder && image.KeptAlias is { Registered: true } alias && alias.GpuWriteSequence > image.GpuWriteSequence;
         _pageOwners.NoteGpuWrite(image.Description.Data.Address, image.Description.Data.Size);
+        // So does the first write to one of two dimension twins: the other is stale from now on.
+        if (image.DimensionTwin is { DimensionTwinStale: false }) InvalidateLookups(image.Description.Data.Address, image.Description.Data.End);
         image.MarkGpuModified(packedAttachment, firstLayer, layerCount, advanceOrder, by);
         if (!advanceOrder)
         {
@@ -1466,6 +1486,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             throw SubmissionScheduler.Fatal($"GPU ownership needs a native image or a stencil association: address=0x{image.Description.Data.Address:X16}.");
         }
 
+        if (image.IsBufferModified || image.IsCpuDirty)
+        {
+            image.NoteLayersOverwritten(image.Description.Data.Address, image.Description.Data.Size);
+        }
+
         image.ClearBufferModified();
         if (image.IsCpuDirty)
         {
@@ -1473,6 +1498,10 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         }
 
         MarkImageGpuWrite(image, packedAttachment, firstLayer, layerCount, advanceOrder, by: "owner");
+        if (layerCount != uint.MaxValue)
+        {
+            image.NoteLayersDrawn(firstLayer, layerCount);
+        }
     }
 
     private void ValidateRequest(in ImageRequest request)

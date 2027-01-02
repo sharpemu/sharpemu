@@ -162,6 +162,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Committed = false;
                 CommandsRecorded = false;
                 WritesDeviceAddresses = false;
+                StoresForBindings = false;
                 GpuCountedDispatch = false;
                 BindTick = owner._scheduler.CurrentTick;
                 return this;
@@ -189,6 +190,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public bool CommandsRecorded { get; set; }
             public bool WritesDeviceAddresses { get; set; }
+            public bool StoresForBindings { get; set; }
 
             // The dispatch reads group or thread counts only the GPU knows (PrepareIndirectDispatchArguments): it may run no
             // group, so a device-address range that starts unmapped binds nothing (ObtainDeviceAddressRanges).
@@ -457,10 +459,12 @@ internal static unsafe partial class VulkanVideoPresenter
             // A read binding over a range mapped in pieces keeps its whole size: it binds one sparse arena where the
             // mapped pages read their data and the pages between them read zeros (see GuestBufferCache.SparseSpans).
             // The span comes from the kernel's mapping table, whose lock the render thread takes already; a recording worker
-            // leaves the range to it.
+            // binds the range as the render thread last did and leaves one that it has not bound yet to it.
             if (candidate && _worker)
             {
-                throw Serial("partly mapped buffer range", resumable: true);
+                _ = KnownSparseBinding(address, size);
+                sparse = true;
+                return size;
             }
 
             if (candidate && _bufferCache.SparseBindingSize(address, size) is var kept and not 0)
@@ -736,7 +740,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // the metadata). A bind that writes neither aspect leaves the write order alone (GuestImageCache.NewerKeptAlias).
             var use = DepthUseOf(in depth);
             var writes = use.WritesAnyAspect;
-            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use);
+            var view = _imageCache.AcquireDepthTargetView(depth.Image, resolution.Request, use, depth.Target.State.DepthClearValue);
             EnsureBatchedGuestCommands();
             var layer = resolution.Request.View.BaseLayer;
             var layers = resolution.Request.View.LayerCount;
@@ -2037,8 +2041,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 preparation.CommandsRecorded = true;
                 if (preparation.WritesDeviceAddresses)
                 {
-                    if (_worker) Requests.WritesDeviceAddresses = true;
-                    else _bufferCache.NoteDeviceAddressWriter();
+                    if (_worker) (Requests.WritesDeviceAddresses, Requests.StoresForBindings) = (true, Requests.StoresForBindings | preparation.StoresForBindings);
+                    else _bufferCache.NoteDeviceAddressWriter(preparation.StoresForBindings);
                 }
             }
             _perfDrawCount.Increment();
@@ -2306,7 +2310,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public (uint X, uint Y, uint Z) MaxComputeWorkGroupCount => _deviceInfo.MaxComputeWorkGroupCount;
 
-        public void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
+        public void DispatchChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious)
         {
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.DrawRecording);
             if (afterPrevious)

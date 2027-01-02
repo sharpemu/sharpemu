@@ -37,6 +37,9 @@ public interface IGuestImageCache
 
     void InvalidateMemoryFromGpu(ulong address, ulong size);
 
+    // The same where the images were published already. One whose rows are to return keeps the ownership.
+    void InvalidateMemoryFromGpuAfterPublish(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size);
+
     void InvalidateMemoryFromGpuFill(ulong address, ulong size) => InvalidateMemoryFromGpu(address, size);
 
     void CompleteFilledRows() { }

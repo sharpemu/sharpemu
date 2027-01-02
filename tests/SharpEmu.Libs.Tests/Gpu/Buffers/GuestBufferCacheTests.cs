@@ -1634,6 +1634,101 @@ public sealed partial class GuestBufferCacheTests : IClassFixture<HeadlessVulkan
         harness.Shutdown();
     }
 
+    // The sweeps stage too little for the copy workers, so only closing the pages can have called one.
+    [Theory]
+    [InlineData(32, true, false)]
+    [InlineData(128, false, false)]
+    [InlineData(128, true, true)]
+    public void AWindowWithManyPagesToCloseSharesThemWithACopyWorker(int pagesInABlock, bool windowed, bool shared)
+    {
+        if (!GatePrerequisites.Ready(_vulkan) || Environment.ProcessorCount == 1) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(2 * TrackerLayout.BlockBytes, ReadWrite);
+        var size = (ulong)pagesInABlock * TrackerLayout.PageBytes;
+        ulong[] ranges = [address, address + TrackerLayout.BlockBytes];
+        foreach (var range in ranges)
+        {
+            harness.Write(range, Pattern((int)size, (byte)(range >> 22)));
+            harness.Worker.Run(() => harness.Cache.FindBuffer(range, size));
+        }
+
+        List<GuestSpan> spans = [new GuestSpan(address, 2 * TrackerLayout.BlockBytes)];
+        var mapping = GuestBufferCache.MappingKey(spans);
+        harness.Worker.Run(() =>
+        {
+            if (windowed) harness.Cache.PrepareWindowedBda(spans, mapping, mapping);
+            else harness.Cache.PrepareBda(spans, mapping);
+        });
+        foreach (var range in ranges)
+        {
+            Assert.False(harness.Cache.HasCpuDirtyPages(range, size));
+            var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(range, size, false));
+            Assert.Equal(Pattern((int)size, (byte)(range >> 22)), harness.ReadBack(buffer, offset, size));
+        }
+
+        const System.Reflection.BindingFlags hidden = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var workers = typeof(GuestBufferCache).GetField("_sweepCopy", hidden)!.GetValue(harness.Cache)!;
+        // Outside of Windows a sweep has no helpers for this (SweepHelpers).
+        Assert.Equal(shared && OperatingSystem.IsWindows(), workers.GetType().GetField("_helpers", hidden)!.GetValue(workers) is not null);
+        harness.Shutdown();
+    }
+
+    // The guest stores to pages between the ones that several threads close. A program sees every store made in front of its sweep, and none is lost.
+    [Fact]
+    public async Task StoresBetweenPagesThatSeveralThreadsCloseReachTheBuffers()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const ulong size = GuestPageTracker.SharedSweep.ManyParts * TrackerLayout.BlockBytes;
+        const int page = (int)TrackerLayout.PageBytes, guests = 4, stride = guests + 1;
+        var address = harness.MapBacked(size, ReadWrite);
+        var (buffer, offset) = harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, false, allowStream: false));
+        var stored = new int[size / page];
+        var stop = false;
+        bool IsOpen(ulong target) => harness.Protection(target) == HostPageProtection.ReadWrite;
+        void Store(int index, int value)
+        {
+            var target = address + (ulong)index * page;
+            var faults = 0;
+            do
+            {
+                // A page that never opens fails the test instead of hanging it.
+                for (; !IsOpen(target); faults++) Assert.True(harness.WriteFault(target) && faults < 1000);
+                harness.Write(target, BitConverter.GetBytes(value));
+            }
+            while (!IsOpen(target));
+            Volatile.Write(ref stored[index], value);
+        }
+
+        // Each thread has its own pages, next to those of the others and to one that stays closed.
+        var threads = Enumerable.Range(0, guests).Select(guest => Task.Factory.StartNew(() =>
+        {
+            for (var value = 1; !Volatile.Read(ref stop); value++)
+                for (var index = guest; index < stored.Length; index += stride) Store(index, value);
+        }, TaskCreationOptions.LongRunning)).ToArray();
+        void SweepAndCheck()
+        {
+            var before = stored.Select((_, index) => Volatile.Read(ref stored[index])).ToArray();
+            harness.Worker.Run(() => harness.Cache.PrepareBda([new GuestSpan(address, size)]));
+            var held = harness.ReadBack(buffer, offset, size);
+            Assert.DoesNotContain(true, before.Select((value, index) => BitConverter.ToInt32(held, index * page) < value));
+        }
+
+        try
+        {
+            for (var sweep = 0; sweep < 30; sweep++) SweepAndCheck();
+        }
+        finally
+        {
+            Volatile.Write(ref stop, true);
+            await Task.WhenAll(threads);
+        }
+
+        SweepAndCheck();
+        Assert.True(stored.Max() > 1);
+        harness.Shutdown();
+    }
+
     // A device-address sweep stages its buffers together: on the render thread alone for a small sweep,
     // with helper threads once it stages ParallelSweepCopyBytes, and each buffer on its own when the
     // sweep is more than the staging ring takes at once. Each way leaves the bytes in the buffers and the
@@ -3175,6 +3270,58 @@ public sealed partial class GuestBufferCacheTests : IClassFixture<HeadlessVulkan
             for (ulong offset = 0; offset < 0x80000; offset += GuestBufferCache.CachingPageSize)
                 Assert.True(harness.Cache.IsRegionRegistered(backed + offset, GuestBufferCache.CachingPageSize));
         });
+        harness.Shutdown();
+    }
+
+    // The pages behind an address get their buffers before a program runs that uses them, with what guest memory holds. Only those without one
+    // do, no further than a fault would go, and not past the mapped span.
+    [Fact]
+    public void HoldingAnAddressFillsOnlyTheGapsBehindIt()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var cache = harness.Cache;
+        cache.GpuMemory = harness.Gpu;
+        const ulong window = GuestBufferCache.DeviceAddressFaultWindow;
+        var mapped = harness.MapBacked(2 * window, ReadWrite);
+        var end = mapped + 2 * window;
+        var start = mapped + 5 * Page + 0x348;
+        var bytes = Pattern(64, 3);
+        harness.Write(mapped + 7 * Page, bytes);
+        GpuBuffer? Owner(ulong address) => cache.MarkContents(address, 1).Buffer;
+        harness.Worker.Run(() =>
+        {
+            _ = cache.ObtainBuffer(mapped + 4 * Page, 2 * Page, isWritten: false, allowStream: false);
+            _ = cache.ObtainBuffer(mapped + 8 * Page, Page, isWritten: false, allowStream: false);
+            var (first, second) = (Owner(start), Owner(mapped + 8 * Page));
+            Assert.False(cache.HoldsDeviceAddressWindow(start, cache.RefreshSnapshot()));
+
+            cache.HoldDeviceAddressWindow(start);
+            cache.PrepareBda([new GuestSpan(mapped, 2 * window)]);
+            Assert.True(cache.HoldsDeviceAddressWindow(start, cache.RefreshSnapshot()));
+            Assert.Same(first, Owner(start));
+            Assert.Same(second, Owner(mapped + 8 * Page));
+            Assert.Null(Owner(mapped + 3 * Page));
+            for (var page = mapped + 4 * Page; page < start + window; page += Page) Assert.NotNull(Owner(page));
+            Assert.Null(Owner(start + window + Page));
+
+            // Nothing is left to do for the same address, and nothing at all without memory.
+            var buffers = cache.BufferCount;
+            foreach (var address in (ulong[])[start, 0, end, end + window, ulong.MaxValue])
+            {
+                cache.HoldDeviceAddressWindow(address);
+                Assert.True(cache.HoldsDeviceAddressWindow(address, cache.RefreshSnapshot()));
+            }
+
+            Assert.Equal(buffers, cache.BufferCount);
+            cache.HoldDeviceAddressWindow(end - Page);
+            Assert.NotNull(Owner(end - 1));
+            Assert.Equal(buffers + 1, cache.BufferCount);
+        });
+        var filled = Owner(mapped + 7 * Page)!;
+        Assert.Equal(bytes, harness.ReadBack(filled, filled.Offset(mapped + 7 * Page), 64));
+        Assert.Equal(filled.DeviceAddress + filled.Offset(mapped + 7 * Page), BitConverter.ToUInt64(harness.ReadBack(cache.BdaPageTableBuffer,
+            ((mapped + 7 * Page) >> GuestBufferCache.CachingPageBits) * sizeof(ulong), sizeof(ulong))));
         harness.Shutdown();
     }
 

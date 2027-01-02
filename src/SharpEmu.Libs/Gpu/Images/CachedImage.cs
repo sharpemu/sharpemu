@@ -153,7 +153,6 @@ public sealed unsafe partial class CachedImage : IDisposable
     public bool Registered;
     internal GuestImageCache? RegistrationCache;
     internal ResourceSlotIdentifier RegistrationSlot;
-    public uint QueryEpoch;
     public ulong WatchBegin;
     public ulong WatchEnd;
     public ResourceSlotIdentifier DepthOwner;
@@ -198,6 +197,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         {
             DirtyLayers = new LayerSet(Description.Resources.Layers);
             UnwatchedLayers = new LayerSet(Description.Resources.Layers);
+            _drawnLayers = new LayerSet(Description.Resources.Layers);
+            _overwrittenLayers = new LayerSet(Description.Resources.Layers);
         }
 
         if (Description.PixelFormat == Format.Undefined)
@@ -577,6 +578,7 @@ public sealed unsafe partial class CachedImage : IDisposable
             _cpuDirty = true;
             _maybeCpuDirty = false;
             _maybeHashValid = false;
+            KeptLevelBytes = 0;
             DirtyLayers?.Clear();
         }
         else if (GuestRangeOverlap.Pages(held.Address, held.Size, address, size))
@@ -651,6 +653,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         _cpuDirty = false;
         _maybeCpuDirty = false;
         _maybeHashValid = false;
+        KeptLevelBytes = 0;
         DirtyLayers?.Clear();
         LastCpuWriteAddress = 0;
         LastCpuWriteSize = 0;
@@ -838,7 +841,12 @@ public sealed unsafe partial class CachedImage : IDisposable
     public void MarkBufferModified(bool ranged = false)
     {
         _bufferModified = true;
-        _bufferWritesWhole |= !ranged;
+        if (!ranged)
+        {
+            _bufferWritesWhole = true;
+            _drawnLayers?.Clear();
+        }
+
         Interlocked.Increment(ref _bufferModificationMarks);
     }
 
@@ -878,7 +886,18 @@ public sealed unsafe partial class CachedImage : IDisposable
     {
         var begin = Math.Max(address, Description.Data.Address);
         var end = Math.Min(address + size, Description.Data.Address + Description.Data.Size);
-        if (end <= begin || _bufferWritesWhole)
+        if (end <= begin)
+        {
+            return;
+        }
+
+        if (_drawnLayers is { Any: true })
+        {
+            var (firstLayer, lastLayer) = LayersIn(begin, end - begin);
+            _drawnLayers.Remove(firstLayer, lastLayer);
+        }
+
+        if (_bufferWritesWhole)
         {
             return;
         }

@@ -1214,6 +1214,51 @@ public sealed unsafe partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // Rows of one pitch hold 16-bit surfaces of several widths. A depth target with a stencil plane, which has a wider host format, takes the texels that
+    // a color image of another width has left there, and a color image takes them back.
+    [Theory]
+    [InlineData(60u, 100u)]
+    [InlineData(100u, 60u)]
+    public void D16Fallback_CopiesThePartThatBothWidthsHave(uint colorWidth, uint depthWidth)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (SupportedStencilFormat(_vulkan, SampleCountFlags.Count1Bit) is Format.Undefined or Format.D16UnormS8Uint) return;
+        using var fatal = new FatalScope();
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x40000, ReadWrite);
+        CachedImage Color()
+        {
+            var request = ImageRequestBuilders.Texture(RegisterWords.Texture(address, GuestPixelFormat.Bits16UNorm, colorWidth, 64, tile: GuestTileMode.RenderTarget),
+                new ShaderImageShape(false, false, true, false, GuestPixelFormats.SampledNumericClass(GuestPixelFormat.Bits16UNorm))).Request;
+            return harness.Image(harness.Acquire(ref request));
+        }
+
+        void Fill(CachedImage image, float value)
+        {
+            harness.Worker.Run(() => FillShared(harness, image, value));
+            Assert.True(image.IsGpuModified);
+        }
+
+        Fill(Color(), 0.5f);
+        var depth = ImageRequestBuilders.DepthTarget(RegisterWords.Depth(address, depthWidth, 64, GuestDepthFormat.Z16, address + 0x20000), harness.Vulkan.DeviceInfo)!.Value.Request;
+        var target = harness.Image(harness.Acquire(ref depth));
+        Assert.Equal(depthWidth, target.Backing.Extent.Width);
+        var shared = (int)Math.Min(colorWidth, depthWidth);
+        var held = harness.ReadImageBytes(target, ImageAspectFlags.DepthBit);
+        float Depth(int texel) => target.Backing.Format == Format.D32SfloatS8Uint
+            ? BitConverter.ToSingle(held, texel * 4) : (BitConverter.ToUInt32(held, texel * 4) & 0xffffff) / 16777215f;
+        foreach (var texel in new[] { 0, shared - 1, 63 * (int)depthWidth, 63 * (int)depthWidth + shared - 1 }) Assert.InRange(Depth(texel), 0.4999f, 0.5001f);
+
+        Fill(target, 0.25f);
+        var color = Color();
+        Assert.Equal(colorWidth, color.Backing.Extent.Width);
+        var bytes = harness.ReadImageBytes(color);
+        foreach (var texel in new[] { 0, shared - 1, 63 * (int)colorWidth, 63 * (int)colorWidth + shared - 1 }) Assert.InRange(BitConverter.ToUInt16(bytes, texel * 2), 0x3ffe, 0x4001);
+        Assert.Empty(fatal.Messages);
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void StencilPlaneWrites_ReachTheCombinedAttachment()
     {

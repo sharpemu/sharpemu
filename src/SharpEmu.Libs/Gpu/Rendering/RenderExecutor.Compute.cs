@@ -15,6 +15,7 @@ public readonly record struct ComputeImageClear(BufferDescriptorWords Descriptor
 
 public sealed partial class RenderExecutor
 {
+    private const uint DispatchInitiatorOrderedAppend = 1u << 3;
     private const uint DispatchInitiatorUseThreadDimensions = 1u << 5;
     private const uint DispatchInitiatorBaseBits = 0x41;
     private const uint DispatchInitiatorModifierBits = 0xA038;
@@ -29,6 +30,16 @@ public sealed partial class RenderExecutor
     internal bool GpuThreadCountsFor(uint dispatchInitiator, ulong indirectArgumentsAddress) =>
         (dispatchInitiator & DispatchInitiatorUseThreadDimensions) != 0 && indirectArgumentsAddress != 0 &&
         _host.ResolvesIndirectThreadDispatchOnGpu;
+
+    // DS_ORDERED_COUNT takes the waves of such a dispatch in their launch order, so its groups run one after another
+    // (RenderRecorder.DispatchInWaveOrder).
+    private static bool RunsInWaveOrder(ShaderCompiler.Resources.BindingLayout? bindings, uint dispatchInitiator) =>
+        (dispatchInitiator & DispatchInitiatorOrderedAppend) != 0 &&
+        bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.GlobalDataShare) is not null;
+
+    // The host records such a dispatch in parts, so it needs group counts the CPU knows.
+    internal static bool RunsInParts(ShaderCompiler.Resources.BindingLayout? bindings, uint dispatchInitiator) =>
+        bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null || RunsInWaveOrder(bindings, dispatchInitiator);
 
     // The stream passed a wait on memory or released a completion. Each dispatch carries the count at its place in the
     // stream, so the dispatch chain sees one between two dispatches whichever thread resolves and records them.
@@ -126,11 +137,10 @@ public sealed partial class RenderExecutor
 
         var input = computeProgram.Input;
         var program = input.Stage.Program ?? throw _host.Fatal($"The compute program is missing: shader=0x{compute.Address:X16}.");
-        if (indirectArgumentsAddress != 0 && program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        if (indirectArgumentsAddress != 0 && RunsInParts(program.Bindings, dispatchInitiator))
         {
-            // A program whose LDS is in device memory binds a slot for each group it runs at once, so its host needs the
-            // group counts: GPU-written ones are read here (waiting for the GPU, as SHARPEMU_CPU_INDIRECT_DISPATCH does),
-            // and the dispatch is recorded as a direct one of those counts.
+            // GPU-written group counts are read here (waiting for the GPU, as SHARPEMU_CPU_INDIRECT_DISPATCH does), and the
+            // dispatch is recorded as a direct one of those counts.
             Span<byte> words = stackalloc byte[3 * sizeof(uint)];
             if (IndirectArguments?.DispatchOperand is { Length: >= 3 * sizeof(uint) } fetched)
             {
@@ -228,6 +238,7 @@ public sealed partial class RenderExecutor
         record.GroupsZ = groupsZ;
         record.IndirectArgumentsAddress = indirectArgumentsAddress;
         record.GpuThreadCounts = gpuThreadCounts;
+        record.InWaveOrder = RunsInWaveOrder(program.Bindings, dispatchInitiator);
         record.HasStorageWrites = hasStorageWrites;
         if (RenderPhaseProfile.Enabled)
         {
@@ -431,7 +442,7 @@ public sealed partial class RenderExecutor
             if (NeedsTooManySpillChunks(input, program, compute, groupsX, groupsY, groupsZ, dispatchInitiator)) return record;
             DecodeDirectDispatch(record, computeProgram, groupsX, groupsY, groupsZ, dispatchInitiator);
         }
-        else if (program.Bindings?.Find(ShaderCompiler.Resources.DescriptorBindingKind.LocalDataShareSpill) is not null)
+        else if (RunsInParts(program.Bindings, dispatchInitiator))
         {
             _pool.Return(record);
             return null;
@@ -465,6 +476,7 @@ public sealed partial class RenderExecutor
         record.GroupsZ = groupsZ;
         record.IndirectArgumentsAddress = indirectArgumentsAddress;
         record.GpuThreadCounts = gpuThreadCounts;
+        record.InWaveOrder = RunsInWaveOrder(program.Bindings, dispatchInitiator);
         record.HasStorageWrites = hasStorageWrites;
         if (!serialOnly)
         {

@@ -160,6 +160,22 @@ public sealed class ResourceTableReadPlanner
     private void CollectHandles(int index)
     {
         var access = _graph.Accesses[index];
+        // A raw descriptor selected by lanes is read from registers on the GPU.
+        var memory = _graph.Memory[index];
+        if (_allDeviceWords && memory is { Kind: MemoryResourceKind.Buffer, Typed: false, Formatted: false } &&
+            access?.Handle is { } buffer && ResourceTracker.IsLaneDerivedBufferHandle(buffer, _validator.Validate, out var countOnly))
+        {
+            // If only the count comes from lanes, the host still needs both address expressions
+            // to cover the target pages before dispatch (ShaderResourcePlan.UncountedBuffers).
+            if (countOnly)
+            {
+                Collect(buffer.Operands[0], memory.Pc);
+                Collect(buffer.Operands[1], memory.Pc);
+            }
+            memory.DeviceDescriptor = true;
+            return;
+        }
+
         // The host reads an address access's base for its range only when it can evaluate both words; any other address is
         // the shader's own.
         if (access?.Handle is { } handle && !(_allDeviceWords && handle.Kind == ScalarValueKind.AddressHandle && !handle.Operands.All(_validator.Validate)))

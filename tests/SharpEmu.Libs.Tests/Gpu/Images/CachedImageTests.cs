@@ -614,6 +614,24 @@ public sealed class CachedImageTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void CopyFrom_KeepsTheLastBlockOfALowCompressedLevel()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new ImageTestHarness(_vulkan);
+        var blocks = Color2D(4, 2, levels: 3, format: Format.R16G16B16A16Uint) with { BytesPerBlock = 8 };
+        var source = harness.CreateImage(blocks);
+        var pattern = ImageTestHarness.Pattern((int)ImageTestHarness.WholeImageBytes(blocks), 13);
+        harness.UploadImage(source, pattern, ImageTestHarness.WholeImageCopies(blocks, 0));
+        var destination = harness.CreateImage(Color2D(16, 8, levels: 3, format: Format.BC1RgbaSrgbBlock) with { BytesPerBlock = 8, GuestFormat = GuestPixelFormat.Bc1Srgb });
+        harness.Run(() => destination.CopyFrom(source));
+
+        // The level of 4 by 2 texels holds one whole block.
+        var last = new BufferImageCopy { ImageSubresource = new ImageSubresourceLayers(ImageAspectFlags.ColorBit, 2, 0, 1), ImageExtent = new Extent3D(4, 2, 1) };
+        Assert.Equal(pattern[^8..], harness.ReadImage(destination, [last], 8));
+        harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void Copies_CrossImageTypesAndFormats()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

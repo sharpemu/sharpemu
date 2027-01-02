@@ -11,6 +11,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 // Copies guest bytes into mapped staging memory with a few helper threads; the calling thread copies
 // too. Pieces are taken one at a time and the caller waits only for pieces a helper has taken, so a
 // helper that the guest's threads keep from running costs no more than its share. One thread runs it.
+// The helpers do other work in numbered pieces as well.
 internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount) : IDisposable
 {
     internal readonly record struct Piece(ulong Address, nint Destination, int Length);
@@ -18,16 +19,38 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     internal delegate bool Reader(ulong address, Span<byte> destination);
 
     // One run. A helper that wakes after it ended finds every piece taken and never reads them.
-    private sealed class Job(Piece[] pieces, int count, Reader read, Reader? retry = null)
+    private abstract class Job(int count)
     {
-        public readonly Reader Read = read;
-        public readonly Piece[] Pieces = pieces;
         public readonly int Count = count;
         public int Next;
         public int Done;
+        public volatile bool Failed;
+
+        public abstract bool Do(int index);
+    }
+
+    private sealed class CopyJob(Piece[] pieces, int count, Reader read, Reader? retry = null) : Job(count)
+    {
+        public readonly Piece[] Pieces = pieces;
         public readonly Reader? Retry = retry;
         public readonly long Started = retry is not null && VideoOutExports.LogFrameRate ? Stopwatch.GetTimestamp() : 0;
-        public List<Piece>? Failed;
+        public readonly List<Piece> FailedPieces = [];
+
+        public override bool Do(int index)
+        {
+            if (Read(read, Pieces[index])) return true;
+            lock (FailedPieces) FailedPieces.Add(Pieces[index]);
+            return false;
+        }
+    }
+
+    private sealed class WorkJob(int count, Action<int> work) : Job(count)
+    {
+        public override bool Do(int index)
+        {
+            work(index);
+            return true;
+        }
     }
 
     private readonly Reader _readGuest = guest.TryRead;
@@ -36,7 +59,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     private readonly object _gate = new();
     private Thread[]? _helpers;
     private Job? _job;
-    private readonly List<Job> _started = [];
+    private readonly List<CopyJob> _started = [];
     private int _nextJob;
     private enum Pending { None, Sweeps, IncludesImages }
     private volatile Pending _pending;
@@ -48,21 +71,26 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
     // Copies the first count pieces, with the helpers when parallel is set. False when a read failed:
     // the caller stages those bytes again where the failure is reported. read replaces the plain read of guest memory; the
     // helpers call it too.
-    public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null)
+    public bool Run(Piece[] pieces, int count, bool parallel, Reader? read = null) =>
+        Run(new CopyJob(pieces, count, read ?? _readGuest), parallel ? helperCount : 0);
+
+    // The same for any work, given the number of the piece. False when it threw for one of them. helpers: how many threads are called.
+    public bool Run(int count, int helpers, Action<int> work) => Run(new WorkJob(count, work), Math.Min(helpers, helperCount));
+
+    private bool Run(Job job, int helpers)
     {
-        var job = new Job(pieces, count, read ?? _readGuest);
-        if (parallel && helperCount > 0 && count > 1 && !Volatile.Read(ref _stopping))
+        if (helpers > 0 && job.Count > 1 && !Volatile.Read(ref _stopping))
         {
             lock (_gate)
             {
                 StartHelpers();
                 _job = job;
                 _jobs++;
-                Monitor.PulseAll(_gate);
+                for (; helpers > 0; helpers--) Monitor.Pulse(_gate);
             }
         }
 
-        Copy(job, helper: false);
+        Work(job, helper: false);
         return Wait(job);
     }
 
@@ -77,7 +105,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             StartHelpers();
             var owned = ArrayPool<Piece>.Shared.Rent(count);
             pieces.AsSpan(0, count).CopyTo(owned);
-            var job = new Job(owned, count, read, retryImage);
+            var job = new CopyJob(owned, count, read, retryImage);
             _started.Add(job);
             _pending = retryImage is not null || HasImages ? Pending.IncludesImages : Pending.Sweeps;
             if (job.Started != 0)
@@ -116,17 +144,17 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             {
                 foreach (var job in _started)
                 {
-                    if (job.Started == 0 || Volatile.Read(ref job.Done) == job.Count && job.Failed is null) continue;
+                    if (job.Started == 0 || Volatile.Read(ref job.Done) == job.Count && !job.Failed) continue;
                     forced++;
                     if (now - job.Started <= Stopwatch.Frequency / 500) Interlocked.Increment(ref _early);
                 }
             }
-            foreach (var job in _started) Copy(job, helper: false);
+            foreach (var job in _started) Work(job, helper: false);
             foreach (var job in _started)
             {
                 if (!Wait(job))
                 {
-                    foreach (var piece in job.Failed!)
+                    foreach (var piece in job.FailedPieces)
                         if (job.Retry is null || !Read(job.Retry, piece)) FailedPiece ??= piece;
                 }
                 ArrayPool<Piece>.Shared.Return(job.Pieces);
@@ -166,7 +194,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
             }
         }
 
-        return job.Failed is null;
+        return !job.Failed;
     }
 
     private void StartHelpers()
@@ -190,15 +218,21 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
         catch (Exception) { return false; }
     }
 
-    private void Copy(Job job, bool helper)
+    private void Work(Job job, bool helper)
     {
         int index;
         while ((index = Interlocked.Increment(ref job.Next) - 1) < job.Count)
         {
-            var piece = job.Pieces[index];
-            if (!Read(job.Read, piece))
+            try
             {
-                lock (job) (job.Failed ??= []).Add(piece);
+                if (!job.Do(index))
+                {
+                    job.Failed = true;
+                }
+            }
+            catch (Exception)
+            {
+                job.Failed = true;
             }
 
             // A locked increment: the piece's stores into the staging memory are visible before the
@@ -242,7 +276,7 @@ internal sealed unsafe class ParallelGuestCopy(ICpuMemory guest, int helperCount
                 }
             }
 
-            Copy(job, helper: true);
+            Work(job, helper: true);
         }
     }
 

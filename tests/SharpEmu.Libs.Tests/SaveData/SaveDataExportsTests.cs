@@ -221,15 +221,15 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
     }
 
-    private int ConvertSlot(string source, string destination)
+    private int ConvertSlot(string source, string? destination, ulong blocks = 128)
     {
         WriteAscii(DirNamePtr, source);
-        WriteAscii(SecondDirNamePtr, destination);
+        if (destination != null) WriteAscii(SecondDirNamePtr, destination);
         var ctx = Reg(rdi: DeleteParam);
         Assert.True(ctx.TryWriteUInt32(DeleteParam, UserId));
         Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x08, DirNamePtr));
-        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x10, SecondDirNamePtr));
-        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x18, 128));
+        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x10, destination == null ? 0 : SecondDirNamePtr));
+        Assert.True(ctx.TryWriteUInt64(DeleteParam + 0x18, blocks));
         return SaveDataExports.SaveDataConvert(ctx);
     }
 
@@ -264,6 +264,53 @@ public sealed class SaveDataExportsTests : IDisposable
         var expected = OperatingSystem.IsWindows() ? ParameterError : expectedOnUnix;
         var results = (ConvertSlot(name, DirName), ConvertSlot(DirName, name));
         Assert.Equal((expected, expected), results);
+    }
+
+    [Fact]
+    public void Convert_WithoutDestinationOrSize_ChecksSlotWithoutResizingOrPostingAnEvent()
+    {
+        const int NoNeedConvert = unchecked((int)0x809F001E);
+        Assert.Equal(NotFound, ConvertSlot(DirName, null, 0));
+        Assert.False(Directory.Exists(SlotDir));
+
+        var metadata = new SaveDataMetadata { Blocks = 128, Title = "Existing save" };
+        SaveDataStorage.WriteMetadata(SlotDir, metadata);
+        Assert.Equal(0, Mount(mountMode: 1));
+        Assert.Equal(MountBusy, ConvertSlot(DirName, null, 0));
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(0, SaveDataExports.SaveDataUmount2(Reg(rsi: MountPointStr)));
+
+        Assert.Equal(NoNeedConvert, ConvertSlot(DirName, null, 0));
+        Assert.Equal(unchecked((ulong)NoNeedConvert), _ctx[CpuRegister.Rax]);
+        // With a new name zero blocks mean the same size too, and answer as that size does.
+        Assert.Equal(ConvertSlot(DirName, "SAVE0001", 128), ConvertSlot(DirName, "SAVE0001", 0));
+        Assert.Equal(metadata, SaveDataStorage.ReadMetadata(SlotDir));
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+    }
+
+    [Theory]
+    [InlineData(1, true)]
+    [InlineData(1, false)]
+    [InlineData(47, false)]
+    [InlineData(16385, false)]
+    public void Convert_RejectsInvalidResizeRequests(int blocks, bool rename)
+    {
+        Assert.Equal(ParameterError, ConvertSlot(DirName, rename ? "SAVE0001" : null, (ulong)blocks));
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+    }
+
+    [Fact]
+    public void Convert_WithoutSize_StillReportsInvalidStoredCapacityInCompletion()
+    {
+        SaveDataStorage.WriteMetadata(SlotDir, new SaveDataMetadata { Blocks = 1 });
+
+        Assert.Equal(0, ConvertSlot(DirName, null, 0));
+        Assert.Equal(0, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
+        Assert.True(_ctx.TryReadUInt32(EventOut, out var type));
+        Assert.Equal(5u, type);
+        Assert.True(_ctx.TryReadInt32(EventOut + 4, out var error));
+        Assert.Equal(unchecked((int)0x809F000F), error);
+        Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
     }
 
     // Titles mount as usual after "not found" or "no need to convert"; any other result is their save error path.

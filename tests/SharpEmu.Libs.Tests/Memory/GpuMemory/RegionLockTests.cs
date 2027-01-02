@@ -103,6 +103,80 @@ public sealed class RegionLockTests
         Assert.Equal(renderThread, kept != 0);
     }
 
+    // Readers go on while a writer is patient. The render thread never is, and no other writer is for long.
+    [Theory]
+    [InlineData(false, int.MaxValue, true)]
+    [InlineData(true, int.MaxValue, false)]
+    [InlineData(false, null, false)]
+    public void AWaitingWriterHoldsReadersBackOnceItsPatienceEnds(bool renderThread, int? patientTurns, bool readersGoOn)
+    {
+        var gotIn = false;
+        // Once is enough: this machine can be busy, and a writer that has not run yet holds nobody back.
+        for (var attempt = 0; attempt == 0 || (attempt < 5 && gotIn != readersGoOn); attempt++)
+        {
+            var gate = patientTurns is { } turns ? new SpinReadWriteLock(turns) : new SpinReadWriteLock();
+            var (asks, written, read) = (0, 0, 0);
+            gate.EnterRead();
+            var writer = new Thread(() =>
+            {
+                if (renderThread) HostLaneReservation.ApplyToRenderThread();
+                Volatile.Write(ref asks, 1);
+                using (gate.Hold()) Volatile.Write(ref written, 1);
+            });
+            var reader = new Thread(() =>
+            {
+                if (!renderThread) HostLaneReservation.ApplyToRenderThread();
+                while (Volatile.Read(ref asks) == 0) Thread.Yield();
+                Thread.Sleep(2);
+                using (gate.Read()) Volatile.Write(ref read, 1);
+            });
+            reader.Start();
+            writer.Start();
+            gotIn = SpinWait.SpinUntil(() => Volatile.Read(ref read) != 0, 500);
+            Assert.Equal(0, Volatile.Read(ref written));
+            gate.ExitRead();
+            Assert.True(writer.Join(TimeSpan.FromSeconds(10)) && reader.Join(TimeSpan.FromSeconds(10)));
+            Assert.Equal((1, 1), (written, read));
+        }
+
+        Assert.Equal(readersGoOn, gotIn);
+    }
+
+    // One of the two is always in, so the moment without readers never comes by itself.
+    [Fact]
+    public void AWriterGetsInThoughReadersNeverLeaveTogether()
+    {
+        var gate = new SpinReadWriteLock();
+        var written = 0;
+        var entered = new int[2];
+        Thread Reader(int own) => new(() =>
+        {
+            for (var round = 1; Volatile.Read(ref written) == 0; round++)
+            {
+                using (gate.Read())
+                {
+                    Volatile.Write(ref entered[own], round);
+                    // The first leaves behind the second of the same round, the second behind the first of the next.
+                    SpinWait.SpinUntil(() => Volatile.Read(ref entered[1 - own]) >= round + own || Volatile.Read(ref written) != 0, 100);
+                }
+
+                SpinWait.SpinUntil(() => Volatile.Read(ref entered[1 - own]) >= round + own || Volatile.Read(ref written) != 0, 100);
+            }
+        });
+        var readers = new[] { Reader(0), Reader(1) };
+        foreach (var reader in readers) reader.Start();
+        Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref entered[1]) > 2, 10_000));
+        var writer = new Thread(() =>
+        {
+            using (gate.Hold()) Volatile.Write(ref written, 1);
+        });
+        writer.Start();
+        var done = writer.Join(TimeSpan.FromSeconds(20));
+        Volatile.Write(ref written, 1);
+        Assert.True(done);
+        Assert.All(readers, reader => Assert.True(reader.Join(TimeSpan.FromSeconds(10))));
+    }
+
     [Fact]
     public void RecursionAndForeignReleaseKeepTheOriginalOwner()
     {

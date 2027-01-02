@@ -365,7 +365,7 @@ public sealed class GuestBufferEagerReadbackTests(HeadlessVulkanFixture fixture)
                     return !harness.Cache.HasGpuDirtyBytes(address, 4);
                 }));
             }
-            if (schedule == "unpublished writer") harness.Worker.Run(harness.Cache.NoteDeviceAddressWriter);
+            if (schedule == "unpublished writer") harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWriter());
             if (schedule == "unlanded ticket")
             {
                 harness.Worker.Run(() =>

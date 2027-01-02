@@ -13,9 +13,9 @@ public sealed class DeviceRecordCountTests
     private static readonly uint[] UserData = [0x1000, 16u << 16, 0x2000, 0];
     private static readonly DispatchBufferFootprint.Dispatch Dispatch = new(2, 1, 1, 8, 1, 1, 64, 1, new(4, null, null, null));
 
-    private static Gen5ShaderProgram CountProgram(bool dataIndex = false) => Program(
+    private static Gen5ShaderProgram CountProgram(bool dataIndex = false, uint format = 0x16204) => Program(
         MoveScalarRegister(0, 8, 2), Sop2(4, "SOrB32", 9, Gen5Operand.Scalar(3), Operand(4u << 16)),
-        MoveScalar(8, 10, 1), MoveScalar(12, 11, 0x16204), MoveScalar(16, 3, 0x16204),
+        MoveScalar(8, 10, 1), MoveScalar(12, 11, 0x16204), MoveScalar(16, 3, format),
         ScalarBufferLoad(20, 8, 2),
         Vop3(28, "VLshlAddU32", 1, Gen5Operand.Scalar(4), Operand(3), Gen5Operand.Vector(0)),
         dataIndex ? Vop1(36, "VMovB32", 1, Gen5Operand.Scalar(2)) : Nop(36),
@@ -249,6 +249,11 @@ public sealed class DeviceRecordCountTests
             UserData = [0x1000, (16u << 16) | 0x80000000, 0x2000, 0],
         }));
         Assert.False(Plan(CountProgram(), false).Memory.Find(40)!.DeviceDescriptor);
+
+        // Of a descriptor that bounds the index alone it only takes accesses that end with their record.
+        plan = Plan(CountProgram(format: 0x10016204));
+        Assert.True(plan.DeviceRecordCounts!.SupportsDescriptors(plan, new() { UserData = [0x1000, 16u << 16, 0x2000, 0] }));
+        Assert.False(plan.DeviceRecordCounts!.SupportsDescriptors(plan, new() { UserData = [0x1000, 8u << 16, 0x2000, 0] }));
     }
 
     [Fact]

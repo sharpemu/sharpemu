@@ -23,6 +23,16 @@ internal sealed class LayerSet(uint count)
         Any = true;
     }
 
+    public void Remove(uint first, uint last)
+    {
+        for (var layer = first; layer <= last; layer++)
+        {
+            _bits[layer / 64] &= ~(1UL << (int)(layer % 64));
+        }
+
+        Any = _bits.AsSpan().ContainsAnyExcept(0UL);
+    }
+
     public void Clear()
     {
         if (Any)

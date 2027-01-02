@@ -1,11 +1,15 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.Host;
+
 namespace SharpEmu.HLE.GpuMemory;
 
-public sealed class SpinReadWriteLock
+public sealed class SpinReadWriteLock(int patientTurns = SpinReadWriteLock.PatientTurns)
 {
     private const int Writer = -1;
+    // A few microseconds. A guest thread that stores under an image waits this long in its fault.
+    private const int PatientTurns = 64;
 
     private int _state;
     private int _writersWaiting;
@@ -71,16 +75,22 @@ public sealed class SpinReadWriteLock
             return;
         }
 
-        // Only a writer that has to wait holds new readers back.
+        // Of the writers that have to wait only the render thread holds new readers back at once: the title waits for it, and it keeps its processor where one
+        // is reserved. Behind any other writer the readers would stand for as long as the system runs something else in its place, so that one first looks for a
+        // moment without readers. Not for long, because the title waits for it, too.
         if (Interlocked.CompareExchange(ref _state, Writer, 0) != 0)
         {
-            Interlocked.Increment(ref _writersWaiting);
-            for (var turns = 0; Volatile.Read(ref _state) != 0 || Interlocked.CompareExchange(ref _state, Writer, 0) != 0;)
+            var insists = false;
+            for (var turns = 0; Volatile.Read(ref _state) != 0 || Interlocked.CompareExchange(ref _state, Writer, 0) != 0; RegionLock.WaitTurn(ref turns))
             {
-                RegionLock.WaitTurn(ref turns);
+                if (insists || (turns < patientTurns && !HostLaneReservation.IsRenderThread)) continue;
+                insists = true;
+                // The readers stand from here on, so it spins again before it gives its processor away.
+                turns = 0;
+                Interlocked.Increment(ref _writersWaiting);
             }
 
-            Interlocked.Decrement(ref _writersWaiting);
+            if (insists) Interlocked.Decrement(ref _writersWaiting);
         }
 
         Volatile.Write(ref _owner, thread);

@@ -16,18 +16,6 @@ internal static partial class GuestRedZonePatcher
         }
     }
 
-    // A backward span can start before a read an earlier iteration already refused. The span relocates that read
-    // with the rest of its instructions, so the read must not also be overwritten in place.
-    private static void RemoveTrapsInsideSpans(List<TscTrapSite> trapped, IReadOnlyList<PatchSite> sites)
-    {
-        if (trapped.Count == 0)
-            return;
-        var spans = sites.Select(static site => (Start: site.Address, End: site.Address + (ulong)site.ByteLength))
-            .OrderBy(static span => span.Start).ToArray();
-        trapped.RemoveAll(trap => InsideAnySpan(spans, trap));
-        trapped.Sort(static (left, right) => left.Address.CompareTo(right.Address));
-    }
-
     private static bool InsideAnySpan((ulong Start, ulong End)[] sortedSpans, TscTrapSite trap)
     {
         var low = 0;

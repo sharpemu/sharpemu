@@ -14,13 +14,17 @@ internal static partial class GuestRedZonePatcher
 {
     private const int GuestRedZoneBytes = 128;
     private const int MinimumJumpBytes = 5;
+    private const int ShortJumpBytes = 2;
     private const int MaximumGroupedBytes = 128;
+    private const ulong FunctionAlignment = 16;
     private const ulong PageSize = 0x1000;
     private const ulong AllocationAlignment = 0x10000;
     private const ulong MaximumRelativeJumpDistance = 0x7FFF_FFFF;
     private const int MaximumJumpTableEntries = 4096;
+    // The first bytes of a function can look like one or two entries ('mov eax, -1', 'mov rax, 0x7FFFFFFFFFFFFFFF').
+    private const int MinimumJumpTableEntries = 3;
     private const int MaximumJumpTableSetupInstructions = 6;
-    private const int MaximumJumpTableSliceInstructions = 16;
+    private const int MaximumJumpTableSliceInstructions = 32;
     private const ulong LargeExecutableBytes = 32UL << 20;
     private static readonly TimeSpan ProgressInterval = TimeSpan.FromSeconds(2);
 
@@ -124,7 +128,6 @@ internal static partial class GuestRedZonePatcher
             sites = CollectPatchSites(
                 memory, programHeaders, imageBase, functionStarts, protectRedZone, rewriteInstructions, out scan,
                 out trapSites, large ? new Progress(hostName, "scan", functionStarts.Length) : null);
-            sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
             if (cachePath is not null)
                 WritePatchCache(cachePath, imageBase, sites, trapSites, scan);
         }
@@ -174,13 +177,15 @@ internal static partial class GuestRedZonePatcher
         var tscRewrites = 0;
         var previousEnd = 0UL;
         var patchProgress = large ? new Progress(hostName, "patch", sites.Count) : null;
-        foreach (var site in sites)
+        var relays = PlaceRelays(sites);
+        // A relay lies in bytes that the patch of a longer site frees, so those come first.
+        foreach (var site in sites.OrderBy(static site => site.ByteLength < MinimumJumpBytes))
         {
             patchProgress?.Report(patched + failed);
             // Sites are produced in increasing address order. Patching two that
             // overlap would write one jump over another and send the trampoline
             // into whatever follows, so refuse rather than corrupt guest code.
-            if (site.Address < previousEnd)
+            if (site.ByteLength >= MinimumJumpBytes && site.Address < previousEnd)
             {
                 Console.Error.WriteLine(
                     $"[LOADER][WARN] {hostName} red-zone site 0x{site.Address:X16} overlaps the previous one " +
@@ -189,7 +194,8 @@ internal static partial class GuestRedZonePatcher
                 continue;
             }
 
-            if (!TryPatchSite(memory, site, ref trampolineCursor, trampolineEnd, rewriteInstructions))
+            if (!TryPatchSite(
+                    memory, site, relays.GetValueOrDefault(site.Address), ref trampolineCursor, trampolineEnd, rewriteInstructions))
             {
                 failed++;
                 continue;
@@ -266,6 +272,7 @@ internal static partial class GuestRedZonePatcher
         var scannedFunctions = 0;
         var unrelocatableSites = 0;
         var refusalCounts = new int[6];
+        var refused = new List<(Instruction Instruction, SpanRefusal Refusal, bool TakesRelay)>();
         var shaInstructionCount = 0;
         var sse4aCandidates = 0;
         var cacheLineCandidates = 0;
@@ -300,7 +307,7 @@ internal static partial class GuestRedZonePatcher
                 continue;
             }
 
-            segmentFunctions = AddDirectCallTargets(segmentBytes, segmentStart, segmentEnd, segmentFunctions);
+            segmentFunctions = AddFunctionStarts(segmentBytes, segmentStart, segmentEnd, segmentFunctions, protectRedZone);
             Parallel.For(0, segmentFunctions.Length, static () => new FunctionScan(), (functionIndex, _, scan) =>
             {
                 progress?.Report(Interlocked.Increment(ref scannedFunctions));
@@ -326,7 +333,14 @@ internal static partial class GuestRedZonePatcher
                     (decoded.Any(static entry => UsesRedZone(entry.Instruction)) ||
                      (decoded.Any(static entry => entry.Instruction.MemoryBase == Register.RBP &&
                          unchecked((long)entry.Instruction.MemoryDisplacement64) < 0) &&
-                      GuestStackFrameAnalysis.UsesFrameRedZone(decoded.Select(static entry => entry.Instruction).ToArray())));
+                      GuestStackFrameAnalysis.UsesFrameRedZone(decoded.Select(static entry => entry.Instruction).ToArray(), () =>
+                      {
+                          var ownTargets = new HashSet<ulong>();
+                          CollectBranchTargets(decoded, ownTargets);
+                          TryCollectJumpTableTargets(
+                              memory, programHeaders, imageBase, decoded, functionStart, functionEnd, ownTargets, out var jumpTargets);
+                          return jumpTargets;
+                      })));
                 if (RdtscRewrite.IsRequired)
                 {
                     scan.TscReads += decoded.Count(static entry => RdtscRewrite.CanRewrite(entry.Instruction));
@@ -358,13 +372,22 @@ internal static partial class GuestRedZonePatcher
                 decoded,
                 functionStart,
                 functionEnd,
-                branchTargets);
+                branchTargets,
+                out var jumpTargets);
+            if (canBorrowFollowingInstructions && jumpTargets is not null)
+            {
+                foreach (var targets in jumpTargets.Values)
+                {
+                    branchTargets.UnionWith(targets);
+                }
+            }
+
             sse4aCandidates += decoded.Count(static entry =>
                 Sse4aRewrite.IsRequired && Sse4aRewrite.CanRewrite(entry.Instruction));
             cacheLineCandidates += decoded.Count(static entry =>
                 CacheLineRewrite.IsRequired && CacheLineRewrite.CanRewrite(entry.Instruction));
             // An unresolved indirect jump can enter the middle of a span.
-            var groupInstructions = !decoded.Any(static entry => entry.Instruction.FlowControl == FlowControl.IndirectBranch);
+            var groupInstructions = canBorrowFollowingInstructions;
             var lastSiteEnd = 0UL;
             for (var instructionIndex = 0; instructionIndex < decoded.Count; instructionIndex++)
             {
@@ -388,23 +411,25 @@ internal static partial class GuestRedZonePatcher
                     TryBuildEnclosingPatchSpan(decoded, instructionIndex, branchTargets, out span);
                 if (!forward && !backward)
                 {
-                    TrapUncoveredTscRead(trapped, instruction);
-                    unrelocatableSites++;
-                    refusalCounts[(int)refusal]++;
+                    refused.Add((instruction, refusal, !isRewriteSite));
                     continue;
                 }
 
                 // A backward span must not replace bytes already covered by an earlier jump.
                 if (span.Address < lastSiteEnd)
                 {
-                    TrapUncoveredTscRead(trapped, instruction);
-                    unrelocatableSites++;
-                    refusalCounts[(int)SpanRefusal.TooShort]++;
+                    refused.Add((instruction, SpanRefusal.TooShort, !isRewriteSite));
                     continue;
                 }
 
                 sites.Add(span);
                 lastSiteEnd = span.Address + (ulong)span.ByteLength;
+                // A backward span can start before instructions that earlier iterations refused, and relocates them too.
+                while (refused.Count != 0 && refused[^1].Instruction.IP >= span.Address)
+                {
+                    refused.RemoveAt(refused.Count - 1);
+                }
+
                 if (rewriteInstructions)
                 {
                     shaInstructionCount += span.Instructions.Count(static instruction =>
@@ -419,7 +444,19 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
-        RemoveTrapsInsideSpans(trapped, sites);
+        sites.AddRange(refused.Where(static entry => entry.TakesRelay && entry.Instruction.Length is >= ShortJumpBytes and < MinimumJumpBytes)
+            .Select(static entry => new PatchSite(entry.Instruction.IP, entry.Instruction.Length, [entry.Instruction], 0, 1)));
+        sites.Sort(static (left, right) => left.Address.CompareTo(right.Address));
+        var relays = PlaceRelays(sites);
+        sites.RemoveAll(site => site.ByteLength < MinimumJumpBytes && !relays.ContainsKey(site.Address));
+        foreach (var (instruction, refusal, _) in refused.Where(entry => !relays.ContainsKey(entry.Instruction.IP)))
+        {
+            // Stays where it is, without protection; the log line counts it.
+            TrapUncoveredTscRead(trapped, instruction);
+            unrelocatableSites++;
+            refusalCounts[(int)refusal]++;
+        }
+
         result = new PatchResult
         {
             Functions = scans.Sum(static scan => scan.Functions),
@@ -441,6 +478,43 @@ internal static partial class GuestRedZonePatcher
         return sites;
     }
 
+    // An access too short for the jump, between instructions that have to stay, takes a two-byte jump to a relay: a full
+    // jump in bytes that the patch of a site nearby leaves unused. The sites are in address order; the result maps the
+    // address of each short one to its relay, unless none is in reach.
+    private static Dictionary<ulong, ulong> PlaceRelays(IReadOnlyList<PatchSite> sites)
+    {
+        var relays = new Dictionary<ulong, ulong>();
+        var free = sites.Select(static site => site.Address + MinimumJumpBytes).ToArray();
+        for (var index = 0; index < free.Length; index++)
+        {
+            if (sites[index].ByteLength >= MinimumJumpBytes)
+            {
+                continue;
+            }
+
+            var origin = sites[index].Address + ShortJumpBytes;
+            var lowest = origin + unchecked((ulong)sbyte.MinValue);
+            var owner = index;
+            while (owner > 0 && sites[owner - 1].Address + (ulong)sites[owner - 1].ByteLength > lowest)
+            {
+                owner--;
+            }
+
+            for (; owner < free.Length && free[owner] <= origin + (ulong)sbyte.MaxValue; owner++)
+            {
+                var relay = Math.Max(free[owner], lowest);
+                if (relay + MinimumJumpBytes <= sites[owner].Address + (ulong)sites[owner].ByteLength)
+                {
+                    free[owner] = relay + MinimumJumpBytes;
+                    relays.Add(sites[index].Address, relay);
+                    break;
+                }
+            }
+        }
+
+        return relays;
+    }
+
     // What a thread finds in the functions that it scans: those that may get patches, and where the branches of all of them lead.
     private sealed class FunctionScan
     {
@@ -452,8 +526,10 @@ internal static partial class GuestRedZonePatcher
 
     // .eh_frame_hdr lists only the functions that have unwind entries, so the span between two entries can hold many
     // functions: one red-zone leaf among them sends every access of its neighbours to a trampoline, and one unresolved
-    // indirect jump among them leaves the leaf unprotected. Direct call targets are function entries too.
-    private static ulong[] AddDirectCallTargets(byte[] segmentBytes, ulong segmentStart, ulong segmentEnd, ulong[] functionStarts)
+    // indirect jump among them leaves the leaf unprotected. Direct call targets are function entries too. A function that
+    // only pointers lead to has neither, but the linker fills the gap in front of it with INT3.
+    private static ulong[] AddFunctionStarts(
+        byte[] segmentBytes, ulong segmentStart, ulong segmentEnd, ulong[] functionStarts, bool behindPadding)
     {
         var starts = new HashSet<ulong>(functionStarts);
         Parallel.For(0, functionStarts.Length, static () => new HashSet<ulong>(), (index, _, found) =>
@@ -463,12 +539,33 @@ internal static partial class GuestRedZonePatcher
             var reader = new ArraySliceCodeReader(segmentBytes, checked((int)(start - segmentStart)), checked((int)(end - start)));
             var decoder = Decoder.Create(64, reader, DecoderOptions.None);
             decoder.IP = start;
+            var flowEnded = false;
+            var padded = false;
             while (decoder.IP < end && reader.CanRead)
             {
                 decoder.Decode(out var instruction);
                 if (instruction.Code == Code.INVALID)
                 {
                     break;
+                }
+
+                if (behindPadding)
+                {
+                    // A breakpoint inside a function follows code that runs into it, padding never does.
+                    if (instruction.Mnemonic == Mnemonic.Int3)
+                    {
+                        padded = flowEnded;
+                        continue;
+                    }
+
+                    if (padded && instruction.IP % FunctionAlignment == 0)
+                    {
+                        found.Add(instruction.IP);
+                    }
+
+                    padded = false;
+                    flowEnded = instruction.FlowControl is FlowControl.Return or FlowControl.UnconditionalBranch or
+                        FlowControl.IndirectBranch or FlowControl.Exception;
                 }
 
                 if (instruction.FlowControl == FlowControl.Call &&
@@ -498,18 +595,55 @@ internal static partial class GuestRedZonePatcher
         var decoder = Decoder.Create(64, reader, DecoderOptions.None);
         decoder.IP = functionStart;
         (decoded ??= []).Clear();
+        var table = ulong.MaxValue;
         while (decoder.IP < functionEnd && reader.CanRead)
         {
             decoder.Decode(out var instruction);
+            // A jump table behind the code decodes as instructions too, and a patch there would send its switch astray.
+            if (instruction.NextIP > table)
+            {
+                var end = FindTableEnd(table);
+                decoder.IP = end;
+                reader.Position = checked((int)(end - segmentStart));
+                table = ulong.MaxValue;
+                foreach (var entry in decoded) NoteTable(entry.Instruction, end);
+                continue;
+            }
+
             if (instruction.Code == Code.INVALID || instruction.Length <= 0 || instruction.NextIP > functionEnd)
             {
                 break;
             }
 
             decoded.Add(new DecodedInstruction(instruction));
+            NoteTable(instruction, instruction.NextIP);
         }
 
         return decoded;
+
+        void NoteTable(in Instruction instruction, ulong from)
+        {
+            if (instruction.Mnemonic == Mnemonic.Lea && instruction.IsIPRelativeMemoryOperand &&
+                instruction.IPRelativeMemoryAddress is var address && address >= from && address < table &&
+                FindTableEnd(address) - address >= MinimumJumpTableEntries * sizeof(int))
+            {
+                table = address;
+            }
+        }
+
+        // A table holds signed distances from its own start back to the cases in front of it.
+        ulong FindTableEnd(ulong start)
+        {
+            var end = start;
+            while (end + sizeof(int) <= functionEnd &&
+                TryAddSignedOffset(start, BinaryPrimitives.ReadInt32LittleEndian(segmentBytes.AsSpan((int)(end - segmentStart))), out var target) &&
+                target >= functionStart && target < start)
+            {
+                end += sizeof(int);
+            }
+
+            return end;
+        }
     }
 
     private static void CollectBranchTargets(IReadOnlyList<DecodedInstruction> instructions, ICollection<ulong> targets)
@@ -536,6 +670,7 @@ internal static partial class GuestRedZonePatcher
 
     }
 
+    // The result says whether every indirect jump is resolved; the targets of those that are come out either way.
     private static bool TryCollectJumpTableTargets(
         IVirtualMemory memory,
         IReadOnlyList<ProgramHeader> programHeaders,
@@ -543,10 +678,11 @@ internal static partial class GuestRedZonePatcher
         IReadOnlyList<DecodedInstruction> decoded,
         ulong functionStart,
         ulong functionEnd,
-        HashSet<ulong> branchTargets)
+        IReadOnlySet<ulong> branchTargets,
+        out Dictionary<int, List<ulong>>? jumpTargets)
     {
         HashSet<ulong>? instructionBoundaries = null;
-        Dictionary<int, List<ulong>>? jumpTargets = null;
+        jumpTargets = null;
         List<int>? unresolved = null;
         for (var instructionIndex = 0; instructionIndex < decoded.Count; instructionIndex++)
         {
@@ -559,7 +695,8 @@ internal static partial class GuestRedZonePatcher
                 .Select(static entry => entry.Instruction.IP)
                 .ToHashSet();
             var targets = new List<ulong>();
-            if (TryResolveJumpTable(
+            if (LeavesFunction(decoded, instructionIndex, branchTargets) ||
+                TryResolveJumpTable(
                     memory,
                     programHeaders,
                     imageBase,
@@ -638,15 +775,27 @@ internal static partial class GuestRedZonePatcher
             }
         }
 
-        if (jumpTargets is not null)
+        return true;
+    }
+
+    // Behind the end of its stack frame a function only jumps to another one, unless the jump ends a table load.
+    private static bool LeavesFunction(IReadOnlyList<DecodedInstruction> decoded, int jumpIndex, IReadOnlySet<ulong> knownBranchTargets)
+    {
+        var jump = decoded[jumpIndex].Instruction;
+        if (jumpIndex == 0 || decoded[jumpIndex - 1].Instruction is not (
+                { Mnemonic: Mnemonic.Pop or Mnemonic.Leave } or { Mnemonic: Mnemonic.Add, Op0Register: Register.RSP }))
         {
-            foreach (var targets in jumpTargets.Values)
-            {
-                branchTargets.UnionWith(targets);
-            }
+            return false;
         }
 
-        return true;
+        if (jump.Op0Kind == OpKind.Memory)
+        {
+            return jump.MemoryIndex == Register.None;
+        }
+
+        var definition = FindDefinition(
+            decoded, jumpIndex - 1, jump.Op0Register, Register.None, knownBranchTargets, new InstructionInfoFactory());
+        return definition < 0 || decoded[definition].Instruction.Mnemonic == Mnemonic.Mov;
     }
 
     // Names every stuck switch's table, each one with the edges of the tables named before it, then re-resolves each one with the other
@@ -1000,7 +1149,7 @@ internal static partial class GuestRedZonePatcher
         Dictionary<ulong, int>? index = null;
         ulong tableAddress;
         var leaIndex = FindTableAddressDefinition(decoded, loadIndex - 1, tableRegister, knownBranchTargets, factory, out var addressRegister);
-        if (leaIndex < 0 && bounded && resolvedJumps is not null)
+        if ((leaIndex < 0 || decoded[leaIndex].Instruction.Mnemonic != Mnemonic.Lea) && bounded && resolvedJumps is not null)
         {
             index = new Dictionary<ulong, int>(decoded.Count);
             for (var position = 0; position < decoded.Count; position++)
@@ -1085,8 +1234,22 @@ internal static partial class GuestRedZonePatcher
             if (instruction.Mnemonic == Mnemonic.Ja)
             {
                 // A branch into the JA skips the compare that set its flags.
-                return TryFindFlagsDefinition(decoded, index, tracked, knownBranchTargets, factory, out var compareIndex) &&
-                    TryReadSelectorBound(decoded[compareIndex].Instruction, tracked, requiredCompareSize, out entryCount);
+                if (!TryFindFlagsDefinition(decoded, index, tracked, knownBranchTargets, factory, out var compareIndex))
+                {
+                    return false;
+                }
+
+                var compare = decoded[compareIndex].Instruction;
+                if (TryReadSelectorBound(compare, tracked, requiredCompareSize, out entryCount))
+                {
+                    return true;
+                }
+
+                // The copy can come before the compare of its source too, which bounds both.
+                var copyIndex = FindDefinition(decoded, compareIndex - 1, tracked, compare.Op0Register, knownBranchTargets, factory);
+                return copyIndex >= 0 && !knownBranchTargets.Contains(compare.IP) &&
+                    TryGetFullRegisterCopy(decoded[copyIndex].Instruction, tracked, out var original, out var originalSize) &&
+                    original != tracked && TryReadSelectorBound(compare, original, originalSize, out entryCount);
             }
 
             if (instruction.FlowControl != FlowControl.Next || knownBranchTargets.Contains(instruction.IP))
@@ -1102,7 +1265,7 @@ internal static partial class GuestRedZonePatcher
             if (TryGetFullRegisterCopy(instruction, tracked, out var source, out var copySize))
             {
                 tracked = source;
-                requiredCompareSize = Math.Max(requiredCompareSize, copySize);
+                requiredCompareSize = copySize < sizeof(int) ? copySize : Math.Max(requiredCompareSize, copySize);
                 continue;
             }
 
@@ -1150,7 +1313,7 @@ internal static partial class GuestRedZonePatcher
         entryCount = 0;
         if (compare.Mnemonic != Mnemonic.Cmp || compare.OpCount != 2 || compare.GetOpKind(0) != OpKind.Register ||
             compare.GetOpRegister(0).GetFullRegister() != register ||
-            compare.GetOpRegister(0).GetSize() < minimumSize ||
+            compare.GetOpRegister(0).GetSize() < minimumSize || IsHighByte(compare.GetOpRegister(0)) ||
             !TryGetNonNegativeImmediate(compare, 1, out var maximum) || maximum >= MaximumJumpTableEntries)
         {
             return false;
@@ -1160,13 +1323,13 @@ internal static partial class GuestRedZonePatcher
         return true;
     }
 
-    // 'mov d, s' between two registers of the same width, 32 or 64 bits: the 32-bit form zero-extends, so the full
-    // destination holds the source's low half and nothing else.
+    // 'mov d, s' between two registers of the same width, 32 or 64 bits, or 'movzx d, s' from a narrower one: the 32-bit
+    // form zero-extends, so the full destination holds the source's low 'size' bytes and nothing else.
     private static bool TryGetFullRegisterCopy(in Instruction instruction, Register destination, out Register source, out int size)
     {
         source = Register.None;
         size = 0;
-        if (instruction.Mnemonic != Mnemonic.Mov || instruction.OpCount != 2 ||
+        if (instruction.Mnemonic is not (Mnemonic.Mov or Mnemonic.Movzx) || instruction.OpCount != 2 ||
             instruction.GetOpKind(0) != OpKind.Register || instruction.GetOpKind(1) != OpKind.Register)
         {
             return false;
@@ -1174,7 +1337,8 @@ internal static partial class GuestRedZonePatcher
 
         var from = instruction.GetOpRegister(1);
         var to = instruction.GetOpRegister(0);
-        if (to.GetFullRegister() != destination || to.GetSize() != from.GetSize() ||
+        if (to.GetFullRegister() != destination || IsHighByte(from) ||
+            (instruction.Mnemonic == Mnemonic.Mov && to.GetSize() != from.GetSize()) ||
             to.GetSize() is not (sizeof(int) or sizeof(ulong)) ||
             from.GetFullRegister().GetSize() != sizeof(ulong))
         {
@@ -1182,9 +1346,11 @@ internal static partial class GuestRedZonePatcher
         }
 
         source = from.GetFullRegister();
-        size = to.GetSize();
+        size = from.GetSize();
         return true;
     }
+
+    private static bool IsHighByte(Register register) => register is Register.AH or Register.BH or Register.CH or Register.DH;
 
     // mov [slot], X; cmp X, N; ja default; mov S, [slot]: the four instructions in a row, so nothing runs between the store and
     // the reload but the compare, and S holds the low dword of X when the JA falls through. A branch into the compare,
@@ -2107,6 +2273,7 @@ internal static partial class GuestRedZonePatcher
     private static bool TryPatchSite(
         IVirtualMemory memory,
         PatchSite site,
+        ulong relay,
         ref ulong trampolineCursor,
         ulong trampolineEnd,
         bool rewriteInstructions)
@@ -2189,9 +2356,28 @@ internal static partial class GuestRedZonePatcher
 
         var originalPatch = new byte[site.ByteLength];
         originalPatch.AsSpan().Fill(0x90);
-        if (!TryWriteRelativeJump(originalPatch.AsSpan(0, 5), site.Address, trampolineCursor) ||
-            !memory.TryWrite(trampolineCursor, trampoline) ||
-            !memory.TryWrite(site.Address, originalPatch))
+        if (site.ByteLength < MinimumJumpBytes)
+        {
+            Span<byte> jump = stackalloc byte[MinimumJumpBytes];
+            // Anything but NOPs there means that the site that frees these bytes was not patched.
+            if (!memory.TryRead(relay, jump) || jump.ContainsAnyExcept((byte)0x90) ||
+                !TryWriteRelativeJump(jump, relay, trampolineCursor) ||
+                !memory.TryWrite(trampolineCursor, trampoline) ||
+                !memory.TryWrite(relay, jump))
+            {
+                return false;
+            }
+
+            originalPatch[0] = 0xEB;
+            originalPatch[1] = unchecked((byte)(relay - (site.Address + ShortJumpBytes)));
+        }
+        else if (!TryWriteRelativeJump(originalPatch.AsSpan(0, 5), site.Address, trampolineCursor) ||
+            !memory.TryWrite(trampolineCursor, trampoline))
+        {
+            return false;
+        }
+
+        if (!memory.TryWrite(site.Address, originalPatch))
         {
             return false;
         }
@@ -2350,6 +2536,8 @@ internal static partial class GuestRedZonePatcher
         }
 
         public bool CanRead => _offset < _end;
+
+        public int Position { set => _offset = value; }
 
         public override int ReadByte() => _offset < _end ? _bytes[_offset++] : -1;
     }

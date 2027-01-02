@@ -10,6 +10,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 {
     public bool StorageImageMultisampleSupported { get; init; }
+    public bool StorageImageExtendedFormatsSupported { get; init; }
     public bool SupportsColorAttachment(Format format) =>
         (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.ColorAttachmentBit) != 0;
 
@@ -216,6 +217,11 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
             return (&properties->MemoryTypes.Element0)[index].PropertyFlags;
         }
     }
+
+    // Whether a program that names the integer format may load and store it. Only the 32-bit and 128-bit ones need no extended formats.
+    public bool StoresTexelBits(Format format) =>
+        (StorageImageExtendedFormatsSupported || format is Format.R32Uint or Format.R32G32B32A32Uint) &&
+        (GetFormatProperties(format).OptimalTilingFeatures & FormatFeatureFlags.StorageImageBit) != 0;
 
     // Whether a sampler with a min or max reduction may read an optimally tiled view of the format.
     public bool SupportsMinmaxFiltering(Format format) =>

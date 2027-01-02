@@ -45,6 +45,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         private readonly RenderRecorder _recorder;
         private readonly Provider _provider;
         private readonly bool _heap;
+        private int _inline;
 
         // A buffer descriptor of the value one. A draw that reads no buffer and no image counts as a fill and is not recorded from a recipe.
         public readonly uint[] One;
@@ -70,6 +71,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             _commands = Presenter.Run(() => new ShortSliceTests.Cutter(Presenter, record: work =>
             {
                 var batch = (DirectBatch)work;
+                _inline++;
                 Assert.Equal(batch.Published, Presenter.InvokeMethod("RecordDirect", batch, 0, batch.Published, _recorder));
             }));
             Presenter.Run(_commands.BindToPresenter);
@@ -201,17 +203,7 @@ public sealed unsafe partial class RenderHostDeviceTests
         public int RecordStrand(int[] indices, Action beforeRun, int spliced)
         {
             Harness.Cache.RefreshSnapshot();
-            var batch = new DirectBatch(small: true);
-            foreach (var index in indices)
-            {
-                ref var draw = ref _batch.Draws[index];
-                var words = draw.Variant.State.WordCount;
-                new ReadOnlySpan<uint>(_batch.Words + draw.Words, words).CopyTo(new Span<uint>(batch.Words + batch.Used, words));
-                batch.Draws[batch.Count] = draw with { Words = batch.Used };
-                batch.Used += words;
-                Assert.True(batch.TryPublish());
-            }
-
+            var batch = BatchOf(indices);
             _commands.Call(static () => { });
             _commands.Add(batch);
             _commands.Call(static () => { });
@@ -226,6 +218,41 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.True(report.Contains($" spliced={spliced} ", StringComparison.Ordinal), $"Expected {spliced} spliced draws,{report[report.IndexOf(" misses=", StringComparison.Ordinal)..]}");
             Presenter.InvokeMethod("ReleaseDirectStrands", batch);
             return pieces;
+        }
+
+        private DirectBatch BatchOf(params int[] indices)
+        {
+            var batch = new DirectBatch(small: true);
+            foreach (var index in indices)
+            {
+                ref var draw = ref _batch.Draws[index];
+                var words = draw.Variant.State.WordCount;
+                new ReadOnlySpan<uint>(_batch.Words + draw.Words, words).CopyTo(new Span<uint>(batch.Words + batch.Used, words));
+                batch.Draws[batch.Count] = draw with { Words = batch.Used };
+                batch.Used += words;
+                Assert.True(batch.TryPublish());
+            }
+
+            return batch;
+        }
+
+        // Each draw as a batch of its own with a label behind it, all in one slice, far behind what the render thread runs. Returns how many of them it recorded itself.
+        public int RecordApart(params int[] indices)
+        {
+            Harness.Cache.RefreshSnapshot();
+            _inline = 0;
+            for (var call = 0; call < 6 * 96; call++) _commands.Call(static () => { });
+            foreach (var index in indices)
+            {
+                _commands.Add(BatchOf(index));
+                _commands.InSlice(static () => { });
+            }
+
+            _commands.Call(static () => { });
+            var (_, done, _) = Assert.Single(_commands.Cut());
+            Assert.True(done.Wait(TimeSpan.FromSeconds(10)));
+            _commands.Run();
+            return _inline;
         }
 
         // One observation of guest memory and the draws after it, as one submission.
@@ -788,6 +815,23 @@ public sealed unsafe partial class RenderHostDeviceTests
         draws.Submit(() => draws.Record(wipes[0], general: true));
         draws.Submit(() => Assert.Equal(2, draws.RecordStrand(two, two, two, two, reader, reader, reader, reader)));
         Assert.Equal((Red, Red), draws.Halves(targets[2]));
+    }
+
+    // Batches of one draw go to a worker with the labels between them, and their draws keep their order.
+    [Fact]
+    public void BatchesOfOneDrawAreRecordedByAWorker()
+    {
+        if (!GatePrerequisites.Ready(_vulkan, shaderInt64: true) || !Ready() || !_vulkan!.SupportsSecondaryScopes) return;
+        using var draws = new RepeatedDraws(_vulkan, false, Image(0, "ImageLoad", 0, dmask: 1), MoveVector(0, 0, 0x3F800000), MoveVector(0, 1, 0), ExportColor(4, 1, 1, 0));
+        uint[] Texel(float value) => RegisterWords.Texture(draws.Map(BitConverter.SingleToUInt32Bits(value)), GuestPixelFormat.Bits32Float, 1, 1);
+        var target = RegisterWords.Color(draws.Map(), Size, Size);
+        var (red, black) = (draws.Add(Banks(target), Texel(1)), draws.Add(HalfBanks(target, right: true), Texel(0)));
+        for (var pass = 0; pass < 2; pass++) draws.Submit(() => Array.ForEach([red, black], draw => draws.Record(draw)));
+        Assert.Equal((Red, 0xFF000000), draws.Halves(target));
+        draws.Submit(() => Assert.Equal(0, draws.RecordApart(black, red, black, red)));
+        Assert.Equal((Red, Red), draws.Halves(target));
+        draws.Submit(() => Assert.Equal(0, draws.RecordApart(red, red, red, black)));
+        Assert.Equal((Red, 0xFF000000), draws.Halves(target));
     }
 
     // Samples count from the first draw of a pass on, and that draw can come from a recipe.

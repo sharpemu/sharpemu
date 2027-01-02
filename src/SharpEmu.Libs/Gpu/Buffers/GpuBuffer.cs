@@ -68,9 +68,9 @@ public unsafe class GpuBuffer : IDisposable
     private readonly ulong _rangeBegin;
     private readonly ulong _rangeSize;
 
-    // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block.
+    // allowSlab: the caller records on the scheduler's current command buffer, which clears a recycled slab block. clearLater: ClearReusedMemory does it.
     public GpuBuffer(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuBufferUsage usage, ulong cpuAddress, BufferUsageFlags flags, ulong size,
-        bool allowSlab = false)
+        bool allowSlab = false, bool clearLater = false)
     {
         if (size == 0)
         {
@@ -208,10 +208,16 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         // A dedicated allocation arrives zeroed; keep that for a block another buffer used.
-        if (_slab is { Recycled: true } && (Size & ~3UL) != 0)
-        {
-            Fill(0, Size & ~3UL, 0);
-        }
+        _holdsOldBytes = _slab is { Recycled: true };
+        if (!clearLater) ClearReusedMemory();
+    }
+
+    private bool _holdsOldBytes;
+
+    internal void ClearReusedMemory()
+    {
+        if (_holdsOldBytes && (Size & ~3UL) != 0) Fill(0, Size & ~3UL, 0);
+        _holdsOldBytes = false;
     }
 
     // The sparse table owns its physical blocks. Buffer commands and descriptors use its stable virtual handle.
@@ -439,7 +445,7 @@ public unsafe class GpuBuffer : IDisposable
 
     internal void InheritFills(GpuBuffer from)
     {
-        foreach (var (begin, end, value) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value);
+        foreach (var (begin, end, value, tick, order) in from._fills?.All ?? []) Fills.Add(begin, end - begin, value, tick, order);
     }
 
     public void AddStreamScore(int score) => StreamScore += score;
@@ -472,7 +478,7 @@ public unsafe class GpuBuffer : IDisposable
 
     public void NoteGpuWrite(ulong offset, ulong size) => NoteGpuWrite(offset, size, PipelineStageFlags.AllCommandsBit);
 
-    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false)
+    internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false, long imageWritten = long.MaxValue)
     {
         TouchResidency();
         var tick = _scheduler.CurrentTick;
@@ -495,7 +501,7 @@ public unsafe class GpuBuffer : IDisposable
         }
 
         size = Math.Min(size, Size - offset);
-        _fills?.Remove(RangeBegin + offset - Offset(RangeBegin), size);
+        _fills?.Remove(RangeBegin + offset - Offset(RangeBegin), size, imageWritten);
         _scheduler.AsyncReadback?.OrderWriteAfterReads(this, offset, size, stages);
         if (alsoInGuestMemory)
         {

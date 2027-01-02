@@ -1598,8 +1598,8 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         writer.Write(specialization.Buffers.Count);
         foreach (var buffer in specialization.Buffers)
         {
-            // The stride word: strides are read at run time, and the word keeps the record layout. No stride had its highest bit.
-            writer.Write(buffer.ReportsPages ? 1u << 31 : 0u);
+            // The stride word: strides are read at run time, and the word keeps the record layout. No stride had its two highest bits.
+            writer.Write((buffer.ReportsPages ? 1u << 31 : 0u) | (buffer.ChecksIndex ? 1u << 30 : 0u));
             writer.Write(buffer.DescriptorFormat);
             writer.Write(buffer.DescriptorSwizzle);
         }
@@ -1645,7 +1645,7 @@ internal sealed partial class ShaderPrewarmList : IDisposable
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)
         {
             var stride = reader.ReadUInt32();
-            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32(), stride >> 31 != 0));
+            specialization.Buffers.Add(new BufferSpecialization(reader.ReadUInt32(), reader.ReadUInt32(), stride >> 31 != 0, (stride >> 30 & 1) != 0));
         }
 
         for (var count = CheckedCount(reader.ReadInt32(), limit); count > 0; count--)

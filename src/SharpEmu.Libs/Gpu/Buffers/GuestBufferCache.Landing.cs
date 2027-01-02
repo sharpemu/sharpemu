@@ -211,7 +211,7 @@ public sealed unsafe partial class GuestBufferCache
         using var gate = _reportGate.EnterScope();
         foreach (var pending in _landings)
         {
-            if (pending is null || address >= pending.WindowEnd || address + size <= pending.WindowBegin) continue;
+            if (pending is null || (!pending.ShaderWords && (address >= pending.WindowEnd || address + size <= pending.WindowBegin))) continue;
             if (pending.Landing is not { } landing)
             {
                 pending.OfferWithdrawn = true;

@@ -183,7 +183,8 @@ public sealed class Gen5Float16ArithmeticTests
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var opcodes = ReadOpcodes(shader.Spirv);
         Assert.Equal(preserveNan ? 0 : 3, opcodes.Count(opcode => opcode == (ushort)SpirvOp.FConvert));
-        Assert.Equal(1, opcodes.Count(opcode => opcode == (ushort)SpirvOp.FAdd));
+        // The f32 fallback adds negative zero to the narrowed half.
+        Assert.Equal(preserveNan ? 1 : 2, opcodes.Count(opcode => opcode == (ushort)SpirvOp.FAdd));
         // The half that stays is copied, not masked.
         Assert.Equal(preserveNan ? 0 : 1, opcodes.Count(opcode => opcode == (ushort)SpirvOp.BitwiseOr));
         Assert.Contains((ushort)SpirvCapability.Float16, ReadCapabilities(shader.Spirv));
@@ -315,7 +316,8 @@ public sealed class Gen5Float16ArithmeticTests
         var opcodes = ReadOpcodes(shader.Spirv);
         var native = negate == 0 && !clamp;
         Assert.Equal(native ? 0 : 3, opcodes.Count(op => op == (ushort)SpirvOp.FConvert));
-        Assert.Equal(1, opcodes.Count(op => op == (ushort)operation));
+        // Only the fallback for addition has two additions, one at each precision.
+        Assert.Equal(!native && operation == SpirvOp.FAdd ? 2 : 1, opcodes.Count(op => op == (ushort)operation));
     }
 
     [Theory]

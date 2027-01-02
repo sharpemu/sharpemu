@@ -11,13 +11,22 @@ namespace SharpEmu.Libs.Tests.Gpu.Images;
 public sealed partial class GuestImageCacheTests
 {
     [Theory]
-    [InlineData(GuestPixelFormat.Bits16UNorm, true, false)]
-    [InlineData(GuestPixelFormat.Bits16UNorm, true, true)]
+    [InlineData(GuestPixelFormat.Bc7UNorm, true, false)]
+    [InlineData(GuestPixelFormat.Bc7UNorm, true, true)]
+    [InlineData(GuestPixelFormat.Bits16UNorm, false, false)]
     [InlineData(GuestPixelFormat.Bits8_8_8_8UNorm, false, false)]
-    public void ConsecutiveTiledUploadsPreserveBothImagesAndOnlyUseScratchForNarrowTexels(GuestPixelFormat format, bool scratch, bool ownCommandBuffers)
+    public void ConsecutiveTiledUploadsPreserveBothImagesAndOnlyUseScratchForCompressedBlocks(GuestPixelFormat format, bool scratch, bool ownCommandBuffers)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (!scratch && !_vulkan.StorageImageExtendedFormats) return;
         using var harness = new CacheHarness(_vulkan);
+        // A compressed image fills one sixteenth of the bytes that its texels would at a block each.
+        bool Holds(CachedImage image, byte value)
+        {
+            var bytes = harness.ReadImageBytes(image);
+            return bytes.AsSpan(0, scratch ? bytes.Length / 16 : bytes.Length).IndexOfAnyExcept(value) < 0;
+        }
+
         CachedImage Upload(byte value)
         {
             var address = harness.MapBacked(65536, ReadWrite);
@@ -33,14 +42,14 @@ public sealed partial class GuestImageCacheTests
         // The first command buffer is not submitted yet when the second upload takes the same scratch.
         if (ownCommandBuffers) harness.Worker.Run(() => harness.Scheduler.FlushDeferred(default));
         var second = Upload(0xa5);
-        Assert.True(harness.ReadImageBytes(first).AsSpan().IndexOfAnyExcept((byte)0x3c) < 0);
-        Assert.True(harness.ReadImageBytes(second).AsSpan().IndexOfAnyExcept((byte)0xa5) < 0);
+        Assert.True(Holds(first, 0x3c));
+        Assert.True(Holds(second, 0xa5));
         var tiler = harness.Images.TilerForTest;
         // One that the open command buffer holds does not keep it from going back.
         _ = harness.Worker.Run(() => tiler.GetScratchBuffer(0x10000));
         Assert.Equal(scratch, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue, 1)) > 0);
         Assert.Equal(0UL, harness.Worker.Run(() => tiler.TrimIdleScratch(null, ulong.MaxValue, long.MaxValue)));
-        Assert.True(harness.ReadImageBytes(Upload(0x71)).AsSpan().IndexOfAnyExcept((byte)0x71) < 0);
+        Assert.True(Holds(Upload(0x71), 0x71));
         _vulkan.AssertNoValidationMessages();
     }
 

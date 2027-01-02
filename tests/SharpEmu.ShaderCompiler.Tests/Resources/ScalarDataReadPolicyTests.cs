@@ -69,6 +69,56 @@ public sealed class ScalarDataReadPolicyTests
         Assert.Single(plan.Info.Buffers);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void LaneAddressInputsStayOnTheDeviceUnlessAHostBindingAlsoNeedsThem(bool shared)
+    {
+        var program = Program(
+            ScalarLoad(0, 4, 16), Vop2(8, "VAddI32", 4, Gen5Operand.Scalar(16), Gen5Operand.Vector(0)), MoveVectorFromScalar(12, 5, 1),
+            ReadFirstLane(16, 8, 4), ReadFirstLane(20, 9, 5),
+            MoveScalar(24, 10, 64), MoveScalar(32, 11, 0x16204), BufferStore(36, 8),
+            MoveScalarRegister(44, 12, 4), MoveScalarRegister(48, 13, 5),
+            shared ? MoveScalarRegister(52, 14, 16) : MoveScalar(52, 14, 1),
+            MoveScalar(56, 15, 0x16204), BufferLoad(60, 12), EndProgram(68));
+        var host = Plan(program, true, userDataCount: 6, deviceWords: false);
+        Assert.Single(host.TableReads);
+        var plan = Plan(program, true, userDataCount: 6);
+        Assert.Equal(shared ? 1 : 0, plan.TableReads.Count);
+        Assert.Equal(!shared, plan.Memory.Find(0)!.DeviceOnly);
+        Assert.True(plan.Memory.Find(36)!.DeviceDescriptor);
+        Assert.True(plan.Info.WritesDeviceAddresses);
+        Assert.Single(plan.Info.Buffers);
+        Assert.False(plan.DeviceAddressReadsBounded);
+    }
+
+    [Fact]
+    public void LaneCountLeavesALoadedStartOfARawStoreToTheHost()
+    {
+        var program = Program(
+            BufferLoad(0, 0), ReadFirstLane(8, 12, 4),
+            Sop2(12, "SLshrB32", 10, Gen5Operand.Scalar(12), Operand(2)),
+            ScalarLoad(16, 4, 8, 2, immediateOffset: 16), MoveScalar(24, 11, 0x16204),
+            BufferStore(28, 8), EndProgram(36));
+        var host = Plan(program, true, userDataCount: 6, deviceWords: false);
+        Assert.Equal(2, host.TableReads.Count);
+        Assert.True(host.Memory.Find(28)!.DeviceDescriptor);
+
+        var plan = Plan(program, true, userDataCount: 6);
+        Assert.Equal(2, plan.TableReads.Count);
+        Assert.True(plan.Memory.Find(28)!.DeviceDescriptor);
+        Assert.True(plan.Info.WritesDeviceAddresses);
+        Assert.Empty(plan.DeviceAddressRanges);
+        Assert.Single(plan.UncountedBuffers);
+
+        var resources = ResourceMaterializer.ApplyTo(plan, ResourceSpecialization.Default(plan.Info));
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 6),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);
+        var request = new ShaderCompileRequest(plan, resources, layout) { WaveSize = 32 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+        Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
+    }
+
     [Fact]
     public void BranchPredicatesStillUseTheHostPlan()
     {

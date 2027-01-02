@@ -468,7 +468,7 @@ public static partial class AgcExports
                         entry.HtileMaskShader is not null || entry.HtileMaskedFill is not null) return false;
                 }
                 else if (Volatile.Read(ref entry.LastPermutation) is not { } last ||
-                    last.Bindings.Find(DescriptorBindingKind.LocalDataShareSpill) is not null) return false;
+                    RenderExecutor.RunsInParts(last.Bindings, inputs.Initiator)) return false;
 
                 var data = inputs.Compute.UserScalars.ValueSpan((int)inputs.Compute.UserScalarCount);
                 Span<uint> words = stackalloc uint[4];
@@ -488,7 +488,7 @@ public static partial class AgcExports
                     }
 
                     var descriptor = BufferDescriptorWords.From(words);
-                    if (descriptor.Type == 0 && descriptor.Address != 0 && descriptor.Footprint() is { } size and not 0)
+                    if (descriptor.Type == 0 && descriptor.Address != 0 && descriptor.Reach(buffer) is { } size and not 0)
                         item.Marks.Add(new(descriptor.Address, size, PendingWriteKind.Buffer));
                 }
 

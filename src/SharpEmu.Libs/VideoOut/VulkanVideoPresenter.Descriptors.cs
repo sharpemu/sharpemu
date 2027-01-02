@@ -101,6 +101,7 @@ internal static unsafe partial class VulkanVideoPresenter
         public ulong LookupGeneration;
         public ulong ProvenGeneration = ulong.MaxValue;
         public ulong ProvenCollection;
+        public long ProvenRemovals;
         public ulong ProvenTick;
         public long ProvenIn;
         public bool SharedSamplers, SharedSources;
@@ -520,9 +521,10 @@ internal static unsafe partial class VulkanVideoPresenter
             if (_worker && memo.ProvenIn == SegmentSerial) return true;
             var proofGeneration = _imageCache.LookupGeneration;
             var proofCollection = _imageCache.CollectionTick;
+            var proofRemovals = _imageCache.Removals;
             var proofTick = _scheduler.CurrentTick;
             // The render thread also has to touch the textures again. Those of a recording are touched when it is joined.
-            if (memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection &&
+            if (memo.ProvenGeneration == proofGeneration && memo.ProvenCollection == proofCollection && memo.ProvenRemovals == proofRemovals &&
                 (_worker || proofTick - memo.ProvenTick < ProvenMemoTicks))
             {
                 if (!_worker) Interlocked.Increment(ref _stageMemoProven);
@@ -569,6 +571,7 @@ internal static unsafe partial class VulkanVideoPresenter
             memo.LookupGeneration = generation;
             memo.ProvenGeneration = proofGeneration;
             memo.ProvenCollection = proofCollection;
+            memo.ProvenRemovals = proofRemovals;
             memo.ProvenTick = proofTick;
             memo.ProvenIn = SegmentSerial;
             return true;
@@ -1191,6 +1194,8 @@ internal static unsafe partial class VulkanVideoPresenter
             var info = resources.Info;
             if (layout.UsesBindlessHeap && _worker)
             {
+                if (Requests.WritesRowsOfHeap(_imageCache, Requests.PublicationsInFrontOfHeap, _mark.Publications)) throw NextSegment("heap over a buffer write");
+                Requests.PublicationsInFrontOfHeap = _mark.Publications;
                 TransitionForHeapRead();
             }
             else if (layout.UsesBindlessHeap)
@@ -1395,6 +1400,20 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private void FindDeviceAddressBuffers(PreparedStageBindings prepared)
         {
+            // No native binding covers the pages behind a GPU-counted descriptor.
+            foreach (var buffer in prepared.Program.UncountedBuffers)
+            {
+                if (!SnapshotAddressWindows.TryGetStart(buffer, prepared.ShaderData, prepared.Stage.Resources.FlattenedResourceTable, out var start)) continue;
+                // As under a binding. Where the buffer ends is not known here, so a store takes the images that a binding would cover whole, too.
+                var stores = prepared.Program.WritesDeviceAddresses;
+                if (_bufferCache.DeviceAddressWindowEnd(start) is var end && end > start)
+                    PublishImagesUnderAccess(formatted: stores, written: stores, start, end - start, prepared.Program.Stage == ShaderStageKind.Compute);
+                if (!_worker) _bufferCache.HoldDeviceAddressWindow(start);
+                else if (!_bufferCache.HoldsDeviceAddressWindow(start, _buffers) &&
+                    (WaitsForStores || !_bufferCache.HoldDeviceAddressWindowAhead(start, _itemSequence, Requests.BuffersAhead))) throw Serial("buffer lookup", resumable: true);
+                else (Requests.UncountedStarts ??= []).Add(start);
+            }
+
             DeviceAddressRange[] ranges = prepared.CallRecordRanges.Length == 0
                 ? prepared.Stage.Resources.DeviceAddressRanges
                 : [.. prepared.Stage.Resources.DeviceAddressRanges, .. prepared.CallRecordRanges];
@@ -1619,21 +1638,18 @@ internal static unsafe partial class VulkanVideoPresenter
                 // The join refuses a segment that uses an image registered here after it began.
                 if (!_imageCache.MayHaveImageBytes(address, size))
                 {
+                    Requests.AccessesWithoutImages.Add(new GuestSpan(address, size));
                     if (known) (use.LookedIn, use.LookedImages) = (SegmentSerial, -1);
                     return;
                 }
 
-                if (Requests.WritesImageUnder(new GuestSpan(address, size), written, formatted) ||
-                    _imageCache.WouldPublishImagesUnderWrite(address, size, wholeImages, exactImages: true,
-                    caller: wholeImages ? "FormattedWrite" : written ? "RawWrite" : "RawRead", includeParked: true))
-                {
-                    if (SharpEmu.HLE.BranchPathCounters.Enabled)
-                        SharpEmu.HLE.BranchPathCounters.Add(SharpEmu.HLE.BranchPathCounters.Path.WorkerSerialImagePublication);
-                    throw Serial("image publication", resumable: true);
-                }
+                PublishAtJoin(new ImagePublication(address, size, formatted, written, computeStage, GuestImageCache.DenseWriteNow, _mark));
 
-                // The join does not look for images again, and work in front of the segment can still write one.
-                if (known && !_imageCache.MayHaveGpuImageBytes(address, size)) (use.LookedIn, use.LookedImages) = (SegmentSerial, Requests.ImageWrites.Count);
+                if (written && Requests.SamplesImageUnder(new GuestSpan(address, size))) throw NextSegment("sampled image overwrite");
+                if (written) Requests.NoteWriteOverImages(new GuestSpan(address, size));
+
+                // The join looks for images again: work in front of the segment can still write one.
+                if (known) (use.LookedIn, use.LookedImages) = (SegmentSerial, ImagesToLookAt(written));
             }
             else if (wholeImages)
             {
@@ -1680,7 +1696,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 var descriptor = BufferDescriptorWords.From(words);
-                var requested = descriptor.Footprint() ?? throw SubmissionScheduler.Fatal(
+                var requested = descriptor.Reach(prepared.Resources.Info.Buffers[index]) ?? throw SubmissionScheduler.Fatal(
                     $"A storage buffer descriptor footprint overflows: buffer={index} stride={descriptor.Stride} records={descriptor.RecordCount} hash=0x{program.Hash:X16}.");
                 ref var memo = ref memos[index];
                 var remembered = memo.Address == descriptor.Address && memo.Requested == requested && memo.Spans == spans;
@@ -1697,15 +1713,22 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     // A remembered range was readable, and any unmap since would have changed the span version.
                     // A worker can lose the mapping between its start probe and the full range check.
-                    var startMapped = !_worker || remembered || _guestMemory.CanRead(descriptor.Address, 1);
-                    if (!startMapped && requested > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
-                        _guestBacking.MayHoldBackedBytes(descriptor.Address, requested))
+                    if (remembered) size = memo.Size;
+                    else
                     {
-                        throw Serial("buffer range without a mapped start", resumable: true);
+                        // The memory behind the records need not be mapped. Without it the range is not one mapped in pieces.
+                        var footprint = descriptor.Footprint()!.Value;
+                        var reach = footprint == requested || _guestMemory.CanRead(descriptor.Address, requested) ? requested : footprint;
+                        if (!_worker || _guestMemory.CanRead(descriptor.Address, 1))
+                            size = ClampMappedSize(descriptor.Address, reach, prepared, index, out sparse, allowUnmappedStart: !_worker);
+                        else if (reach > GuestBufferCache.CachingPageSize && IsSparseCandidate(prepared.Resources.Info.Buffers[index]) &&
+                                 _guestBacking.MayHoldBackedBytes(descriptor.Address, reach))
+                        {
+                            _ = KnownSparseBinding(descriptor.Address, reach);
+                            (size, sparse) = (reach, true);
+                        }
                     }
 
-                    if (startMapped)
-                        size = remembered ? memo.Size : ClampMappedSize(descriptor.Address, requested, prepared, index, out sparse, allowUnmappedStart: !_worker);
                     if (size == 0)
                     {
                         NoteUnmappedBufferStart(prepared, index, descriptor.Address);
@@ -1739,6 +1762,7 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             var preparation = RequirePreparation();
             preparation.WritesDeviceAddresses = preparation.Stages.Exists(static stage => stage.Program.WritesDeviceAddresses);
+            preparation.StoresForBindings = preparation.Stages.Exists(static stage => stage.Program.StoresForBindings);
             ulong vertexProgramHash = 0, pixelProgramHash = 0, computeProgramHash = 0;
             if (BufferUploadProfile.Enabled)
             {
@@ -1779,7 +1803,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_segmentStores.Count != 0 &&
                     (preparation.WritesDeviceAddresses || (!bounded && DeviceAddressesReachUnbackedStores(windowed))))
                 {
-                    throw Serial("slice store bda", resumable: true);
+                    throw NextSegment("slice store bda");
                 }
 
                 if (bounded)
@@ -2214,20 +2238,53 @@ internal static unsafe partial class VulkanVideoPresenter
                 StorageBufferViewRange(size + adjustment, available + adjustment, maxRange));
         }
 
+        private GuestBufferCache.SparseBinding KnownSparseBinding(ulong address, ulong size) =>
+            _bufferCache.RememberedSparseBinding(new GuestSpan(address, size)) ?? throw Serial("partly mapped buffer range", resumable: true);
+
+        // The arena that holds a range mapped in pieces. Without one size shrinks to the mapped prefix, or to 0 without a mapped start.
+        private (GpuBuffer Buffer, ulong Offset, ulong Available)? ObtainSparseBinding(ulong address, ref ulong size, bool isTexelBuffer)
+        {
+            var range = new GuestSpan(address, size);
+            if (!_worker)
+            {
+                if (_bufferCache.ObtainSparseBinding(address, size, isTexelBuffer) is { } sparse) return sparse;
+                size = _guestMemory.CanRead(address, 1) ? MappedPrefix(address, size) : 0;
+                if (size != 0) _bufferCache.RememberMappedPrefix(range, size);
+                return null;
+            }
+
+            var known = KnownSparseBinding(address, size);
+            Requests.SparseBindings.Add((range, known));
+            if (known.Runs.Length == 0)
+            {
+                size = known.Prefix;
+                return null;
+            }
+
+            GpuBuffer? owner = null;
+            foreach (var run in known.Runs)
+            {
+                var (buffer, _, _) = ObtainBufferRangeForSlice(run.Address, run.Size, isWritten: false, isTexelBuffer, mayCopy: false);
+                if (buffer.Arena?.Contains(address, range.End) != true || (owner is not null && !ReferenceEquals(owner.Arena, buffer.Arena)))
+                    throw Serial("sparse buffer", resumable: true);
+                owner = buffer;
+            }
+
+            return (owner!, owner!.Offset(address), owner.Arena!.Base + owner.Arena.Size - address);
+        }
+
         private static int _unplacedSparseRangeLines;
 
         // size shrinks to the mapped prefix when a sparse range finds no arena.
         private (GpuBuffer Buffer, ulong Offset, ulong Available) ObtainStorageBuffer(ulong address, ref ulong size, BufferResource resource,
             ResourceSlotIdentifier bufferIdentifier, ulong programHash)
         {
+            // Without an identifier the buffer was made ahead, maybe for an earlier item: a remembered binding is not looked up again.
+            if (_worker && !bufferIdentifier.IsValid && WaitsForStores) throw Serial("buffer lookup", resumable: true);
             if (bufferIdentifier == GuestBufferCache.SparseBindingId)
             {
-                if (_worker)
-                {
-                    throw Serial("sparse buffer", resumable: true);
-                }
-
-                if (_bufferCache.ObtainSparseBinding(address, size, resource.Formatted) is { } sparse)
+                var requested = size;
+                if (ObtainSparseBinding(address, ref size, resource.Formatted) is { } sparse)
                 {
                     if (_holdingStorage)
                     {
@@ -2237,21 +2294,20 @@ internal static unsafe partial class VulkanVideoPresenter
                     return sparse;
                 }
 
-                if (!_guestMemory.CanRead(address, 1))
+                if (size == 0)
                 {
                     NoteUnreadableBinding();
                     if (Interlocked.Exchange(ref _unplacedSparseRangeLines, 1) == 0)
                     {
                         Console.Error.WriteLine($"[GPU][WARN] A buffer range without a mapped start found no sparse arena and reads zeros: " +
-                            $"address=0x{address:X16} size=0x{size:X} hash=0x{programHash:X16}.");
+                            $"address=0x{address:X16} size=0x{requested:X} hash=0x{programHash:X16}.");
                     }
 
                     var zeros = _bufferCache.ZeroConstants;
-                    size = Math.Min(size, zeros.Size);
+                    size = Math.Min(requested, zeros.Size);
                     return (zeros, 0, zeros.Size);
                 }
 
-                size = MappedPrefix(address, size);
                 bufferIdentifier = default;
             }
 
@@ -2758,8 +2814,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     if (_worker)
                     {
                         StopBeforePendingMetadataWrite(binding.Request, acquired, binding.ImageIdentifier);
-                        if (!noted) Requests.AddImageUse(binding.ImageIdentifier, acquired, binding.Request);
-                        binding.NotedIn = SegmentSerial;
+                        if (!noted || binding.NotedWrites != _mark.ImageWrites) NoteImageUse(binding.ImageIdentifier, acquired, binding.Request);
+                        (binding.NotedIn, binding.NotedWrites) = (SegmentSerial, _mark.ImageWrites);
                     }
 
                     if (RenderPhaseProfile.Enabled) Interlocked.Increment(ref _stageMemoAcquireReuses);
@@ -2827,7 +2883,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 image.Uses.Texture |= !binding.IsStorage;
                 binding.CachedImage = image;
                 binding.Image = image.Backing.Handle;
-                if (_worker) binding.NotedIn = SegmentSerial;
+                if (_worker) (binding.NotedIn, binding.NotedWrites) = (SegmentSerial, _mark.ImageWrites);
             }
         }
 

@@ -75,7 +75,7 @@ public sealed class RegionLock
     // thread: it would only lose its own to somebody else for a time slice, and spins for some milliseconds.
     internal static void WaitTurn(ref int turns)
     {
-        if (++turns <= 512 || (turns <= 1 << 17 && HostLaneReservation.IsRenderThread)) Thread.SpinWait(1);
+        if (++turns <= 512 || (turns <= 1 << 17 && HostLaneReservation.OwnsReservedLanes)) Thread.SpinWait(1);
         else if (turns % 4096 != 0) Thread.Yield();
         else Thread.Sleep(1);
     }

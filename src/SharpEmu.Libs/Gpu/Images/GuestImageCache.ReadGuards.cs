@@ -174,7 +174,7 @@ public sealed partial class GuestImageCache
 
         // The page may be closing on the GPU thread right now, or have opened for another reader since the fault. The access is tried again, as over the
         // regions of the buffer cache.
-        return handled || (MayOwnPages(address, size) && _backing.IsBackedRange(address, size));
+        return handled || (_pageOwners.Find(address >> ImagePageOwnerTable.PageBits) is { IsEmpty: false } && _backing.IsBackedRange(address, size));
     }
 
     private void AwaitLanding(ReadGuard guard)

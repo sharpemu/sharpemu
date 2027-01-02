@@ -225,6 +225,15 @@ internal static class ImageCacheTestSupport
         return ResourceSlotIdentifier.Invalid;
     }
 
+    [ThreadStatic] private static List<CachedImage>? _imagesToPublish;
+
+    // Whether an access publishes an image, or has HTILE words under it.
+    public static bool WouldPublishImagesUnderWrite(this GuestImageCache images, ulong address, ulong size, bool wholeImages)
+    {
+        images.FindImagesToPublish(address, size, wholeImages, _imagesToPublish ??= []);
+        return _imagesToPublish.Exists(static image => !image.Parked) || images.OverlapsRegisteredHtile(address, size);
+    }
+
     public static bool WriteFault(this CacheHarness harness, ulong address) => harness.Gpu.TryResolveFault(FaultKind.Write, address);
 
     public static bool ReadFault(this CacheHarness harness, ulong address) => harness.Gpu.TryResolveFault(FaultKind.Read, address);

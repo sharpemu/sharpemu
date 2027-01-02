@@ -72,7 +72,8 @@ public static class GcnBufferDescriptor
             return false;
         // GCN V# addresses are 40-bit; bits 40..47 are not RDNA's address extension.
         words[1] &= 0xFFFF00FF;
-        words[3] = (words[3] & ~(127u << 12)) | (unified << 12);
+        // MTYPE lies where RDNA's V# selects its bounds check.
+        words[3] = (words[3] & ~(127u << 12 | 3u << 28)) | (unified << 12);
         return true;
     }
 

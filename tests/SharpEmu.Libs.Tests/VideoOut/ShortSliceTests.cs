@@ -59,6 +59,19 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             _run = ThreadType.GetMethod("RunBatch")!.CreateDelegate<Func<long, int, Action, int>>(_thread);
         }
 
+        // Bound to the presenter until Dispose. What the workers leave to the render thread is told to left, and runs.
+        internal static Cutter Bound(PresenterUnderTest presenter, AgcExports.CommandStreamTranslation translation, Action<AgcExports.DeferredWork> left)
+        {
+            var cutter = new Cutter(presenter, record: work =>
+            {
+                left(work);
+                if (work is AgcExports.GlobalBarrierWork) ((ICommandStreamHost)presenter.Instance).EmitGlobalBarrier();
+                else translation.RunDeferred(work);
+            });
+            cutter.BindToPresenter();
+            return cutter;
+        }
+
         internal void Add(int position, bool dispatch = false) => AsProducer(() => _enqueue(new Marker(position, dispatch), !dispatch));
         internal void Add(AgcExports.DeferredWork work) => AsProducer(() =>
         {
@@ -66,10 +79,13 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
             _enqueue(work, work is not AgcExports.GlobalBarrierWork && !work.IsDispatch);
         });
         internal void Call(Action action) => AsProducer(() => _post(action, "test"));
+        private (ShaderStageResources Stage, ShaderProgram Program)? _fill;
+
         // A program that fills keys, which the command thread tells the workers of.
         internal void AddFill(ulong keys, ulong size, uint value)
         {
-            var fill = Dispatch(_presenter, keys, sizeof(uint), new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, (uint)size / 4, 0), value, size));
+            var (stage, program) = _fill ??= (MakeAtomicAddStage(_presenter, keys, out var made), made);
+            var fill = DispatchOf(stage, program, new(new((uint)keys, (uint)(keys >> 32) | 4u << 16, (uint)size / 4, 0), value, size));
             AsProducer(() => ThreadType.GetMethod("NoteMetadataWrite")!.Invoke(_thread, [_enqueue(fill, false), keys, size, value]));
         }
         internal void Fill(ulong address, ulong size, Action fill) => AsProducer(() =>
@@ -124,6 +140,7 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
 
         public void Dispose()
         {
+            if (ReferenceEquals(_presenter.GetField<object?>("_commandThread"), _thread)) _presenter.SetField("_commandThread", null!);
             if (_available is null) _presenter.InvokeMethod("StopRenderWorkers");
             else
             {
@@ -179,24 +196,66 @@ public sealed partial class ShortSliceTests(HeadlessVulkanFixture fixture) : ICl
         });
     }
 
-    // The render thread splices the strands of a batch, so the recording in front of it does not wait until the command thread has closed it.
-    [Fact]
-    public void AnOpenBatchOfStrandsEndsTheSliceInFrontOfIt()
+    // The render thread splices the strands of a batch, so the recording in front of it does not wait until the command thread has closed it. Nor for one without
+    // strands, when the render thread comes to it soon.
+    [Theory]
+    [InlineData(DirectStrand.MinimumDraws, 1, 1)]
+    [InlineData(DirectStrand.MinimumDraws, 96, 1)]
+    [InlineData(1, 1, 1)]
+    [InlineData(1, 4 * 96, 0)]
+    public void AnOpenBatchEndsTheSliceInFrontOfIt(int draws, int inFront, int slices)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
         using var presenter = new PresenterUnderTest(fixture.Vulkan!);
         presenter.Run(() =>
         {
             using var cutter = new Cutter(presenter);
-            cutter.Call(static () => { });
+            for (var call = 0; call < inFront; call++) cutter.Call(static () => { });
             for (var position = 0; position < 8; position++) cutter.Add(position);
-            var batch = new DirectBatch(small: true);
-            batch.Draws[0].Variant = new(null!, default) { Recipe = this };
-            Assert.True(batch.TryPublish());
-            cutter.Add(batch);
-            Assert.Equal(8, Assert.Single(cutter.Cut()).Count);
-            Assert.Equal(10, cutter.Run());
+            cutter.Add(BatchOf(draws));
+            Assert.Equal(Enumerable.Repeat(8, slices), cutter.Cut().Select(static slice => slice.Count));
+            Assert.Equal(inFront + 9, cutter.Run());
+            Assert.Equal([.. Enumerable.Range(0, 8), draws], cutter.Executed);
         });
+    }
+
+    // A batch that has too few draws for a strand is recorded with the work around it, once the command thread has closed it. The render thread records it itself
+    // when it has less than a full slice of items for each worker to run in front of that work.
+    [Theory]
+    [InlineData(1, 1, 96, new[] { 17 })]
+    [InlineData(1, 1, 95, new[] { 8, 8 })]
+    [InlineData(4, 1, 4 * 96, new[] { 17 })]
+    [InlineData(4, 1, 4 * 96 - 1, new[] { 8, 8 })]
+    [InlineData(4, DirectStrand.MinimumDraws - 1, 4 * 96, new[] { 17 })]
+    [InlineData(4, DirectStrand.MinimumDraws, 4 * 96, new[] { 8, 8 })]
+    public void ABatchWithoutAStrandStaysInTheSliceAroundIt(int workers, int draws, int inFront, int[] slices)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan)) return;
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.Run(() =>
+        {
+            using var cutter = new Cutter(presenter, workers);
+            for (var call = 0; call < inFront; call++) cutter.Call(static () => { });
+            for (var position = 0; position < 8; position++) cutter.Add(position);
+            cutter.Add(BatchOf(draws));
+            for (var position = 8; position < 16; position++) cutter.Add(position);
+            cutter.Call(static () => { });
+            Assert.Equal(slices, cutter.Cut().Select(static slice => slice.Count));
+            Assert.Equal(inFront + 18, cutter.Run());
+            Assert.Equal([.. Enumerable.Range(0, 8), draws, .. Enumerable.Range(8, 8)], cutter.Executed);
+        });
+    }
+
+    private DirectBatch BatchOf(int draws)
+    {
+        var batch = new DirectBatch(small: true);
+        for (var draw = 0; draw < draws; draw++)
+        {
+            batch.Draws[draw].Variant = new(null!, default) { Recipe = this };
+            Assert.True(batch.TryPublish());
+        }
+
+        return batch;
     }
 
     // Each slice takes of a long batch what makes it a full one. A batch stays whole for its strands when most draws can be one, whatever the first are.

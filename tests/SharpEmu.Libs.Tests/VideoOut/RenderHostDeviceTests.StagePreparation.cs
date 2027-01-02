@@ -3,7 +3,9 @@
 
 using System.Collections;
 using System.Reflection;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Rendering;
+using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.ShaderCompiler.Resources;
 using Xunit;
@@ -82,6 +84,38 @@ public sealed unsafe partial class RenderHostDeviceTests
         Assert.Equal(before + 1, (long)proven.GetValue(null)!);
         Assert.Empty(fatal.Messages);
         presenter.Harness.Shutdown();
+    }
+
+    // The guest can unmap a texture between two draws of one frame that bind it. No other image comes in its place, and its
+    // slot is free as soon as the GPU is done with it.
+    [Fact]
+    public void StagePreparation_LooksAtItsImagesAgainOnceOneHasLeft()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        using var fatal = new FatalScope();
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var program = FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 0xB8,
+            new ShaderResourceInfo { Images = [SampledImage] });
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        var words = RegisterWords.Texture(address, GuestPixelFormat.Bits8_8_8_8UNorm, 128, 128);
+        // The second bind captures the preparation, and the third looks at its image for the first time.
+        var image = BindOneImage(presenter, program, words, 0x1000);
+        for (var use = 0; use < 2; use++) Assert.Equal(image, BindOneImage(presenter, program, words, 0x1000));
+        var generation = presenter.Run(() => harness.Images.LookupGeneration);
+
+        harness.Gpu.Unregister(address, 0x10000);
+        Assert.True(harness.Memory.TryUnmapBacked(address, 0x10000));
+        presenter.Run(() =>
+        {
+            harness.Scheduler.Finish();
+            harness.Scheduler.RunCompletedOperations();
+        });
+        Assert.Equal(generation, presenter.Run(() => harness.Images.LookupGeneration));
+        Assert.NotEqual(image, BindOneImage(presenter, program, words, 0x1000));
+        Assert.Empty(fatal.Messages);
+        harness.Shutdown();
     }
 
     // A stage that reads the bindless heap keeps its preparation like any other stage, and a reuse carries the heap views

@@ -86,6 +86,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool HasPendingMemoryPublication(ulong address, ulong size) => _guestPublications.HasOverlap(address, size);
 
+        // The place of what this thread posts next. A worker that finds a publication has to know it at once.
+        private long NextItemSequence => OnCommandThread ? _commandThread!.NextSequence : 0;
+
         public bool TryReadDeferredLabel(int queueId, ulong address, ulong size, out bool deferred, out ulong value)
         {
             SettleFlipDecision(-1, address, size);
@@ -141,10 +144,10 @@ internal static unsafe partial class VulkanVideoPresenter
             _crossQueueWindows is { } windows && windows.TryGetValue(queueId, out var entry) && !entry.Completed;
 
         // What the queue stores next follows a held-back write too.
-        private PendingGuestPublications.Entry HoldWrite(int queueId, ulong address, ulong size, byte[]? payload = null)
+        private PendingGuestPublications.Entry HoldWrite(int queueId, ulong address, ulong size, byte[]? payload = null, long sequence = 0)
         {
             SettleFlipDecision(-1, address, size);
-            var entry = _guestPublications.AddWrite(queueId, address, size, payload, _crossQueueWindows?.GetValueOrDefault(queueId));
+            var entry = _guestPublications.AddWrite(queueId, address, size, payload, _crossQueueWindows?.GetValueOrDefault(queueId), sequence);
             Follow(queueId, entry);
             return entry;
         }
@@ -257,14 +260,10 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool TryDeferOrderedWrite(int queueId, ulong address, ReadOnlySpan<byte> source)
         {
             if (!InCrossQueueOrderWindow(queueId)) return false;
-            var entry = HoldWrite(queueId, address, (ulong)source.Length, source.ToArray());
+            var entry = HoldWrite(queueId, address, (ulong)source.Length, source.ToArray(), NextItemSequence);
             try
             {
-                if (OnCommandThread)
-                {
-                    entry.Sequence = _commandThread!.NextSequence;
-                    _commandThread.PostHeldWrite(entry, () => RecordDeferredWrite(entry));
-                }
+                if (OnCommandThread) _commandThread!.PostHeldWrite(entry, () => RecordDeferredWrite(entry));
                 else RecordDeferredWrite(entry);
             }
             catch (Exception exception)
@@ -280,6 +279,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             try
             {
+                // The label can land while this recording is still open, and the guest then reads what the work in front of the store wrote.
+                _bufferCache.ApplyPendingGpuProtections();
                 if (_guestPublications.TryLandAfter(entry, _landStores ??= LandStores)) NoteStreamWrite(entry.Address, entry.Size);
                 else LandStores([entry]);
             }
@@ -353,7 +354,7 @@ internal static unsafe partial class VulkanVideoPresenter
             // The time of a clock is known by then.
             var clock = write.IsClock ? _endOfPipeClock : null;
             var entry = _guestPublications.AddAfterPending(queueId, write.Destination, size, write.Value,
-                write.WaitForGpu || (size != 0 && HasSignal(write.Kind)), clock: clock is not null);
+                write.WaitForGpu || (size != 0 && HasSignal(write.Kind)), clock: clock is not null, NextItemSequence);
             if (entry is null) return false;
             var captured = write;
             try
@@ -421,11 +422,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (hasSignal || write.WaitForGpu || entry.Clock)
                 {
                     EnsureBatchedGuestCommands();
-                    // Include scheduled image readbacks in this completion before publishing its label. Without any, a slice that has
-                    // the time is submitted.
+                    // Include scheduled image readbacks in this completion before publishing its label, and the scan of the stores behind uncounted buffers.
+                    // Without any, a slice that has the time is submitted.
                     var readbacks = _imageCache?.FlushScheduledReadbacks() == true;
-                    dependency = entry.Stamped && !readbacks ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
+                    dependency = entry.Stamped && !readbacks && !_bufferCache.AwaitsBoundStores ? _scheduler.CurrentTick - 1 : _scheduler.CurrentTick;
                 }
+                // It can land while this recording is still open, and the guest then reads what the work in front of it wrote.
+                else _bufferCache.ApplyPendingGpuProtections();
                 if (entry is { Clock: true, Stamped: false }) _endOfPipeClock!.Record(_scheduler.Current, entry.Query);
                 var isFlip = write.FlipRequestId != 0;
                 Action? publication = !hasSignal && !isFlip && entry.Size != 0 ? null : () => PublishDeferredSignal(entry, isFlip, () =>

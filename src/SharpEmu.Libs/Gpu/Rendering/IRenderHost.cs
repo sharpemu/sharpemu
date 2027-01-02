@@ -356,9 +356,9 @@ public interface IRenderHost
     // given group count reserves LocalDataShareSpill.Slots(groups, this), so its chunks are known before it reserves.
     uint LocalDataShareSpillCapacity { get; }
 
-    // One chunk of such a dispatch, at its group base (vkCmdDispatchBase). A chunk after another of the same dispatch uses
-    // the same slots, so it first waits for the one before.
-    void DispatchLocalDataShareSpillChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious);
+    // One part of a dispatch, at its group base (vkCmdDispatchBase). A part after another of the same dispatch uses the
+    // same slots or the same ordered counter, so it first waits for the one before.
+    void DispatchChunk(in ShaderCompiler.LocalDataShareSpill.Chunk chunk, bool afterPrevious);
 
     void CompletePendingImageRows()
     {

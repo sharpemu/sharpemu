@@ -93,6 +93,30 @@ public sealed class AgcPacketSizeGetterTests
         Assert.Equal(packet + 8, cursor);
     }
 
+    // A title reserves what these report before it writes the packets. The offsets of the table are not consecutive, which takes the
+    // most space: a packet for each register.
+    [Theory]
+    [InlineData("PxKWV2fVAps", "j3EtxFkSIhQ", 16)]
+    [InlineData("yUBESvCCJ4I", "UZbQjYAwwXM", 36)]
+    public void AReportedSizeIsWhatItsPacketsTake(string sizeNid, string writerNid, ulong size)
+    {
+        const ulong cb = 0x2_0000_0000, packet = cb + 0x80, table = cb + 0x400;
+        var ctx = NewContext();
+        var manager = new ModuleManager();
+        manager.RegisterExports(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5));
+        for (var index = 0u; index < 3; index++) Assert.True(ctx.TryWriteUInt64(table + (index * 8), 0x10 + (index * 2)));
+        Assert.True(ctx.TryWriteUInt64(cb + 0x10, packet));
+        Assert.True(ctx.TryWriteUInt64(cb + 0x18, table));
+
+        ctx[CpuRegister.Rdi] = 3;
+        manager.Dispatch(sizeNid, ctx);
+        Assert.Equal(size, ctx[CpuRegister.Rax]);
+        (ctx[CpuRegister.Rdi], ctx[CpuRegister.Rsi], ctx[CpuRegister.Rdx]) = (cb, table, 3);
+        manager.Dispatch(writerNid, ctx);
+        Assert.True(ctx.TryReadUInt64(cb + 0x10, out var cursor));
+        Assert.Equal(packet + size, cursor);
+    }
+
     [Theory]
     [InlineData(0UL)]
     [InlineData(0xDEAD_BEEFUL)]

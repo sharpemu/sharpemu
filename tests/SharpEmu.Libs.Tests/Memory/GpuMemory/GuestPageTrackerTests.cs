@@ -1402,6 +1402,66 @@ public sealed class GuestPageTrackerTests : IDisposable
         Release(address, Region);
     }
 
+    // One number for each block: its dirty pages, and the block that begins a part. A part is at least 64 pages.
+    [NativePageProtectionTheory]
+    [InlineData(new[] { 200, 200, 200, 200 }, new ulong[] { 0, 1, 2, 3 })]
+    [InlineData(new[] { 10, 10, 10, 1000, 10, 10, 300, 90 }, new ulong[] { 0, 4, 7 })]
+    [InlineData(new[] { 700, 20, 20, 20, 20, 20 }, new ulong[] { 0, 1 })]
+    [InlineData(new[] { 0, 64, 0, 64 }, new ulong[] { 1, 3 })]
+    [InlineData(new[] { 30, 30, 30, 30 }, new ulong[] { 0 })]
+    public void ASweepIsCutBetweenBlocksIntoPartsWorthAThread(int[] dirtyPages, ulong[] firstBlocks)
+    {
+        var size = (ulong)dirtyPages.Length * Region;
+        var address = AllocateAligned(size, Region);
+        for (var block = 0; block < dirtyPages.Length; block++)
+        {
+            var start = address + (ulong)block * Region;
+            _tracker.ForEachUploadRange(start, Region, false, NoRange, NoUpload, preserveCpuWriteHotPages: false);
+            if (dirtyPages[block] != 0) _tracker.MarkCpuDirtyPages(start + Page, (ulong)dirtyPages[block] * Page);
+        }
+
+        var coverage = new PageCoverage();
+        coverage.Set(address, size, covered: true);
+        var parts = new List<ulong>();
+        _tracker.FindSweepParts(GuestPageTracker.PlanSweep([new GuestSpan(address, size)])!, coverage, parts);
+        Assert.Equal(firstBlocks, parts.Select(block => block - address / Region));
+        _tracker.UntrackMemory(address, size);
+        Release(address, size);
+    }
+
+    // Every block is a part of its own. Without helpers the last one is still open while the first is visited.
+    [NativePageProtectionTheory]
+    [InlineData(1, true, 0)]
+    [InlineData(2, true, 1)]
+    [InlineData(GuestPageTracker.SharedSweep.ManyParts - 1, true, 1)]
+    [InlineData(GuestPageTracker.SharedSweep.ManyParts, true, 3)]
+    [InlineData(GuestPageTracker.SharedSweep.ManyParts - 1, false, 0)]
+    [InlineData(GuestPageTracker.SharedSweep.ManyParts, false, 3)]
+    public void OnlyABigSweepCallsEveryHelper(int blocks, bool onHelper, int helpers)
+    {
+        var size = (ulong)blocks * Region;
+        var address = AllocateAligned(size, Region);
+        var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, size)])!;
+        var coverage = new PageCoverage();
+        coverage.Set(address, size, covered: true);
+        var called = 0;
+        var sweep = new GuestPageTracker.SharedSweep(_tracker, 3, (count, asked, work) =>
+        {
+            called = asked;
+            for (var part = 0; part < count; part++) work(part);
+            return true;
+        });
+        var lastIsOpen = new List<bool>();
+        sweep.Sweep(plan, coverage, (_, _) => lastIsOpen.Add(IsWritable(address + size - Region)), null, onHelper);
+
+        Assert.Equal(helpers, called);
+        Assert.Equal(blocks, lastIsOpen.Count);
+        Assert.Equal(helpers == 0 && blocks > 1, lastIsOpen[0]);
+        Assert.False(_tracker.HasCpuDirtyPages(address, size));
+        _tracker.UntrackMemory(address, size);
+        Release(address, size);
+    }
+
     [NativePageProtectionFact]
     public void SplitProtectionReturnsUnvisitedBlocksAfterUploadFailure()
     {
@@ -1409,13 +1469,15 @@ public sealed class GuestPageTrackerTests : IDisposable
         var plan = GuestPageTracker.PlanSweep([new GuestSpan(address, 2 * Region)])!;
         var coverage = new PageCoverage();
         coverage.Set(address, 2 * Region, covered: true);
-        using var worker = new GuestPageTracker.WindowProtection(_tracker);
-        Assert.Equal(address / Region + 1, _tracker.FindSweepSplit(plan, coverage));
-        Assert.Throws<InvalidOperationException>(() => worker.Sweep(plan, coverage, (_, _) =>
+        var sweep = new GuestPageTracker.SharedSweep(_tracker, 1, static (count, _, work) => Parallel.For(0, count, work).IsCompleted);
+        var parts = new List<ulong>();
+        _tracker.FindSweepParts(plan, coverage, parts);
+        Assert.Equal([address / Region, address / Region + 1], parts);
+        Assert.Throws<InvalidOperationException>(() => sweep.Sweep(plan, coverage, (_, _) =>
         {
             Assert.False(IsWritable(address + Region));
             throw new InvalidOperationException("upload failed");
-        }, null));
+        }, null, onHelper: true));
         Assert.True(_tracker.HasCpuDirtyPages(address, Region));
         Assert.True(_tracker.HasCpuDirtyPages(address + Region, Region));
         _tracker.UntrackMemory(address, 2 * Region);

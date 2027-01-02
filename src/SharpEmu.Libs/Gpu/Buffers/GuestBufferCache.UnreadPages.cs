@@ -13,7 +13,8 @@ public sealed unsafe partial class GuestBufferCache
     private readonly List<(uint Group, PageTableMark Mark, bool Stale)> _pageEntries = [];
     private readonly List<ulong> _pageEntryValues = [];
 
-    internal bool NotePageRead(ulong address) => _tracker.UnreadPages?.NoteRead(address) == true;
+    // Without a buffer it is a fault, whatever was noted of the page while it had one.
+    internal bool NotePageRead(ulong address) => _tracker.UnreadPages?.NoteRead(address) == true && FindOwner(address, 1) is not null;
 
     private void RestoreUsedPages()
     {

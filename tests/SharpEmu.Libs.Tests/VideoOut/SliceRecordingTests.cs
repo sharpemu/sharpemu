@@ -1184,6 +1184,50 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         harness.Shutdown();
     }
 
+    // The join marks the images before what the segment filled, and does not know which of the two came last.
+    [Fact]
+    public void AnImageThatASegmentWritesIsNotOlderThanWhatTheSegmentFilled()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var cache = harness.Cache;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        harness.Write(address, Enumerable.Repeat((byte)0x77, 0x10000).ToArray());
+        var target = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(address, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt,
+            GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1));
+        var id = harness.Acquire(ref target);
+        using var pool = new SliceArenaPool(harness.Vulkan.DeviceInfo, harness.Scheduler);
+        SetUpArenaCommandThread(presenter);
+        var joiner = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+        SetHostField(joiner, "_scheduler", harness.Scheduler);
+        SetHostField(joiner, "_spareBuffers", new System.Collections.Concurrent.ConcurrentBag<RecordingBuffer>());
+        presenter.Run(() =>
+        {
+            var buffer = cache.ObtainBuffer(address, 0x4000, isWritten: true).Buffer;
+            var snapshot = cache.RefreshSnapshot();
+            var (slice, segment) = NewSegment(presenter, snapshot.Serial, new BufferSliceUse(address, 0x4000, Written: true, Texel: false, InvalidateImages: false, buffer, false));
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            ((System.Collections.IList)requests.GetType().GetField("Images")!.GetValue(requests)!).Add(new ImageSliceUse(id, harness.Image(id), target));
+            var host = NewArenaRecordingHost(presenter, segment, snapshot, new SliceArena(pool, harness.Vulkan.DeviceInfo.NonCoherentAtomSize));
+            ((IRenderHost)host).NoteGpuFill(address, 0x4000, 0x80808080);
+            var worker = harness.Scheduler.CreateRecordingBuffer(new RecordingRenderingState());
+            harness.Scheduler.BeginRecording(worker);
+            _vulkan!.Vk.CmdFillBuffer(new CommandBuffer(worker.Handle), buffer.Handle, buffer.Offset(address), 0x4000, 0x80808080);
+            harness.Scheduler.EndRecording(worker);
+            SliceType.GetField("Host")!.SetValue(slice, joiner);
+            SegmentType.GetField("Count")!.SetValue(segment, 1);
+            SegmentType.GetField("Buffer")!.SetValue(segment, worker);
+            Assert.True((bool)presenter.InvokeMethod("JoinSegment", slice, segment)!);
+
+            harness.Images.PublishImagesUnderRawWrite(address + 0x2000, 0x1000);
+            Assert.False(harness.Image(id).IsGpuModified);
+            cache.ReadMemory(address, 0x1000);
+        });
+        Assert.All(harness.ReadBacking(address, 0x1000), value => Assert.Equal(0x77, value));
+        harness.Shutdown();
+    }
+
     [Fact]
     public void ABoundedWriteLeavesTheWorkerOnlyWhenAnImageMayLieUnderItsBinding()
     {
@@ -1195,6 +1239,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
         SetHostField(host, "_worker", true);
         SetHostField(host, "_imageCache", harness.Images);
+        SetHostField(host, "_segment", Activator.CreateInstance(SegmentType, nonPublic: true)!);
         var publish = PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess", PresenterUnderTest.InstanceMembers,
             [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!;
         Exception? Publish()
@@ -1268,7 +1313,10 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             harness.Image(image).ClearGpuModified();
             Assert.Null(Look());
             harness.Images.MarkGpuWritten(image);
-            Assert.Equal("image publication", Look());
+            Assert.Null(Look());
+            Assert.True((bool)presenter.InvokeMethod("PublishInFront", requests)!);
+            Assert.False(harness.Image(image).IsGpuModified);
+            Assert.True(harness.Image(image).BufferHoldsGpuContents);
         });
         harness.Shutdown();
 
@@ -1277,8 +1325,54 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             .Invoke(host, [false, true, address, 4UL, false]))?.InnerException?.Message;
     }
 
+    // Where the worker found no image under an access, the join looks for one again only when one has registered since, and publishes that.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void JoinLooksAgainWhereNoImageWasOnlyWhenOneRegistered(bool registers)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var harness = presenter.Harness;
+        var address = harness.MapBacked(0x10000, ImageCacheTestSupport.ReadWrite);
+        harness.Write(address, new byte[0x10000]);
+        var skipped = SliceCounter("_validatePublicationsSkipped");
+        presenter.Run(() =>
+        {
+            // One that the GPU wrote was on the page of the access and has gone.
+            var gone = Write(address + 0x8000);
+            harness.Images.PublishImagesUnderRead(address + 0x8000, 0x4000);
+            harness.Images.DeleteImageForTest(gone);
+            var (_, segment) = NewSegment(presenter, harness.Cache.RefreshSnapshot().Serial);
+            var requests = SegmentType.GetField("Requests")!.GetValue(segment)!;
+            requests.GetType().GetField("PublishingPlaces")!.SetValue(requests, harness.Images.PublishingPlaces);
+            var host = RuntimeHelpers.GetUninitializedObject(PresenterUnderTest.RecordingHostType);
+            SetHostField(host, "_worker", true);
+            SetHostField(host, "_imageCache", harness.Images);
+            SetHostField(host, "_segment", segment);
+            PresenterUnderTest.RecordingHostType.GetMethod("PublishImagesUnderAccess", PresenterUnderTest.InstanceMembers,
+                [typeof(bool), typeof(bool), typeof(ulong), typeof(ulong), typeof(bool)])!.Invoke(host, [false, false, address, 4UL, false]);
+
+            var image = registers ? harness.Image(Write(address)) : null;
+            var before = skipped.Total;
+            Assert.True((bool)presenter.InvokeMethod("PublishInFront", requests)!);
+            Assert.Equal(before + (registers ? 0 : 1), skipped.Total);
+            if (image is not null) Assert.True(image is { IsGpuModified: false, BufferHoldsGpuContents: true });
+        });
+        harness.Shutdown();
+
+        ResourceSlotIdentifier Write(ulong at)
+        {
+            var request = ImageCacheTestSupport.LinearRequest(at, 0x4000, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(64, 64, 1), 1, 4, 1);
+            var image = harness.Images.FindImage(ref request);
+            harness.Images.MarkGpuWritten(image);
+            return image;
+        }
+    }
+
     // The join applies a segment's image uses behind its buffer uses, so an access that takes the bytes or the ownership of an image
-    // the segment wrote waits for the join. Super Meat Boy 3D writes a volume and then counts in the same memory.
+    // the segment wrote waits for the join, and so does a write to the bytes of an image it sampled: the join would fill the image
+    // from the buffer in front of the sample. A title writes a volume and then counts in the same memory.
     [Theory]
     [InlineData(ImageRole.StorageImage, true, true, 0x0000UL, 0x0004UL, true)]
     [InlineData(ImageRole.StorageImage, false, true, 0x1000UL, 0x0004UL, true)]
@@ -1288,8 +1382,11 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
     [InlineData(ImageRole.StorageImage, false, true, 0x0000UL, 0x8000UL, true)]
     [InlineData(ImageRole.StorageImage, false, false, 0x0000UL, 0x8000UL, false)]
     [InlineData(ImageRole.StorageImage, true, true, 0x8000UL, 0x0004UL, false)]
-    [InlineData(ImageRole.Texture, true, true, 0x0000UL, 0x0004UL, false)]
-    public void ABufferAccessWaitsForTheJoinOfAnImageItsSegmentWrote(ImageRole role, bool formatted, bool written, ulong offset, ulong size, bool waits)
+    [InlineData(ImageRole.Texture, true, true, 0x0000UL, 0x0004UL, true)]
+    [InlineData(ImageRole.Texture, false, true, 0x0000UL, 0x8000UL, true)]
+    [InlineData(ImageRole.Texture, true, true, 0x8000UL, 0x0004UL, false)]
+    [InlineData(ImageRole.Texture, true, false, 0x0000UL, 0x4000UL, false)]
+    public void ABufferAccessWaitsForTheJoinOfAnImageItsSegmentUsed(ImageRole role, bool formatted, bool written, ulong offset, ulong size, bool waits)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1317,12 +1414,17 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             add.Invoke(requests, [new ResourceSlotIdentifier(7, 1), (CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage)), request, null]);
             Assert.Null(Access());
             add.Invoke(requests, [image, harness.Image(image), request, null]);
-            Assert.Equal(waits ? "image publication" : null, Access());
+            Assert.Equal(!waits ? null : role == ImageRole.Texture ? "sampled image overwrite" : "image publication", Access());
 
             // The next segment takes the emptied lists over.
             requests.GetType().GetMethod("Reset")!.Invoke(requests, null);
             _ = Begin(Activator.CreateInstance(SegmentType, requests)!);
             Assert.Null(Access());
+
+            // The other way round the join would fill the image in front of the write and call it current.
+            request.Role = ImageRole.Texture;
+            Assert.Equal(written && offset < 0x4000 ? "image over a buffer write" : null, Record.Exception(() => PresenterUnderTest.RecordingHostType
+                .GetMethod("AcquireTextureViewForSlice", PresenterUnderTest.InstanceMembers)!.Invoke(host, [image, request]))?.InnerException?.Message);
         });
         harness.Shutdown();
 
@@ -1376,8 +1478,145 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(failed, ValidateSegment(presenter, slice, segment));
     });
 
+    // A fill in front of the segment left a clear that its worker did not know of. The join makes it in front of the segment, too, but not when something in
+    // front of the first item with the surface sees the surface, its keys or the image that lies over them. What the processor read for any item stays as it was.
+    [Theory]
+    [InlineData("nothing", "nothing", true)]
+    [InlineData("nothing", "surface", true)]
+    [InlineData("nothing", "addresses", true)]
+    [InlineData("nothing", "heap", true)]
+    [InlineData("surface", "nothing", false)]
+    [InlineData("keys", "nothing", false)]
+    [InlineData("addresses", "nothing", false)]
+    [InlineData("heap", "nothing", false)]
+    [InlineData("nothing", "read bytes", false)]
+    [InlineData("another image since", "nothing", false)]
+    public void JoinMakesAClearThatNoWorkerKnewOfInFrontOfTheSegment(string front, string behind, bool clears) => JoinNativeColors(0xFF, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        var (images, cache, type) = (presenter.Harness.Images, presenter.Harness.Cache, requests.GetType());
+        var keys = target.Description.Metadata.Range;
+        var image = presenter.Harness.Image(identifier);
+        images.ApplyNativeColorClear(identifier, target);
+        var over = ImageCacheTestSupport.LinearRequest(keys.Address, 4096, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D, new Extent3D(32, 32, 1), 1, 4, 1);
+        _ = images.FindImage(ref over);
+        type.GetField("LookupGeneration")!.SetValue(requests, images.LookupGeneration);
+        type.GetField("MetadataGeneration")!.SetValue(requests, images.MetadataGeneration);
+        var heaps = (IList)type.GetField("Heaps")!.GetValue(requests)!;
+
+        void Item(string other)
+        {
+            presenter.InvokeMethod("MarkItem", requests);
+            if (other == "addresses") type.GetField("NeedsBdaTouch")!.SetValue(requests, true);
+            else if (other == "heap") heaps.Add(Activator.CreateInstance(heaps.GetType().GetGenericArguments()[0]));
+            else if (other is "surface" or "keys")
+            {
+                var address = other == "keys" ? keys.Address : target.Description.Data.Address;
+                ((List<BufferSliceUse>)type.GetField("Buffers")!.GetValue(requests)!).Add(new(address, 8, false, false, false, cache.ObtainBuffer(address, 8, isWritten: false).Buffer));
+            }
+            else if (other == "read bytes")
+            {
+                var draw = new AgcExports.DeferredDraw();
+                var host = (ICommandStreamHost)presenter.Instance;
+                host.BeginWorkerResolve(1, draw.Reads);
+                draw.Reads.Add(target.Description.Data.Address, 0u);
+                host.EndWorkerResolve();
+                var items = (IList)SliceType.GetField("Items")!.GetValue(slice)!;
+                var itemType = items.GetType().GetGenericArguments()[0];
+                var item = Activator.CreateInstance(itemType, nonPublic: true)!;
+                itemType.GetField("Work")!.SetValue(item, draw);
+                items.Add(item);
+                SegmentType.GetField("Count")!.SetValue(segment, items.Count);
+            }
+        }
+
+        Item(front);
+        Item("nothing");
+        ((List<ImageSliceUse>)type.GetField("Images")!.GetValue(requests)!).Add(new(identifier, front == "another image since" ? null! : image, target));
+        ((List<(ResourceSlotIdentifier, ImageRequest)>)type.GetField("NativeColorUses")!.GetValue(requests)!).Add((identifier, target));
+        Item(behind);
+        // The items know what they had in front of them. The join would prepare the heap itself.
+        heaps.Clear();
+
+        cache.FillDccMetadata(keys.Address, keys.Size, 0x20202020);
+        var rounds = SliceCounter("_validateDeferredSkipped");
+        var before = rounds.Total;
+        Assert.Equal(clears, ValidateSegment(presenter, slice, segment));
+        // The checks run once, behind the clear. Another image ends them early.
+        Assert.Equal(before + (front == "another image since" ? 0 : 1), rounds.Total);
+        Assert.Equal(clears ? uint.MaxValue : 0x20202020u, presenter.Harness.ReadUInt32(keys.Address));
+        Assert.Equal(clears ? NativeColorClearPrediction.Settled : NativeColorClearPrediction.ClearCode, images.PredictNativeColorClear(identifier, target));
+    }, (harness, identifier) => Assert.Equal(clears ? [0, 0, 0, 0, 0, 0x3C, 0, 0x3C] : new byte[8], harness.ReadImageBytes(harness.Image(identifier))));
+
+    // A lookup behind a pending write of the keys holds when the last item with the surface has no write of the segment to them in front of it.
+    [Theory]
+    [InlineData("buffer", false)]
+    [InlineData("store", false)]
+    [InlineData("copy", false)]
+    [InlineData("image", false)]
+    [InlineData("buffer", true)]
+    [InlineData("store", true)]
+    [InlineData("copy", true)]
+    [InlineData("image", true)]
+    public void JoinAsksOnlyForWritesOfTheKeysInFrontOfTheirLastUse(string writer, bool usedBehind) => JoinNativeColors(0xFF, (presenter, target, identifier, slice, segment, requests) =>
+    {
+        var (harness, type) = (presenter.Harness, requests.GetType());
+        // Others than the ones that the surface has registered.
+        var keys = new GuestSpan(target.Description.Metadata.Range.Address + 0x8000, 4096);
+        target.Description.Metadata.Range = keys;
+        using var cutter = new ShortSliceTests.Cutter(presenter);
+        cutter.BindToPresenter();
+        presenter.SetField("_segment", segment);
+        try
+        {
+            Use();
+            Write();
+            if (usedBehind) Use();
+            type.GetField("PendingMetadataWriter")!.SetValue(requests, -1L);
+            Assert.Equal(!usedBehind, ValidateSegment(presenter, slice, segment));
+        }
+        finally
+        {
+            presenter.SetField("_segment", null!);
+            presenter.SetField("_commandThread", null!);
+        }
+
+        void Use()
+        {
+            presenter.InvokeMethod("MarkItem", requests);
+            Assert.Equal(true, presenter.InvokeMethod("TryDeferPendingColorMetadata", ResourceSlotIdentifier.Invalid, null, target, 0L));
+        }
+
+        void Write()
+        {
+            presenter.InvokeMethod("MarkItem", requests);
+            switch (writer)
+            {
+                case "buffer":
+                    ((List<BufferSliceUse>)type.GetField("Buffers")!.GetValue(requests)!).Add(new(keys.Address, 8, true, false, false, harness.Cache.ObtainBuffer(keys.Address, 8, isWritten: false).Buffer));
+                    break;
+                case "store":
+                    var stores = (IList)type.GetField("Stores")!.GetValue(requests)!;
+                    stores.Add(Activator.CreateInstance(stores.GetType().GetGenericArguments()[0], keys.Address, 8UL, null));
+                    break;
+                case "copy":
+                    type.GetField("GpuWordCopies")!.SetValue(requests, new List<GuestSpan> { new(keys.Address, 8) });
+                    break;
+                default:
+                    var over = ImageCacheTestSupport.AsColorTarget(ImageCacheTestSupport.LinearRequest(keys.Address, 4096, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+                        new Extent3D(32, 32, 1), 1, 4, 1));
+                    var image = harness.Images.FindImage(ref over);
+                    ((List<ImageSliceUse>)type.GetField("Images")!.GetValue(requests)!).Add(new(image, harness.Image(image), over));
+                    type.GetField("LookupGeneration")!.SetValue(requests, harness.Images.LookupGeneration);
+                    break;
+            }
+
+            type.GetField("BufferSerial")!.SetValue(requests, harness.Cache.RefreshSnapshot().Serial);
+        }
+    });
+
     // A surface with fast clear metadata of one value, and an empty segment behind its lookup.
-    private void JoinNativeColors(byte keys, Action<PresenterUnderTest, ImageRequest, ResourceSlotIdentifier, object, object, object> join)
+    private void JoinNativeColors(byte keys, Action<PresenterUnderTest, ImageRequest, ResourceSlotIdentifier, object, object, object> join,
+        Action<CacheHarness, ResourceSlotIdentifier>? after = null)
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;
         using var presenter = new PresenterUnderTest(_vulkan!);
@@ -1405,6 +1644,7 @@ public sealed class SliceRecordingTests : IClassFixture<HeadlessVulkanFixture>
             requestsType.GetField("MetadataGeneration")!.SetValue(requests, harness.Images.MetadataGeneration);
             join(presenter, target, identifier, slice, segment, requests);
         });
+        after?.Invoke(harness, identifier);
         harness.Shutdown();
     }
 

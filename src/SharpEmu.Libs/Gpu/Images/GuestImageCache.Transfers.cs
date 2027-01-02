@@ -346,6 +346,15 @@ public sealed unsafe partial class GuestImageCache
         image.UploadFromBuffer(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies), linear.Buffer, linear.Offset, linear.Size);
     }
 
+    private void DetileIntoImage(CachedImage image, List<BufferImageCopy> copies, GpuBuffer source, ulong sourceOffset, ulong size, ulong linearSize, List<TileTransfer> tiles)
+    {
+        var transfers = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(tiles);
+        if (!_tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies), source.Handle, sourceOffset, size, linearSize, transfers, expandBlocks: false))
+        {
+            UploadRegions(image, copies, _tiler.Detile(source.Handle, sourceOffset, size, linearSize, transfers, immediateUpload: true));
+        }
+    }
+
     private static ImageDescription StencilPlaneDescription(CachedImage association, CachedImage destination)
     {
         var info = destination.Description;
@@ -449,15 +458,14 @@ public sealed unsafe partial class GuestImageCache
         return _tiler.Pack(source, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(rows), packed);
     }
 
-    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset,
+    private void UploadColor(CachedImage image, ColorTransferPlan plan, GpuBuffer source, ulong sourceOffset, ulong readSize,
         bool expandBlocks = false, byte[]? backingBytes = null)
     {
-        var readSize = GuestReadSize(image.Description, plan);
         var linear = new TilerBufferSpan(source.Handle, sourceOffset, readSize);
         if (plan.Tiled)
         {
             var tiles = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Tiles);
-            if (!plan.SwapBgra16 && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
+            if (!plan.SwapBgra16 && backingBytes is null && _tiler.TryDetileImage(image, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(plan.Regions),
                 source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, expandBlocks)) return;
             linear = _tiler.Detile(source.Handle, sourceOffset, readSize, plan.LinearSize, tiles, immediateUpload: !expandBlocks, expandBlocks);
         }
@@ -515,6 +523,18 @@ public sealed unsafe partial class GuestImageCache
                 if (plan.Tiled) plan.Tiles.RemoveRange(0, checked((int)firstLayer));
             }
 
+            if (image.KeepDrawnLayers() is { } drawn && plan.Tiles.Count == plan.Regions.Count)
+            {
+                for (var index = plan.Regions.Count - 1; index >= 0; index--)
+                {
+                    if (drawn.Contains(plan.Regions[index].ImageSubresource.BaseArrayLayer))
+                    {
+                        plan.Regions.RemoveAt(index);
+                        plan.Tiles.RemoveAt(index);
+                    }
+                }
+            }
+
             // A level the guest unmapped is not read from the source (a buffer over the range still holds its old
             // bytes); the detile scratch starts cleared, so the level uploads as zero.
             if (notResident != null)
@@ -523,7 +543,7 @@ public sealed unsafe partial class GuestImageCache
             }
 
             if (plan.Tiled) TraceDetilePath(image, true, plan.Tiles.Count, plan.LinearSize);
-            UploadColor(image, plan, source, sourceOffset, backingBytes: backingBytes);
+            UploadColor(image, plan, source, sourceOffset, GuestReadSize(info, plan), backingBytes: backingBytes);
             return;
         }
 
@@ -623,7 +643,7 @@ public sealed unsafe partial class GuestImageCache
             var sourceStarted = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             dataImported = true;
             long sourceFinished;
-            if (firstLayer == 0 && (TryUploadLayers(image, request) || TryUploadChangedPieces(image, request) || TryRefreshBufferRanges(image, request)))
+            if (firstLayer == 0 && (TryUploadLayers(image, request) || TryUploadLevels(image, request) || TryUploadChangedPieces(image, request) || TryRefreshBufferRanges(image, request)))
             {
                 sourceFinished = measureUpload ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             }
@@ -719,10 +739,33 @@ public sealed unsafe partial class GuestImageCache
         }
     }
 
-    // A maybe-dirty image resolves through its edge hash first; a dirty one is populated again.
     private bool RefreshFromGuest(ResourceSlotIdentifier imageIdentifier, in ImageRequest request)
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageRefresh);
+        if (!NeedsRefresh(imageIdentifier, out var cpuWritten)) return false;
+        PopulateFromGuest(imageIdentifier, request, "refresh");
+        return cpuWritten;
+    }
+
+    // The depth of a target. Where the HTile reads as cleared, the memory behind it does not count, whoever wrote it.
+    private void RefreshDepth(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, float? clearedTo)
+    {
+        using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageRefresh);
+        if (clearedTo is not { } depth)
+        {
+            PopulateFromGuest(imageIdentifier, request, "refresh");
+            return;
+        }
+
+        image.ClearDepth(depth);
+        image.ClearBufferModified();
+        if (image.IsCpuDirty) image.RefreshComplete();
+    }
+
+    // A maybe-dirty image resolves through its edge hash first; a dirty one is populated again.
+    private bool NeedsRefresh(ResourceSlotIdentifier imageIdentifier, out bool cpuWritten)
+    {
+        cpuWritten = false;
         WatchImage(imageIdentifier);
         var image = _slots[imageIdentifier];
         if (image.IsMaybeCpuDirty)
@@ -737,7 +780,7 @@ public sealed unsafe partial class GuestImageCache
             _ = image.ResolveMaybeCpuHash(hash);
         }
 
-        var cpuWritten = image.IsDefinitelyCpuDirty;
+        cpuWritten = image.IsDefinitelyCpuDirty;
         var cpuDirty = image.IsBufferModified || cpuWritten;
         if (image.Description.Metadata.Compression != DisplayCompression.Uncompressed)
         {
@@ -755,8 +798,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         image.HtileClear = default;
-        PopulateFromGuest(imageIdentifier, request, "refresh");
-        return cpuWritten;
+        return true;
     }
 
     private void DownloadDepthToBuffer(CachedImage image, GpuBuffer destination, ulong destinationOffset)
@@ -804,7 +846,7 @@ public sealed unsafe partial class GuestImageCache
         var tiled = info.IsTiled;
         var guestLinear = tiled ? _tiler.GetScratchBuffer(info.Data.Size) : new TilerBufferSpan(destination.Handle, destinationOffset, destination.RangeEndOffset - destinationOffset);
         var d32 = DepthFormatRule.AspectTransferFormat(image.Backing.Format) == Format.D32Sfloat;
-        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize);
+        _tiler.NarrowDepth(image, guestLinear, d32, info.Pitch, fullSliceSize, info.Extent, info.Resources.Layers);
         if (!tiled)
         {
             return;
@@ -865,7 +907,7 @@ public sealed unsafe partial class GuestImageCache
     public bool TrySynchronizeBufferFromImage(GpuBuffer buffer, ulong address, ulong size)
     {
         // Only an image beginning at address qualifies. Validate the entire caller range before narrowing the lookup.
-        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out _, out _) || !_pageOwners.MayHaveOwners(address, 1))
+        if (!ImagePageOwnerTable.TryGetPageRange(address, size, out _, out _) || !MayOwnPages(address, 1))
         {
             return false;
         }
@@ -1026,7 +1068,7 @@ public sealed unsafe partial class GuestImageCache
         }
 
         DownloadToBuffer(image, buffer, bufferOffset, copySize, plan);
-        buffer.NoteGpuWrite(bufferOffset, copySize);
+        buffer.NoteGpuWrite(bufferOffset, copySize, PipelineStageFlags.AllCommandsBit, imageWritten: image.GpuWriteSequence);
         _bufferCache.NoteBufferDiffers(image.Description.Data.Address, copySize);
         image.MarkBufferHoldsGpuContents();
         NoteBytesChangedUnderOtherImages(image, info.Data.Address, copySize);
@@ -1153,6 +1195,7 @@ public sealed unsafe partial class GuestImageCache
 
         // The words beside the image are still read from the memory.
         PublishStaleHtiles(address, size);
+        if (!MayOwnPages(address, size)) return false;
         using var held = _lock.Hold();
         var selected = ResourceSlotIdentifier.Invalid;
         ImageAspectFlags aspect = 0;

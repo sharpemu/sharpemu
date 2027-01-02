@@ -132,8 +132,9 @@ internal static unsafe partial class VulkanVideoPresenter
         public bool Pooled;
         public bool InPool;
         public StagePreparationMemo? Preparation;
-        // The segment that holds the use of the image as it is bound here.
+        // The segment that holds the use of the image as it is bound here, and the image writes that stood in front of the last item with it.
         public long NotedIn;
+        public int NotedWrites;
 
         public ref readonly ImageRequest Request => ref RequestSource.Value.Request;
 

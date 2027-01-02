@@ -1,7 +1,9 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Gpu.Buffers;
+using SharpEmu.Libs.Gpu.Images;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Scheduling;
@@ -300,7 +302,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var texture in stage.Textures)
             {
-                if (texture.IsHostMovie)
+                // A program that stores through one image of a surface and reads another has to take over its own stores the next time. So does one that has
+                // the memory of an image as a buffer, too.
+                if (texture.IsHostMovie || (texture.IsStorage && StoresOverAnother(texture.CachedImage, stage.Textures)) || SharesStoresWithBuffer(in texture))
                 {
                     return;
                 }
@@ -336,6 +340,28 @@ internal static unsafe partial class VulkanVideoPresenter
             _dispatchUserDataBase = stage.Program.UserDataBase;
             _dispatchProgramHash = stage.Program.Hash;
             _dispatchCaptured = true;
+        }
+
+        private static bool StoresOverAnother(CachedImage? stored, TextureResource[] textures)
+        {
+            foreach (var texture in textures)
+            {
+                if (stored is not null && texture.CachedImage is { } image && !ReferenceEquals(image, stored) &&
+                    RangesOverlap(image.Description.Data, stored.Description.Data)) return true;
+            }
+
+            return false;
+        }
+
+        private bool SharesStoresWithBuffer(in TextureResource texture)
+        {
+            if (texture.CachedImage is not { } image) return false;
+            foreach (var held in _stageStorage)
+            {
+                if ((texture.IsStorage || held.Resource.Written) && RangesOverlap(image.Description.Data, new GuestSpan(held.Address, held.Size))) return true;
+            }
+
+            return false;
         }
 
         void IRenderHost.SealDispatchReplay()

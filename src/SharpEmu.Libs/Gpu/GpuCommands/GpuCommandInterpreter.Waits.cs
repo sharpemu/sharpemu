@@ -173,9 +173,9 @@ public sealed partial class GpuCommandInterpreter
             ReferenceEquals(Execution, current) && current!.Depth == depth && currentPacket == packetAddress;
     }
 
-    // The wait bit is PredicationZPassWaitOp: 0 (kWaitForQueryResults) stalls the command
-    // processor until the results arrive, 1 (kDoNotPredicateIfQueryResultsNotReady) never
-    // stalls and leaves the tagged packets unpredicated while the results are outstanding.
+    // The wait bit is about the results of an occlusion query: 0 stalls the command processor
+    // until they arrive, 1 never stalls. A value in memory is there when the packet runs, so it
+    // decides about the tagged packets with either.
     internal void SetPredication(uint condition, uint operation, uint waitOperation, ulong address)
     {
         switch (operation)
@@ -192,17 +192,13 @@ public sealed partial class GpuCommandInterpreter
                     throw _host.Fatal("The predication address is zero.");
                 }
 
-                if (waitOperation != 0)
+                if (waitOperation == 0)
                 {
-                    // The results are outstanding while work is queued behind this packet, and
-                    // the game asked for the packets to run unpredicated in that case.
-                    PredicateSkip = false;
-                    Interlocked.Increment(ref _predicationBoolUnpredicated);
-                    break;
+                    Interlocked.Increment(ref _predicationBoolWaiting);
+                    _host.FlushAndWait();
                 }
 
-                Interlocked.Increment(ref _predicationBoolWaiting);
-                _host.FlushAndWait();
+                // Work before this packet can write the value: the read waits for that work alone.
                 var value = ReadQword(address);
                 PredicateSkip = condition switch
                 {
@@ -210,6 +206,7 @@ public sealed partial class GpuCommandInterpreter
                     1 => value == 0,
                     _ => throw _host.Fatal($"The predication condition is unknown: condition=0x{condition:X8} address=0x{address:X16}."),
                 };
+                if (PredicateSkip) Interlocked.Increment(ref _predicationBoolSkips);
                 TracePredication(condition, waitOperation, address, value);
                 VisibilityResultTrace.Predicate(QueueId, SubmitId, address, value, condition, waitOperation, PredicateSkip);
                 break;

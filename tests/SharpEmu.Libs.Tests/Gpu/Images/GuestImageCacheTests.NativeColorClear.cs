@@ -305,6 +305,94 @@ public sealed partial class GuestImageCacheTests
         _vulkan.AssertNoValidationMessages();
     }
 
+    [Theory]
+    [InlineData(1u, 0u)]
+    [InlineData(2u, 1u)]
+    public void NativeColorClear_ExpandsOnlyTheBaseLevelOfACachedMipChain(uint layers, uint layer)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const GuestTileMode mode = GuestTileMode.Standard64KB;
+        var address = harness.MapBacked(0x200000, ReadWrite);
+        var chain = TailChainRequest(address, 256, 2, layers, mode, out var size);
+        var metadata = address + size;
+        var offset = chain.Description.MipLayout[0].Offset + layer * (size / layers);
+        Assert.NotEqual(0UL, offset);
+        var target = AsColorTarget(TailBlockRequest(address + offset, 256, 256, mode));
+        target.Description.Metadata.Kind = MetadataKind.Dcc;
+        target.Description.Metadata.Range = new GuestSpan(metadata, 4096);
+        target.Description.Metadata.NativeColorClear = true;
+
+        var data = Enumerable.Repeat((byte)0x5a, (int)size).ToArray();
+        for (var i = (int)offset; i < (int)offset + 256 * 256 * 8; i += 256) data.AsSpan(i, 8).Fill(0x37);
+        harness.Write(address, data);
+        harness.Write(metadata, Enumerable.Repeat((byte)0x10, 4096).ToArray());
+        var id = harness.Acquire(ref chain);
+        Assert.Equal(id, harness.Find(ref target));
+        Assert.Equal(layer, target.View.BaseLayer);
+        var image = harness.Image(id);
+
+        // A surface of another size is not the first level of the chain: its clear leaves the keys and the pixels alone.
+        var mismatch = target;
+        mismatch.Description.Extent.Width--;
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, mismatch));
+        Assert.Equal(0x10101010u, harness.ReadUInt32(metadata));
+        Assert.Contains((byte)0x5a, ReadMipLayerBytes(harness, image, 0, layer));
+
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(id, target));
+
+        Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
+        Assert.True(harness.Images.NativeColorClearSettled(id, target));
+        for (uint index = 0; index < layers; index++)
+        {
+            var fill = index == layer ? (byte)0x37 : (byte)0x5a;
+            Assert.Equal(Enumerable.Repeat(fill, 256 * 256 * 8).ToArray(), ReadMipLayerBytes(harness, image, 0, index));
+            Assert.Equal(Enumerable.Repeat((byte)0x5a, 128 * 128 * 8).ToArray(), ReadMipLayerBytes(harness, image, 1, index));
+        }
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
+    // A one-level target in the memory of an older mip chain is drawn in the first level of that image. Its blocks lie in its own layout: the first level
+    // of the chain lies behind the smaller ones.
+    [Fact]
+    public void ABlockFirstElementClearFillsATargetInTheImageOfAnOlderMipChain()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint size = 512;
+        const ushort color = 0x7BFF;
+        var address = harness.MapBacked(0x200000, ReadWrite);
+        var metadata = address + 0x180000;
+        ImageRequest Target(uint maxMip, ulong keys)
+        {
+            var words = RegisterWords.Color(address, size, size, GuestTileMode.RenderTarget, maxMip, layout: ChannelLayout.Bits16, type: ChannelType.Float);
+            if (keys != 0) words = words with { DccAddress = keys, Info = words.Info | (1u << 28) };
+            return ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request;
+        }
+
+        var chain = Target(3, 0);
+        var older = harness.Acquire(ref chain);
+        var target = Target(0, metadata);
+        Assert.True(target.Description.Metadata.NativeColorClear);
+        Assert.NotEqual(target.Description.MipLayout[0].Offset, chain.Description.MipLayout[0].Offset);
+        var blocks = new ushort[target.Description.Data.Size / sizeof(ushort)];
+        blocks.AsSpan().Fill(0x5555);
+        for (var i = 0; i < blocks.Length; i += 128) blocks[i] = color;
+        harness.Write(address, System.Runtime.InteropServices.MemoryMarshal.AsBytes(blocks.AsSpan()).ToArray());
+        harness.Write(metadata, Enumerable.Repeat((byte)0x10, 4096).ToArray());
+        var identifier = harness.Find(ref target);
+        Assert.Equal(older, identifier);
+
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, target));
+
+        var pixels = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ushort>(harness.ReadImageBytes(harness.Image(identifier))).ToArray();
+        Assert.All(pixels, pixel => Assert.Equal(color, pixel));
+        Assert.Equal(uint.MaxValue, harness.ReadUInt32(metadata));
+        harness.Shutdown();
+        _vulkan.AssertNoValidationMessages();
+    }
+
     [Fact]
     public void RepeatedNativeColorClearRegistrationKeepsTheMetadataGeneration()
     {

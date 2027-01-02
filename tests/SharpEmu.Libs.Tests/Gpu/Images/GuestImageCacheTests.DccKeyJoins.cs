@@ -353,6 +353,51 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // A program of the card wrote the keys of a surface. A worker finds the surface all the same where the native clear check follows, whose use makes the
+    // join read the keys back. Without that check, or with other keys than those of the image, nobody would.
+    [Fact]
+    public void SliceLookup_FindsATextureWhoseNativeKeysTheCardWrote()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        var address = harness.MapBacked(0x20000, ReadWrite);
+        var keys = address + 0x10000;
+        harness.Write(keys, Enumerable.Repeat((byte)0xff, 8192).ToArray());
+        var texture = AsColorTarget(LinearRequest(address, 4, Format.B8G8R8A8Unorm, GuestPixelFormat.Bits8_8_8_8UNorm,
+            GuestImageType.Color2D, new Extent3D(1, 1, 1), 1, 4, 1));
+        texture.Description.Metadata.Kind = MetadataKind.Dcc;
+        texture.Description.Metadata.Range = new GuestSpan(keys, 4096);
+        texture.Description.Metadata.NativeColorClear = true;
+        var identifier = harness.Acquire(ref texture);
+        // The keys lie as those of a tiled target do.
+        texture.Description.TileMode = harness.Image(identifier).Description.TileMode = GuestTileMode.RenderTarget;
+        Assert.Equal(4096ul, texture.Description.DccSliceSize);
+        harness.Worker.Run(() => harness.Images.ApplyNativeColorClear(identifier, texture));
+        texture.Role = ImageRole.Texture;
+        texture.View = texture.View with { Usage = ImageUsageFlags.SampledBit };
+        Assert.Equal((true, true), Finds(texture));
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(keys, 8192, isWritten: true);
+            buffer.Fill(offset, 8192, 0x40404040);
+        });
+        Assert.True(harness.Cache.HasGpuDirtyBytes(keys, 4096));
+
+        Assert.Equal((true, true), Finds(texture));
+        Assert.False(harness.Images.TryFindImageForSlice(ref texture, false, out _, nativeClearFollows: false));
+        var read = texture;
+        read.Description.Metadata.NativeColorClear = false;
+        Assert.Equal((false, false), Finds(read));
+        var moved = texture;
+        moved.Description.Metadata.Range = new GuestSpan(keys + 4096, 4096);
+        Assert.Equal((false, false), Finds(moved));
+        harness.Shutdown();
+
+        (bool Looked, bool Remembered) Finds(ImageRequest request) =>
+            (harness.Images.TryFindImageForSlice(ref request, false, out var found, nativeClearFollows: true) && found == identifier,
+                harness.Images.CanCompleteLookupForSlice(identifier, request, request.View.BaseLayer, out _));
+    }
+
     [Fact]
     public void SliceJoin_RecordsANativeCmaskColorUseAgainAfterAClearFillOverItsCmask()
     {

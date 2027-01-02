@@ -14,7 +14,7 @@ internal static partial class VulkanVideoPresenter
     private static readonly bool KeepsKeyOrder = Environment.GetEnvironmentVariable("SHARPEMU_JOIN_KEY_ORDER") != "0";
 
     private readonly record struct PendingColorMetadataUse(ImageSliceUse Use, MetadataDescription CachedMetadata,
-        GuestSpan RequestedRange, GuestSpan CachedRange);
+        GuestSpan RequestedRange, GuestSpan CachedRange, RecordingHost.RequestMark Front);
 
     private static string? PendingColorTargetDccClear(GuestImageCache cache, in ImageRequest request)
     {
@@ -86,8 +86,9 @@ internal static partial class VulkanVideoPresenter
                 uses[^1].CachedRange != cached || !uses[^1].CachedMetadata.SameAs(cachedMetadata) ||
                 (image is not null && !SliceRequests.SameRequest(uses[^1].Use.Request, request)))
             {
-                uses.Add(new PendingColorMetadataUse(use, cachedMetadata, requested, cached));
+                uses.Add(new PendingColorMetadataUse(use, cachedMetadata, requested, cached, _mark));
             }
+            else uses[^1] = uses[^1] with { Front = _mark };
             if (KeepsKeyOrder && image is not null && request.Description.Data.Address == image.Description.Data.Address &&
                 request.Description.Metadata is { Kind: MetadataKind.Dcc, NativeColorClear: false })
             {
@@ -118,9 +119,12 @@ internal static partial class VulkanVideoPresenter
         {
             var requests = segment.Requests;
             var data = clear.Request.Description.Data;
-            if (requests.UsesDeviceAddresses || (requests.Heaps.Count != 0 && clear.Expected.HeapChanged is not null) || requests.Sees(data, keys, clear))
-                return false;
+            return !requests.UsesDeviceAddresses && !(requests.Heaps.Count != 0 && clear.Expected.HeapChanged is not null) &&
+                !requests.Sees(data, keys, clear) && !ReadsBakedIn(slice, segment, data, keys);
+        }
 
+        private static bool ReadsBakedIn(RenderSlice slice, SliceSegment segment, GuestSpan data, GuestSpan keys)
+        {
             // These CPU reads were baked into the items. Moving a clear ahead of them must
             // not change those bytes or turn a previously clean read into a GPU-owned read.
             for (var index = segment.First; index < segment.First + segment.Count; index++)
@@ -136,17 +140,17 @@ internal static partial class VulkanVideoPresenter
                 {
                     var size = (ulong)reads.Bytes(read, out var address).Length;
                     var span = new GuestSpan(address, size);
-                    if (size == 0 || !span.IsValid) return false;
+                    if (size == 0 || !span.IsValid) return true;
                     if (reads.IsClean(read))
                     {
                         var page = address & ~(TrackerLayout.PageBytes - 1);
                         var end = (span.End + TrackerLayout.PageBytes - 1) & ~(TrackerLayout.PageBytes - 1);
                         span = new GuestSpan(page, end - page);
                     }
-                    if (IntersectsClear(span)) return false;
+                    if (IntersectsClear(span)) return true;
                 }
             }
-            return true;
+            return false;
 
             bool IntersectsClear(GuestSpan span) => RangesOverlap(data, span) || RangesOverlap(keys, span);
         }
@@ -169,7 +173,8 @@ internal static partial class VulkanVideoPresenter
 
             foreach (var pending in uses)
             {
-                if (!KeysReady(pending.RequestedRange) || (pending.CachedRange != pending.RequestedRange && !KeysReady(pending.CachedRange))) return false;
+                if (!KeysReady(pending.RequestedRange, pending.Front) ||
+                    (pending.CachedRange != pending.RequestedRange && !KeysReady(pending.CachedRange, pending.Front))) return false;
 
                 var use = pending.Use;
                 if (!use.Image.IsValid) continue;
@@ -188,7 +193,7 @@ internal static partial class VulkanVideoPresenter
                 var relaxed = native && use.Request.Description.Metadata.NativeColorClear && pending.CachedMetadata.NativeColorClear &&
                     current.NativeColorClear && !current.SameAs(pending.CachedMetadata);
                 var range = ColorMetadataRange(use.Expected.Description);
-                if (pending.CachedRange != range && !(relaxed && KeysReady(range))) return false;
+                if (pending.CachedRange != range && !(relaxed && KeysReady(range, pending.Front))) return false;
                 // With the current description the proof keeps its identity check; a native request needs nothing more.
                 if (!_imageCache.PendingColorMetadataLookupIsNoop(use, relaxed ? current : pending.CachedMetadata) &&
                     !(KeepsKeyOrder && DescribesPendingKeys(requests, use)))
@@ -198,17 +203,17 @@ internal static partial class VulkanVideoPresenter
 
             return true;
 
-            bool KeysReady(GuestSpan range) => range.Size == 0 ||
+            bool KeysReady(GuestSpan range, in RecordingHost.RequestMark front) => range.Size == 0 ||
                 (!HasPendingMemoryPublication(range.Address, range.Size) && !_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) &&
-                 !SegmentWritesKeys(range));
+                 !SegmentWritesKeys(range, front));
 
-            bool SegmentWritesKeys(GuestSpan range)
+            // The last item with the use looks the keys up behind what stands in front of it. What comes later finds them as it left them.
+            bool SegmentWritesKeys(GuestSpan range, in RecordingHost.RequestMark front)
             {
-                if (requests.WritesRange(range)) return true;
-                if (requests.GpuWordCopies is { } copies)
-                    foreach (var copy in copies)
-                        if (Overlaps(range, copy)) return true;
-                foreach (ref readonly var image in CollectionsMarshal.AsSpan(requests.Images))
+                if (requests.WritesRange(range, front)) return true;
+                foreach (var copy in CollectionsMarshal.AsSpan(requests.GpuWordCopies)[..front.WordCopies])
+                    if (Overlaps(range, copy)) return true;
+                foreach (ref readonly var image in CollectionsMarshal.AsSpan(requests.Images)[..front.Images])
                 {
                     if (image.Request.Role is not (ImageRole.ColorTarget or ImageRole.StorageImage or ImageRole.DepthTarget))
                         continue;

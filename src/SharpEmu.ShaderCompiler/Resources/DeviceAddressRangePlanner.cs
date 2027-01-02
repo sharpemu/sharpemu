@@ -86,7 +86,10 @@ public static class DeviceAddressRangePlanner
         for (var index = 0; index < plan.Memory.Count; index++)
         {
             var memory = plan.Memory[index];
-            if (memory.DeviceDescriptor || memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay")
+            // A raw runtime descriptor also uses the page table. Its accesses have no address handle below.
+            if (memory.DeviceDescriptor ||
+                memory.BufferDescriptor?.ChooseStrategy(memory.Typed, memory.Formatted, memory.Access == MemoryAccess.Atomic) == BufferLoweringStrategy.PhysicalStorageBuffer ||
+                memory.Opcode is "ImageBvhIntersectRay" or "ImageBvh64IntersectRay" or "ImageBvh8IntersectRay")
             {
                 readsBounded = false;
                 windowable = false;

@@ -533,7 +533,7 @@ public sealed partial class ResourceTracker
         AnyOperand(handle.Operands, IsScalarMemoryWord);
 
     // countOnly: the address and word 3 are host-known and only the record count comes from the lanes.
-    private bool IsLaneDerivedBufferHandle(ScalarValue? handle, out bool countOnly)
+    internal static bool IsLaneDerivedBufferHandle(ScalarValue? handle, Func<ScalarValue, bool> validate, out bool countOnly)
     {
         countOnly = false;
         if (handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
@@ -550,8 +550,8 @@ public sealed partial class ResourceTracker
                 return false;
             }
 
-            fromLane[index] = !_plan.ValidateRuntimeValue(word);
-            if (fromLane[index] && !IsLaneDerivedDescriptorWord(word))
+            fromLane[index] = !validate(word);
+            if (fromLane[index] && !IsLaneDerivedDescriptorWord(word, validate))
             {
                 return false;
             }
@@ -563,14 +563,14 @@ public sealed partial class ResourceTracker
         // address can also take its record count from the lanes.
         if (fromLane[0])
         {
-            return fromLane[1] || IsLaneDerivedDescriptorWord(handle.Operands[1]);
+            return fromLane[1] || IsLaneDerivedDescriptorWord(handle.Operands[1], validate);
         }
 
         countOnly = !fromLane[1] && fromLane[2] && !fromLane[3];
         return countOnly;
     }
 
-    private bool IsLaneDerivedDescriptorWord(ScalarValue value)
+    private static bool IsLaneDerivedDescriptorWord(ScalarValue value, Func<ScalarValue, bool> validate)
     {
         var pending = new Stack<ScalarValue>();
         var visited = new HashSet<ScalarValue>();
@@ -593,7 +593,7 @@ public sealed partial class ResourceTracker
                 hasLaneValue = true;
                 grounded.Add(current);
             }
-            else if (_plan.ValidateRuntimeValue(current))
+            else if (validate(current))
             {
                 grounded.Add(current);
             }
@@ -960,6 +960,7 @@ public sealed partial class ResourceTracker
         var write = memory.Access == MemoryAccess.Write || atomic;
         resource.FirstUsePc = Math.Min(resource.FirstUsePc, pc);
         resource.MaxByteExtent = Math.Max(resource.MaxByteExtent, ByteExtent(memory));
+        resource.RecordExtent = Math.Max(resource.RecordExtent, memory.RecordExtent);
         resource.Read |= !write || atomic;
         resource.Written |= write;
         resource.Atomic |= atomic;
@@ -1126,7 +1127,7 @@ public sealed partial class ResourceTracker
             return;
         }
 
-        if (isBuffer && (_graph.Program.FunctionBufferAccesses.Contains(memory.Pc) || _plan.DeviceRecordCounts?.Contains(index) == true))
+        if (isBuffer && (memory.DeviceDescriptor || _graph.Program.FunctionBufferAccesses.Contains(memory.Pc) || _plan.DeviceRecordCounts?.Contains(index) == true))
         {
             if (access?.Handle is not { Kind: ScalarValueKind.BufferHandle, Operands.Length: 4 })
                 throw Failure(memory.Pc, "linked function buffer has no descriptor handle");
@@ -1235,7 +1236,7 @@ public sealed partial class ResourceTracker
             if ((memory.Kind == MemoryResourceKind.ScalarBuffer && !IsHostBufferHandle(access.Handle)) ||
                 (memory.Kind == MemoryResourceKind.Buffer &&
                     (IsDeviceLoadedBufferHandle(access.Handle) ||
-                     (IsLaneDerivedBufferHandle(access.Handle, out var laneCountOnly) &&
+                     (IsLaneDerivedBufferHandle(access.Handle, _plan.ValidateRuntimeValue, out var laneCountOnly) &&
                       (!memory.Opcode.StartsWith("TBuffer", StringComparison.Ordinal) || (laneCountOnly && IsDeviceTypedLoad(memory)))))))
             {
                 memory.DeviceDescriptor = true;

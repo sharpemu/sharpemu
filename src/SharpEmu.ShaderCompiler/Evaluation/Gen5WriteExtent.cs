@@ -612,6 +612,9 @@ public static class Gen5WriteExtentAnalysis
         return address.Known;
     }
 
+    // This mode bounds the index alone: a store can reach memory behind the records.
+    private static bool BoundsIndexOnly(uint word3) => (word3 >> 28 & 3) == 1;
+
     private static Gen5WriteExtentRefusal Store(State state, Gen5DispatchRequest request, Gen5EvalInstruction instruction, Value scalarOffset, ulong lanes)
     {
         if (!TryDescriptor(state, request, instruction.ScalarResource, out var baseAddress, out var stride, out var footprint, out var word3))
@@ -643,10 +646,16 @@ public static class Gen5WriteExtentAnalysis
         if (!InThreadIndex(request, address))
         {
             var run = (ulong)span * request.ThreadsX;
+            var last = (ulong)address.Group * (request.GroupsX - 1) + address.Constant + run;
             if (address.Lane != span || lanes != (ulong)request.GroupsX * request.ThreadsX || ((address.Group | (uint)run) & 3) != 0 ||
-                (ulong)address.Group * (request.GroupsX - 1) + address.Constant + run > (ulong)uint.MaxValue + 1)
+                last > (ulong)uint.MaxValue + 1)
             {
                 return Gen5WriteExtentRefusal.StoreNotAffine;
+            }
+
+            if (last > footprint && BoundsIndexOnly(word3))
+            {
+                return Gen5WriteExtentRefusal.Descriptor;
             }
 
             state.GroupRuns.Add(new GroupRun(baseAddress + address.Constant, run, address.Group, span, limit, fill));
@@ -660,6 +669,11 @@ public static class Gen5WriteExtentAnalysis
 
         var begin = baseAddress + address.Constant;
         var end = begin + (ulong)address.Lane * (lanes - 1) + span;
+        if ((end > limit || end - baseAddress > (ulong)uint.MaxValue + 1) && BoundsIndexOnly(word3))
+        {
+            return Gen5WriteExtentRefusal.Descriptor;
+        }
+
         if (end - baseAddress > (ulong)uint.MaxValue + 1)
         {
             state.Note(Gen5WriteExtentLoss.OutOfBounds);

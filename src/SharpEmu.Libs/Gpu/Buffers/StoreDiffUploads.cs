@@ -51,6 +51,16 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     internal bool ExpectsStores(ulong address) => address < TrackerLayout.SpaceBytes &&
         (Volatile.Read(ref _expected[address / ExpectedBlockBytes / 64]) >> (int)(address / ExpectedBlockBytes % 64) & 1) != 0;
 
+    internal bool ExpectsStores(ulong address, ulong size)
+    {
+        for (var block = address & ~(ExpectedBlockBytes - 1); block < address + size; block += ExpectedBlockBytes)
+            if (ExpectsStores(block)) return true;
+        return false;
+    }
+
+    // Runs at the first store of a block. Whoever took the bytes of guest memory there for complete may lack it.
+    internal Action? BlockNamed { get; init; }
+
     private void ExpectStores(ulong page)
     {
         if (page >= TrackerLayout.SpaceBytes || ExpectsStores(page)) return;
@@ -62,6 +72,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         for (var other = block; other < block + ExpectedBlockBytes; other += PageBytes)
             if (!_shadows.ContainsKey(other)) _takenBare.Add(other);
         Interlocked.Or(ref _expected[block / ExpectedBlockBytes / 64], 1L << (int)(block / ExpectedBlockBytes % 64));
+        BlockNamed?.Invoke();
     }
 
     // The CPU is about to store to a page that has been clean since its upload or download: the bytes are those the buffer got from the CPU.
@@ -169,6 +180,26 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
 
         return false;
+    }
+
+    // The pages that were the CPU's when a scan told of a store there. Only the buffer has it, until the page is merged.
+    private readonly HashSet<ulong> _unmerged = [];
+
+    internal bool AnyUnmerged(ulong address, ulong size)
+    {
+        if (IsUntracked(address, size)) return false;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < address + size; page += PageBytes)
+                if (_unmerged.Contains(page)) return true;
+        }
+
+        return false;
+    }
+
+    internal void SetUnmerged(ulong page, bool unmerged)
+    {
+        lock (_lock) _ = unmerged ? _unmerged.Add(page) : _unmerged.Remove(page);
     }
 
     // The pages of the range that a shader stored to through a device address.
@@ -676,18 +707,12 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 if (!backing.TryResolveBackingAlias(page, PageBytes, out var alias))
                     return true;
 
-                var current = new Span<long>((void*)alias, PageBytes / sizeof(long));
-                var uploaded = MemoryMarshal.Cast<byte, long>(shadow.Bytes.AsSpan());
-                var before = MemoryMarshal.Cast<byte, long>(begin);
-                var stored = MemoryMarshal.Cast<byte, long>(read);
-                var sent = MemoryMarshal.Cast<byte, long>(shadow.Sent.AsSpan());
-                var replaced = MemoryMarshal.Cast<byte, long>(shadow.Replaced.AsSpan());
-                for (var unit = 0; unit < before.Length; unit++)
+                // A shader stores words, and the CPU may have changed the one beside. Two that it left alone come in one step: it reads a pointer so.
+                for (var at = 0; at < PageBytes; at += sizeof(long))
                 {
-                    var newer = replaced.IsEmpty ? sent[unit] : sent[unit] | replaced[unit];
-                    var merged = (stored[unit] & ~newer) | (before[unit] & newer);
-                    if (merged != before[unit] && Interlocked.CompareExchange(ref current[unit], merged, before[unit]) == before[unit])
-                        uploaded[unit] = (stored[unit] & ~newer) | (uploaded[unit] & newer);
+                    if (TryMergeUnit<long>((byte*)alias + at, shadow, begin, read, at)) continue;
+                    TryMergeUnit<int>((byte*)alias + at, shadow, begin, read, at);
+                    TryMergeUnit<int>((byte*)alias + at + sizeof(int), shadow, begin, read, at + sizeof(int));
                 }
 
                 shadow.Sent = null;
@@ -698,6 +723,20 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 backing.ExitBackingAliasAccess(lease);
             }
         }
+    }
+
+    // False when the CPU has changed the unit since.
+    private static unsafe bool TryMergeUnit<T>(byte* current, Shadow shadow, ReadOnlySpan<byte> begin, ReadOnlySpan<byte> read, int at)
+        where T : unmanaged, IBinaryInteger<T>
+    {
+        T Of(ReadOnlySpan<byte> bytes) => MemoryMarshal.Read<T>(bytes[at..]);
+        var newer = shadow.Replaced is { } replaced ? Of(shadow.Sent) | Of(replaced) : Of(shadow.Sent);
+        var (before, stored) = (Of(begin), Of(read) & ~newer);
+        var merged = stored | (before & newer);
+        if (merged == before) return true;
+        if (Interlocked.CompareExchange(ref *(T*)current, merged, before) != before) return false;
+        MemoryMarshal.Write(shadow.Bytes.AsSpan(at), stored | (Of(shadow.Bytes) & newer));
+        return true;
     }
 
     // Guest memory just received bytes that the buffer holds, too, downloaded or written by the queue: they are what the CPU sees

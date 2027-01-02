@@ -135,6 +135,37 @@ public sealed class GuestRedZoneCacheTests : IDisposable
         Assert.Equal(SavedValue ^ 42, second.Execute());
     }
 
+    // Saves rcx below rsp and returns it plus the dword it points to. The load of that dword is a branch target in front of a
+    // stack access, so it has room for a two-byte jump only.
+    internal static byte[] ShortLoadFunction() =>
+    [
+        0x48, 0x89, 0x4C, 0x24, 0xF8,                               // mov [rsp-8], rcx
+        0x8B, 0x81, 0x00, 0x01, 0x00, 0x00,                         // mov eax, [rcx+0x100]
+        0x8B, 0x91, 0x00, 0x01, 0x00, 0x00,                         // mov edx, [rcx+0x100]
+        0x85, 0xC0, 0x75, 0x03, 0x48, 0xFF, 0xC0,                   // test eax, eax; jne load; inc rax
+        0x8B, 0x11,                                                 // load: mov edx, [rcx]
+        0x48, 0x8B, 0x4C, 0x24, 0xF8, 0x48, 0x8D, 0x04, 0x11, 0xC3, // mov rcx, [rsp-8]; lea rax, [rcx+rdx]; ret
+    ];
+
+    [Fact]
+    public void CachedRelayIsRebuilt()
+    {
+        if (!Supported) return;
+        var code = ShortLoadFunction();
+        using var first = new Image(code);
+        Assert.Equal((2, 0xEB), (first.Patch(_directory.FullName, code).PatchedSites, first.ReadByte(24)));
+        var path = Assert.Single(Directory.GetFiles(_directory.FullName, "*.bin"));
+        File.SetLastWriteTimeUtc(path, OldStamp);
+        using var second = new Image(code);
+
+        Assert.Equal(2, second.Patch(_directory.FullName, code).PatchedSites);
+
+        Assert.Equal(OldStamp, File.GetLastWriteTimeUtc(path));
+        for (var index = 0; index < code.Length; index++)
+            Assert.True(index is >= 6 and < 15 || first.ReadByte(index) == second.ReadByte(index));
+        Assert.Equal(second.Base + second.ReadUInt32(0), second.Execute());
+    }
+
     [Fact]
     public void UnavailableCacheDoesNotPreventPatching()
     {

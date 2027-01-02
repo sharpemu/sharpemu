@@ -4231,7 +4231,8 @@ public static partial class Gen5SpirvTranslator
         // Append/consume on the GDS counter at M0's base: M0 must carry a size, and the word must be inside the buffer.
         // DS_ORDERED_COUNT adds the first active lane's ADDR register to the dword offset0[7:2] picks instead. M0's size holds
         // the wave's launch order there (and the packer id in its low bits for a pixel wave), so it does not gate the access.
-        // The waves are not held back into launch order here: they take their ranges in the order they arrive.
+        // The waves take their ranges in the order they arrive: the host runs the groups of an ordered dispatch one after
+        // another. The waves of one group, and pixel waves, are not held back into launch order.
         private bool TryEmitGlobalDataShareCounter(Gen5ShaderInstruction instruction, Gen5DataShareControl control, out string error)
         {
             error = string.Empty;

@@ -200,6 +200,47 @@ public sealed partial class GuestImageCacheTests
         harness.Shutdown();
     }
 
+    // The memory of an image serves as a buffer now, and the stream stores a word between what a program wrote. Only an image that owns the word is in the way.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AStoreOverGpuBytesLandsUnderAnImageThatOwnsNoneOfThem(bool owned)
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var harness = new CacheHarness(_vulkan);
+        const uint width = 64;
+        var address = harness.MapBacked(0x10000, ReadWrite);
+        harness.Write(address, Bytes(Enumerable.Repeat(0x11111111u, (int)(width * width)).ToArray()));
+        ImageRequest Request() => LinearRequest(address, width * width * 4, Format.R32Uint, GuestPixelFormat.Bits32UInt, GuestImageType.Color2D,
+            new Extent3D(width, width, 1), 1, 4, 1);
+        var request = Request();
+        var id = harness.Acquire(ref request);
+        harness.Worker.Run(() =>
+        {
+            var (buffer, offset) = harness.Cache.ObtainBuffer(address, 0x1000, isWritten: true);
+            buffer.Fill(offset, 0x1000, 0x33333333u);
+            harness.Images.InvalidateMemoryFromGpu(address, 0x1000);
+        });
+        if (owned) harness.MarkGpuWritten(id);
+
+        harness.Worker.Run(() =>
+        {
+            var tick = harness.Scheduler.CurrentTick;
+            Assert.Equal(!owned, harness.Cache.TryWriteOverGpuBytes(address + 4, Bytes(0x22222222u)));
+            Assert.Equal(tick, harness.Scheduler.CurrentTick);
+            Assert.True(harness.Cache.HasGpuDirtyBytes(address + 8, 4));
+        });
+        if (!owned)
+        {
+            Assert.Equal(0x22222222u, harness.ReadUInt32(address + 4));
+            request = Request();
+            Assert.Equal(id, harness.Acquire(ref request));
+            Assert.Equal(Bytes(0x33333333u, 0x22222222u, 0x33333333u), harness.ReadImageBytes(harness.Image(id))[..12]);
+        }
+
+        harness.Shutdown();
+    }
+
     [Fact]
     public void FindImage_AnImageFilledFromGuestMemoryIsParkedAndReusedWithTheNewerBytes()
     {
