@@ -93,6 +93,7 @@ public sealed class ImageBacking
     public ImageAccessState State = ImageAccessState.Initial;
     public List<ImageAccessState>? SubresourceStates;
     public DeviceMemory Memory;
+    internal ImageMemoryChunks.Block? Block;
     public ulong AllocationSize;
     internal uint MemoryHeap = uint.MaxValue;
     internal GpuResidency.Entry? Residency;
@@ -107,7 +108,8 @@ public sealed unsafe partial class CachedImage : IDisposable
     private readonly GpuDeviceInfo _device;
     private readonly SubmissionScheduler _scheduler;
     private readonly IGuestBackedSpace _guestBacking;
-    private ImageBackingPool? _pool;
+    private readonly ImageBackingPool? _pool;
+    private bool _discardBacking;
     private ImageBackingPool.Key _poolKey;
     private ulong _maybeCpuHash;
     private bool _cpuDirty;
@@ -177,6 +179,13 @@ public sealed unsafe partial class CachedImage : IDisposable
     public CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
         ImageBackingPool? pool = null, Action? reportAllocationFailure = null, bool multisampleStorage = false,
         bool deviceLocalOnly = false, bool systemMemoryOnly = false)
+        : this(device, scheduler, guestBacking, description, pool, reportAllocationFailure, null, multisampleStorage, deviceLocalOnly, systemMemoryOnly)
+    {
+    }
+
+    internal CachedImage(GpuDeviceInfo device, SubmissionScheduler scheduler, IGuestBackedSpace guestBacking, in ImageDescription description,
+        ImageBackingPool? pool, Action? reportAllocationFailure, ImageMemoryChunks? chunks, bool multisampleStorage = false,
+        bool deviceLocalOnly = false, bool systemMemoryOnly = false)
     {
         _device = device;
         _scheduler = scheduler;
@@ -216,12 +225,12 @@ public sealed unsafe partial class CachedImage : IDisposable
         }
 
         var vk = device.Vk;
-        var creationResult = vk.CreateImage(device.Device, &create, null, out Backing.Handle);
-        if (creationResult != Result.Success)
-        {
-            reportAllocationFailure?.Invoke();
-            throw CreateFailure(create, "vkCreateImage", creationResult);
-        }
+        Backing.Handle = CreateHandle(create, reportAllocationFailure);
+        if (chunks != null && !deviceLocalOnly && !systemMemoryOnly && TryPlace(chunks))
+            return;
+        // A failed bind leaves the image in an indeterminate state.
+        if (Backing.Handle.Handle == 0)
+            Backing.Handle = CreateHandle(create, reportAllocationFailure);
 
         vk.GetImageMemoryRequirements(device.Device, Backing.Handle, out var requirements);
         // The allocation belongs to this image alone. Unless it says so, vkBindImageMemory can wait for the card with a depth image.
@@ -295,7 +304,48 @@ public sealed unsafe partial class CachedImage : IDisposable
         Backing.Residency = device.Residency?.Find(Backing.Memory);
     }
 
-    internal void TouchResidency() => Backing.Residency?.Use(Uses.DepthTarget || (Description.IsDepth && IsGpuModified)
+    private Image CreateHandle(ImageCreateInfo create, Action? reportAllocationFailure)
+    {
+        var result = _device.Vk.CreateImage(_device.Device, &create, null, out var image);
+        if (result == Result.Success) return image;
+        reportAllocationFailure?.Invoke();
+        throw CreateFailure(create, "vkCreateImage", result);
+    }
+
+    private bool TryPlace(ImageMemoryChunks chunks)
+    {
+        var query = new ImageMemoryRequirementsInfo2 { SType = StructureType.ImageMemoryRequirementsInfo2, Image = Backing.Handle };
+        var dedicated = new MemoryDedicatedRequirements { SType = StructureType.MemoryDedicatedRequirements };
+        var result = new MemoryRequirements2 { SType = StructureType.MemoryRequirements2, PNext = &dedicated };
+        _device.Vk.GetImageMemoryRequirements2(_device.Device, &query, &result);
+        var requirements = result.MemoryRequirements;
+        if (!ImageMemoryChunks.CanPlace(requirements.Size, dedicated)) return false;
+
+        for (uint type = 0; type < _device.MemoryTypeCount; type++)
+        {
+            if ((requirements.MemoryTypeBits & (1u << (int)type)) == 0 ||
+                (_device.GetMemoryTypeFlags(type) & MemoryPropertyFlags.DeviceLocalBit) == 0) continue;
+            if (!chunks.TryTake(type, requirements, out var block)) return false;
+            if (_device.Vk.BindImageMemory(_device.Device, Backing.Handle, block.Chunk.Memory, block.Offset) != Result.Success)
+            {
+                _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
+                Backing.Handle = default;
+                block.Release(keepWarm: false);
+                return false;
+            }
+            Backing.Block = block;
+            Backing.Memory = block.Chunk.Memory;
+            Backing.MemoryHeap = _device.GetMemoryHeapIndex(type);
+            Backing.AllocationSize = requirements.Size;
+            Backing.Residency = _device.Residency?.Find(Backing.Memory);
+            TouchResidency();
+            return true;
+        }
+        return false;
+    }
+
+    internal void TouchResidency() => Backing.Residency?.Use(Backing.Block != null ? GpuResidency.Role.Texture :
+        Uses.DepthTarget || (Description.IsDepth && IsGpuModified)
         ? GpuResidency.Role.Depth : Uses.RenderTarget ? GpuResidency.Role.Color :
         IsGpuModified ? GpuResidency.Role.WrittenImage : GpuResidency.Role.Texture);
 
@@ -1117,7 +1167,7 @@ public sealed unsafe partial class CachedImage : IDisposable
         return view;
     }
 
-    internal void DiscardBackingOnRetirement() => _pool = null;
+    internal void DiscardBackingOnRetirement() => _discardBacking = true;
 
     // Immediate destruction; the owner waits for GPU work before disposing.
     public void Dispose()
@@ -1138,10 +1188,16 @@ public sealed unsafe partial class CachedImage : IDisposable
         Views.Clear();
         if (Backing.Exists)
         {
-            if (Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
+            if (Backing.Block is { } block)
             {
                 _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
-                _device.FreeMemory(Backing.Memory);
+                block.Release(keepWarm: !_discardBacking && !Backing.InSystemMemory);
+                Backing.Block = null;
+            }
+            else if (_discardBacking || Backing.InSystemMemory || _pool is null || !_pool.TryReturn(_poolKey, Backing.Handle, Backing.Memory, Backing.AllocationSize, Backing.MemoryHeap))
+            {
+                _device.Vk.DestroyImage(_device.Device, Backing.Handle, null);
+                _device.FreeMemory(Backing.Memory, Backing.AllocationSize);
             }
 
             Backing.Handle = default;
@@ -1155,6 +1211,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     {
         (Backing.Handle, other.Backing.Handle) = (other.Backing.Handle, Backing.Handle);
         (Backing.Memory, other.Backing.Memory) = (other.Backing.Memory, Backing.Memory);
+        (Backing.Block, other.Backing.Block) = (other.Backing.Block, Backing.Block);
         (Backing.AllocationSize, other.Backing.AllocationSize) = (other.Backing.AllocationSize, Backing.AllocationSize);
         (Backing.MemoryHeap, other.Backing.MemoryHeap) = (other.Backing.MemoryHeap, Backing.MemoryHeap);
         (Backing.Residency, other.Backing.Residency) = (other.Backing.Residency, Backing.Residency);

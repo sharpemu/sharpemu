@@ -8,17 +8,25 @@ public sealed class PageCoverage
     internal sealed class Block
     {
         public PageMask Pages;
-        public int Version;
-        public int CleanRegionVersion = -1;
-        public int CleanCoverageVersion = -1;
     }
 
     private readonly Block?[] _blocks = new Block?[TrackerLayout.BlockCount];
     private readonly ulong[] _blockMask = new ulong[(TrackerLayout.BlockCount + 63) / 64];
 
+    // The blocks a sweep found without a CPU-dirty covered page: most blocks a sweep would look at. The sweep sets the bit
+    // before it reads the block's pages, and a write clears it after it dirtied one, so whichever of the two runs last sees
+    // the other: a bit never stays set over a dirty page the sweep missed.
+    private readonly long[] _cleanMask = new long[(TrackerLayout.BlockCount + 63) / 64];
+
     public bool Complete { get; private set; } = true;
 
-    internal ulong BlockWord(int word) => _blockMask[word];
+    internal ulong BlockWord(int word) => _blockMask[word] & ~(ulong)Volatile.Read(ref _cleanMask[word]);
+
+    internal void ExpectClean(ulong block) => Interlocked.Or(ref _cleanMask[block / 64], 1L << (int)(block % 64));
+
+    internal void NoteDirtied(ulong block) => Interlocked.And(ref _cleanMask[block / 64], ~(1L << (int)(block % 64)));
+
+    internal void ForgetClean() => Array.Clear(_cleanMask);
 
     internal Block? BlockAt(ulong block) => _blocks[block];
 
@@ -62,7 +70,7 @@ public sealed class PageCoverage
                 }
             }
 
-            block.Version++;
+            NoteDirtied(index);
         }
     }
 }

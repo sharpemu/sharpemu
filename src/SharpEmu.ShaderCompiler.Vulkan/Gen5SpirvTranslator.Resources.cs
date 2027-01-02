@@ -1269,6 +1269,19 @@ public static partial class Gen5SpirvTranslator
             }
         }
 
+        // Where a compact program finds an address and whether it can read there without a report. A watched page has to be
+        // reported, so it counts as unmapped here and takes the general way.
+        private (uint Pointer, uint Mapped) LookUpDevicePage(uint address64)
+        {
+            var masked = And64(address64, ULong(DeviceAddressMask));
+            var pageIndex64 = _module.AddInstruction(SpirvOp.ShiftRightLogical, _ulongType, masked, ULong(DeviceAddressPageBits));
+            var pageIndex = _module.AddInstruction(SpirvOp.Select, _uintType, ULessThan64(pageIndex64, _pageTableLength), Narrow(pageIndex64), UInt(0));
+            var entry = Load(_ulongType, _module.AddInstruction(SpirvOp.AccessChain, _storageUlongPointer, _pageTable, UInt(0), pageIndex));
+            var mapped = LogicalAnd(_module.AddInstruction(SpirvOp.INotEqual, _boolType, pageIndex, UInt(0)),
+                LogicalAnd(_module.AddInstruction(SpirvOp.INotEqual, _boolType, entry, ULong(0)), LogicalNot(IsWatchedPage(entry))));
+            return (IAdd64(entry, And64(masked, ULong(DeviceAddressPageSize - 1))), mapped);
+        }
+
         private uint IsWatchedPage(uint entry) =>
             _module.AddInstruction(SpirvOp.INotEqual, _boolType, And64(entry, ULong(WatchedPageBit)), ULong(0));
 
@@ -1380,19 +1393,140 @@ public static partial class Gen5SpirvTranslator
             : ShiftRightLogical(IAdd(_module.AddInstruction(SpirvOp.ArrayLength, _uintType, _pageTable, 0), UInt(31)), UInt(5));
 
         // Sets the bits of the guest blocks a store reaches, for GuestBufferCache.LandReports. byteAddress is relative to the V#'s base.
-        private void EmitStoredPageMarks(string opcode, int slot, uint byteAddress)
+        private void EmitStoredPageMarks(Gen5ShaderInstruction instruction, int slot, uint byteAddress)
         {
+            var opcode = instruction.Opcode;
             var first = LoadShaderDataDwordAtEntry(_request.Bindings.BufferFormatsDword + (uint)slot);
-            void Mark(uint address) => EmitPageMark(ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2)),
-                _storedPage, _storedPages, () => UInt(0));
-            Mark(byteAddress);
+            uint Block(uint address) => ShiftRightLogical(IAdd(first, ShiftRightLogical(address, UInt(2))), UInt(BindingLayout.StoredBlockBits - 2));
+            var start = Block(byteAddress);
+            var mark = ShiftLeftLogical(start, UInt(1));
             // An element of up to 16 bytes can end in the next block.
             if (opcode != "BufferStoreDword" && (!opcode.StartsWith("BufferAtomic", StringComparison.Ordinal) || opcode.EndsWith("X2", StringComparison.Ordinal)))
-                Mark(IAdd(byteAddress, UInt(15)));
+            {
+                var end = Block(IAdd(byteAddress, UInt(15)));
+                mark = BitwiseOr(mark, BitwiseAnd(_module.AddInstruction(SpirvOp.BitwiseXor, _uintType, start, end), UInt(1)));
+            }
+
+            // A range without a report has no base here (BufferResource.ReportsRange).
+            var reports = _module.AddInstruction(SpirvOp.INotEqual, _boolType, first, UInt(0));
+            if (!_emittingOutlinedBody && _storedPageMarkCount < _storedPageMarkCapacity && _singleRunStores.Contains(instruction.Pc))
+            {
+                var element = StoredPageMark(UInt(_storedPageMarkCount++));
+                Store(element, _module.AddInstruction(SpirvOp.Select, _uintType, ExecCondition(reports), IAdd(mark, UInt(1)), Load(_uintType, element)));
+                _storedPageMarkBases.Add(first);
+                return;
+            }
+
+            EmitExecConditional(() =>
+            {
+                Store(_storedPage, mark);
+                SetStoredPageBits(mark);
+            }, LogicalAnd(reports, _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, Load(_uintType, _storedPage))));
         }
 
         private uint _storedPages;
         private uint _storedPage;
+        private uint _storedPageMarks;
+        private uint _storedPageMarkCount;
+        private uint _storedPageMarkCapacity;
+        private const uint MinimumMemoryArrayLength = 64;
+        private readonly HashSet<uint> _storedPageMarkBases = [];
+        private readonly HashSet<uint> _singleRunStores = [];
+
+        private uint StoredPageMark(uint index) => _module.AddInstruction(SpirvOp.AccessChain, _privateUintPointer, _storedPageMarks, index);
+
+        private void PlanStoredPageMarks(IReadOnlyList<ShaderBlock> blocks)
+        {
+            if (_storedPages == 0 || _hasIndirectControlFlow || _request.CooperativeWave64Workgroup) return;
+            var instructions = _request.Program.Instructions;
+            var repeats = new bool[blocks.Count];
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                var terminator = instructions[blocks[index].EndIndex - 1];
+                if (!IsBranch(terminator.Opcode)) continue;
+                if (!TryGetBranchTargetPc(terminator, out var targetPc)) return;
+                if (IsExitBranchTarget(instructions, targetPc)) continue;
+                if (!TryFindBlock(blocks, targetPc, out var target)) return;
+                for (var block = target; block <= index; block++) repeats[block] = true;
+            }
+
+            var buffers = _request.Resources.Info.Buffers;
+            for (var index = 0; index < blocks.Count; index++)
+            {
+                for (var at = blocks[index].StartIndex; !repeats[index] && at < blocks[index].EndIndex; at++)
+                {
+                    var instruction = instructions[at];
+                    if (instruction.Control is Gen5BufferMemoryControl && !instruction.Opcode.Contains("Load", StringComparison.Ordinal) &&
+                        TryResolveLayoutBuffer(instruction.Pc, out var binding, out _) && binding >= 0 && binding < buffers.Count && buffers[binding].ReportsPages)
+                    {
+                        _singleRunStores.Add(instruction.Pc);
+                    }
+                }
+            }
+
+            if (_singleRunStores.Count == 0) return;
+            _storedPageMarkCapacity = (uint)_singleRunStores.Count * (_upperExec != 0 ? 2u : 1u);
+            _storedPageMarks = DeclarePrivateValue(_module.TypeArray(_uintType, Math.Max(_storedPageMarkCapacity, MinimumMemoryArrayLength)));
+            _module.AddName(_storedPageMarks, "storedPageMarks");
+        }
+
+        private void FlushStoredPageMarks()
+        {
+            if (_storedPageMarkCount == 0) return;
+            var bases = UInt(0);
+            foreach (var first in _storedPageMarkBases) bases = BitwiseOr(bases, first);
+            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, bases, UInt(0)), () =>
+            {
+                const uint dontUnroll = 2;
+                var counter = DeclarePrivateValue(_uintType);
+                var (header, body, next, merge) = (_module.AllocateId(), _module.AllocateId(), _module.AllocateId(), _module.AllocateId());
+                Store(counter, UInt(0));
+                _module.AddStatement(SpirvOp.Branch, header);
+                _module.DeclareLoopHeader(header);
+                _module.AddLabel(header);
+                _module.AddStatement(SpirvOp.LoopMerge, merge, next, dontUnroll);
+                _module.AddStatement(SpirvOp.Branch, body);
+                _module.AddLabel(body);
+                var index = Load(_uintType, counter);
+                var recorded = Load(_uintType, StoredPageMark(index));
+                EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, recorded, UInt(0)), () =>
+                {
+                    _module.AddCapability(SpirvCapability.GroupNonUniform);
+                    _module.AddCapability(SpirvCapability.GroupNonUniformBallot);
+                    var mark = _module.AddInstruction(SpirvOp.ISub, _uintType, recorded, UInt(1));
+                    var fresh = _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, Load(_uintType, _storedPage));
+                    var firstMark = _module.AddInstruction(SpirvOp.GroupNonUniformBroadcastFirst, _uintType, UInt(3), mark);
+                    var marks = LogicalOr(_module.AddInstruction(SpirvOp.GroupNonUniformElect, _boolType, UInt(3)),
+                        _module.AddInstruction(SpirvOp.INotEqual, _boolType, mark, firstMark));
+                    Store(_storedPage, mark);
+                    EmitConditional(LogicalAnd(fresh, marks), () => SetStoredPageBits(mark));
+                });
+                _module.AddStatement(SpirvOp.Branch, next);
+                _module.AddLabel(next);
+                var following = IAdd(index, UInt(1));
+                Store(counter, following);
+                _module.AddStatement(SpirvOp.BranchConditional,
+                    _module.AddInstruction(SpirvOp.ULessThan, _boolType, following, UInt(_storedPageMarkCount)), header, merge);
+                _module.AddLabel(merge);
+            });
+        }
+
+        private void SetStoredPageBits(uint mark)
+        {
+            const uint lastBlock = uint.MaxValue >> (BindingLayout.StoredBlockBits - 2);
+            var start = ShiftRightLogical(mark, UInt(1));
+            var end = BitwiseAnd(IAdd(start, BitwiseAnd(mark, UInt(1))), UInt(lastBlock));
+            (uint Word, uint Bit) Target(uint block) =>
+                (BlockWordPointer(_storedPages, ShiftRightLogical(block, UInt(5))), ShiftLeftLogical(UInt(1), BitwiseAnd(block, UInt(31))));
+            uint Clear((uint Word, uint Bit) target) => BitwiseAnd(_module.AddInstruction(SpirvOp.Not, _uintType,
+                _module.AddInstruction(SpirvOp.AtomicLoad, _uintType, target.Word, UInt(1), UInt(0))), target.Bit);
+            var (first, last) = (Target(start), Target(end));
+            EmitConditional(_module.AddInstruction(SpirvOp.INotEqual, _boolType, BitwiseOr(Clear(first), Clear(last)), UInt(0)), () =>
+            {
+                _module.AddInstruction(SpirvOp.AtomicOr, _uintType, first.Word, UInt(1), UInt(0), first.Bit);
+                _module.AddInstruction(SpirvOp.AtomicOr, _uintType, last.Word, UInt(1), UInt(0), last.Bit);
+            });
+        }
 
         // last: the page the invocation marked last.
         private void EmitPageMark(uint page, uint last, uint bitmap, Func<uint> firstWord)
@@ -1597,7 +1731,10 @@ public static partial class Gen5SpirvTranslator
             return BitwiseOr(ShiftRightLogical(low, shift), carry);
         }
 
-        private uint LoadSubdwordDeviceValue(uint address64, uint previous, uint byteCount, bool signExtend, bool d16, bool d16High)
+        private uint LoadSubdwordDeviceValue(uint address64, uint previous, uint byteCount, bool signExtend, bool d16, bool d16High) =>
+            KeepOtherHalf(LoadSubdwordDevice(address64, byteCount, signExtend), previous, d16, d16High);
+
+        private uint LoadSubdwordDevice(uint address64, uint byteCount, bool signExtend)
         {
             var width = byteCount * 8;
             var raw = BitwiseAnd(LoadUnalignedDeviceWord(address64, byteCount), UInt(byteCount == 1 ? 0xFFu : 0xFFFFu));
@@ -1608,6 +1745,12 @@ public static partial class Gen5SpirvTranslator
                     _module.AddInstruction(SpirvOp.BitFieldSExtract, _intType, Bitcast(_intType, raw), UInt(0), UInt(width)));
             }
 
+            return raw;
+        }
+
+        // A D16 load writes one half of its register.
+        private uint KeepOtherHalf(uint raw, uint previous, bool d16, bool d16High)
+        {
             if (!d16)
             {
                 return raw;
@@ -2352,6 +2495,46 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
+        private IReadOnlyDictionary<uint, uint>? _constantLoadOffsets;
+
+        // A load from a scalar base at an offset that is one constant in all lanes that run it (ConstantLoadOffsets) reads the
+        // same words in both halves of a paired wave: one read serves the pair when either of its lanes runs.
+        private bool TryEmitSharedGlobalLoad(Gen5ShaderInstruction instruction)
+        {
+            if (instruction.Control is not Gen5GlobalMemoryControl { Glc: false } control || ObservationPlan() is not { } plan ||
+                !(_constantLoadOffsets ??= Ir.Gen5VectorObservationAnalysis.ConstantLoadOffsets(AnalysisProgram, plan))
+                    .TryGetValue(instruction.Pc, out var offset) ||
+                !_request.Memory.TryGetIndex(instruction.Pc, 0, out _) || _request.TraceDeviceAddressFaults)
+            {
+                return false;
+            }
+
+            _deviceAddressInstructionPc = instruction.Pc;
+            var address = IAdd64(IAdd64(Pair64(LoadS(control.ScalarAddress), LoadS(control.ScalarAddress + 1)), ULong(offset)),
+                SignedOffset64(control.OffsetBytes));
+            EmitConditional(LogicalOr(Load(_boolType, _lowerExec), Load(_boolType, _upperExec)), () =>
+            {
+                var subdword = TryGetSubdwordLoadInfo(instruction.Opcode, out var byteCount, out var signExtend, out var d16, out var d16High);
+                var aligned = And64(address, ULong(~3ul));
+                var words = subdword ? [LoadSubdwordDevice(address, byteCount, signExtend)]
+                    : control.DwordCount > 1
+                        ? LoadDeviceBufferWords(aligned, ULong((ulong)control.DwordCount * sizeof(uint)), UInt(0), (int)control.DwordCount)
+                        : [LoadDeviceDword(aligned)];
+                for (var half = 0; half < 2; half++)
+                {
+                    SelectLaneHalf(half);
+                    for (uint index = 0; index < words.Length; index++)
+                    {
+                        var register = control.DestinationVectorRegister + index;
+                        StoreV(register, d16 ? KeepOtherHalf(words[index], LoadV(register), d16, d16High) : words[index]);
+                    }
+                }
+
+                SelectLaneHalf(0);
+            });
+            return true;
+        }
+
         // Routes each lane of an aperture-derived FLAT access like the hardware: LDS or
         // scratch at the low dword when the high dword is in an aperture, otherwise a
         // global access through the page table.
@@ -3072,9 +3255,10 @@ public static partial class Gen5SpirvTranslator
                     imageClass = HeapIntegerClass(imageClass, heapNumericClass);
                 }
 
+                var marksAfterLoop = resolvedHeapIndex == 0 && MarksAfterLoop(heapImage, heapImageSlot, heapNumericClass, sampler: false);
                 (elementPointer, imageValue) = LoadHeapElement(heapImageSlot, imageClass.ImageType,
-                    resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, heapImageSlot, heapNumericClass),
-                    numericClass: heapNumericClass);
+                    resolvedHeapIndex != 0 ? resolvedHeapIndex : HeapImageIndex(heapImage, heapImageSlot, heapNumericClass, report: !marksAfterLoop),
+                    mark: !marksAfterLoop, numericClass: heapNumericClass);
             }
             else if (fixedElement is null && heapImageSlot >= 0 &&
                 request.CallRecordImageByMemoryIndex.TryGetValue(memoryIndex, out var recordImage))
@@ -3107,7 +3291,9 @@ public static partial class Gen5SpirvTranslator
                 if (request.HeapSamplerByMemoryIndex.TryGetValue(memoryIndex, out var heapSampler))
                 {
                     var samplerSlot = imageInfo.DepthCompare ? BindlessHeap.CompareSamplerSlot : BindlessHeap.SamplerSlot;
-                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(), HeapRecordIndex(heapSampler, sampler: true));
+                    var marksAfterLoop = MarksAfterLoop(heapSampler, samplerSlot, ImageNumericClass.Float, sampler: true);
+                    (_, sampler) = LoadHeapElement(samplerSlot, _module.TypeSampler(),
+                        HeapRecordIndex(heapSampler, sampler: true, report: !marksAfterLoop), mark: !marksAfterLoop);
                     fromHeap = true;
                 }
                 else if (request.CallRecordSamplerByMemoryIndex.TryGetValue(memoryIndex, out var recordSampler))
@@ -3231,9 +3417,9 @@ public static partial class Gen5SpirvTranslator
         // The element an image read takes through the declaration of one numeric class: the record's element when it
         // holds a texture of that class and the null element otherwise, so no declaration reads a view of another class.
         // A class without integer forms holds float views only.
-        private uint HeapImageIndex(HeapRecordUse use, int slot, ImageNumericClass numericClass = ImageNumericClass.Float)
+        private uint HeapImageIndex(HeapRecordUse use, int slot, ImageNumericClass numericClass = ImageNumericClass.Float, bool report = true)
         {
-            var index = HeapRecordIndex(use);
+            var index = HeapRecordIndex(use, report: report);
             if (!BindlessHeap.HoldsIntegers(slot))
             {
                 return index;
@@ -3248,7 +3434,7 @@ public static partial class Gen5SpirvTranslator
         // for. A read the view has no element for (past its records, or not at its descriptor's offset in a record)
         // reads the null element. A read at the view's descriptor offset past its records also tells the host how many
         // records it needs (ReportHeapRecordRequest), so the view the next draw gets holds them.
-        private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false)
+        private uint HeapRecordIndex(HeapRecordUse use, bool sampler = false, bool report = true)
         {
             var key = _indirectKeyScratch.TryGetValue(use.KeyMemoryIndex, out var scratch) ? Load(_uintType, scratch) : UInt(0);
             var offset = IAdd(key, UInt(use.Immediate));
@@ -3265,7 +3451,11 @@ public static partial class Gen5SpirvTranslator
                 _module.AddInstruction(SpirvOp.ISub, _uintType, offset, _module.AddInstruction(SpirvOp.IMul, _uintType, record, stride)), fieldOffset);
             var belowRecords = _module.AddInstruction(SpirvOp.ULessThan, _boolType, record, records);
             var inView = LogicalAnd(atField, belowRecords);
-            ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
+            if (report)
+            {
+                ReportHeapRecordRequest(sampler, first, record, records, LogicalAnd(atField, LogicalNot(belowRecords)));
+            }
+
             // Whatever the view's words hold, the element stays inside set 1's arrays (a descriptor index past an array is
             // undefined and can lose the device): an element at or past BindlessHeap.Capacity reads the null element.
             var element = IAdd(first, record);
@@ -3323,6 +3513,55 @@ public static partial class Gen5SpirvTranslator
             _interfaces.Add(variable);
             _heapArrays[(slot, numericClass)] = variable;
             return variable;
+        }
+
+        // The heap reads of the innermost structured loop whose records the loop marks when it ends, each with the private
+        // flag that a lane which runs read it.
+        private Dictionary<(HeapRecordUse Use, int Slot, ImageNumericClass Class, bool Sampler), uint>? _loopHeapReads;
+
+        // A read in a loop whose key was read before the loop picks the same record in every iteration, so the record can be
+        // marked, and a longer view requested, once behind the loop. The atomics themselves rarely run, but as long as the
+        // loop holds them the driver reads the view, the element and the descriptor again in every iteration: they cost a
+        // culling program an eighth of its time in the walk over its depth pyramid.
+        private bool MarksAfterLoop(HeapRecordUse use, int slot, ImageNumericClass numericClass, bool sampler)
+        {
+            if (_loopHeapReads is null || !_indirectKeyScratch.ContainsKey(use.KeyMemoryIndex) ||
+                _request.Memory.Entries[use.KeyMemoryIndex].Pc >= _structuredLoopStartPc)
+            {
+                return false;
+            }
+
+            if (!_loopHeapReads.TryGetValue((use, slot, numericClass, sampler), out var read))
+            {
+                read = DeclarePrivateValue(_boolType);
+                _module.AddName(read, "loopReadHeapRecord");
+                _loopHeapReads.Add((use, slot, numericClass, sampler), read);
+            }
+
+            Store(read, _execKnownFull ? _module.ConstantBool(true) : LogicalOr(Load(_boolType, read), Load(_boolType, _exec)));
+            return true;
+        }
+
+        private void MarkLoopHeapReads()
+        {
+            if (_loopHeapReads is not { Count: > 0 } reads)
+            {
+                return;
+            }
+
+            // The flag stands for the lane mask of the read, which the loop has changed since.
+            var known = _execKnownFull;
+            _execKnownFull = true;
+            foreach (var ((use, slot, numericClass, sampler), read) in reads)
+            {
+                EmitConditional(Load(_boolType, read), () =>
+                {
+                    MarkHeapRecord(slot, sampler ? HeapRecordIndex(use, sampler: true) : HeapImageIndex(use, slot, numericClass));
+                    Store(read, _module.ConstantBool(false));
+                });
+            }
+
+            _execKnownFull = known;
         }
 
         // The native descriptor of a set-1 element: zero while the element is null.

@@ -109,6 +109,7 @@ public static partial class Gen5SpirvTranslator
             var operand = instruction.Sources[source];
             return UsesLaneFlags && operand is { Kind: Gen5OperandKind.EncodedConstant, Value: 128 or 193 } ? _module.ConstantBool(operand.Value == 193)
                 : UsesLaneFlags && operand.Kind == Gen5OperandKind.ScalarRegister && _laneFlags.TryGetValue(operand.Value, out var flag) ? Load(_boolType, flag)
+                : _pairedLanes && operand is { Kind: Gen5OperandKind.ScalarRegister, Value: <= 106 or 126 } ? IsPairedLaneSet(LoadS(operand.Value + (uint)_laneHalf))
                 : IsCurrentLaneSet(_waveLaneCount == 32 ? Widen(GetRawSource(instruction, source)) : GetRawSource64(instruction, source));
         }
 

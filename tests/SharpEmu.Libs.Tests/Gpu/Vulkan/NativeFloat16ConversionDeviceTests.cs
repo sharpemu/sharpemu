@@ -6,6 +6,7 @@ using System.Numerics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
+using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.ShaderCompiler;
 using SharpEmu.ShaderCompiler.Resources;
@@ -66,6 +67,63 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [buffer] }, 1));
         Assert.Equal(610u, BinaryPrimitives.ReadUInt32LittleEndian(runner.ReadBack(buffer, 0, 4)));
         harness.AssertNoValidationMessages();
+    }
+
+    // FP_DENORM (bits 5:4 for 32 bits): only the mode that flushes inputs and results is the module's DenormFlushToZero. The modes
+    // that flush one side compile as on a device without it.
+    [Theory]
+    [InlineData(0xC0, true)]
+    [InlineData(0xD0, false)]
+    [InlineData(0xE0, false)]
+    [InlineData(0xF0, false)]
+    public void OnlyTheModeThatFlushesBothSidesFlushesTheModule(byte floatMode, bool flushes)
+    {
+        var compute = new ComputeStageRegisters { FloatMode = floatMode, ThreadsX = Lanes, ThreadsY = 1, ThreadsZ = 1 };
+        var info = ComputeStageInputResolver.Resolve(compute, new RegisteredShader(0, 0, 0, 0, 0, 0, 0), 1u << 15, false, 1, 1, 1);
+        Assert.Equal(info.FloatMode, ShaderFloatMode.Unpack(info.FloatMode.Packed));
+        var program = Kernel(2, Vop2(0, "VMulF32", 10, Gen5Operand.Vector(1), Gen5Operand.Vector(1)), Vop1(0, "VRcpF32", 11, Gen5Operand.Vector(1)));
+        var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
+        byte[] Module(bool supported)
+        {
+            var request = ShaderProgramCache.BuildComputeRequest(plan, resources, layout, info,
+                new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null), false, false, true, denormFlushFloat32: supported);
+            Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
+            return shader.Spirv;
+        }
+
+        Assert.Equal(!flushes, Module(true).AsSpan().SequenceEqual(Module(false)));
+    }
+
+    // The denormal mode of the module flushes what the selects written out flush: v_rcp, v_rsq, v_sqrt and v_exp of 2^19 patterns, half
+    // of them denormal or with a denormal result, while the halves of the same module keep their denormals.
+    [Fact]
+    public void TheFlushModeFlushesAsTheWrittenOutSelects()
+    {
+        if (!Ready() || !fixture.Vulkan!.ShaderDenormFlushFloat32) return;
+        const uint groups = 512, count = groups * Lanes, words = 8;
+        var value = Gen5Operand.Vector(6);
+        var program = Kernel(words,
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop2(0, "VAndB32", 7, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x807F_FFFF), value),
+            Vop2(0, "VAndB32", 8, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x80FF_FFFF), value),
+            Vop2(0, "VOrB32", 8, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x7E00_0000), Gen5Operand.Vector(8)),
+            Vop2(0, "VAndB32", 9, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x0000_1FFF), value),
+            Vop1(0, "VCvtF32U32", 9, Gen5Operand.Vector(9)),
+            Vop2(0, "VMulF32", 9, new Gen5Operand(Gen5OperandKind.LiteralConstant, 0xBCA3_D70A), Gen5Operand.Vector(9)),
+            Vop1(0, "VRcpF32", 10, Gen5Operand.Vector(7)),
+            Vop1(0, "VRcpF32", 11, Gen5Operand.Vector(8)),
+            Vop1(0, "VRsqF32", 12, Gen5Operand.Vector(7)),
+            Vop1(0, "VSqrtF32", 13, Gen5Operand.Vector(7)),
+            Vop1(0, "VExpF32", 14, Gen5Operand.Vector(9)),
+            Vop1(0, "VExpF32", 15, value),
+            Vop1(0, "VRcpF32", 16, value),
+            Mix("VPkMulF16", 17, [Gen5Operand.Vector(7), Gen5Operand.Source(240)], new Gen5Vop3pControl(0, 1, 0, 0, false)));
+        using var pair = new KernelPair(fixture.Vulkan!, program, new byte[count * words * 4], preserveNan: true, flushMode: true);
+        pair.Dispatch(0, groups);
+        var (selects, mode) = pair.Read();
+        AssertSame(selects, mode, word => $"0x{(uint)word / words * 0x9E37_79B1u:X8} result {word % words}", word => word % words != 7);
+        Assert.Contains(Enumerable.Range(0, (int)count), row => (BinaryPrimitives.ReadUInt32LittleEndian(mode.AsSpan((int)(row * words + 7) * 4)) & 0x7C00) == 0 &&
+            (BinaryPrimitives.ReadUInt32LittleEndian(mode.AsSpan((int)(row * words + 7) * 4)) & 0x3FF) != 0);
     }
 
     // 2^28 patterns per part, in 64 dispatches of 4,096 groups. A result word is the narrowed half (low) and V_CVT_F16_F32 (high).
@@ -524,6 +582,13 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
             ("sdwa mul a.hi b.lo", d => Vop2(0, "VMulF16", d, ca, bc) with { Control = Sdwa(4, 5, 6) }),
             ("sdwa sub c a.hi to the high half", d => Vop2(0, "VSubF16", d, c, ca) with { Control = Sdwa(5, 6, 5) }),
             ("sdwa max b.hi c.lo", d => Vop2(0, "VMaxF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
+            ("min a b", d => Vop2(0, "VMinF16", d, a, b)),
+            ("min -a |b| clamp", d => Vop3With("VMinF16", d, Modifiers(absolute: 2, negate: 1, clamp: true), a, b)),
+            ("min3 a b c", d => Vop3With("VMin3F16", d, Modifiers(), a, b, c)),
+            ("min3 -a b.hi -c to the high half", d => Vop3With("VMin3F16", d, Modifiers(negate: 5, select: 10), a, bc, c)),
+            ("sdwa min b.hi c.lo", d => Vop2(0, "VMinF16", d, bc, bc) with { Control = Sdwa(4, 6, 4) }),
+            ("min a -a", d => Vop3With("VMinF16", d, Modifiers(negate: 2), a, a)),
+            ("pk_min -ab -bc", d => Mix("VPkMinF16", d, [ab, bc], Packed(negateLow: 3, negateHigh: 3))),
         ];
         string[] fastMath = ["mul a -0", "add a -0", "pk_add ab 1.0", "add a -a", "sub a a", "subrev -a -a", "max a -a",
             "pk_add -ab ab", "pk_mul ab -ab", "pk_add ab ab", "pk_add ab -ab", "pk_max ab -ab"];
@@ -586,6 +651,63 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
 
         Assert.True(differences.Count == 0, string.Join(", ", unequal.Select((n, i) => (n, i)).Where(c => c.n > 0)
             .Select(c => $"{cases[c.i].Name}: {c.n}")) + Environment.NewLine + string.Join(Environment.NewLine, differences));
+    }
+
+    // The minimum and maximum of 2^20 pairs of halves spread over all of them, and of their negations: V_MIN_F16, V_MIN3_F16,
+    // V_PK_MIN_F16 and V_PK_MAX_F16. Where the driver orders -0 below +0 no compare is left in the module.
+    [Fact]
+    public void HalfMinimumOrdersZerosAndDropsNan()
+    {
+        if (!Ready()) return;
+        const uint groups = 512, count = groups * Lanes, words = 4;
+        var value = Gen5Operand.Vector(6);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop3With("VMinF16", 10, Modifiers(select: 2), value, value),
+            Vop3With("VMin3F16", 11, Modifiers(negate: 2, select: 2), value, value, Gen5Operand.Source(242)),
+            Mix("VPkMinF16", 12, [value, value], new Gen5Vop3pControl(2, 1, 1, 0, false)),
+            Mix("VPkMaxF16", 13, [value, value], new Gen5Vop3pControl(2, 1, 0, 3, false))), new byte[count * words * 4], preserveNan: true);
+        if (fixture.Vulkan!.OrdersFloat16Zeros) Assert.Equal(0, CountOpcode(pair.NativeSpirv, (ushort)SpirvOp.FOrdEqual));
+        foreach (var first in new[] { 0u, 0x8000_0000u })
+        {
+            pair.Dispatch(first, groups);
+            var (integer, native) = pair.Read();
+            AssertSame(integer, native, word => $"row 0x{first + (uint)word / words:X8} result {word % words}");
+        }
+    }
+
+    // A 16-bit result leaves the other half of its register as it was, bit for bit, whatever it holds: 2^19 patterns with all
+    // 2^16 halves (NaN payloads and denormals among them) on each side, for VOP2, VOP3 op_sel and SDWA destinations.
+    [Fact]
+    public void HalfResultsKeepTheOtherHalf()
+    {
+        if (!Ready()) return;
+        const uint groups = 512, count = groups * Lanes, words = 4;
+        var value = Gen5Operand.Vector(6);
+        var one = Gen5Operand.Vector(7);
+        using var pair = new KernelPair(fixture.Vulkan!, Kernel(words,
+        [
+            Vop3(0, "VMulLoU32", 6, Gen5Operand.Vector(1), new Gen5Operand(Gen5OperandKind.LiteralConstant, 0x9E37_79B1)),
+            Vop1(0, "VMovB32", 7, Gen5Operand.Source(242)),
+            .. Enumerable.Range(10, 4).Select(register => Vop1(0, "VMovB32", (uint)register, value)),
+            Vop2(0, "VAddF16", 10, one, value),
+            Vop3With("VMulF16", 11, Modifiers(select: 8), one, value),
+            Vop2(0, "VAddF16", 12, one, value) with { Control = Sdwa(5, 6, 5) },
+            Vop2(0, "VMaxF16", 13, one, value) with { Control = Sdwa(4, 6, 5) },
+        ]), new byte[count * words * 4], preserveNan: true);
+        pair.Dispatch(0, groups);
+        var (integer, native) = pair.Read();
+        AssertSame(integer, native, word => $"row {word / words} result {word % words}");
+        for (var row = 0u; row < count; row++)
+        {
+            var bits = row * 0x9E37_79B1u;
+            for (var result = 0; result < words; result++)
+            {
+                var word = BinaryPrimitives.ReadUInt32LittleEndian(native.AsSpan((int)(row * words + result) * 4));
+                var kept = result is 0 or 3 ? 0xFFFF_0000u : 0xFFFFu;
+                Assert.True(((word ^ bits) & kept) == 0, $"0x{bits:X8} result {result}: 0x{word:X8}");
+            }
+        }
     }
 
     private static Gen5Vop3Control Modifiers(
@@ -688,19 +810,22 @@ public sealed class NativeFloat16ConversionDeviceTests(HeadlessVulkanFixture fix
         // The module of the native kernel.
         public byte[] NativeSpirv { get; private set; } = [];
 
-        public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan)
+        // With flushMode both kernels are native and the second flushes 32-bit denormals by its mode.
+        public KernelPair(HeadlessVulkan vulkan, Gen5ShaderProgram program, byte[] buffer, bool preserveNan, bool flushMode = false)
         {
             _harness = new ImageTestHarness(vulkan);
             _size = (uint)buffer.Length;
-            _kernels = [.. new[] { false, true }.Select(native =>
+            _kernels = [.. new[] { false, true }.Select(second =>
             {
+                var native = second || flushMode;
                 var (plan, resources, layout) = Prepare(program, userDataCount: WorkGroupRegister);
                 var request = new ShaderCompileRequest(plan, resources, layout)
                 {
                     LocalSizeX = Lanes, WaveSize = 32, ShaderSignedZeroInfNanPreserveFloat32Supported = preserveNan,
                     ComputeSystemRegisters = new Gen5ComputeSystemRegisters(WorkGroupRegister, null, null, null),
                     NativeFloat16Conversions = native, SupportsFmaFloat16 = native && vulkan.SupportsFmaFloat16,
-                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals,
+                    KeepsFloat16Denormals = vulkan.KeepsFloat16Denormals, OrdersFloat16Zeros = native && vulkan.OrdersFloat16Zeros,
+                    FlushFloat32Denormals = second && flushMode,
                 };
                 Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
                 Assert.Equal(native, DeclaresFloat16(shader.Spirv));

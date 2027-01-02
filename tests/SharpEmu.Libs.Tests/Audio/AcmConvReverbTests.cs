@@ -291,20 +291,43 @@ public sealed class AcmConvReverbTests
         Assert.Equal(expected.AsSpan(3 * BlockSize).ToArray(), produced.AsSpan(3 * BlockSize).ToArray());
     }
 
-    // Ghost of Yotei's reverbs use more than 64 filters. A cache emptied at 64 entries missed on every block and allocated
-    // the raw bytes and float copy of each filter again, ~1.4 GB per second.
-    [Fact]
-    public void SharedInput_KeepsEveryFilterOfATitleWithManyReverbs()
+    // Spectra stay in their storage format until they are multiplied: the result has to be the one of widened copies, bit by bit.
+    [Theory]
+    [InlineData(AcmConvolution.FormatHalf, AcmConvolution.FormatHalf)]
+    [InlineData(AcmConvolution.FormatHalf, AcmConvolution.FormatFloat)]
+    [InlineData(AcmConvolution.FormatFloat, AcmConvolution.FormatHalf)]
+    public void MultiplyAccumulate_GivesTheBitsOfWidenedSpectra(uint inputFormat, uint filterFormat)
     {
-        const int filters = 70;
-        AcmExports.ResetForTests();
-        var filter = new byte[Partitions * BlockSize * 8];
-        for (var index = 0; index < filters; index++)
+        var random = new System.Random(7);
+        foreach (var values in new[] { 2, 6, 8, 14, 256, 1022 })
         {
-            Assert.Equal(0, RunFloatFilter(filter, null, null, new float[BlockSize]).Result);
-        }
+            var (input, wideInput) = Spectrum(inputFormat);
+            var (filter, wideFilter) = Spectrum(filterFormat);
+            var expected = new float[values];
+            Array.Fill(expected, 0.25f);
+            var actual = (float[])expected.Clone();
+            AcmConvolution.MultiplyAccumulate(
+                wideInput, AcmConvolution.FormatFloat, wideFilter, AcmConvolution.FormatFloat, 0.7f, expected);
+            AcmConvolution.MultiplyAccumulate(input, inputFormat, filter, filterFormat, 0.7f, actual);
+            Assert.Equal(expected.Select(BitConverter.SingleToUInt32Bits), actual.Select(BitConverter.SingleToUInt32Bits));
 
-        Assert.Equal(filters, AcmExports.CachedFilterCount);
+            (byte[] Stored, byte[] Wide) Spectrum(uint format)
+            {
+                var halves = new Half[values];
+                for (var i = 0; i < values; i++)
+                {
+                    // Every finite half: signed zeros, subnormals and normal values.
+                    do
+                    {
+                        halves[i] = BitConverter.UInt16BitsToHalf((ushort)random.Next(0x10000));
+                    }
+                    while (!Half.IsFinite(halves[i]));
+                }
+
+                var wide = MemoryMarshal.AsBytes<float>(halves.Select(half => (float)half).ToArray()).ToArray();
+                return (format == AcmConvolution.FormatFloat ? wide : MemoryMarshal.AsBytes<Half>(halves).ToArray(), wide);
+            }
+        }
     }
 
     private (int Result, float[] Output) RunFloatFilter(

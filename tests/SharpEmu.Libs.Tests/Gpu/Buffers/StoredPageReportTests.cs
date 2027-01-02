@@ -183,13 +183,16 @@ public sealed class StoredPageReportTests(HeadlessVulkanFixture fixture) : IClas
         // Whatever is not the card's, a guest thread may read without asking, and the stream everything that holds no newer bytes there.
         public int CheckFreePages()
         {
-            var memory = Harness.ReadBacking(Address, (int)Bytes);
+            // Publication can run during a 16 MiB snapshot. Sample each page after observing
+            // that it is readable, in the same order as a guest read.
+            Span<byte> memory = stackalloc byte[(int)Page];
             var free = 0;
             for (var offset = 0; offset < (int)Bytes; offset += (int)Page)
             {
                 if (Harness.Cache.HasNewerBytes(Address + (uint)offset, Page)) continue;
                 if (!IsCards((uint)offset)) free++;
-                Assert.True(memory.AsSpan(offset, (int)Page).SequenceEqual(Expected.AsSpan(offset, (int)Page)), $"page 0x{offset:X} holds old bytes");
+                Assert.True(Harness.Memory.TryReadBacking(Address + (uint)offset, memory));
+                Assert.True(memory.SequenceEqual(Expected.AsSpan(offset, (int)Page)), $"page 0x{offset:X} holds old bytes");
             }
 
             return free;

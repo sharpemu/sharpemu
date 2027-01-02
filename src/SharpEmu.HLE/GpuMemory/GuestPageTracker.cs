@@ -589,7 +589,7 @@ public sealed partial class GuestPageTracker
                         {
                             needsGpuFlush = true;
                         }
-                        else
+                        else if (!region.IsCpuWritableThroughout(offset, bytes))
                         {
                             opening = region.BeginCpuWrite(region.BaseAddress + offset, bytes, goesOn: true, storeFollows);
                         }
@@ -1001,7 +1001,10 @@ public sealed partial class GuestPageTracker
     {
         internal GuestSpan[] Spans { get; init; } = [];
         internal ulong[] Blocks { get; init; } = [];
-        internal int FirstWord { get; init; }
+
+        // Only words reached by a span, in address order. Mappings can lie many GiB apart.
+        internal int[] Words { get; init; } = [];
+
         // CpuDirtyEpoch from before the last sweep, which took every covered dirty page: only blocks noted since can hold one.
         public long SweptEpoch { get; set; } = -1;
     }
@@ -1025,9 +1028,8 @@ public sealed partial class GuestPageTracker
             previousEnd = span.End;
         }
 
-        var firstWord = (int)(spans[0].Address / BlockBytes / 64);
-        var lastWord = (int)((previousEnd - 1) / BlockBytes / 64);
-        var blocks = new ulong[lastWord - firstWord + 1];
+        var words = new List<int>();
+        var blocks = new List<ulong>();
         var copy = new GuestSpan[spans.Count];
         for (var index = 0; index < copy.Length; index++)
         {
@@ -1036,11 +1038,18 @@ public sealed partial class GuestPageTracker
             var last = (span.End - 1) / BlockBytes;
             for (var block = span.Address / BlockBytes; block <= last; block++)
             {
-                blocks[(int)(block / 64) - firstWord] |= 1UL << (int)(block % 64);
+                var word = (int)(block / 64);
+                if (words.Count == 0 || words[^1] != word)
+                {
+                    words.Add(word);
+                    blocks.Add(0);
+                }
+
+                blocks[^1] |= 1UL << (int)(block % 64);
             }
         }
 
-        return new SweepPlan { Spans = copy, Blocks = blocks, FirstWord = firstWord };
+        return new SweepPlan { Spans = copy, Words = [.. words], Blocks = [.. blocks] };
     }
 
     // A plan that goes on from the last sweep of another one: what that did not look at counts as dirtied since.
@@ -1081,10 +1090,12 @@ public sealed partial class GuestPageTracker
     private void TakeSweepBlocks(SweepPlan plan, PageCoverage coverage, Action<ulong, ulong> visit, Action? blockVisited,
         List<ProtectedBlock>? held, ulong firstBlock, ulong endBlock)
     {
+        _cpuDirtySummary.SweepOver(coverage);
         var nextSpan = 0;
-        for (var offset = Math.Max(0, (int)(firstBlock / 64) - plan.FirstWord); offset < plan.Blocks.Length; offset++)
+        for (var offset = 0; offset < plan.Words.Length; offset++)
         {
-            var word = plan.FirstWord + offset;
+            var word = plan.Words[offset];
+            if ((ulong)word < firstBlock / 64) continue;
             if ((ulong)word * 64 >= endBlock) break;
             var pending = plan.Blocks[offset] & coverage.BlockWord(word) &
                 (~(ulong)Volatile.Read(ref _presentRegions[word]) | _cpuDirtySummary.Word(word));
@@ -1103,20 +1114,14 @@ public sealed partial class GuestPageTracker
                 var region = Volatile.Read(ref _regions[block]);
                 if (region is not null)
                 {
-                    var version = region.CpuDirtyVersion;
-                    if (covered.CleanRegionVersion == version && covered.CleanCoverageVersion == covered.Version)
+                    coverage.ExpectClean(block);
+                    if (region.CpuDirtyPages(in covered.Pages).None)
                     {
                         SweepBlocksClean.Increment();
                         continue;
                     }
 
-                    if (region.CpuDirtyPages(in covered.Pages).None)
-                    {
-                        covered.CleanRegionVersion = version;
-                        covered.CleanCoverageVersion = covered.Version;
-                        SweepBlocksClean.Increment();
-                        continue;
-                    }
+                    coverage.NoteDirtied(block);
                 }
 
                 var candidates = covered.Pages & SpanPages(plan.Spans, ref nextSpan, block);

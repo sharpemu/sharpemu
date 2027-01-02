@@ -158,11 +158,61 @@ public sealed class BindlessHeapTests
         Assert.True(record.Sampler);
         var heap = plan.DescriptorSources[(int)record.Source].Heap!;
         Assert.Equal((0u, BindlessHeap.SamplerRecordBytes), (heap.Immediate, heap.RecordBytes));
+        // Only the sample reads the four dwords, and it takes its sampler from the heap: the program does not load them.
         Assert.True(plan.Memory.TryGetIndex(24, 0, out var index));
-        Assert.False(plan.Memory[index].PlanningOnly);
+        Assert.True(plan.Memory[index].PlanningOnly);
 
         var module = Compile(Request(program, ShaderStage.Pixel, bindlessHeap: true));
         Assert.Equal([(uint)BindlessHeap.SamplerSlot, BindlessHeap.FeedbackBinding], module.SetOneBindings);
+    }
+
+    // A dword of the sampler that other code reads too is still loaded.
+    [Fact]
+    public void ASamplerDwordWithAnotherReaderIsLoaded()
+    {
+        var program = Program([.. ResourceTrackerTests.LaneIndexedSamplerProgram().Instructions.TakeWhile(i => i.Opcode != "SEndpgm"),
+            BufferAccess(48, "BufferStoreDword", 52, 0, 1, vectorData: 4) with { Pc = 48 },
+            Sop2(56, "SAddU32", 9, Gen5Operand.Scalar(24), Operand(1)), EndProgram(64)]);
+
+        var plan = Extract(program, stage: ShaderStage.Pixel, bindlessHeap: true);
+
+        Assert.True(Assert.Single(plan.HeapRecords).Sampler);
+        Assert.True(plan.Memory.TryGetIndex(24, 0, out var index));
+        Assert.False(plan.Memory[index].PlanningOnly);
+    }
+
+    // A loop that samples a record whose key was read before it holds no atomic: the record is marked once behind the loop.
+    // A record whose key the loop reads itself is marked at its read, since the next iteration picks another one.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void ALoopMarksTheRecordItSamplesInEveryIterationOnceWhenItEnds(bool keyBeforeLoop)
+    {
+        var image = ResourceTrackerTests.LaneIndexedImageProgram().Instructions.TakeWhile(i => i.Opcode != "SEndpgm").ToArray();
+        var sample = image[^1];
+        var instructions = new List<Gen5ShaderInstruction>();
+        uint pc = 0;
+        void Add(Gen5ShaderInstruction instruction) { instructions.Add(instruction with { Pc = pc }); pc += 8; }
+        Add(MoveScalar(0, 60, 0));
+        foreach (var instruction in keyBeforeLoop ? image[..^1] : image[..^4]) Add(instruction);
+        var header = pc;
+        if (!keyBeforeLoop) foreach (var instruction in image[^4..^1]) Add(instruction);
+        Add(sample);
+        Add(Sop2(0, "SAddU32", 60, Gen5Operand.Scalar(60), Operand(1)));
+        Add(Sopc(0, "SCmpLgU32", Gen5Operand.Scalar(60), Operand(4)));
+        Add(Branch(pc, "SCbranchScc1", (short)(((int)header - (int)pc - 4) / 4)));
+        Add(EndProgram(0));
+
+        var program = Program([.. instructions]);
+        Assert.Single(Extract(program, stage: ShaderStage.Compute, bindlessHeap: true).HeapRecords);
+        var opcodes = Compile(Request(program, bindlessHeap: true)).Opcodes;
+
+        var loop = opcodes.IndexOf(SpirvOp.LoopMerge);
+        Assert.True(loop >= 0);
+        var latch = opcodes.FindLastIndex(opcode => opcode == SpirvOp.ImageSampleExplicitLod || opcode == SpirvOp.ImageFetch);
+        Assert.True(latch > loop);
+        Assert.Equal(!keyBeforeLoop, opcodes[loop..latch].Contains(SpirvOp.AtomicOr));
+        Assert.Equal(keyBeforeLoop, opcodes[latch..].Contains(SpirvOp.AtomicOr));
     }
 
     // A loop over material records takes each record's texture from one table and its sampler from another. The texture is

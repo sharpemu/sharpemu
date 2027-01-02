@@ -31,7 +31,8 @@ public readonly record struct ImageSpecialization(
     bool Cube,
     int EmulatedCompareFunction = -1,
     bool MipStatistics = false,
-    // The descriptor's 9-bit format when a PCK load reads the image (it needs the component widths and number type), else 0.
+    // The descriptor's 9-bit format when a PCK load reads the image (it needs the component widths and number type) or when it
+    // is a 16-bit float format whose texels are converted to halves (ImageResource.NarrowedLoad), else 0.
     uint RawFormat = 0);
 
 // The module-affecting resource state of one draw. Addresses and descriptor payloads

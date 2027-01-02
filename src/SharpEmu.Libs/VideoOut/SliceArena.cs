@@ -3,6 +3,7 @@
 
 using System.Collections.Concurrent;
 using System.IO.Hashing;
+using System.Runtime.Intrinsics;
 using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Logging;
@@ -23,6 +24,30 @@ internal readonly record struct SliceArenaReservation(SliceArenaChunk Chunk, ulo
     public VkBuffer Buffer => Chunk.Buffer.Handle;
 
     public Span<byte> Destination => Chunk.Buffer.Mapped.Slice((int)Offset, (int)Size);
+
+    // The memory can be write-combined. An ordinary load reads that past the caches, a register at a time, and a streaming load a line at a time.
+    public unsafe bool Holds(ReadOnlySpan<byte> bytes)
+    {
+        var held = (ReadOnlySpan<byte>)Destination;
+        if (held.Length != bytes.Length) return false;
+        var compared = 0;
+        // Nothing else orders streaming loads behind the stores of the worker.
+        Interlocked.MemoryBarrier();
+        fixed (byte* left = held, right = bytes)
+        {
+            if (Vector256.IsHardwareAccelerated && (nuint)left % 64 == 0)
+            {
+                for (; compared + 64 <= held.Length; compared += 64)
+                {
+                    var low = Vector256.LoadAlignedNonTemporal(left + compared) ^ Vector256.Load(right + compared);
+                    var high = Vector256.LoadAlignedNonTemporal(left + compared + 32) ^ Vector256.Load(right + compared + 32);
+                    if ((low | high) != Vector256<byte>.Zero) return false;
+                }
+            }
+        }
+
+        return held[compared..].SequenceEqual(bytes[compared..]);
+    }
 }
 
 internal sealed class SliceArenaPool : IDisposable

@@ -313,7 +313,8 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
         return result;
     }
 
-    public void FreeMemory(DeviceMemory memory)
+    // size: how much memory it is, where the caller knows it.
+    public void FreeMemory(DeviceMemory memory, ulong size = 0)
     {
         if (memory.Handle == 0)
         {
@@ -322,31 +323,34 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
 
         Residency?.Remove(memory);
         Interlocked.Decrement(ref _liveAllocations);
-        if (ReleaseMemoryAtOnce)
-        {
-            Vk.FreeMemory(Device, memory, null);
-            return;
-        }
-
         lock (_releases)
         {
-            _releases.Enqueue(memory);
-            if (_releaseThread is not null)
+            if (!ReleaseMemoryAtOnce || (size != 0 && _lateBytes + size <= MaximumLateBytes))
             {
-                Monitor.PulseAll(_releases);
+                _releases.Enqueue((memory, size));
+                _lateBytes += size;
+                if (_releaseThread is not null)
+                {
+                    Monitor.PulseAll(_releases);
+                    return;
+                }
+
+                _releaseThread = new Thread(RunReleases) { IsBackground = true, Name = "GPU memory release" };
+                _releaseThread.Start();
                 return;
             }
-
-            _releaseThread = new Thread(RunReleases) { IsBackground = true, Name = "GPU memory release" };
-            _releaseThread.Start();
         }
+
+        Vk.FreeMemory(Device, memory, null);
     }
 
     // vkFreeMemory can wait for the card, and nobody needs its result: a thread of its own makes the calls. Near the memory
-    // budget they run at once, so that the next allocation finds the room.
+    // budget only a little may be under way there, so that the next allocation finds the room; the rest is freed at once.
     internal bool ReleaseMemoryAtOnce { get; set; }
 
-    private readonly Queue<DeviceMemory> _releases = new();
+    private const ulong MaximumLateBytes = 256UL << 20;
+    private readonly Queue<(DeviceMemory Memory, ulong Size)> _releases = new();
+    private ulong _lateBytes;
     private Thread? _releaseThread;
     private int _completedReleases;
 
@@ -354,10 +358,10 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
     {
         while (true)
         {
-            DeviceMemory memory;
+            (DeviceMemory Memory, ulong Size) release;
             lock (_releases)
             {
-                while (!_releases.TryPeek(out memory))
+                while (!_releases.TryPeek(out release))
                 {
                     if (Monitor.Wait(_releases, 10_000) || _releases.Count != 0) continue;
                     _releaseThread = null;
@@ -365,10 +369,11 @@ public sealed unsafe class GpuDeviceInfo : IImageFormatSupport
                 }
             }
 
-            Vk.FreeMemory(Device, memory, null);
+            Vk.FreeMemory(Device, release.Memory, null);
             lock (_releases)
             {
                 _releases.Dequeue();
+                _lateBytes -= release.Size;
                 Interlocked.Increment(ref _completedReleases);
                 Monitor.PulseAll(_releases);
             }

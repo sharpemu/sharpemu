@@ -3,7 +3,9 @@
 
 using System.Reflection;
 using System.Runtime.CompilerServices;
+using SharpEmu.HLE.GpuMemory;
 using SharpEmu.Libs.Agc;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
 using SharpEmu.Libs.Gpu.Pipelines;
@@ -13,6 +15,7 @@ using SharpEmu.Libs.Tests.Gpu.Images;
 using SharpEmu.Libs.Tests.Gpu.Rendering;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
+using SharpEmu.Libs.Tests.Memory.GpuMemory;
 using SharpEmu.Libs.VideoOut;
 using Xunit;
 
@@ -403,6 +406,47 @@ public sealed class ResolveWorkerReadTests : IClassFixture<HeadlessVulkanFixture
 
         Assert.True(((ICommandStreamHost)presenter.Instance).ValidateWorkerReads(reads));
         StopCleanReads(presenter);
+    }
+
+    [Fact]
+    public void ResolveReadsAreSkippedUpToTheFirstTouchedPage()
+    {
+        using var guard = new PageGuard(new RecordingAddressSpace());
+        var tracker = new GuestPageTracker(guard);
+        const ulong address = 0x10000;
+        var publications = new PendingGuestPublications();
+        var hostWrites = new HostWriteStamps();
+        var gpuChanges = new HostWriteStamps();
+        var reads = new ResolveReadLog();
+        foreach (var offset in new ulong[] { 0x40, 0x80, 0x1040, 0x2040, 0x2080 }) reads.Add(address + offset, 7u);
+        int Skipped(int start = 0) => reads.SkipUntouchedPages(start, publications, hostWrites, gpuChanges, tracker);
+        Assert.Equal(5, Skipped());
+
+        var entry = publications.Add(0, address + 0x2800, 4);
+        Assert.Equal(3, Skipped());
+        reads.Publications = publications.Ordinal;
+        Assert.Equal(3, Skipped());
+        publications.Publish(entry, static () => { });
+        Assert.Equal(5, Skipped());
+        reads.Publications--;
+        Assert.Equal(3, Skipped());
+        reads.Publications = publications.Ordinal;
+
+        hostWrites.Note(address + 0x100, 4);
+        Assert.Equal(0, Skipped());
+        reads.HostWrites = hostWrites.Ordinal;
+        Assert.Equal(5, Skipped());
+
+        tracker.ForEachUploadRange(address + 0x1000, 4, true, static (_, _) => { }, static () => { });
+        gpuChanges.Note(address + 0x1000, 4);
+        tracker.ClearGpuDirtyPages(address + 0x1000, 0x1000);
+        tracker.UntrackMemory(address + 0x1000, 0x1000);
+        Assert.Equal(2, Skipped());
+        // The last read starts on a clean page but ends on the page of a new publication.
+        reads.Add(address + 0x3040, 7u);
+        reads.Add(address + 0x3FFC, stackalloc byte[8]);
+        publications.Add(0, address + 0x4000, 4);
+        Assert.Equal(6, Skipped(3));
     }
 
     private static ulong StartCleanReads(PresenterUnderTest presenter)

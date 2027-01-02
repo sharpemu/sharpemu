@@ -44,6 +44,9 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
     private readonly IGuestBackedSpace _backing;
     private readonly SlotTable<CachedImage> _slots = new();
     private readonly ImageBackingPool? _backingPool;
+    private readonly ImageMemoryChunks _chunks;
+    // The holes that live textures leave in the shared allocations cost up to 200 MiB. A card of 8 GB has no room for them.
+    internal bool SharesTextureMemory;
     private readonly ImagePageOwnerTable _pageOwners = new();
     private readonly Dictionary<(Format Format, GuestImageType Type, uint Layers, uint Samples, bool Storage), ResourceSlotIdentifier> _nullImages = new();
     private RecencyQueue<ResourceSlotIdentifier> _recencyQueue = new();
@@ -75,6 +78,12 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         _depthPlanes = new DepthPlaneCopies(device, scheduler, _blit);
         _tiler = new GpuTiler(device, scheduler, size => bufferCache.GetTransferRing(GpuBufferUsage.Stream, size));
         _backingPool = ImageBackingPool.Enabled ? new ImageBackingPool(device) : null;
+        _chunks = new ImageMemoryChunks(device);
+        for (uint heap = 0; heap < device.MemoryHeapCount; heap++)
+        {
+            SharesTextureMemory |= device.IsDeviceLocalHeap(heap) && SharesTextureMemoryAt(device.GetMemoryHeapSize(heap));
+        }
+
         device.ReleaseIdleMemory = ReleaseIdleMemoryOnAllocationFailure;
     }
 
@@ -136,7 +145,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return text.ToString().TrimEnd();
     }
 
-    public ulong TotalUsedMemory => _totalUsedMemory;
+    public ulong TotalUsedMemory => _totalUsedMemory + _chunks.UnusedBytes;
 
     public int ImageCount => _slots.Count;
 
@@ -185,6 +194,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         PrintRangeResourceHistory();
         _slots.ForEach((_, image) => image.Dispose());
         DisposeStagedMove();
+        _chunks.Dispose();
         _backingPool?.Dispose();
         _packedColors?.Dispose();
         _mixedSamples?.Dispose();
@@ -670,11 +680,27 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
                     }
                 }
             }
-            result = InsertImage(request.Description);
+            var place = SharesTextureMemory && candidates.Count == 0 && CanUploadWholeTexture(request) &&
+                _backing.IsBackedRange(request.Description.Data.Address, request.Description.Data.Size);
+            result = InsertImage(request.Description, place ? _chunks : null);
             var inserted = _slots[result];
             if (_bufferCache.HasGpuDirtyBytes(inserted.Description.Data.Address, inserted.Description.Data.Size))
             {
                 inserted.MarkBufferModified();
+            }
+
+            // No alias or metadata can supply the contents. Fill every level before the image leaves this lookup.
+            if (inserted.Backing.Block != null)
+            {
+                try
+                {
+                    PopulateFromGuest(result, request, "initial");
+                }
+                catch
+                {
+                    ReleaseImage(result);
+                    throw;
+                }
             }
 
             // A synced resize sibling already holds the newest content in its own layout: handing
@@ -930,10 +956,11 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         return image.GetOrCreateView(request.View, out description);
     }
 
-    private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request)
+    // alone: the caller found no other image at the image's address, so there is no alias to synchronize.
+    private void AcquireTextureCore(ResourceSlotIdentifier imageIdentifier, CachedImage image, in ImageRequest request, bool alone = false)
     {
         var hasData = !ImageDescription.IsEmptyRange(image.Description.Data);
-        if (hasData)
+        if (hasData && !alone)
         {
             // Before a storage use marks the image written: that would make it the newest alias.
             SynchronizeAliases(imageIdentifier);
@@ -1511,11 +1538,23 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
         (request.Description.PixelFormat, request.Description.Type, request.Description.Resources.Layers, Math.Max(request.Description.Samples, 1u),
             request.Role == ImageRole.StorageImage);
 
-    private ResourceSlotIdentifier InsertImage(in ImageDescription description,
+    // The smallest texture in the placement benchmark was a 128 x 128 BC1 image.
+    internal static bool SharesTextureMemoryAt(ulong deviceMemory) => deviceMemory >= 10UL << 30;
+
+    internal static bool CanUploadWholeTexture(in ImageRequest request)
+    {
+        ref readonly var info = ref request.Description;
+        return request.Role == ImageRole.Texture && info.Type == GuestImageType.Color2D && info.Samples == 1 &&
+            !info.IsDepth && !info.HasStencil && !info.HasMetadata && info.Metadata.Compression == DisplayCompression.Uncompressed &&
+            // Images of three 32-bit channels are linear. The shared allocations hold only optimal ones.
+            info.BytesPerBlock != 12 && info.FirstLevel == 0 && info.Data.Size >= 8192 && ImageDescription.IsValidRange(info.Data);
+    }
+
+    private ResourceSlotIdentifier InsertImage(in ImageDescription description, ImageMemoryChunks? chunks = null,
         [System.Runtime.CompilerServices.CallerMemberName] string creationPath = "")
     {
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.ImageCreate);
-        var imageIdentifier = _slots.Insert(new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure));
+        var imageIdentifier = _slots.Insert(new CachedImage(_device, _scheduler, _backing, description, _backingPool, _reportAllocationFailure, chunks));
         _createdImageCount++;
         if (_slots[imageIdentifier].Backing.InSystemMemory)
         {

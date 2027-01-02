@@ -294,13 +294,15 @@ public readonly record struct ClipSpaceTransform(
     float HalfExtentX,
     float HalfExtentY);
 
-// Keep the old IEEE byte in prewarm records and static keys. Bit 1 distinguishes FP_DENORM32 = 3.
-internal readonly record struct ShaderFloatMode(bool Ieee, bool Preserve32)
+// Keep the old IEEE byte in prewarm records and static keys. Bit 1 distinguishes FP_DENORM32 = 3, bit 2 the modes that flush
+// only the results (1) or only the inputs (2), for which the host has no mode.
+internal readonly record struct ShaderFloatMode(bool Ieee, bool Preserve32, bool FlushOneSide32 = false)
 {
-    public ShaderFloatMode(bool ieee, byte floatMode) : this(ieee, (floatMode & 0x30) == 0x30) { }
+    public ShaderFloatMode(bool ieee, byte floatMode) : this(ieee, (floatMode & 0x30) == 0x30, (floatMode & 0x30) is 0x10 or 0x20) { }
 
-    public byte Packed => (byte)((Ieee ? 1 : 0) | (Preserve32 ? 2 : 0));
-    public static ShaderFloatMode Unpack(byte bits) => new((bits & 1) != 0, (bits & 2) != 0);
+    public bool Flush32 => !Preserve32 && !FlushOneSide32;
+    public byte Packed => (byte)((Ieee ? 1 : 0) | (Preserve32 ? 2 : 0) | (FlushOneSide32 ? 4 : 0));
+    public static ShaderFloatMode Unpack(byte bits) => new((bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0);
 }
 
 public sealed class VertexInputInfo

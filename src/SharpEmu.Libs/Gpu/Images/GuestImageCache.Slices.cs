@@ -1227,11 +1227,22 @@ public sealed partial class GuestImageCache
         _preparedStencilBuffers = request.Role == ImageRole.DepthTarget ? PrepareStencilBuffers(imageIdentifier, in request) : null;
         if (request.Role == ImageRole.Texture)
         {
+            using (var held = _lock.Hold())
+            {
+                // An image alone at its address has nothing to take from another one, so the use applies under this lock.
+                if (_slots.TryGet(imageIdentifier) is { } image && !SharesStartWithAnotherImage(image))
+                {
+                    ApplySliceUseLocked(imageIdentifier, in request, depth, alone: true);
+                    return;
+                }
+            }
+
             HandOverNewerImagesToTexture(imageIdentifier);
         }
 
         try
         {
+            using var held = _lock.Hold();
             ApplySliceUseLocked(imageIdentifier, in request, depth);
         }
         finally
@@ -1240,9 +1251,8 @@ public sealed partial class GuestImageCache
         }
     }
 
-    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth)
+    private void ApplySliceUseLocked(ResourceSlotIdentifier imageIdentifier, in ImageRequest request, DepthTargetUse? depth, bool alone = false)
     {
-        using var held = _lock.Hold();
         var image = _slots.TryGet(imageIdentifier);
         if (image is null)
         {
@@ -1255,7 +1265,7 @@ public sealed partial class GuestImageCache
         {
             case ImageRole.Texture:
             case ImageRole.StorageImage:
-                AcquireTextureCore(imageIdentifier, image, in request);
+                AcquireTextureCore(imageIdentifier, image, in request, alone);
                 break;
             case ImageRole.ColorTarget:
                 AcquireColorTargetCore(imageIdentifier, image, in request);

@@ -21,6 +21,40 @@ public sealed class SpecializationGuardTests
         Assert.Equal(reports, Assert.Single(specialization.Buffers).ReportsPages);
     }
 
+    // A driver can take a minute for a module of a long program, so a buffer that grows past a megabyte must not ask for another.
+    [Fact]
+    public void ALongProgramHasOneModuleForSmallAndLargeBuffers()
+    {
+        var code = Enumerable.Range(0, ResourceMaterializer.LongProgramInstructions).Select(index => Nop(8 + (uint)index * 4)).ToArray();
+        var plan = Extract(Program([BufferStore(0, 0), .. code, EndProgram(8 + (uint)code.Length * 4)]), userDataCount: 4);
+        uint[] small = [0x8000, 16u << 16, 0xFFFF, 0xFAC], large = [0x8000, 16u << 16, 0x10000, 0xFAC], odd = [0x8002, 16u << 16, 0x10000, 0xFAC];
+        var specializations = new[] { small, large, odd }.Select(words =>
+        {
+            var snapshot = new ResourceSnapshot();
+            var specialization = new ResourceSpecialization();
+            Assert.True(ResourceMaterializer.Materialize(plan, Inputs(words), ref snapshot, ref specialization));
+            return specialization.Clone();
+        }).ToArray();
+        Assert.True(Assert.Single(specializations[0].Buffers).ReportsPages);
+        Assert.Equal(specializations[0], specializations[1]);
+        Assert.Equal(specializations[0], specializations[2]);
+
+        // The module reads whether the range is reported.
+        var resources = ResourceMaterializer.ApplyTo(plan, specializations[0]);
+        var layout = BindingLayout.Allocate(resources.Info, [], usesGlobalDataShare: false, usesFlattenedTable: false, usesShaderBase: false);
+        var data = new uint[layout.ShaderDataDwordCount];
+        Assert.Equal([0u, 0x2000u, 0u], new[] { small, large, odd }.Select(words =>
+        {
+            layout.WriteBufferFormats(data, resources.Info.Buffers, [words]);
+            return data[layout.BufferFormatsDword];
+        }));
+
+        // A recorded list from before names the module the program has now.
+        var recorded = specializations[0].Clone();
+        recorded.Buffers[0] = recorded.Buffers[0] with { ReportsPages = false };
+        Assert.Equal(specializations[0], ResourceMaterializer.CanonicalPrewarm(plan, recorded));
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

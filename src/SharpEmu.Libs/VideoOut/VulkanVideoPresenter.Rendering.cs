@@ -1757,7 +1757,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 recipe.Targets = DirectId(_directTargetIds, WithoutClears(in state, keepWords: false));
             }
 
-            if (_renderingActive && (_renderingState == state || HoldsFewerTargets(in state)))
+            if (_renderingActive && (_renderingState.Matches(in state) || HoldsFewerTargets(in state)))
             {
                 _scopeDepthUse = _scopeDepthUse.With(depthUse);
                 _renderingWritesMemory |= _nextDrawWritesMemory;

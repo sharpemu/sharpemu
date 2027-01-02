@@ -7,7 +7,7 @@ namespace SharpEmu.Libs.Gpu.Buffers;
 
 // One entry per local VkDeviceMemory, including one for a whole slab. Free and priority
 // updates share a lock so a delayed touch cannot change the priority of a recycled handle.
-internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
+internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority) : IDisposable
 {
     // Scan every eight frames. Active bindings refresh their age on use.
     internal const long ColdFrames = 120;
@@ -24,16 +24,25 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
     }
     internal enum Role { Other, Buffer, BoundBuffer, Slab, EmptySlab, Upload, Readback, Texture, Color, Depth, WrittenImage, Flip, Scratch, IdleBuffer, IdleImage }
     internal enum Band { Low, Default, High }
-    private readonly Lock _gate = new();
+    private readonly object _gate = new();
     private readonly Dictionary<DeviceMemory, Entry> _entries = new();
     private long _frame;
     internal long Frame => Volatile.Read(ref _frame);
+
+    // The driver takes tens of microseconds for a change and nobody waits for its effect: once started, a thread of its own makes the
+    // calls, one for all the changes of a memory it has not come to yet.
+    private readonly Queue<Entry> _changed = new();
+    private Thread? _thread;
+    private Entry? _calling;
+    private bool _stopping;
 
     internal sealed class Entry(GpuResidency owner, DeviceMemory memory, Role role, Band applied)
     {
         internal readonly DeviceMemory Memory = memory;
         internal Role Kind = role;
         internal Band Applied = applied;
+        internal Band Told = applied;
+        internal bool Queued;
         internal long LastUse = -1;
         internal bool Live = true;
 
@@ -103,7 +112,11 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
     internal void Remove(DeviceMemory memory)
     {
         lock (_gate)
-            if (_entries.Remove(memory, out var entry)) entry.Live = false;
+        {
+            if (!_entries.Remove(memory, out var entry)) return;
+            entry.Live = false;
+            while (ReferenceEquals(_calling, entry)) Monitor.Wait(_gate);
+        }
     }
 
     internal void Advance(long frame)
@@ -122,7 +135,73 @@ internal sealed class GpuResidency(Action<DeviceMemory, float> setPriority)
     {
         var band = Desired(entry.Kind, _frame - entry.LastUse >= ColdFrames);
         if (entry.Applied == band) return;
-        setPriority(entry.Memory, Value(band));
         entry.Applied = band;
+        if (_thread is null)
+        {
+            entry.Told = band;
+            setPriority(entry.Memory, Value(band));
+        }
+        else if (!entry.Queued)
+        {
+            entry.Queued = true;
+            _changed.Enqueue(entry);
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    internal void Start()
+    {
+        lock (_gate)
+        {
+            _thread = new Thread(Run) { IsBackground = true, Name = "SharpEmu memory priority" };
+            _thread.Start();
+        }
+    }
+
+    private void Run()
+    {
+        SharpEmu.HLE.Host.HostLaneReservation.ApplyToHostWorkerThread();
+        lock (_gate)
+        {
+            while (true)
+            {
+                while (_changed.Count == 0)
+                {
+                    if (_stopping) return;
+                    Monitor.Wait(_gate);
+                }
+
+                var entry = _changed.Dequeue();
+                entry.Queued = false;
+                if (!entry.Live || entry.Told == entry.Applied) continue;
+                var band = entry.Told = entry.Applied;
+                _calling = entry;
+                Monitor.Exit(_gate);
+                try
+                {
+                    setPriority(entry.Memory, Value(band));
+                }
+                finally
+                {
+                    Monitor.Enter(_gate);
+                    _calling = null;
+                    Monitor.PulseAll(_gate);
+                }
+            }
+        }
+    }
+
+    // Before the device goes. A later change is made where it comes up.
+    public void Dispose()
+    {
+        Thread? thread;
+        lock (_gate)
+        {
+            (thread, _thread) = (_thread, null);
+            _stopping = true;
+            Monitor.PulseAll(_gate);
+        }
+
+        thread?.Join();
     }
 }

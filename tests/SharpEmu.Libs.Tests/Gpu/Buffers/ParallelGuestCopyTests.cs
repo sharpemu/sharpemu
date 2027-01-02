@@ -43,6 +43,63 @@ public sealed unsafe class ParallelGuestCopyTests
             .ToArray();
 
     [Fact]
+    public void QueuedJobsKeepTheirPiecesAndRunInOrderBehindABusyHelper()
+    {
+        var memory = new PatternMemory();
+        using var taken = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        using var last = new ManualResetEventSlim();
+        var staging = new byte[65];
+        var order = new List<ulong>();
+        fixed (byte* destination = staging)
+        {
+            using var copy = new ParallelGuestCopy(memory, helperCount: 1);
+            var pieces = Pieces(destination, 0, 1, 1);
+            bool Read(ulong address, Span<byte> bytes)
+            {
+                if (address == 0)
+                {
+                    taken.Set();
+                    if (!release.Wait(10000)) return false;
+                }
+                order.Add(address);
+                bytes[0] = (byte)address;
+                if (address == 64) last.Set();
+                return true;
+            }
+            try
+            {
+                Assert.True(copy.TryStart(pieces, 1, Read));
+                Assert.True(taken.Wait(3000));
+                for (var index = 1; index < staging.Length; index++)
+                {
+                    pieces[0] = new((ulong)index, (nint)(destination + index), 1);
+                    Assert.True(copy.TryStart(pieces, 1, Read));
+                }
+                pieces[0] = default;
+            }
+            finally { release.Set(); }
+            Assert.True(last.Wait(3000));
+            Assert.True(copy.Finish());
+        }
+        Assert.Equal(Enumerable.Range(0, 65).Select(i => (ulong)i), order);
+        Assert.Equal(Enumerable.Range(0, 65).Select(i => (byte)i), staging);
+    }
+
+    [Fact]
+    public void FailedRetryStopsLaterSubmissionsButStillDrainsTheQueue()
+    {
+        var memory = new PatternMemory();
+        byte first = 0, second = 0;
+        using var copy = new ParallelGuestCopy(memory, helperCount: 1);
+        Assert.True(copy.TryStart(Pieces(&first, 1, 1, 1), 1, (_, _) => false, (_, _) => false));
+        Assert.True(copy.TryStart(Pieces(&second, 2, 1, 1), 1, memory.TryRead));
+        Assert.False(copy.Finish());
+        Assert.Equal(ByteAt(2), second);
+        Assert.False(copy.Finish());
+    }
+
+    [Fact]
     public void HelpersCopyPiecesBesideTheCaller()
     {
         var memory = new PatternMemory { DelayMilliseconds = 1 };

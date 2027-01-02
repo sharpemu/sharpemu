@@ -40,6 +40,10 @@ public static class GuestImageFormat
 
     public static bool IsAtomic64Format(uint format) => format is Format32x2Uint or Format32x2Sint or Format32x2Float;
 
+    // 16_16_FLOAT and 16_16_16_16_FLOAT, whose texels are halves. 16_FLOAT is not one of them: its view can be a 16-bit unorm
+    // depth image.
+    public static bool HoldsHalves(uint format) => format is 29 or 71;
+
     // Formats of one 32-bit texel (32, 16_16, 11_11_10 and the other packed four-byte layouts, 8_8_8_8 and its sRGB
     // form, 10_10_10_2 float and 9_9_9_5 float), which an R32 view of the same image can address.
     public static bool Is32BitTexel(uint format) => format is (>= Format32Uint and <= 61) or (>= 130 and <= 132);

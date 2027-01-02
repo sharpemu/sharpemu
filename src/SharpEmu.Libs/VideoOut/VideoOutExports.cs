@@ -1936,6 +1936,7 @@ public static partial class VideoOutExports
             $"presented_fps={presentedCount / elapsedSeconds:F1} " +
             $"draws={draws} draw_ms={drawMs:F0} pipelines={pipelines} spirv={spirvCompiles} " +
             $"pool_leases={poolLeases} pool_cached_mb={poolCachedBytes / 1024.0 / 1024.0:F1} {TakeFrameTimes()}{TakeFlipDelays()}{TakeCompilerWork()}{TakeRelaxedWaits()}");
+        Console.Error.WriteLine(Gpu.Buffers.ParallelGuestCopy.TakeImageReport());
     }
 
     private static readonly List<long> _flipDelays = new();

@@ -56,6 +56,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool _supportsShaderSignedZeroInfNanPreserveFloat32;
         private bool _supportsShaderRoundingModeRteFloat32;
         private bool _supportsDenormPreserveFloat32;
+        private bool _supportsDenormFlushFloat32;
         internal bool _robustBufferAccess2Enabled;
         internal bool _nullDescriptorEnabled;
         private bool _nativeFloat16Conversions;
@@ -160,6 +161,7 @@ internal static unsafe partial class VulkanVideoPresenter
             AttachGuestGpuMemory();
             Console.Error.WriteLine(
                 $"[LOADER][INFO] Vulkan VideoOut ready: {_extent.Width}x{_extent.Height}, format={_swapchainFormat}");
+            StartCompileWorkers(_graphicsPipelineLibraries);
             StartOptimizedPipelines();
             StartShaderPrewarm();
         }
@@ -799,10 +801,13 @@ internal static unsafe partial class VulkanVideoPresenter
             _vk.GetPhysicalDeviceProperties2(_physicalDevice, &properties2);
             _subgroupVotesAsBallots = SubgroupVotesAsBallotsFor(driver.DriverID);
             _keepsFloat16Denormals = KeepsFloat16DenormalsFor(driver.DriverID);
+            _ordersFloat16Zeros = OrdersFloat16ZerosFor(driver.DriverID);
             _supportsShaderSignedZeroInfNanPreserveFloat32 =
                 floatControls.ShaderSignedZeroInfNanPreserveFloat32;
             _supportsShaderRoundingModeRteFloat32 = floatControls.ShaderRoundingModeRtefloat32;
             _supportsDenormPreserveFloat32 = floatControls.ShaderDenormPreserveFloat32 &&
+                floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone;
+            _supportsDenormFlushFloat32 = floatControls.ShaderDenormFlushToZeroFloat32 &&
                 floatControls.DenormBehaviorIndependence != ShaderFloatControlsIndependence.IndependenceNone;
             // The 16-bit float controls of NativeFloat16Conversions, which must not need the same modes for 32 or 64 bits;
             // CreateDevice adds shaderFloat16. SHARPEMU_NATIVE_FLOAT16=0 keeps the integer conversions.
@@ -2251,6 +2256,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 SparseQueue = sparseTable ? _queue : default,
             };
             _deviceInfo.ConfigureResidency(usePriority);
+            _deviceInfo.Residency?.Start();
             if (_readbackQueueFamilyIndex is { } readbackQueueFamily)
             {
                 _vk.GetDeviceQueue(_device, readbackQueueFamily, 0, out _readbackQueue);

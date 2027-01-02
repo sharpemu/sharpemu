@@ -230,6 +230,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
     internal static bool KeepsFloat16DenormalsFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
 
+    // Measured over every pair of halves (NativeFloat16ConversionDeviceTests); other drivers keep the written-out rule.
+    internal static bool OrdersFloat16ZerosFor(DriverId driver) => driver == DriverId.NvidiaProprietary;
+
     // Gradients made from a quad need shaderResourceMinLod where the guest gives a lower level bound.
     internal static bool ComputeSubgroupQuadFor(in PhysicalDeviceSubgroupProperties subgroup, in PhysicalDeviceFeatures features) =>
         features.ShaderResourceMinLod && (subgroup.SupportedOperations & SubgroupFeatureFlags.QuadBit) != 0 &&
@@ -282,6 +285,16 @@ internal static unsafe partial class VulkanVideoPresenter
                 packet.Textures = System.Buffers.ArrayPool<TextureResource>.Shared.Rent(PackedTextures);
             batch.Add(packet);
             return packet;
+        }
+
+        // The GPU needs the movie upload buffers until completion. Stage memos and preparation-local bindings
+        // stay with their recording host, which can already be preparing another draw when this packet retires.
+        public void Retire(TextureResource[] textures)
+        {
+            foreach (var texture in textures)
+            {
+                if (texture.StagingBuffer.Handle != 0) Textures[TextureCount++] = texture;
+            }
         }
 
         public string DebugName = "SharpEmu translated";

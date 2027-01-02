@@ -1,9 +1,11 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GuestMemory;
 using SharpEmu.HLE.Host;
+using SharpEmu.Libs.Gpu.Buffers;
 using Xunit;
 using static SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport;
 using Op = SharpEmu.Libs.Tests.Memory.GuestMemory.FailingHostViews.Op;
@@ -54,6 +56,48 @@ public sealed class SharedBackingViewsTests
         finally
         {
             Assert.True(store.Unmap(baseAddress, Segment, out _));
+            Assert.True(host.JoinHoles(baseAddress, hole));
+            Assert.True(host.FreeHole(baseAddress, hole));
+        }
+    }
+
+    [Theory]
+    [InlineData(0, 4)]
+    [InlineData(12, 4096)]
+    [InlineData(60, 4100)]
+    [InlineData(4, 28672)]
+    public unsafe void AFillWritesItsRangeAndNothingBesideIt(int offset, int size)
+    {
+        if (!Supported) return;
+        var host = HostViewMemory.Create();
+        using var store = new SharedBackingViews(host, BackingSize);
+        var hole = HoleSize(host);
+        var baseAddress = ReserveFreeHole(host, hole);
+        Assert.True(host.SplitHole(baseAddress, 2 * Segment));
+        Assert.True(store.TryMapReservedRange(baseAddress, 2 * Segment, 0, HostPageProtection.ReadWrite, out _));
+        try
+        {
+            var expected = Pattern(size + 256, 0xA5);
+            Assert.True(store.TryWriteBacking(baseAddress, expected));
+            Assert.True(store.TryEnterAliasAccess(out var lease));
+            try
+            {
+                Assert.True(store.TryResolveAlias(baseAddress + (ulong)offset, (ulong)size, out var target));
+                GuestBufferCache.FillBacking((uint*)target, size / sizeof(uint), 0x40302010);
+                Assert.False(store.TryResolveAlias(baseAddress + 2 * Segment - 4, 8, out _));
+            }
+            finally
+            {
+                store.ExitAliasAccess(lease);
+            }
+            MemoryMarshal.Cast<byte, uint>(expected.AsSpan(offset, size)).Fill(0x40302010);
+            var actual = new byte[expected.Length];
+            Assert.True(store.TryReadBacking(baseAddress, actual));
+            Assert.True(actual.AsSpan().SequenceEqual(expected));
+        }
+        finally
+        {
+            Assert.True(store.Unmap(baseAddress, 2 * Segment, out _));
             Assert.True(host.JoinHoles(baseAddress, hole));
             Assert.True(host.FreeHole(baseAddress, hole));
         }

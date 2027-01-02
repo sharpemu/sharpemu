@@ -2880,6 +2880,11 @@ public static partial class Gen5ShaderTranslator
                     Gen5Operand.Source((extra >> 9) & 0x1FF, literal),
                     Gen5Operand.Source((extra >> 18) & 0x1FF, literal),
                 ];
+                if (opcode == "VMovrelsB32")
+                {
+                    sources = [sources[0], Gen5Operand.Scalar(124)];
+                }
+
                 destinations = [Gen5Operand.Vector(word & 0xFF)];
                 if (opcode == "VReadlaneB32")
                 {

@@ -128,7 +128,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // A draw-local copy used when the guest samples a depth aspect while the
         // same image is attached for writes. It retires with the submission.
         public bool IsFeedbackSnapshot;
-        // Taken from the presenter's pool; goes back to it when its submission retires.
+        // Taken from the recording host's pool; goes back to it when its preparation ends.
         public bool Pooled;
         public bool InPool;
         public StagePreparationMemo? Preparation;
@@ -191,7 +191,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
     private sealed partial class RecordingHost
     {
-        private readonly List<ResourceSlotIdentifier> _trackedImageBindings = new();
+        private readonly List<(ResourceSlotIdentifier Identifier, CachedImage Image)> _trackedImageBindings = new();
         internal static int _guestImageDumpSequence;
         private readonly Dictionary<FeedbackSnapshotKey, Stack<CachedImage>> _feedbackSnapshotPool = [];
         private ulong _feedbackSnapshotPoolBytes;
@@ -216,8 +216,6 @@ internal static unsafe partial class VulkanVideoPresenter
             return bindings;
         }
 
-        private void TrackImageBinding(ResourceSlotIdentifier imageIdentifier) => _trackedImageBindings.Add(imageIdentifier);
-
         // Records that a shader reads or writes the image this draw; a mixed use forces the general layout.
         private void BindImage(ResourceSlotIdentifier imageIdentifier, bool storage)
         {
@@ -235,13 +233,14 @@ internal static unsafe partial class VulkanVideoPresenter
 
             binding.IsBound = true;
             binding.ShaderWrite |= storage;
-            TrackImageBinding(imageIdentifier);
+            _trackedImageBindings.Add((imageIdentifier, image));
         }
 
         public void BindRenderTarget(ResourceSlotIdentifier imageIdentifier)
         {
-            BindingOf(Image(imageIdentifier)).IsTarget = true;
-            TrackImageBinding(imageIdentifier);
+            var image = Image(imageIdentifier);
+            BindingOf(image).IsTarget = true;
+            _trackedImageBindings.Add((imageIdentifier, image));
         }
 
         public bool HoldsImage(ResourceSlotIdentifier imageIdentifier) => _imageCache.PeekImage(imageIdentifier) is { } image && !IsStale(image);
@@ -255,12 +254,9 @@ internal static unsafe partial class VulkanVideoPresenter
                 return;
             }
 
-            foreach (var imageIdentifier in _trackedImageBindings)
+            foreach (var (_, image) in _trackedImageBindings)
             {
-                if (_imageCache.TryGetImage(imageIdentifier, out var image))
-                {
-                    image.Binding = default;
-                }
+                image.Binding = default;
             }
 
             _trackedImageBindings.Clear();

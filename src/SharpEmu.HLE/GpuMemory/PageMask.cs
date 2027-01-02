@@ -230,7 +230,7 @@ public struct PageMask
         }
     }
 
-    private static ulong RangeWord(int word, int start, int end)
+    internal static ulong RangeWord(int word, int start, int end)
     {
         if (end > Bits)
         {

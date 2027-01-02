@@ -9,6 +9,7 @@ using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Scheduling;
 using SharpEmu.Libs.Tests.Gpu.Vulkan;
 using Xunit;
+using BufferCopy = Silk.NET.Vulkan.BufferCopy;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.Gpu.Buffers;
@@ -21,11 +22,257 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
 
     public StoreDiffUploadsTests(HeadlessVulkanFixture fixture) => _vulkan = fixture.Vulkan;
 
+    // The same bytes as one piece at a time. A piece with a page that has no shadow stays for the read of the guest.
+    [Fact]
+    public unsafe void SweepStagesThePiecesOfAllShadowsAsOneByOneAndLeavesTheOthers()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        const int pages = 24;
+        var random = new System.Random(903);
+        for (var round = 0; round < 50; round++)
+        {
+            var uploads = new StoreDiffUploads(new FakeCpuMemory(0, pages * page));
+            uploads.Track(0, pages * page);
+            var snapshot = new byte[pages * page];
+            random.NextBytes(snapshot);
+            uploads.NoteDownloaded(0, snapshot);
+            var bare = Enumerable.Range(0, pages).Where(_ => random.Next(6) == 0).ToArray();
+            foreach (var index in bare) uploads.DropShadows((ulong)index * page, page);
+            var expected = new byte[64 * page];
+            var staged = new byte[64 * page];
+            fixed (byte* to = staged)
+            {
+                var pieces = new List<ParallelGuestCopy.Piece>();
+                var left = new List<ParallelGuestCopy.Piece>();
+                for (int count = random.Next(0, 60), offset = 0; count > 0; count--)
+                {
+                    var length = random.Next(1, page);
+                    var address = random.Next(pages * page - length);
+                    var piece = new ParallelGuestCopy.Piece((ulong)address, (nint)(to + offset), length);
+                    pieces.Add(piece);
+                    if (bare.Contains(address / page) || bare.Contains((address + length - 1) / page)) left.Add(piece);
+                    else Assert.True(uploads.StageSweepPiece((ulong)address, expected.AsSpan(offset, length), static (_, _) => false));
+                    offset += length;
+                }
+
+                var all = pieces.ToArray();
+                Assert.Equal(left, all[..uploads.StageShadows(all)]);
+                foreach (var piece in left) new Span<byte>((void*)piece.Destination, piece.Length).Clear();
+            }
+
+            Assert.Equal(expected, staged);
+        }
+    }
+
+    [Fact]
+    public void ReadBackRemovesATrackedPageOnceButKeepsSeparateRunsOnAnUntrackedPage()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 3 * page));
+        uploads.Track(page, page);
+        var set = new ReadBackSet();
+        set.Add(page, page);
+        BufferCopy[] copies = [new(0, 10, 1), new(1, 7, 2), new(3, page - 1, 2), new(5, page + 4, 1), new(6, page + 9, 3)];
+        uploads.AddReadBack(set, page, copies);
+        Assert.False(set.Overlaps(page, page));
+        Assert.True(set.Contains(2 * page, 1));
+        Assert.False(set.Overlaps(2 * page + 1, 3));
+        Assert.True(set.Contains(2 * page + 4, 1));
+        Assert.False(set.Overlaps(2 * page + 5, 4));
+        Assert.True(set.Contains(2 * page + 9, 3));
+    }
+
+    [Fact]
+    public void SweepReadsOnlyTheGapsAroundASnapshotEvenIfGuestBytesChange()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var guest = new FakeCpuMemory(0, 3 * page);
+        var uploads = new StoreDiffUploads(guest);
+        uploads.Track(page, page);
+        var expected = new byte[3 * page];
+        new System.Random(772).NextBytes(expected);
+        Assert.True(guest.TryWrite(0, expected));
+        uploads.NoteDownloaded(page, expected.AsSpan(page, page));
+        Assert.True(guest.TryWrite(page, new byte[page]));
+
+        var reads = new List<(ulong Address, int Size)>();
+        var staged = new byte[page + 24];
+        Assert.True(uploads.StageSweepPiece(page - 8, staged, (address, bytes) =>
+        {
+            reads.Add((address, bytes.Length));
+            return guest.TryRead(address, bytes);
+        }));
+
+        Assert.Equal([((ulong)page - 8, 8), (2UL * page, 16)], reads);
+        Assert.Equal(expected.AsSpan(page - 8, staged.Length).ToArray(), staged);
+        Assert.True(uploads.StageSweepPiece(page + 5, staged.AsSpan(0, 9), static (_, _) => false));
+        Assert.Equal(expected.AsSpan(page + 5, 9).ToArray(), staged[..9]);
+        Assert.False(uploads.StageSweepPiece(page - 8, staged, static (_, _) => false));
+    }
+
+    // Pages prepared by the landing thread give the same shadows as copies made at the publication, also where a readback starts and ends inside a
+    // page, where a page is tracked only afterwards and where one no longer is.
+    [Theory]
+    [InlineData(0, 6)]
+    [InlineData(100, 5)]
+    [InlineData(4096, 3)]
+    public void PreparedPagesMakeTheSameShadows(int from, int pages)
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var size = pages * page - from % page;
+        var bytes = new byte[size];
+        new System.Random(from + pages).NextBytes(bytes);
+        byte[] Staged(bool prepare)
+        {
+            var uploads = new StoreDiffUploads(new FakeCpuMemory(0, 8 * page));
+            uploads.Track(page, 2 * page);
+            uploads.NoteDownloaded(0, new byte[8 * page]);
+            List<(ulong Page, byte[] Bytes)>? prepared = prepare ? [] : null;
+            if (prepare) uploads.PrepareDownloaded((ulong)from, bytes, prepared!);
+            uploads.Track(4 * page, page);
+            uploads.DropShadows(2 * page, page);
+            uploads.NoteDownloaded((ulong)from, bytes, prepared);
+            uploads.ReturnPrepared(prepared);
+            // A page without a shadow comes from the guest.
+            var staged = new byte[8 * page];
+            Assert.True(uploads.StageSweepPiece(0, staged, static (_, destination) =>
+            {
+                destination.Fill(0x5A);
+                return true;
+            }));
+            return staged;
+        }
+
+        Assert.Equal(Staged(false), Staged(true));
+    }
+
+    [Fact]
+    public void SweepRechecksAShadowCreatedDuringTheGuestRead()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        var uploads = new StoreDiffUploads(new FakeCpuMemory(0, page));
+        uploads.Track(0, page);
+        var staged = new byte[page];
+        Assert.True(uploads.StageSweepPiece(0, staged, (_, bytes) =>
+        {
+            uploads.NoteDownloaded(0, new byte[page]);
+            bytes.Fill(0x81);
+            return true;
+        }));
+        Assert.Equal(new byte[page], staged);
+    }
+
+    [Fact]
+    public void ReadBackRangesMatchAddingEachCopyThenRemovingWholeTrackedPages()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        const int space = 32 * page;
+        var random = new System.Random(791);
+        var memory = new FakeCpuMemory(0, space);
+        for (var round = 0; round < 100; round++)
+        {
+            var uploads = new StoreDiffUploads(memory);
+            var tracked = new List<ulong>();
+            for (ulong start = 0; start < space; start += page)
+            {
+                if (random.Next(5) >= round % 5) continue;
+                uploads.Track(start, page);
+                tracked.Add(start);
+            }
+
+            var expected = new SpanSet();
+            var actual = new ReadBackSet();
+            var together = new ReadBackSet();
+            for (var batch = 0; batch < 40; batch++)
+            {
+                // Old coverage can extend outside both ends of a partial upload.
+                var old = (ulong)random.Next(space);
+                var length = (ulong)random.Next(1, space - (int)old + 1);
+                expected.Add(old, length);
+                actual.Add(old, length);
+                together.Add(old, length);
+                var copies = new List<BufferCopy>();
+                var address = 0UL;
+                for (var copy = random.Next(1, 12); copy > 0; copy--)
+                {
+                    // Half of them are short runs, often on the page of the one before.
+                    var isRun = random.Next(2) == 0;
+                    address = isRun && random.Next(4) != 0 ? (address & ~(ulong)(page - 1)) + (ulong)random.Next(page) : (ulong)random.Next(space);
+                    var size = (ulong)random.Next(1, Math.Min(isRun ? 200 : 8 * page, space - (int)address) + 1);
+                    copies.Add(new BufferCopy(0, address, size));
+                    expected.Add(address, size);
+                    foreach (var start in tracked)
+                        if (start < address + size && address < start + page) expected.Remove(start, page);
+                    uploads.AddReadBack(actual, address, size);
+                }
+
+                uploads.AddReadBack(together, 0, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(copies));
+                var snapshot = expected.Snapshot();
+                foreach (var set in new[] { actual, together })
+                {
+                    var cursor = 0UL;
+                    for (var i = 0; i < snapshot.Starts.Length; i++)
+                    {
+                        var start = snapshot.Starts[i];
+                        if (cursor < start) Assert.False(set.Overlaps(cursor, start - cursor));
+                        cursor = snapshot.Ends[i];
+                        Assert.True(set.Contains(start, cursor - start));
+                    }
+
+                    if (cursor < space) Assert.False(set.Overlaps(cursor, space - cursor));
+                }
+            }
+        }
+    }
+
     private static List<(int Offset, int Length)> Runs(byte[] shadow, byte[] current)
     {
         var runs = new List<(int Offset, int Length)>();
         StoreDiffUploads.ComputeRuns(shadow, current, runs);
         return runs;
+    }
+
+    // Over random stores of the guest, of the emulator and of the queue: a shadow holds the guest's bytes of its last upload, and the copies hold every
+    // byte that differs from the upload before and every one the emulator replaced.
+    [Fact]
+    public void AShadowHoldsThePageOfItsLastUpload()
+    {
+        const int page = StoreDiffUploads.PageBytes;
+        const int space = 8 * page;
+        var random = new System.Random(1230);
+        var guest = new FakeCpuMemory(0, space);
+        var uploads = new StoreDiffUploads(guest);
+        uploads.Track(0, space);
+        var held = new byte[space];
+        uploads.NoteDownloaded(0, held);
+        for (var round = 0; round < 400; round++)
+        {
+            var bytes = (byte[])held.Clone();
+            var replaced = new bool[space];
+            for (var store = random.Next(8); store > 0; store--)
+            {
+                var length = random.Next(1, random.Next(3) == 0 ? 3000 : 40);
+                var at = random.Next(space - length);
+                // Often some of the bytes stay as they were.
+                for (var index = at; index < at + length; index++)
+                    if (random.Next(3) != 0) bytes[index] = (byte)random.Next(4);
+                if (random.Next(4) != 0) continue;
+                uploads.NoteReplaced((ulong)at, (ulong)length);
+                Array.Fill(replaced, true, at, length);
+            }
+
+            Assert.True(guest.TryWrite(0, bytes));
+            var copies = new List<BufferCopy> { new(0, 0, space) };
+            ulong total = space;
+            uploads.Apply(0, copies, ref total);
+            var sent = new bool[space];
+            foreach (var copy in copies) Array.Fill(sent, true, (int)copy.DstOffset, (int)copy.Size);
+            for (var index = 0; index < space; index++) Assert.True(sent[index] || (bytes[index] == held[index] && !replaced[index]));
+            var shadows = new byte[space];
+            Assert.True(uploads.StageSweepPiece(0, shadows, static (_, _) => false));
+            Assert.Equal(bytes, shadows);
+            held = bytes;
+        }
     }
 
     [Fact]
@@ -499,12 +746,19 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
     // snapshots it; before the upload stages the page, the guest fills the record (a new allocation) and then writes
     // the same template again. The buffer must end with the template: the second write equals the shadow, so the
     // diff sends nothing for it, and the buffer keeps whatever the first upload staged.
-    [Fact]
-    public void ABufferHoldsTheShadowedBytesWhenGuestMemoryChangesBeforeStaging()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ABufferHoldsTheShadowedBytesWhenGuestMemoryChangesBeforeStaging(bool sweep)
     {
         if (_vulkan is null) return;
         using var harness = new CacheHarness(_vulkan);
         var address = harness.MapBacked(0x10000, ReadWrite);
+        void Upload() => harness.Worker.Run(() =>
+        {
+            if (sweep) harness.Cache.PrepareBda([new GuestSpan(address, 2 * Page)]);
+            else harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false);
+        });
         var record = address + 0x100;
         byte[] previous = [.. Enumerable.Repeat((byte)5, 20)];
         byte[] template = [0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -515,7 +769,10 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
         harness.Write(record, previous);
         harness.Cache.InvalidateMemory(record, 20);
         harness.Worker.Run(() => harness.Cache.NoteDeviceAddressWrites(address, Page));
-        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        // The next page has no shadow and goes in the same copy.
+        harness.Write(address + Page, previous);
+        harness.Cache.InvalidateMemory(address + Page, 20);
+        Upload();
         Assert.Equal(1, harness.Cache.ShadowPages);
 
         // The template is diffed; the fill lands between the diff and the staging.
@@ -526,15 +783,16 @@ public sealed class StoreDiffUploadsTests : IClassFixture<HeadlessVulkanFixture>
             harness.Cache.StoreDiffAppliedForTest = null;
             harness.Write(record, fill);
         };
-        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Upload();
         Assert.Null(harness.Cache.StoreDiffAppliedForTest);
 
         // The fill's write fault, then the template again.
         harness.Cache.InvalidateMemory(record, 20);
         harness.Write(record, template);
-        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, 2 * Page, isWritten: false));
+        Upload();
 
         Assert.Equal(template, harness.ReadBack(buffer, offset + 0x100, 20));
+        Assert.Equal(previous, harness.ReadBack(buffer, offset + Page, 20));
         harness.Shutdown();
     }
 

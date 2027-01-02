@@ -570,14 +570,6 @@ public static partial class AgcExports
 
         internal long? KnownFrontendImageVersion => _pipelines?.KnownFrontendImageVersion;
 
-        // At the stream position of a slice segment: whether a worker-resolved draw or dispatch it recorded still holds.
-        internal bool ValidateDeferred(DeferredWork work) => work switch
-        {
-            DeferredDraw deferred => ValidateDeferredReads(deferred),
-            DeferredDispatch dispatch => dispatch.Cancelled || ValidateDispatchReads(dispatch),
-            _ => true,
-        };
-
         private bool ValidateDeferredReads(DeferredDraw deferred) =>
             deferred.FrontendImageVersion == _pipelines!.FrontendImageVersion && _host.ValidateWorkerReads(deferred.Reads, deferred.Sequence);
 

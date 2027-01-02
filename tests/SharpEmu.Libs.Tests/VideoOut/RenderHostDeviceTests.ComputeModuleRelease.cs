@@ -17,8 +17,51 @@ using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
 
 namespace SharpEmu.Libs.Tests.VideoOut;
 
-public sealed unsafe partial class RenderHostDeviceTests
+public sealed partial class RenderHostDeviceTests
 {
+    [Fact]
+    public async Task PipelineCompilesReuseThreadsAndPropagateFailures()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        var host = (IShaderPipelineHost)presenter.Instance;
+        if (!host.TranslatesComputeOnCompiler) return;
+
+        var slots = VulkanVideoPresenter.ComputeCompileLimits(Environment.ProcessorCount,
+            OperatingSystem.IsWindows() || OperatingSystem.IsLinux()).Total;
+        var threads = new HashSet<int>();
+        var failure = new InvalidOperationException("Compile failed.");
+        for (var i = 0; i <= slots; i++)
+        {
+            var program = new ShaderProgram((ulong)i + 1);
+            var stage = new ShaderProgramInfo
+            {
+                Stage = ShaderStageKind.Compute, Bindings = new(),
+                ComputeModule = new Lazy<ulong>(() =>
+                {
+                    threads.Add(Environment.CurrentManagedThreadId);
+                    Assert.Equal(ThreadPriority.BelowNormal, Thread.CurrentThread.Priority);
+                    if (i == slots) throw failure;
+                    return 0;
+                }),
+            };
+            var description = new ComputePipelineDescription { Program = program, Stage = stage, Input = new() };
+            Assert.False(host.TryCreateComputePipeline(description, out _));
+            var completion = host.GetComputePipelineCompletion(program)!;
+            if (i == slots)
+            {
+                Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => completion));
+            }
+            else
+            {
+                await completion;
+                Assert.False(host.TryCreateComputePipeline(description, out _));
+            }
+        }
+
+        Assert.InRange(threads.Count, 1, slots);
+    }
+
     [Fact]
     public void ThePipelineBlockingTheStreamGetsTheNextCompiler()
     {

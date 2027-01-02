@@ -106,6 +106,34 @@ public sealed class StagePreparationRetirementTests
         Assert.False((bool)Call(worker, "IsFreshStagePreparation", memo)!);
     }
 
+    // The end of a preparation returns the bindings it rented, once each, and leaves a memo's own binding and the empty
+    // slots of a preparation that failed halfway alone.
+    [Fact]
+    public void TheEndOfAPreparationReturnsItsPooledBindings()
+    {
+        var hostType = PresenterUnderTest.RecordingHostType;
+        var host = RuntimeHelpers.GetUninitializedObject(hostType);
+        var spareStages = hostType.GetField("_spareStages", Members)!;
+        spareStages.SetValue(host, Activator.CreateInstance(spareStages.FieldType));
+        var rented = Call(host, "RentTextureResource")!;
+        Set(rented, "Address", 0x1000UL);
+        var memoized = Activator.CreateInstance(rented.GetType())!;
+        Set(memoized, "Address", 0x2000UL);
+        var stage = Activator.CreateInstance(hostType.GetNestedType("PreparedStageBindings", BindingFlags.NonPublic)!)!;
+        var textures = Array.CreateInstance(rented.GetType(), 4);
+        textures.SetValue(rented, 0);
+        textures.SetValue(memoized, 1);
+        textures.SetValue(rented, 2);
+        Set(stage.GetType().GetProperty("Descriptors", Members)!.GetValue(stage)!, "Images", textures);
+
+        Call(host, "ReturnStageScratch", stage);
+
+        Assert.Equal(0UL, Get(rented, "Address"));
+        Assert.Equal(0x2000UL, Get(memoized, "Address"));
+        Assert.Same(rented, Call(host, "RentTextureResource"));
+        Assert.NotSame(rented, Call(host, "RentTextureResource"));
+    }
+
     private sealed class ImageLookupComparer : IEqualityComparer<ImageKey>
     {
         public Action? OnLookup;

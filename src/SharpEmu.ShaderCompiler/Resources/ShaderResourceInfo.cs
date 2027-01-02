@@ -60,6 +60,10 @@ public sealed class BufferResource
     // The shader data dword with the V#'s word 3, or with bits 2 to 33 of its base when the module reports its pages.
     public int FormatSlot { get; set; } = -1;
     public bool ReportsPages => Written && !Formatted && FormatSlot >= 0;
+
+    // Whether a module that can report the pages of this range does: the stores to a small one are taken to reach all of it.
+    // The module sees it by the dword in its FormatSlot, which is zero for a range without a report.
+    public static bool ReportsRange(ulong address, ulong size) => (address & 3) == 0 && (uint)(address >> 2) != 0 && size >= 1 << 20;
     public uint FormatLoadComponents { get; set; }
     public bool Scalar { get; set; }
 
@@ -93,6 +97,9 @@ public sealed class ImageResource
     // A PCK load reads the image: its descriptor's 9-bit format (RawFormat) is part of the specialization, so the
     // emitter can turn the converted texel back into the raw component bits.
     public bool RawLoad { get; set; }
+    // A V_CVT_PKRTZ_F16_F32 converts a texel as an unfiltered load gave it: RawFormat then names a 16-bit float format, whose
+    // texels are halves already, and is 0 for any other.
+    public bool NarrowedLoad { get; set; }
     public uint RawFormat { get; set; }
     // Guest compare function (0..7) evaluated in the shader for a depth-compare
     // image whose format has no Vulkan depth equivalent; -1 when not emulated.

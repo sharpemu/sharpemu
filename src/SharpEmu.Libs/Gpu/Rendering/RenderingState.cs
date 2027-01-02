@@ -32,7 +32,9 @@ public readonly record struct RenderingAttachment(
 
     // Compared by handle value: the generated comparison goes through the object comparer of ImageView
     // and boxes both views, which a draw pays for every attachment it re-checks.
-    public bool Equals(RenderingAttachment other) =>
+    public bool Equals(RenderingAttachment other) => Matches(in other);
+
+    internal bool Matches(in RenderingAttachment other) =>
         View.Handle == other.View.Handle && ReferenceEquals(Packed, other.Packed) &&
         Format == other.Format && Substituted == other.Substituted &&
         ClearWord0 == other.ClearWord0 &&
@@ -78,18 +80,21 @@ public struct RenderingState : IEquatable<RenderingState>
 
     public readonly Format StencilFormat => DepthStencilAttachment.HasStencil ? DepthStencilAttachment.Format : Format.Undefined;
 
-    public readonly bool Equals(RenderingState other)
+    public readonly bool Equals(RenderingState other) => Matches(in other);
+
+    // By reference: the state is over 600 bytes and a draw compares it more than once.
+    internal readonly bool Matches(in RenderingState other)
     {
         if (Width != other.Width || Height != other.Height || Layers != other.Layers ||
             ColorAttachmentCount != other.ColorAttachmentCount || Samples != other.Samples || ColorSamples != other.ColorSamples || SubstitutedColorSamples != other.SubstitutedColorSamples ||
-            !DepthStencilAttachment.Equals(other.DepthStencilAttachment))
+            !DepthStencilAttachment.Matches(in other.DepthStencilAttachment))
         {
             return false;
         }
 
         for (var i = 0; i < ColorAttachmentCount; i++)
         {
-            if (!ColorAttachments[i].Equals(other.ColorAttachments[i]))
+            if (!ColorAttachments[i].Matches(in other.ColorAttachments[i]))
             {
                 return false;
             }

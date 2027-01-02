@@ -107,6 +107,91 @@ public sealed partial class ShortSliceTests
         presenter.Harness.Shutdown();
     }
 
+    // A worker records what reads a range by address while a write from in front of it still has to land there. One from inside its part of the slice has its
+    // place between two items, so the reader begins the next part.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AWorkerReadsByAddressBehindAHeldWrite(bool within)
+    {
+        if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true)) return;
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(fixture.Vulkan!);
+        presenter.LoadRenderingCommands();
+        presenter.SetField("_minStorageBufferOffsetAlignment", 256UL);
+        var harness = presenter.Harness;
+        var output = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var range = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var label = harness.MapBacked(0x10000, GuestPageProtection.Read | GuestPageProtection.Write);
+        var host = (ICommandStreamHost)presenter.Instance;
+        var translation = AgcExports.CreateCommandStreamTranslation(host.Memory, host);
+        presenter.SetField("_translation", translation);
+        var previous = SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current;
+        SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var buffer = presenter.Run(() =>
+            {
+                var stage = MakeAtomicAddStage(presenter, output, out var program);
+                typeof(ResourceSnapshot).GetProperty(nameof(ResourceSnapshot.DeviceAddressRanges))!
+                    .SetValue(stage.Resources, new[] { new DeviceAddressRange(0, range, 0x1000, true, false) });
+                var input = new ComputeInputInfo { Stage = stage, ThreadsX = 1, ThreadsY = 1, ThreadsZ = 1 };
+                var pipelines = (IShaderPipelineProvider)typeof(AgcExports.CommandStreamTranslation)
+                    .GetField("_pipelines", PresenterUnderTest.InstanceMembers)!.GetValue(translation)!;
+                Assert.True(SpinWait.SpinUntil(() => pipelines.TryCreateComputePipeline(input, program, out _), TimeSpan.FromSeconds(10)));
+                _ = harness.Cache.FindBuffer(output, 4);
+                var found = harness.Cache.GetBuffer(harness.Cache.FindBuffer(range, 0x1000));
+                var inline = 0;
+                using var cutter = new Cutter(presenter, record: work =>
+                {
+                    if (work is AgcExports.GlobalBarrierWork) host.EmitGlobalBarrier();
+                    else
+                    {
+                        inline++;
+                        translation.RunDeferred(work);
+                    }
+                });
+                cutter.BindToPresenter();
+                void Publish(bool on) => typeof(SubmissionScheduler).GetField("_publishingMemory", PresenterUnderTest.InstanceMembers)!.SetValue(harness.Scheduler, !on);
+                void Hold() => cutter.AsProducer(() => Assert.True(host.TryDeferOrderedWrite(0, range + 0x40, [9, 0, 0, 0])));
+                try
+                {
+                    Publish(false);
+                    cutter.AsProducer(() =>
+                    {
+                        Assert.True(host.TryDeferEndOfPipe(33, new(EndOfPipeWriteKind.Write32, 1, label, 7, WaitForGpu: true)));
+                        Assert.True(host.TryReadDeferredLabel(0, label, 4, out _, out _));
+                    });
+                    if (!within) Hold();
+                    cutter.Run();
+                    for (var i = 0; i < 4; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    if (within) Hold();
+                    cutter.Add((AgcExports.DeferredWork)Activator.CreateInstance(typeof(AgcExports.CommandStreamTranslation).GetNestedType("ResolvedDispatchWork", BindingFlags.NonPublic)!,
+                        new ResolvedDispatch { Sequence = 1, GroupsX = 1, GroupsY = 1, GroupsZ = 1, HasStorageWrites = true, Program = new ComputeProgram { Program = program, Input = input } })!);
+                    for (var i = 0; i < 4; i++) cutter.Add(AgcExports.GlobalBarrierWork.Instance);
+                    cutter.Call(() => { });
+                    var slices = cutter.Cut();
+                    var workers = presenter.GetField<object?>("_workers") is not null;
+                    if (workers) Assert.True(Assert.Single(slices).Done.Wait(TimeSpan.FromSeconds(10)));
+                    cutter.Run();
+                    Assert.Equal(workers ? 0 : 1, inline);
+                    Assert.Equal(0, harness.ReadBacking(range + 0x40, 1)[0]);
+                }
+                finally
+                {
+                    Publish(true);
+                    presenter.SetField("_commandThread", null!);
+                    harness.Scheduler.Finish();
+                }
+
+                return found;
+            });
+            Assert.Equal(9, harness.ReadBack(buffer, buffer.Offset(range + 0x40), 1)[0]);
+        }
+        finally { SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Attach(previous); }
+        harness.Shutdown();
+    }
+
     [Fact]
     public void AStoreBesideAnImageOnItsPageIsPostedAndOneInsideItIsNot()
     {

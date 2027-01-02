@@ -213,7 +213,9 @@ internal static unsafe partial class VulkanVideoPresenter
         bool IShaderPipelineHost.RobustBufferAccess2Enabled => _robustBufferAccess2Enabled;
         bool IShaderPipelineHost.NativeFloat16Conversions => _nativeFloat16Conversions;
         bool IShaderPipelineHost.KeepsFloat16Denormals => _keepsFloat16Denormals;
+        bool IShaderPipelineHost.OrdersFloat16Zeros => _ordersFloat16Zeros;
         bool IShaderPipelineHost.ShaderDenormPreserveFloat32Supported => _supportsDenormPreserveFloat32;
+        bool IShaderPipelineHost.ShaderDenormFlushFloat32Supported => _supportsDenormFlushFloat32;
         bool IShaderPipelineHost.SupportsFmaFloat16 => _supportsFmaFloat16;
         bool IShaderPipelineHost.ComputeSubgroupQuad => _computeSubgroupQuad;
         bool IShaderPipelineHost.MaximalReconvergence => _maximalReconvergence;
@@ -221,6 +223,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private bool _subgroupVotesAsBallots;
         private bool _keepsFloat16Denormals;
+        private bool _ordersFloat16Zeros;
 
         // NVIDIA's compiler rejects the elided-EXEC wave64 compute module with NVVM error 3.
         bool IShaderPipelineHost.ExecGuardElisionEnabled => _physicalDeviceVendorId != NvidiaVendorId;
@@ -1407,11 +1410,17 @@ internal static unsafe partial class VulkanVideoPresenter
         private bool FitsPushDescriptors(List<DescriptorSetLayoutBinding> bindings) =>
             bindings.Sum(static binding => (long)binding.DescriptorCount) <= _maxPushDescriptors;
 
+        // Guest pipelines, library parts and prewarm borrow these layouts until device teardown.
+        // SetSignature covers every field CollectLayoutBindings sets, including the push descriptor flag.
+        private readonly Dictionary<string, DescriptorSetLayout> _descriptorSetLayouts = new(StringComparer.Ordinal);
+        private readonly Dictionary<(uint SetCount, ulong Set0, ulong Heap, ulong Set2, PipelineLayoutCreateFlags Flags,
+            ShaderStageFlags Stages, bool TaskRange), PipelineLayout> _pipelineLayouts = new();
+
         private DescriptorSetLayout CreateDescriptorSetLayout(List<DescriptorSetLayoutBinding> bindings, out bool usesPushDescriptors, out DescriptorSetDemand demand) =>
-            CreateDescriptorSetLayout(bindings, allowPush: true, out usesPushDescriptors, out demand);
+            CreateDescriptorSetLayout(bindings, allowPush: true, out usesPushDescriptors, out demand, out _);
 
         private DescriptorSetLayout CreateDescriptorSetLayout(List<DescriptorSetLayoutBinding> bindings, bool allowPush, out bool usesPushDescriptors,
-            out DescriptorSetDemand demand)
+            out DescriptorSetDemand demand, out string signature)
         {
             ShaderDescriptorLimits.Validate(bindings, _shaderDescriptorLimits);
             demand = default;
@@ -1421,18 +1430,25 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             usesPushDescriptors = allowPush && FitsPushDescriptors(bindings);
-            var bindingArray = bindings.ToArray();
-            fixed (DescriptorSetLayoutBinding* bindingPointer = bindingArray)
+            signature = SetSignature(bindings, usesPushDescriptors);
+            lock (_descriptorSetLayouts)
             {
-                var create = new DescriptorSetLayoutCreateInfo
+                if (_descriptorSetLayouts.TryGetValue(signature, out var layout)) return layout;
+
+                var bindingArray = bindings.ToArray();
+                fixed (DescriptorSetLayoutBinding* bindingPointer = bindingArray)
                 {
-                    SType = StructureType.DescriptorSetLayoutCreateInfo,
-                    Flags = usesPushDescriptors ? DescriptorSetLayoutCreateFlags.PushDescriptorBitKhr : 0,
-                    BindingCount = (uint)bindingArray.Length,
-                    PBindings = bindingArray.Length == 0 ? null : bindingPointer,
-                };
-                Check(_vk.CreateDescriptorSetLayout(_device, &create, null, out var layout), "vkCreateDescriptorSetLayout");
-                return layout;
+                    var create = new DescriptorSetLayoutCreateInfo
+                    {
+                        SType = StructureType.DescriptorSetLayoutCreateInfo,
+                        Flags = usesPushDescriptors ? DescriptorSetLayoutCreateFlags.PushDescriptorBitKhr : 0,
+                        BindingCount = (uint)bindingArray.Length,
+                        PBindings = bindingArray.Length == 0 ? null : bindingPointer,
+                    };
+                    Check(_vk.CreateDescriptorSetLayout(_device, &create, null, out layout), "vkCreateDescriptorSetLayout");
+                    _descriptorSetLayouts.Add(signature, layout);
+                    return layout;
+                }
             }
         }
 
@@ -1466,8 +1482,23 @@ internal static unsafe partial class VulkanVideoPresenter
                 PushConstantRangeCount = pushRangeCount,
                 PPushConstantRanges = pushRanges,
             };
-            Check(_vk.CreatePipelineLayout(_device, &create, null, out var layout), "vkCreatePipelineLayout");
-            return layout;
+            return GetPipelineLayout(&create);
+        }
+
+        private PipelineLayout GetPipelineLayout(PipelineLayoutCreateInfo* create)
+        {
+            // The first range always covers PushConstantBytes at zero. The only optional range is TaskPushRange.
+            var sets = create->PSetLayouts;
+            var key = (create->SetLayoutCount, sets[0].Handle, sets[1].Handle, create->SetLayoutCount == 3 ? sets[2].Handle : 0,
+                create->Flags, create->PPushConstantRanges[0].StageFlags, create->PushConstantRangeCount == 2);
+            lock (_pipelineLayouts)
+            {
+                if (_pipelineLayouts.TryGetValue(key, out var layout)) return layout;
+
+                Check(_vk.CreatePipelineLayout(_device, create, null, out layout), "vkCreatePipelineLayout");
+                _pipelineLayouts.Add(key, layout);
+                return layout;
+            }
         }
 
         private PipelineHandle RegisterPipeline(RenderPipelineEntry entry, Action? transferOwnership = null)
@@ -1693,8 +1724,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     }
                 },
                 CancellationToken.None,
-                TaskContinuationOptions.LongRunning,
-                TaskScheduler.Default);
+                TaskContinuationOptions.HideScheduler | TaskContinuationOptions.RunContinuationsAsynchronously,
+                _compileWorkers!);
             _pendingGraphicsPipelines.Add(description, started);
             return TryTakeGraphicsPipeline(description, started, out handle);
         }
@@ -2319,7 +2350,7 @@ internal static unsafe partial class VulkanVideoPresenter
             return RegisterPipeline(entry);
         }
 
-        // The pending entry owns the layouts. A worker can replace them with the prewarm's layouts before it completes.
+        // The pending entry borrows the layouts from the presenter.
         private sealed class PendingComputePipeline : PendingPipeline
         {
             public required DescriptorSetLayout SetLayout;
@@ -2387,7 +2418,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 }
 
                 _waitingCompiles.Add(pending);
-                pending.Slot = new();
+                pending.Slot = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 return pending.Slot.Task;
             }
         }
@@ -2425,63 +2456,6 @@ internal static unsafe partial class VulkanVideoPresenter
         private static readonly LinkedCompileAdmission _linkedCompileAdmission =
             new(HostSystemInfo.GetMemoryAvailability);
         private volatile bool _linkedAdmissionClosed;
-
-        // Boot prewarm asks once. Demand and background work retry until admitted or shutdown closes admission.
-        private bool WaitForLinkedAdmission(ulong hash, long spirvBytes, LinkedCompileAdmission.Source source = LinkedCompileAdmission.Source.Demand,
-            TaskCompletionSource? heldBack = null)
-        {
-            var reported = false;
-            var reportedRam = false;
-            while (!_linkedAdmissionClosed)
-            {
-                var result = _linkedCompileAdmission.Admit(spirvBytes, out var memory, out var reserved, source);
-                var available = memory.AvailableCommitBytes;
-                if (result == LinkedCompileAdmission.Result.Admitted)
-                {
-                    if (reported)
-                    {
-                        try
-                        {
-                            Console.Error.WriteLine($"[GPU][LINKED_ADMISSION] admitted hash=0x{hash:X16} available_gb={available / (double)(1L << 30):F1} " +
-                                $"reserved_gb={reserved / (double)(1L << 30):F1}");
-                        }
-                        catch
-                        {
-                            ReleaseLinkedAdmission(spirvBytes);
-                            throw;
-                        }
-                    }
-
-                    return true;
-                }
-
-                if (source == LinkedCompileAdmission.Source.BootPrewarm)
-                {
-                    return false;
-                }
-
-                heldBack?.TrySetResult();
-
-                if (result == LinkedCompileAdmission.Result.WaitForRam && !reportedRam)
-                {
-                    reportedRam = true;
-                    Console.Error.WriteLine($"[GPU][LINKED_ADMISSION] background waiting hash=0x{hash:X16} reason=low_ram " +
-                        $"available_ram_mib={memory.AvailablePhysicalBytes >> 20} reserved_mib={reserved >> 20}");
-                }
-                else if (!reported)
-                {
-                    var needed = LinkedCompileAdmission.Estimate(spirvBytes) + LinkedCompileAdmission.MarginBytes;
-                    Console.Error.WriteLine($"[GPU][LINKED_ADMISSION] waiting hash=0x{hash:X16} spirv_mb={spirvBytes / 1048576.0:F1} " +
-                        $"needed_gb={needed / (double)(1L << 30):F1} available_gb={available / (double)(1L << 30):F1} " +
-                        $"reserved_gb={reserved / (double)(1L << 30):F1}");
-                }
-
-                reported = true;
-                Thread.Sleep(500);
-            }
-
-            return false;
-        }
 
         private static void ReleaseLinkedAdmission(long spirvBytes) => _linkedCompileAdmission.Release(spirvBytes);
 
@@ -2529,8 +2503,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (description.Stage.TranslationRejected)
                 {
                     _pendingComputePipelines.Remove(key);
-                    _vk.DestroyPipelineLayout(_device, pending.Layout, null);
-                    _vk.DestroyDescriptorSetLayout(_device, pending.SetLayout, null);
                     return false;
                 }
                 ComputeCompileProfile.Record(ComputeCompileProfile.Part.ConsumeDelay, pending.CompletedTimestamp);
@@ -2573,7 +2545,7 @@ internal static unsafe partial class VulkanVideoPresenter
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.PipelineSetup);
             var bindings = new List<DescriptorSetLayoutBinding>();
             CollectLayoutBindings(bindings, description.Stage, ShaderStage.Compute);
-            var setLayout = CreateDescriptorSetLayout(bindings, out var usesPushDescriptors, out var demand);
+            var setLayout = CreateDescriptorSetLayout(bindings, allowPush: true, out var usesPushDescriptors, out var demand, out var signature);
             var bindlessHeap = UsesBindlessHeap(description.Stage);
             var layout = CreatePipelineLayout(setLayout, ShaderStageFlags.ComputeBit, bindlessHeap);
             var computeModule = new ShaderModule(description.Program.Module);
@@ -2602,7 +2574,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 Linked = linked,
             };
             // A ready prewarm pipeline can be registered through the completed-compile path without a worker.
-            if (!linked && TakePrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors, bindlessHeap,
+            if (!linked && TakePrewarmedComputePipeline(computeModule.Handle, signature, bindlessHeap,
                     requiredSubgroupSize, out var prewarmed))
             {
                 try
@@ -2622,74 +2594,53 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var cacheSource = linkedCache?.Cache ?? GetGuestPipelineCacheSource(ComputeCacheKey(description.Stage.Hash, computeModule.Handle));
-            // Ordinary compiles queue before starting a thread. Linked ones first need their narrower admission.
-            var ready = linked ? Task.CompletedTask : TakeCompiler(started);
-            started.Compile = ready.ContinueWith(
-                _ =>
+            Pipeline Compile()
+            {
+                var compileStart = Stopwatch.GetTimestamp();
+                try
                 {
                     Thread.CurrentThread.Priority = ThreadPriority.BelowNormal;
                     ComputeCompileProfile.Record(ComputeCompileProfile.Part.StartDelay,
                         started.GrantedTimestamp != 0 ? started.GrantedTimestamp : started.StartTimestamp);
-                    // A linked compile first waits for its admission (LinkedCompileAdmission).
-                    var linkedAdmitted = started.Linked && WaitForLinkedAdmission(started.Hash, started.SpirvBytes, heldBack: started.HeldBack);
-                    if (started.Linked && !linkedAdmitted)
+                    if (description.Stage.ComputeModule is { } translation)
                     {
-                        return default;
+                        computeModule = new ShaderModule(translation.Value);
+                        if (computeModule.Handle == 0) return default;
+                        started.SpirvBytes = SpirvBytesOf(computeModule.Handle);
                     }
 
-                    SemaphoreSlim? linkedSlot = null;
-                    try
+                    if (!started.Linked && JoinPrewarmedComputePipeline(computeModule.Handle, signature,
+                            bindlessHeap, requiredSubgroupSize) is { } joined)
                     {
-                        if (linkedAdmitted)
-                        {
-                            var slotStart = ComputeCompileProfile.Start();
-                            _linkedCompileSlots?.Wait();
-                            linkedSlot = _linkedCompileSlots;
-                            TakeCompiler(started).GetAwaiter().GetResult();
-                            ComputeCompileProfile.Record(ComputeCompileProfile.Part.SlotWait, slotStart);
-                        }
-                        var compileStart = Stopwatch.GetTimestamp();
-                        try
-                        {
-                            if (description.Stage.ComputeModule is { } translation)
-                            {
-                                computeModule = new ShaderModule(translation.Value);
-                                if (computeModule.Handle == 0) return default;
-                                started.SpirvBytes = SpirvBytesOf(computeModule.Handle);
-                            }
-
-                            if (!started.Linked && JoinPrewarmedComputePipeline(computeModule.Handle, bindings, usesPushDescriptors,
-                                    bindlessHeap, requiredSubgroupSize) is { } joined)
-                            {
-                                AdoptPrewarmedComputeLayouts(started, joined);
-                                return joined.Pipeline;
-                            }
-
-                            // Importing a MoltenVK cache compiles its MSL libraries.
-                            // Keep that work inside the same bounded compiler slot.
-                            PipelineCache cache;
-                            var cacheStart = ComputeCompileProfile.Start();
-                            try { cache = ResolveGuestPipelineCache(cacheSource); }
-                            finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.CacheLoad, cacheStart); }
-                            var driverStart = ComputeCompileProfile.Start();
-                            try { return CompileComputePipeline(vk, device, cache, computeModule, layout, description.Stage.Bindings, requiredSubgroupSize); }
-                            finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.DriverCompile, driverStart); }
-                        }
-                        finally
-                        {
-                            Interlocked.Exchange(
-                                ref started.CompileMilliseconds,
-                                (long)Stopwatch.GetElapsedTime(compileStart).TotalMilliseconds);
-                            ReleaseCompiler();
-                            started.CompletedTimestamp = ComputeCompileProfile.Start();
-                        }
+                        AdoptPrewarmedComputeLayouts(started, joined);
+                        return joined.Pipeline;
                     }
-                    finally
-                    {
-                        linkedSlot?.Release();
-                        if (linkedAdmitted) ReleaseLinkedAdmission(started.SpirvBytes);
-                    }
-                }, CancellationToken.None, TaskContinuationOptions.LongRunning, TaskScheduler.Default);
+
+                    // Importing a MoltenVK cache compiles its MSL libraries.
+                    // Keep that work inside the same bounded compiler slot.
+                    PipelineCache cache;
+                    var cacheStart = ComputeCompileProfile.Start();
+                    try { cache = ResolveGuestPipelineCache(cacheSource); }
+                    finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.CacheLoad, cacheStart); }
+                    var driverStart = ComputeCompileProfile.Start();
+                    try { return CompileComputePipeline(vk, device, cache, computeModule, layout, description.Stage.Bindings, requiredSubgroupSize); }
+                    finally { ComputeCompileProfile.Record(ComputeCompileProfile.Part.DriverCompile, driverStart); }
+                }
+                finally
+                {
+                    Interlocked.Exchange(
+                        ref started.CompileMilliseconds,
+                        (long)Stopwatch.GetElapsedTime(compileStart).TotalMilliseconds);
+                    try { Thread.CurrentThread.Priority = ThreadPriority.Normal; }
+                    finally { ReleaseCompiler(); }
+                    started.CompletedTimestamp = ComputeCompileProfile.Start();
+                }
+            }
+
+            started.Compile = linked
+                ? CompileLinkedPipeline(started, Compile)
+                : TakeCompiler(started).ContinueWith(_ => Compile(), CancellationToken.None,
+                    TaskContinuationOptions.HideScheduler | TaskContinuationOptions.RunContinuationsAsynchronously, _compileWorkers!);
             _pendingComputePipelines.Add(key, started);
             if (linked)
             {
@@ -2699,11 +2650,8 @@ internal static unsafe partial class VulkanVideoPresenter
             return false;
         }
 
-        private void AdoptPrewarmedComputeLayouts(PendingComputePipeline pending, PrewarmedComputePipeline prewarmed)
+        private static void AdoptPrewarmedComputeLayouts(PendingComputePipeline pending, PrewarmedComputePipeline prewarmed)
         {
-            // Keep the layouts used to create the pipeline alive until the pipeline is destroyed.
-            _vk.DestroyPipelineLayout(_device, pending.Layout, null);
-            _vk.DestroyDescriptorSetLayout(_device, pending.SetLayout, null);
             pending.Layout = prewarmed.Layout;
             pending.SetLayout = prewarmed.SetLayout;
         }
@@ -2808,8 +2756,6 @@ internal static unsafe partial class VulkanVideoPresenter
                     Console.Error.WriteLine($"[LOADER][WARN] Pending compute pipeline failed during shutdown: {exception.Message}");
                 }
                 ReleaseLinkedPipelineCache(pending.LinkedCache, pending.Hash, save: false);
-                _vk.DestroyPipelineLayout(_device, pending.Layout, null);
-                _vk.DestroyDescriptorSetLayout(_device, pending.SetLayout, null);
             }
             _pendingComputePipelines.Clear();
             _linkedComputeCompiles.Clear();
@@ -2828,9 +2774,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 {
                     Console.Error.WriteLine($"[LOADER][WARN] Pending graphics pipeline failed during shutdown: {exception.Message}");
                 }
-                _vk.DestroyPipelineLayout(_device, pending.Entry.Layout, null);
-                _vk.DestroyDescriptorSetLayout(_device, pending.Entry.SetLayout, null);
-                _vk.DestroyDescriptorSetLayout(_device, pending.Entry.PixelSetLayout, null);
             }
             _pendingGraphicsPipelines.Clear();
         }
@@ -2852,14 +2795,22 @@ internal static unsafe partial class VulkanVideoPresenter
                         _vk.DestroyPipeline(_device, pipeline, null);
                     }
                 }
-
-                _vk.DestroyPipelineLayout(_device, entry.Layout, null);
-                _vk.DestroyDescriptorSetLayout(_device, entry.SetLayout, null);
-                _vk.DestroyDescriptorSetLayout(_device, entry.PixelSetLayout, null);
             }
 
             _pipelineEntries.Clear();
             DestroyGraphicsLibraries();
+            _compileWorkers?.Dispose();
+            _libraryWorkers?.Dispose();
+            foreach (var layout in _pipelineLayouts.Values)
+            {
+                _vk.DestroyPipelineLayout(_device, layout, null);
+            }
+            _pipelineLayouts.Clear();
+            foreach (var set in _descriptorSetLayouts.Values)
+            {
+                _vk.DestroyDescriptorSetLayout(_device, set, null);
+            }
+            _descriptorSetLayouts.Clear();
             foreach (var module in _shaderModules.Values)
             {
                 _vk.DestroyShaderModule(_device, module, null);

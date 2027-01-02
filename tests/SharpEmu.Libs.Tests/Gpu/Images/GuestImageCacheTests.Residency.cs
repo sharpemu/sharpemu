@@ -73,6 +73,47 @@ public sealed partial class GuestImageCacheTests
     }
 
     [Fact]
+    public void AStartedResidencyKeepsNobodyWaitingForTheDriver()
+    {
+        var calls = new List<(ulong Memory, float Value)>();
+        using var called = new SemaphoreSlim(0);
+        using var driver = new SemaphoreSlim(0);
+        using var residency = new GpuResidency((memory, value) =>
+        {
+            lock (calls) calls.Add((memory.Handle, value));
+            called.Release();
+            Assert.True(driver.Wait(TimeSpan.FromSeconds(10)));
+        });
+        residency.Start();
+        var first = residency.Add(new DeviceMemory(1), Role.Texture, Band.Default);
+        var second = residency.Add(new DeviceMemory(2), Role.Texture, Band.Default);
+        first.Use(Role.Color);
+        Assert.True(called.Wait(TimeSpan.FromSeconds(10)));
+
+        // The driver is still at the first change. These wait in line, and one that is taken back is none.
+        second.Use(Role.Color);
+        second.Use(Role.IdleImage);
+        first.Use(Role.IdleImage);
+        first.Use(Role.Color);
+        Assert.Equal(Band.High, first.Applied);
+        Assert.Equal(Band.Low, second.Applied);
+
+        // A memory goes only behind the call for it, and no call comes for it afterwards.
+        var third = residency.Add(new DeviceMemory(3), Role.Color, Band.Default);
+        residency.Remove(third.Memory);
+        var freed = new Thread(() => residency.Remove(first.Memory));
+        freed.Start();
+        Assert.False(freed.Join(TimeSpan.FromMilliseconds(50)));
+        driver.Release();
+        Assert.True(freed.Join(TimeSpan.FromSeconds(10)));
+        driver.Release(8);
+        residency.Dispose();
+        Assert.Equal([(1UL, 1f), (2UL, 0f)], calls);
+        second.Use(Role.Color);
+        Assert.Equal((2UL, 1f), calls[^1]);
+    }
+
+    [Fact]
     public void ResidencyUsesTheTighterCompleteBudgetSample()
     {
         (ulong, ulong) vk = (19400UL << 20, 8000UL << 20);

@@ -203,6 +203,12 @@ public static partial class Gen5SpirvTranslator
 
         private bool TryEmitPairedLaneInstruction(Gen5ShaderInstruction instruction, out string error)
         {
+            if (TryEmitSharedGlobalLoad(instruction))
+            {
+                error = string.Empty;
+                return true;
+            }
+
             _scalarSnapshot = SnapshotScalarSources(instruction);
             _inLanePass = true;
             try
@@ -255,11 +261,18 @@ public static partial class Gen5SpirvTranslator
             return snapshot;
         }
 
+        // The condition a lane pass just balloted into a mask word: the lane's own bit of that word.
+        private uint _pairedMaskCondition;
+
+        // The lane's bit in the 32-bit word of a wave mask that covers its half.
+        private uint IsPairedLaneSet(uint word) =>
+            IsNotZero(BitwiseAnd(word, ShiftLeftLogical(UInt(1), PairedSubgroupLane())));
+
         private void UpdateLaneMaskFlag(uint lowRegister)
         {
             if (!_pairedLanes || _inLanePass)
             {
-                Store(lowRegister == 106 ? _vcc : _exec, IsLaneSetInMaskRegisters(lowRegister));
+                Store(lowRegister == 106 ? _vcc : _exec, _pairedMaskCondition != 0 ? _pairedMaskCondition : IsLaneSetInMaskRegisters(lowRegister));
                 return;
             }
 
@@ -557,7 +570,9 @@ public static partial class Gen5SpirvTranslator
             public void StoreWaveMask(uint register, uint condition)
             {
                 var context = RequireLanePass(nameof(StoreWaveMask));
+                context._pairedMaskCondition = context._executingWave == 0 ? condition : 0;
                 context.StoreS(register + (uint)context._laneHalf, context.HalfBallot(condition));
+                context._pairedMaskCondition = 0;
             }
 
             private CompilationContext RequireLanePass(string operation)

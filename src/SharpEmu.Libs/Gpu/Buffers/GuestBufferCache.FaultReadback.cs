@@ -13,10 +13,7 @@ public sealed partial class GuestBufferCache
 
     private readonly List<PendingDownload> _faultReadbacks = [];
     private long _lastFaultWriterProbe, _lastFaultReadbackPoll;
-
-    // Non-owning hints. Only the render thread changes entries or touches the transfer's storage.
-    // The guest waits on an immutable timeline value, even if the staging slot has been recycled.
-    private readonly PendingDownload?[] _sharedTransfers = new PendingDownload?[VulkanAsyncReadback.SlotCount];
+    private readonly System.Collections.Concurrent.ConcurrentQueue<Action> _landingNotes = new();
 
     // A lone hot writer can already be done before the next main-queue completion sample.
     // An idle copy queue and a successful zero-time semaphore wait keep read-ahead nonblocking.
@@ -52,18 +49,10 @@ public sealed partial class GuestBufferCache
     {
         lock (shared.Joined) shared.Joined.Add(new GuestSpan(address, size));
         readback.Wait(shared.Ticket);
-        if (IsReleasedToCpu(address, size, isWrite, out _)) return true;
-
-        var tracked = false;
-        var landed = false;
-        if (!_relay.TryRunOnGpuQueue(() =>
-        {
-            LandSharedTransfer(shared, readback, address, size, isWrite);
-            landed = IsReleasedToCpu(address, size, isWrite, out tracked);
-        })) return AwaitShutdown();
-        // A region removed meanwhile leaves the fault to the ordinary path, which retries the access.
-        if (!tracked) return null;
-        return landed ? true : null;
+        CopyLanding(shared, readback);
+        if (TryPublishLanding(shared) is null &&
+            !_relay.TryRunOnGpuQueue(() => CompleteFaultReadback(shared))) return AwaitShutdown();
+        return IsReleasedToCpu(address, size, isWrite, out _) ? true : null;
     }
 
     // Whether the GPU owns none of the pages any more. A write takes them for the CPU under the same region locks.
@@ -79,25 +68,13 @@ public sealed partial class GuestBufferCache
         return tracked && !_tracker.HasGpuDirtyPages(address, size);
     }
 
-    private void ShareTransfer(PendingDownload pending, VulkanAsyncReadback readback)
-    {
-        pending.SharedQueue = readback;
-        Volatile.Write(ref _sharedTransfers[pending.Ticket.Slot.Index], pending);
-    }
-
-    private void ForgetTransfer(PendingDownload pending)
-    {
-        if (pending.SharedQueue is null) return;
-        ref var slot = ref _sharedTransfers[pending.Ticket.Slot.Index];
-        if (ReferenceEquals(slot, pending)) Volatile.Write(ref slot, null);
-    }
-
+    // Only reserved demand tickets are shared. A read-ahead joins this set when a guest takes it.
     private PendingDownload? FindSharedTransfer(ulong address, ulong size, VulkanAsyncReadback readback)
     {
         var firstPage = address & ~(TrackerLayout.PageBytes - 1);
         // A fault may be on clean bytes of a page protected for an adjacent writer.
         var lastPage = (address + size - 1) & ~(TrackerLayout.PageBytes - 1);
-        foreach (ref var slot in _sharedTransfers.AsSpan())
+        foreach (ref var slot in _landings.AsSpan())
         {
             var hint = Volatile.Read(ref slot);
             if (hint is null || !ReferenceEquals(hint.SharedQueue, readback) || address < hint.WindowBegin ||
@@ -109,60 +86,81 @@ public sealed partial class GuestBufferCache
         return null;
     }
 
-    private void LandSharedTransfer(PendingDownload hint, VulkanAsyncReadback readback, ulong address, ulong size, bool isWrite)
+    private void DrainLandingNotes()
     {
-        if (!ReferenceEquals(_sharedTransfers[hint.Ticket.Slot.Index], hint) ||
-            !readback.TryAcquireReady(hint.Ticket.Value, out _))
-            return;
-
-        if (hint.FaultState == FaultReadbackState.Unowned)
-        {
-            // An eager transfer is still owned by the read-ahead list. Taking it by identity
-            // prevents an intervening remap, demand or shutdown from handing us a recycled slot.
-            var index = _eagerDownloads.FindIndex(entry => ReferenceEquals(entry, hint));
-            if (index < 0 || MayLackStore(hint.Ticket.WaitTick, address, size)) return;
-            _eagerDownloads.RemoveAt(index);
-            ForgetTransfer(hint);
-            if (!isWrite) NoteHotReadback(address, size, guestFault: true);
-            _ = CompleteReadMemoryOnGpu(hint with { GuestAddress = address, Size = size,
-                Source = SharpEmu.HLE.GuestMemory.GuestMemoryProfile.ReadbackSource.StoreDownload }, consumed: true);
-        }
-        else
-        {
-            _ = CompleteFaultReadback(hint);
-        }
+        while (_landingNotes.TryDequeue(out var note)) note();
     }
 
     private void PumpFaultReadbacks()
     {
-        if (_faultReadbacks.Count == 0 || AsyncReadback is not { } readback) return;
+        DrainLandingNotes();
+        if (_faultReadbacks.Count == 0 || AsyncReadback is null) return;
         var now = Stopwatch.GetTimestamp();
         if (now - _lastFaultReadbackPoll < EagerLandCheckTicks) return;
         _lastFaultReadbackPoll = now;
 
-        if (!readback.TryAcquireReady(_faultReadbacks[0].Ticket.Value, out var completed)) return;
-        while (_faultReadbacks.Count != 0 && _faultReadbacks[0].Ticket.Value <= completed)
-            CompleteFaultReadback(_faultReadbacks[0]);
+        for (var index = _faultReadbacks.Count - 1; index >= 0; index--)
+        {
+            var pending = _faultReadbacks[index];
+            if (pending.Failure is { } error) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(error);
+            if (pending.FaultState == FaultReadbackState.Pending && !pending.NeedsQueue) continue;
+            CompleteFaultReadback(pending);
+            // Its window may have a newer writer by now.
+            _nextEagerTick = 0;
+        }
     }
 
     private bool CompleteFaultReadback(PendingDownload pending)
     {
+        if (pending.HandedOver) _faultReadbacks.Remove(pending);
+        using var gate = _reportGate.EnterScope();
+        return PublishLanding(pending);
+    }
+
+    // The queue validated every piece at reservation. Retirement and ownership changes withdraw
+    // under this gate. If the buffer changed elsewhere, only the queue may consult its tick maps.
+    private bool? TryPublishLanding(PendingDownload pending)
+    {
+        using var gate = _reportGate.EnterScope();
+        // A later command can still be recording a store through a device address. For
+        // speculative neighbours with such a history, let the queue establish the cut
+        // before MayLackStore decides which of those pages may be opened.
+        if (pending.FaultState == FaultReadbackState.Pending && (_stoppingLandings || !pending.Landing!.Copied ||
+            !pending.SubmittedWindow && pending.Copies[0].Buffer.GpuWrites != pending.Writes ||
+            !pending.HandedOver && HasTrackedNeighbours(pending)))
+        {
+            pending.NeedsQueue = true;
+            return null;
+        }
+        return PublishLanding(pending);
+    }
+
+    private bool HasTrackedNeighbours(PendingDownload pending)
+    {
+        const ulong mask = TrackerLayout.PageBytes - 1;
+        var first = pending.GuestAddress & ~mask;
+        var end = (pending.GuestAddress + pending.Size + mask) & ~mask;
+        return first > pending.WindowBegin && _storeDiff.AnyTracked(pending.WindowBegin, first - pending.WindowBegin) ||
+            end < pending.WindowEnd && _storeDiff.AnyTracked(end, pending.WindowEnd - end);
+    }
+
+    private bool PublishLanding(PendingDownload pending)
+    {
         var state = pending.FaultState;
-        if (state == FaultReadbackState.Unowned) return CompleteReadMemoryOnGpu(pending, consumed: true);
         if (state != FaultReadbackState.Pending) return state == FaultReadbackState.Landed;
-        if (!pending.Eager) _faultReadbacks.Remove(pending);
-        ForgetTransfer(pending);
-        var landed = CompleteReadMemoryOnGpu(pending, consumed: true);
+        var landed = CompleteReadMemory(pending, consumed: !pending.HandedOver);
         pending.FaultState = landed ? FaultReadbackState.Landed : FaultReadbackState.Retry;
         return landed;
     }
 
     private void DrainFaultReadbacks()
     {
+        lock (_reportGate) _stoppingLandings = true;
         if (AsyncReadback is not { } readback) return;
-        foreach (var pending in _sharedTransfers)
+        foreach (var pending in _landings)
         {
             if (pending?.FaultState != FaultReadbackState.Pending) continue;
+            if (!pending.Landing!.Copied) WithdrawLandings(pending.WindowBegin, pending.WindowEnd - pending.WindowBegin);
             readback.Wait(pending.Ticket);
             CompleteFaultReadback(pending);
         }

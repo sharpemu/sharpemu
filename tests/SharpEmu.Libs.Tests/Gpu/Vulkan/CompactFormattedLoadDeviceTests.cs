@@ -144,6 +144,73 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
         }
     }
 
+    // Every byte of an 8_UNORM and every half of a 16_16_16_16_FLOAT, which the shared read returns before its general decode,
+    // has the bits the default lowering gives it. Elements that end at the page's end, at num_records and past both are
+    // among them, with the next page mapped and missing.
+    [Theory]
+    [InlineData(1u, 1)]
+    [InlineData(71u, 8)]
+    public void CommonElementsKeepTheirBits(uint format, int bytes)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        var program = FormattedReadProgram();
+        var standard = Compile(program, compact: false);
+        var compact = Compile(program, compact: true);
+        using var harness = new ImageTestHarness(vulkan!);
+        var seen = new HashSet<uint>();
+        var second = ImageTestHarness.Pattern((int)PageSize, 52);
+
+        // One value per lane of each read: the bytes at 7-byte steps hold base, base + 1 and so on.
+        for (var part = 0; part < (bytes == 1 ? 8 : 2048); part += bytes == 1 ? 1 : 97)
+        {
+            using var standardRunner = new LayoutComputeRunner(harness, standard.Request, standard.Spirv);
+            using var compactRunner = new LayoutComputeRunner(harness, compact.Request, compact.Spirv);
+            foreach (var (start, records, secondPage) in new[]
+            {
+                (512u, 0x10000u, true), (512u, 7u * 20 + (uint)bytes - 1, true),
+                ((uint)PageSize - 7 * 16, 0x10000u, true), ((uint)PageSize - 7 * 16, 0x10000u, false),
+                ((uint)PageSize - 7 * 16 - 4, 0x10000u, false),
+            })
+            {
+                var page = new byte[PageSize];
+                for (var lane = 0; lane < Lanes; lane++)
+                {
+                    for (var component = 0; component < (bytes == 1 ? 1 : 4); component++)
+                    {
+                        var at = (int)start + 7 * lane + 2 * component;
+                        if (bytes == 1 && at < page.Length) page[at] = (byte)(part * Lanes + lane);
+                        if (bytes == 8 && at + 1 < page.Length)
+                            BinaryPrimitives.WriteUInt16LittleEndian(page.AsSpan(at), (ushort)((part * Lanes + lane) * 4 + component));
+                    }
+                }
+
+                BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(0), (uint)GuestBase + start);
+                BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(4), (uint)((GuestBase + start) >> 32));
+                BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(8), records);
+                BinaryPrimitives.WriteUInt32LittleEndian(page.AsSpan(12), 0xFACu | (format << 12));
+                var a = Run(harness, standardRunner, standard, page, secondPage ? second : null);
+                var b = Run(harness, compactRunner, compact, page, secondPage ? second : null);
+                Assert.Equal(a.Result, b.Result);
+                for (var word = 0; word < (int)(TableEntries / 32); word++) Assert.Equal(0u, a.Faults[word] & ~b.Faults[word]);
+                if (secondPage && start > 512)
+                {
+                    // A watched page gives the same bytes and is reported.
+                    var watched = Run(harness, compactRunner, compact, page, second, watchSecond: true);
+                    Assert.Equal(b.Result, watched.Result);
+                    var number = (GuestBase + PageSize) >> Gen5SpirvTranslator.DeviceAddressPageBits;
+                    Assert.NotEqual(0u, watched.Faults[(int)(number / 32)] & (1u << (int)(number % 32)));
+                }
+
+                for (var lane = 0; lane < Lanes; lane++) seen.Add(b.Result[lane * (int)(LaneBytes / 4) + 2]);
+            }
+        }
+
+        harness.AssertNoValidationMessages();
+        output.WriteLine($"{seen.Count} different values of X");
+        Assert.True(seen.Count >= 256);
+    }
+
     // In the default lowering a read of several dwords through a run-time V#, formatted or raw, reads its element's dwords
     // once: the code looks up the page of an element that lies on one page and, for one that crosses a page end, its first
     // and its last dword's, not one page per dword (four, and eight for the two dwords of every formatted component).
@@ -289,12 +356,12 @@ public sealed class CompactFormattedLoadDeviceTests(HeadlessVulkanFixture fixtur
     }
 
     private static (uint[] Result, uint[] Faults) Run(ImageTestHarness harness, LayoutComputeRunner runner, Compiled compiled,
-        byte[] firstPage, byte[]? secondPage)
+        byte[] firstPage, byte[]? secondPage, bool watchSecond = false)
     {
         var result = runner.CreateBuffer(ResultBytes);
         var fault = runner.CreateBuffer(TableEntries / 8 + 64);
         var pages = new List<(ulong, GpuBuffer, ulong)> { (GuestBase, runner.CreateBuffer(firstPage, PageSize), 0) };
-        if (secondPage is not null) pages.Add((GuestBase + PageSize, runner.CreateBuffer(secondPage, PageSize), 0));
+        if (secondPage is not null) pages.Add((GuestBase + PageSize, runner.CreateBuffer(secondPage, PageSize), watchSecond ? Gen5SpirvTranslator.WatchedPageBit : 0));
         var table = runner.CreatePageTable(TableEntries, pages);
         var registers = new uint[256];
         registers[ResultRegister + 2] = ResultBytes;

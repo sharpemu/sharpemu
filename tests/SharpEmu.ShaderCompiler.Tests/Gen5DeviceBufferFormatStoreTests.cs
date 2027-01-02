@@ -28,9 +28,10 @@ public sealed class Gen5DeviceBufferFormatStoreTests
 
         Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out var error), error);
         var module = new SpirvModuleInspector(shader.Spirv);
-        Assert.Contains((ushort)SpirvOp.AtomicCompareExchange, module.Opcodes);
-        // One masked store per dword serves every format: the format selects bits and masks, it does not branch.
-        Assert.DoesNotContain(module.SwitchTargets, targets => targets.ContainsKey(1) && targets.ContainsKey(56));
+        // The format picks the one conversion that runs. One masked store per dword, and one for the bits an unaligned element
+        // carries into the next, serves every format behind it.
+        Assert.Single(module.SwitchTargets, targets => targets.ContainsKey(1) && targets.ContainsKey(56));
+        Assert.InRange(module.Opcodes.Count(static opcode => opcode == (ushort)SpirvOp.AtomicCompareExchange), 1, (int)components + 1);
         Gen5MipStatisticsTests.ValidateWhenAvailable(shader.Spirv);
     }
 

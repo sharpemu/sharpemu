@@ -371,6 +371,64 @@ public sealed unsafe partial class RenderHostDeviceTests
         harness.Shutdown();
     }
 
+    // Two held-back writes over the end of the same 64 KiB. The CPU writes behind them, so the older one goes into the buffer again, and the newer one with it.
+    [Fact]
+    public void ARangeReadByAddressTakesWhatStillLandsInItWithoutAWait()
+    {
+        if (!Ready()) return;
+        using var presenter = new PresenterUnderTest(_vulkan!);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var memory = harness.MapBacked(0x40000, ReadWrite);
+        var edge = (memory + 0x10000) & ~0xFFFFUL;
+        var stage = new ShaderStageResources(FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 3),
+            new ResourceSnapshot { DeviceAddressRanges = [new DeviceAddressRange(0, memory, 0x40000, true, false)] });
+        var previous = GuestGpuMemoryHook.Current;
+        GuestGpuMemoryHook.Attach(harness.Gpu);
+        try
+        {
+            var buffer = presenter.Run(() =>
+            {
+                var pending = presenter.GetField<PendingGuestPublications>("_guestPublications");
+                void Hold(ulong address, int size, byte value)
+                {
+                    var bytes = Enumerable.Repeat(value, size).ToArray();
+                    var entry = pending.AddWrite(33, address, (ulong)size, bytes);
+                    pending.Register(entry, harness.Scheduler.CurrentTick);
+                    harness.Scheduler.QueueMemoryPublication(() => pending.Publish(entry, () => Assert.True(harness.Memory.TryWrite(address, bytes))));
+                }
+
+                void Bind()
+                {
+                    using var preparation = presenter.RenderHost.BeginPreparation();
+                    var prepared = presenter.RenderHost.PrepareBindings(stage);
+                    presenter.RenderHost.PrepareDeviceAddresses();
+                    presenter.RenderHost.BindResources(prepared);
+                }
+
+                Hold(edge - 16, 32, 1);
+                Hold(edge - 16, 8, 2);
+                var tick = harness.Scheduler.CurrentTick;
+                Bind();
+                harness.Store.MarkCpuWrite(edge + 0x100, 1);
+                harness.Write(edge + 0x100, [9]);
+                Bind();
+                Assert.Equal((tick, 2), (harness.Scheduler.CurrentTick, pending.Count));
+                return harness.Cache.GetBuffer(harness.Cache.FindBuffer(memory, 0x40000));
+            });
+            harness.Finish();
+            var bytes = harness.ReadBack(buffer, buffer.Offset(edge - 16), 0x111);
+            Assert.Equal([.. Enumerable.Repeat((byte)2, 8), .. Enumerable.Repeat((byte)1, 24), 0], bytes.AsSpan(0, 33).ToArray());
+            Assert.Equal(9, bytes[0x110]);
+        }
+        finally
+        {
+            GuestGpuMemoryHook.Attach(previous);
+        }
+        harness.Shutdown();
+        _vulkan!.AssertNoValidationMessages();
+    }
+
     // The card has run a held-back transfer in a recording that is still open. What the queue, or another one that has read its bytes, stores or releases behind it
     // lands with the label they follow, and a processor that has seen it must not read the bytes from before.
     [Theory]

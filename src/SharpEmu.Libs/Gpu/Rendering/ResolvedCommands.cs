@@ -80,9 +80,14 @@ internal struct DrawState
         destination.ColorCount = source.ColorCount;
         destination.Depth = source.Depth;
         destination.DepthResolved = source.DepthResolved;
+        CopyPrograms(ref destination, in source);
+    }
+
+    // Rendering belongs to the recorder and is filled in when it acquires the attachments.
+    public static void CopyPrograms(ref DrawState destination, in DrawState source)
+    {
         destination.WritesStencil = source.WritesStencil;
         destination.PixelActive = source.PixelActive;
-        destination.Rendering = source.Rendering;
         destination.Programs = source.Programs;
         destination.StartInstanceUserData = source.StartInstanceUserData;
         destination.BaseVertexUserData = source.BaseVertexUserData;

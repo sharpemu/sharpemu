@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using SharpEmu.ShaderCompiler;
+using SharpEmu.ShaderCompiler.Resources;
 
 namespace SharpEmu.ShaderCompiler.Vulkan;
 
@@ -1713,8 +1714,8 @@ public static partial class Gen5SpirvTranslator
                 }
                 case "VCvtPkrtzF16F32":
                 {
-                    var first = TruncateFloat32ForPack(GetFloatSource(instruction, 0));
-                    var second = TruncateFloat32ForPack(GetFloatSource(instruction, 1));
+                    var first = NarrowedTexelIsHalf(instruction.Pc, 0) ? GetFloatSource(instruction, 0) : TruncateFloat32ForPack(GetFloatSource(instruction, 0));
+                    var second = NarrowedTexelIsHalf(instruction.Pc, 1) ? GetFloatSource(instruction, 1) : TruncateFloat32ForPack(GetFloatSource(instruction, 1));
                     var vector = _module.AddInstruction(
                         SpirvOp.CompositeConstruct,
                         _vec2Type,
@@ -2612,6 +2613,7 @@ public static partial class Gen5SpirvTranslator
         {
             type = type == 0 ? _floatType : type;
             boolType = boolType == 0 ? _boolType : boolType;
+            if (_request.OrdersFloat16Zeros && type == _half2Type) return NanIgnoringMinMax(isMax ? 40u : 37u, left, right, type);
             // For equal operands only signed zero can differ in bits. Combine the sign for each tied half.
             var tiedBits = isMax
                 ? BitwiseAnd(Bitcast(_uintType, left), Bitcast(_uintType, right))
@@ -2675,6 +2677,15 @@ public static partial class Gen5SpirvTranslator
 
         private uint EmitMinimumHalfResult(Gen5ShaderInstruction instruction, uint destination, bool ternary)
         {
+            // IEEE mode quiets a signaling NaN instead of dropping it, which NMin does not do.
+            if (_request.OrdersFloat16Zeros && !_request.IeeeMode &&
+                TryGetNativeHalfSources(instruction, ternary ? 3 : 2, selects: false, out var halves))
+            {
+                var minimum = NanIgnoringMinMax(37, halves[0], halves[1], _halfType);
+                if (ternary) minimum = NanIgnoringMinMax(37, minimum, halves[2], _halfType);
+                return EmitNativeHalfResult(instruction, destination, minimum);
+            }
+
             var bits = MinimumHalfBits(ReadModifiedHalfBits(instruction, 0), ReadModifiedHalfBits(instruction, 1));
             if (ternary) bits = MinimumHalfBits(bits, ReadModifiedHalfBits(instruction, 2));
             var (outputModifier, clamp) = instruction.Control switch
@@ -2940,7 +2951,10 @@ public static partial class Gen5SpirvTranslator
             return true;
         }
 
-        // A native f16 result as the low half of a word for EmitHalfResult. The clamp is EmitClampToUnitInterval's.
+        // A native f16 result in its half of the destination, EmitHalfResult built from halves: the half that stays is copied, not
+        // masked and shifted. A half converted from f32 (V_FMA_MIXLO_F16) keeps the integer merge: seen as a half, NVIDIA's
+        // compiler takes the f32 value in its place where it is read again, without the rounding. The clamp is
+        // EmitClampToUnitInterval's.
         private uint EmitNativeHalfResult(Gen5ShaderInstruction instruction, uint destination, uint value)
         {
             if (instruction.Control is Gen5Vop3Control { Clamp: true })
@@ -2948,8 +2962,25 @@ public static partial class Gen5SpirvTranslator
                 value = ClampHalvesToUnitInterval(value, _halfType, _boolType, HalfConstant(0), HalfConstant(0x3C00));
             }
 
-            return EmitHalfResult(instruction, destination,
-                Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0))));
+            if (instruction.Control is Gen5SdwaControl)
+            {
+                // ApplySdwaDestination places it.
+                _sdwaHalf = (Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type, value, HalfConstant(0))), value);
+                return _sdwaHalf.Word;
+            }
+
+            return ReplaceHalf(LoadV(destination), value,
+                instruction.Control is Gen5Vop3Control { OperandSelect: var select } && (select & 8) != 0);
+        }
+
+        // The last native f16 result of an SDWA instruction, and the half it was made from.
+        private (uint Word, uint Half) _sdwaHalf;
+
+        private uint ReplaceHalf(uint word, uint half, bool high)
+        {
+            var kept = _module.AddInstruction(SpirvOp.CompositeExtract, _halfType, Bitcast(_half2Type, word), high ? 0u : 1u);
+            return Bitcast(_uintType, _module.AddInstruction(SpirvOp.CompositeConstruct, _half2Type,
+                high ? kept : half, high ? half : kept));
         }
 
         // TryEmitPackedF16 on f16 pairs under the rules of TryGetNativeHalfSources. V_PK_FMA_F16 is the f16 Fma of the pairs
@@ -2959,7 +2990,8 @@ public static partial class Gen5SpirvTranslator
             result = 0;
             var addend = 0u;
             if (!_request.NativeFloat16Conversions || !_request.ShaderSignedZeroInfNanPreserveFloat32Supported ||
-                (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
+                (instruction.Opcode is "VPkMaxF16" or "VPkMinF16" && !_request.OrdersFloat16Zeros &&
+                    ((control.NegLoMask | control.NegHiMask) & 3) != 0) ||
                 !TryGetNativeHalfPair(instruction, control, 0, out var left) ||
                 !TryGetNativeHalfPair(instruction, control, 1, out var right) ||
                 (instruction.Opcode == "VPkFmaF16" && (!_request.SupportsFmaFloat16 || !TryGetNativeHalfPair(instruction, control, 2, out addend))))
@@ -4502,7 +4534,7 @@ public static partial class Gen5SpirvTranslator
 
                 StoreS64(destination, writeExec ? newExec : oldExec);
                 StoreS64(126, newExec);
-                Store(_scc, IsNotZero64(newExec));
+                Store(_scc, ScalarConditionOf(instruction, newExec));
                 return true;
             }
 
@@ -4787,7 +4819,7 @@ public static partial class Gen5SpirvTranslator
                 "SXnorB64" or
                 "SWqmB64")
             {
-                Store(_scc, IsNotZero64(value));
+                Store(_scc, ScalarConditionOf(instruction, value));
             }
 
             return true;
@@ -5140,6 +5172,11 @@ public static partial class Gen5SpirvTranslator
             if (width == 32)
             {
                 return value;
+            }
+
+            if (width == 16 && value == _sdwaHalf.Word && control.DestinationUnused is 0 or 2)
+            {
+                return ReplaceHalf(control.DestinationUnused == 0 ? UInt(0) : previous, _sdwaHalf.Half, high: shift != 0);
             }
 
             var lowMask = width == 8 ? 0xFFu : 0xFFFFu;
@@ -6645,6 +6682,21 @@ public static partial class Gen5SpirvTranslator
             }
 
             return value;
+        }
+
+        private IReadOnlyDictionary<(uint Pc, int Source), uint>? _narrowedTexels;
+
+        // The operand is a texel as an unfiltered load read it from an image of halves, so it needs no rounding.
+        private bool NarrowedTexelIsHalf(uint pc, int source)
+        {
+            _narrowedTexels ??= Ir.Gen5VectorObservationAnalysis.TexelsNarrowedToHalves(AnalysisProgram);
+            if (!_narrowedTexels.TryGetValue((pc, source), out var load)) return false;
+            // The conversion of a shared body takes the texels of all its records.
+            return _sharedCalls is { } shared && shared.TryGetRecordPcs(load, out var loads) ? loads.All(LoadsHalves) : LoadsHalves(load);
+
+            bool LoadsHalves(uint loadPc) => _request.Memory.Find(loadPc) is { Kind: MemoryResourceKind.Image } access &&
+                access.Resource < (uint)_request.Resources.Info.Images.Count &&
+                _request.Resources.Info.Images[(int)access.Resource] is { RawLoad: false, RawFormat: not 0, IndirectRoot: DescriptorConstants.NoIndex };
         }
 
         // Truncate to an exactly representable half before packing. Half subnormals have a fixed 2^-24

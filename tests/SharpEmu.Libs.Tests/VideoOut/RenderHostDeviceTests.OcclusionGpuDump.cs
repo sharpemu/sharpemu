@@ -2,12 +2,16 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Buffers.Binary;
+using SharpEmu.HLE.GpuMemory;
+using SharpEmu.Libs.Gpu.Buffers;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.Rendering;
 using SharpEmu.Libs.Gpu.Pipelines;
 using SharpEmu.Libs.Gpu.Scheduling;
 using SharpEmu.Libs.Gpu.Vulkan;
 using SharpEmu.Libs.Tests.Gpu.Images;
+using SharpEmu.Libs.Tests.Gpu.Scheduling;
+using SharpEmu.ShaderCompiler.Resources;
 using Silk.NET.Vulkan;
 using Xunit;
 using static SharpEmu.Libs.Tests.Gpu.Images.ImageCacheTestSupport;
@@ -56,12 +60,15 @@ public sealed unsafe partial class RenderHostDeviceTests
         _vulkan!.AssertNoValidationMessages();
     }
 
-    [Fact]
-    public void PendingDumpReachesLaterGpuReadBeforeCpuPublication()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void PendingDumpReachesLaterGpuReadBeforeCpuPublication(bool byAddress)
     {
         if (!Ready()) return;
         _vulkan!.Vk.GetPhysicalDeviceFeatures(_vulkan.Physical, out var features);
         if (!features.OcclusionQueryPrecise) return;
+        using var fatal = new FatalScope();
         using var presenter = new PresenterUnderTest(_vulkan);
         presenter.LoadRenderingCommands();
         presenter.SetField("_supportsPreciseOcclusion", true);
@@ -82,7 +89,7 @@ public sealed unsafe partial class RenderHostDeviceTests
             Assert.True(host.DumpOcclusionCounter(0, results + 8, 0b101, 16));
             var tick = harness.Scheduler.CurrentTick;
             // A wait on the unsubmitted dump tick would never return; the read must take the GPU value.
-            var (source, sourceOffset) = harness.Cache.ObtainBuffer(results, 0x100, false);
+            var (source, sourceOffset) = byAddress ? ReadByAddress() : harness.Cache.ObtainBuffer(results, 0x100, false);
             Assert.Equal(tick, harness.Scheduler.CurrentTick);
             Assert.Equal(1, presenter.GetField<PendingGuestPublications>("_guestPublications").Count);
             var (destination, destinationOffset) = harness.Cache.ObtainBuffer(copy, 0x100, true);
@@ -99,6 +106,21 @@ public sealed unsafe partial class RenderHostDeviceTests
                 PipelineStageFlags.AllCommandsBit, 0, 1, &barrier, 0, null, 0, null);
             harness.Scheduler.Finish();
         });
+
+        (GpuBuffer, ulong) ReadByAddress()
+        {
+            var previous = GuestGpuMemoryHook.Current;
+            GuestGpuMemoryHook.Attach(harness.Gpu);
+            using var preparation = presenter.RenderHost.BeginPreparation();
+            var prepared = presenter.RenderHost.PrepareBindings(new ShaderStageResources(FixedProgramProvider.EmptyProgram(ShaderStageKind.Compute, 3),
+                new ResourceSnapshot { DeviceAddressRanges = [new DeviceAddressRange(0, results, 0x100, true, false)] }));
+            presenter.RenderHost.PrepareDeviceAddresses();
+            presenter.RenderHost.BindResources(prepared);
+            GuestGpuMemoryHook.Attach(previous);
+            var buffer = harness.Cache.GetBuffer(harness.Cache.FindBuffer(results, 0x100));
+            return (buffer, buffer.Offset(results));
+        }
+
         Assert.True(harness.Cache.DownloadToCpu(copy, 0x100));
         var copied = harness.Read(copy, 0x100);
         const ulong ready = 1UL << 63;

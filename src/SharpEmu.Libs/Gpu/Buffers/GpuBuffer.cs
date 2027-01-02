@@ -461,7 +461,8 @@ public unsafe class GpuBuffer : IDisposable
     // Called by every path that records a GPU write into this buffer.
     public void NoteGpuWrite() => NoteGpuWrite(Offset(RangeBegin), RangeSize);
 
-    public long GpuWrites { get; private set; }
+    private long _gpuWrites;
+    public long GpuWrites => Volatile.Read(ref _gpuWrites);
 
     // Trimmed views share an allocation at different offsets. Sparse owners share
     // the arena and already use arena-relative offsets.
@@ -474,13 +475,15 @@ public unsafe class GpuBuffer : IDisposable
     internal void NoteGpuWrite(ulong offset, ulong size, PipelineStageFlags stages, bool alsoInGuestMemory = false)
     {
         TouchResidency();
-        GpuWrites++;
         var tick = _scheduler.CurrentTick;
         if (tick > LastGpuWriteTick)
         {
             LastGpuWriteTick = tick;
         }
 
+        // Publish the tick before looking for source reads. Pairs with TryBeginSubmitted:
+        // either the guest sees this write or OrderWriteAfterReads sees its ticket.
+        Interlocked.Increment(ref _gpuWrites);
         if (_mapped != null)
         {
             _scheduler.NoteMappedMemoryWrite();

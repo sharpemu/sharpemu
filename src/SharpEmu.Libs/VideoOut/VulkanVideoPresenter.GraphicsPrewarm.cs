@@ -245,7 +245,6 @@ internal static unsafe partial class VulkanVideoPresenter
 
             ShaderModule module = default;
             DescriptorSetLayout set = default;
-            PipelineLayout pipelineLayout = default;
             var library = default(Pipeline);
             var taskEntries = stackalloc SpecializationMapEntry[TaskSpecializationValues];
             var taskValues = stackalloc uint[TaskSpecializationValues];
@@ -260,10 +259,10 @@ internal static unsafe partial class VulkanVideoPresenter
                 CollectLayoutBindings(bindings, layout!, program.Mesh ? ShaderStage.Mesh : ShaderStage.Vertex);
                 if (bindings.Count != 0)
                 {
-                    set = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _);
+                    set = CreateDescriptorSetLayout(bindings, allowPush: true, out _, out _, out _);
                 }
 
-                pipelineLayout = CreateLibraryPipelineLayout(set, default);
+                var pipelineLayout = CreateLibraryPipelineLayout(set, default);
                 var taskStage = task is { } launch ? TaskStageInfo(launch, taskEntries, taskValues, &taskSpecialization, entryPoint) : default;
                 library = CreatePreRasterizationLibrary(VertexStageInfo(program.Mesh, module, entryPoint), task is null ? null : &taskStage,
                     state, pipelineLayout, $"{name} prewarm");
@@ -279,16 +278,6 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (library.Handle != 0)
                 {
                     _vk.DestroyPipeline(_device, library, null);
-                }
-
-                if (pipelineLayout.Handle != 0)
-                {
-                    _vk.DestroyPipelineLayout(_device, pipelineLayout, null);
-                }
-
-                if (set.Handle != 0)
-                {
-                    _vk.DestroyDescriptorSetLayout(_device, set, null);
                 }
 
                 if (module.Handle != 0)

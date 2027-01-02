@@ -50,6 +50,10 @@ internal sealed class PendingGuestPublications
         internal bool Counted;
         // A dump with a GPU slot can be copied into a reading buffer instead of waited for.
         internal long GpuSlot = -1;
+        // A buffer can take it before guest memory does: its count is on the card, or its bytes are known and its place in the stream has come.
+        internal bool Overlays => GpuSlot >= 0 || (HeldWrite && Registered && Payload is not null);
+        // Where the buffers over it stood when they took it. They hold it until the CPU writes there or another buffer takes their place.
+        internal (long DirtyEpoch, long Region) OverlaidAt = (-1, -1);
         // Add order across all queues; the scheduler publishes entries in this order.
         internal long Ordinal;
         internal LinkedListNode<Entry>? Node;
@@ -141,6 +145,13 @@ internal sealed class PendingGuestPublications
         for (var page = first; page <= last; page++)
             if (Volatile.Read(ref _pageAdded[FilterSlot(page)]) > ordinal) return true;
         return false;
+    }
+
+    // A single-page read must account for both pending entries and additions that already retired.
+    internal bool MayTouchPageSince(ulong address, long ordinal)
+    {
+        var slot = FilterSlot(address >> PageShift);
+        return _failure is not null || Volatile.Read(ref _pageFilter[slot]) != 0 || Volatile.Read(ref _pageAdded[slot]) > ordinal;
     }
 
     // Descriptor and buffer lookups call this often; a range with no pending page skips the lock.
@@ -260,6 +271,47 @@ internal sealed class PendingGuestPublications
     {
         if (size == 0 || address > ulong.MaxValue - size || !MayOverlap(address, size)) return [];
         lock (_gate) return [.. FindOverlaps(address, size).Where(static entry => !entry.DeferredLabel)];
+    }
+
+    // What is still to land in a range that a program reads by address, in the order of the stream. tick: the submission of the newest that no buffer can
+    // take before, 0 without one.
+    internal Entry[] LandingsOver(ulong address, ulong size, out ulong tick)
+    {
+        tick = 0;
+        if (size == 0 || address > ulong.MaxValue - size || !HasPendingDumps || !MayOverlap(address, size)) return [];
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            var landings = new List<Entry>();
+            foreach (var entry in FindOverlaps(address, size))
+            {
+                if (entry.DeferredLabel) continue;
+                if (entry.Overlays) landings.Add(entry);
+                else if (!entry.Publishing) tick = Math.Max(tick, entry.Tick);
+            }
+
+            return [.. landings];
+        }
+    }
+
+    // Whether something still lands there between the start of a group of items recorded ahead and one of them, or where the place in the stream is not known.
+    // What is in front of the group the buffers take when it joins. What the stream has behind the item does not concern it.
+    internal bool LandsWithin(ulong address, ulong size, long first, long item)
+    {
+        if (size == 0 || address > ulong.MaxValue - size) return false;
+        if (!HasPendingDumps && _failure is null) return false;
+        if (!MayOverlap(address, size)) return false;
+        lock (_gate)
+        {
+            ThrowIfFailed();
+            foreach (var entry in FindOverlaps(address, size, ordered: false))
+            {
+                var place = Volatile.Read(ref entry.Sequence);
+                if (!entry.DeferredLabel && (place == 0 || (place >= first && place <= item))) return true;
+            }
+
+            return false;
+        }
     }
 
     // For an ordinary buffer read both callbacks are no-ops if no dump overlaps, GPU slots included, which need an overlay.

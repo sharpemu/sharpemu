@@ -191,6 +191,11 @@ internal sealed class GuestBufferRegistry<TBuffer> : IDisposable where TBuffer :
         return true;
     }
 
+    // Registration and retirement are excluded by the cache. A guest must not index the
+    // allocation list: the queue may be growing it for an unrelated allocation.
+    internal TBuffer? OwnerAt(ulong address) =>
+        address < _addressSpaceSize ? FindPageOwner(address >> _pageShift)?.Resource : null;
+
     public ResourceSlotIdentifier FindContainingBuffer(ulong address, ulong size)
     {
         if (size == 0 || address >= _addressSpaceSize || size > _addressSpaceSize - address) return default;

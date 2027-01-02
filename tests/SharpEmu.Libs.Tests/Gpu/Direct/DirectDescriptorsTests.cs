@@ -169,6 +169,36 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 1));
     }
 
+    // The bounds only matter while the test is on. A pass leaves new ones behind each frame.
+    [Theory]
+    [InlineData(0u, true)]
+    [InlineData(8u, false)]
+    public void DepthBoundsSeparateDrawsOnlyWhileTheirTestIsOn(uint control, bool same)
+    {
+        var context = new ContextRegisters();
+        context.DepthTarget = context.DepthTarget with { DepthControl = control };
+        var key = DirectDigest.OfContext(context, null);
+        context.DepthBoundsMin = 0.25f;
+        Assert.Equal(same, key == DirectDigest.OfContext(context, null));
+        (context.DepthBoundsMin, context.DepthBoundsMax) = (0f, 0.75f);
+        Assert.Equal(same, key == DirectDigest.OfContext(context, null));
+    }
+
+    // A tessellated draw leaves its table's address behind, a new one each frame, for the draws after it.
+    [Fact]
+    public void DirectProgramsIgnoreTablePointersThatNoDirectDrawReads()
+    {
+        var shader = new ShaderProgramRegisters();
+        shader.Vertex.ExportAddress = 0x1000;
+        var key = DirectDigest.OfPrograms(shader, 1);
+        shader.Vertex.HullUserDataAddress = 0x2000;
+        shader.Pixel.UserDataAddress = 0x3000;
+        shader.Pixel.AuxiliaryTableAddress = 0x4000;
+        Assert.Equal(key, DirectDigest.OfPrograms(shader, 1));
+        shader.Vertex.HullAddress = 0x5000;
+        Assert.NotEqual(key, DirectDigest.OfPrograms(shader, 1));
+    }
+
     [Fact]
     public void TheWrittenRegistersOfAStageThatDeclaresNoneSeparateItsDraws()
     {

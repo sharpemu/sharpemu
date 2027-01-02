@@ -104,7 +104,48 @@ public sealed class MappingDrainTests
         });
 
         Assert.Equal(new[] { "callback", "unmap" }, order);
+        // The card has nothing to finish for a completion action that was queued behind the drain.
+        Assert.Equal(priority ? 2 : 1, device.Submits.Count);
+    }
+
+    [Fact]
+    public void ReleasesOfEachUnmapNeedNoFurtherSubmission()
+    {
+        var device = new FakeTickDevice { CompleteOnSubmit = true };
+        using var scheduler = NewActiveScheduler(device);
+        using var memory = CreateMemory(scheduler);
+        var released = 0;
+        memory.AttachStores(new ObservingStore(() => scheduler.QueueCompletionAction(() => released++)), null);
+
+        memory.RunMappingChange(() =>
+        {
+            memory.Unregister(Address, Size);
+            memory.Unregister(Address + Size, Size);
+            Assert.True(released > 0);
+        });
+
+        Assert.Single(device.Submits);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void APublicationOrRecordedWorkBehindTheDrainIsStillFinished(bool publication)
+    {
+        var device = new FakeTickDevice { CompleteOnSubmit = true };
+        using var scheduler = NewActiveScheduler(device);
+        using var memory = CreateMemory(scheduler);
+        var published = false;
+
+        memory.RunMappingChange(() =>
+        {
+            if (publication) scheduler.QueueMemoryPublication(() => published = true);
+            else scheduler.QueueCompletionAction(() => _ = scheduler.Current.Handle);
+            memory.Unregister(Address, Size);
+        });
+
         Assert.Equal(2, device.Submits.Count);
+        Assert.Equal(publication, published);
     }
 
     [Fact]
@@ -129,7 +170,8 @@ public sealed class MappingDrainTests
         scheduler.NoteSliceJoined(slice);
         scheduler.FinishMemoryAccess();
 
-        Assert.Equal(2, device.Submits.Count);
+        // The joined slice recorded nothing, so the release needs no further submission.
+        Assert.Single(device.Submits);
         Assert.True(released);
     }
 
@@ -191,7 +233,7 @@ public sealed class MappingDrainTests
         scheduler.FinishMemoryAccess();
 
         Assert.Equal(2, fatal.Messages.Count);
-        Assert.Equal(2, device.Submits.Count);
+        Assert.Single(device.Submits);
     }
 
     [Fact]

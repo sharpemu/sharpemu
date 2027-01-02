@@ -390,6 +390,12 @@ internal static unsafe partial class VulkanVideoPresenter
             Span<byte> current = stackalloc byte[256];
             for (var index = 0; index < reads.Count; index++)
             {
+                if (published || hostWritten)
+                {
+                    index = reads.SkipUntouchedPages(index, _guestPublications, hostWrites, _bufferCache.GpuRangeChanges, _bufferCache.HistoryTracker);
+                    if (index == reads.Count) break;
+                }
+
                 var (address, size) = reads.Range(index);
                 var added = published && _guestPublications.AddedSince(address, size, reads.Publications);
                 if (!added && !(hostWritten && hostWrites.WrittenSince(address, size, reads.HostWrites)) &&

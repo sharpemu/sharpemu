@@ -4,6 +4,7 @@
 using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using SharpEmu.HLE;
 using SharpEmu.HLE.GpuMemory;
 using Silk.NET.Vulkan;
@@ -25,7 +26,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // What guest memory and the buffer last held alike on a page: its last upload, download or write of the queue.
     internal sealed class Shadow
     {
-        public readonly byte[] Bytes = new byte[PageBytes];
+        public byte[] Bytes = new byte[PageBytes];
         // Set where the buffer got the byte from the CPU or the queue since the page was read back for a merge.
         public byte[]? Sent;
         // Set where a write of the emulator replaced the byte since the last upload.
@@ -44,6 +45,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     private readonly HashSet<ulong> _takenBare = [];
     private readonly Stack<Shadow> _spare = new();
     private const int MaxSpare = 4096;
+    private readonly Stack<byte[]> _sparePages = new();
     private long _exhausted;
 
     internal bool ExpectsStores(ulong address) => address < TrackerLayout.SpaceBytes &&
@@ -182,6 +184,59 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // Apply puts the runs of each diffed page behind each other. A copy crossing a page always takes the ordinary path.
+    private static bool FitsPage(ulong bufferAddress, in BufferCopy copy, ulong page)
+    {
+        var offset = bufferAddress + copy.DstOffset - page;
+        return offset < PageBytes && copy.Size <= PageBytes - offset;
+    }
+
+    // The report gate stays held across the upload. Removing a tracked page once
+    // covers every run on it, but untracked pages still need byte-exact coverage.
+    internal void AddReadBack(ReadBackSet readBack, ulong bufferAddress, ReadOnlySpan<BufferCopy> copies)
+    {
+        var removed = ulong.MaxValue;
+        lock (_lock)
+        {
+            foreach (ref readonly var copy in copies)
+            {
+                var address = bufferAddress + copy.DstOffset;
+                var page = address & ~PageMask;
+                if (!FitsPage(bufferAddress, copy, page)) AddReadBack(readBack, address, copy.Size);
+                else if (page == removed) continue;
+                else if (!_tracked.Contains(page)) readBack.Add(address, copy.Size);
+                else readBack.Remove(removed = page, PageBytes);
+            }
+        }
+    }
+
+    // Add only gaps between tracked runs. Even a partial copy of a tracked page takes
+    // the whole page out of the ranges that guest memory and the buffer hold alike.
+    internal void AddReadBack(ReadBackSet readBack, ulong address, ulong size)
+    {
+        if (IsUntracked(address, size))
+        {
+            readBack.Add(address, size);
+            return;
+        }
+
+        var end = address + size;
+        lock (_lock)
+        {
+            for (var page = address & ~PageMask; page < end; page += PageBytes)
+            {
+                if (!_tracked.Contains(page)) continue;
+                if (address < page) readBack.Add(address, page - address);
+                var first = page;
+                while (page + PageBytes < end && _tracked.Contains(page + PageBytes)) page += PageBytes;
+                address = page + PageBytes;
+                readBack.Remove(first, address - first);
+            }
+
+            if (address < end) readBack.Add(address, end - address);
+        }
+    }
+
     // Marks every tracker page of the range as one a shader stored to.
     public void Track(ulong address, ulong size)
     {
@@ -309,6 +364,7 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         if (!_shadows.TryGetValue(page, out var shadow) && !_tracked.Contains(page))
             return false;
 
+        if (shadow is not null) Prefetch(shadow.Bytes);
         // Snapshot from guest memory, never from staging, which may be write-combined. The staged bytes are read
         // after this and so are as new; a CPU write in between marks the page dirty again for the next diff.
         if (!guest.TryRead(page, _snapshot))
@@ -342,12 +398,24 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
             shadow.Replaced = null;
         }
 
-        _snapshot.CopyTo(shadow.Bytes, 0);
+        // Outside the runs the shadow holds these bytes already. Most pages are rewritten with what they held.
         foreach (var (offset, length) in _runs)
+        {
+            _snapshot.AsSpan(offset, length).CopyTo(shadow.Bytes.AsSpan(offset));
             shadow.Sent?.AsSpan(offset, length).Fill(Set);
+        }
+
         // No copy brings it to StageFromShadows.
         if (_runs.Count == 0) ReleaseKept(page);
         return true;
+    }
+
+    // Neither page is in a cache as a rule: the shadow comes in while the guest page is read.
+    private static unsafe void Prefetch(byte[] bytes)
+    {
+        if (!Sse.IsSupported) return;
+        fixed (byte* first = bytes)
+            for (var line = 0; line < PageBytes; line += 64) Sse.Prefetch0(first + line);
     }
 
     // The replaced bytes outside the runs. They equal the old ones, and what lies between them may be a shader's: only they go.
@@ -405,6 +473,74 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
         }
     }
 
+    // Stages the pieces whose pages all have a shadow and returns how many it left, in front of the others. One lock covers them
+    // all: unlocking after each short store drains write-combined staging memory before the next one can fill the same cache line.
+    internal unsafe int StageShadows(Span<ParallelGuestCopy.Piece> pieces)
+    {
+        var left = 0;
+        lock (_lock)
+        {
+            foreach (var piece in pieces)
+            {
+                if (!StageShadow(piece.Address, new Span<byte>((void*)piece.Destination, piece.Length))) pieces[left++] = piece;
+            }
+        }
+
+        return left;
+    }
+
+    private bool StageShadow(ulong address, Span<byte> destination)
+    {
+        while (!destination.IsEmpty)
+        {
+            if (!_shadows.TryGetValue(address & ~PageMask, out var shadow)) return false;
+            var from = (int)(address & PageMask);
+            var length = Math.Min(PageBytes - from, destination.Length);
+            shadow.Bytes.AsSpan(from, length).CopyTo(destination);
+            destination = destination[length..];
+            address += (ulong)length;
+        }
+
+        return true;
+    }
+
+    // The sweep ring flushes this whole reservation at Commit. Read only the gaps between
+    // snapshots from the guest, outside the shadow lock. Keep the snapshots until staging
+    // succeeds for every buffer, since a failed helper read retries the entire sweep.
+    internal bool StageSweepPiece(ulong address, Span<byte> destination, ParallelGuestCopy.Reader read)
+    {
+        var offset = 0;
+        var readUntil = 0;
+        while (true)
+        {
+            lock (_lock)
+            {
+                // Recheck each gap after reading it. A fault can keep the old bytes and
+                // open the page for a store between the lookup and the guest read.
+                while (offset < destination.Length)
+                {
+                    var cursor = address + (ulong)offset;
+                    var page = cursor & ~PageMask;
+                    var from = (int)(cursor - page);
+                    var length = Math.Min(PageBytes - from, destination.Length - offset);
+                    if (_shadows.TryGetValue(page, out var shadow))
+                        shadow.Bytes.AsSpan(from, length).CopyTo(destination[offset..]);
+                    else if (offset >= readUntil)
+                        break;
+
+                    offset += length;
+                }
+
+                if (offset == destination.Length) return true;
+                var next = ((address + (ulong)offset) & ~PageMask) + PageBytes;
+                while (next < address + (ulong)destination.Length && !_shadows.ContainsKey(next)) next += PageBytes;
+                readUntil = (int)Math.Min(next - address, (ulong)destination.Length);
+            }
+
+            if (!read(address + (ulong)offset, destination[offset..readUntil])) return false;
+        }
+    }
+
     // A shadow must say what the cache buffer holds, since the next diff sends only the bytes that differ from it. The
     // shadow is the snapshot Apply took, but the uploader stages the chosen bytes from guest memory again, later. A
     // guest store in between that is undone before the next diff (an allocation fill, then the same record again)
@@ -445,14 +581,27 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                 }
             }
 
-            // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
-            foreach (var copy in regions)
+            ReleaseStagedPagesLocked(bufferAddress, regions);
+        }
+    }
+
+    internal void ReleaseStagedPages(ulong bufferAddress, ReadOnlySpan<BufferCopy> regions)
+    {
+        if (Volatile.Read(ref _trackedCount) == 0) return;
+        lock (_lock) ReleaseStagedPagesLocked(bufferAddress, regions);
+    }
+
+    private void ReleaseStagedPagesLocked(ulong bufferAddress, ReadOnlySpan<BufferCopy> regions)
+    {
+        // What was kept of a page no report has named has served its upload. The next store of the CPU keeps the page again, unless it is there already.
+        var last = ulong.MaxValue;
+        foreach (var copy in regions)
+        {
+            var address = bufferAddress + copy.DstOffset;
+            for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
             {
-                var address = bufferAddress + copy.DstOffset;
-                for (var page = address & ~PageMask; page < address + copy.Size; page += PageBytes)
-                {
-                    if (ExpectsStores(page)) ReleaseKept(page);
-                }
+                if (page != last && ExpectsStores(page)) ReleaseKept(page);
+                last = page;
             }
         }
     }
@@ -554,12 +703,14 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
     // Guest memory just received bytes that the buffer holds, too, downloaded or written by the queue: they are what the CPU sees
     // now, not a CPU change to upload, and the CPU writing back what they replaced is one. A whole page gets a shadow, so that its
     // next upload spares what a shader has stored there since.
-    public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes)
+    // prepared: what PrepareDownloaded copied of them.
+    public void NoteDownloaded(ulong address, ReadOnlySpan<byte> bytes, List<(ulong Page, byte[] Bytes)>? prepared = null)
     {
         if (IsUntracked(address, (ulong)bytes.Length))
             return;
 
         var end = address + (ulong)bytes.Length;
+        var next = 0;
         lock (_lock)
         {
             for (var page = address & ~PageMask; page < end; page += PageBytes)
@@ -574,10 +725,48 @@ internal sealed class StoreDiffUploads(ICpuMemory guest)
                     _shadows.Add(page, shadow = new Shadow());
                 }
 
-                bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.Bytes.AsSpan((int)(from - page)));
+                while (prepared is not null && next < prepared.Count && prepared[next].Page < page) next++;
+                if (to - from == PageBytes && prepared is not null && next < prepared.Count && prepared[next].Page == page)
+                {
+                    // The old page goes back with the list (ReturnPrepared).
+                    var old = shadow.Bytes;
+                    shadow.Bytes = prepared[next].Bytes;
+                    prepared[next] = (page, old);
+                }
+                else bytes.Slice((int)(from - address), (int)(to - from)).CopyTo(shadow.Bytes.AsSpan((int)(from - page)));
                 shadow.Sent?.AsSpan((int)(from - page), (int)(to - from)).Fill(Set);
             }
         }
+    }
+
+    // For the thread that writes a readback to guest memory: copies the whole pages of it that a shadow will hold, in address order.
+    internal void PrepareDownloaded(ulong address, ReadOnlySpan<byte> bytes, List<(ulong Page, byte[] Bytes)> prepared)
+    {
+        var end = (address + (ulong)bytes.Length) & ~PageMask;
+        var first = prepared.Count;
+        var page = (address + PageMask) & ~PageMask;
+        if (page >= end || IsUntracked(page, end - page)) return;
+        lock (_lock)
+        {
+            for (; page < end; page += PageBytes)
+                if (_shadows.ContainsKey(page) || _tracked.Contains(page))
+                    prepared.Add((page, _sparePages.TryPop(out var spare) ? spare : new byte[PageBytes]));
+        }
+
+        for (var index = first; index < prepared.Count; index++)
+            bytes.Slice((int)(prepared[index].Page - address), PageBytes).CopyTo(prepared[index].Bytes);
+    }
+
+    internal void ReturnPrepared(List<(ulong Page, byte[] Bytes)>? prepared)
+    {
+        if (prepared is null) return;
+        lock (_lock)
+        {
+            foreach (var (_, bytes) in prepared)
+                if (_sparePages.Count < MaxSpare) _sparePages.Push(bytes);
+        }
+
+        prepared.Clear();
     }
 
     // The runs of changed dwords, cut to the first and the last byte that differ: right beside them, and between two of them, the buffer may hold what a

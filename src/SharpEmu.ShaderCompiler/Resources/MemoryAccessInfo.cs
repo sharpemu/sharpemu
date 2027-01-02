@@ -103,6 +103,8 @@ public sealed class MemoryAccessInfo
     public bool ImageHasMip { get; init; }
     // IMAGE_LOAD_*_PCK*: the load returns the texel's raw component bits, so the compiled shader needs the descriptor's format.
     public bool ImageRawLoad { get; init; }
+    // A V_CVT_PKRTZ_F16_F32 takes a component of the loaded texel (ImageResource.NarrowedLoad).
+    public bool ImageNarrowedLoad { get; init; }
     public bool ImageR128 { get; init; }
     public bool Glc { get; init; }
     public bool Slc { get; init; }
@@ -139,7 +141,8 @@ public sealed class MemoryAccessInfo
         ImageSampleFlags == other.ImageSampleFlags && ImageDimension == other.ImageDimension &&
         ImageClass == other.ImageClass && NeedsSampler == other.NeedsSampler && AddressIsFull == other.AddressIsFull &&
         DataSigned == other.DataSigned && Typed == other.Typed && Formatted == other.Formatted &&
-        ImageHasMip == other.ImageHasMip && ImageRawLoad == other.ImageRawLoad && ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
+        ImageHasMip == other.ImageHasMip && ImageRawLoad == other.ImageRawLoad && ImageNarrowedLoad == other.ImageNarrowedLoad &&
+        ImageR128 == other.ImageR128 && Glc == other.Glc && Slc == other.Slc &&
         IndexEnabled == other.IndexEnabled && OffsetEnabled == other.OffsetEnabled &&
         Resource == other.Resource && Sampler == other.Sampler && PlanningOnly == other.PlanningOnly && DeviceOnly == other.DeviceOnly &&
         DeviceDescriptor == other.DeviceDescriptor && AddressSpace == other.AddressSpace;
@@ -176,6 +179,7 @@ public sealed class MemoryAccessTable
     public static MemoryAccessTable Build(Gen5ShaderProgram program, IReadOnlySet<uint>? fixedFunctionVertexLoads = null)
     {
         var table = new MemoryAccessTable();
+        var narrowed = Ir.Gen5VectorObservationAnalysis.TexelsNarrowedToHalves(program).Values.ToHashSet();
         foreach (var instruction in program.Instructions)
         {
             if (instruction.Control is Gen5BufferMemoryControl && fixedFunctionVertexLoads?.Contains(instruction.Pc) == true)
@@ -192,7 +196,7 @@ public sealed class MemoryAccessTable
                     table.Add(FromGlobal(instruction, global));
                     break;
                 case Gen5ImageControl image:
-                    table.Add(FromImage(instruction, image));
+                    table.Add(FromImage(instruction, image, narrowed.Contains(instruction.Pc)));
                     break;
                 case Gen5RayIntersectControl ray:
                     // BVH nodes use device addresses, not an image binding.
@@ -317,7 +321,7 @@ public sealed class MemoryAccessTable
         !opcode.StartsWith("ImageSampleCl", StringComparison.Ordinal) &&
         !opcode.StartsWith("ImageSampleCd", StringComparison.Ordinal);
 
-    private static MemoryAccessInfo FromImage(Gen5ShaderInstruction instruction, Gen5ImageControl control)
+    private static MemoryAccessInfo FromImage(Gen5ShaderInstruction instruction, Gen5ImageControl control, bool narrowed)
     {
         var opcode = instruction.Opcode;
         var atomic = opcode.StartsWith("ImageAtomic", StringComparison.Ordinal);
@@ -348,6 +352,7 @@ public sealed class MemoryAccessTable
                 (adjust ? ImageSampleFlags.Adjust : ImageSampleFlags.None),
             ImageHasMip = Gen5ShaderTranslator.IsImageLoadMipOperation(opcode) || opcode == "ImageStoreMip",
             ImageRawLoad = Gen5ShaderTranslator.IsImageLoadPackedOperation(opcode),
+            ImageNarrowedLoad = narrowed,
             ImageR128 = instruction.Words.Count != 0 && ((instruction.Words[0] >> 15) & 1) != 0,
             Glc = control.Glc,
             Slc = control.Slc,

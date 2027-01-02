@@ -231,6 +231,10 @@ internal sealed class Gen5LaneMasks
         return true;
     }
 
+    // The mask that a branch found empty when it goes to a successor, or Empty.
+    public int EmptyOnEdge(int block, int successor) =>
+        _laneBranches[block] >= 0 && _laneBranches[block] != successor && _tested[block] != Unknown ? _tested[block] : Empty;
+
     public bool Makes(int instruction) => _makes[instruction];
 
     // vectorWrites: the vector registers an instruction may write. launchIsFull: whether no lane that EXEC leaves out at
@@ -247,6 +251,16 @@ internal sealed class Gen5LaneMasks
         if (outer == Every || inner == Empty)
         {
             return true;
+        }
+
+        if (_sets.TryGetValue(inner, out var parts))
+        {
+            return parts.All(part => Covers(outer, part));
+        }
+
+        if (_sets.TryGetValue(outer, out var held))
+        {
+            return held.Any(part => Covers(part, inner));
         }
 
         for (var steps = 0; inner != outer; inner = _parents[inner])
@@ -271,6 +285,10 @@ internal sealed class Gen5LaneMasks
     {
         if (left == right || right == Empty) return left;
         if (left == Empty) return right;
+        if (_sets.ContainsKey(left) || _sets.ContainsKey(right))
+        {
+            return SetOf([.. Parts(left), .. Parts(right)]);
+        }
 
         if (_marks.Length < _parents.Count)
         {
@@ -294,12 +312,74 @@ internal sealed class Gen5LaneMasks
         return Every;
     }
 
-    // The second arm of an if leaves exactly the lanes of the first arm.
-    public int Without(int wanted, int mask) =>
-        Covers(mask, wanted) ? Empty : _rests.TryGetValue(mask, out var rest) && Covers(_parents[mask], wanted) ? rest : wanted;
+    // The second arm of an if leaves exactly the lanes of the first arm, and so on through the ifs around it.
+    public int Without(int wanted, int mask)
+    {
+        if (_sets.TryGetValue(wanted, out var parts))
+        {
+            return SetOf([.. parts.SelectMany(part => Parts(Without(part, mask)))]);
+        }
+
+        if (Covers(mask, wanted)) return Empty;
+
+        var left = new List<int>();
+        for (var arm = mask; _rests.TryGetValue(arm, out var rest); arm = _parents[arm])
+        {
+            left.Add(rest);
+            if (Covers(_parents[arm], wanted)) return SetOf([.. left]);
+        }
+
+        return wanted;
+    }
+
+    // Values that name the lanes of several others, for the arms of nested ifs that are still wanted.
+    private const int MaxParts = 6;
+    private readonly Dictionary<int, int[]> _sets = [];
+    private readonly Dictionary<string, int> _setValues = [];
+
+    private int[] Parts(int value) => value == Empty ? [] : _sets.TryGetValue(value, out var parts) ? parts : [value];
+
+    private int SetOf(int[] parts)
+    {
+        // Both arms of an if are the lanes before it.
+        for (var joined = true; joined;)
+        {
+            parts = [.. parts.Distinct().Where((part, at) => !parts.Distinct().Where((_, other) => other != at)
+                .Any(other => Covers(other, part) && !(Covers(part, other) && other > part))).Order()];
+            joined = false;
+            foreach (var part in parts)
+            {
+                if (!_rests.TryGetValue(part, out var rest) || !parts.Contains(rest)) continue;
+                parts = [.. parts.Where(other => other != part && other != rest), _parents[part]];
+                joined = true;
+                break;
+            }
+        }
+
+        if (parts.Length < 2) return parts.Length == 0 ? Empty : parts[0];
+        var ancestor = parts.Aggregate(Union);
+        if (parts.Length > MaxParts) return ancestor;
+        var key = string.Join(',', parts);
+        if (!_setValues.TryGetValue(key, out var value))
+        {
+            value = _parents.Count;
+            _setValues.Add(key, value);
+            _parents.Add(ancestor);
+            _origins.Add(int.MinValue);
+            _joinRegisters.Add(Unknown);
+            _sets.Add(value, parts);
+        }
+
+        return value;
+    }
 
     public int BeforeInstruction(int instruction, int value)
     {
+        if (_sets.TryGetValue(value, out var parts))
+        {
+            return SetOf([.. parts.Select(part => BeforeInstruction(instruction, part))]);
+        }
+
         while (_origins[value] == instruction)
         {
             value = _parents[value];
@@ -310,7 +390,8 @@ internal sealed class Gen5LaneMasks
 
     // Follow a joined value back along the incoming edge.
     public int BeforeJoin(int predecessor, int block, int value) =>
-        _origins[value] == -1 - block ? _outs[predecessor]![_joinRegisters[value]] : value;
+        _sets.TryGetValue(value, out var parts) ? SetOf([.. parts.Select(part => BeforeJoin(predecessor, block, part))])
+        : _origins[value] == -1 - block ? _outs[predecessor]![_joinRegisters[value]] : value;
 
     private bool Solve()
     {

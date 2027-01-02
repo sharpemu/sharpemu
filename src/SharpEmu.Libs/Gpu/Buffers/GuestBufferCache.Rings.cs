@@ -70,6 +70,7 @@ public sealed partial class GuestBufferCache
         private void Resize(ulong capacity)
         {
             if (capacity == Buffer.Size || (IsStream && Buffer.HasRetentions)) return;
+            if (_usage == GpuBufferUsage.Upload) _cache.FinishSweepCopy(ParallelGuestCopy.Cause.Ring);
             var next = Create(capacity);
             _cache._retiredRings.Add(Buffer);
             Buffer = next;

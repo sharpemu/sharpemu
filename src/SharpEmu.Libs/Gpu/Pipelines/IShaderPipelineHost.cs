@@ -139,7 +139,9 @@ internal interface IShaderPipelineHost
     // The device was created with shaderFloat16 and converts f16 exactly under float controls (NativeFloat16Conversions).
     bool NativeFloat16Conversions => false;
     bool KeepsFloat16Denormals => false;
+    bool OrdersFloat16Zeros => false;
     bool ShaderDenormPreserveFloat32Supported => false;
+    bool ShaderDenormFlushFloat32Supported => false;
     // The device was created with VK_KHR_shader_fma shaderFmaFloat16 (ShaderCompileRequest.SupportsFmaFloat16).
     bool SupportsFmaFloat16 => false;
 

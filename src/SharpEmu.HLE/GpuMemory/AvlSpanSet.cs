@@ -75,6 +75,22 @@ public sealed class AvlSpanSet
         return node is not null && node.End >= address + size;
     }
 
+    public bool PublishedTryGetContaining(ulong address, out ulong start, out ulong end)
+    {
+        var node = Volatile.Read(ref _published);
+        while (node is not null && (address < node.Start || address >= node.End)) node = address < node.Start ? node.Left : node.Right;
+        (start, end) = node is null ? (0, 0) : (node.Start, node.End);
+        return node is not null;
+    }
+
+    public List<GuestSpan> GetPublishedOverlappingRanges(ulong address, ulong size)
+    {
+        ValidateRange(address, size);
+        var result = new List<GuestSpan>();
+        VisitOverlaps(Volatile.Read(ref _published), address, address + size, result);
+        return result;
+    }
+
     private SpanSnapshot? _snapshot = SpanSnapshot.Empty;
     private SpanSnapshot _built = SpanSnapshot.Empty;
     private ulong _changedStart = ulong.MaxValue;
@@ -161,6 +177,17 @@ public sealed class AvlSpanSet
             else return true;
         }
         return false;
+    }
+
+    public void ForEach(Action<ulong, ulong> visit) => Visit(_root, visit);
+
+    private static void Visit(Node? node, Action<ulong, ulong> visit)
+    {
+        for (; node is not null; node = node.Right)
+        {
+            Visit(node.Left, visit);
+            visit(node.Start, node.End - node.Start);
+        }
     }
 
     public SpanSnapshot Snapshot()

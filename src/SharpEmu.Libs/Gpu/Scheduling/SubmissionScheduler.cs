@@ -76,7 +76,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
     private List<nint> _deferredBuffers = new();
     private List<ulong> _deferredTicks = new();
     private readonly int[] _deferredEnds = new int[MaxDeferredSubmissions];
-    // A deferred slice ended without its own host-read barrier.
+    // A deferred recording ended without its own host-read barrier.
     private bool _hostReadTail;
     private static long _deferredSubmissions;
     private static long _batchedSubmissions;
@@ -343,6 +343,9 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
     public event Action? RecordingStarted;
 
+    // Complete outstanding host writes before either queue submission or handoff to the submit worker.
+    internal event Action? Submitting;
+
     public void Begin(SubmissionContext context)
     {
         ThrowIfDeferredSubmitFailed();
@@ -436,16 +439,20 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
 
         // The dependency before the timeline signal of the batch covers the host reads of this recording too.
         var hostRead = _device is not Vulkan.VulkanTickDevice;
-        // A barrier-only prologue can use an immutable simultaneous-use primary.
+        // A barrier-only prologue can use an immutable simultaneous-use primary. An empty prologue
+        // needs none when a trailing recording already gives this deferred tick a buffer.
         // The current recording stays open and has not issued any native commands.
+        var staysOpen = false;
         nint barrierBuffer = 0;
         if ((_submitted is null || SubmissionCallbackOnlyRetiresResources) &&
             _device is Vulkan.VulkanTickDevice device &&
             _command.TryGetBarrierOnlyRecording(out var barrier))
         {
-            barrierBuffer = device.GetBarrierBuffer(barrier, hostRead, MemoryBarrierRecorder);
+            var emptyPrologue = barrier is null && !trailing.IsEmpty && device.CommandProfile is null;
+            if (!emptyPrologue) barrierBuffer = device.GetBarrierBuffer(barrier, hostRead, MemoryBarrierRecorder);
+            staysOpen = emptyPrologue || barrierBuffer != 0;
         }
-        if (barrierBuffer == 0) _command.End(hostRead);
+        if (!staysOpen) _command.End(hostRead);
         ulong tick;
         lock (_operationLock)
         {
@@ -467,7 +474,8 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        _deferredBuffers.Add(barrierBuffer != 0 ? barrierBuffer : _command.Buffer);
+        if (!staysOpen) _deferredBuffers.Add(_command.Buffer);
+        else if (barrierBuffer != 0) _deferredBuffers.Add(barrierBuffer);
         _hostReadTail |= !hostRead;
         foreach (var recording in trailing)
         {
@@ -478,7 +486,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         _deferredEnds[_deferredTicks.Count] = _deferredBuffers.Count;
         _deferredTicks.Add(tick);
         NoteReserved(tick, System.Diagnostics.Stopwatch.GetTimestamp(), submitted: false);
-        if (barrierBuffer == 0) _command.Submitted(tick);
+        if (!staysOpen) _command.Submitted(tick);
         foreach (var recording in trailing)
         {
             recording.Submitted(tick);
@@ -504,7 +512,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             }
         }
 
-        if (barrierBuffer == 0)
+        if (!staysOpen)
         {
             BeginNextCommandBuffer();
         }
@@ -562,6 +570,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             _hostReadTail = false;
         }
 
+        Submitting?.Invoke();
         worker.HandOff(readbackEnd, readbackTick);
     }
 
@@ -620,14 +629,22 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
             throw Fatal("Cannot finish memory access from a GPU completion callback.");
         }
 
-        lock (_operationLock)
+        // The card is done with everything up to the last drain, and while nothing was recorded since, the completion actions queued
+        // after it have nothing left to wait for: they run here without another submission. Parked ones wait for slices, not for the card.
+        for (;;)
         {
-            // Reuse a completed drain only while its next command buffer and callback queues stay unused.
-            if (_lastMemoryDrainTick == CurrentTick && !_command.IsInvalid && !_command.HasPendingCommands &&
-                _pending.Count == 0 && _priority.Count == 0 && !_priorityActive)
+            TickWork operation;
+            lock (_operationLock)
             {
-                return;
+                if (_lastMemoryDrainTick != CurrentTick || _command.IsInvalid || _command.HasPendingCommands ||
+                    _priority.Count != 0 || _priorityActive) break;
+                if (_pending.Count == 0) return;
+                if (_pending.Peek().MemoryPublication) break;
+                operation = _pending.Dequeue();
             }
+
+            HandleReaders.AwaitBefore(operation.ReaderStamp);
+            RunDeferredCallback(operation.Callback);
         }
 
         var tick = CurrentTick;
@@ -988,6 +1005,7 @@ public sealed partial class SubmissionScheduler : IGpuTickScheduler, IDisposable
         }
 
         _prepareSubmit?.Invoke(submit);
+        Submitting?.Invoke();
         var readback = AsyncReadback;
         var waitsForReadback = readback is { HasWriteWait: true };
         if (waitsForReadback)

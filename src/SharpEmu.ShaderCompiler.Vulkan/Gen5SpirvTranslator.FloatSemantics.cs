@@ -9,6 +9,8 @@ public static partial class Gen5SpirvTranslator
     {
         private uint EmitFlushF32DenormToSignedZero(uint value)
         {
+            // Under DenormFlushToZero the instruction that takes the value flushes it.
+            if (_request.FlushFloat32Denormals) return value;
             var bits = Bitcast(_uintType, value);
             // Both signed zeros already consist of their sign bit alone.
             return Bitcast(_floatType, SelectU(HasZeroExponent(value), BitwiseAnd(bits, UInt(0x8000_0000)), bits));

@@ -346,8 +346,8 @@ public sealed class Gen5ImageTests
 
     // A function decodes the map once, in its entry block, the half-float flag included; each further store adds a pick
     // and a select per channel. A float store (16_16_16_16_FLOAT here) also keeps the console's half range when the flag
-    // is set: each channel's value takes a range compare and two selects (SaturateToHalfRange), which depend on the
-    // stored value and so are per store. An integer store (32_32_32_32_UINT) has no such step.
+    // is set, in its own branch: each channel's value takes a range compare and a select (SaturateToHalfRange), which depend
+    // on the stored value and so are per store. An integer store (32_32_32_32_UINT) has no such step.
     [Theory]
     [InlineData(75u, 0)]
     [InlineData(71u, 4)]
@@ -360,7 +360,7 @@ public sealed class Gen5ImageTests
         int Count(IReadOnlyList<ParsedSpirvInstruction> module, SpirvOp opcode) => module.Count(item => item.Opcode == opcode);
         Assert.Equal(2, Count(two, SpirvOp.ImageWrite));
         Assert.Equal(8, Count(two, SpirvOp.VectorExtractDynamic));
-        Assert.Equal(Count(one, SpirvOp.Select) + 4 + 2 * saturatedChannels, Count(two, SpirvOp.Select));
+        Assert.Equal(Count(one, SpirvOp.Select) + 4 + saturatedChannels, Count(two, SpirvOp.Select));
         Assert.Equal(Count(one, SpirvOp.ULessThan) + saturatedChannels, Count(two, SpirvOp.ULessThan));
         foreach (var decode in new[] { SpirvOp.BitFieldUExtract, SpirvOp.BitwiseXor })
         {
