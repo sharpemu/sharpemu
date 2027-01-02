@@ -2228,7 +2228,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public readonly record struct GuestBytesMark(long HostWrites, long GpuChanges);
 
-    public GuestBytesMark MarkGuestBytes() => new(HostWrites.Ordinal, GpuRangeChanges.Ordinal);
+    public GuestBytesMark MarkGuestBytes()
+    {
+        HostWrites.TrackPartlyWrittenBlocks();
+        GpuRangeChanges.TrackPartlyWrittenBlocks();
+        return new(HostWrites.Ordinal, GpuRangeChanges.Ordinal);
+    }
 
     public bool GuestBytesChangedSince(ulong guestAddress, ulong size, in GuestBytesMark mark) =>
         HostWrites.WrittenSince(guestAddress, size, mark.HostWrites) || GpuRangeChanges.WrittenSince(guestAddress, size, mark.GpuChanges);
