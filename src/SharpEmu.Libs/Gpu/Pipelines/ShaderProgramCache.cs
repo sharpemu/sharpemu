@@ -2305,7 +2305,9 @@ internal sealed partial class ShaderProgramCache
             ConstantFill = source.Stage == ShaderStage.Compute ? ConstantFillDetector.Detect(program) : null,
             BoundedFill = source.Stage == ShaderStage.Compute ? BoundedFillDetector.Detect(program) : null,
             HtileMaskShader = source.Stage == ShaderStage.Compute && source.Registered.Frontend is null ? HtileMaskShader.Detect(program) : null,
-            BoundedCopy = source.Stage == ShaderStage.Compute ? BoundedFillDetector.DetectCopy(program, source.Hash) : null,
+            BoundedCopy = source.Stage != ShaderStage.Compute ? null
+                : source.Registered.Frontend is { } frontend ? frontend.DetectWordCopy(_context, source.Registered)
+                : BoundedFillDetector.DetectCopy(program, source.Hash),
             HtileMaskedFill = source.Stage == ShaderStage.Compute ? HtileMaskedFillDetector.Detect(program) : null,
             StoresUniformValues = source.Stage == ShaderStage.Compute && GuardedStoreDetector.StoresOnlyUniformValues(program),
             EmbeddedFetch = fetch,

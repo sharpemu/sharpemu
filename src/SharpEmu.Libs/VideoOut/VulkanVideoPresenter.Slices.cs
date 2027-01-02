@@ -48,6 +48,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
+    private static readonly ThreadCounter _frontendTexturesRefreshed = new();
 
     internal enum RenderReadSource
     {
@@ -153,7 +154,7 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"bda_sweeps={Interlocked.Exchange(ref GuestBufferCache.BdaSweeps, 0)}/skipped:{Interlocked.Exchange(ref GuestBufferCache.BdaSweepsSkipped, 0)}/bounded:{Interlocked.Exchange(ref GuestBufferCache.BdaBoundedPreparations, 0)}/touches:{Interlocked.Exchange(ref GuestBufferCache.BdaTouches, 0)} gpu_memory_owners={Interlocked.Exchange(ref GuestBufferCache.CoverageOwners, 0)} bda_faults=guest:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOnGuestMemory, 0)},unmapped:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOffGuestMemory, 0)} bda_writes=pages:{Interlocked.Exchange(ref BdaFaultProcessor.DeviceAddressWritePages, 0)},ranges:{Interlocked.Exchange(ref GuestBufferCache.DeviceAddressWriteRanges, 0)},deferred:{Interlocked.Exchange(ref GuestBufferCache.RetirementsDeferredForWriteScan, 0)} heap_table_replans={Interlocked.Exchange(ref SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.HeapRecordTableReplans, 0)} retired_buffers={Interlocked.Exchange(ref GuestBufferCache.RetiredBuffers, 0)} {GuestFramePacer.TakeReport()} ") + GuestBufferCache.TakeHeldSliceUseReport() + " " +
         FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} invalid_reasons={TakeSegmentRefusals()} ") +
         FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} rests_promoted={_restsPromoted.Take()} native_clears_followed={_nativeClearsFollowed.Take()} ") +
-        FormattableString.Invariant($"{GuestBufferCache.TakeMirrorReport()} kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
+        FormattableString.Invariant($"{GuestBufferCache.TakeMirrorReport()} kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures=refreshed:{_frontendTexturesRefreshed.Take()}/stale:{_frontendTexturesStale.Take()} ") +
         FormattableString.Invariant($"slice_items={_sliceItems.Take()} serial_items={_serialItems.Take()} join_wait_ms={_sliceWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"image_barriers={ImageAccessState.Barriers.Take()}/elided:{ImageAccessState.BarriersElided.Take()} ") +
         FormattableString.Invariant($"relay_in_wait={_relayInWait.Take()}/{_relayInWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms ") +
@@ -1350,11 +1351,15 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var (frontend, words) in requests.FrontendTextures)
             {
-                if (!frontend.IsTexturePrepared(words, ordered: true, out _, out _))
+                if (frontend.IsTexturePrepared(words, ordered: true, out _, out _)) continue;
+                EnsureBatchedGuestCommands();
+                if (!frontend.PrepareTexture(words))
                 {
                     _frontendTexturesStale.Increment();
                     return RefuseSegment(2);
                 }
+
+                _frontendTexturesRefreshed.Increment();
             }
 
             var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;

@@ -426,7 +426,7 @@ internal static unsafe class DirectDraws
         if (program.WritesDeviceAddresses || (program.Frontend is not null && (program.UsesDeviceAddresses || layout.UsesBindlessHeap))) return "device_addresses";
         if (layout.UsesBufferLengths || layout.UsesTessellationData || layout.UsesDispatchThreadLimits) return "parameters";
         if (layout.MipStatisticsCount != 0) return "mip_statistics";
-        if (Array.Exists(program.Buffers, static buffer => buffer.Written)) return "written_buffer";
+        if (WritesBuffer(program, stage.Resources.Buffers)) return "written_buffer";
         foreach (var descriptor in layout.Descriptors)
         {
             if (ImageDescriptorBinding.ResourceClass(descriptor.Kind) == ShaderCompiler.Resources.ImageResourceClass.None &&
@@ -435,6 +435,19 @@ internal static unsafe class DirectDraws
         }
 
         return null;
+    }
+
+    private static bool WritesBuffer(ShaderProgramInfo program, uint[][] descriptors)
+    {
+        for (var index = 0; index < program.Buffers.Length; index++)
+        {
+            if (!program.Buffers[index].Written) continue;
+            if (index >= descriptors.Length || descriptors[index].Length < 4) return true;
+            var descriptor = BufferDescriptorWords.From(descriptors[index]);
+            if (descriptor.Address != 0 && descriptor.Footprint() != 0) return true;
+        }
+
+        return false;
     }
 
     private static bool IsExtendedBinding(DescriptorBindingKind kind) =>
@@ -587,6 +600,7 @@ internal static unsafe class DirectDraws
             foreach (var offset in offsets) record.IndirectBytes = Math.Max(record.IndirectBytes, offset + 20u);
         }
 
+        record.Dynamic = record.Dynamic with { DepthMinBounds = draw.DepthBoundsMin, DepthMaxBounds = draw.DepthBoundsMax };
         var programs = template.State.Programs;
         var state = variant.State;
         var vertex = StageOf(state.Vertex!, words, programs.VertexInput.Stage);
@@ -600,7 +614,6 @@ internal static unsafe class DirectDraws
             Pixel = programs.Pixel,
             MeshInput = programs.MeshInput,
             DisableBlending = programs.DisableBlending,
-        record.Dynamic = record.Dynamic with { DepthMinBounds = draw.DepthBoundsMin, DepthMaxBounds = draw.DepthBoundsMax };
             DropUnwrittenColorTargets = programs.DropUnwrittenColorTargets,
         };
     }

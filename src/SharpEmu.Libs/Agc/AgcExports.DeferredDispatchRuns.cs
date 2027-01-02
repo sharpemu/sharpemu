@@ -323,15 +323,17 @@ public static partial class AgcExports
 
                 var kept = _owner._pipelines!.FindWorkerRebind(compute, initiator, gpuThreadCounts);
                 // An open run may still roll back, including the register writes after its first dispatch.
-                if (kept is not null && !IsOpen && DirectDrawsEnabled && _owner.Producing)
+                var direct = IsOpen || !DirectDrawsEnabled || !_owner.Producing ? null
+                    : kept ?? _owner._pipelines.FindFrontendRebind(compute, initiator, gpuThreadCounts, _owner._host.DirectOrder + _owner._directSubmissions);
+                if (direct is not null)
                 {
-                    if (ShaderPipelineCache.NeedsIdentityCheck(kept))
+                    if (ReferenceEquals(direct, kept) && ShaderPipelineCache.NeedsIdentityCheck(direct))
                     {
-                        kept.Program = null;
+                        direct.Program = null;
                         return DeferredIssue.NotEligible;
                     }
 
-                    if (_owner._pipelines.TryDirectDispatch(_owner._host, kept, compute, groupsX, groupsY, groupsZ, indirect) is { } program)
+                    if (_owner._pipelines.TryDirectDispatch(_owner._host, direct, compute, groupsX, groupsY, groupsZ, indirect) is { } program)
                     {
                         state.FrameDispatchCount++;
                         // As GpuCommandInterpreter.DispatchIndirectAt: a later dispatch of the record may still need the counts this one overwrites.

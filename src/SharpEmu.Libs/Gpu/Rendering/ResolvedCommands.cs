@@ -320,6 +320,8 @@ internal sealed class ResolvedDispatch
     public HtileDepthClear? MaskedHtileClear;
     public BoundedCopyCandidate? BoundedCopy;
     public bool DeviceCopy;
+    public KnownGpuWrite? CopiedWords;
+    public KnownGpuWrite? KnownWrite => CopiedWords ?? Program.KnownWrite;
     public ComputeImageClear? ImageClear;
     // The HTile range a masked fill clears the depth of (RenderExecutor.DecodeHtileDepthClear).
     public (ulong Address, ulong Size)? HtileDepthClear;
@@ -350,6 +352,7 @@ internal sealed class ResolvedDispatch
         MaskedHtileClear = null;
         BoundedCopy = null;
         DeviceCopy = false;
+        CopiedWords = null;
         ImageClear = null;
         HtileDepthClear = null;
         HasStorageWrites = false;

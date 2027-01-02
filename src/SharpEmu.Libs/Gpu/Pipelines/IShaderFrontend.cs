@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Numerics;
+using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -44,6 +45,7 @@ public interface IShaderFrontend
         }
     }
     ImageDescriptorNormalizer? NormalizeImageDescriptor => null;
+    Vector256<uint> ImageStatisticsMask => default;
     Func<ImageDimension, uint, ImageDimension>? SpecializeSampledImageDimension => null;
     bool SamplerSelectedImageViews => false;
     Silk.NET.Vulkan.Format SelectSampledViewFormat(ReadOnlySpan<uint> image, ReadOnlySpan<uint> sampler) =>
@@ -72,6 +74,8 @@ public interface IShaderFrontend
         source = destination = default;
         return false;
     }
+    bool MayCopyImage(RegisteredShader shader) => false;
+    BoundedCopy? DetectWordCopy(CpuContext context, RegisteredShader shader) => null;
     RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default);
     bool TakesContinuationFromUserData(CpuContext context, ulong codeAddress) => false;
     RegisteredShader? ReadMergedHull(CpuContext context, ulong localAddress, ulong hullAddress, ReadOnlySpan<uint> userData) => null;

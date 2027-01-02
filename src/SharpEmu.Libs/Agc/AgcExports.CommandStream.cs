@@ -196,7 +196,7 @@ public static partial class AgcExports
 
                 var sink = owner.Sink!;
                 if (!record.Skipped && record.IndirectArgumentsAddress == 0 && record.GroupsX != 0 && record.GroupsY != 0 && record.GroupsZ != 0 &&
-                    record.Program.KnownWrite is { } known)
+                    record.KnownWrite is { } known)
                 {
                     sink.NoteKnownWrite(known, record.Sequence);
                 }
@@ -229,8 +229,7 @@ public static partial class AgcExports
                 {
                     sink.NoteMetadataWrite(sequence, bounded.Address, bounded.Size, bounded.Value);
                 }
-
-                if (record.BoundedCopy is { } copy)
+                else if (record.BoundedCopy is { } copy)
                 {
                     sink.NoteMetadataWrite(sequence, copy.Destination, copy.Words * sizeof(uint));
                 }

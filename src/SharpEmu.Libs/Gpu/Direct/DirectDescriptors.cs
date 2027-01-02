@@ -33,13 +33,15 @@ internal sealed unsafe class DirectDescriptors
         }
 
         var offsets = table.SourceOffsets;
+        var statistics = frontend.ImageStatisticsMask;
         for (var index = table.BufferCount; index < table.BufferCount + table.ImageCount; index++)
         {
             if (offsets[index + 1] - offsets[index] != ImageWords) return false;
             var descriptor = words + offsets[index];
             var raw = Vector256.Load(descriptor);
-            digest.Add(raw.AsUInt64()[0], raw.AsUInt64()[1]);
-            digest.Add(raw.AsUInt64()[2], raw.AsUInt64()[3]);
+            var state = Vector256.AndNot(raw, statistics).AsUInt64();
+            digest.Add(state[0], state[1]);
+            digest.Add(state[2], state[3]);
             if (raw != Vector256<uint>.Zero && !TryNormalizeImage(stage, frontend, raw, descriptor)) return false;
         }
 

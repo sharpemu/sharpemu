@@ -185,6 +185,16 @@ public sealed partial class RenderExecutor
                 Record(record);
                 return;
             }
+
+            if (!record.DeviceCopy && record.BoundedCopy is { Words: <= MaximumKnownCopyWords } knownCopy && PostedWordCopyEnabled &&
+                _host.ReadWordCopy(knownCopy.Destination, knownCopy.Source, knownCopy.Modulus, knownCopy.Words) is { } copied)
+            {
+                record.CopiedWords = new KnownGpuWrite(knownCopy.Destination, copied, copied.Length);
+                if (copied.AsSpan().IndexOfAnyExcept(copied[0]) < 0)
+                {
+                    record.BoundedFill ??= new ConstantFillCandidate(knownCopy.Destination, knownCopy.Words * sizeof(uint), copied[0]);
+                }
+            }
         }
 
         if (useThreadDimensions && !gpuThreadCounts)
@@ -1073,9 +1083,25 @@ public sealed partial class RenderExecutor
             }
         }
 
-        if (!TryResolveFillWord(copy.Count, userData, out var count) || !TryResolveFillWord(copy.Modulus, userData, out var modulus))
+        if (!TryResolveFillWord(copy.Count, userData, out var count, program.Frontend) ||
+            !TryResolveFillWord(copy.Modulus, userData, out var modulus, program.Frontend))
         {
             return Refuse<BoundedCopyCandidate>(program, "copy range unreadable");
+        }
+
+        if (copy.ModulusIsMask)
+        {
+            var mask = modulus;
+            modulus = unchecked(mask + 1);
+            if ((mask & modulus) != 0)
+            {
+                return Refuse<BoundedCopyCandidate>(program, $"copy index mask 0x{mask:X}");
+            }
+        }
+
+        if (program.Frontend is { } frontend && !(TryNormalizeWordBuffer(frontend, sourceWords) && TryNormalizeWordBuffer(frontend, destinationWords)))
+        {
+            return Refuse<BoundedCopyCandidate>(program, "copy descriptor untranslatable");
         }
 
         var source = BufferDescriptorWords.From(sourceWords);
@@ -1098,9 +1124,25 @@ public sealed partial class RenderExecutor
         return new BoundedCopyCandidate(destination.Address, source.Address, modulus, words);
     }
 
+    private const ulong MaximumKnownCopyWords = 1 << 14;
+
     private static readonly bool BoundedCopyEnabled = Environment.GetEnvironmentVariable("SHARPEMU_HOST_BOUNDED_COPY") != "0";
 
     private static readonly bool PostedWordCopyEnabled = Environment.GetEnvironmentVariable("SHARPEMU_POSTED_WORD_COPY") != "0";
+
+    private static bool TryNormalizeWordBuffer(Pipelines.IShaderFrontend frontend, Span<uint> words)
+    {
+        if (!frontend.TryNormalizeBuffer(words) || (words[3] & 7) != SelectRed)
+        {
+            return false;
+        }
+
+        words[3] &= ~OutOfBoundsMask;
+        return true;
+    }
+
+    private const uint SelectRed = 4;
+    private const uint OutOfBoundsMask = 3u << 28;
 
     private static bool IsPlainWordBuffer(BufferDescriptorWords descriptor) =>
         descriptor.Stride == sizeof(uint) && !descriptor.SwizzleEnabled && !descriptor.AddThreadId && descriptor.OutOfBounds == 0 &&
@@ -1113,7 +1155,7 @@ public sealed partial class RenderExecutor
         return null;
     }
 
-    private bool TryResolveFillWord(Pipelines.FillWord word, ReadOnlySpan<uint> userData, out uint value)
+    private bool TryResolveFillWord(Pipelines.FillWord word, ReadOnlySpan<uint> userData, out uint value, Pipelines.IShaderFrontend? frontend = null)
     {
         value = 0;
         switch (word.Source)
@@ -1133,7 +1175,14 @@ public sealed partial class RenderExecutor
                     return false;
                 }
 
-                var resource = BufferDescriptorWords.From(userData.Slice((int)word.Register, 4));
+                Span<uint> words = stackalloc uint[4];
+                userData.Slice((int)word.Register, 4).CopyTo(words);
+                if (frontend is not null && !frontend.TryNormalizeBuffer(words))
+                {
+                    return false;
+                }
+
+                var resource = BufferDescriptorWords.From(words);
                 var size = resource.Stride == 0 ? resource.RecordCount : (ulong)resource.Stride * resource.RecordCount;
                 var offset = (ulong)word.Offset & ~3ul;
                 if (offset > size || size - offset < sizeof(uint))

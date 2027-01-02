@@ -404,9 +404,6 @@ internal static unsafe partial class VulkanVideoPresenter
             return mapped;
         }
 
-        // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
-        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse,
-            bool allowUnmappedStart = false)
         private struct ClampedRange
         {
             public ulong Address;
@@ -427,9 +424,9 @@ internal static unsafe partial class VulkanVideoPresenter
         [ThreadStatic]
         private static ClampedRanges? t_clampedRanges;
 
-        {
-            sparse = false;
-            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
+        // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
+        private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse,
+            bool allowUnmappedStart = false)
         {
             var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
             if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current is not { } memory)
@@ -456,9 +453,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private ulong FindMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, bool candidate, out bool sparse,
             bool allowUnmappedStart)
+        {
+            sparse = false;
+            candidate &= size <= GuestBufferCache.SparseSpanLimit;
+            using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
             var valid = address != 0 && size != 0 && size <= ulong.MaxValue - address;
-            candidate &= size <= GuestBufferCache.SparseSpanLimit;
             var prefix = valid ? _guestMemory.ReadableBytes(address, size) : 0;
             if (valid && prefix == size)
             {
@@ -2674,6 +2674,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public uint[]? ReadWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
+            _worker ? null : _presenter.ReadWordCopy(destination, source, sourceWords, words);
 
         public bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size)
         {

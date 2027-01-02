@@ -1465,7 +1465,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // prediction itself on the command thread (CanDefer).
     internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false)
     {
-        if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
+        return _registry.HasFrontend ? null : FindKeptCompute(compute, dispatchInitiator, gpuThreadCounts);
+    }
+
+    private static KeptComputeProgram? FindKeptCompute(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts)
+    {
+        if (_keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
             return null;
         }
@@ -2399,6 +2404,10 @@ internal sealed class KeptComputeProgram
     public ShaderResourcePlan? DirectPlan;
     public Direct.DirectTable? Table;
     public ComputeProgram? Program;
+    public RegisteredShader? CodeShader;
+    public (ulong Address, uint SizeBytes)[] CodeRanges = [];
+    public long CodeOrder = long.MinValue;
+    public int CodeStamp;
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;
     public Gen5ComputeSystemRegisters SystemRegisters;

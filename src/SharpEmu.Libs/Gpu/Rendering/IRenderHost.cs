@@ -464,6 +464,8 @@ public interface IRenderHost
 
     bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => false;
 
+    uint[]? ReadWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) => null;
+
     void NoteGpuWordCopy(ulong destination, ulong size) { }
     bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size) => false;
     void MirrorDeviceCopy(ulong destination, ulong source, ulong size) { }
