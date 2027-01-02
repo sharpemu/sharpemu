@@ -3,6 +3,9 @@
 
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Kernel;
 
@@ -12,6 +15,13 @@ public static partial class Ngs2Exports
 {
     private sealed record RenderTarget(ulong Address, uint Type, int Channels, float[] Samples);
     private sealed record VoiceCallback(ulong Handler, ulong Data, ulong Voice, uint Flag, WaveBlock Block);
+
+    private const int PcmCacheFrameLimit = 1025;
+    private const int MaximumChannels = 8;
+    private static readonly float[] SurroundToMono = [.70710677f, .70710677f, 1f, 0f, .5f, .5f, .5f, .5f];
+    private static readonly float[] Gen5WideSurroundToMono = [.70710677f, .70710677f, 1f, 0f, .70710677f, .70710677f, .70710677f, .70710677f];
+    private static readonly List<VoiceState> ActiveBuses = [];
+    private static readonly List<VoiceState> BusOrder = [];
 
     private static int PcmSampleBytes(uint type) => type switch
     {
@@ -53,6 +63,8 @@ public static partial class Ngs2Exports
         {
             lock (StateGate)
             {
+                var started = RenderStatisticsEnabled ? Stopwatch.GetTimestamp() : 0;
+                var mixedVoices = 0;
                 if (!Systems.TryGetValue(systemHandle, out system!)) return OrbisNgs2ErrorInvalidSystemHandle;
                 Span<byte> info = stackalloc byte[RenderBufferInfoSize];
                 for (uint index = 0; index < count; index++)
@@ -73,32 +85,42 @@ public static partial class Ngs2Exports
                     infoAddress += RenderBufferInfoSize;
                 }
 
-                foreach (var (handle, voice) in Voices)
+                try
                 {
-                    if (!voice.Playing || voice.Paused || PcmSampleBytes(voice.WaveformType) == 0 && voice.WaveformType is not (0x1c or 0x40) ||
-                        !Racks.TryGetValue(voice.RackHandle, out var rack) || rack.SystemHandle != systemHandle) continue;
-                    var samples = ArrayPool<float>.Shared.Rent(system.GrainSamples * voice.Channels);
-                    try
+                    foreach (var (handle, voice) in Voices)
                     {
-                        samples.AsSpan(0, system.GrainSamples * voice.Channels).Clear();
-                        var result = MixVoice(ctx, handle, voice, system, samples);
-                        if (result != 0)
+                        if (!voice.Playing || voice.Paused && voice.PauseFade != PauseFade.Out || PcmSampleBytes(voice.WaveformType) == 0 && !IsCompressed(voice.WaveformType) ||
+                            !Racks.TryGetValue(voice.RackHandle, out var rack) || rack.SystemHandle != systemHandle) continue;
+                        var samples = ArrayPool<float>.Shared.Rent(system.GrainSamples * voice.Channels);
+                        try
                         {
-                            voice.ErrorCode = result;
-                            voice.Playing = false;
-                            voice.Stopped = true;
-                            continue;
+                            samples.AsSpan(0, system.GrainSamples * voice.Channels).Clear();
+                            var result = MixVoice(ctx, handle, voice, system, samples);
+                            if (result != 0)
+                            {
+                                voice.ErrorCode = result;
+                                voice.Playing = false;
+                                voice.Stopped = true;
+                                continue;
+                            }
+                            voice.Envelope.Apply(samples.AsSpan(0, system.GrainSamples * voice.Channels), voice.Channels);
+                            ApplyPauseFade(voice, samples.AsSpan(0, system.GrainSamples * voice.Channels));
+                            if (voice.Playing && voice.Envelope.Released) EndVoice(voice, voice.Envelope.KillWhenReleased);
+                            mixedVoices++;
+                            RouteVoice(systemHandle, system, voice, samples, targets);
                         }
-                        RouteVoice(systemHandle, voice, samples, voice.Channels, system.GrainSamples, targets, []);
+                        finally { ArrayPool<float>.Shared.Return(samples); }
                     }
-                    finally { ArrayPool<float>.Shared.Return(samples); }
+                    RouteBuses(systemHandle, system, targets);
                 }
+                finally { ReleaseBuses(); }
 
                 foreach (var target in targets)
                 {
                     var result = WriteOutput(ctx, target, system.GrainSamples);
                     if (result != 0) return result;
                 }
+                if (RenderStatisticsEnabled) RecordRender(started, mixedVoices);
             }
             // Guest callbacks may enqueue more blocks or query voices. Never run them under StateGate.
             DeliverCallbacks(ctx, system);
@@ -112,12 +134,13 @@ public static partial class Ngs2Exports
 
     private static int MixVoice(CpuContext ctx, ulong handle, VoiceState voice, SystemState system, float[] output)
     {
-        var sampleBytes = voice.WaveformType is 0x1c or 0x40 ? 2 : PcmSampleBytes(voice.WaveformType);
+        var compressed = IsCompressed(voice.WaveformType);
+        var sampleBytes = compressed ? 2 : PcmSampleBytes(voice.WaveformType);
         var frameBytes = sampleBytes * voice.Channels;
         // Guest streaming rings reuse buffers while their prefetched tail is still being rendered.
-        if (voice.PcmCache.Length < 1025 * frameBytes)
+        if (voice.PcmCache.Length < PcmCacheFrameLimit * voice.Channels)
         {
-            voice.PcmCache = new byte[1025 * frameBytes];
+            voice.PcmCache = new float[PcmCacheFrameLimit * voice.Channels];
             voice.PcmCacheBlock = null;
         }
         var cache = voice.PcmCache;
@@ -125,7 +148,6 @@ public static partial class Ngs2Exports
         var cacheFirst = voice.PcmCacheFirst;
         var cacheFrames = voice.PcmCacheFrames;
         var step = voice.SourceRate / (double)system.SampleRate * voice.Pitch;
-        var atrac9Config = voice.Atrac9?.Config;
         Span<byte> joinFrame = stackalloc byte[8 * sizeof(double)];
         try
         {
@@ -135,8 +157,7 @@ public static partial class Ngs2Exports
                 if (voice.Blocks.Count == 0) break;
                 var block = voice.Blocks.Peek();
                 var sourceFrame = (long)voice.Position;
-                if (atrac9Config is not null && !DecodeAtrac9Samples(voice, block, atrac9Config,
-                    (uint)Math.Min(sourceFrame + 1, block.Frames - 1) + block.Skip))
+                if (compressed && !DecodeSamples(ctx, voice, block, (uint)Math.Min(sourceFrame + 1, block.Frames - 1) + block.Skip))
                 {
                     voice.Playing = false;
                     voice.Stopped = true;
@@ -146,9 +167,9 @@ public static partial class Ngs2Exports
                     Math.Min(sourceFrame + 1, block.Frames - 1) >= cacheFirst + cacheFrames)
                 {
                     cacheFirst = sourceFrame;
-                    cacheFrames = (int)Math.Min(1025L, block.Frames - sourceFrame);
-                    if (block.Decoded is null && !ctx.Memory.TryRead(block.Address + (block.Skip + (ulong)sourceFrame) * (uint)frameBytes,
-                        cache.AsSpan(0, cacheFrames * frameBytes)))
+                    cacheFrames = (int)Math.Min((long)PcmCacheFrameLimit, block.Frames - sourceFrame);
+                    if (block.Decoded is null && !TryReadPcm(ctx, block.Address + (block.Skip + (ulong)sourceFrame) * (uint)frameBytes,
+                        voice.WaveformType, sampleBytes, cache.AsSpan(0, cacheFrames * voice.Channels)))
                     {
                         cachedBlock = null;
                         voice.Playing = false;
@@ -156,6 +177,16 @@ public static partial class Ngs2Exports
                         break;
                     }
                     cachedBlock = block;
+                }
+                var run = block.Decoded is { } decoded
+                    ? MixRun<short>(voice, block, decoded.AsSpan(0, block.DecodedFrames * voice.Channels),
+                        (long)block.DecodedOffset - block.Skip, step, output, frame, system.GrainSamples)
+                    : MixRun<float>(voice, block, cache.AsSpan(0, cacheFrames * voice.Channels), cacheFirst, step, output, frame, system.GrainSamples);
+                if (run > 0)
+                {
+                    CountConsumed(voice, sourceFrame, frameBytes);
+                    frame += run - 1;
+                    continue;
                 }
                 var relative = (int)(sourceFrame - cacheFirst);
                 var next = Math.Min(relative + 1, cacheFrames - 1);
@@ -167,8 +198,7 @@ public static partial class Ngs2Exports
                     join = block.Repeats != 0 ? block : voice.Blocks.ElementAtOrDefault(1);
                     if (join is not null && (join.Frames == 0 || !ReferenceEquals(join, block) && !join.JoinPrevious))
                         join = null;
-                    if (join is not null && atrac9Config is not null && !ReferenceEquals(join, block) &&
-                        !DecodeAtrac9Samples(voice, join, atrac9Config, join.Skip))
+                    if (join is not null && compressed && !ReferenceEquals(join, block) && !DecodeSamples(ctx, voice, join, join.Skip))
                         return InvalidWaveformFormat;
                     if (join is not null && join.Decoded is null &&
                         !ctx.Memory.TryRead(join.Address + (ulong)join.Skip * (uint)frameBytes, joinFrame[..frameBytes]))
@@ -178,22 +208,20 @@ public static partial class Ngs2Exports
                 {
                     var a = block.Decoded is { } pcm
                         ? pcm[((long)block.Skip + sourceFrame - block.DecodedOffset) * voice.Channels + channel] / 32768f
-                        : ReadPcm(cache.AsSpan(relative * frameBytes + channel * sampleBytes, sampleBytes), voice.WaveformType);
+                        : cache[relative * voice.Channels + channel];
                     var b = block.Decoded is { } nextPcm
                         ? nextPcm[((long)block.Skip + Math.Min(sourceFrame + 1, block.Frames - 1) - block.DecodedOffset) * voice.Channels + channel] / 32768f
-                        : ReadPcm(cache.AsSpan(next * frameBytes + channel * sampleBytes, sampleBytes), voice.WaveformType);
+                        : cache[next * voice.Channels + channel];
                     if (join is not null)
-                        b = atrac9Config is not null && ReferenceEquals(join, block) && block.LoopFirstSample is { } firstSample
+                        b = ReferenceEquals(join, block) && block.LoopFirstSample is { } firstSample
                             ? firstSample[channel] / 32768f
                             : join.Decoded is { } joinPcm
                             ? joinPcm[((long)join.Skip - join.DecodedOffset) * voice.Channels + channel] / 32768f
                             : ReadPcm(joinFrame.Slice(channel * sampleBytes, sampleBytes), voice.WaveformType);
                     output[frame * voice.Channels + channel] = a + (b - a) * fraction;
                 }
-                var advanced = (ulong)((long)(voice.Position + step) - sourceFrame);
-                voice.DecodedSamples += advanced;
-                if (voice.WaveformType != 0x40) voice.DecodedBytes += advanced * (uint)frameBytes;
                 voice.Position += step;
+                CountConsumed(voice, sourceFrame, frameBytes);
             }
             AdvanceBlocks(voice, handle, system);
             return 0;
@@ -206,6 +234,68 @@ public static partial class Ngs2Exports
         }
     }
 
+    private static void CountConsumed(VoiceState voice, long firstFrame, int frameBytes)
+    {
+        var advanced = (ulong)((long)voice.Position - firstFrame);
+        voice.DecodedSamples += advanced;
+        if (!IsCompressed(voice.WaveformType)) voice.DecodedBytes += advanced * (uint)frameBytes;
+    }
+
+    private static bool DecodeSamples(CpuContext ctx, VoiceState voice, WaveBlock block, uint sample) =>
+        voice.Atrac9?.Config is { } config
+            ? DecodeAtrac9Samples(voice, block, config, sample)
+            : DecodeVagSamples(ctx, voice, block, sample);
+
+    private static int MixRun<T>(VoiceState voice, WaveBlock block, ReadOnlySpan<T> pcm, long pcmFirst, double step,
+        float[] output, int firstFrame, int grainFrames) where T : unmanaged
+    {
+        var channels = voice.Channels;
+        var limit = Math.Min((long)block.Frames, pcmFirst + pcm.Length / channels) - 1;
+        var position = voice.Position;
+        var frame = firstFrame;
+        for (; frame < grainFrames; frame++)
+        {
+            var source = (long)position;
+            if (source >= limit || source < pcmFirst) break;
+            var fraction = (float)(position - source);
+            var samples = pcm.Slice((int)(source - pcmFirst) * channels, 2 * channels);
+            var mixed = output.AsSpan(frame * channels, channels);
+            for (var channel = 0; channel < mixed.Length; channel++)
+            {
+                var a = ToFloat(samples[channel]);
+                mixed[channel] = a + (ToFloat(samples[channels + channel]) - a) * fraction;
+            }
+            position += step;
+        }
+        voice.Position = position;
+        return frame - firstFrame;
+    }
+
+    private static float ToFloat<T>(T sample) where T : unmanaged =>
+        typeof(T) == typeof(short) ? (short)(object)sample / 32768f : (float)(object)sample;
+
+    private static bool TryReadPcm(CpuContext ctx, ulong address, uint type, int sampleBytes, Span<float> samples)
+    {
+        var length = samples.Length * sampleBytes;
+        var buffer = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            var data = buffer.AsSpan(0, length);
+            if (!ctx.Memory.TryRead(address, data)) return false;
+            if (type == 0x12 && BitConverter.IsLittleEndian)
+            {
+                var source = MemoryMarshal.Cast<byte, short>(data);
+                for (var i = 0; i < samples.Length; i++) samples[i] = source[i] / 32768f;
+            }
+            else
+            {
+                for (var i = 0; i < samples.Length; i++) samples[i] = ReadPcm(data.Slice(i * sampleBytes, sampleBytes), type);
+            }
+            return true;
+        }
+        finally { ArrayPool<byte>.Shared.Return(buffer); }
+    }
+
     private static void AdvanceBlocks(VoiceState voice, ulong handle, SystemState system)
     {
         while (voice.Blocks.TryPeek(out var block) && (block.Frames == 0 || voice.Position >= block.Frames))
@@ -215,7 +305,7 @@ public static partial class Ngs2Exports
                 voice.Position -= block.Frames;
                 if (block.Repeats != uint.MaxValue) block.Repeats--;
                 block.Repeated++;
-                if (voice.WaveformType == 0x40)
+                if (IsCompressed(voice.WaveformType))
                 {
                     block.EncodedCursor = 0;
                     block.DecodedOffset = 0;
@@ -233,7 +323,7 @@ public static partial class Ngs2Exports
                     system.Callbacks.Enqueue(new VoiceCallback(voice.Callback, voice.CallbackData, handle, 1, Snapshot(block)));
             }
         }
-        if (voice.Blocks.Count == 0 && (voice.Callback == 0 || (voice.CallbackFlags & 0x10000) != 0))
+        if (voice.Blocks.Count == 0 && !voice.AwaitsBlocks && (voice.Callback == 0 || (voice.CallbackFlags & 0x10000) != 0))
         {
             voice.Playing = voice.InUse = voice.Paused = voice.Stopped = false;
         }
@@ -247,73 +337,178 @@ public static partial class Ngs2Exports
         Repeated = block.Repeated,
     };
 
-    private static void RouteVoice(ulong systemHandle, VoiceState voice, float[] samples, int channels, int frames,
-        List<RenderTarget> targets, HashSet<VoiceState> path)
+    private static float[]? FoldDown(SystemState system, int sourceChannels, int outputChannels)
     {
-        if (!path.Add(voice)) return;
-        try
+        if (outputChannels != 1 || sourceChannels < 6) return null;
+        return sourceChannels == MaximumChannels && system.Generation == Generation.Gen5 ? Gen5WideSurroundToMono : SurroundToMono;
+    }
+
+    private static void RouteVoice(ulong systemHandle, SystemState system, VoiceState voice, float[] samples, List<RenderTarget> targets)
+    {
+        var frames = system.GrainSamples;
+        if (Racks[voice.RackHandle].RackId is 0x3000 or 0x4003)
         {
-            if (Racks[voice.RackHandle].RackId is 0x3000 or 0x4003)
+            if (voice.Playing && !voice.Paused && voice.OutputId < targets.Count)
             {
-                if (voice.Playing && !voice.Paused && voice.OutputId < targets.Count)
-                {
-                    var output = targets[(int)voice.OutputId];
-                    AddChannels(samples, channels, output.Samples, output.Channels, frames, voice.Gain, null);
-                }
-                return;
+                var output = targets[(int)voice.OutputId];
+                AddChannels(samples, voice.Channels, output.Samples, output.Channels, frames, voice.Gain,
+                    FoldDown(system, voice.Channels, output.Channels), false, voice.OutputGains);
+                if (RenderStatisticsEnabled) CountOutput(voice.OutputId);
             }
-            foreach (var port in voice.Ports.Values)
+            return;
+        }
+        foreach (var port in voice.Ports.Values)
+        {
+            if (IsSilent(port)) continue;
+            voice.Matrices.TryGetValue(port.MatrixId, out var levels);
+            if (port.PatchType == 2 && port.BufferId < targets.Count)
             {
-                if (port.Volume == 0 || port.PatchType == 0) continue;
-                VoiceState? destination = null;
-                if (port.PatchType == 1)
-                {
-                    if (!Voices.TryGetValue(port.Destination, out destination) && Racks.ContainsKey(port.Destination))
-                        destination = Voices.Values.FirstOrDefault(v => v.RackHandle == port.Destination && v.VoiceIndex == 0);
-                    if (destination is null || !destination.Playing || destination.Paused ||
-                        !Racks.TryGetValue(destination.RackHandle, out var rack) || rack.SystemHandle != systemHandle) continue;
-                }
-                else if (port.PatchType != 2 || port.BufferId >= targets.Count) continue;
-                var destChannels = destination?.Channels ?? targets[(int)port.BufferId].Channels;
-                voice.Matrices.TryGetValue(port.MatrixId, out var levels);
-                if (destination is null)
-                {
-                    AddChannels(samples, channels, targets[(int)port.BufferId].Samples, destChannels, frames, port.Volume, levels);
-                    continue;
-                }
-                var routed = ArrayPool<float>.Shared.Rent(frames * destChannels);
-                try
-                {
-                    routed.AsSpan(0, frames * destChannels).Clear();
-                    AddChannels(samples, channels, routed, destChannels, frames, port.Volume, levels);
-                    RouteVoice(systemHandle, destination, routed, destChannels, frames, targets, path);
-                }
-                finally { ArrayPool<float>.Shared.Return(routed); }
+                var target = targets[(int)port.BufferId];
+                AddChannels(samples, voice.Channels, target.Samples, target.Channels, frames, port.Volume, levels, voice.MatrixRowsAreOutputs, port.Gains);
+            }
+            else if (FindDestination(systemHandle, port) is { BusRouted: false } destination)
+            {
+                AddChannels(samples, voice.Channels, BusOf(destination, frames), destination.Channels, frames, port.Volume, levels,
+                    voice.MatrixRowsAreOutputs, port.Gains);
             }
         }
-        finally { path.Remove(voice); }
+    }
+
+    private static VoiceState? FindDestination(ulong systemHandle, VoicePort port)
+    {
+        if (port.PatchType != 1) return null;
+        if (!Voices.TryGetValue(port.Destination, out var destination) && Racks.ContainsKey(port.Destination))
+            destination = Voices.Values.FirstOrDefault(v => v.RackHandle == port.Destination && v.VoiceIndex == 0);
+        return destination is { Playing: true, Paused: false } &&
+            Racks.TryGetValue(destination.RackHandle, out var rack) && rack.SystemHandle == systemHandle ? destination : null;
+    }
+
+    private static float[] BusOf(VoiceState voice, int frames)
+    {
+        if (voice.Bus is { } bus) return bus;
+        bus = ArrayPool<float>.Shared.Rent(frames * voice.Channels);
+        bus.AsSpan(0, frames * voice.Channels).Clear();
+        voice.Bus = bus;
+        ActiveBuses.Add(voice);
+        return bus;
+    }
+
+    private static void RouteBuses(ulong systemHandle, SystemState system, List<RenderTarget> targets)
+    {
+        var sources = ActiveBuses.Count;
+        for (var i = 0; i < sources; i++) OrderBus(systemHandle, ActiveBuses[i]);
+        for (var i = BusOrder.Count - 1; i >= 0; i--)
+        {
+            var voice = BusOrder[i];
+            voice.BusRouted = true;
+            if (voice.Bus is { } bus) RouteVoice(systemHandle, system, voice, bus, targets);
+        }
+    }
+
+    private static void OrderBus(ulong systemHandle, VoiceState voice)
+    {
+        if (voice.BusOrdered) return;
+        voice.BusOrdered = true;
+        if (Racks[voice.RackHandle].RackId is not (0x3000 or 0x4003))
+        {
+            foreach (var port in voice.Ports.Values)
+            {
+                if (!IsSilent(port) && FindDestination(systemHandle, port) is { } destination) OrderBus(systemHandle, destination);
+            }
+        }
+        BusOrder.Add(voice);
+    }
+
+    private static void ReleaseBuses()
+    {
+        foreach (var voice in BusOrder) voice.BusOrdered = voice.BusRouted = false;
+        foreach (var voice in ActiveBuses)
+        {
+            if (voice.Bus is { } bus) ArrayPool<float>.Shared.Return(bus);
+            voice.Bus = null;
+        }
+        BusOrder.Clear();
+        ActiveBuses.Clear();
+    }
+
+    private static bool IsSilent(VoicePort port)
+    {
+        if (port.Volume != 0 || port.Gains.Audible) return false;
+        port.Gains.Known = true;
+        return true;
     }
 
     private static void AddChannels(float[] source, int sourceChannels, float[] dest, int destChannels,
-        int frames, float gain, float[]? levels)
+        int frames, float gain, float[]? levels, bool rowsAreOutputs, RouteGains route)
     {
-        for (var frame = 0; frame < frames; frame++)
+        Span<float> gains = stackalloc float[MaximumChannels * MaximumChannels];
+        gains.Clear();
+        for (var input = 0; input < sourceChannels; input++)
+        {
             for (var output = 0; output < destChannels; output++)
             {
-                float sample = 0;
-                for (var input = 0; input < sourceChannels; input++)
-                {
-                    float level;
-                    if (levels is not null && levels.Length >= sourceChannels * destChannels)
-                        level = levels[input * destChannels + output];
-                    else if (destChannels == 1)
-                        level = 1f / sourceChannels;
-                    else
-                        level = sourceChannels == 1 && output < 2 || input == output ? 1f : 0f;
-                    sample += source[frame * sourceChannels + input] * level;
-                }
-                dest[frame * destChannels + output] += sample * gain;
+                float level;
+                if (levels is not null && levels.Length >= sourceChannels * destChannels)
+                    level = levels[rowsAreOutputs ? output * sourceChannels + input : input * destChannels + output];
+                else if (destChannels == 1)
+                    level = 1f / sourceChannels;
+                else
+                    level = sourceChannels == 1 && output < 2 || input == output ? 1f : 0f;
+                gains[input * MaximumChannels + output] = level * gain;
             }
+        }
+
+        ReadOnlySpan<float> starts = route.Known ? route.Last : gains;
+        for (var input = 0; input < sourceChannels; input++)
+        {
+            var row = gains.Slice(input * MaximumChannels, MaximumChannels);
+            var start = starts.Slice(input * MaximumChannels, MaximumChannels);
+            if (!row.ContainsAnyExcept(0f) && !start.ContainsAnyExcept(0f)) continue;
+            if (destChannels == MaximumChannels && Vector256.IsHardwareAccelerated)
+            {
+                var rowGains = Vector256.Create(start);
+                var step = (Vector256.Create<float>(row) - rowGains) / frames;
+                for (var frame = 0; frame < frames; frame++)
+                {
+                    var mixed = dest.AsSpan(frame * MaximumChannels, MaximumChannels);
+                    (Vector256.Create<float>(mixed) + rowGains * source[frame * sourceChannels + input]).CopyTo(mixed);
+                    rowGains += step;
+                }
+                continue;
+            }
+            for (var output = 0; output < destChannels; output++)
+            {
+                var level = start[output];
+                var step = (row[output] - level) / frames;
+                if (level == 0 && step == 0) continue;
+                for (var frame = 0; frame < frames; frame++)
+                {
+                    dest[frame * destChannels + output] += source[frame * sourceChannels + input] * level;
+                    level += step;
+                }
+            }
+        }
+        route.Remember(gains);
+    }
+
+    private sealed class RouteGains
+    {
+        public readonly float[] Last = new float[MaximumChannels * MaximumChannels];
+        public bool Known;
+        public bool Audible;
+
+        public void Remember(ReadOnlySpan<float> gains)
+        {
+            gains.CopyTo(Last);
+            Known = true;
+            Audible = gains.ContainsAnyExcept(0f);
+        }
+
+        public void Forget()
+        {
+            Last.AsSpan().Clear();
+            Known = Audible = false;
+        }
     }
 
     private static int WriteOutput(CpuContext ctx, RenderTarget target, int frames)
