@@ -389,12 +389,61 @@ public sealed class HandedOverStoresTests(HeadlessVulkanFixture fixture) : IClas
         finally { stage.Presenter.SetField("_commandThread", null!); }
     });
 
-    private void Run(Action<Stage> test)
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ATimeThatTheCpuHasReadIsInMemoryForAProgramThatReadsItBesidePendingOnes(bool isWritten) => Run(stage =>
+    {
+        for (ulong offset = 0; offset < 0x20; offset += 8) stage.TellOfReader(offset);
+        for (var round = 0; round < 40; round++)
+        {
+            var start = EndOfPipe.ReadReferenceClock();
+            stage.Time(0);
+            stage.Complete();
+            var reached = EndOfPipe.ReadReferenceClock();
+            for (ulong offset = 8; offset < 0x20; offset += 8) stage.Time(offset);
+            var tick = stage.Scheduler.CurrentTick;
+            var bound = stage.Bind(isWritten);
+            Assert.Equal(tick, stage.Scheduler.CurrentTick);
+            var seen = stage.Seen(bound, 8);
+            stage.Complete();
+            Assert.InRange(Joined(seen), start - Millisecond, reached);
+            for (var time = 2; time < 8; time += 2) Assert.InRange(Joined(seen, time), Joined(seen, time - 2), EndOfPipe.ReadReferenceClock());
+            Assert.Equal(seen, stage.GuestWords(0, 8));
+        }
+    }, queries: 16);
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ProgramsThatReadOldTimesBesidePendingOnesUseUpNoQueries(bool isWritten) => Run(stage =>
+    {
+        for (ulong offset = 0; offset < 0x20; offset += 8) stage.TellOfReader(offset);
+        for (var round = 0; round < 40; round++)
+        {
+            stage.Time(0);
+            stage.Complete();
+            for (ulong offset = 8; offset < 0x20; offset += 8) stage.Time(offset);
+            _ = stage.Bind(isWritten);
+            stage.Complete();
+        }
+
+        stage.Time(0);
+        var tick = stage.Scheduler.CurrentTick;
+        stage.Scheduler.Flush();
+        stage.Scheduler.Wait(tick);
+        for (ulong offset = 8; offset < 0x20; offset += 8) stage.Time(offset);
+        stage.Scheduler.RunCompletedOperations();
+        stage.Complete();
+        Assert.InRange(Enumerable.Range(0, 16).Select(_ => stage.Clock.Take()).Distinct().Count(), 16 - 3, 16);
+    }, queries: 16);
+
+    private void Run(Action<Stage> test, uint queries = 4096)
     {
         if (!GatePrerequisites.Ready(fixture.Vulkan, shaderInt64: true) || fixture.Vulkan!.EndOfPipeClockExtension is not { } extension) return;
         var vulkan = fixture.Vulkan;
         using var fatal = new FatalScope();
-        using var clock = EndOfPipeClock.Create(vulkan.Vk, vulkan.Physical, vulkan.Device, vulkan.QueueFamily, extension, 4096)!;
+        using var clock = EndOfPipeClock.Create(vulkan.Vk, vulkan.Physical, vulkan.Device, vulkan.QueueFamily, extension, queries)!;
         using var presenter = new PresenterUnderTest(vulkan);
         var harness = presenter.Harness;
         clock.EnableGpuTimes(vulkan.DeviceInfo, harness.Scheduler);
