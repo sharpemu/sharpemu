@@ -300,14 +300,16 @@ internal sealed class CacheHarness : IDisposable
     }
 
     // Copies a device range into a fresh download buffer and waits for it.
-    public byte[] ReadBack(GpuBuffer buffer, ulong offset, ulong size) => Worker.Run(() =>
+    public byte[] ReadBack(GpuBuffer buffer, ulong offset, ulong size) => Worker.Run(() => ReadBackOnWorker(buffer, offset, size));
+
+    public byte[] ReadBackOnWorker(GpuBuffer buffer, ulong offset, ulong size)
     {
         using var download = new GpuBuffer(_vulkan.DeviceInfo, Scheduler, GpuBufferUsage.Download, 0, GpuBuffer.AllFlags, size);
         download.CopyFrom(Scheduler.Current, buffer, offset, 0, size, AccessFlags.MemoryWriteBit, AccessFlags.None, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit, AccessFlags.HostReadBit);
         Scheduler.Finish();
         download.Invalidate(0, size);
         return download.Mapped[..(int)size].ToArray();
-    });
+    }
 
     // A test that shut the stores down through another path marks the harness as done.
     public void MarkShutDown() => _shutDown = true;

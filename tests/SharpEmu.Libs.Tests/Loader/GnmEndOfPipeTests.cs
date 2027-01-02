@@ -122,6 +122,9 @@ public sealed class GnmEndOfPipeTests
     // A PS4 Unity title (Signalis) emits a 32-bit cache-flush timestamp with a full cache write-back.
     [Theory]
     [InlineData(0x04u, 0x00u, EndOfPipeWriteKind.Write32)]
+    [InlineData(0x04u, 0x10u, EndOfPipeWriteKind.Write32)]
+    [InlineData(0x28u, 0x10u, EndOfPipeWriteKind.Write32)]
+    [InlineData(0x28u, 0x11u, EndOfPipeWriteKind.Write32)]
     [InlineData(0x04u, 0x38u, EndOfPipeWriteKind.WriteBack32)]
     [InlineData(0x28u, 0x03u, EndOfPipeWriteKind.WriteBack32)]
     [InlineData(0x28u, 0x38u, EndOfPipeWriteKind.WriteBack32)]
@@ -154,6 +157,44 @@ public sealed class GnmEndOfPipeTests
         Assert.Equal(SubmissionProgress.Complete, runner.Run(packet));
         Assert.Equal(kind, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
         Assert.Equal(value, runner.Host.ReadQword(Label));
+    }
+
+    [Theory]
+    [InlineData(0x04u)]
+    [InlineData(0x14u)]
+    [InlineData(0x28u)]
+    public void GnmL1InvalidationKeepsTheQwordLabel(uint eventType)
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        const ulong value = 0x1122_3344_5566_7788;
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(EventWriteEop(eventType, 5, 0x10, 2, 0, Label, value)));
+        Assert.Equal(EndOfPipeWriteKind.Write64, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
+        Assert.Equal(value, runner.Host.ReadQword(Label));
+    }
+
+    [Fact]
+    public void AgcRejectsAGcnL1InvalidationLabel()
+    {
+        var runner = new StreamRunner();
+        var fatal = runner.RunExpectingFatal(EventWriteEop(0x28, 5, 0x10, 1, 0, Label, 1));
+        Assert.Contains("type=0x28 action=0x10", fatal.Message);
+        Assert.Empty(runner.Host.EndOfPipeWrites);
+    }
+
+    [Theory]
+    [InlineData(0x00u, 0)]
+    [InlineData(0x10u, 1)]
+    [InlineData(0x38u, 1)]
+    public void GnmReleaseMemoryReadsTheGcnCacheActions(uint cacheAction, int barriers)
+    {
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        runner.Host.WriteQword(Label, ulong.MaxValue);
+        runner.Run(ReleaseMemory(0x28 | (cacheAction << 12), 5, 2, Label));
+        Assert.Equal(EndOfPipeWriteKind.Write64, Assert.Single(runner.Host.EndOfPipeWrites).Kind);
+        Assert.Equal(0UL, runner.Host.ReadQword(Label));
+        Assert.Equal(barriers, runner.Host.Calls.Count(call => call == "barrier"));
     }
 
     [Fact]

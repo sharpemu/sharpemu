@@ -16,6 +16,39 @@ namespace SharpEmu.Libs.Tests.Gpu.Buffers;
 public sealed class UnreadPageTests(HeadlessVulkanFixture fixture) : IClassFixture<HeadlessVulkanFixture>
 {
     [Fact]
+    public void RecheckingAnUnmappedGroupDoesNotRepublishItsBuffer()
+    {
+        if (fixture.Vulkan is not { } vulkan) return;
+        using var harness = new CacheHarness(vulkan);
+        harness.Cache.GpuMemory = harness.Gpu;
+        const ulong size = 0x10000;
+        var address = harness.MapBacked(size, GuestPageProtection.Read | GuestPageProtection.Write);
+        harness.Worker.Run(() => harness.Cache.ObtainBuffer(address, size, isWritten: false, allowStream: false));
+        ulong Entry() => BinaryPrimitives.ReadUInt64LittleEndian(
+            harness.ReadBack(harness.Cache.BdaPageTableBuffer, address / UnreadPageRule.GroupBytes * sizeof(ulong), sizeof(ulong)));
+        Assert.NotEqual(0UL, Entry());
+        for (var frame = 0; frame < UnreadPageRule.WrittenStreak + UnreadPageRule.WatchFrames; frame++)
+        {
+            Assert.True(harness.Store.MarkCpuWrite(address, 4));
+            harness.Write(address, [(byte)frame, 1, 1, 1]);
+            harness.Worker.Run(() =>
+            {
+                harness.Cache.PrepareBda([new GuestSpan(address, size)]);
+                harness.Cache.RunGarbageCollector();
+            });
+        }
+        Assert.Equal(0UL, Entry());
+        harness.Gpu.Unregister(address, size);
+        harness.Worker.Run(() =>
+        {
+            for (var frame = 0; frame < UnreadPageRule.LeaveFrames; frame++)
+                harness.Cache.RunGarbageCollector();
+        });
+        Assert.Equal(0UL, Entry());
+        harness.Shutdown();
+    }
+
+    [Fact]
     public void APageNoShaderReadsStaysOutOfTheSweepsUntilOneDoes()
     {
         if (fixture.Vulkan is not { } vulkan) return;

@@ -28,6 +28,8 @@ public sealed class CopyKernelTests
     private sealed class DescriptorFrontend(RegisteredShader shader, bool normalized) : IShaderFrontend
     {
         public ulong CacheDomain => 1;
+        public bool CopiesImages { get; set; }
+        public bool MayCopyImage(RegisteredShader registered) => CopiesImages;
         public BufferDescriptorNormalizer? NormalizeBufferDescriptor => normalized ? words => words.ToArray() : null;
         public RegisteredShader ReadShader(CpuContext context, ulong codeAddress, string label, ReadOnlySpan<uint> userData = default) =>
             shader with { HeaderAddress = 0, Frontend = this };
@@ -53,6 +55,53 @@ public sealed class CopyKernelTests
         Assert.False(result.Consumed);
         Assert.Equal(normalized, result.KnownWrite is null);
         Assert.Equal(Untouched, Destination(guest, 1)[0]);
+    }
+
+    [Fact]
+    public void AFrontendProgramIsReboundWhileItsCodeIsProvenUnchanged()
+    {
+        using var fatal = new FatalScope();
+        var guest = Guest(4, 2, [3, 4]);
+        var frontend = new DescriptorFrontend(guest.Registry.Require(CodeAddress, "compute"), normalized: true);
+        var registry = new ShaderHeaderRegistry(guest.Context, _ => null, _ => null, frontend);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, registry);
+        var banks = new RegisterBanks(message => new InvalidOperationException(message));
+        banks.Shader.Compute = Registers(2, 64);
+        var compute = banks.Shader.Compute;
+        Assert.Null(cache.FindFrontendRebind(compute, 0x8001, false, 1));
+        cache.GetComputeProgram(banks, 0x8001, 1, 1, 1, indirect: false);
+
+        var kept = Assert.IsType<KeptComputeProgram>(cache.FindFrontendRebind(compute, 0x8001, false, 1));
+        Assert.Same(kept, cache.FindFrontendRebind(compute, 0x8001, false, 1));
+        Assert.Null(cache.FindWorkerRebind(compute, 0x8001));
+        Assert.Null(cache.FindFrontendRebind(compute, 0x8021, false, 1));
+
+        frontend.CopiesImages = true;
+        Assert.Null(cache.FindFrontendRebind(compute, 0x8001, false, 1));
+        frontend.CopiesImages = false;
+
+        var code = new byte[4];
+        Assert.True(guest.Memory.TryRead(CodeAddress, code));
+        var first = BinaryPrimitives.ReadUInt32LittleEndian(code);
+        guest.WriteWords(CodeAddress, first ^ 1);
+        Assert.Null(cache.FindFrontendRebind(compute, 0x8001, false, 2));
+        guest.WriteWords(CodeAddress, first);
+        Assert.Same(kept, cache.FindFrontendRebind(compute, 0x8001, false, 3));
+    }
+
+    [Fact]
+    public void ANativeProgramIsNotReboundAsAFrontendProgram()
+    {
+        using var fatal = new FatalScope();
+        var guest = Guest(4, 2, [3, 4]);
+        var cache = new ShaderPipelineCache(guest.Context, guest.Host, guest.Compiler, guest.Registry);
+        var banks = new RegisterBanks(message => new InvalidOperationException(message));
+        banks.Shader.Compute = Registers(2, 64);
+        var compute = banks.Shader.Compute;
+        cache.GetComputeProgram(banks, 0x8001, 1, 1, 1, indirect: false);
+
+        Assert.NotNull(cache.FindWorkerRebind(compute, 0x8001));
+        Assert.Null(cache.FindFrontendRebind(compute, 0x8001, false, 1));
     }
 
     private static uint[] DwordBuffer(ulong address, uint records) =>

@@ -148,6 +148,8 @@ public sealed class SliceRequestsPoolTests
             var cache = (GuestImageCache)RuntimeHelpers.GetUninitializedObject(typeof(GuestImageCache));
             field.SetValue(requests, new SliceImageValidationProof(cache));
         }
+        else if (field.GetValue(requests) is Dictionary<CachedImage, uint> images)
+            images.Add((CachedImage)RuntimeHelpers.GetUninitializedObject(typeof(CachedImage)), 7);
         else if (type == typeof(bool))
         {
             field.SetValue(requests, true);

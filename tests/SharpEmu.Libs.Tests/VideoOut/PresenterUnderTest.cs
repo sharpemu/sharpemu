@@ -94,6 +94,8 @@ internal sealed class PresenterUnderTest : IDisposable
         Harness.Cache.OverlayHeldWrites = () => InvokeMethod("OverlayHeldWrites");
         Harness.Cache.OverlayGuestPublications = (buffer, offset, address, size) =>
             InvokeMethod("OverlayPendingDumps", buffer, offset, address, size);
+        Harness.Cache.StoreGuestPublications = (buffer, offset, address, size) =>
+            InvokeMethod("StoreInProgramBuffer", buffer, offset, address, size);
         SetField("_relay", Harness.Worker.Relay);
         SetField("_bufferCache", Harness.Cache);
         SetField("_imageCache", Harness.Images);

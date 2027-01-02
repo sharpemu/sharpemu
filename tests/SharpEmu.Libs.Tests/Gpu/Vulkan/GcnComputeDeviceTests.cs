@@ -275,6 +275,59 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
         harness.AssertNoValidationMessages();
     }
 
+    [Theory]
+    [InlineData(9u, 300u, 200u, 1u, 1u, 5u, 0u, 0u, 2u, new uint[] { 37, 25, 1, 5 })]
+    [InlineData(10u, 64u, 32u, 16u, 0u, 3u, 0u, 0u, 1u, new uint[] { 32, 16, 8, 4 })]
+    [InlineData(13u, 128u, 64u, 7u, 0u, 0u, 2u, 6u, 0u, new uint[] { 128, 64, 5, 1 })]
+    [InlineData(14u, 1920u, 1080u, 1u, 0u, 2u, 0u, 0u, 0u, new uint[] { 1920, 1080, 1, 1 })]
+    [InlineData(0u, 1u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, new uint[] { 0, 0, 0, 0 })]
+    public void SizeQueriesAnswerFromTheGcnDescriptor(uint type, uint width, uint height, uint depth, uint baseLevel, uint lastLevel,
+        uint baseArray, uint lastArray, uint level, uint[] expected)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        uint[] words = [0x7E0802FF, level, 0xF0380F00, 0x00020504, (26u << 25) | (10u << 17) | 132u, 0xE0781000, 0x8004050A, 0xBF810000];
+        Assert.True(GcnShaderDecoder.TryDecode(new CodeMemory(words), CodeMemory.Address, (uint)words.Length * 4,
+            out var raw, out var error), error);
+        Assert.True(GcnStorageImageLowering.TryLower(raw, out var program, out error), error);
+        var userData = new uint[20];
+        if (type != 0)
+        {
+            userData[8] = 0x1000;
+            userData[9] = (4u << 20) | (7u << 26);
+            userData[10] = (width - 1) | ((height - 1) << 14);
+            userData[11] = (type << 28) | (13u << 20) | (lastLevel << 16) | (baseLevel << 12) | 0xFAC;
+            userData[12] = ((width - 1) << 13) | (depth - 1);
+            userData[13] = baseArray | (lastArray << 13);
+        }
+        userData[16] = 0x2000;
+        userData[17] = 16u << 16;
+        userData[18] = 64;
+        userData[19] = (14u << 15) | (4u << 12) | 0xFAC;
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0xBB125, 0, 20,
+            normalizeBufferDescriptor: GcnBufferDescriptor.Normalize,
+            normalizeImageDescriptor: GcnImageDescriptor.Normalize);
+        Assert.Empty(plan.Info.Images);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = userData },
+            ref snapshot, ref specialization, out var failure), failure.ToString());
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 20),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false);
+        var request = new ShaderCompileRequest(plan, resources, layout) { LocalSizeX = 64, ThreadCountX = 64, WaveSize = 64 };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var output = runner.CreateBuffer(1024);
+        harness.Run(() => runner.Dispatch(userData,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [output] }, 1, bufferDescriptors: snapshot.Buffers));
+        var actual = MemoryMarshal.Cast<byte, uint>(runner.ReadBack(output, 0, 1024)).ToArray();
+        for (var lane = 0; lane < 64; lane++)
+            Assert.Equal(expected, actual.AsSpan(lane * 4, 4).ToArray());
+        harness.AssertNoValidationMessages();
+    }
+
     // A Gnm formatted store past the binding budget reads its V# on the device, where word 3 keeps the GCN DATA_FORMAT and
     // NUM_FORMAT fields (GcnStorageImageLowering). Its 8_UINT store writes one byte and leaves the next: read as a unified
     // format, the same field value (12) is 16_SINT, which wrote two.
@@ -479,6 +532,90 @@ public sealed class GcnComputeDeviceTests(HeadlessVulkanFixture fixture) : IClas
                     if (bytes == 1) destination[0] = (byte)MathF.Round(value * 255);
                     else if (format is 2 or 12) BinaryPrimitives.WriteUInt16LittleEndian(destination, BitConverter.HalfToUInt16Bits((Half)value));
                     else BinaryPrimitives.WriteSingleLittleEndian(destination, value);
+                }
+        Assert.Equal(expected, runner.ReadBack(output, 0, size));
+        harness.AssertNoValidationMessages();
+    }
+
+    [Theory]
+    [InlineData(19u, 10u, 0u, 4u, false)]
+    [InlineData(19u, 10u, 1u, 4u, false)]
+    [InlineData(19u, 10u, 2u, 4u, true)]
+    [InlineData(19u, 10u, 3u, 4u, true)]
+    [InlineData(19u, 1u, 2u, 1u, true)]
+    [InlineData(19u, 14u, 1u, 16u, false)]
+    [InlineData(13u, 10u, 2u, 4u, true)]
+    public void VolumeMipStoresFollowTheDepthOfEveryEarlierLevel(uint tile, uint format, uint baseLevel, uint bytes, bool pow2)
+    {
+        var vulkan = fixture.Vulkan;
+        if (!GatePrerequisites.Ready(vulkan, shaderInt64: true)) return;
+        uint[] words = [0x7E0802FF, 0x3F800000, 0xF0200100, 0x00020400, 0xBF810000];
+        Assert.True(GcnShaderDecoder.TryDecode(new CodeMemory(words), CodeMemory.Address, (uint)words.Length * 4,
+            out var raw, out var error), error);
+        Assert.True(GcnStorageImageLowering.TryLower(raw, out var program, out error), error);
+        const uint width = 32, height = 20, depth = 11, lastLevel = 4;
+        var thickness = tile == 19 ? 4u : 1u;
+        uint Round(uint value) => pow2 ? System.Numerics.BitOperations.RoundUpToPowerOf2(value) : value;
+        (uint Pitch, uint Rows, uint Slices) Level(uint level)
+        {
+            var pitch = (Round(Math.Max(width >> (int)level, 1)) + 7) & ~7u;
+            var rows = (Round(Math.Max(height >> (int)level, 1)) + 7) & ~7u;
+            while (pitch * rows * bytes * thickness % 256 != 0) pitch += 8;
+            return (pitch, rows, (Round(Math.Max(depth >> (int)level, 1)) + thickness - 1) & ~(thickness - 1));
+        }
+        var offset = 0u;
+        for (var level = 0u; level < baseLevel; level++)
+        {
+            var earlier = Level(level);
+            offset += earlier.Pitch * earlier.Rows * earlier.Slices * bytes;
+        }
+        var (pitch, rows, _) = Level(baseLevel);
+        var (levelWidth, levelHeight, levelDepth) = (width >> (int)baseLevel, height >> (int)baseLevel, Math.Max(depth >> (int)baseLevel, 1));
+        var size = pitch * rows * ((levelDepth + thickness - 1) & ~(thickness - 1)) * bytes;
+        var userData = new uint[16];
+        userData[8] = 0x1000;
+        userData[9] = (format << 20) | ((format == 14 ? 7u : 0u) << 26);
+        userData[10] = (width - 1) | ((height - 1) << 14);
+        userData[11] = (10u << 28) | (pow2 ? 1u << 25 : 0) | (tile << 20) | (lastLevel << 16) | (baseLevel << 12) | 0xFAC;
+        userData[12] = ((width - 1) << 13) | (depth - 1);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 5690, 0, 16,
+            normalizeBufferDescriptor: GcnBufferDescriptor.Normalize,
+            normalizeImageDescriptor: GcnImageDescriptor.Normalize);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = userData },
+            ref snapshot, ref specialization, out var failure), failure.ToString());
+        var projected = BufferDescriptorWords.From(Assert.Single(snapshot.Buffers));
+        Assert.Equal(0x100000UL + offset, projected.Address);
+        Assert.Equal(size, projected.RecordCount);
+        var resources = ResourceMaterializer.ApplyTo(plan, specialization);
+        var layout = BindingLayout.Allocate(resources.Info, BindingLayout.CollectUserDataRegisters(program, 0, 16),
+            false, ShaderCompileRequest.RequiresFlattenedTable(plan, resources), false, 0);
+        var request = new ShaderCompileRequest(plan, resources, layout)
+        {
+            LocalSizeX = 8, LocalSizeY = 8, LocalSizeZ = 4,
+            ThreadCountX = 8, ThreadCountY = 8, ThreadCountZ = 4, WaveSize = 64,
+        };
+        Assert.True(Gen5SpirvTranslator.TryCompileProgram(request, out var shader, out error), error);
+        using var harness = new ImageTestHarness(vulkan);
+        using var runner = new LayoutComputeRunner(harness, request, shader.Spirv);
+        var inactiveImages = BindInactiveNativeImages(harness, request, snapshot);
+        var output = runner.CreateBuffer(size);
+        var expected = new byte[size];
+        Array.Fill(expected, (byte)0xCD);
+        output.Write(0, expected);
+        harness.Run(() => runner.Dispatch(userData,
+            new Dictionary<DescriptorBindingKind, GpuBuffer[]> { [DescriptorBindingKind.Buffers] = [output] }, 1, boundImages: inactiveImages,
+            bufferDescriptors: snapshot.Buffers));
+        for (var z = 0u; z < Math.Min(levelDepth, 4); z++)
+            for (var y = 0u; y < Math.Min(levelHeight, 8); y++)
+                for (var x = 0u; x < Math.Min(levelWidth, 8); x++)
+                {
+                    var element = GcnMicroTiles.ElementIndex(x, y, z & (thickness - 1), bytes, tile == 19) + (tile == 19 ? 0 : z * pitch * rows);
+                    var texel = expected.AsSpan((int)(element * bytes), (int)bytes);
+                    texel.Clear();
+                    if (format == 14) BinaryPrimitives.WriteSingleLittleEndian(texel, 1);
+                    else texel[0] = 255;
                 }
         Assert.Equal(expected, runner.ReadBack(output, 0, size));
         harness.AssertNoValidationMessages();

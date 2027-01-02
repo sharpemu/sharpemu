@@ -417,6 +417,64 @@ public sealed class GcnShaderTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AnUnboundImageNeedsNoProjection(bool store)
+    {
+        var original = Decode(store ? 0xF0200F00u : 0xF0000F00u, 0x00020400, 0xBF810000);
+        Assert.True(GcnStorageImageLowering.TryLower(original, out var program, out var error), error);
+        var plan = ShaderResourcePlan.Extract(program, ShaderStage.Compute, 0xD534, 0, 16,
+            normalizeBufferDescriptor: GcnBufferDescriptor.Normalize,
+            normalizeImageDescriptor: GcnImageDescriptor.Normalize);
+        var snapshot = new ResourceSnapshot();
+        var specialization = new ResourceSpecialization();
+        Assert.True(ResourceMaterializer.Materialize(plan, new ResourceRuntimeInputs { UserData = new uint[16] },
+            ref snapshot, ref specialization, out var failure), failure.ToString());
+        Assert.Equal(0u, Assert.Single(snapshot.Buffers)[2]);
+        Assert.Equal(new uint[8], Assert.Single(snapshot.Images));
+    }
+
+    [Theory]
+    [InlineData(102, true)]
+    [InlineData(103, false)]
+    public void StorageImageAccessesNeedOnlyTwentyFreeScalars(int usedScalars, bool lowers)
+    {
+        uint[] words = [.. Enumerable.Range(16, usedScalars - 16).Select(static index => 0xBE800300u | ((uint)index << 16) | (uint)index),
+            0xF0200F00, 0x00020400, 0xF0000F00, 0x00020400, 0xBF810000];
+        var original = Decode(words);
+        Assert.Equal("SMovB32", original.Instructions[0].Opcode);
+
+        Assert.Equal(lowers, GcnStorageImageLowering.TryLower(original, out var program, out var error));
+
+        if (!lowers)
+        {
+            Assert.Contains("no-free-registers", error);
+            return;
+        }
+        Assert.Equal(2, program.Instructions.Count(instruction => instruction.Control is Gen5ImageControl));
+        Assert.Equal(2, program.Instructions.Count(instruction => instruction.Control is Gen5BufferMemoryControl));
+    }
+
+    [Fact]
+    public void ComputeSizeQueriesReadTheDescriptorInsteadOfAHostImage()
+    {
+        var original = Decode(0xF0380F00, 0x00020504, 0xBF810000);
+        Assert.Equal("ImageGetResinfo", original.Instructions[0].Opcode);
+
+        Assert.True(GcnStorageImageLowering.TryLower(original, out var compute, out var error), error);
+        Assert.DoesNotContain(compute.Instructions, instruction => instruction.Control is Gen5ImageControl);
+        Assert.True(GcnStorageImageLowering.TryLower(original, out var pixel, out error, sampledLoads: true), error);
+        Assert.Equal("ImageGetResinfo", pixel.Instructions[0].Opcode);
+    }
+
+    [Fact]
+    public void ATrapInstructionReachesTheSharedTranslator()
+    {
+        var program = Decode(0xBF920001, 0xBF810000);
+        Assert.Equal("STrap", program.Instructions[0].Opcode);
+    }
+
     [Fact]
     public void LoweredBufferFetchRetainsTheRuntimeSplitFormatEncoding()
     {
@@ -615,6 +673,37 @@ public sealed class GcnShaderTests
     }
 
     [Fact]
+    public void ThinBcVolumeUsesFewerSlicesAtEachMip()
+    {
+        const ulong source = 0x100000, scratch = 0x800000;
+        var memory = new TileImageMemory(source, 0x300000, scratch, 0x400000);
+        var offset = 0;
+        for (var level = 0; level < 10; level++)
+        {
+            var blocks = Math.Max(128 >> level, 8);
+            for (var z = 0; z < Math.Max(16 >> level, 1); z++)
+            {
+                memory.Source[offset] = (byte)(1 + level * 16 + z);
+                offset += blocks * blocks * 8;
+            }
+        }
+        var frontend = new GcnShaderFrontend(memory, _ => scratch);
+        uint[] words = [(uint)(source >> 8), 0x26300000, 0x707FC1FF, 0xA6D90FAC, 0x003FE00F, 0, 0, 0];
+        var normalized = frontend.NormalizeImageDescriptor(words, ShaderStage.Pixel, 1, "test");
+        Assert.Equal(scratch, new TextureDescriptorWords(normalized).BaseAddress);
+        var shape = new ShaderImageShape(true, false, false, false, false, TextureNumericClass.Float);
+        var description = frontend.ResolveTexture(normalized, shape, 1, 0).Request.Description;
+        Assert.True(description.IsVolume);
+        Assert.Equal(10u, description.Resources.Levels);
+        for (var level = 0; level < 10; level++)
+        for (var z = 0; z < Math.Max(16 >> level, 1); z++)
+        {
+            var at = description.MipLayout[level].Offset + (ulong)z * (description.Data.Size / 16);
+            Assert.Equal((byte)(1 + level * 16 + z), memory.Scratch[(int)at]);
+        }
+    }
+
+    [Fact]
     public void GcnTile13MipmappedVolumeRemainsUnbound()
     {
         var guest = new TileImageMemory(0x100000, 0x10000, 0x200000, 0x10000);
@@ -703,6 +792,53 @@ public sealed class GcnShaderTests
     }
 
     [Theory]
+    [InlineData(32u, 32u, 32u, 5u, 0u, true)]
+    [InlineData(32u, 32u, 32u, 5u, 2u, true)]
+    [InlineData(32u, 20u, 11u, 4u, 0u, false)]
+    [InlineData(32u, 20u, 11u, 4u, 1u, true)]
+    public void AThickVolumeChainKeepsItsTilesAndHalvesItsDepth(uint width, uint height, uint depth, uint levels, uint baseLevel, bool pow2)
+    {
+        const ulong source = 0x100000, scratch = 0x400000;
+        var memory = new TileImageMemory(source, 0x80000, scratch, 0x100000);
+        uint Round(uint value) => pow2 ? System.Numerics.BitOperations.RoundUpToPowerOf2(value) : value;
+        uint At(uint extent, uint level) => Math.Max(extent >> (int)level, 1);
+        static uint Texel(uint level, uint x, uint y, uint z) => 0x80000000u | (level << 24) | (z << 16) | (y << 8) | x;
+        var offset = 0u;
+        for (var level = 0u; level < levels; level++)
+        {
+            var (pitch, rows) = ((Round(At(width, level)) + 7) & ~7u, (Round(At(height, level)) + 7) & ~7u);
+            for (var z = 0u; z < At(depth, level); z++)
+            for (var y = 0u; y < At(height, level); y++)
+            for (var x = 0u; x < At(width, level); x++)
+            {
+                var element = (z & ~3u) * pitch * rows + (y / 8 * (pitch / 8) + x / 8) * 256 + GcnMicroTiles.ElementIndex(x & 7, y & 7, z & 3, 4, true);
+                BinaryPrimitives.WriteUInt32LittleEndian(memory.Source.AsSpan((int)(offset + element * 4)), Texel(level, x, y, z));
+            }
+            offset += pitch * rows * ((Round(At(depth, level)) + 3) & ~3u) * 4;
+        }
+        var frontend = new GcnShaderFrontend(memory, _ => scratch);
+        uint[] descriptor = [(uint)(source >> 8), 10u << 20, (width - 1) | ((height - 1) << 14),
+            (10u << 28) | (pow2 ? 1u << 25 : 0) | (19u << 20) | ((levels - 1) << 16) | (baseLevel << 12) | 0xFAC,
+            ((width - 1) << 13) | (depth - 1), 0, 0, 0];
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xD541, "test-thick-chain");
+        Assert.Equal(scratch, new TextureDescriptorWords(normalized).BaseAddress);
+        var shape = new ShaderImageShape(true, false, false, false, false, TextureNumericClass.Float);
+        var request = frontend.ResolveTexture(normalized, shape, 0xD541, 0).Request;
+        var description = request.Description;
+        Assert.True(description.IsVolume);
+        Assert.Equal(levels, description.Resources.Levels);
+        Assert.Equal(baseLevel, request.View.BaseLevel);
+        for (var level = 0u; level < levels; level++)
+        for (var z = 0u; z < At(depth, level); z++)
+        for (var y = 0u; y < At(height, level); y++)
+        for (var x = 0u; x < At(width, level); x++)
+        {
+            var at = description.MipLayout[(int)level].Offset + z * (description.Data.Size / depth) + (y * description.MipLayout[(int)level].Pitch + x) * 4;
+            Assert.Equal(Texel(level, x, y, z), BinaryPrimitives.ReadUInt32LittleEndian(memory.Scratch.AsSpan((int)at)));
+        }
+    }
+
+    [Theory]
     [InlineData(35u, 0u, GuestPixelFormat.Bc1UNorm, 8)]
     [InlineData(35u, 9u, GuestPixelFormat.Bc1Srgb, 8)]
     [InlineData(36u, 0u, GuestPixelFormat.Bc2UNorm, 16)]
@@ -747,49 +883,55 @@ public sealed class GcnShaderTests
     }
 
     [Theory]
-    [InlineData(11u, false, 5u)]
-    [InlineData(11u, true, 5u)]
-    [InlineData(11u, true, 35u)]
-    [InlineData(13u, false, 2u)]
-    [InlineData(13u, true, 2u)]
-    public void GcnLayeredMipmapsConvertMipOrderedMicrotilesIntoLinearSliceChains(uint type, bool pow2, uint lastArray)
+    [InlineData(11u, false, 5u, 0u)]
+    [InlineData(11u, true, 5u, 0u)]
+    [InlineData(11u, true, 35u, 0u)]
+    [InlineData(13u, false, 2u, 0u)]
+    [InlineData(13u, true, 2u, 0u)]
+    [InlineData(11u, false, 5u, 1u)]
+    [InlineData(11u, true, 35u, 1u)]
+    [InlineData(13u, false, 2u, 1u)]
+    [InlineData(13u, true, 2u, 2u)]
+    public void GcnLayeredMipmapsConvertMipOrderedMicrotilesIntoLinearSliceChains(uint type, bool pow2, uint lastArray, uint baseLevel)
     {
-        const uint width = 32, levels = 3, blockBytes = 16;
+        const uint width = 32, levels = 3, blockBytes = 16, minLod = 0x180;
         const ulong source = 0x500000, scratch = 0x600000;
         var layers = type == 11 ? 6u : 3u;
         var sourceLayers = pow2 ? System.Numerics.BitOperations.RoundUpToPowerOf2(layers) : layers;
-        var memory = new TileImageMemory(source, (int)(levels * sourceLayers * 1024), scratch, 0x10000);
+        var loaded = levels - baseLevel;
+        var memory = new TileImageMemory(source + baseLevel * sourceLayers * 1024, (int)(loaded * sourceLayers * 1024), scratch, 0x10000);
         int[] spread = [0, 1, 4, 5, 16, 17, 20, 21];
-        for (var level = 0u; level < levels; level++)
+        for (var level = baseLevel; level < levels; level++)
         for (var layer = 0u; layer < layers; layer++)
         for (var y = 0; y < 8 >> (int)level; y++)
         for (var x = 0; x < 8 >> (int)level; x++)
         {
-            var offset = (int)((level * sourceLayers + layer) * 1024) + (spread[x] + 2 * spread[y]) * (int)blockBytes;
+            var offset = (int)(((level - baseLevel) * sourceLayers + layer) * 1024) + (spread[x] + 2 * spread[y]) * (int)blockBytes;
             memory.Source.AsSpan(offset, (int)blockBytes).Fill((byte)(1 + layer * 32 + level * 8 + x + y));
         }
         var frontend = new GcnShaderFrontend(memory, _ => scratch);
-        uint[] descriptor = [(uint)(source >> 8), 40u << 20, (width - 1) | ((width - 1) << 14),
-            (type << 28) | (13u << 20) | (pow2 ? 1u << 25 : 0) | ((levels - 1) << 16) | (1u << 12) | 0xFAC,
+        uint[] descriptor = [(uint)(source >> 8), (40u << 20) | (minLod << 8), (width - 1) | ((width - 1) << 14),
+            (type << 28) | (13u << 20) | (pow2 ? 1u << 25 : 0) | ((levels - 1) << 16) | (baseLevel << 12) | 0xFAC,
             ((width - 1) << 13) | (type == 11 ? 0 : layers - 1), lastArray << 13, 0, 0];
         var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0xBC600, "test-layered-mips");
         var translated = new TextureDescriptorWords(normalized);
         Assert.Equal(scratch, translated.BaseAddress);
         Assert.Equal(GuestPixelFormat.Bc6UFloat, translated.Format);
-        Assert.Equal(levels - 1, translated.MaxMip);
-        Assert.Equal(1u, translated.BaseLevel);
+        Assert.Equal((width >> (int)baseLevel, width >> (int)baseLevel), (translated.Width + 1, translated.Height + 1));
+        Assert.Equal((0u, loaded - 1, loaded - 1), (translated.BaseLevel, translated.LastLevel, translated.MaxMip));
+        Assert.Equal(Math.Max(minLod, baseLevel << 8) - (baseLevel << 8), translated.MinLod);
         Assert.Equal(layers - 1, translated.Depth);
         var shape = new ShaderImageShape(false, true, type == 11, false, false, TextureNumericClass.Float);
         var sampled = frontend.ResolveTexture(normalized, shape, 0xBC600, 0);
         Assert.Equal(layers, sampled.Request.Description.Resources.Layers);
-        Assert.Equal(levels, sampled.Request.Description.Resources.Levels);
+        Assert.Equal(loaded, sampled.Request.Description.Resources.Levels);
         var sliceStride = sampled.Request.Description.Data.Size / layers;
-        for (var level = 0u; level < levels; level++)
+        for (var level = baseLevel; level < levels; level++)
         for (var layer = 0u; layer < layers; layer++)
         for (var y = 0u; y < 8 >> (int)level; y++)
         for (var x = 0u; x < 8 >> (int)level; x++)
         {
-            var mip = sampled.Request.Description.MipLayout[(int)level];
+            var mip = sampled.Request.Description.MipLayout[(int)(level - baseLevel)];
             var offset = layer * sliceStride + mip.Offset + (y * (mip.Pitch / 4) + x) * blockBytes;
             Assert.All(memory.Scratch.AsSpan((int)offset, (int)blockBytes).ToArray(),
                 value => Assert.Equal((byte)(1 + layer * 32 + level * 8 + x + y), value));
@@ -965,6 +1107,24 @@ public sealed class GcnShaderTests
     {
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0, 4, (1u << 15) | (6u << 12)]));
         Assert.Throws<InvalidDataException>(() => GcnBufferDescriptor.Normalize([0, 0x80000000, 4, 0]));
+    }
+
+    [Theory]
+    [InlineData(0u, (15u << 15) | (7u << 12) | 0xFACu)]
+    [InlineData(0u, (1u << 15) | (6u << 12) | 0xFACu)]
+    [InlineData(0x80000000u, (4u << 15) | (7u << 12) | 0xFACu)]
+    public void TheFrontendBindsABufferWithoutAHostFormAsEmpty(uint swizzle, uint layout)
+    {
+        var frontend = new GcnShaderFrontend();
+        uint[] words = [0x12345678, swizzle | (16u << 16), 4, layout];
+        var original = words.ToArray();
+        Assert.Equal(new uint[4], frontend.NormalizeBufferDescriptor(words));
+        Assert.Equal(original, words);
+        Assert.True(frontend.TryNormalizeBuffer(words));
+        Assert.Equal(new uint[4], words);
+
+        uint[] supported = [0x12345678, 16u << 16, 4, (4u << 15) | (7u << 12) | 0xFAC];
+        Assert.Equal(GcnBufferDescriptor.Normalize(supported), frontend.NormalizeBufferDescriptor(supported));
     }
 
     [Fact]

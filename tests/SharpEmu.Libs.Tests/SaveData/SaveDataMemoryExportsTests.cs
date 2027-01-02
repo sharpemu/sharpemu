@@ -63,6 +63,15 @@ public sealed class SaveDataMemoryExportsTests : IDisposable
         }
     }
 
+    [Theory]
+    [InlineData(Generation.Gen4)]
+    [InlineData(Generation.Gen5)]
+    public void EveryGenerationHasTheMemoryFunctions(Generation generation)
+    {
+        var exported = SharpEmu.Generated.SysAbiExportRegistry.CreateExports(generation).Select(export => export.Nid).ToHashSet();
+        Assert.Superset(new HashSet<string> { "oQySEUfgXRA", "QwOO7vegnV8", "cduy9v4YmT4", "wiT9jeC7xPw" }, exported);
+    }
+
     [Fact]
     public void Setup_ReportsExistingSizeOnSecondCall()
     {

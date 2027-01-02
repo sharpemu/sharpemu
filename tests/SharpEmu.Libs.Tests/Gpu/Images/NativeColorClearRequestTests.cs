@@ -42,6 +42,21 @@ public sealed class NativeColorClearRequestTests
     }
 
     [Theory]
+    [InlineData(20480u, true)]
+    [InlineData(0u, false)]
+    public void ALinearTargetIsClearedThroughACmaskOfStatedSize(uint sliceBytes, bool cleared)
+    {
+        var words = RegisterWords.Color(0x100000, 1920, 1080, GuestTileMode.Linear);
+        words = words with { Info = words.Info | (1u << 13), CmaskAddress = 0x4000800, CmaskSliceBytes = sliceBytes, ClearWord0 = 0xFF000000 };
+        var metadata = ImageRequestBuilders.ColorTarget(words, 0xF, 0, false)!.Value.Request.Description.Metadata;
+        Assert.Equal(cleared, metadata.NativeColorClear);
+        if (!cleared) return;
+        Assert.Equal(MetadataKind.Cmask, metadata.Kind);
+        Assert.Equal(new GuestSpan(0x4000800, 20480), metadata.Range);
+        Assert.Equal(1f, metadata.PackedColorClear.Float32_3);
+    }
+
+    [Theory]
     [InlineData(1u << 14, 0u, 0u)]
     [InlineData(1u << 28, 0u, 0u)]
     [InlineData(0u, 1u << 31, 0u)]

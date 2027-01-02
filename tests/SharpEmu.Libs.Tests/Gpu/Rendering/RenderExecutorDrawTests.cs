@@ -1561,6 +1561,27 @@ public sealed class RenderExecutorDrawTests : IDisposable
         Assert.Null(templates.Predict(pair, inputs, banks, out _));
     }
 
+    [Theory]
+    [InlineData(0u, 0u, 0u, null)]
+    [InlineData(0x20000u, 0u, 0u, null)]
+    [InlineData(0u, 0u, 16u, null)]
+    [InlineData(0u, 16u << 16, 4u, null)]
+    [InlineData(0x20000u, 0u, 16u, "vertex_written_buffer")]
+    [InlineData(0x20000u, 16u << 16, 4u, "vertex_written_buffer")]
+    [InlineData(0u, 1u, 16u, "vertex_written_buffer")]
+    public void OnlyAWrittenBufferOfSomeMemoryKeepsADrawFromBeingATemplate(uint address, uint strideAndHighAddress, uint records, string? refusal)
+    {
+        var program = new ShaderProgramInfo
+        {
+            Stage = ShaderStageKind.Vertex, Bindings = new BindingLayout(),
+            Buffers = [new BufferResourceInfo(Read: false, Written: true, Atomic: false, Formatted: true, Scalar: false, MaxByteExtent: 16)],
+        };
+        var record = new ResolvedDraw { Kind = ResolvedDrawKind.Draw };
+        (record.State.ColorCount, record.State.PixelActive) = (1, false);
+        record.State.Programs = Programs(vertexStage: new ShaderStageResources(program, new ResourceSnapshot { Buffers = [[address, strideAndHighAddress, records, 0x00038FAC]] }));
+        Assert.Equal(refusal, SharpEmu.Libs.Gpu.Direct.DirectDraws.Refuses(record, indirect: false));
+    }
+
     // The guest can put a function into a call table later. So each draw of a linked program reads the table, also of one that holds no function yet.
     [Theory]
     [InlineData(false)]

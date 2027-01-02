@@ -24,6 +24,7 @@ public sealed class ViewRecordTreeTests
         for (var first = 0; first < 256; first++)
         {
             var covered = true;
+            var run = start + (ulong)first;
             for (var last = first; last < 256; last++)
             {
                 covered &= !holes.Contains(last / 8);
@@ -31,8 +32,16 @@ public sealed class ViewRecordTreeTests
                 var end = start + (ulong)last + 1;
                 Assert.Equal(covered, ViewRecordTree.Covers(tree.Snapshot, begin, end));
                 Assert.True(ViewRecordTree.Covers(full, begin, end));
+                if (covered) run = end;
             }
+
+            Assert.Equal(run, ViewRecordTree.EndOfRun(tree.Snapshot, start + (ulong)first));
+            Assert.Equal(start + 256, ViewRecordTree.EndOfRun(full, start + (ulong)first));
         }
+
+        Assert.Equal(start - 1, ViewRecordTree.EndOfRun(full, start - 1));
+        Assert.Equal(start + 256, ViewRecordTree.EndOfRun(full, start + 256));
+        Assert.Equal(start, ViewRecordTree.EndOfRun(null, start));
     }
 
     [Fact]

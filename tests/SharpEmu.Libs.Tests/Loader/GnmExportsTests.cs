@@ -40,6 +40,31 @@ public sealed class GnmExportsTests
         Assert.Equal(Generation.Gen4, updatePs.Target);
     }
 
+    [Theory]
+    [InlineData("whrS4oksXc4")]
+    [InlineData("n590hj5Oe-k")]
+    [InlineData("KXUpebrFk1U")]
+    [InlineData("N1EBMeGhf7E")]
+    [InlineData("L97d+3OgMlE")]
+    [InlineData("3G4zhgKuxE8")]
+    [InlineData("kAenWy1Zw5o")]
+    [InlineData("kOcnerypnQA")]
+    [InlineData("f33OrruQYbM")]
+    [InlineData("nXpje5yNpaE")]
+    [InlineData("kvYEw2lBndk")]
+    public void SharedLibraryCallsAreOfferedInGnmMode(string nid) =>
+        Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == nid);
+
+    [Fact]
+    public void TheNpStateCallbackIsUnregisteredOnce()
+    {
+        using var test = new BackedKernelMemory();
+        var context = new CpuContext(test.Memory, Generation.Gen4);
+        Assert.Equal(0, SharpEmu.Libs.Np.NpManagerExports.NpRegisterStateCallback(context));
+        Assert.Equal(0, SharpEmu.Libs.Np.NpManagerExports.NpUnregisterStateCallback(context));
+        Assert.Equal(unchecked((int)0x80550009), SharpEmu.Libs.Np.NpManagerExports.NpUnregisterStateCallback(context));
+    }
+
     [Fact]
     public void ReturnsUnmappedAlignedAgcReservationAndPreservesArguments()
     {

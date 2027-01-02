@@ -77,6 +77,22 @@ public sealed class MipStatisticsTests
     }
 
     [Fact]
+    public void Report_CanRepeatItsCountersThroughTheWholeBuffer()
+    {
+        const int groupBytes = 256 * 8;
+        var statistics = new MipStatistics();
+        statistics.NoteSampled(Texture(slot: 7));
+        var report = new byte[MipStatistics.ReportBytes + groupBytes + 16];
+
+        statistics.WriteReport(report, repeatCounters: true);
+
+        var counters = report.AsSpan((int)MipStatistics.FirstCounterOffset);
+        Assert.Equal((0x10000u, 7u, 0x10000u, 0u), Counter(report, 7));
+        Assert.Equal(counters[..groupBytes].ToArray(), counters.Slice(groupBytes, groupBytes).ToArray());
+        Assert.Equal(counters[..16].ToArray(), counters[(2 * groupBytes)..].ToArray());
+    }
+
+    [Fact]
     public void Report_StartsANewCountingPeriod()
     {
         var statistics = new MipStatistics();

@@ -553,6 +553,29 @@ public sealed class GpuTilerTests : IClassFixture<HeadlessVulkanFixture>
     }
 
     [Fact]
+    public void RedToElevenBits_KeepsGreenAndBlueInPlace()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        using var fatal = new FatalScope();
+        using var harness = new ImageTestHarness(_vulkan);
+        var pixels = ImageTestHarness.Pattern(4 * 4099, 23);
+        var input = harness.Upload(pixels);
+        var output = harness.CreateDeviceLocalBuffer(input.Size);
+        harness.Run(() => harness.Tiler.MoveRedToElevenBits(new TilerBufferSpan(input.Handle, 0, input.Size), new TilerBufferSpan(output.Handle, 0, output.Size)));
+        var moved = harness.ReadBack(output.Handle, 0, output.Size);
+        for (var offset = 0; offset < pixels.Length; offset += 4)
+        {
+            var texel = BitConverter.ToUInt32(pixels, offset);
+            var (red, green, blue) = (texel & 0x3FF, (texel >> 10) & 0x7FF, texel >> 21);
+            Assert.Equal((red << 1) | (green << 11) | (blue >> 1 << 22), BitConverter.ToUInt32(moved, offset));
+        }
+
+        harness.Run(() => Assert.Throws<SchedulerFatalException>(() => harness.Tiler.MoveRedToElevenBits(new TilerBufferSpan(input.Handle, 0, 6), new TilerBufferSpan(output.Handle, 0, output.Size))));
+        Assert.Contains(fatal.Messages, message => message.Contains("red channel conversion sizes are invalid"));
+        harness.AssertNoValidationMessages();
+    }
+
+    [Fact]
     public void SwapBgra16_ExchangesTheOuterChannels()
     {
         if (!GatePrerequisites.Ready(_vulkan)) return;

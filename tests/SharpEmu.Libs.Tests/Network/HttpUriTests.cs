@@ -349,6 +349,27 @@ public sealed class HttpUriTests
         Assert.Equal(expectedBytes, ReadBytes(BuiltAddress, expectedBytes.Length));
     }
 
+    [Fact]
+    public void Escape_ReportsTheSizeThenWritesTheEscapedText()
+    {
+        const string Expected = "a%20b%2Fc~d%26";
+        var context = CreateContext("a b/c~d&");
+        context[CpuRegister.Rdi] = 0;
+        context[CpuRegister.Rsi] = RequiredSizeAddress;
+        context[CpuRegister.Rdx] = 0;
+        context[CpuRegister.Rcx] = SourceAddress;
+        Assert.Equal(0, HttpExports.EscapeHttpUri(context));
+        Assert.Equal((ulong)Expected.Length + 1, ReadSize());
+
+        context[CpuRegister.Rdi] = OutputAddress;
+        context[CpuRegister.Rdx] = ReadSize();
+        Assert.Equal(0, HttpExports.EscapeHttpUri(context));
+        Assert.Equal(Encoding.ASCII.GetBytes(Expected + '\0'), ReadBytes(OutputAddress, Expected.Length + 1));
+
+        context[CpuRegister.Rdx] = 3;
+        Assert.Equal(OutOfMemory, HttpExports.EscapeHttpUri(context));
+    }
+
     private CpuContext CreateContext(string source, Generation generation = Generation.Gen5)
     {
         _memory.WriteCString(SourceAddress, source);

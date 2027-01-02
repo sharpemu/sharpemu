@@ -158,6 +158,33 @@ public sealed class GnmVideoOutResolutionTests : IDisposable
     }
 
     [Fact]
+    public void ChangingTheDisplayFormatKeepsTheRegisteredBuffer()
+    {
+        const ulong attribute = Status + 0x100, buffers = Status + 0x200, address = 0x2_0001_0000;
+        Assert.True(_context.TryWriteUInt64(buffers, address));
+        Assert.True(_context.TryWriteUInt32(attribute, 0x88000000));
+        Assert.True(_context.TryWriteUInt32(attribute + 12, 1920));
+        Assert.True(_context.TryWriteUInt32(attribute + 16, 1080));
+        Assert.True(_context.TryWriteUInt32(attribute + 20, 1920));
+        _context[CpuRegister.Rdi] = (uint)_handle;
+        _context[CpuRegister.Rsi] = 0;
+        _context[CpuRegister.Rdx] = buffers;
+        _context[CpuRegister.Rcx] = 1;
+        _context[CpuRegister.R8] = attribute;
+        Assert.Equal(0, GnmVideoOutExports.RegisterBuffers(_context));
+
+        var change = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "IOdgHlCGU-k");
+        Assert.True(_context.TryWriteUInt32(attribute, 0x88740000));
+        _context[CpuRegister.Rdx] = attribute;
+        Assert.Equal(0, change.Function(_context));
+        Assert.True(VideoOutExports.TryGetDisplayBufferInfo(_handle, 0, out var buffer));
+        Assert.Equal(address, buffer.Address);
+
+        _context[CpuRegister.Rdx] = 0;
+        Assert.Equal(unchecked((int)0x80290002), change.Function(_context));
+    }
+
+    [Fact]
     public void DeviceCapabilityWritesAnEightByteHdrMask()
     {
         var query = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "kGVLc3htQE8");

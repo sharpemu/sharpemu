@@ -612,6 +612,30 @@ public sealed class KernelBackedMemoryTests
         finally { SetPrtAperture(test, address, 0); }
     }
 
+    [Fact]
+    public void ThePrtApertureReadsBackWhatWasSet()
+    {
+        using var test = new BackedKernelMemory();
+        var address = SharpEmu.Libs.Tests.Memory.HostViews.HostViewTestSupport.ProbeGuestAddress(test.Host, 0x10000);
+        SetPrtAperture(test, address, 0x10000);
+        try
+        {
+            test.Context[CpuRegister.Rdi] = 0;
+            test.Context[CpuRegister.Rsi] = test.Output;
+            test.Context[CpuRegister.Rdx] = test.Output + 8;
+            Assert.Equal(0, KernelRuntimeCompatExports.KernelGetPrtAperture(test.Context));
+            Assert.True(test.Context.TryReadUInt64(test.Output, out var start));
+            Assert.True(test.Context.TryReadUInt64(test.Output + 8, out var size));
+            Assert.Equal((address, 0x10000UL), (start, size));
+            test.Context[CpuRegister.Rdi] = 3;
+            Assert.NotEqual(0, KernelRuntimeCompatExports.KernelGetPrtAperture(test.Context));
+        }
+        finally
+        {
+            SetPrtAperture(test, address, 0);
+        }
+    }
+
     private static void SetPrtAperture(BackedKernelMemory test, ulong address, ulong size)
     {
         test.Context[CpuRegister.Rdi] = 0;
@@ -697,6 +721,10 @@ public sealed class KernelBackedMemoryTests
         Assert.True(end >= start + size);
 
         // A range mapped throughout, one without a mapped page, and a span over the limit keep their mapped prefix.
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x40000, 0x3FFFF, runs, out _, out _));
+        Assert.Empty(runs);
+        Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0xF_FFFF_FFF0, 1UL << 34, runs, out _, out _));
+        Assert.Empty(runs);
         Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x10000, 1UL << 34, runs, out _, out _));
         Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start + 0x10000, 0x20000, 1UL << 34, runs, out _, out _));
         Assert.False(KernelMemoryCompatExports.TryResolveSparseSpan(start, 0x40000, 0x100000, runs, out _, out _));
@@ -787,8 +815,30 @@ public sealed class KernelBackedMemoryTests
         Assert.Single(backing.SearchStarts);
     }
 
+    [Theory]
+    [InlineData(Generation.Gen4, true)]
+    [InlineData(Generation.Gen4, false)]
+    [InlineData(Generation.Gen5, true)]
+    public void InitialDirectMappingPrefersRoomForFixedFlexibleExtension(Generation generation, bool hasLargerGap)
+    {
+        using var test = new BackedKernelMemory();
+        var ctx = new CpuContext(test.Memory, generation);
+        const ulong length = 0x20000;
+        const ulong largerGap = 0x30_0000_0000;
+        var backing = new AddressSearchRecorder
+        {
+            Select = (start, size) => size == length ? start : hasLargerGap ? largerGap : 0
+        };
+
+        Assert.True(KernelMemoryCompatExports.TrySelectDirectAddress(ctx, backing, 0, length, 0x4000, 0, out var address));
+        var preferExtension = generation == Generation.Gen4 && OperatingSystem.IsWindows();
+        Assert.Equal(preferExtension && hasLargerGap ? largerGap : backing.SearchStarts[0], address);
+        Assert.Equal(preferExtension && !hasLargerGap ? 2 : 1, backing.SearchStarts.Count);
+    }
+
     private sealed class AddressSearchRecorder : IGuestBackedSpace
     {
+        public Func<ulong, ulong, ulong>? Select { get; init; }
         public bool PreferredOwnedReservation { get; private set; }
         public List<ulong> SearchStarts { get; } = [];
         public bool TryHoldAvailableRange(ulong searchStart, ulong size, ulong alignment, out ulong address)
@@ -799,8 +849,8 @@ public sealed class KernelBackedMemoryTests
         public bool TryHoldRangeAtOrAbove(ulong searchStart, ulong size, ulong alignment, out ulong address)
         {
             SearchStarts.Add(searchStart);
-            address = searchStart;
-            return true;
+            address = Select?.Invoke(searchStart, size) ?? searchStart;
+            return address != 0;
         }
         public bool TryHoldRange(ulong address, ulong size) => throw new NotSupportedException();
         public bool TryMapBacked(ulong address, ulong size, ulong backingOffset, GuestPageProtection protection,

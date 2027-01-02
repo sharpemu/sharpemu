@@ -145,6 +145,9 @@ public sealed class TargetResolverTests : IClassFixture<HeadlessVulkanFixture>
         Assert.Equal(new StencilOperations(StencilOp.Zero, StencilOp.Zero, StencilOp.Zero, CompareOp.Always), state.BackOperations);
         Assert.Equal(new StencilMasks(0xFF, 0x80, 0x80), state.FrontMasks);
         Assert.Equal(state.FrontMasks, state.BackMasks);
+        Assert.Equal(0x80u, state.StencilWriteBits);
+        Assert.Equal(0u, (state with { StencilTestEnabled = false }).StencilWriteBits);
+        Assert.Equal(0xFFu, (state with { StencilClearEnabled = true }).StencilWriteBits);
         for (uint oldValue = 0; oldValue <= 0xFF; oldValue++)
         {
             Assert.Equal((oldValue & ~0x80u) | (1u & 0x80u), oldValue & ~state.BackMasks.WriteMask);
