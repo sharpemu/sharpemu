@@ -23,6 +23,7 @@ public static partial class KernelMemoryCompatExports
         private readonly AllocationGapTree _allocationGaps = new();
         private int _invalidRangeCount;
 
+        public bool IsEmpty => _entries.Count == 0;
         public IEnumerable<MappedRegion> Values => _entries.Select(entry => entry.Region);
 
         public MappedRegion this[ulong address]

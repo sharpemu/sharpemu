@@ -3694,8 +3694,7 @@ public static partial class KernelMemoryCompatExports
                 return MemoryNoSpace;
             }
             var space = ResolveBackingSpace(ctx);
-            if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out var address,
-                    searchBase: GuestPlacementBase(ctx)))
+            if (space is null || !TrySelectDirectAddress(ctx, space, requested, length, alignment, flags, out var address))
             {
                 ReportMapFailure(space is null ? "no-backing" : "address-selection", requested, length, directMemoryStart, flags);
                 return MemoryNoSpace;
@@ -3769,14 +3768,21 @@ public static partial class KernelMemoryCompatExports
         ulong flags, ulong alignment, GuestPageProtection mode, out ulong address)
     {
         address = 0;
-        if (length > _flexibleBacking.Available)
+        int Fail(string reason, ulong target)
+        {
+            if (Interlocked.Increment(ref _mapFailureReports) <= 16 || ShouldTraceDirectMemory())
+                Console.Error.WriteLine($"[LOADER][WARN] map_flexible failed={reason} address=0x{target:X} size=0x{length:X} flags=0x{flags:X} available=0x{_flexibleBacking.Available:X}");
             return MemoryNoSpace;
+        }
+
+        if (length > _flexibleBacking.Available)
+            return Fail("budget", requested);
         var space = ResolveBackingSpace(ctx);
         if (space is null || !TrySelectBackingAddress(space, requested, length, alignment, flags, out address,
                 searchBase: GuestPlacementBase(ctx)))
-            return MemoryNoSpace;
+            return Fail(space is null ? "no-backing" : "address-selection", requested);
         if (!_flexibleBacking.TryMap(space, address, length, mode, out var blocks))
-            return MemoryNoSpace;
+            return Fail("backing-map", address);
         foreach (var block in blocks)
             ReplaceMappedRegionRangeLocked(new MappedRegion(block.Address, block.Size, protection,
                 true, false, 0, block.Offset));
