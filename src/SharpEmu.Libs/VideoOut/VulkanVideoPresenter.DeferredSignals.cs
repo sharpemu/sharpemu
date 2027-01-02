@@ -283,6 +283,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 if (_guestPublications.TryLandAfter(entry, _landStores ??= LandStores)) NoteStreamWrite(entry.Address, entry.Size);
                 else LandStores([entry]);
             }
+            _recording?.NoteDirectStore(entry.Address, entry.Size);
             catch (Exception exception)
             {
                 FailGuestPublications(exception);

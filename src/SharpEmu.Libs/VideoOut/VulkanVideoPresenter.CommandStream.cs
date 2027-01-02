@@ -224,8 +224,15 @@ internal static unsafe partial class VulkanVideoPresenter
         // Observations the render thread made: guest CPU stores before one reach the items after it. A device-address sweep
         // uploads them, and a draw or dispatch replay or a kept texture set from before it binds again.
         internal long Observations { get; private set; }
+        internal long UnplacedObservations { get; private set; }
 
         internal void NoteObservation()
+        {
+            NotePlacedObservation();
+            UnplacedObservations++;
+        }
+
+        internal void NotePlacedObservation()
         {
             _bufferCache.NoteObservation();
             Observations++;
@@ -876,6 +883,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             public bool CanRead(ulong address, ulong size) => inner.CanRead(address, size);
 
+            public ulong ReadableBytes(ulong address, ulong size) => inner.ReadableBytes(address, size);
+
             public string DescribeReadRange(ulong address, ulong size) => inner.DescribeReadRange(address, size);
         }
 
@@ -883,8 +892,6 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (var frame in new System.Diagnostics.StackTrace(2, false).GetFrames())
             {
-            public ulong ReadableBytes(ulong address, ulong size) => inner.ReadableBytes(address, size);
-
                 if (frame.GetMethod() is { DeclaringType: { } type } method &&
                     type.Name.StartsWith(nameof(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter), StringComparison.Ordinal) &&
                     method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand" or "TryReadCommand" or
@@ -1954,9 +1961,12 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal Action? FlipCaptureStartedForTest = null;
 
+        internal long FlipsRecorded { get; private set; }
+
         // Copies the display surface through the store; presentation shows the copy once its tick retires.
         internal ulong CaptureFlip(int handle, int index, ulong requestId, int flipMode, long flipArg, bool presentWhenRendered = true)
         {
+            FlipsRecorded++;
             var publication = _capturePublication ?? _guestPublications.LastRecorded(0);
             FlipCaptureStartedForTest?.Invoke();
             // A no-buffer flip has no image to capture; its completion still retires in order.

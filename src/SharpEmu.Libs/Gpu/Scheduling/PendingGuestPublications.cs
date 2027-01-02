@@ -96,6 +96,8 @@ internal sealed class PendingGuestPublications
 
     private void Track(Entry entry)
     {
+    private long _unplacedOrdinal;
+    internal long UnplacedOrdinal => Interlocked.Read(ref _unplacedOrdinal);
         entry.Node = _entries.AddLast(entry);
         entry.Ordinal = _nextOrdinal + 1;
         _queueEntries[entry.Queue] = _queueEntries.GetValueOrDefault(entry.Queue) + 1;
@@ -108,6 +110,7 @@ internal sealed class PendingGuestPublications
 
     // True when the queue has a pending entry added after the given one, so it publishes later.
     internal bool QueueFollows(int queue, long ordinal)
+        if (!entry.HeldWrite || entry.Payload is null) Volatile.Write(ref _unplacedOrdinal, entry.Ordinal);
     {
         lock (_gate) return _queueNewest.TryGetValue(queue, out var newest) && newest > ordinal;
     }

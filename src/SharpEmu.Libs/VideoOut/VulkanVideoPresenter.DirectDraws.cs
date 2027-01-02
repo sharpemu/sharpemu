@@ -366,6 +366,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private long _directEpochSerial = 2;
         private long _directBufferEpoch = 1;
         private long _directTransientEpoch = 2;
+        private readonly PlacedStores _directStores = new();
         // Changes with every direct group, target acquisition and image validation.
         private ulong _directImageUses;
         private long _directImageEpoch = 1;
@@ -495,15 +496,34 @@ internal static unsafe partial class VulkanVideoPresenter
             return _directTargets;
         }
 
+        internal void NoteDirectStore(ulong address, ulong size)
+        {
+            if (size == 0) return;
+            _directStores.EnterFrame(_presenter.FlipsRecorded);
+            var fresh = _directStores.Note(address, size);
+            if (DirectImagesOver(address, size)) _directImageEpoch++;
+            else if (!fresh) return;
+            RenewDirectEpochs();
+        }
+
+        private void RenewDirectEpochs()
+        {
+            _directBufferEpoch = ++_directEpochSerial;
+            _directTransientEpoch = ++_directEpochSerial;
+        }
+
+        private long DirectEpochOver(ulong address, ulong size, long epoch) => _directStores.Reach(address, size) ? 0 : epoch;
+
         private void RefreshDirectEpochs()
         {
             _directSlow = false;
+            _directStores.EnterFrame(_presenter.FlipsRecorded);
             var now = new DirectEpochs
             {
-                Observations = _presenter.Observations,
+                Observations = _presenter.UnplacedObservations,
                 Tick = _scheduler.CurrentTick,
                 Registrations = _bufferCache.RegistrationSerial,
-                Publications = _presenter.GuestPublicationOrdinal,
+                Publications = _presenter.UnplacedPublicationOrdinal,
                 Spans = GuestGpuMemoryHook.Current?.SpanVersion ?? 0,
                 Lookups = _imageCache.LookupGeneration,
                 Metadata = _imageCache.MetadataGeneration,
@@ -528,8 +548,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 now.Spans != last.Spans || now.Lookups != last.Lookups || now.Metadata != last.Metadata)
             {
                 last = now;
-                _directBufferEpoch = ++_directEpochSerial;
-                _directTransientEpoch = ++_directEpochSerial;
+                RenewDirectEpochs();
             }
             else if (now.Writes != last.Writes)
             {
@@ -1703,7 +1722,9 @@ internal static unsafe partial class VulkanVideoPresenter
             return buffer is not null && address >= granule.Begin && address + size <= granule.End;
         }
 
+            buffer = null;
         private bool DirectImagesOver(ulong address, ulong size) => _imageCache.MayHaveImageBytes(address, size) || _imageCache.OverlapsRegisteredHtile(address, size);
+            if (_directStores.Reach(index << DirectGranuleShift, 1UL << DirectGranuleShift)) return false;
 
         private bool TryWriteDirectBuffer(DirectBuffer* entry, int slot, GpuBuffer buffer, ulong offset, ulong size, out Vector128<uint> record)
         {
@@ -1741,7 +1762,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ref var proof = ref _directProofs[slot];
             if (entry->Held >= HeldUnderImages)
             {
-                if (entry->Key == key && HoldsUnderImages(in proof) && entry->Held == (stage.Formatted[index] ? HeldFormattedUnderImages : HeldUnderImages))
+                if (entry->Key == key && HoldsUnderImages(in proof) && !_directStores.Reach(entry->Address, entry->Size) && entry->Held == (stage.Formatted[index] ? HeldFormattedUnderImages : HeldUnderImages))
                 {
                     record = entry->Record;
                     return true;
@@ -1766,7 +1787,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 entry->Record = record;
                 entry->Size = 0;
                 entry->Held = 1;
-                entry->Epoch = _directBufferEpoch;
+                entry->Epoch = DirectEpochOver(entry->Address, entry->Size, _directBufferEpoch);
                 return true;
             }
 
@@ -1821,11 +1842,11 @@ internal static unsafe partial class VulkanVideoPresenter
             if (clean || TryHoldDirectRange(buffer, address, size, out proof))
             {
                 entry->Held = 1;
-                entry->Epoch = _directBufferEpoch;
+                entry->Epoch = DirectEpochOver(address, size, _directBufferEpoch);
                 return true;
             }
 
-            entry->Epoch = _directTransientEpoch;
+            entry->Epoch = DirectEpochOver(address, size, _directTransientEpoch);
             return true;
         }
 
@@ -1885,14 +1906,14 @@ internal static unsafe partial class VulkanVideoPresenter
             var begin = Math.Max(found!.RangeBegin, region);
             var end = Math.Min(found.RangeEnd, region + (1ul << DirectRangeShift));
             // Of two buffers in one block the larger keeps its entry: replacing it on every turn would obtain both again each time.
-            if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
+            if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_directStores.Reach(begin, end - begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
                 TryHoldDirectRange(found, begin, end - begin, out var blockProof))
             {
                 block = new DirectRange { Begin = begin, End = end, Epoch = _directBufferEpoch, Buffer = found, Proof = blockProof };
             }
             else if (clean || TryHoldDirectRange(found, address, size, out proof))
             {
-                exact = new DirectRange { Begin = address, End = address + size, Epoch = _directBufferEpoch, Buffer = found, Proof = proof };
+                exact = new DirectRange { Begin = address, End = address + size, Epoch = DirectEpochOver(address, size, _directBufferEpoch), Buffer = found, Proof = proof };
             }
 
             return (found, offset);
@@ -1908,7 +1929,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            range.Epoch = _directBufferEpoch;
+            range.Epoch = DirectEpochOver(range.Begin, range.End - range.Begin, _directBufferEpoch);
             return true;
         }
 

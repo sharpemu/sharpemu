@@ -1001,6 +1001,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         internal long GuestPublicationOrdinal => _guestPublications.Ordinal;
 
+        internal long UnplacedPublicationOrdinal => _guestPublications.UnplacedOrdinal;
         internal int WorkerCount => _workers?.Count ?? 0;
 
         internal void DispatchSlice(RenderSlice slice, bool urgent = false)

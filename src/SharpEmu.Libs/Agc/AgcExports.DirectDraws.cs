@@ -346,7 +346,7 @@ public static partial class AgcExports
 
                 if (FindState(banks, drawClass) is not { } state)
                 {
-                    DirectDrawTally.Unreadable.Increment();
+                    DirectDrawTally.Unidentified.Increment();
                     return false;
                 }
 

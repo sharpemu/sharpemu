@@ -121,7 +121,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         // The ranges of device addresses made ready since the draws last saw other memory or used an image anew.
         private readonly HashSet<DirectKey> _directAddresses = [];
-        private (ulong Uses, long Epoch, long Writes) _directAddressState;
+        private (ulong Uses, long Epoch, long Writes, long Stores) _directAddressState;
 
         // What the ranges of the draw depend on, and which of their pages its programs can read.
         private static DirectKey AddressKeyOf(DirectRecipe recipe, uint* words)
@@ -144,7 +144,7 @@ internal static unsafe partial class VulkanVideoPresenter
         // The ranges of this draw go the way that those of any other draw go. Those of an earlier draw of the group are ready.
         private void PrepareDirectAddresses(DirectRecipe recipe, GraphicsPrograms programs, uint* words)
         {
-            var state = (_directImageUses, _directTransientEpoch, CachedImage.CurrentGpuWriteSequence);
+            var state = (_directImageUses, _directTransientEpoch, CachedImage.CurrentGpuWriteSequence, _directStores.Count);
             if (_directAddressState != state)
             {
                 _directAddressState = state;
