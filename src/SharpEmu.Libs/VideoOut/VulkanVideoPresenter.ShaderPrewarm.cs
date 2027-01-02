@@ -90,20 +90,27 @@ internal static unsafe partial class VulkanVideoPresenter
             _prewarmPool?.Start();
         }
 
-        // The frontend domain participates in the shader hash. A recording from a previous
+        // The frontend domain participates in the shader hash. A recording from another
         // domain cannot be replayed under the current one, even with identical guest bytes.
-        private static bool IsCurrentRecording(ShaderCodeCapture code) =>
-            !Agc.AgcExports.SupersededShaderFrontend(code.FrontendDomain);
+        private static ulong OtherVersion(ShaderCodeCapture? code) =>
+            code is not null && Agc.AgcExports.IsOtherShaderFrontendVersion(code.FrontendDomain, out _) ? code.FrontendDomain : 0;
 
-        private static IReadOnlyList<T> SelectPrewarmRecords<T>(IReadOnlyList<T> records, Func<T, bool> available, string kind)
+        private int _shaderPrewarmSkipped;
+
+        private IReadOnlyList<T> SelectPrewarmRecords<T>(IReadOnlyList<T> records, Func<T, ulong> otherVersion, string kind)
         {
-            if (records.All(available)) return records;
+            var skipped = records.Select(otherVersion).Where(static domain => domain != 0).CountBy(static domain => domain)
+                .OrderBy(static version => version.Key).ToList();
+            if (skipped.Count == 0) return records;
 
-            var current = records.Where(available).ToList();
+            var count = skipped.Sum(static version => version.Value);
+            Interlocked.Add(ref _shaderPrewarmSkipped, count);
+            _ = Agc.AgcExports.IsOtherShaderFrontendVersion(skipped[0].Key, out var current);
             Console.Error.WriteLine(
-                $"[LOADER][INFO] Shader prewarm: excluded {records.Count - current.Count} {kind} records with superseded frontend domains. " +
-                "Active frontends will record shaders on use.");
-            return current;
+                $"[LOADER][INFO] Shader prewarm skipped {count} {kind} records: another build of the emulator recorded them, with shader translator version " +
+                $"{string.Join(", ", skipped.Select(static version => $"{(uint)version.Key} ({version.Value} records)"))}, and this build has version {(uint)current}. " +
+                "This is not an error: the records stay for that build, and this one compiles the shaders when the game uses them.");
+            return records.Where(record => otherVersion(record) == 0).ToList();
         }
 
         private bool StartShaderPrewarmCore()
@@ -158,7 +165,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _loadedPrewarmCache = [];
             IReadOnlyList<(ComputePrewarmRecord Record, ShaderCodeCapture Code, float StartBy)> pending = list.LoadedComputeStarts();
             var missingCode = list.LoadedComputeCount - pending.Count;
-            pending = SelectPrewarmRecords(pending, static item => IsCurrentRecording(item.Code), "compute");
+            pending = SelectPrewarmRecords(pending, static item => OtherVersion(item.Code), "compute");
             if (PrewarmLinked != "all")
             {
                 var plain = pending.Where(static item => item.Record.Linked is null).ToList();
@@ -178,7 +185,7 @@ internal static unsafe partial class VulkanVideoPresenter
             IReadOnlyList<PipelinePrewarmItem> graphics = pipelines ? list.LoadedPipelines() : [];
             Interlocked.Add(ref _shaderPrewarmFailed, missingCode + pipelineCount - graphics.Count);
             graphics = SelectPrewarmRecords(graphics, static item =>
-                IsCurrentRecording(item.Vertex.Code) && (item.Pixel is null || IsCurrentRecording(item.Pixel.Code)), "pipeline");
+                OtherVersion(item.Vertex.Code) is not 0 and var vertex ? vertex : OtherVersion(item.Pixel?.Code), "pipeline");
             var started = Stopwatch.GetTimestamp();
             if (pending.Count == 0 && graphics.Count == 0)
             {
@@ -443,7 +450,8 @@ internal static unsafe partial class VulkanVideoPresenter
             ],
             [
                 $"Warmed {Volatile.Read(ref _shaderPrewarmCompiled) + Volatile.Read(ref _graphicsPrewarmCompiled)} / " +
-                $"Failed {Volatile.Read(ref _shaderPrewarmFailed) + Volatile.Read(ref _graphicsPrewarmFailed)}",
+                $"Failed {Volatile.Read(ref _shaderPrewarmFailed) + Volatile.Read(ref _graphicsPrewarmFailed)}" +
+                (Volatile.Read(ref _shaderPrewarmSkipped) is not 0 and var skipped ? $" / Skipped {skipped}" : ""),
                 string.Create(System.Globalization.CultureInfo.InvariantCulture,
                     $"{Volatile.Read(ref _shaderPrewarmWorkers)} workers / {Stopwatch.GetElapsedTime(_shaderPrewarmStarted).TotalSeconds:F0} seconds"),
                 .. Volatile.Read(ref _shaderPrewarmHolding)

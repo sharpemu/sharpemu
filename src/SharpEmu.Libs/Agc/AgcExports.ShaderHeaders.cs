@@ -22,11 +22,17 @@ public static partial class AgcExports
     internal static IShaderFrontend? ShaderFrontendForDomain(ulong domain) =>
         _shaderFrontendsByDomain.TryGetValue(domain, out var frontend) ? frontend : null;
 
-    internal static bool SupersededShaderFrontend(ulong domain)
+    internal static bool IsOtherShaderFrontendVersion(ulong domain, out ulong current)
     {
+        current = 0;
         if (domain == 0 || _shaderFrontendsByDomain.ContainsKey(domain)) return false;
         foreach (var pair in _shaderFrontendsByDomain)
-            if (pair.Value.SupersedesCacheDomain(domain)) return true;
+        {
+            if (!pair.Value.IsOtherVersion(domain)) continue;
+            current = pair.Key;
+            return true;
+        }
+
         return false;
     }
 

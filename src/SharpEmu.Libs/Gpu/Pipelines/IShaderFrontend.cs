@@ -16,7 +16,7 @@ namespace SharpEmu.Libs.Gpu.Pipelines;
 public interface IShaderFrontend
 {
     ulong CacheDomain { get; }
-    bool SupersedesCacheDomain(ulong domain) => false;
+    bool IsOtherVersion(ulong domain) => false;
     uint VertexUserDataBase => 8;
     bool HasVertexTables => true;
     bool RequiresExplicitBufferLengths => false;

@@ -431,4 +431,18 @@ public sealed class VertexPrewarmTests : IDisposable
         Assert.NotNull(compiled);
         Assert.Equal(runtime, task);
     }
+
+    [Theory]
+    [InlineData(-1, true)]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void ARecordOfAnotherTranslatorVersionIsLeftOut(int distance, bool leftOut)
+    {
+        var frontend = new GcnShaderFrontend();
+        SharpEmu.Libs.Agc.AgcExports.SetShaderFrontend(new PipelineTestGuest().Context.Memory, frontend);
+        Assert.Equal(leftOut, SharpEmu.Libs.Agc.AgcExports.IsOtherShaderFrontendVersion(frontend.CacheDomain + (ulong)distance, out var current));
+        Assert.Equal(leftOut ? frontend.CacheDomain : 0, current);
+        Assert.False(SharpEmu.Libs.Agc.AgcExports.IsOtherShaderFrontendVersion(0, out _));
+        Assert.False(SharpEmu.Libs.Agc.AgcExports.IsOtherShaderFrontendVersion(frontend.CacheDomain ^ 1UL << 63, out _));
+    }
 }
