@@ -239,6 +239,8 @@ internal struct DirectDraw
     public uint FirstVertex;
     public uint FirstInstance;
     public uint ObjectId;
+    public float DepthBoundsMin;
+    public float DepthBoundsMax;
 }
 
 internal sealed unsafe record DirectBatch : AgcExports.DeferredWork
@@ -598,6 +600,7 @@ internal static unsafe class DirectDraws
             Pixel = programs.Pixel,
             MeshInput = programs.MeshInput,
             DisableBlending = programs.DisableBlending,
+        record.Dynamic = record.Dynamic with { DepthMinBounds = draw.DepthBoundsMin, DepthMaxBounds = draw.DepthBoundsMax };
             DropUnwrittenColorTargets = programs.DropUnwrittenColorTargets,
         };
     }
