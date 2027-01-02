@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using System.Numerics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.GpuCommands.Registers;
@@ -55,7 +56,7 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         }
     }
 
-    public ulong CacheDomain => 0x47434E31_00000024;
+    public ulong CacheDomain => 0x47434E31_00000027;
     public bool SupersedesCacheDomain(ulong domain) => domain >> 32 == CacheDomain >> 32 && domain < CacheDomain;
     public uint VertexUserDataBase => 0;
     public bool HasVertexTables => false;
@@ -131,11 +132,12 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
 
     }
 
-    public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.Normalize;
+    public BufferDescriptorNormalizer NormalizeBufferDescriptor => GcnBufferDescriptor.NormalizeOrUnbind;
     public Func<uint, (uint DataFormat, uint NumberFormat)?> DecodeAdditionalBufferFormat => GcnBufferDescriptor.DecodeAdditionalFormat;
-    public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalize(words);
+    public bool TryNormalizeBuffer(Span<uint> words) => GcnBufferDescriptor.TryNormalizeOrUnbind(words);
     public Func<long> ImageNormalizationVersion => NormalizationVersion;
     public ImageDescriptorNormalizer NormalizeImageDescriptor => _normalizeImageDescriptor;
+    public Vector256<uint> ImageStatisticsMask => Vector256.Create(0u, 0, 0, 0, 0, 0, GcnImageDescriptor.LodCounterBits, 0);
     public Func<ImageDimension, uint, ImageDimension> SpecializeSampledImageDimension => SampledImageDimension;
     public bool SamplerSelectedImageViews => true;
 
@@ -193,6 +195,8 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         source = sourceBytes = 0;
         return _imageDetiler?.IsPrepared(words, ordered, out source, out sourceBytes) ?? true;
     }
+
+    public bool MayCopyImage(RegisteredShader shader) => GcnImageCopy.HasCopySize(shader.CodeSizeBytes);
 
     public bool TryResolveImageCopy(CpuContext context, RegisteredShader shader, ReadOnlySpan<uint> userData,
         ComputeInputInfo input, Gen5ComputeSystemRegisters systemRegisters, uint x, uint y, uint z,
@@ -288,6 +292,12 @@ public sealed partial class GcnShaderFrontend : IShaderFrontend
         }).ToArray();
         return function with { Instructions = instructions };
     }
+
+    public BoundedCopy? DetectWordCopy(CpuContext context, RegisteredShader shader) =>
+        shader.CodeSizeBytes <= GcnWordCopy.MaximumCodeBytes &&
+        GcnShaderDecoder.TryDecode(context.Memory, shader.CodeAddress, shader.CodeSizeBytes, out var program, out _)
+            ? GcnWordCopy.Detect(program)
+            : null;
 
     public bool TryDecode(CpuContext context, RegisteredShader shader, ShaderStage stage, out Gen5ShaderProgram program, out string error)
     {

@@ -476,7 +476,8 @@ public static partial class ImageRequestBuilders
         // DCC takes precedence. CMASK register clears apply only to single-sample color targets.
         if (!words.DccEnabled && words.FastClear && words.CmaskAddress != 0 &&
             !words.FmaskCompression && !words.WriteVrsRateHintToCmask &&
-            !is1D && levels == 1 && samples == 1 && tileMode == GuestTileMode.RenderTarget &&
+            !is1D && (levels == 1 || (words.CmaskSliceBytes != 0 && words.MipLevel == 0)) && samples == 1 &&
+            (tileMode == GuestTileMode.RenderTarget || words.CmaskSliceBytes != 0) &&
             PackedClearValue.TryDecodeRegisterColor(targetFormat.HostFormat, words.ClearWords, out var cmaskClear))
         {
             var sliceSize = words.CmaskSliceBytes != 0 ? words.CmaskSliceBytes : NativeColorClear.CmaskSliceSize(width, height);

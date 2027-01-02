@@ -33,6 +33,12 @@ internal static class GcnImageCopy
         0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000,
     ];
 
+    private static readonly uint[] HeaderedCompactCopy = [0xBEEB03FF, 6, .. CompactCopyFromS0];
+
+    public static bool HasCopySize(uint codeBytes) =>
+        codeBytes == CopyCode.Length * sizeof(uint) || codeBytes == CopyCodeFromS0.Length * sizeof(uint) ||
+        codeBytes == CompactCopyFromS0.Length * sizeof(uint) || codeBytes == HeaderedCompactCopy.Length * sizeof(uint);
+
     public static bool TryResolve(ICpuMemory memory, RegisteredShader shader, ReadOnlySpan<uint> userData,
         ComputeInputInfo input, Gen5ComputeSystemRegisters system, uint x, uint y, uint z,
         Func<ulong, ulong?>? allocate, out ImageRequest source, out ImageRequest destination)
@@ -40,6 +46,7 @@ internal static class GcnImageCopy
         source = destination = default;
         var sourceRegister = shader.CodeSizeBytes == CopyCode.Length * sizeof(uint) ? 4 : 0;
         var expectedCode = sourceRegister == 4 ? CopyCode :
+            shader.CodeSizeBytes == HeaderedCompactCopy.Length * sizeof(uint) ? HeaderedCompactCopy :
             shader.CodeSizeBytes == CompactCopyFromS0.Length * sizeof(uint) ? CompactCopyFromS0 : CopyCodeFromS0;
         if (shader.CodeSizeBytes != expectedCode.Length * sizeof(uint) || userData.Length < sourceRegister + 8)
             return false;
@@ -60,8 +67,8 @@ internal static class GcnImageCopy
             system.ThreadGroupSizeRegister is not null || input.ThreadsX != 64 || input.ThreadsY != 1 || input.ThreadsZ != 1 ||
             y != 1 || z != 1)
             return false;
-        var from = BufferDescriptorWords.From(GcnBufferDescriptor.Normalize(userData.Slice(sourceRegister, 4)));
-        var to = BufferDescriptorWords.From(GcnBufferDescriptor.Normalize(userData.Slice(sourceRegister + 4, 4)));
+        var from = BufferDescriptorWords.From(GcnBufferDescriptor.NormalizeOrUnbind(userData.Slice(sourceRegister, 4)));
+        var to = BufferDescriptorWords.From(GcnBufferDescriptor.NormalizeOrUnbind(userData.Slice(sourceRegister + 4, 4)));
         var threads = input.DispatchThreadDimensions ? x : (ulong)x * 64;
         if (!IsWordBuffer(from) || !IsWordBuffer(to) || from.RecordCount != to.RecordCount ||
             threads != from.RecordCount || from.Address == to.Address)

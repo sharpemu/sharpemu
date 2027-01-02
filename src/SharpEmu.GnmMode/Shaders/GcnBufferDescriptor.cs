@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Collections.Concurrent;
 using SharpEmu.ShaderCompiler;
 
 namespace SharpEmu.GnmMode.Shaders;
@@ -9,6 +10,7 @@ public static class GcnBufferDescriptor
 {
     private const uint SignedNormalized16x4WithoutZero = 127;
     private static readonly uint[] Formats = BuildFormats();
+    private static readonly ConcurrentDictionary<(uint Format, bool Swizzled), byte> ReportedBuffers = new();
 
     internal static (uint DataFormat, uint NumberFormat)? DecodeAdditionalFormat(uint format) =>
         format == SignedNormalized16x4WithoutZero ? (12u, 6u) : null;
@@ -49,6 +51,35 @@ public static class GcnBufferDescriptor
         {
             return false;
         }
+    }
+
+    internal static uint[] NormalizeOrUnbind(ReadOnlySpan<uint> words)
+    {
+        if (words.Length != 4 || IsProjection(words))
+            return Normalize(words);
+        var result = words.ToArray();
+        UnbindUntranslatable(result);
+        return result;
+    }
+
+    internal static bool TryNormalizeOrUnbind(Span<uint> words)
+    {
+        if (words.Length != 4 || IsProjection(words))
+            return TryNormalize(words);
+        UnbindUntranslatable(words);
+        return true;
+    }
+
+    private static void UnbindUntranslatable(Span<uint> words)
+    {
+        if (TryNormalizeInPlace(words))
+            return;
+        var format = (words[3] >> 12) & 127;
+        var swizzled = IsSwizzled(words);
+        if (!ReportedBuffers.ContainsKey((format, swizzled)) && ReportedBuffers.TryAdd((format, swizzled), 0))
+            Console.Error.WriteLine($"[GNMMODE][WARN] Unsupported GCN buffer descriptor bound as an empty buffer: data={format >> 3} " +
+                $"number={format & 7} swizzled={swizzled} raw=[{words[0]:X8} {words[1]:X8} {words[2]:X8} {words[3]:X8}].");
+        words.Clear();
     }
 
     private static bool IsProjection(ReadOnlySpan<uint> words) =>
