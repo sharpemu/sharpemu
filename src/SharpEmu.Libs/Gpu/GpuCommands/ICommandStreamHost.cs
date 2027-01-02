@@ -147,7 +147,8 @@ public interface ICommandStreamHost
 
     bool TryRecordLodStatistics(ulong destination, uint size) => false;
 
-    bool TryRecordLodStatistics(int queueId, ulong destination, uint size) => TryRecordLodStatistics(destination, size);
+    bool TryRecordLodStatistics(int queueId, ulong destination, uint size, bool repeatCounters = false) =>
+        !repeatCounters && TryRecordLodStatistics(destination, size);
 
     // Reads guest memory the GPU may have written; the host synchronizes GPU-owned pages first.
     bool TryReadGuest(ulong address, Span<byte> destination);

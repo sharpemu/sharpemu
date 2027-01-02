@@ -129,6 +129,7 @@ internal static class GnmCommandPackets
         handlers[PacketOpcode.DrawIndexOffset2] = DrawIndexOffset;
         handlers[PacketOpcode.WaitOnCeCounter] = WaitOnCeCounter;
         handlers[PacketOpcode.IncrementDeCounter] = IncrementDeCounter;
+        handlers[PacketOpcode.GetLodStats] = GetLodStats;
         handlers[PacketOpcode.SetBase] = PacketDispatchTable.Opcodes[PacketOpcode.SetBase];
         for (var i = 0; i < handlers.Length; i++)
             if (handlers[i] is { } handler)
@@ -230,6 +231,20 @@ internal static class GnmCommandPackets
         var normalized = packet with { Header = PacketHeader.Make(2, PacketOpcode.IncrementDeCounter) };
         _ = PacketDispatchTable.Opcodes[PacketOpcode.IncrementDeCounter]!(interpreter, in normalized, [0u]);
         return packet.Length - 1;
+    }
+
+    private const uint LodStatsSizeBias = 32;
+    private const uint LodStatsAddressHighMask = 3;
+
+    private static uint GetLodStats(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        if ((packet.Header & ~2u) != PacketHeader.Make(4, PacketOpcode.GetLodStats) || payload.Length != 3)
+            throw new InvalidOperationException($"Unsupported GNM LOD statistics packet at 0x{packet.PacketAddress:X16}: " +
+                $"header=0x{packet.Header:X8} payload={payload.Length}.");
+
+        var destination = ((ulong)payload[1] << 6) | ((ulong)(payload[2] & LodStatsAddressHighMask) << 38);
+        interpreter.WriteLodStatistics(destination, checked(payload[0] + LodStatsSizeBias), repeatCounters: true);
+        return 3;
     }
 
     private static uint DispatchDirect(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)

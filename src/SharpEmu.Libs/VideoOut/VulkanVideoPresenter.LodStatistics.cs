@@ -45,7 +45,7 @@ internal static unsafe partial class VulkanVideoPresenter
         bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(ulong destination, uint size) =>
             ((Gpu.GpuCommands.ICommandStreamHost)this).TryRecordLodStatistics(0, destination, size);
 
-        bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(int queueId, ulong destination, uint size)
+        bool Gpu.GpuCommands.ICommandStreamHost.TryRecordLodStatistics(int queueId, ulong destination, uint size, bool repeatCounters)
         {
             if (!ResourceMaterializer.RecordMipStatistics)
             {
@@ -54,7 +54,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return false;
                 }
 
-                _commandThread!.PostRange(() => WriteBindingLodStatistics(destination, size), destination, size, CommandThread.RangeKind.Lod);
+                _commandThread!.PostRange(() => WriteBindingLodStatistics(destination, size, repeatCounters), destination, size, CommandThread.RangeKind.Lod);
                 return true;
             }
 
@@ -63,7 +63,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            var entry = _guestPublications.Add(queueId, destination, MipStatistics.ReportBytes);
+            var entry = _guestPublications.Add(queueId, destination, repeatCounters ? size : MipStatistics.ReportBytes);
             try
             {
                 if (OnCommandThread)
@@ -88,6 +88,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 var report = LodStatistics().Record();
                 var tick = _scheduler.QueueMemoryPublication(() => PublishGuestEntry(entry, () =>
                 {
+                    if (entry.Size > (ulong)report.Length)
+                    {
+                        Array.Resize(ref report, checked((int)entry.Size));
+                        MipStatistics.RepeatCounters(report);
+                    }
+
                     if (!_guestMemory.TryWrite(entry.Address, report))
                         throw SubmissionScheduler.Fatal($"The LOD statistics report could not be written: address=0x{entry.Address:X16} size={report.Length}.");
                 }), _scheduler.CurrentTick);
@@ -100,10 +106,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
         }
 
-        private void WriteBindingLodStatistics(ulong destination, uint size)
+        private void WriteBindingLodStatistics(ulong destination, uint size, bool repeatCounters)
         {
             var report = new byte[size];
-            MipStatistics.Shared.WriteReport(report);
+            MipStatistics.Shared.WriteReport(report, repeatCounters);
             if (!((Gpu.GpuCommands.ICommandStreamHost)this).Memory.TryWrite(destination, report))
             {
                 throw SubmissionScheduler.Fatal($"The LOD statistics report could not be written: address=0x{destination:X16} size={report.Length}.");
