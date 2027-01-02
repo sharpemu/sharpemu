@@ -27,4 +27,13 @@ public sealed class HostLaneReservationTests
         Assert.InRange(BitOperations.PopCount(HostLaneReservation.ReservedMask), 1, 2);
         Assert.InRange(BitOperations.PopCount(HostLaneReservation.FrontEndMask), lanes >= 12 ? 1 : 0, 2);
     }
+
+    // With 8 lanes the front end has no core of its own, and with 12 the workers need it more.
+    [Theory]
+    [InlineData(0x3Ful, 0ul, 0x3Ful)]
+    [InlineData(0xFFul, 0x300ul, 0x3FFul)]
+    [InlineData(0xFFFul, 0x3000ul, 0xFFFul)]
+    [InlineData(0xFFFFFFFul, 0x30000000ul, 0xFFFFFFFul)]
+    public void TheWorkersStayOffTheFrontEndsCoreWhereEnoughLanesAreLeft(ulong guest, ulong front, ulong workers) =>
+        Assert.Equal(workers, HostLaneReservation.WorkerLanes(guest, front));
 }

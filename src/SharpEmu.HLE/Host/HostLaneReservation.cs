@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Numerics;
 using System.Runtime.InteropServices;
 using SharpEmu.HLE.Diagnostics;
 
@@ -14,6 +15,7 @@ public static unsafe class HostLaneReservation
     private const int ThreadPriorityNormal = 0;
     private const uint ThreadSetAndQueryInformation = 0x0060;
     private const int LanesForTwoCores = 12;
+    private const int LanesForWorkers = 12;
 
     public static readonly ulong ReservedMask;
     public static readonly ulong FrontEndMask;
@@ -93,6 +95,10 @@ public static unsafe class HostLaneReservation
 
     private static readonly bool HostWorkersRaised = Environment.GetEnvironmentVariable("SHARPEMU_HOST_WORKER_PRIORITY") != "0";
 
+    // A worker on the other half of the front end's core slows it, and the frame waits for the front end. So the workers stay off that core where enough other
+    // lanes are left for them.
+    internal static ulong WorkerLanes(ulong guest, ulong front) => BitOperations.PopCount(guest) >= LanesForWorkers ? guest : guest | front;
+
     public static void ApplyToHostWorkerThread()
     {
         if (!Active || !HostWorkersRaised)
@@ -101,7 +107,7 @@ public static unsafe class HostLaneReservation
         }
 
         var thread = GetCurrentThread();
-        _ = SetThreadAffinityMask(thread, (nuint)(GuestMask | FrontEndMask));
+        _ = SetThreadAffinityMask(thread, (nuint)WorkerLanes(GuestMask, FrontEndMask));
         _ = SetThreadPriority(thread, ThreadPriorityAboveNormal);
         if (LiveComparison.Enabled && OpenThread(ThreadSetAndQueryInformation, false, GetCurrentThreadId()) is var handle and not 0)
         {
