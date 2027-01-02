@@ -49,7 +49,7 @@ public static class SharePlayExports
     }
 
     [SysAbiExport(Nid = "UaLjloJinow", ExportName = "sceSharePlayTerminate",
-        Target = Generation.Gen5, LibraryName = "libSceSharePlay")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSharePlay")]
     public static int SharePlayTerminate(CpuContext ctx)
     {
         ResetRuntimeState();

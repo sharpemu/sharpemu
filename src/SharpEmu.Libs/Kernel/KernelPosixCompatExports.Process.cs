@@ -83,11 +83,11 @@ public static partial class KernelPosixCompatExports
     [SysAbiExport(Nid = "72rYuYoDTWk", ExportName = "getegid", Target = Generation.Gen5, LibraryName = "libkernel")]
     public static int Getegid(CpuContext ctx) => ReturnPosix(ctx, 0);
 
-    [SysAbiExport(Nid = "m0iS6jNsXds", ExportName = "sched_get_priority_min", Target = Generation.Gen5, LibraryName = "libkernel")]
+    [SysAbiExport(Nid = "m0iS6jNsXds", ExportName = "sched_get_priority_min", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libkernel")]
     public static int SchedGetPriorityMin(CpuContext ctx) =>
         unchecked((int)ctx[CpuRegister.Rdi]) is SchedFifo or SchedRr ? ReturnPosix(ctx, GuestPriorityMin) : PosixFailure(ctx, Einval);
 
-    [SysAbiExport(Nid = "CBNtXOoef-E", ExportName = "sched_get_priority_max", Target = Generation.Gen5, LibraryName = "libkernel")]
+    [SysAbiExport(Nid = "CBNtXOoef-E", ExportName = "sched_get_priority_max", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libkernel")]
     public static int SchedGetPriorityMax(CpuContext ctx) =>
         unchecked((int)ctx[CpuRegister.Rdi]) is SchedFifo or SchedRr ? ReturnPosix(ctx, GuestPriorityMax) : PosixFailure(ctx, Einval);
 

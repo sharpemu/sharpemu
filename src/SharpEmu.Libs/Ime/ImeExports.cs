@@ -10,6 +10,7 @@ public static partial class ImeExports
 {
     // libIme error space.
     private const int ImeErrorInvalidAddress = unchecked((int)0x80BC0031);
+    private const int ImeErrorInvalidUserId = unchecked((int)0x80BC0010);
 
     // SCE_IME_KEYBOARD_MAX_NUMBER.
     private const int KeyboardMaxNumber = 5;
@@ -26,6 +27,7 @@ public static partial class ImeExports
     private const uint KeyboardStateDisconnected = 0;
     // The single local user this emulator exposes (see UserServiceExports).
     private const int PrimaryUserId = 0x10000000;
+    private static int _keyboardOpen;
 
     [SysAbiExport(
         Nid = "eaFXjfJv3xs",
@@ -34,8 +36,30 @@ public static partial class ImeExports
         LibraryName = "libSceIme")]
     public static int ImeKeyboardOpen(CpuContext ctx)
     {
+        Interlocked.Exchange(ref _keyboardOpen, 1);
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
+    [SysAbiExport(
+        Nid = "PMVehSlfZ94",
+        ExportName = "sceImeKeyboardClose",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceIme")]
+    public static int ImeKeyboardClose(CpuContext ctx)
+    {
+        if (Volatile.Read(ref _keyboardOpen) == 0)
+        {
+            return ctx.SetReturn(ImeErrorNotOpened);
+        }
+
+        if (unchecked((int)ctx[CpuRegister.Rdi]) == -1)
+        {
+            return ctx.SetReturn(ImeErrorInvalidUserId);
+        }
+
+        Interlocked.Exchange(ref _keyboardOpen, 0);
+        return ctx.SetReturn(0);
     }
 
     // ABI: int sceImeKeyboardGetResourceId(SceUserServiceUserId userId,

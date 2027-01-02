@@ -62,7 +62,7 @@ public static partial class KernelPosixCompatExports
         }
     }
 
-    [SysAbiExport(Nid = "0D4-FVvEikw", ExportName = "pthread_cancel", Target = Generation.Gen5, LibraryName = "libkernel")]
+    [SysAbiExport(Nid = "0D4-FVvEikw", ExportName = "pthread_cancel", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libkernel")]
     public static int PthreadCancel(CpuContext ctx)
     {
         var thread = ctx[CpuRegister.Rdi];
@@ -77,7 +77,7 @@ public static partial class KernelPosixCompatExports
         return ReturnPosix(ctx, 0);
     }
 
-    [SysAbiExport(Nid = "nYBrkGDqxh8", ExportName = "pthread_testcancel", Target = Generation.Gen5, LibraryName = "libkernel")]
+    [SysAbiExport(Nid = "nYBrkGDqxh8", ExportName = "pthread_testcancel", Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libkernel")]
     public static int PthreadTestcancel(CpuContext ctx)
     {
         var self = KernelPthreadState.GetCurrentThreadHandle();

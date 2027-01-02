@@ -21,11 +21,19 @@ public static class ShareExports
         ExportName = "sceShareInitialize",
         Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceShareUtility")]
-    public static int ShareInitialize(CpuContext ctx)
+    public static int ShareInitialize(CpuContext ctx) =>
+        Initialize(ctx, ctx[CpuRegister.Rdi], unchecked((int)ctx[CpuRegister.Rsi]), ctx[CpuRegister.Rdx]);
+
+    [SysAbiExport(
+        Nid = "j7DlalBzHh8",
+        ExportName = "sceShareUtilityInitializeEx2",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceShareUtility")]
+    public static int ShareUtilityInitializeEx2(CpuContext ctx) =>
+        Initialize(ctx, ctx[CpuRegister.Rsi], unchecked((int)ctx[CpuRegister.Rdx]), ctx[CpuRegister.Rcx]);
+
+    private static int Initialize(CpuContext ctx, ulong memorySize, int priority, ulong affinityMask)
     {
-        var memorySize = ctx[CpuRegister.Rdi];
-        var priority = unchecked((int)ctx[CpuRegister.Rsi]);
-        var affinityMask = ctx[CpuRegister.Rdx];
         if (memorySize == 0)
         {
             return ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);

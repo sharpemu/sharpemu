@@ -731,7 +731,7 @@ public static class NetExports
     }
 
     [SysAbiExport(Nid = "hLuXdjHnhiI", ExportName = "sceNetGetSockInfo",
-        Target = Generation.Gen5, LibraryName = "libSceNet")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceNet")]
     public static int NetGetSockInfo(CpuContext ctx)
     {
         const int recordBytes = 160;

@@ -8,6 +8,7 @@ internal static class RoutineImportResults
     private const int PosixFailure = -1;
     private const int NotFound = unchecked((int)0x80020002);
     private const int NoFurtherMapping = unchecked((int)0x8002000D);
+    private const int SemaphoreFull = unchecked((int)0x80020016);
     private const int FileExists = unchecked((int)0x80020011);
     private const int ReadOnlyFileSystem = unchecked((int)0x8002001E);
     private const int NetWouldBlock = unchecked((int)0x80410123);
@@ -23,6 +24,7 @@ internal static class RoutineImportResults
     private const int PadInvalidHandle = unchecked((int)0x80920003);
     private const int PadNotConnected = unchecked((int)0x80920007);
     private const int OutputModeUnsupported = unchecked((int)0x80290016);
+    private const int GnmRetailUnavailable = unchecked((int)0x8EEE00FF);
 
     internal static bool Contains(string function, int result) => function switch
     {
@@ -30,6 +32,8 @@ internal static class RoutineImportResults
         "sceKernelMkdir" => result is FileExists or ReadOnlyFileSystem,
         "sceKernelRmdir" => result == ReadOnlyFileSystem,
         "sceKernelUnlink" or "sceHmd2Initialize" or "sceDeviceServiceQueryDeviceInfo_" => result == NotFound,
+        "sceKernelDeleteHRTimerEvent" => result == NotFound,
+        "sceKernelSignalSema" => result == SemaphoreFull,
         "sceKernelVirtualQuery" or "sceKernelDirectMemoryQuery" => result == NoFurtherMapping,
         "sceNetRecv" or "sceNetRecvfrom" => result == NetWouldBlock,
         "sceNetConnect" => result is NetConnectionRefused or NetInProgress,
@@ -38,11 +42,12 @@ internal static class RoutineImportResults
         "sceNpGetAccountAge" or "sceNpGetAccountLanguage2" or "sceNpSessionSignalingRequestPrepare" => result == NpSignedOut,
         "sceNpEntitlementAccessGetAddcontEntitlementInfo" or "sceNpEntitlementAccessGetEntitlementKey" => result == NpNoEntitlement,
         "sceAjmBatchWait" => result == AjmInProgress,
-        "sceSaveDataMount3" or "sceSaveDataGetEventResult" => result == SaveDataNotFound,
+        "sceSaveDataMount3" or "sceSaveDataGetEventResult" or "sceSaveDataCheckBackupData" => result == SaveDataNotFound,
         "sceSaveDataDialogTerminate" => result == DialogNotInitialized,
         "scePadResetLightBar" or "scePadSetTriggerEffect" => result == PadNotConnected,
         "scePadGetControllerInformation" => result == PadInvalidHandle,
         "sceVideoOutIsOutputSupported" => result == OutputModeUnsupported,
+        "sceGnmRegisterOwner" or "sceGnmRegisterResource" => result == GnmRetailUnavailable,
         _ => false,
     };
 }

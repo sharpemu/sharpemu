@@ -52,7 +52,7 @@ public static class VoiceExports
     private static bool _reportedNoInput;
 
     [SysAbiExport(Nid = "9TrhuGzberQ", ExportName = "sceVoiceInit",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceInit(CpuContext ctx)
     {
         if (ctx[CpuRegister.Rdi] == 0)
@@ -77,7 +77,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "Oo0S5PH7FIQ", ExportName = "sceVoiceEnd",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceEnd(CpuContext ctx)
     {
         lock (Gate)
@@ -97,7 +97,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "clyKUyi3RYU", ExportName = "sceVoiceSetThreadsParams",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceSetThreadsParams(CpuContext ctx)
     {
         lock (Gate)
@@ -117,7 +117,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "54phPH2LZls", ExportName = "sceVoiceStart",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceStart(CpuContext ctx)
     {
         lock (Gate)
@@ -155,7 +155,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "Ao2YNSA7-Qo", ExportName = "sceVoiceStop",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceStop(CpuContext ctx)
     {
         lock (Gate)
@@ -172,7 +172,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "nXpje5yNpaE", ExportName = "sceVoiceCreatePort",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceCreatePort(CpuContext ctx)
     {
         var portIdAddress = ctx[CpuRegister.Rdi];
@@ -214,7 +214,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "b7kJI+nx2hg", ExportName = "sceVoiceDeletePort",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceDeletePort(CpuContext ctx)
     {
         var portId = (uint)ctx[CpuRegister.Rdi];
@@ -237,7 +237,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "oV9GAdJ23Gw", ExportName = "sceVoiceConnectIPortToOPort",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceConnectIPortToOPort(CpuContext ctx)
     {
         var input = (uint)ctx[CpuRegister.Rdi];
@@ -255,7 +255,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "ajVj3QG2um4", ExportName = "sceVoiceDisconnectIPortFromOPort",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceDisconnectIPortFromOPort(CpuContext ctx)
     {
         var input = (uint)ctx[CpuRegister.Rdi];
@@ -273,7 +273,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "CrLqDwWLoXM", ExportName = "sceVoiceGetPortInfo",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceGetPortInfo(CpuContext ctx)
     {
         var portId = (uint)ctx[CpuRegister.Rdi];
@@ -315,7 +315,7 @@ public static class VoiceExports
     }
 
     [SysAbiExport(Nid = "cJLufzou6bc", ExportName = "sceVoiceGetBitRate",
-        Target = Generation.Gen5, LibraryName = "libSceVoice")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVoice")]
     public static int VoiceGetBitRate(CpuContext ctx)
     {
         var portId = (uint)ctx[CpuRegister.Rdi];

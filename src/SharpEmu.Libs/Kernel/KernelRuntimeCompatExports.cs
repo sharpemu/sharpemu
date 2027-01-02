@@ -932,6 +932,29 @@ public static partial class KernelRuntimeCompatExports
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
 
+    [SysAbiExport(
+        Nid = "L0v2Go5jOuM",
+        ExportName = "sceKernelGetPrtAperture",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelGetPrtAperture(CpuContext ctx)
+    {
+        var apertureId = unchecked((int)ctx[CpuRegister.Rdi]);
+        var baseAddress = ctx[CpuRegister.Rsi];
+        var sizeAddress = ctx[CpuRegister.Rdx];
+        if (apertureId < 0 || apertureId >= _prtApertures.Length)
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT;
+
+        (ulong Base, ulong Size) aperture;
+        lock (_prtApertureGate)
+            aperture = _prtApertures[apertureId];
+        if (!ctx.TryWriteUInt64(baseAddress, aperture.Base) || !ctx.TryWriteUInt64(sizeAddress, aperture.Size))
+            return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
+
     internal static bool ContainsPrtRange(ulong address, ulong size)
         => Ampr.AmprExports.ContainsAmmRange(address, size) || ContainsConfiguredPrtRange(address, size);
 
@@ -1523,6 +1546,30 @@ public static partial class KernelRuntimeCompatExports
 
     internal static long ConvertUtcToLocaltimeSeconds(long utcSeconds, int minutesWest, int dstSeconds) =>
         unchecked(utcSeconds - (long)minutesWest * 60 + dstSeconds);
+
+    [SysAbiExport(
+        Nid = "kOcnerypnQA",
+        ExportName = "sceKernelGettimezone",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libKernel")]
+    public static int KernelGettimezone(CpuContext ctx)
+    {
+        var address = ctx[CpuRegister.Rdi];
+        if (address != 0)
+        {
+            var timezone = GetStandardTimezone();
+            Span<byte> value = stackalloc byte[2 * sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(value, timezone.MinutesWest);
+            BinaryPrimitives.WriteInt32LittleEndian(value[sizeof(int)..], timezone.DstSeconds);
+            if (!ctx.Memory.TryWrite(address, value))
+            {
+                return (int)OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT;
+            }
+        }
+
+        ctx[CpuRegister.Rax] = 0;
+        return (int)OrbisGen2Result.ORBIS_GEN2_OK;
+    }
 
     private static (int MinutesWest, int DstSeconds) GetStandardTimezone()
     {

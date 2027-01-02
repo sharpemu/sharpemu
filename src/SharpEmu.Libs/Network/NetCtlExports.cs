@@ -48,6 +48,21 @@ public static class NetCtlExports
     }
 
     [SysAbiExport(
+        Nid = "Z4wwCFiBELQ",
+        ExportName = "sceNetCtlTerm",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNetCtl")]
+    public static int NetCtlTerm(CpuContext ctx)
+    {
+        lock (CallbackGate)
+        {
+            Array.Clear(Callbacks);
+        }
+
+        return ctx.SetReturn(0, typeof(long));
+    }
+
+    [SysAbiExport(
         Nid = "JO4yuTuMoKI",
         ExportName = "sceNetCtlGetNatInfo",
         Target = Generation.Gen4 | Generation.Gen5,
