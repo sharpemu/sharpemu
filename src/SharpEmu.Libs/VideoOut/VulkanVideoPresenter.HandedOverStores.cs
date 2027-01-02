@@ -63,6 +63,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             _handOverRefusal = null;
             if (!_guestPublications.HasPendingClocks || _endOfPipeClock is not { StoresTimes: true } clock || OnCommandThread || _scheduler.PublishesMemory) return false;
+            // The query of a time that has been read already can belong to another clock by now.
+            LandTimes(address, size);
             var stores = _guestPublications.StoresWithClock(address, size);
             if (stores.Length == 0) return false;
             var isPending = false;
