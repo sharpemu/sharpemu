@@ -1004,13 +1004,14 @@ public sealed partial class ResourceTracker
             DepthCompare = depth,
             ViewSampler = viewSampler,
             R128 = memory.ImageR128,
+            UnreadTexelBits = uint.MaxValue,
         };
         Merge(added, memory, pc);
         _info.Images.Add(added);
         return (uint)(_info.Images.Count - 1);
     }
 
-    private static void Merge(ImageResource image, MemoryAccessInfo memory, uint pc)
+    private void Merge(ImageResource image, MemoryAccessInfo memory, uint pc)
     {
         var atomic = memory.Access == MemoryAccess.Atomic;
         var write = memory.Access == MemoryAccess.Write || atomic;
@@ -1022,6 +1023,7 @@ public sealed partial class ResourceTracker
         image.Gather |= memory.Opcode.StartsWith("ImageGather", StringComparison.Ordinal);
         image.ReadsLayers |= !memory.Opcode.StartsWith("ImageSample", StringComparison.Ordinal) || memory.Opcode.Contains('O');
         image.Atomic64 |= atomic && IsWideImageAtomic(memory);
+        if (image.UnreadTexelBits != 0) image.UnreadTexelBits &= Ir.Gen5TexelBitUse.UnreadBits(_graph.Program, pc);
         image.FloatAtomic |= atomic && memory.Opcode is "ImageAtomicFmin" or "ImageAtomicFmax" or "ImageAtomicFcmpswap";
     }
 

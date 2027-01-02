@@ -150,6 +150,9 @@ internal static unsafe partial class VulkanVideoPresenter
             internal KeptDescriptorSet? VertexKept;
             internal KeptDescriptorSet? PixelKept;
             internal StrandHole Unstrandable;
+            internal StencilCopy? StencilCopy;
+            internal uint StencilReadBits;
+            internal uint StencilWriteBits;
             internal IShaderFrontend? Frontend;
             internal uint[][] PreparedTextures = [];
 
@@ -185,6 +188,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     copies[index].Image = texture.Image;
                     copies[index].View = texture.View;
                     copies[index].MipViews = texture.MipViews;
+                    copies[index].StencilCopy = texture.StencilCopy;
                 }
 
                 return copies;
@@ -662,6 +666,18 @@ internal static unsafe partial class VulkanVideoPresenter
 
                     var metadata = image.Description.Metadata;
                     var clearable = texture.Request.Description.Metadata.NativeColorClear;
+                    if (texture.StencilCopy is { } copy)
+                    {
+                        if (!ReferenceEquals(recipe.StencilCopy ?? copy, copy))
+                        {
+                            RefuseDirect(variant, "stencil_copies", always: true);
+                            return;
+                        }
+
+                        recipe.StencilCopy = copy;
+                        recipe.StencilReadBits |= ~texture.UnreadTexelBits;
+                    }
+
                     recipe.Plain &= metadata.Kind != MetadataKind.Dcc || metadata.Range.Size != 0 || metadata.NativeColorClear;
                     if (texture.IsStorage) stores.Add(image);
                     if (stage.Repeats is { } repeats && repeats[index] >= 0) continue;
@@ -726,6 +742,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private static CachedImage? SoleWrittenImage(DirectRecipe recipe, CachedImage? depthImage)
         {
+                recipe.StencilWriteBits = recipe.Depth.Target.State.StencilWriteBits;
             CachedImage? written = null;
             foreach (var stage in new[] { recipe.Vertex, recipe.Pixel })
             {
@@ -779,7 +796,7 @@ internal static unsafe partial class VulkanVideoPresenter
             recipe.DynamicState = _lastDynamicState;
             recipe.Dynamic = DirectId(_directDynamicIds, recipe.DynamicState);
             if (recipe.Mesh is not null || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
-            else if ((recipe.SampledDepth & recipe.DepthWritten) != 0) recipe.Unstrandable = StrandHole.Depth;
+            else if ((recipe.SampledDepth & recipe.DepthWritten) != 0 || recipe.StencilCopy is not null) recipe.Unstrandable = StrandHole.Depth;
             else if (recipe.Rendering.ColorSamples != 0) recipe.Unstrandable = StrandHole.Samples;
             else if (recipe.Entry.UsesPushDescriptors && recipe.VertexWrites != 0 && !recipe.VertexImagesOnly) recipe.Unstrandable = StrandHole.PushSet;
             RefreshDirectEpochs();
@@ -808,12 +825,12 @@ internal static unsafe partial class VulkanVideoPresenter
             !recipe.SharesMemory || recipe.ImageWrites == CachedImage.CurrentGpuWriteSequence || recipe.Written?.IsOnlyWriterSince(recipe.ImageWrites) == true;
 
         private bool DirectImagesHold(DirectRecipe recipe) =>
-            recipe.ImageEpoch == _directImageEpoch && DirectAliasesHold(recipe) &&
+            recipe.ImageEpoch == _directImageEpoch && DirectAliasesHold(recipe) && StencilCopyHolds(recipe) &&
             (recipe.SampledDepth == 0 || recipe.DepthWrites == DirectDepthWrites(recipe.SampledDepth));
 
         private bool DirectImagesReady(DirectRecipe recipe)
         {
-            if (!recipe.Plain || !DirectAliasesHold(recipe) ||
+            if (!recipe.Plain || !DirectAliasesHold(recipe) || !StencilCopyHolds(recipe) ||
                 (recipe.Generation != _directEpochs.Lookups && !_imageCache.TryTouchRememberedSet(recipe.Remembered, ref recipe.Generation)))
             {
                 return false;
@@ -826,6 +843,8 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (ref readonly var clear in recipe.ColorClears.AsSpan())
             {
+        private static bool StencilCopyHolds(DirectRecipe recipe) => recipe.StencilCopy is not { } copy || copy.Holds(recipe.StencilReadBits);
+
                 var range = clear.Request.Description.Metadata.Range;
                 if (_bufferCache.HasGpuDirtyBytes(range.Address, range.Size) || !_imageCache.NativeColorClearSettled(clear.Image, clear.Request)) return false;
             }
@@ -1280,6 +1299,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 LaunchDirectMesh(command, recipe.Entry.Layout, in draw);
                 return 1;
             }
+            NoteStencilWrites(recipe.DepthImage, recipe.StencilWriteBits);
 
             if (!recipe.Indexed)
             {
@@ -1452,7 +1472,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return MissDirect(DirectMiss.Views);
             }
 
-            if (recipe.SampledDepth != 0 && !opening)
+            if ((recipe.SampledDepth != 0 || recipe.StencilCopy is not null) && !opening)
             {
                 _hasBoundDepth = true;
                 _boundDepth = recipe.Depth;
@@ -1461,7 +1481,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             TransitionStageTextures(recipe.Vertex.Textures, recipe.Vertex.Repeats);
             if (recipe.Pixel is { } pixel) TransitionStageTextures(pixel.Textures, pixel.Repeats);
-            if (_preparation is { FeedbackSnapshots.Count: > 0 } or { StencilStorageImages: not null })
+            if (_preparation is { FeedbackSnapshots.Count: > 0 } or { StencilStorageImages: not null } || !StencilCopyHolds(recipe))
             {
                 variant.Recipe = null;
                 return MissDirect(DirectMiss.Views);
@@ -1528,6 +1548,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     address = 0;
                     return null;
                 }
+                if (texture.StencilCopy is not null) continue;
 
                 ring.Commit();
                 ring.TouchResidency();

@@ -853,6 +853,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index, uint[][] samplers)
         {
+            var binding = FindImageBinding(image, words, program, index, samplers);
+            binding.UnreadTexelBits = image.UnreadTexelBits;
+            return binding;
+        }
+
+        private TextureResource FindImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index, uint[][] samplers)
+        {
             if (words.Length < 4)
             {
                 throw SubmissionScheduler.Fatal($"An image descriptor is too short: image={index} words={words.Length} hash=0x{program.Hash:X16}.");

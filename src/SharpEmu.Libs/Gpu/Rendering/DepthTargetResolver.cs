@@ -61,6 +61,11 @@ public readonly record struct DepthStencilState(
         return writes;
     }
 
+    public uint StencilWriteBits =>
+        StencilClearEnabled ? byte.MaxValue
+        : !StencilTestEnabled ? 0
+        : ((FaceWrites(FrontOperations, FrontMasks) ? FrontMasks.WriteMask : 0) | (FaceWrites(BackOperations, BackMasks) ? BackMasks.WriteMask : 0)) & byte.MaxValue;
+
     public bool IsReadOnly(Format format) => AttachmentWriteAspects(format) == ImageAspectFlags.None;
 
     private bool FaceWrites(in StencilOperations operations, in StencilMasks masks)

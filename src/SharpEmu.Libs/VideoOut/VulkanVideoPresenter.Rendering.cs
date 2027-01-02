@@ -158,6 +158,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 StencilStorageImages = null;
                 StencilStorageWriteBackImages = null;
                 DepthStorageImages = null;
+                UsesStencilCopy = false;
                 FeedbackSnapshots = null;
                 Committed = false;
                 CommandsRecorded = false;
@@ -181,7 +182,9 @@ internal static unsafe partial class VulkanVideoPresenter
             // The color copies the shader stores to, copied back to their depth images once its commands are recorded.
             public Dictionary<CachedImage, CachedImage>? DepthStorageImages { get; set; }
 
-            public bool HasWorkingImages => StencilStorageImages is not null || DepthStorageImages is not null;
+            public bool UsesStencilCopy { get; set; }
+
+            public bool HasWorkingImages => StencilStorageImages is not null || DepthStorageImages is not null || UsesStencilCopy;
 
             public List<CachedImage>? FeedbackSnapshots { get; set; }
 
@@ -703,6 +706,7 @@ internal static unsafe partial class VulkanVideoPresenter
             TransitionImage(image, AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit,
                 new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
             NoteDepthAspectWrites(pending);
+            if ((pending & ImageAspectFlags.StencilBit) != 0) NoteStencilWrites(image, StencilCopy.EveryBit);
             for (int first = 0, end; first < layers.Length; first = end)
             {
                 var cleared = layers[first];
@@ -845,6 +849,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format);
                 NoteDepthAspectWrites(written);
+                NoteStencilWrites(image, depth.LoadState.StencilWriteBits);
                 if (_worker)
                 {
                     _hazards!.NoteAttachmentWrites(image, written);
@@ -900,6 +905,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
             NoteDepthAspectWrites(writeAspects);
+            NoteStencilWrites(image, _boundDepthLoadState.StencilWriteBits);
         }
 
         public BufferBinding NullBuffer => new(NullBufferHandle.Handle, 0);
@@ -1118,6 +1124,12 @@ internal static unsafe partial class VulkanVideoPresenter
         // Use a per-draw storage copy for read-only stencil feedback and keep the attachment authoritative.
         private void PrepareStencilFeedback(TextureResource[] bindings)
         {
+            foreach (var binding in bindings)
+            {
+                if (binding.StencilCopy is not { } kept || kept.Holds(~binding.UnreadTexelBits)) continue;
+                if (Image(binding.ImageIdentifier) is var attachment && ReferenceEquals(attachment.StencilCopy, kept)) _ = AcquireStencilCopy(binding, attachment);
+            }
+
             if (!_hasBoundDepth)
             {
                 return;
@@ -1140,7 +1152,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                var storage = AcquireStencilStorage(binding, image, writeBack: false);
+                if (!_worker && SamplesStencilAspect(binding, image)) binding.StencilCopy = AcquireStencilCopy(binding, image);
+                var storage = binding.StencilCopy?.Storage ?? AcquireStencilStorage(binding, image, writeBack: false);
                 binding.Preparation?.Invalidate();
                 binding.CachedImage = storage;
                 binding.Image = storage.Backing.Handle;

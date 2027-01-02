@@ -50,6 +50,8 @@ public sealed unsafe partial class CachedImage
             SyncedColor = null;
         }
 
+        if ((access & WriteAccess) != 0) StencilCopy?.NoteWrites(StencilCopy.EveryBit);
+
         if (range is { } && Description.IsVolume)
         {
             range = range.Value with { BaseLayer = 0, LayerCount = 1 };

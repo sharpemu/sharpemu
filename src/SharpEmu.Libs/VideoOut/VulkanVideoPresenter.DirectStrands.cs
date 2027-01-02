@@ -435,6 +435,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             NoteDirectDepthWrites(leading, piece.DepthUse.Writes);
+            foreach (ref readonly var used in recipes)
+            {
+                var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                NoteStencilWrites(recipe.DepthImage, recipe.StencilWriteBits);
+            }
+
             if (piece.Stores)
             {
                 _renderingWritesMemory = true;

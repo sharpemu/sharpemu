@@ -145,6 +145,7 @@ public sealed unsafe partial class CachedImage : IDisposable
     public Action? DeferredErase;
     // Counts backing exchanges: a view made before one belongs to the backing the exchange retired.
     internal int BackingGeneration;
+    internal StencilCopy? StencilCopy;
     // Set when an exchange retires a backing while descriptor set 1 still holds a view of it; frees that backing after the
     // current tick. The heap runs it once every element that names the image holds a view of the new backing.
     internal Action? DeferredBackingRelease;
@@ -1127,6 +1128,8 @@ public sealed unsafe partial class CachedImage : IDisposable
         _colorProxies?.Clear();
         _packedBindings?.Clear();
         ColorProxyBytes = 0;
+        StencilCopy?.Storage.Dispose();
+        StencilCopy = null;
         SyncedColor = null;
         Volatile.Write(ref _viewSnapshot, []);
         foreach (var cached in Views)

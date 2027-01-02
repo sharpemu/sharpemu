@@ -295,6 +295,11 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
         public readonly List<ImageSliceUse> Images = new();
+        public readonly Dictionary<CachedImage, uint> StencilWrites = new(ReferenceEqualityComparer.Instance);
+
+        public void NoteStencilWrites(CachedImage image, uint bits) =>
+            CollectionsMarshal.GetValueRefOrAddDefault(StencilWrites, image, out _) |= bits;
+
         // The bytes of the images its items write.
         public readonly List<GuestSpan> ImageWrites = [];
         public SliceImageValidationProof ImageProof;
@@ -581,6 +586,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Heaps.Clear();
             OutsideHeap.Clear();
             NeedsBdaSweep = false;
+            StencilWrites.Clear();
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
             NewWriters.Clear();
@@ -1234,6 +1240,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
+                foreach (var (image, bits) in segment.Requests.StencilWrites) image.StencilCopy?.NoteWrites(bits);
                 _batchResources.Add(uploads);
                 _batchResources.AddRange(segment.Requests.Resources);
                 if (segment.DrawCount != 0)
