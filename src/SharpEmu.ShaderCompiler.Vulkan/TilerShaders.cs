@@ -823,6 +823,22 @@ public static class TilerShaders
     }
 
     // Swaps the 16-bit blue and red channels of BGRA16 pixels; the width argument counts pixels.
+    public static byte[] CreateRedToElevenBits()
+    {
+        var (shaderModule, main, x, _) = BeginConversion();
+        var builder = shaderModule.Builder;
+        shaderModule.ReturnWhen(builder.AddInstruction(SpirvOp.UGreaterThanEqual, shaderModule.BooleanType, x, shaderModule.LoadArgument(2)));
+        var source = shaderModule.Add(shaderModule.ShiftRight(shaderModule.LoadArgument(0), 2), x);
+        var destination = shaderModule.Add(shaderModule.ShiftRight(shaderModule.LoadArgument(1), 2), x);
+        var texel = shaderModule.LoadWord(shaderModule.InputBufferVariable, source);
+        var moved = shaderModule.Or(shaderModule.ShiftLeft(shaderModule.And(texel, shaderModule.GetUnsignedConstant(0x001fffff)), 1),
+            shaderModule.And(texel, shaderModule.GetUnsignedConstant(0xffc00000)));
+        builder.AddStatement(SpirvOp.Store, shaderModule.GetWordPointer(shaderModule.OutputBufferVariable, destination), moved);
+        builder.AddStatement(SpirvOp.Return);
+        builder.EndFunction();
+        return shaderModule.Finish(main, 64, 1);
+    }
+
     public static byte[] CreateBgra16Swap()
     {
         var (shaderModule, main, x, _) = BeginConversion();

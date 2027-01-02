@@ -100,6 +100,7 @@ public sealed unsafe class GpuTiler : IDisposable
     private Pipeline _sampleD24;
     private Pipeline _sampleD32;
     private Pipeline _swapBgra16;
+    private Pipeline _redToElevenBits;
     private readonly Pipeline[] _htilePipelines = new Pipeline[6];
 
     public GpuTiler(GpuDeviceInfo device, SubmissionScheduler scheduler, GpuRingBuffer stream)
@@ -164,6 +165,7 @@ public sealed unsafe class GpuTiler : IDisposable
         DestroyPipeline(_sampleD24);
         DestroyPipeline(_sampleD32);
         DestroyPipeline(_swapBgra16);
+        DestroyPipeline(_redToElevenBits);
         foreach (var pipeline in _htilePipelines)
         {
             DestroyPipeline(pipeline);
@@ -1257,6 +1259,49 @@ public sealed unsafe class GpuTiler : IDisposable
         barrier.SrcAccessMask = AccessFlags2.ShaderWriteBit;
         barrier.DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
         VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, &barrier, 0, null, BarrierSource.Tiler);
+    }
+
+    private const uint TexelsPerGroup = 64;
+    private const uint MostTexelGroups = 65535;
+
+    internal void MoveRedToElevenBits(TilerBufferSpan input, TilerBufferSpan output)
+    {
+        if (input.Size == 0 || (input.Size & 3) != 0 || input.Size / 4 > uint.MaxValue || output.Size < input.Size)
+        {
+            throw SubmissionScheduler.Fatal($"The red channel conversion sizes are invalid: input={input.Size} output={output.Size}.");
+        }
+
+        if (_redToElevenBits.Handle == 0)
+        {
+            _redToElevenBits = CreateComputePipeline(TilerShaders.CreateRedToElevenBits(), "red to eleven bits");
+        }
+
+        var inputBinding = BindStorage(input, input.Size);
+        var outputBinding = BindStorage(output, input.Size);
+        Span<DescriptorBufferInfo> infos = stackalloc DescriptorBufferInfo[2];
+        infos[0] = inputBinding.Info;
+        infos[1] = outputBinding.Info;
+        var barriers = stackalloc BufferMemoryBarrier2[2];
+        barriers[0] = Barrier(infos[0].Buffer, infos[0].Offset, infos[0].Range, AccessFlags.MemoryWriteBit | AccessFlags.HostWriteBit | AccessFlags.ShaderWriteBit, AccessFlags.ShaderReadBit);
+        barriers[1] = Barrier(infos[1].Buffer, infos[1].Offset, infos[1].Range, AccessFlags.MemoryReadBit | AccessFlags.MemoryWriteBit, AccessFlags.ShaderWriteBit);
+        var vk = _device.Vk;
+        _scheduler.EndRendering();
+        var command = new CommandBuffer(_scheduler.Current.Handle);
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.AllCommandsBit | PipelineStageFlags.HostBit, PipelineStageFlags.ComputeShaderBit, 0, 0, null, 2, barriers, 0, null, BarrierSource.Tiler);
+        vk.CmdBindPipeline(command, PipelineBindPoint.Compute, _redToElevenBits);
+        Vulkan.NativeBindingEpoch.Advance();
+        BindDescriptorSet(command, WriteDescriptorSet(infos, -1));
+        for (var (first, texels) = (0u, (uint)(input.Size / 4)); first < texels;)
+        {
+            var count = Math.Min(texels - first, MostTexelGroups * TexelsPerGroup);
+            PushArguments(command, new TileTransferArguments { SourceBase = inputBinding.Base + first * 4, DestinationBase = outputBinding.Base + first * 4, Width = count });
+            vk.CmdDispatch(command, (count + TexelsPerGroup - 1) / TexelsPerGroup, 1, 1);
+            first += count;
+        }
+
+        barriers[1].SrcAccessMask = AccessFlags2.ShaderWriteBit;
+        barriers[1].DstAccessMask = AccessFlags2.TransferReadBit | AccessFlags2.MemoryReadBit | AccessFlags2.MemoryWriteBit;
+        VulkanSynchronization.PipelineBarrier(vk, command, PipelineStageFlags.ComputeShaderBit, PipelineStageFlags.AllCommandsBit, 0, 0, null, 1, barriers + 1, 0, null, BarrierSource.Tiler);
     }
 
     private void SwapBgra16(TilerBufferSpan input, TilerBufferSpan output, uint pixels)
