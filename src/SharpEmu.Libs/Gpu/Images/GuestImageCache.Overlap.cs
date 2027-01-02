@@ -334,6 +334,41 @@ public sealed partial class GuestImageCache
         return true;
     }
 
+    private bool TakeGrownTarget(ResourceSlotIdentifier imageIdentifier)
+    {
+        var image = _slots[imageIdentifier];
+        if (image.Description.Resources.Levels == 1 || image.Description.IsDepth || image.IsBufferModified ||
+            !GrownTargets.TryTake(image.Description.Data.Address, out var address))
+        {
+            return false;
+        }
+
+        CachedImage? newest = null;
+        foreach (var identifier in FindImagesInRange(address, 1, pageOverlap: false))
+        {
+            if (identifier != imageIdentifier && _slots.TryGet(identifier) is { Registered: true, IsGpuModified: true, IsCpuDirty: false, IsBufferModified: false } candidate &&
+                !candidate.DepthOwner.IsValid && candidate.Description.Data.Address == address && candidate.Description.Resources.Levels == 1 &&
+                candidate.Description.Resources.Layers == 1 && image.Description.Resources.Layers == 1 &&
+                candidate.Backing.Samples == 1 && image.Backing.Samples == 1 && candidate.Backing.Format == image.Backing.Format &&
+                SameExtent(candidate.Description.Extent, image.Description.Extent) &&
+                (newest is null || candidate.GpuWriteSequence > newest.GpuWriteSequence))
+            {
+                newest = candidate;
+            }
+        }
+
+        if (newest is null)
+        {
+            return false;
+        }
+
+        WatchImage(imageIdentifier);
+        image.CopyFrom(newest);
+        image.Uses = newest.Uses;
+        image.MarkGpuModified();
+        return true;
+    }
+
     // The newest GPU-written other size of this surface that the GPU wrote after the image, when its shared rectangle can
     // be copied. Sizes share their start address, so only the images over the first byte are candidates. With refreshed, the
     // one an image would take that no longer waits for its refresh.
