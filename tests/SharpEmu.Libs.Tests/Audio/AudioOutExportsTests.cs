@@ -251,7 +251,24 @@ public sealed class AudioOutExportsTests : IDisposable
     }
 
     [Fact]
-    public void PadMixLevelScalesControllerSamples()
+    public void AControllerPortDoesNotPaceABatchThatASpeakerStreamAccepted()
+    {
+        AudioOutExports.SetControllerFactoryForTests(_ => new RecordingAudioStream());
+        var speaker = OpenPort(bufferLength: 2400);
+        var pad = OpenPort(bufferLength: 2400, portType: 4);
+        WriteDescriptor(0, speaker, FirstSourceAddress);
+        WriteDescriptor(1, pad, FirstSourceAddress);
+
+        var timer = Stopwatch.StartNew();
+        for (var i = 0; i < 9; i++)
+            Assert.Equal(2400, Submit(outputCount: 2));
+
+        Assert.True(timer.Elapsed < TimeSpan.FromMilliseconds(200));
+        Assert.Equal(9, Assert.Single(_streams).Submissions.Count);
+    }
+
+    [Fact]
+    public void TheHeadsetMixLevelLeavesTheControllerSpeakerAtFullLevel()
     {
         var controller = new RecordingAudioStream();
         AudioOutExports.SetControllerFactoryForTests(_ => controller);
@@ -262,8 +279,24 @@ public sealed class AudioOutExportsTests : IDisposable
         Assert.True(_memory.TryWrite(FirstSourceAddress, new byte[] { 0, 64, 0, 192 }));
         Assert.Equal(0, SubmitSingle(handle, FirstSourceAddress));
         var submitted = Assert.Single(controller.Submissions);
-        Assert.Equal(new float[] { 0.25f, -0.25f, 0, 0 },
+        Assert.Equal(new float[] { 0.5f, -0.5f, 0, 0 },
             System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(submitted.AsSpan()).ToArray());
+    }
+
+    [Theory]
+    [InlineData(0, 1, -1)]
+    [InlineData(4, 4, 127)]
+    public void PortStateNamesTheOutputAndVolumeOfThePort(int portType, int output, int volume)
+    {
+        AudioOutExports.SetControllerFactoryForTests(_ => new RecordingAudioStream());
+        _ctx[CpuRegister.Rdi] = (ulong)OpenPort(bufferLength: 2, portType);
+        _ctx[CpuRegister.Rsi] = FirstSourceAddress;
+        Assert.Equal(0, AudioOutExports.AudioOutGetPortState(_ctx));
+
+        var state = new byte[6];
+        Assert.True(_memory.TryRead(FirstSourceAddress, state));
+        Assert.Equal(output, BinaryPrimitives.ReadUInt16LittleEndian(state));
+        Assert.Equal(volume, BinaryPrimitives.ReadInt16LittleEndian(state.AsSpan(4)));
     }
 
     [Fact]

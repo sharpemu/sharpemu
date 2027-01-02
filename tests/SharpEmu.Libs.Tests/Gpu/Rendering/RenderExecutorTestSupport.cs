@@ -637,6 +637,19 @@ internal sealed class RecordingRenderHost : IRenderHost
 
     public bool HostCopyAccepted { get; set; } = true;
 
+    public bool ReadsWordCopies { get; set; }
+
+    public uint[]? ReadWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
+    {
+        var read = new uint[Math.Min(sourceWords, words)];
+        return ReadsWordCopies && TryReadGuest(source, System.Runtime.InteropServices.MemoryMarshal.AsBytes(read.AsSpan()))
+            ? [.. Enumerable.Range(0, (int)words).Select(word => read[word % read.Length])]
+            : null;
+    }
+
+    public void NoteKnownGpuContents(ulong address, ReadOnlySpan<uint> words) =>
+        Calls.Add($"known_contents {address:X} {words.Length} {words[^1]:X8}");
+
     public bool TryCopyWordsOnHost(ulong destination, ulong source, ulong sourceWords, ulong words)
     {
         Calls.Add($"host_copy {destination:X} {source:X} {sourceWords} {words}");

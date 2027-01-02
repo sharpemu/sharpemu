@@ -110,6 +110,8 @@ public sealed class GuestSpaceOwner : IDisposable
 
     public bool IsBackedWithoutLock(ulong address, ulong size) => _views.ContainsWithoutLock(address, size);
 
+    public ulong BackedBytes(ulong address, ulong size) => _views.CoveredBytes(address, size);
+
     public bool OverlapsBacked(ulong address, ulong size) => _views.Overlaps(address, size);
 
     public bool OverlapsBackedWithoutLock(ulong address, ulong size) => _views.OverlapsWithoutLock(address, size);

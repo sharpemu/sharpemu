@@ -156,7 +156,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
     public IGuestImageCache? ImageCache { get; set; }
 
     // An overlaid read gets pending dump values copied in by OverlayGuestPublications instead of waiting.
-    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write, Overwrite }
+    internal enum PublicationAccess { Read, OverlaidRead, HostRead, Write, OverlaidWrite, Overwrite }
 
     internal Action<ulong, ulong, PublicationAccess>? CompleteGuestPublications { get; set; }
 
@@ -165,6 +165,8 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     // Arguments: buffer, offset of the guest address in that buffer, guest address, size.
     internal Action<GpuBuffer, ulong, ulong, ulong>? OverlayGuestPublications { get; set; }
+
+    internal Action<GpuBuffer, ulong, ulong, ulong>? StoreGuestPublications { get; set; }
 
     // Runs behind a device-address sweep.
     internal Action? OverlayHeldWrites { get; set; }
@@ -515,7 +517,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
             throw SubmissionScheduler.ReadOnlyViolation("buffer obtain");
         }
 
-        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.Write : PublicationAccess.OverlaidRead);
+        CompleteGuestPublications?.Invoke(guestAddress, size, isWritten ? PublicationAccess.OverlaidWrite : PublicationAccess.OverlaidRead);
         if (isWritten && ImageClearTrace.Enabled) ImageCache?.TraceGuestWrite("shader-buffer-write", guestAddress, size, shaderHash: traceShaderHash);
         if (MeshDrawTrace.Active) MeshDrawTrace.Range("buffer-obtain", guestAddress, size, $"written={isWritten} texel={isTexelBuffer} hash=0x{traceShaderHash:X16}", remember: true);
         using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferAcquisitionChecks);
@@ -600,6 +602,7 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         _ = SynchronizeBuffer(buffer, guestAddress, size, isWritten, isTexelBuffer, preserveCpuWriteHotPages: false);
         if (isWritten)
         {
+            StoreGuestPublications?.Invoke(buffer, buffer.Offset(guestAddress), guestAddress, size);
             buffer.NoteGpuWrite(buffer.Offset(guestAddress), size, PipelineStageFlags.AllCommandsBit, alsoInGuestMemory);
             if (Diagnostics.DccWriterTrace.Enabled)
             {
@@ -2228,7 +2231,12 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
 
     public readonly record struct GuestBytesMark(long HostWrites, long GpuChanges);
 
-    public GuestBytesMark MarkGuestBytes() => new(HostWrites.Ordinal, GpuRangeChanges.Ordinal);
+    public GuestBytesMark MarkGuestBytes()
+    {
+        HostWrites.TrackPartlyWrittenBlocks();
+        GpuRangeChanges.TrackPartlyWrittenBlocks();
+        return new(HostWrites.Ordinal, GpuRangeChanges.Ordinal);
+    }
 
     public bool GuestBytesChangedSince(ulong guestAddress, ulong size, in GuestBytesMark mark) =>
         HostWrites.WrittenSince(guestAddress, size, mark.HostWrites) || GpuRangeChanges.WrittenSince(guestAddress, size, mark.GpuChanges);
@@ -4848,6 +4856,43 @@ public sealed unsafe partial class GuestBufferCache : IGuestBufferStore, IDispos
         BumpGpuModifiedVersion(guestAddress, size);
         ClearGpuDirtyPagesOfRemovedRange(guestAddress, size);
         NoteReadBack(guestAddress, size);
+        return true;
+    }
+
+    internal static long StoresInStream;
+    internal static long OverlaidReads;
+
+    internal bool CanStoreInStream(ulong address, ulong size) =>
+        IsValidRange(address, size) && _backing.IsBackedRange(address, size) && !_storeDiff.AnyTracked(address, size) && !_storeDiff.AnyKept(address, size) &&
+        !(RequireImageCache().MayHaveImageBytes(address, size) && RequireImageCache().QueryRegion(address, size).ImageBytes);
+
+    internal (GpuBuffer Buffer, ulong Offset) StageBytes(ReadOnlySpan<byte> bytes)
+    {
+        var staging = _stageCapacity.Request((ulong)bytes.Length);
+        return (staging, staging.Copy(bytes, sizeof(uint)));
+    }
+
+    internal void ForgetStreamCopy(ulong address, ulong size) => _streamCopyShares.Forget(address, size);
+
+    internal void NoteStoredInStream(GpuBuffer buffer, ulong address, ulong size)
+    {
+        buffer.NoteGpuWrite(buffer.Offset(address), size);
+        TrackWrittenRange(buffer, address, size, reported: false);
+        IndirectArgumentWrites.Invalidate(address, size);
+        if (_faults.UnpublishedWriterTick is not 0 and var writer) buffer.HoldReadbacks(buffer.Offset(address), size, writer);
+        Interlocked.Increment(ref StoresInStream);
+    }
+
+    internal bool TryLandBehindProgram(ulong address, ReadOnlySpan<byte> bytes)
+    {
+        var end = address + (ulong)bytes.Length;
+        using var claim = ReserveGpuWrite(address, (ulong)bytes.Length);
+        foreach (var span in _gpuModifiedRanges.GetOverlappingRanges(address, (ulong)bytes.Length))
+        {
+            var (first, last) = (Math.Max(span.Address, address), Math.Min(span.End, end));
+            if (!TryWriteBacking(first, bytes[(int)(first - address)..(int)(last - address)])) return false;
+        }
+
         return true;
     }
 

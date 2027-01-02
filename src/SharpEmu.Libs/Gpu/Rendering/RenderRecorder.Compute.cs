@@ -425,7 +425,7 @@ internal sealed partial class RenderRecorder
     private void NoteContents(ResolvedDispatch record, ComputeProgram program)
     {
         if (record.IndirectArgumentsAddress != 0) return;
-        if (program.KnownWrite is { } known)
+        if (record.KnownWrite is { } known)
         {
             _host.NoteKnownGpuContents(known.Address, known.Words);
             if (known.Dense && known.Words.IndexOfAnyExcept(known.Words[0]) < 0) _host.NoteGpuFill(known.Address, (ulong)known.ByteCount, known.Words[0]);

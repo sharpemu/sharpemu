@@ -118,4 +118,26 @@ public static class SystemGestureExports
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    [SysAbiExport(
+        Nid = "TSKvgSz5ChU",
+        ExportName = "sceSystemGestureGetTouchEventByIndex",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceSystemGesture")]
+    public static int SystemGestureGetTouchEventByIndex(CpuContext ctx) =>
+        ctx.SetReturn(OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
+
+    [SysAbiExport(
+        Nid = "3QYCmMlOlCY",
+        ExportName = "sceSystemGestureFinalizePrimitiveTouchRecognizer",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceSystemGesture")]
+    public static int SystemGestureFinalizePrimitiveTouchRecognizer(CpuContext ctx) => ctx.SetReturn(0);
+
+    [SysAbiExport(
+        Nid = "j4yXIA2jJ68",
+        ExportName = "sceSystemGestureClose",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceSystemGesture")]
+    public static int SystemGestureClose(CpuContext ctx) => ctx.SetReturn(0);
 }

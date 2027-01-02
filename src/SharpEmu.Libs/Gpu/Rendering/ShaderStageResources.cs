@@ -53,6 +53,7 @@ public class ShaderProgramInfo
     public bool UsesTessellationLocalDataRing { get; init; }
     public ulong Hash { get; init; }
     public Pipelines.IShaderFrontend? Frontend { get; init; }
+    internal bool ConvertsImages => Images.Length != 0 && Frontend is { RequiresOrderedImagePreparation: true };
     public uint UserDataBase { get; init; }
     public uint UserDataCount { get; init; }
     internal Gen5ComputeSystemRegisters? ComputeSystemRegisters { get; init; }

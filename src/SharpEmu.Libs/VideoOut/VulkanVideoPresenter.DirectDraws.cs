@@ -150,6 +150,9 @@ internal static unsafe partial class VulkanVideoPresenter
             internal KeptDescriptorSet? VertexKept;
             internal KeptDescriptorSet? PixelKept;
             internal StrandHole Unstrandable;
+            internal StencilCopy? StencilCopy;
+            internal uint StencilReadBits;
+            internal uint StencilWriteBits;
             internal IShaderFrontend? Frontend;
             internal uint[][] PreparedTextures = [];
 
@@ -185,6 +188,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     copies[index].Image = texture.Image;
                     copies[index].View = texture.View;
                     copies[index].MipViews = texture.MipViews;
+                    copies[index].StencilCopy = texture.StencilCopy;
                 }
 
                 return copies;
@@ -362,6 +366,7 @@ internal static unsafe partial class VulkanVideoPresenter
         private long _directEpochSerial = 2;
         private long _directBufferEpoch = 1;
         private long _directTransientEpoch = 2;
+        private readonly PlacedStores _directStores = new();
         // Changes with every direct group, target acquisition and image validation.
         private ulong _directImageUses;
         private long _directImageEpoch = 1;
@@ -491,15 +496,34 @@ internal static unsafe partial class VulkanVideoPresenter
             return _directTargets;
         }
 
+        internal void NoteDirectStore(ulong address, ulong size)
+        {
+            if (size == 0) return;
+            _directStores.EnterFrame(_presenter.FlipsRecorded);
+            var fresh = _directStores.Note(address, size);
+            if (DirectImagesOver(address, size)) _directImageEpoch++;
+            else if (!fresh) return;
+            RenewDirectEpochs();
+        }
+
+        private void RenewDirectEpochs()
+        {
+            _directBufferEpoch = ++_directEpochSerial;
+            _directTransientEpoch = ++_directEpochSerial;
+        }
+
+        private long DirectEpochOver(ulong address, ulong size, long epoch) => _directStores.Reach(address, size) ? 0 : epoch;
+
         private void RefreshDirectEpochs()
         {
             _directSlow = false;
+            _directStores.EnterFrame(_presenter.FlipsRecorded);
             var now = new DirectEpochs
             {
-                Observations = _presenter.Observations,
+                Observations = _presenter.UnplacedObservations,
                 Tick = _scheduler.CurrentTick,
                 Registrations = _bufferCache.RegistrationSerial,
-                Publications = _presenter.GuestPublicationOrdinal,
+                Publications = _presenter.UnplacedPublicationOrdinal,
                 Spans = GuestGpuMemoryHook.Current?.SpanVersion ?? 0,
                 Lookups = _imageCache.LookupGeneration,
                 Metadata = _imageCache.MetadataGeneration,
@@ -524,8 +548,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 now.Spans != last.Spans || now.Lookups != last.Lookups || now.Metadata != last.Metadata)
             {
                 last = now;
-                _directBufferEpoch = ++_directEpochSerial;
-                _directTransientEpoch = ++_directEpochSerial;
+                RenewDirectEpochs();
             }
             else if (now.Writes != last.Writes)
             {
@@ -643,6 +666,18 @@ internal static unsafe partial class VulkanVideoPresenter
                         return;
                     }
 
+                    if (texture.StencilCopy is { } copy)
+                    {
+                        if (!ReferenceEquals(recipe.StencilCopy ?? copy, copy))
+                        {
+                            RefuseDirect(variant, "stencil_copies", always: true);
+                            return;
+                        }
+
+                        recipe.StencilCopy = copy;
+                        recipe.StencilReadBits |= ~texture.UnreadTexelBits;
+                    }
+
                     if (ReferenceEquals(image, depthImage))
                     {
                         recipe.SampledDepth |= ViewFormatRules.IsStencilViewFormat(texture.Request.View.Format) ? ImageAspectFlags.StencilBit : ImageAspectFlags.DepthBit;
@@ -707,6 +742,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 recipe.Depth = _boundDepth;
                 recipe.Depth.MetadataClear = recipe.Depth.StencilMetadataClear = false;
                 recipe.DepthImage = depthImage;
+                recipe.StencilWriteBits = recipe.Depth.Target.State.StencilWriteBits;
                 recipe.DepthUse = DepthUseOf(in recipe.Depth);
                 recipe.Plain &= (recipe.SampledDepth & recipe.DepthWritten) == 0;
             }
@@ -776,10 +812,10 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             recipe.TargetNames = RenderRecorder.TargetNames(variant.Template, in recipe.Rendering);
-            recipe.DynamicState = _lastDynamicState;
+            recipe.DynamicState = _lastDynamicState with { DepthMinBounds = 0f, DepthMaxBounds = 0f };
             recipe.Dynamic = DirectId(_directDynamicIds, recipe.DynamicState);
             if (recipe.Mesh is not null || recipe.Vertex.BindsBuffers || recipe.Pixel is { BindsBuffers: true }) recipe.Unstrandable = StrandHole.Sets;
-            else if ((recipe.SampledDepth & recipe.DepthWritten) != 0) recipe.Unstrandable = StrandHole.Depth;
+            else if ((recipe.SampledDepth & recipe.DepthWritten) != 0 || recipe.StencilCopy is not null) recipe.Unstrandable = StrandHole.Depth;
             else if (recipe.Rendering.ColorSamples != 0) recipe.Unstrandable = StrandHole.Samples;
             else if (recipe.Entry.UsesPushDescriptors && recipe.VertexWrites != 0 && !recipe.VertexImagesOnly) recipe.Unstrandable = StrandHole.PushSet;
             RefreshDirectEpochs();
@@ -807,13 +843,15 @@ internal static unsafe partial class VulkanVideoPresenter
         private static bool DirectAliasesHold(DirectRecipe recipe) =>
             !recipe.SharesMemory || recipe.ImageWrites == CachedImage.CurrentGpuWriteSequence || recipe.Written?.IsOnlyWriterSince(recipe.ImageWrites) == true;
 
+        private static bool StencilCopyHolds(DirectRecipe recipe) => recipe.StencilCopy is not { } copy || copy.Holds(recipe.StencilReadBits);
+
         private bool DirectImagesHold(DirectRecipe recipe) =>
-            recipe.ImageEpoch == _directImageEpoch && DirectAliasesHold(recipe) &&
+            recipe.ImageEpoch == _directImageEpoch && DirectAliasesHold(recipe) && StencilCopyHolds(recipe) &&
             (recipe.SampledDepth == 0 || recipe.DepthWrites == DirectDepthWrites(recipe.SampledDepth));
 
         private bool DirectImagesReady(DirectRecipe recipe)
         {
-            if (!recipe.Plain || !DirectAliasesHold(recipe) ||
+            if (!recipe.Plain || !DirectAliasesHold(recipe) || !StencilCopyHolds(recipe) ||
                 (recipe.Generation != _directEpochs.Lookups && !_imageCache.TryTouchRememberedSet(recipe.Remembered, ref recipe.Generation)))
             {
                 return false;
@@ -1231,9 +1269,9 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (recipe.Stores && _globalBarrierAfterRendering) EndRendering(ScopeBreak.DeferredFlush);
-            if (recipe.Dynamic != _directDynamic)
+            if (recipe.Dynamic != _directDynamic || MovesDepthBounds(recipe, in draw, in _lastDynamicState))
             {
-                SetDynamicState(in recipe.DynamicState);
+                SetDirectDynamicState(recipe, in draw);
                 _directDynamic = recipe.Dynamic;
             }
 
@@ -1253,7 +1291,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     _scopeDepthUse = depthUse;
                 }
 
-                SetDynamicState(in recipe.DynamicState);
+                SetDirectDynamicState(recipe, in draw);
                 if (OpenDirectTargets() == recipe.CurrentTargets) _directTargetsRecipe = recipe;
                 _directCommandValid = false;
                 RefreshDirectEpochs();
@@ -1261,6 +1299,7 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             if (!ReferenceEquals(recipe, _directLast)) NoteDirectDepthWrites(recipe, recipe.DepthWritten);
+            NoteStencilWrites(recipe.DepthImage, recipe.StencilWriteBits);
 
             if (recipe.Stores)
             {
@@ -1329,6 +1368,24 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return records;
+        }
+
+        private static bool MovesDepthBounds(DirectRecipe recipe, in DirectDraw draw, in DynamicDrawState last) =>
+            recipe.DynamicState.DepthBoundsTestEnabled && (last.DepthMinBounds != draw.DepthBoundsMin || last.DepthMaxBounds != draw.DepthBoundsMax);
+
+        private static DynamicDrawState DynamicStateOf(DirectRecipe recipe, in DirectDraw draw) =>
+            recipe.DynamicState with { DepthMinBounds = draw.DepthBoundsMin, DepthMaxBounds = draw.DepthBoundsMax };
+
+        private void SetDirectDynamicState(DirectRecipe recipe, in DirectDraw draw)
+        {
+            if (!recipe.DynamicState.DepthBoundsTestEnabled)
+            {
+                SetDynamicState(in recipe.DynamicState);
+                return;
+            }
+
+            var state = DynamicStateOf(recipe, in draw);
+            SetDynamicState(in state);
         }
 
         private bool TryBeginDirectData(DirectRecipe recipe, in DirectDraw draw)
@@ -1452,7 +1509,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return MissDirect(DirectMiss.Views);
             }
 
-            if (recipe.SampledDepth != 0 && !opening)
+            if ((recipe.SampledDepth != 0 || recipe.StencilCopy is not null) && !opening)
             {
                 _hasBoundDepth = true;
                 _boundDepth = recipe.Depth;
@@ -1461,7 +1518,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             TransitionStageTextures(recipe.Vertex.Textures, recipe.Vertex.Repeats);
             if (recipe.Pixel is { } pixel) TransitionStageTextures(pixel.Textures, pixel.Repeats);
-            if (_preparation is { FeedbackSnapshots.Count: > 0 } or { StencilStorageImages: not null })
+            if (_preparation is { FeedbackSnapshots.Count: > 0 } or { StencilStorageImages: not null } || !StencilCopyHolds(recipe))
             {
                 variant.Recipe = null;
                 return MissDirect(DirectMiss.Views);
@@ -1491,6 +1548,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 if (stage.Repeats is { } repeats && repeats[index] >= 0) continue;
                 var texture = stage.Textures[index];
+                if (texture.StencilCopy is not null) continue;
                 if (!texture.IsStorage && _imageCache.TryReuseAcquired(texture.ImageIdentifier, texture.Image.Handle, texture.Request.MetadataAddress)) continue;
                 if (texture.MipViews.Length == 0)
                 {
@@ -1664,7 +1722,9 @@ internal static unsafe partial class VulkanVideoPresenter
         // Draws name many small ranges side by side, others each frame. One look at the memory around them answers for all of them.
         private bool TryFindInGranule(ulong address, ulong size, [NotNullWhen(true)] out GpuBuffer? buffer)
         {
+            buffer = null;
             var index = address >> DirectGranuleShift;
+            if (_directStores.Reach(index << DirectGranuleShift, 1UL << DirectGranuleShift)) return false;
             ref var granule = ref _directGranules[index & ((1 << DirectGranuleBits) - 1)];
             if (granule.Epoch != _directBufferEpoch || granule.Index != index)
             {
@@ -1720,7 +1780,7 @@ internal static unsafe partial class VulkanVideoPresenter
             ref var proof = ref _directProofs[slot];
             if (entry->Held >= HeldUnderImages)
             {
-                if (entry->Key == key && HoldsUnderImages(in proof) && entry->Held == (stage.Formatted[index] ? HeldFormattedUnderImages : HeldUnderImages))
+                if (entry->Key == key && HoldsUnderImages(in proof) && !_directStores.Reach(entry->Address, entry->Size) && entry->Held == (stage.Formatted[index] ? HeldFormattedUnderImages : HeldUnderImages))
                 {
                     record = entry->Record;
                     return true;
@@ -1729,7 +1789,7 @@ internal static unsafe partial class VulkanVideoPresenter
             else if (entry->Held != 0 && entry->Key == key &&
                 (entry->Size == 0 || (!DirectImagesOver(entry->Address, entry->Size) && DirectRangeHeld(ref proof, entry->Address, entry->Size))))
             {
-                entry->Epoch = _directBufferEpoch;
+                entry->Epoch = DirectEpochOver(entry->Address, entry->Size, _directBufferEpoch);
                 record = entry->Record;
                 return true;
             }
@@ -1757,12 +1817,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var formatted = stage.Formatted[index];
-            if (!_guestMemory.CanRead(address, size))
+            var readable = _guestMemory.ReadableBytes(address, size);
+            if (readable != size)
             {
-                if (!_guestMemory.CanRead(address, 1)) return MissDirect(DirectMiss.Unreadable);
-                if (!EndsAtFirstGap(address, size, out var prefix) && _bufferCache.SparseBindingSize(address, size) != 0)
+                if (readable == 0) return MissDirect(DirectMiss.Unreadable);
+                if (_guestBacking.MayHoldBackedBytes(address + readable, size - readable) && _bufferCache.SparseBindingSize(address, size) != 0)
                     return MissDirect(DirectMiss.Sparse);
-                size = prefix;
+                size = readable;
             }
 
             GpuBuffer buffer;
@@ -1799,11 +1860,11 @@ internal static unsafe partial class VulkanVideoPresenter
             if (clean || TryHoldDirectRange(buffer, address, size, out proof))
             {
                 entry->Held = 1;
-                entry->Epoch = _directBufferEpoch;
+                entry->Epoch = DirectEpochOver(address, size, _directBufferEpoch);
                 return true;
             }
 
-            entry->Epoch = _directTransientEpoch;
+            entry->Epoch = DirectEpochOver(address, size, _directTransientEpoch);
             return true;
         }
 
@@ -1863,14 +1924,14 @@ internal static unsafe partial class VulkanVideoPresenter
             var begin = Math.Max(found!.RangeBegin, region);
             var end = Math.Min(found.RangeEnd, region + (1ul << DirectRangeShift));
             // Of two buffers in one block the larger keeps its entry: replacing it on every turn would obtain both again each time.
-            if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
+            if (address >= begin && address + size <= end && (block.Buffer is null || end - begin >= block.End - block.Begin) && !_directStores.Reach(begin, end - begin) && !_presenter.HasOverlappingPublications(begin, end - begin, includeLabels: true) &&
                 TryHoldDirectRange(found, begin, end - begin, out var blockProof))
             {
                 block = new DirectRange { Begin = begin, End = end, Epoch = _directBufferEpoch, Buffer = found, Proof = blockProof };
             }
             else if (clean || TryHoldDirectRange(found, address, size, out proof))
             {
-                exact = new DirectRange { Begin = address, End = address + size, Epoch = _directBufferEpoch, Buffer = found, Proof = proof };
+                exact = new DirectRange { Begin = address, End = address + size, Epoch = DirectEpochOver(address, size, _directBufferEpoch), Buffer = found, Proof = proof };
             }
 
             return (found, offset);
@@ -1886,7 +1947,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 return false;
             }
 
-            range.Epoch = _directBufferEpoch;
+            range.Epoch = DirectEpochOver(range.Begin, range.End - range.Begin, _directBufferEpoch);
             return true;
         }
 

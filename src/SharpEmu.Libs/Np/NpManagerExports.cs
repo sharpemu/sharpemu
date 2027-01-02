@@ -13,7 +13,9 @@ public static partial class NpManagerExports
     private const int NpTitleSecretSize = 128;
     private const int NpErrorInvalidArgument = unchecked((int)0x80550003);
     private const int NpErrorSignedOut = unchecked((int)0x80550006);
+    private const int NpErrorCallbackNotRegistered = unchecked((int)0x80550009);
     private static int _nextNpRequestId;
+    private static int _stateCallbackRegistered;
     private static readonly ConcurrentDictionary<int, int> _requestResults = new();
 
     [SysAbiExport(
@@ -143,9 +145,18 @@ public static partial class NpManagerExports
         LibraryName = "libSceNpManager")]
     public static int NpRegisterStateCallback(CpuContext ctx)
     {
+        Volatile.Write(ref _stateCallbackRegistered, 1);
         ctx[CpuRegister.Rax] = 0;
         return (int)OrbisGen2Result.ORBIS_GEN2_OK;
     }
+
+    [SysAbiExport(
+        Nid = "mjjTXh+NHWY",
+        ExportName = "sceNpUnregisterStateCallback",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceNpManager")]
+    public static int NpUnregisterStateCallback(CpuContext ctx) =>
+        SetReturn(ctx, Interlocked.Exchange(ref _stateCallbackRegistered, 0) != 0 ? 0 : NpErrorCallbackNotRegistered);
 
     // Registration keeps nothing, so there is nothing to drop. Death Stranding unregisters on every
     // network retry while offline.

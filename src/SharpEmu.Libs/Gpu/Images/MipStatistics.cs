@@ -112,12 +112,27 @@ public sealed class MipStatistics
         }
     }
 
-    public void WriteReport(Span<byte> report)
+    public void WriteReport(Span<byte> report, bool repeatCounters = false)
     {
         var hasCounters = TryWriteReport(report);
         if (report.Length >= sizeof(uint))
         {
             BinaryPrimitives.WriteUInt32LittleEndian(report, hasCounters ? FirstCounterOffset : ReportWithoutCounters);
+        }
+
+        if (hasCounters && repeatCounters)
+        {
+            RepeatCounters(report);
+        }
+    }
+
+    public static void RepeatCounters(Span<byte> report)
+    {
+        const int GroupBytes = SlotCount * CounterBytes;
+        var counters = report[(int)FirstCounterOffset..];
+        for (var group = GroupBytes; group < counters.Length; group += GroupBytes)
+        {
+            counters[..Math.Min(GroupBytes, counters.Length - group)].CopyTo(counters[group..]);
         }
     }
 

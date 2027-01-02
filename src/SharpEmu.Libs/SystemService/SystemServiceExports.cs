@@ -38,7 +38,7 @@ public static class SystemServiceExports
     }
 
     [SysAbiExport(Nid = "XbbJC3E+L5M", ExportName = "sceSystemServicePowerTick",
-        Target = Generation.Gen5, LibraryName = "libSceSystemService")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSystemService")]
     public static int SystemServicePowerTick(CpuContext ctx) => ctx.SetReturn(0);
 
     internal static int SystemLanguage => Volatile.Read(ref _systemLanguage);
@@ -59,7 +59,7 @@ public static class SystemServiceExports
     [SysAbiExport(
         Nid = "9kPCz7Or+1Y",
         ExportName = "sceSystemServiceReenableMusicPlayer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceSystemService")]
     public static int SystemServiceReenableMusicPlayer(CpuContext ctx) => ctx.SetReturn(0);
 

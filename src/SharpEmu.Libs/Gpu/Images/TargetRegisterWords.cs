@@ -46,6 +46,8 @@ public readonly record struct ColorTargetWords(
 }
 
 // The raw depth-target registers; the sizes register is valid only after the guest wrote it.
+// Group the alignment with DepthSizeValid in the padding of each draw snapshot.
+[System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Auto)]
 public readonly record struct DepthTargetWords(
     uint ZInfo,
     uint StencilInfo,
@@ -61,6 +63,7 @@ public readonly record struct DepthTargetWords(
     ulong StencilWriteBase,
     ulong HtileBase)
 {
+    internal ushort HtileAlignment { get; init; }
     public GuestDepthFormat DepthFormat => (GuestDepthFormat)(ZInfo & 0x3);
     public uint SamplesLog2 => (ZInfo >> 2) & 0x3;
     public bool ZPartiallyResident => ((ZInfo >> 12) & 0x1) != 0;

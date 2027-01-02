@@ -348,7 +348,7 @@ public static partial class KernelMemoryCompatExports
     {
         mapped.Clear();
         begin = end = 0;
-        if (size == 0 || size > ulong.MaxValue - address)
+        if (size == 0 || size > limit || size > ulong.MaxValue - address)
             return false;
         var requestEnd = address + size;
         lock (_memoryGate)
@@ -533,6 +533,23 @@ public static partial class KernelMemoryCompatExports
             throw new InvalidOperationException(
                 $"A free guest range is still registered with the GPU: address=0x{address:X16} size=0x{size:X}.");
         GuestGpuMemoryHook.NoteUnmapped(address, size);
+    }
+
+    internal static bool TrySelectDirectAddress(CpuContext ctx, IGuestBackedSpace space, ulong requested,
+        ulong length, ulong alignment, ulong flags, out ulong address)
+    {
+        var start = GuestPlacementBase(ctx);
+        // PS4 heaps can extend the first direct mapping with fixed flexible memory.
+        // Prefer a contiguous host gap, leaving the tail free in the guest mapping table.
+        if (ctx.TargetGeneration == Generation.Gen4 && OperatingSystem.IsWindows() &&
+            requested == 0 && (flags & OrbisKernelMapFixed) == 0 && _mappedRegions.IsEmpty &&
+            _flexibleBacking.Available > 0 && length <= ulong.MaxValue - _flexibleBacking.Available &&
+            space.TryHoldRangeAtOrAbove(start, length + _flexibleBacking.Available, alignment, out address))
+        {
+            UnregisterFreeRange(address, length);
+            return true;
+        }
+        return TrySelectBackingAddress(space, requested, length, alignment, flags, out address, searchBase: start);
     }
 
     private static bool TrySelectBackingAddress(IGuestBackedSpace space, ulong requested, ulong length,

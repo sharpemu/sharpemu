@@ -806,7 +806,10 @@ public sealed class GnmComputeExportsTests
     [Theory]
     [InlineData(0u)]
     [InlineData(0x10000u)]
-    public void FullGcnDepthCopyKeepsAlignedBackingForSamplingAndAttachmentRebinding(uint allocationPadding)
+    [InlineData(0u, true)]
+    [InlineData(0u, false, true)]
+    [InlineData(0u, true, true)]
+    public void FullGcnDepthCopyKeepsAlignedBackingForSamplingAndAttachmentRebinding(uint allocationPadding, bool compact = false, bool reuse = false)
     {
         var context = Context();
         var id = Map(context);
@@ -820,6 +823,12 @@ public sealed class GnmComputeExportsTests
         const ulong codeAddress = Base + 0x4000;
         uint[] code = [0xBEEB03FF, 9, 0x936AC008, 0xD2BA0000, 0x0401006A, 0xE0002000, 0x80000100,
             0xD1A80000, 0x00020006, 0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000];
+        if (compact)
+            code = [0xBEEB03FF, 6, 0x936AC008, 0x4A00006A, 0xE0002000, 0x80000100, 0x7DA80006,
+                0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000];
+        if (reuse)
+            GcnImageDescriptor.ObserveDepthTarget(destination, destination, 128, 128, 1, GuestPixelFormat.Bits32Float,
+                65536, 65536, 0);
         Write(context, codeAddress, code);
         var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0);
         var allocations = 0;
@@ -836,6 +845,7 @@ public sealed class GnmComputeExportsTests
         var input = new ComputeInputInfo { ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1 };
         var system = new Gen5ComputeSystemRegisters(8, null, null, null);
         var groups = copyBytes / 256;
+        Assert.True(frontend.MayCopyImage(shader));
         Assert.False(frontend.TryResolveImageCopy(context, shader, user, input, system, groups, 1, 1, out _, out _));
         allocation = shadow;
         Assert.True(frontend.TryResolveImageCopy(context, shader, user, input, system, groups, 1, 1, out var from, out var to));
@@ -865,6 +875,42 @@ public sealed class GnmComputeExportsTests
             .Queue.GetInterpreter(1).TypedRegisters.Context.DepthTarget;
         Assert.Equal(shadow, depth.ZReadBase);
         Assert.Equal(shadow, depth.ZWriteBase);
+    }
+
+    [Fact]
+    public void CompactDepthCopyReplacesCoveredLayoutAndPreservesLargerDestinationOnPartialCopy()
+    {
+        var context = Context();
+        var frontend = new GcnShaderFrontend(context.Memory);
+        const ulong source = 0x2_0000_0000;
+        const ulong destination = 0x2_0100_0000;
+        const uint guestBytes = 2048 * 1152 * 4;
+        const uint hostBytes = 2048 * 1080 * 4;
+        const uint smallBytes = 768 * 512 * 4;
+        const ulong codeAddress = Base + 0x4000;
+        uint[] code = [0xBEEB03FF, 6, 0x936AC008, 0x4A00006A, 0xE0002000, 0x80000100, 0x7DA80006,
+            0xBF8C0F70, 0xE0102000, 0x80010100, 0xBF810000];
+        Write(context, codeAddress, code);
+        var shader = new RegisteredShader(codeAddress, 0, (uint)code.Length * 4, 0, 0, 0, 0);
+        var input = new ComputeInputInfo { ThreadsX = 64, ThreadsY = 1, ThreadsZ = 1 };
+        var system = new Gen5ComputeSystemRegisters(8, null, null, null);
+        uint[] user = [unchecked((uint)source), 0x40002, guestBytes / 4, 0x20024004,
+            unchecked((uint)destination), 0x43002, guestBytes / 4, 0x24004];
+        GcnImageDescriptor.ObserveDepthTarget(source, source, 1920, 1080, 1, GuestPixelFormat.Bits32Float, guestBytes, hostBytes);
+        GcnImageDescriptor.ObserveDepthTarget(destination, destination, 768, 512, 1, GuestPixelFormat.Bits32Float, smallBytes, smallBytes);
+
+        Assert.True(frontend.MayCopyImage(shader));
+        Assert.True(frontend.TryResolveImageCopy(context, shader, user, input, system, guestBytes / 256, 1, 1, out var from, out var to));
+        Assert.Equal(hostBytes, from.Description.Data.Size);
+        Assert.Equal(hostBytes, to.Description.Data.Size);
+        Assert.Equal(destination, to.Description.Data.Address);
+
+        GcnImageDescriptor.ObserveDepthTarget(source, source, 768, 512, 1, GuestPixelFormat.Bits32Float, smallBytes, smallBytes);
+        user[2] = user[6] = smallBytes / 4;
+        Assert.False(frontend.TryResolveImageCopy(context, shader, user, input, system, smallBytes / 256, 1, 1, out _, out _));
+        uint[] descriptor = [(uint)(destination >> 8), 0x1C400000, 1919u | (1079u << 14), 0x90000204, 2047u << 13, 0, 0, 0];
+        var normalized = frontend.NormalizeImageDescriptor(descriptor, ShaderStage.Pixel, 0, "test-resized-depth");
+        Assert.Equal(destination, new TextureDescriptorWords(normalized).BaseAddress);
     }
 
     [Fact]
@@ -1196,6 +1242,25 @@ public sealed class GnmComputeExportsTests
         Assert.Equal(320u * 128, target.CmaskSliceBytes);
     }
 
+    [Fact]
+    public void AGcnColorTargetKeptLinearIsClearedThroughItsCmask()
+    {
+        var context = Context();
+        var id = Map(context);
+        const uint cmask = 0x00600008;
+        Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+            0x00400000, 0x0EF000EF, 0x7F7F, 0, 0xA628, 0x1CE, 0, cmask, 0x9F, 0, 0, 0, 0, 0,
+            PacketHeader.Make(2, PacketOpcode.Nop), 1920u | (1080u << 16));
+        Assert.Equal(0, Ding(context, id, 18));
+        var target = AgcExports.GetHeadlessCommandStreamForTests(context.Memory)
+            .Queue.GetInterpreter(1).TypedRegisters.Context.ColorTargets[0];
+        Assert.Equal(GuestTileMode.Linear, target.TileMode);
+        var metadata = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value.Request.Description.Metadata;
+        Assert.Equal(MetadataKind.Cmask, metadata.Kind);
+        Assert.True(metadata.NativeColorClear);
+        Assert.Equal(new SharpEmu.HLE.GpuMemory.GuestSpan((ulong)cmask << 8, 0x5000), metadata.Range);
+    }
+
     [Theory]
     [InlineData(10u)]
     [InlineData(14u)]
@@ -1444,6 +1509,396 @@ public sealed class GnmComputeExportsTests
     }
 
     [Fact]
+    public void HtileFillAndDepthAttachmentShareTheGuestAddress()
+    {
+        var context = Context();
+        var id = Map(context);
+        const uint htile = 0x00424040;
+        Write(context, Ring, PacketHeader.Make(3, PacketOpcode.SetContextRegister), ContextRegisterOffset.DbHtileDataBase, htile,
+            PacketHeader.Make(10, PacketOpcode.SetContextRegister), ContextRegisterOffset.DbZInfo,
+            3 | (1u << 29), 0, 0x00400000, 0, 0x00400000, 0, 31u | (15u << 11), 511);
+        Assert.Equal(0, Ding(context, id, 13));
+        var depth = AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters.Context.DepthTarget;
+        Assert.True(depth.HtileAcceleration);
+        Assert.Equal((ulong)htile << 8, depth.HtileBase);
+        Assert.Equal(256u, depth.HtileAlignment);
+    }
+
+    [Theory]
+    [InlineData(0xDC500040u, 0x7001C03Fu, 0x000FE000u, 6u, true)]
+    [InlineData(0xC0A00040u, 0x703FC0FFu, 0x001FE000u, 7u, false)]
+    [InlineData(0xC0100040u, 0x707FC1FFu, 0x003FE000u, 8u, false)]
+    public void PaddedStorageMipsKeepOneBacking(uint format, uint extent, uint pitch, uint last, bool individual)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_6000_0000;
+            var allocations = 0;
+            var detiler = new GcnSampledImageDetiler(Context().Memory, _ => { allocations++; return address + 0x1000000; });
+            uint[] View(uint level, uint end, bool store) => GcnImageDescriptor.Normalize(
+                [(uint)(address >> 8), format, extent, 0x92E00FAC | (end << 16) | (level << 12), pitch,
+                    store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0, 0, 0],
+                ShaderStage.Compute, 1, "test", detiler);
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+            var first = new TextureDescriptorWords(View(0, individual ? 0 : last, true));
+            Assert.NotEqual(0UL, first.BaseAddress);
+            Assert.Equal(last, first.MaxMip);
+            for (uint level = 0; level <= last; level++)
+            {
+                var request = GcnImageDescriptor.ResolveTexture(View(level, level, true), shape with { Storage = true }, 1, 0).Request;
+                Assert.Equal(first.BaseAddress, request.Description.Data.Address);
+                Assert.Equal(level, request.View.BaseLevel);
+                Assert.Equal(last + 1, request.Description.Resources.Levels);
+            }
+            Assert.Equal(first.BaseAddress, new TextureDescriptorWords(View(0, last, false)).BaseAddress);
+            Assert.True(allocations <= 1);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void ComputeMipsOfAColorTargetJoinItsImage()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const uint word = 0x00409680;
+            var context = Context();
+            var id = Map(context);
+            var offset = Ring;
+            var end = 0u;
+            ColorTargetWords Bind()
+            {
+                Write(context, offset, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+                    word, 0x0FF000FF, 0x00007F7F, 0, 0x0000271C, 0x000001CE, 0, 0x00409000, 0x1F, 0, 0, 0, 0, 0,
+                    0xC0001000, 1920u | (1080u << 16));
+                offset += 18 * 4;
+                end += 18;
+                Assert.Equal(0, Ding(context, id, end));
+                return AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters.Context.ColorTargets[0];
+            }
+            uint[] View(uint firstLevel, uint lastLevel, bool store) => GcnImageDescriptor.Normalize(
+                [word, 0x1C700000, 0x710DC77F, 0x92E003AC | (lastLevel << 16) | (firstLevel << 12), 0x00FFE000,
+                    store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0, 0, 0], ShaderStage.Compute, 1, "test");
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+
+            View(0, 10, true);
+            var target = Bind();
+            Assert.Equal((1920u, 1080u, 0u), (target.Width + 1, target.Height + 1, target.MaxMip));
+            var single = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value.Request;
+            foreach (var store in new[] { true, false })
+            {
+                var request = GcnImageDescriptor.ResolveTexture(View(0, 10, store), shape with { Storage = store }, 1, 0).Request;
+                Assert.Equal(single.Description.Data, request.Description.Data);
+                Assert.Equal(single.Description.TileMode, request.Description.TileMode);
+                Assert.Equal(single.Description.Resources, request.Description.Resources);
+            }
+            Assert.Equal(GuestTileMode.RenderTarget, target.TileMode);
+            var sampled = new TextureDescriptorWords(View(0, 10, false));
+            Assert.Equal(((ulong)word << 8, 0u, 0u), (sampled.BaseAddress, sampled.LastLevel, sampled.MaxMip));
+            Assert.Equal(0u, Bind().MaxMip);
+
+            Assert.Equal(10u, new TextureDescriptorWords(View(1, 1, true)).MaxMip);
+            target = Bind();
+            Assert.Equal(10u, target.MaxMip);
+            var attachment = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value.Request;
+            Assert.Equal((0u, 1u), (attachment.View.BaseLevel, attachment.View.LevelCount));
+            Assert.Equal((MetadataKind.Cmask, true, 0x40900000UL, 4096UL), (attachment.Description.Metadata.Kind,
+                attachment.Description.Metadata.NativeColorClear, attachment.Description.Metadata.Range.Address, attachment.Description.Metadata.Range.Size));
+            foreach (var (first, last, store) in new[] { (1u, 1u, true), (10u, 10u, true), (0u, 10u, false), (0u, 0u, false) })
+            {
+                var request = GcnImageDescriptor.ResolveTexture(View(first, last, store), shape with { Storage = store }, 1, 0).Request;
+                Assert.Equal(attachment.Description.Data, request.Description.Data);
+                Assert.Equal(attachment.Description.Resources, request.Description.Resources);
+                Assert.Equal(attachment.Description.TileMode, request.Description.TileMode);
+                Assert.Equal(attachment.Description.PixelFormat, request.Description.PixelFormat);
+                for (var level = 0; level <= 10; level++)
+                {
+                    Assert.Equal(attachment.Description.MipLayout[level].Offset, request.Description.MipLayout[level].Offset);
+                    Assert.Equal(attachment.Description.MipLayout[level].Pitch, request.Description.MipLayout[level].Pitch);
+                }
+                Assert.Equal((first, last - first + 1), (request.View.BaseLevel, request.View.LevelCount));
+            }
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void ComputeMipsJoinATargetThatIsNotBoundAgain()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const uint word = 0x00409680;
+            var context = Context();
+            var id = Map(context);
+            Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+                word, 0x0FF000FF, 0x00007F7F, 0, 0x0000071C, 0x000001CE, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xC0001000, 1920u | (1080u << 16));
+            Assert.Equal(0, Ding(context, id, 18));
+            uint[] Store(uint level) => GcnImageDescriptor.Normalize(
+                [word, 0x1C700000, 0x710DC77F, 0x92E003AC | (level << 16) | (level << 12), 0x00FFE000,
+                    GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0], ShaderStage.Compute, 1, "test");
+            var stored = new TextureDescriptorWords(Store(1));
+            Assert.Equal(((ulong)word << 8, 1u, 1u, 10u), (stored.BaseAddress, stored.BaseLevel, stored.LastLevel, stored.MaxMip));
+            Assert.Equal(10u, new TextureDescriptorWords(Store(2)).MaxMip);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void ComputeMipsMoveATargetWhoseHostChainDoesNotFit()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const uint word = 0x00409600;
+            const ulong backing = 0x2_0000_4000;
+            const ulong chain = 0x2_0001_0000;
+            var context = Context();
+            var id = Map(context);
+            var offset = Ring;
+            var end = 0u;
+            var allocations = 0;
+            var detiler = new GcnSampledImageDetiler(context.Memory, _ => { allocations++; return backing; });
+            ColorTargetWords Bind()
+            {
+                Write(context, offset, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+                    word, 0x7F, 0x3FFF, 0, 0x0002A028, 14, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0xC0001000, 1024u | (1024u << 16));
+                offset += 18 * 4;
+                end += 18;
+                Assert.Equal(0, Ding(context, id, end));
+                return AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters.Context.ColorTargets[0];
+            }
+            TextureDescriptorWords View(uint firstLevel, uint lastLevel, bool store) => new(GcnImageDescriptor.Normalize(
+                [word, 0x00A00000, 0x70FFC3FF, 0x92E00FAC | (lastLevel << 16) | (firstLevel << 12), 0x007FE000,
+                    store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0, 0, 0], ShaderStage.Compute, 1, "test", detiler));
+
+            Assert.Equal((ulong)word << 8, Bind().BaseAddress);
+            foreach (var level in new[] { 1u, 2u, 10u })
+            {
+                var stored = View(level, level, true);
+                Assert.Equal((chain, level, 10u), (stored.BaseAddress, stored.BaseLevel, stored.MaxMip));
+            }
+            Assert.Equal(1, allocations);
+            Assert.Equal((chain, 10u, 10u), (View(0, 10, false).BaseAddress, View(0, 10, false).LastLevel, View(0, 10, false).MaxMip));
+            var target = Bind();
+            Assert.Equal((chain, 10u), (target.BaseAddress, target.MaxMip));
+            Assert.True(GrownTargets.TryTake(chain, out var source));
+            Assert.Equal((ulong)word << 8, source);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(2u)]
+    [InlineData(4u)]
+    public void AColorSurfaceStoredInADepthTilingUsesAHostImage(uint tile)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_6000_0000;
+            Assert.Equal(0u, GcnBufferDescriptor.Normalize([0x60000000, 1, 0,
+                GcnStorageImageLowering.ProjectionMarker | (1u << 26) | (tile << 20) | (9u << 16) | (7u << 6) | 14u])[2]);
+            uint[] View(bool store) => GcnImageDescriptor.Normalize([(uint)(address >> 8), 0x1CE00000, 0x700FC0FF,
+                0x90000FAC | (tile << 20), 0x001FE000, store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0, 0, 0],
+                ShaderStage.Compute, 1, "test");
+            Assert.Equal(new uint[8], View(false));
+            var stored = new TextureDescriptorWords(View(true));
+            Assert.Equal(address, stored.BaseAddress);
+            Assert.Equal(GuestPixelFormat.Bits32_32_32_32Float, stored.Format);
+            Assert.Equal(View(true), View(false));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void AFiveSixFiveColorTargetCanBeSampled()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            var context = Context();
+            var id = Map(context);
+            Write(context, Ring, PacketHeader.Make(16, PacketOpcode.SetContextRegister), 0x318,
+                0x00409680, 0xFF, 0x7FFF, 0, 0x40, 14, 0, 0, 0, 0, 0, 0, 0, 0,
+                0xC0001000, 2048u | (1024u << 16));
+            Assert.Equal(0, Ding(context, id, 18));
+            var sampled = new TextureDescriptorWords(GcnImageDescriptor.Normalize(
+                [0x00409680, 0x01000000, 0x70FFC7FF, 0x90E003AC, 0x00FFE000, 0, 0, 0], ShaderStage.Pixel, 1, "test"));
+            Assert.Equal(0x40968000UL, sampled.BaseAddress);
+            Assert.Equal(GuestPixelFormat.Bits5_6_5UNorm, sampled.Format);
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void CubeArrayLevelsStoredByComputeShareOneBacking()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_6000_0000;
+            const ulong backing = 0x2_0000_0000;
+            var allocations = 0;
+            var detiler = new GcnSampledImageDetiler(Context().Memory, _ => { allocations++; return backing; });
+            uint[] View(uint type, uint firstLevel, uint lastLevel, uint firstLayer, uint lastLayer, bool store, uint cubes = 21) =>
+                GcnImageDescriptor.Normalize([(uint)(address >> 8), 0x1C700000, 0x707FC1FF,
+                    (type << 28) | 0x02E00FAC | (lastLevel << 16) | (firstLevel << 12), 0x003FE000 | (type == 11 ? cubes - 1 : cubes * 6 - 1),
+                    firstLayer | (lastLayer << 13) | (store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0), 0, 0],
+                    ShaderStage.Compute, 1, "test", detiler);
+            var faces = new ShaderImageShape(false, true, false, false, false, TextureNumericClass.Float);
+
+            Assert.Equal(new uint[8], View(13, 0, 9, 12, 17, false));
+            Assert.Equal(new uint[8], View(13, 0, 0, 6, 126, true));
+            Assert.Equal(0, allocations);
+
+            foreach (var (type, level, firstLayer, lastLayer) in new[] { (13u, 0u, 6u, 11u), (13u, 9u, 6u, 11u), (13u, 3u, 0u, 125u), (11u, 2u, 19u, 19u) })
+            {
+                var request = GcnImageDescriptor.ResolveTexture(View(type, level, level, firstLayer, lastLayer, true), faces with { Storage = true }, 1, 0).Request;
+                Assert.Equal(backing, request.Description.Data.Address);
+                Assert.Equal(GuestTileMode.RenderTarget, request.Description.TileMode);
+                Assert.Equal(new SubresourceCount(10, lastLayer + 1), request.Description.Resources);
+                Assert.Equal((level, 1u), (request.View.BaseLevel, request.View.LevelCount));
+                Assert.Equal((firstLayer, lastLayer - firstLayer + 1), (request.View.BaseLayer, request.View.LayerCount));
+            }
+
+            foreach (var (type, level, firstLayer, lastLayer) in new[] { (13u, 0u, 12u, 17u), (11u, 1u, 18u, 23u), (11u, 0u, 0u, 125u) })
+            {
+                var request = GcnImageDescriptor.ResolveTexture(View(type, level, 9, firstLayer, lastLayer, false), faces, 1, 0).Request;
+                Assert.Equal(backing, request.Description.Data.Address);
+                Assert.Equal(new SubresourceCount(10, lastLayer + 1), request.Description.Resources);
+                Assert.Equal((level, 10 - level), (request.View.BaseLevel, request.View.LevelCount));
+                Assert.Equal((firstLayer, lastLayer - firstLayer + 1), (request.View.BaseLayer, request.View.LayerCount));
+            }
+
+            Assert.Equal(1, allocations);
+            Assert.Equal(new uint[8], View(13, 0, 9, 0, 5, false, cubes: 20));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void AFaceRenderedIntoALevelOfACubeArrayReachesItsBacking()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_6000_0000;
+            const ulong backing = 0x2_0000_0000;
+            var context = Context();
+            var id = Map(context);
+            var offset = Ring;
+            var end = 0u;
+            var detiler = new GcnSampledImageDetiler(context.Memory, _ => backing);
+            uint[] View(uint type, uint level, uint firstLayer, uint lastLayer, bool store) => GcnImageDescriptor.Normalize(
+                [(uint)(address >> 8), 0x1C700000, 0x707FC1FF, (type << 28) | 0x02E00FAC | (level << 16) | (level << 12), 0x003FE000 | (type == 11 ? 20u : 125u),
+                    firstLayer | (lastLayer << 13) | (store ? GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker : 0), 0, 0],
+                ShaderStage.Compute, 1, "test", detiler);
+            ColorTargetWords Bind(ulong target, uint side, uint slice)
+            {
+                Write(context, offset, PacketHeader.Make(13, PacketOpcode.SetContextRegister), 0x318,
+                    (uint)(target >> 8), side / 8 - 1, side * side / 64 - 1, slice | (slice << 13), 0x0006071C, 0x1CE, side | (side << 16), 0, 0, 0, 0);
+                offset += 13 * 4;
+                end += 13;
+                Assert.Equal(0, Ding(context, id, end));
+                return AgcExports.GetHeadlessCommandStreamForTests(context.Memory).Queue.GetInterpreter(1).TypedRegisters.Context.ColorTargets[0];
+            }
+
+            Assert.Equal(address, Bind(address, 512, 2).BaseAddress);
+            Assert.NotEqual(new uint[8], View(13, 0, 6, 11, true));
+            var faces = new ShaderImageShape(false, true, false, false, false, TextureNumericClass.Float);
+            foreach (var (level, side, slice, start) in new[] { (0u, 512u, 2u, 0UL), (1u, 256u, 23u, 0x800_0000UL) })
+            {
+                var target = Bind(address + start, side, slice);
+                var attached = ImageRequestBuilders.ColorTarget(in target, 15, 0, false)!.Value;
+                var sampled = GcnImageDescriptor.ResolveTexture(View(13, level, slice, slice, false), faces, 1, 0).Request;
+                Assert.Equal(backing, attached.Request.Description.Data.Address);
+                Assert.Equal(sampled.Description.Data, attached.Request.Description.Data);
+                Assert.Equal(sampled.Description.Resources, attached.Request.Description.Resources);
+                Assert.Equal(sampled.Description.TileMode, attached.Request.Description.TileMode);
+                Assert.Equal(sampled.Description.PixelFormat, attached.Request.Description.PixelFormat);
+                Assert.Equal((level, slice, 1u), (attached.Request.View.BaseLevel, attached.Request.View.BaseLayer, attached.Request.View.LayerCount));
+                Assert.Equal((side, side), (attached.Extent.Width, attached.Extent.Height));
+            }
+            var other = Bind(address + 0x900_0000, 256, 3);
+            Assert.Equal((address + 0x900_0000, 0u), (other.BaseAddress, other.MipLevel));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
+    public void AMipChainStoredByComputeIsSampledAsOneTexture()
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_6075_0000;
+            uint[] sampled = [(uint)(address >> 8), 0x1C600000, 0x701FDFFF, 0x96E303AC, 0x03FFE000, 0, 0, 0];
+            uint[] Store(uint level, uint last = 3) => GcnImageDescriptor.Normalize([(uint)(address >> 8), 0xDC600040, 0x701FDFFF,
+                0x92E003AC | ((last + level) << 16) | (level << 12), 0x03FFE000,
+                GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0], ShaderStage.Compute, 2, "test");
+            uint[] Sample() => GcnImageDescriptor.Normalize(sampled, ShaderStage.Vertex, 1, "test");
+            var shape = new ShaderImageShape(false, false, false, false, false, TextureNumericClass.Float);
+
+            Assert.Equal(new uint[8], Sample());
+            Assert.Equal(new uint[8], Store(1));
+            var version = GcnImageDescriptor.NormalizationVersion;
+            for (var level = 0u; level < 4; level++)
+            {
+                var storage = GcnImageDescriptor.ResolveTexture(Store(level), shape with { Storage = true }, 2, 0).Request;
+                Assert.Equal(new SharpEmu.HLE.GpuMemory.GuestSpan(address, 0x550000), storage.Description.Data);
+                Assert.Equal(GuestTileMode.Linear, storage.Description.TileMode);
+                Assert.Equal(4u, storage.Description.Resources.Levels);
+                Assert.Equal(level, storage.View.BaseLevel);
+            }
+
+            Assert.Equal(version + 1, GcnImageDescriptor.NormalizationVersion);
+            var texture = GcnImageDescriptor.ResolveTexture(Sample(), shape, 1, 0).Request;
+            Assert.Equal(new SharpEmu.HLE.GpuMemory.GuestSpan(address, 0x550000), texture.Description.Data);
+            Assert.Equal((4u, 0u, 4u), (texture.Description.Resources.Levels, texture.View.BaseLevel, texture.View.LevelCount));
+            Assert.Equal(GuestPixelFormat.Bits11_11_10Float, texture.Description.GuestFormat);
+
+            Assert.Equal(4u, new TextureDescriptorWords(Store(0, last: 4)).MaxMip);
+            Assert.Equal((3u, 4u), (new TextureDescriptorWords(Sample()).LastLevel, new TextureDescriptorWords(Sample()).MaxMip));
+            sampled[2] = 0x701FCFFF;
+            Assert.Equal(new uint[8], Sample());
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Fact]
     public void FullColorCopyCanReuseAMultisampleAttachmentForASingleSampleView()
     {
         GcnImageDescriptor.ResetLayouts();
@@ -1649,6 +2104,83 @@ public sealed class GnmComputeExportsTests
     }
 
     [Theory]
+    [InlineData(4u, 7u, GuestPixelFormat.Bits32Float, 1u)]
+    [InlineData(2u, 0u, GuestPixelFormat.Bits16UNorm, 1u)]
+    [InlineData(4u, 7u, GuestPixelFormat.Bits32Float, 4u)]
+    public void ComputeDepthStoreEstablishesTheSurfaceThatReadsAndDepthPassesShare(uint data, uint number, GuestPixelFormat format, uint layers)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            const ulong address = 0x1_1000_0000;
+            const uint load = GcnImageDescriptor.NativeStorageMarker;
+            const uint store = load | GcnImageDescriptor.NativeStoreMarker;
+            var last = layers - 1;
+            uint[] image = [(uint)(address >> 8), (data << 20) | (number << 26), 959 | (539 << 14),
+                ((layers == 1 ? 9u : 13u) << 28) | 0x924, (1023 << 13) | last, last << 13, 0, 0];
+            uint[] Words(uint markers)
+            {
+                var words = image.ToArray();
+                words[5] |= markers;
+                return words;
+            }
+            uint[] Normalize(uint markers, ShaderStage stage) => GcnImageDescriptor.Normalize(Words(markers), stage, 1, "test");
+
+            Assert.Equal(new uint[8], Normalize(0, ShaderStage.Pixel));
+            Assert.Equal(new uint[8], Normalize(load, ShaderStage.Compute));
+            Assert.Throws<SerialResolveRequiredException>(() =>
+                new GcnShaderFrontend().NormalizeImageForResolution(Words(store), ShaderStage.Compute, 1, "test", allowPreparation: false));
+            Assert.False(GcnImageDescriptor.IsGpuDepthAddress(address));
+
+            var version = GcnImageDescriptor.NormalizationVersion;
+            var stored = Normalize(store, ShaderStage.Compute);
+            Assert.True(GcnImageDescriptor.NormalizationVersion > version);
+            var texture = new TextureDescriptorWords(stored);
+            Assert.Equal(address, texture.BaseAddress);
+            Assert.Equal(GuestTileMode.Depth, texture.TileMode);
+            Assert.Equal(format, texture.Format);
+            Assert.Equal((960u, 540u), (texture.Width + 1, texture.Height + 1));
+            Assert.Equal(stored, Normalize(load, ShaderStage.Compute));
+            Assert.Equal(stored, Normalize(0, ShaderStage.Pixel));
+
+            version = GcnImageDescriptor.NormalizationVersion;
+            Assert.Equal(stored, Normalize(store, ShaderStage.Compute));
+            Assert.Equal(version, GcnImageDescriptor.NormalizationVersion);
+            image[2] = 1919 | (1079 << 14);
+            image[4] = (2047 << 13) | last;
+            Assert.Equal(new uint[8], Normalize(0, ShaderStage.Pixel));
+            var replaced = new TextureDescriptorWords(Normalize(store, ShaderStage.Compute));
+            Assert.True(GcnImageDescriptor.NormalizationVersion > version);
+            Assert.Equal(address, replaced.BaseAddress);
+            Assert.Equal((1920u, 1080u), (replaced.Width + 1, replaced.Height + 1));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Theory]
+    [InlineData(0x1C400000u, 0x90010924u)]
+    [InlineData(0x00A00000u, 0x90000924u)]
+    [InlineData(0x1C400000u, 0xA0000924u)]
+    public void OnlyAWholeDepthSurfaceIsEstablishedByAComputeStore(uint format, uint layout)
+    {
+        GcnImageDescriptor.ResetLayouts();
+        try
+        {
+            uint[] image = [0x01100000, format, 959 | (539 << 14), layout, 1023 << 13,
+                GcnImageDescriptor.NativeStorageMarker | GcnImageDescriptor.NativeStoreMarker, 0, 0];
+            Assert.Equal(new uint[8], GcnImageDescriptor.Normalize(image, ShaderStage.Compute, 1, "test"));
+            Assert.False(GcnImageDescriptor.IsGpuDepthAddress(0x1_1000_0000));
+        }
+        finally
+        {
+            GcnImageDescriptor.ResetLayouts();
+        }
+    }
+
+    [Theory]
     [InlineData(10u, false)]
     [InlineData(10u, true)]
     [InlineData(14u, false)]
@@ -1798,14 +2330,95 @@ public sealed class GnmComputeExportsTests
             "TLV4mswiZ4A", "Kx-h-nWQJ8A", "0BzLGljcwBo", "VOx8NGmHXTs", "hsZPf1lON7E", "yb2cRhagD1I",
             "5uFKckiJYRM", "GGsn7jMTxw4", "im2ZuItabu4", "+AFvOEXrKJk", "4v+otIIdjqg", "Z43vKp5k7r0",
             "oYM+YzfCm2Y", "mLVL7N7BVBg", "V31V01UiScY", "cFCp0NX8wf0", "HlTPoZ-oY7Y", "X9Omw9dwv5M",
-            "1qXLHIpROPE", "b08AgtPlHPg" })
+            "1qXLHIpROPE", "b08AgtPlHPg", "jRcI8VcgTz4", "Ga6r7H6Y0RI", "byXlqupd8cE", "ffrNQOshows",
+            "jiItzS6+22g", "nLM2i2+65hA", "GNlx+y7xPdE", "ZFqKFl23aMc", "nvEwfYAImTs", "9Mv61HaMhfA",
+            "4Mv9OXypBG8", "k8EXkhIP+lM", "yhFCnaz5daw", "fhKwCVVj9nk" })
         {
             Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == nid);
             Assert.DoesNotContain(SharpEmu.Generated.SysAbiExportRegistry.CreateExports(Generation.Gen5), export => export.Nid == nid);
         }
         Assert.Equal(unchecked((int)0x80D13FFF), GnmDriverExports.ValidateCommandBuffers(Context()));
+        Assert.Equal(unchecked((int)0x8EEE00FF), GnmDriverExports.RejectResourceRegistration(Context()));
         Assert.Equal(0, GnmDriverExports.DriverCaptureInProgress(Context()));
         Assert.Equal(1, GnmDriverExports.AreSubmitsAllowed(Context()));
+    }
+
+    [Fact]
+    public void ComputeWaitOnAddressWritesAMemoryWaitBetweenNops()
+    {
+        var context = Context();
+        context[CpuRegister.Rdi] = Result;
+        context[CpuRegister.Rsi] = 14;
+        context[CpuRegister.Rdx] = StreamRunner.LabelAddress;
+        context[CpuRegister.Rcx] = 0xFFFF_FFFF;
+        context[CpuRegister.R8] = 3;
+        context[CpuRegister.R9] = 1;
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "ffrNQOshows");
+
+        Assert.Equal(0, export.Function(context));
+        var bytes = new byte[14 * sizeof(uint)];
+        Assert.True(context.Memory.TryRead(Result, bytes));
+        var commands = MemoryMarshal.Cast<byte, uint>(bytes).ToArray();
+        Assert.Equal(
+            new[]
+            {
+                PacketHeader.Make(4, PacketOpcode.Nop), 0u, 0u, 0u,
+                PacketHeader.Make(7, PacketOpcode.WaitRegisterMemory), 0x13u,
+                StreamRunner.Low(StreamRunner.LabelAddress) & ~3u, StreamRunner.High(StreamRunner.LabelAddress), 1u, 0xFFFF_FFFFu, 10u,
+                PacketHeader.Make(3, PacketOpcode.Nop), 0u, 0u,
+            },
+            commands);
+
+        var runner = new StreamRunner();
+        runner.Interpreter.SetPacketHandlers(GnmCommandPackets.Handlers);
+        runner.Host.WriteDword(StreamRunner.LabelAddress, 1);
+        Assert.Equal(SubmissionProgress.Complete, runner.Run(commands));
+
+        context[CpuRegister.Rsi] = 12;
+        Assert.Equal(-1, export.Function(context));
+    }
+
+    [Fact]
+    public void WorkloadDoorbellRunsTheMappedRing()
+    {
+        var context = Context();
+        var id = Map(context);
+        Write(context, Ring, PacketHeader.Make(5, PacketOpcode.WriteData), 0x100,
+            unchecked((uint)Result), (uint)(Result >> 32), 123);
+        var export = Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == "byXlqupd8cE");
+        context[CpuRegister.Rdi] = id;
+        context[CpuRegister.Rsi] = 5;
+        context[CpuRegister.Rdx] = 77;
+        Assert.Equal(0, export.Function(context));
+        Assert.True(context.TryReadUInt32(Result, out var written));
+        Assert.Equal(123u, written);
+        Assert.True(context.TryReadUInt32(ReadPointer, out var read));
+        Assert.Equal(5u, read);
+    }
+
+    [Theory]
+    [InlineData("GNlx+y7xPdE", 30u, 0x108u, 0xC01E0286u)]
+    [InlineData("nLM2i2+65hA", 29u, 0x88u, 0xC01E02E5u)]
+    public void HullAndGeometryUpdatesLeaveContextRegistersInNops(string nid, uint length, uint program, uint context0)
+    {
+        var context = Context();
+        Write(context, Base + 0x800, 0x1234, 0, 1, 2, 3, 4, 5);
+        context[CpuRegister.Rdi] = Ring;
+        context[CpuRegister.Rsi] = length;
+        context[CpuRegister.Rdx] = Base + 0x800;
+        context[CpuRegister.Rcx] = 9;
+        Assert.Equal(0, Assert.Single(GnmExportRegistry.CreateExports(), export => export.Nid == nid).Function(context));
+        var bytes = new byte[length * sizeof(uint)];
+        Assert.True(context.Memory.TryRead(Ring, bytes));
+        var commands = MemoryMarshal.Cast<byte, uint>(bytes).ToArray();
+        Assert.Equal(program, commands[1]);
+        Assert.Equal(0x1234u, commands[2]);
+        Assert.Equal(context0, commands[9]);
+        var contextWrites = 0;
+        for (var offset = 0u; offset < length; offset += PacketHeader.Length(commands[offset]))
+            if (((commands[offset] >> 8) & 0xFF) == PacketOpcode.SetContextRegister)
+                contextWrites++;
+        Assert.Equal(0, contextWrites);
     }
 
     [Fact]

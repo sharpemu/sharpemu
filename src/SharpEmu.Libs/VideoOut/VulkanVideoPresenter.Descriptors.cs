@@ -853,6 +853,13 @@ internal static unsafe partial class VulkanVideoPresenter
 
         private TextureResource ResolveImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index, uint[][] samplers)
         {
+            var binding = FindImageBinding(image, words, program, index, samplers);
+            binding.UnreadTexelBits = image.UnreadTexelBits;
+            return binding;
+        }
+
+        private TextureResource FindImageBinding(ImageResource image, uint[] words, ShaderProgramInfo program, int index, uint[][] samplers)
+        {
             if (words.Length < 4)
             {
                 throw SubmissionScheduler.Fatal($"An image descriptor is too short: image={index} words={words.Length} hash=0x{program.Hash:X16}.");
@@ -2252,7 +2259,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     return sparse;
                 }
 
-                if (!_guestMemory.CanRead(address, 1))
+                var readable = _guestMemory.ReadableBytes(address, size);
+                if (readable == 0)
                 {
                     NoteUnreadableBinding();
                     if (Interlocked.Exchange(ref _unplacedSparseRangeLines, 1) == 0)
@@ -2266,7 +2274,7 @@ internal static unsafe partial class VulkanVideoPresenter
                     return (zeros, 0, zeros.Size);
                 }
 
-                size = MappedPrefix(address, size);
+                size = readable;
                 bufferIdentifier = default;
             }
 

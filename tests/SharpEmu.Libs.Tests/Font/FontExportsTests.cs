@@ -249,6 +249,54 @@ public sealed class FontExportsTests
     }
 
     [Fact]
+    public void TheGeneralGlyphCall_PlacesTheLineTopAtTheGivenHeight()
+    {
+        const ulong surface = Base + 0x200;
+        const ulong pixels = Base + 0x300;
+        _ctx[CpuRegister.R8] = Base + 0x80;
+        Assert.Equal(0, FontExports.OpenFontSet(_ctx));
+        Assert.True(_ctx.TryReadUInt64(Base + 0x80, out var font));
+        _ctx[CpuRegister.Rdi] = surface;
+        _ctx[CpuRegister.Rsi] = pixels;
+        _ctx[CpuRegister.Rdx] = 32;
+        _ctx[CpuRegister.Rcx] = 1;
+        _ctx[CpuRegister.R8] = 32;
+        _ctx[CpuRegister.R9] = 32;
+        Assert.Equal(0, FontExports.RenderSurfaceInit(_ctx));
+        _ctx[CpuRegister.Rdi] = font;
+        _ctx[CpuRegister.Rsi] = Base + 0x180;
+        Assert.Equal(0, FontExports.GetHorizontalLayout(_ctx));
+        Assert.True(_ctx.TryReadUInt32(Base + 0x180, out var baselineBits));
+        var baseline = BitConverter.UInt32BitsToSingle(baselineBits);
+        Assert.True(baseline > 1);
+        byte[] Render(Func<CpuContext, int> render, float y)
+        {
+            Assert.True(_memory.TryWrite(pixels, new byte[1024]));
+            _ctx[CpuRegister.Rsi] = 'A';
+            _ctx[CpuRegister.Rdx] = surface;
+            _ctx[CpuRegister.Rcx] = Base + 0x100;
+            _ctx[CpuRegister.R8] = 0;
+            _ctx.SetXmmRegister(0, BitConverter.SingleToUInt32Bits(4), 0);
+            _ctx.SetXmmRegister(1, BitConverter.SingleToUInt32Bits(y), 0);
+            Assert.Equal(0, render(_ctx));
+            var bitmap = new byte[1024];
+            Assert.True(_memory.TryRead(pixels, bitmap));
+            return bitmap;
+        }
+        try
+        {
+            var general = Render(FontExports.RenderCharGlyphImage, 2);
+            Assert.Contains(general, pixel => pixel != 0);
+            Assert.Equal(Render(FontExports.RenderCharGlyphImageHorizontal, 2 + baseline), general);
+            Assert.NotEqual(Render(FontExports.RenderCharGlyphImageHorizontal, 2), general);
+        }
+        finally
+        {
+            Assert.Equal(0, FontExports.CloseFont(_ctx));
+        }
+    }
+
+    [Fact]
     public void OpenFontMemory_UsesGuestFontAndPreservesItInInstances()
     {
         using var typeface = SKTypeface.FromFamilyName(null);

@@ -680,7 +680,7 @@ public sealed unsafe partial class GuestImageCache : IGuestImageCache, IGuestIma
             // A synced resize sibling already holds the newest content in its own layout: handing
             // the other size over through guest memory would refresh it from bytes laid out for
             // the other extent (port of edea2afa onto #1130's handover).
-            if (!SyncResizedSibling(result))
+            if (!SyncResizedSibling(result) && !TakeGrownTarget(result))
             {
                 foreach (var candidate in candidates)
                 {

@@ -158,6 +158,7 @@ internal static unsafe partial class VulkanVideoPresenter
                 StencilStorageImages = null;
                 StencilStorageWriteBackImages = null;
                 DepthStorageImages = null;
+                UsesStencilCopy = false;
                 FeedbackSnapshots = null;
                 Committed = false;
                 CommandsRecorded = false;
@@ -181,7 +182,9 @@ internal static unsafe partial class VulkanVideoPresenter
             // The color copies the shader stores to, copied back to their depth images once its commands are recorded.
             public Dictionary<CachedImage, CachedImage>? DepthStorageImages { get; set; }
 
-            public bool HasWorkingImages => StencilStorageImages is not null || DepthStorageImages is not null;
+            public bool UsesStencilCopy { get; set; }
+
+            public bool HasWorkingImages => StencilStorageImages is not null || DepthStorageImages is not null || UsesStencilCopy;
 
             public List<CachedImage>? FeedbackSnapshots { get; set; }
 
@@ -401,21 +404,68 @@ internal static unsafe partial class VulkanVideoPresenter
             return mapped;
         }
 
+        private struct ClampedRange
+        {
+            public ulong Address;
+            public ulong Requested;
+            public ulong Mapped;
+            public long Spans;
+            public bool Candidate;
+            public bool Sparse;
+        }
+
+        private sealed class ClampedRanges(SharpEmu.HLE.GpuMemory.GuestGpuMemory memory)
+        {
+            public const int Bits = 12;
+            public readonly SharpEmu.HLE.GpuMemory.GuestGpuMemory Memory = memory;
+            public readonly ClampedRange[] Entries = new ClampedRange[1 << Bits];
+        }
+
+        [ThreadStatic]
+        private static ClampedRanges? t_clampedRanges;
+
         // sparse: the range was kept whole over unmapped pages and binds through a sparse arena (see GuestBufferCache.SparseSpans).
         private ulong ClampMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, out bool sparse,
             bool allowUnmappedStart = false)
         {
+            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
+            if (SharpEmu.HLE.GpuMemory.GuestGpuMemoryHook.Current is not { } memory)
+            {
+                return FindMappedSize(address, size, prepared, bufferIndex, candidate, out sparse, allowUnmappedStart);
+            }
+
+            var ranges = t_clampedRanges;
+            if (!ReferenceEquals(ranges?.Memory, memory)) t_clampedRanges = ranges = new ClampedRanges(memory);
+            var spans = memory.SpanVersion;
+            var slot = (address * 0x9E37_79B9_7F4A_7C15ul ^ size * 0xC2B2_AE3D_27D4_EB4Ful ^ (candidate ? 1ul << 63 : 0)) >> (64 - ClampedRanges.Bits);
+            ref var known = ref ranges!.Entries[slot];
+            if (known.Mapped != 0 && known.Address == address && known.Requested == size && known.Spans == spans && known.Candidate == candidate &&
+                !(known.Sparse && _worker))
+            {
+                sparse = known.Sparse;
+                return known.Mapped;
+            }
+
+            var mapped = FindMappedSize(address, size, prepared, bufferIndex, candidate, out sparse, allowUnmappedStart);
+            known = new ClampedRange { Address = address, Requested = size, Mapped = mapped, Spans = spans, Candidate = candidate, Sparse = sparse };
+            return mapped;
+        }
+
+        private ulong FindMappedSize(ulong address, ulong size, PreparedStageBindings? prepared, int bufferIndex, bool candidate, out bool sparse,
+            bool allowUnmappedStart)
+        {
             sparse = false;
+            candidate &= size <= GuestBufferCache.SparseSpanLimit;
             using var profileScope = RenderPhaseProfile.MeasureDetail(RenderPhaseProfile.Phase.BufferMappedRangeValidation);
             // A whole readable range is the common case and answers for its start too.
             var valid = address != 0 && size != 0 && size <= ulong.MaxValue - address;
-            if (valid && _guestMemory.CanRead(address, size))
+            var prefix = valid ? _guestMemory.ReadableBytes(address, size) : 0;
+            if (valid && prefix == size)
             {
                 return size;
             }
 
-            var candidate = prepared is not null && IsSparseCandidate(prepared.Resources.Info.Buffers[bufferIndex]);
-            if (!valid || !_guestMemory.CanRead(address, 1))
+            if (prefix == 0)
             {
                 if (valid && candidate && !_worker && _guestBacking.MayHoldBackedBytes(address, size) &&
                     _bufferCache.SparseBindingSize(address, size) is var pieces and not 0)
@@ -449,7 +499,12 @@ internal static unsafe partial class VulkanVideoPresenter
                 throw SubmissionScheduler.Fatal($"The buffer range starts in unmapped memory: address=0x{address:X16} size=0x{size:X16}.{context}");
             }
 
-            if (EndsAtFirstGap(address, size, out var prefix) || prepared is null)
+            if (RenderTrace.Enabled)
+            {
+                RenderTrace.Write($"Clamped a buffer range to its mapped part: address=0x{address:X16} size=0x{size:X16} clamped=0x{prefix:X16}");
+            }
+
+            if (prepared is null || !_guestBacking.MayHoldBackedBytes(address + prefix, size - prefix))
             {
                 return prefix;
             }
@@ -474,40 +529,8 @@ internal static unsafe partial class VulkanVideoPresenter
                 return kept;
             }
 
-            NoteBufferCutAtGap(prepared, bufferIndex, address, size, prefix);
+            if (!candidate) NoteBufferCutAtGap(prepared, bufferIndex, address, size, prefix);
             return prefix;
-        }
-
-        private bool EndsAtFirstGap(ulong address, ulong size, out ulong prefix)
-        {
-            prefix = MappedPrefix(address, size);
-            return !_guestBacking.MayHoldBackedBytes(address + prefix, size - prefix);
-        }
-
-        // The mapped part of a range from its start, whose first byte is mapped; a later mapping must not hide a gap.
-        private ulong MappedPrefix(ulong address, ulong size)
-        {
-            var clamped = 1UL;
-            var rejectedSize = size;
-            while (rejectedSize - clamped > 1)
-            {
-                var candidateSize = clamped + (rejectedSize - clamped) / 2;
-                if (_guestMemory.CanRead(address, candidateSize))
-                {
-                    clamped = candidateSize;
-                }
-                else
-                {
-                    rejectedSize = candidateSize;
-                }
-            }
-
-            if (RenderTrace.Enabled)
-            {
-                RenderTrace.Write($"Clamped a buffer range to its mapped part: address=0x{address:X16} size=0x{size:X16} clamped=0x{clamped:X16}");
-            }
-
-            return clamped;
         }
 
         // Only a storage buffer the shader reads: a written range would need its writes tracked across the unmapped pages.
@@ -683,6 +706,7 @@ internal static unsafe partial class VulkanVideoPresenter
             TransitionImage(image, AccessFlags.DepthStencilAttachmentReadBit | AccessFlags.DepthStencilAttachmentWriteBit,
                 new SubresourceRange(view.BaseLevel, view.LevelCount, view.BaseLayer, view.LayerCount), command);
             NoteDepthAspectWrites(pending);
+            if ((pending & ImageAspectFlags.StencilBit) != 0) NoteStencilWrites(image, StencilCopy.EveryBit);
             for (int first = 0, end; first < layers.Length; first = end)
             {
                 var cleared = layers[first];
@@ -825,6 +849,7 @@ internal static unsafe partial class VulkanVideoPresenter
             {
                 var written = depth.LoadState.AttachmentWriteAspects(depth.Target.Target.Format);
                 NoteDepthAspectWrites(written);
+                NoteStencilWrites(image, depth.LoadState.StencilWriteBits);
                 if (_worker)
                 {
                     _hazards!.NoteAttachmentWrites(image, written);
@@ -880,6 +905,7 @@ internal static unsafe partial class VulkanVideoPresenter
             _boundDepth = depth;
             _boundDepthLoadState = depth.LoadState;
             NoteDepthAspectWrites(writeAspects);
+            NoteStencilWrites(image, _boundDepthLoadState.StencilWriteBits);
         }
 
         public BufferBinding NullBuffer => new(NullBufferHandle.Handle, 0);
@@ -1098,6 +1124,12 @@ internal static unsafe partial class VulkanVideoPresenter
         // Use a per-draw storage copy for read-only stencil feedback and keep the attachment authoritative.
         private void PrepareStencilFeedback(TextureResource[] bindings)
         {
+            foreach (var binding in bindings)
+            {
+                if (binding.StencilCopy is not { } kept || kept.Holds(~binding.UnreadTexelBits)) continue;
+                if (Image(binding.ImageIdentifier) is var attachment && ReferenceEquals(attachment.StencilCopy, kept)) _ = AcquireStencilCopy(binding, attachment);
+            }
+
             if (!_hasBoundDepth)
             {
                 return;
@@ -1120,7 +1152,8 @@ internal static unsafe partial class VulkanVideoPresenter
                     continue;
                 }
 
-                var storage = AcquireStencilStorage(binding, image, writeBack: false);
+                if (!_worker && SamplesStencilAspect(binding, image)) binding.StencilCopy = AcquireStencilCopy(binding, image);
+                var storage = binding.StencilCopy?.Storage ?? AcquireStencilStorage(binding, image, writeBack: false);
                 binding.Preparation?.Invalidate();
                 binding.CachedImage = storage;
                 binding.Image = storage.Backing.Handle;
@@ -2641,6 +2674,9 @@ internal static unsafe partial class VulkanVideoPresenter
 
         public bool TryPostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
             !_worker && _presenter.TryPostWordCopy(destination, source, sourceWords, words);
+
+        public uint[]? ReadWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words) =>
+            _worker ? null : _presenter.ReadWordCopy(destination, source, sourceWords, words);
 
         public bool MirrorsDeviceCopy(ulong destination, ulong source, ulong size)
         {

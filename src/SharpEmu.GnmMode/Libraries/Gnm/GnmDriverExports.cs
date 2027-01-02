@@ -13,6 +13,10 @@ public static partial class GnmDriverExports
     public static int ValidateCommandBuffers(CpuContext context) =>
         context.SetReturn(unchecked((int)0x80D13FFF)); // Retail GNM has no developer validation service.
 
+    private const int ResourceRegistrationUnavailable = unchecked((int)0x8EEE00FF);
+
+    public static int RejectResourceRegistration(CpuContext context) => context.SetReturn(ResourceRegistrationUnavailable);
+
     public static int GetTessellationFactorRingBufferBaseAddress(CpuContext context)
     {
         if (!AgcExports.TryGetTessellationFactorRingAddress(context.Memory, out var address))

@@ -18,12 +18,13 @@ internal static class GnmDepthTargets
     private const uint DepthSlice = 0x017;
     private const uint RequestedDepthControl = 0x401;
     private const uint RequestedRenderControl = 0x402;
+    private const uint DepthMacroRows = 128;
     private static readonly ConcurrentDictionary<(ulong Guest, Plane Plane), Shadow> Shadows = new();
     private static readonly ConcurrentDictionary<string, byte> ReportedBindings = new();
     private static ICpuMemory? _memory;
     private static int _layoutVersion;
 
-    private enum Plane { Depth, Stencil, Htile }
+    private enum Plane { Depth, Stencil }
 
     private readonly record struct Shadow(ulong Address, ulong Size);
 
@@ -121,7 +122,7 @@ internal static class GnmDepthTargets
         var stencilRead = hasStencil ? Guest(guest.StencilRead, depth.StencilReadBase) : 0;
         var stencilWrite = hasStencil ? Guest(guest.StencilWrite, depth.StencilWriteBase) : 0;
         var htile = Guest(guest.Htile, depth.HtileBase);
-        var (hostZRead, hostZWrite, hostStencilRead, hostStencilWrite, hostHtile) = (zRead, zWrite, stencilRead, stencilWrite, htile);
+        var (hostZRead, hostZWrite, hostStencilRead, hostStencilWrite) = (zRead, zWrite, stencilRead, stencilWrite);
 
         var width = depth.XMax + 1;
         var height = depth.YMax + 1;
@@ -149,14 +150,12 @@ internal static class GnmDepthTargets
                     GcnImageDescriptor.ObserveDepthTarget(stencilWrite, hostStencilWrite, width, height, layers,
                         GuestPixelFormat.Bits8UInt, slicePixels, (ulong)stencilSize.Size * layers);
             }
-            if (depth.HtileAcceleration)
-                hostHtile = Place(htile, Plane.Htile, (ulong)htileSize.Size * layers, htileSize.Align, 0);
             if (GnmDiagnostics.Log && ReportedBindings.Count < 128)
             {
                 var details = $"read=0x{zRead:X}/0x{hostZRead:X} write=0x{zWrite:X}/0x{hostZWrite:X} " +
                     $"extent={width}x{height} zInfo=0x{depth.ZInfo:X8} sliceTiles=0x{guest.SliceTiles:X} " +
                     $"guestSize=0x{allocatedDepth:X} hostSize=0x{depthSize.Size:X} " +
-                    $"htile={depth.HtileAcceleration}:0x{htile:X}/0x{hostHtile:X}:0x{htileSize.Size:X}";
+                    $"htile={depth.HtileAcceleration}:0x{htile:X}:0x{htileSize.Size:X}";
                 if (ReportedBindings.TryAdd(details, 0))
                     Console.Error.WriteLine($"[GNMMODE][TRACE] Depth plane binding {details}.");
             }
@@ -175,7 +174,28 @@ internal static class GnmDepthTargets
         Write(interpreter, in packet, ContextRegisterOffset.DbZWriteBase, ContextRegisterOffset.DbZWriteBaseHi, depth.ZWriteBase, hostZWrite);
         Write(interpreter, in packet, ContextRegisterOffset.DbStencilReadBase, ContextRegisterOffset.DbStencilReadBaseHi, depth.StencilReadBase, hostStencilRead);
         Write(interpreter, in packet, ContextRegisterOffset.DbStencilWriteBase, ContextRegisterOffset.DbStencilWriteBaseHi, depth.StencilWriteBase, hostStencilWrite);
-        Write(interpreter, in packet, ContextRegisterOffset.DbHtileDataBase, ContextRegisterOffset.DbHtileDataBaseHi, depth.HtileBase, hostHtile);
+        Write(interpreter, in packet, ContextRegisterOffset.DbHtileDataBase, ContextRegisterOffset.DbHtileDataBaseHi, depth.HtileBase, htile);
+        // GCN compute fills address HTile directly. Keep the DB_HTILE_DATA_BASE register's
+        // 256-byte units so the metadata lookup sees the same address as the buffer store.
+        ref var translated = ref interpreter.TypedRegisters.Context.DepthTarget;
+        if (translated.HtileAlignment != 256)
+            translated = translated with { HtileAlignment = 256 };
+    }
+
+    internal static bool TryRegisterStorage(ulong address, DepthFormatRule rule, uint width, uint height, uint pitch, uint layers, bool allowPreparation)
+    {
+        if (address == 0 || width > pitch ||
+            !TileGeometry.TryGetDepthSize(width, height, 0, rule.DepthFormat, GuestStencilFormat.Invalid, false, out _, out _, out var size))
+            return false;
+        if (!allowPreparation)
+            throw new SerialResolveRequiredException("gcn depth storage layout");
+
+        var rows = (height + DepthMacroRows - 1) & ~(DepthMacroRows - 1);
+        var guestBytes = (ulong)pitch * rows * layers * rule.BytesPerElement;
+        var hostBytes = (ulong)size.Size * layers;
+        var host = Place(address, Plane.Depth, hostBytes, size.Align, guestBytes);
+        GcnImageDescriptor.ObserveDepthTarget(address, host, width, height, layers, rule.GuestFormat, guestBytes, hostBytes);
+        return true;
     }
 
     private static ulong Guest(ulong observed, ulong current) => observed != 0 ? observed : current;
@@ -189,13 +209,19 @@ internal static class GnmDepthTargets
             return guest;
         if (Shadows.TryGetValue((guest, plane), out var shadow) && shadow.Size >= size)
             return shadow.Address;
-        if (_memory is not { } memory ||
-            !GnmVideoOutExports.TryAllocateTrackedShadow(new CpuContext(memory, Generation.Gen4), size, out var address))
+        ulong address;
+        lock (Shadows)
         {
-            Console.Error.WriteLine($"[GNMMODE][ERROR] Depth {plane} shadow allocation failed: guest=0x{guest:X16} size=0x{size:X} align=0x{align:X}.");
-            return guest;
+            if (Shadows.TryGetValue((guest, plane), out shadow) && shadow.Size >= size)
+                return shadow.Address;
+            if (_memory is not { } memory ||
+                !GnmVideoOutExports.TryAllocateTrackedShadow(new CpuContext(memory, Generation.Gen4), size, out address))
+            {
+                Console.Error.WriteLine($"[GNMMODE][ERROR] Depth {plane} shadow allocation failed: guest=0x{guest:X16} size=0x{size:X} align=0x{align:X}.");
+                return guest;
+            }
+            Shadows[(guest, plane)] = new Shadow(address, size);
         }
-        Shadows[(guest, plane)] = new Shadow(address, size);
         NoteLayoutChange();
         if (GnmDiagnostics.Log)
             Console.Error.WriteLine($"[GNMMODE][TRACE] Depth {plane} plane guest=0x{guest:X16} host=0x{address:X16} size=0x{size:X} align=0x{align:X} gcnSize=0x{allocated:X}.");

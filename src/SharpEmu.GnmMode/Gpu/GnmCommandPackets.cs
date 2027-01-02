@@ -129,6 +129,7 @@ internal static class GnmCommandPackets
         handlers[PacketOpcode.DrawIndexOffset2] = DrawIndexOffset;
         handlers[PacketOpcode.WaitOnCeCounter] = WaitOnCeCounter;
         handlers[PacketOpcode.IncrementDeCounter] = IncrementDeCounter;
+        handlers[PacketOpcode.GetLodStats] = GetLodStats;
         handlers[PacketOpcode.SetBase] = PacketDispatchTable.Opcodes[PacketOpcode.SetBase];
         for (var i = 0; i < handlers.Length; i++)
             if (handlers[i] is { } handler)
@@ -230,6 +231,20 @@ internal static class GnmCommandPackets
         var normalized = packet with { Header = PacketHeader.Make(2, PacketOpcode.IncrementDeCounter) };
         _ = PacketDispatchTable.Opcodes[PacketOpcode.IncrementDeCounter]!(interpreter, in normalized, [0u]);
         return packet.Length - 1;
+    }
+
+    private const uint LodStatsSizeBias = 32;
+    private const uint LodStatsAddressHighMask = 3;
+
+    private static uint GetLodStats(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
+    {
+        if ((packet.Header & ~2u) != PacketHeader.Make(4, PacketOpcode.GetLodStats) || payload.Length != 3)
+            throw new InvalidOperationException($"Unsupported GNM LOD statistics packet at 0x{packet.PacketAddress:X16}: " +
+                $"header=0x{packet.Header:X8} payload={payload.Length}.");
+
+        var destination = ((ulong)payload[1] << 6) | ((ulong)(payload[2] & LodStatsAddressHighMask) << 38);
+        interpreter.WriteLodStatistics(destination, checked(payload[0] + LodStatsSizeBias), repeatCounters: true);
+        return 3;
     }
 
     private static uint DispatchDirect(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
@@ -416,6 +431,10 @@ internal static class GnmCommandPackets
         return PacketDispatchTable.Opcodes[PacketOpcode.Nop]!(interpreter, in normalized, payload);
     }
 
+    private const uint CacheActions = 0x3Fu << 12;
+    private const uint L1CacheActions = 0x11u << 12;
+    private const uint L2CacheActions = 0x2Au << 12;
+
     private static uint EventWriteEndOfPipe(GpuCommandInterpreter interpreter, in PacketContext packet, ReadOnlySpan<uint> payload)
     {
         var normalized = packet with { Header = packet.Header & ~2u };
@@ -424,6 +443,8 @@ internal static class GnmCommandPackets
             return agcHandler(interpreter, in normalized, payload);
 
         var control = payload[0];
+        if ((control & L2CacheActions) == 0)
+            control &= ~CacheActions;
         var cachePolicy = (control >> 25) & 3u;
         var dataSource = (payload[2] >> 29) & 7u;
         var eventType = control & 0x3Fu;
@@ -459,11 +480,12 @@ internal static class GnmCommandPackets
         var classicBottomOfPipe = eventType == 0x28 && eopIndex &&
             (dataSource is 2 or 4 || dataSource == 1 && cacheAction == 0);
         var flushAndInvalidateLabel = eventType == 0x14 && eopIndex && dataSource == 2;
-        if (!classicBottomOfPipe && !flushAndInvalidateLabel && cachePolicy is not (1 or 2) && dataSource != 3)
+        if (!classicBottomOfPipe && !flushAndInvalidateLabel && cachePolicy is not (1 or 2) && dataSource != 3 && control == payload[0])
             return agcHandler(interpreter, in normalized, payload);
 
         Span<uint> fields = stackalloc uint[5];
         payload.CopyTo(fields);
+        fields[0] = control;
         if (dataSource == 3)
         {
             fields[2] = (fields[2] & ~(7u << 29)) | (4u << 29);
@@ -721,8 +743,16 @@ internal static class GnmCommandPackets
         var hintWidth = extents.Hints[slot] & 0xFFFF;
         var hintHeight = extents.Hints[slot] >> 16;
         var width = hintWidth != 0 && hintWidth <= pitch ? hintWidth : pitch;
+        if (!linear && hintWidth == width && hintHeight > height && IsValidExtent(extents.Hints[slot]) &&
+            TileRows(hintWidth) * TileRows(hintHeight) <= ((sliceWord & 0x3FFFFF) + 1) * 64)
+            height = TileRows(hintHeight);
         var hostHeight = hintHeight != 0 && hintHeight <= height ? hintHeight : height;
-        target = target with { BaseAddress = guestAddress };
+        target = target with { BaseAddress = guestAddress, View = target.View & LayerViewMask };
+        if (!linear && GcnImageDescriptor.TryBindLayeredLevel(guestAddress, pitch, height, tileIndex, ref target))
+        {
+            interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
+            return;
+        }
         var hostTile = linear ? GuestTileMode.Linear : GuestTileMode.RenderTarget;
         // GNM's CB_COLOR_SLICE includes padded rows (1088 for a 1080p
         // scanout). VideoOut uses the visible extent and, when necessary,
@@ -736,18 +766,22 @@ internal static class GnmCommandPackets
             hostHeight = displayHeight;
         }
         else if (!linear)
-            hostTile = FittingHostTile(in target, tileIndex, width, hostHeight, pitch, sliceWord);
+            hostTile = FittingHostTile(in target, tileIndex, width, hostHeight, pitch, height, sliceWord);
+        var (levels, chainAddress) = hostTile == GuestTileMode.RenderTarget && target.BaseAddress == guestAddress && target.SamplesLog2 == 0 &&
+            target.FragmentsLog2 == 0 && target.SliceStart == 0 && target.SliceMax == 0
+            ? GcnImageDescriptor.AttachmentChain(guestAddress, in target, pitch, tileIndex, width, hostHeight) : (1, target.BaseAddress);
         // GCN has no ATTRIB2/3: derive its allocated extent from pitch/slice,
         // and use the shared image cache's layout for GPU-generated targets.
         target = target with
         {
-            Attrib2 = (hostHeight - 1) | ((width - 1) << 14),
+            BaseAddress = chainAddress,
+            Attrib2 = (hostHeight - 1) | ((width - 1) << 14) | ((levels - 1) << 28),
             Attrib3 = (1u << 24) | (((uint)hostTile & 0x1F) << 14),
             TileOverride = TileGeometry.IsExplicitTileMode(hostTile) ? hostTile : null,
             GuestLayoutKey = target.SamplesLog2 == 0 && target.FragmentsLog2 == 0 &&
                 target.SliceStart == 0 && target.SliceMax == 0 && target.MipLevel == 0
                 ? GcnImageDescriptor.ColorLayoutKey(pitch, tileIndex, linear) : 0,
-            CmaskSliceBytes = raw.TryGetValue(start + ColorCmaskSlice, out var cmaskSlice) ? ((cmaskSlice & 0x3FFF) + 1) * CmaskSliceTileBytes : 0,
+            CmaskSliceBytes = !linear && raw.TryGetValue(start + ColorCmaskSlice, out var cmaskSlice) ? ((cmaskSlice & 0x3FFF) + 1) * CmaskSliceTileBytes : 0,
         };
         interpreter.TypedRegisters.MarkWritten(1u << (int)RegisterStamp.ColorTargets);
         if (!linear && hostTile == GuestTileMode.Linear)
@@ -755,13 +789,17 @@ internal static class GnmCommandPackets
         GcnImageDescriptor.ObserveColorTarget(guestAddress, in target, pitch, height, tileIndex);
     }
 
-    private static GuestTileMode FittingHostTile(in ColorTargetWords target, uint tileIndex, uint width, uint height, uint pitch, uint sliceWord)
+    private const uint LayerViewMask = 0x03FF_FFFF;
+
+    private static uint TileRows(uint texels) => (texels + 7) & ~7u;
+
+    private static GuestTileMode FittingHostTile(in ColorTargetWords target, uint tileIndex, uint width, uint height, uint pitch, uint rows, uint sliceWord)
     {
         var encoding = GuestPixelFormats.ResolveRenderTargetEncoding(target.Layout, target.NumberType);
         var bytes = encoding.IsValid ? GuestPixelFormats.RenderTargetBytesPerElement(encoding.Format) : 0;
         if (bytes is not (1 or 2 or 4 or 8 or 16) || target.SamplesLog2 != 0 || target.FragmentsLog2 != 0)
             return GuestTileMode.RenderTarget;
-        var allocated = ((ulong)(sliceWord & 0x3FFFFF) + 1) * 64 * bytes;
+        var allocated = Math.Max(((ulong)(sliceWord & 0x3FFFFF) + 1) * 64, (ulong)pitch * rows) * bytes;
         var format = ImageDescription.RenderTargetTransferFormat(bytes);
         var thinMicrotile = TileGeometry.ExplicitTileMode(TileBlockKind.GcnThin1D);
         if (tileIndex == 13 && !target.FastClear && !target.DccEnabled && !target.FmaskCompression &&
@@ -925,6 +963,7 @@ internal static class GnmCommandPackets
             return agcHandler(interpreter, in normalized, payload);
         Span<uint> fields = stackalloc uint[7];
         payload.CopyTo(fields);
+        fields[0] = (fields[0] & ~CacheActions) | CacheInvalidations(fields[0]);
         if ((fields[0] & 0x3Fu) == 0x2F && ((fields[1] >> 29) & 7u) == 3)
             fields[0] = (fields[0] & ~0x73Fu) | 0x504u;
         if (((fields[1] >> 29) & 7u) == GpuCoreClockDataSelection)
@@ -940,6 +979,12 @@ internal static class GnmCommandPackets
         _ = agcHandler(interpreter, in normalized, fields);
         return 6;
     }
+
+    private const uint Gl0VectorInvalidate = 1u << 14;
+    private const uint Gl2Invalidate = 1u << 20;
+
+    private static uint CacheInvalidations(uint control) =>
+        ((control & L1CacheActions) != 0 ? Gl0VectorInvalidate : 0) | ((control & L2CacheActions) != 0 ? Gl2Invalidate : 0);
 
     private const uint GpuCoreClockDataSelection = 4;
     private const ulong GpuCoreClockFrequency = 800_000_000;

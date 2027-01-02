@@ -78,8 +78,6 @@ internal unsafe ref struct DirectDigest
         Put(ref at, context.ReservedDepthRegister1);
         Put(ref at, context.ReservedDepthRegister3);
         Put(ref at, context.DepthClearValue);
-        Put(ref at, context.DepthBoundsMin);
-        Put(ref at, context.DepthBoundsMax);
         Put(ref at, (uint)context.StencilClearValue);
         Put(ref at, compositeDepthSize is null ? 0u : 1u);
         Put(ref at, compositeDepthSize ?? 0);

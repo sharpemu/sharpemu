@@ -540,6 +540,72 @@ public sealed class PresenterImageBindingTests : IClassFixture<HeadlessVulkanFix
         harness.Shutdown();
     }
 
+    [Fact]
+    public unsafe void StencilCopy_IsTakenAgainOnlyWhenABitItsReaderUsesChanged()
+    {
+        if (!GatePrerequisites.Ready(_vulkan)) return;
+        if (!_vulkan.StorageImageExtendedFormats || !_vulkan.SupportsDynamicRendering)
+        {
+            Assert.False(ReferenceShaders.Required, "Stencil storage tests need extended storage formats and dynamic rendering.");
+            return;
+        }
+
+        using var fatal = new FatalScope();
+        using var presenter = new PresenterUnderTest(_vulkan);
+        presenter.LoadRenderingCommands();
+        var harness = presenter.Harness;
+        var region = harness.MapBacked(0x100000, ReadWrite);
+        var stencilAddress = region + 0x80000;
+        CachedImage storage = null!;
+        var held = new List<bool>();
+        presenter.Run(() =>
+        {
+            var target = new GuestDepthTarget(region, region, 64, 64, 3, 0, 1f, false,
+                Registers: RegisterWords.Depth(region, 64, 64, stencilBase: stencilAddress));
+            var depth = presenter.InvokeMethod("DiscoverDepthTarget", target)!;
+            presenter.InvokeMethod("AcquireDepthAttachment", depth, GuestDepthState.Default with { StencilTestEnable = true });
+            var image = (CachedImage)GetFieldValue(depth, "Image");
+            presenter.RenderHost.ResetBindings();
+            var texture = new GuestDrawTexture(stencilAddress, 64, 64, 0, 0, [], false, false,
+                Descriptor: RegisterWords.Texture(stencilAddress, GuestPixelFormat.Bits8UInt, 64, 64,
+                    type: GuestImageType.Color2DArray, tile: GuestTileMode.Depth, layers: 1, baseArray: 0),
+                Shape: new ShaderImageShape(false, true, false, false, TextureNumericClass.Uint));
+            var binding = presenter.InvokeMethod("ResolveTexture", texture)!;
+            binding.GetType().GetField("UnreadTexelBits")!.SetValue(binding, ~0x3Cu);
+
+            StencilCopy Acquire() => (StencilCopy)presenter.InvokeMethod("AcquireStencilCopy", binding, image)!;
+            void Clear(byte stencil)
+            {
+                var range = new ImageSubresourceRange(ImageAspectFlags.DepthBit | ImageAspectFlags.StencilBit, 0, 1, 0, 1);
+                var value = new ClearDepthStencilValue(0.25f, stencil);
+                image.Transition(AccessFlags.TransferWriteBit, null, presenter.Command);
+                _vulkan.Vk.CmdClearDepthStencilImage(presenter.Command, image.Backing.Handle, ImageLayout.General, &value, 1, &range);
+            }
+
+            Clear(0x37);
+            var copy = Acquire();
+            storage = copy.Storage;
+            copy.NoteRefreshed(0);
+            held.Add(copy.Holds(0x3C));
+            copy.NoteWrites(0x80);
+            held.Add(copy.Holds(0x3C));
+            copy.NoteWrites(0x04);
+            held.Add(copy.Holds(0x3C));
+            Assert.Same(copy, Acquire());
+            copy.NoteRefreshed(0);
+            Clear(0x28);
+            held.Add(copy.Holds(0x3C));
+            Assert.Same(copy, Acquire());
+            presenter.RenderHost.ResetBindings();
+        });
+
+        Assert.Equal([true, true, false, false], held);
+        Assert.All(harness.ReadImageBytes(storage, ImageAspectFlags.ColorBit).Take(64 * 64), static value => Assert.Equal((byte)0x28, value));
+        Assert.Empty(fatal.Messages);
+        harness.Finish();
+        harness.Shutdown();
+    }
+
     // A sampled integer stencil view of the whole plane binds the depth image (its stencil aspect), as a stage's image
     // binding does; one of part of the plane, or a normalized one, binds a copy of the stencil.
     [Theory]

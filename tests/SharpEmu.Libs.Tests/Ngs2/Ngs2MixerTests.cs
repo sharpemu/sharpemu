@@ -44,6 +44,139 @@ public sealed partial class Ngs2MixerTests : IDisposable
         Control(_voice, Parameter(5, 24, data => U64(data, 16, _master)));
     }
 
+    [Fact]
+    public void Gen4VoiceEventsStartPauseAndResumeTheMix()
+    {
+        var ps4 = new CpuContext(_memory, Generation.Gen4);
+        void SendEvent(ulong handle, uint eventId)
+        {
+            Write(Params, Parameter(6, 12, data => U32(data, 8, eventId)));
+            ps4[CpuRegister.Rdi] = handle;
+            ps4[CpuRegister.Rsi] = Params;
+            Assert.Equal(0, Ngs2Exports.Ngs2VoiceControl(ps4));
+        }
+
+        Setup();
+        Pcm(8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192, 16384, -16384, 0);
+        Add(samples: 12);
+        SendEvent(_master, 1);
+        SendEvent(_master, 0);
+        SendEvent(_voice, 0);
+        Assert.All(Render(), sample => Assert.Equal(.25f, sample));
+        SendEvent(_voice, 4);
+        Assert.Equal(new[] { .1875f, .1875f, .125f, .125f, .0625f, .0625f, 0, 0 }, Render());
+        Assert.All(Render(), sample => Assert.Equal(0f, sample));
+        SendEvent(_voice, 5);
+        Assert.Equal(new[] { .0625f, .0625f, .25f, .25f, -.375f, -.375f, 0, 0 }, Render());
+    }
+
+    [Fact]
+    public void AKilledGen4VoiceIsSilentAndFreeAtOnce()
+    {
+        Setup();
+        Pcm(8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192);
+        Add(samples: 8);
+        Play();
+        Assert.Equal(.25f, Render()[0]);
+        Gen4Control(_voice, Parameter(6, 12, data => U32(data, 8, 3)));
+        Assert.Equal(0u, Gen4StateFlags(48));
+        Assert.All(Render(), sample => Assert.Equal(0f, sample));
+    }
+
+    [Fact]
+    public void Gen4VoiceStateReportsItsMetersAndCountersWithoutAnErrorCode()
+    {
+        Setup();
+        Pcm(8192, 8192, 8192, 8192, 8192, 8192, 8192, 8192);
+        Gen4Add(samples: 8, flags: 0, userData: 0x12345678);
+        Play();
+        Render();
+        Write(Params, Enumerable.Repeat((byte)0xa5, 64).ToArray());
+        Assert.Equal(3u, Gen4StateFlags(48));
+        Assert.Equal(BitConverter.SingleToUInt32Bits(1f), Read32(Params + 4));
+        Assert.Equal(0UL, Read64(Params + 8));
+        Assert.Equal(4UL, Read64(Params + 16));
+        Assert.Equal(8UL, Read64(Params + 24));
+        Assert.Equal(0x12345678UL, Read64(Params + 32));
+        Assert.Equal(Samples, Read64(Params + 40));
+        Assert.Equal(0xa5a5a5a5a5a5a5a5UL, Read64(Params + 48));
+        Write(Params, Enumerable.Repeat((byte)0xa5, 64).ToArray());
+        Assert.Equal(3u, Gen4StateFlags(16));
+        Assert.Equal(0xa5a5a5a5a5a5a5a5UL, Read64(Params + 16));
+    }
+
+    [Fact]
+    public void AGen4StreamStaysInUseUntilItsLastBlockIsAnnounced()
+    {
+        Setup();
+        Pcm(8192, 8192, 8192, 8192);
+        Gen4Add(samples: 4, flags: 1);
+        Play();
+        Assert.Equal(.25f, Render()[0]);
+        Assert.All(Render(), sample => Assert.Equal(0f, sample));
+        Assert.Equal(35u, Gen4StateFlags(48));
+        Gen4Add(samples: 4, flags: 1);
+        Assert.Equal(.25f, Render()[0]);
+        Gen4Control(_voice, Parameter(0x10000001, 32));
+        Render();
+        Assert.Equal(0u, Gen4StateFlags(48));
+    }
+
+    [Fact]
+    public void Gen4MatricesListTheInputsOfEachOutput()
+    {
+        Setup(channels: 2);
+        Pcm(8192, 16384, 8192, 16384, 8192, 16384, 8192, 16384);
+        Block(Blocks, 0, 16, 4);
+        Control(_voice, Parameter(0x10000001, 32, data =>
+        {
+            U64(data, 8, Samples); U32(data, 20, 1); U64(data, 24, Blocks);
+        }));
+        Play();
+        var levels = new byte[16];
+        BinaryPrimitives.WriteSingleLittleEndian(levels.AsSpan(0), 1);
+        BinaryPrimitives.WriteSingleLittleEndian(levels.AsSpan(4), 1);
+        Write(Params + 0x400, levels);
+        Gen4Control(_voice, Parameter(1, 24, data =>
+        {
+            U32(data, 12, 4); U64(data, 16, Params + 0x400);
+        }));
+        Gen4Control(_voice, Parameter(3, 16));
+        Assert.Equal(new[] { .75f, 0f, .75f, 0f, .75f, 0f, .75f, 0f }, Render());
+    }
+
+    private void Gen4Control(ulong handle, byte[] parameter)
+    {
+        Write(Params, parameter);
+        var ps4 = new CpuContext(_memory, Generation.Gen4);
+        ps4[CpuRegister.Rdi] = handle;
+        ps4[CpuRegister.Rsi] = Params;
+        Assert.Equal(0, Ngs2Exports.Ngs2VoiceControl(ps4));
+    }
+
+    private void Gen4Add(uint samples, uint flags, ulong userData = 0)
+    {
+        var block = new byte[32];
+        U32(block, 4, samples * 2);
+        U32(block, 16, samples);
+        U64(block, 24, userData);
+        Write(Blocks, block);
+        Gen4Control(_voice, Parameter(0x10000001, 32, data =>
+        {
+            U64(data, 8, Samples); U32(data, 16, flags); U32(data, 20, 1); U64(data, 24, Blocks);
+        }));
+    }
+
+    private uint Gen4StateFlags(ulong size)
+    {
+        var ps4 = new CpuContext(_memory, Generation.Gen4);
+        ps4[CpuRegister.Rdi] = _voice;
+        ps4[CpuRegister.Rsi] = Params;
+        ps4[CpuRegister.Rdx] = size;
+        Assert.Equal(0, Ngs2Exports.Ngs2VoiceGetState(ps4));
+        return Read32(Params);
+    }
+
     [Theory]
     [InlineData(0x10000000u)]
     [InlineData(0x40010000u)]
@@ -349,6 +482,43 @@ public sealed partial class Ngs2MixerTests : IDisposable
         var bytes = new byte[32]; Assert.True(_memory.TryRead(Output + 0x100, bytes));
         Assert.Equal(.25f, BinaryPrimitives.ReadSingleLittleEndian(bytes));
         Assert.Equal(.5f, Render()[0]);
+    }
+
+    [Fact]
+    public void VoicesSharingASubmixAreSummedOnceOnTheWayToTheMaster()
+    {
+        var submix = CreateVoice(0x2000);
+        Control(submix, Parameter(0x20000000, 16, data => U32(data, 8, 2)));
+        Control(submix, Parameter(6, 12, data => U32(data, 8, 1)));
+        Control(submix, Parameter(5, 24, data => U64(data, 16, _master)));
+        Control(submix, Parameter(2, 16, data => BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(12), .5f)));
+        var second = CreateVoice(0x1000);
+        Pcm(8192, 8192, 8192, 8192);
+        Block(Blocks, 0, 8, 4);
+        foreach (var voice in new[] { _voice, second })
+        {
+            Control(voice, Parameter(0x10000000, 40, data => Format(0x12, 1, 48000).CopyTo(data, 8)));
+            Control(voice, Parameter(0x10000001, 32, data =>
+            {
+                U64(data, 8, Samples); U32(data, 20, 1); U64(data, 24, Blocks);
+            }));
+            Control(voice, Parameter(5, 24, data => U64(data, 16, submix)));
+            Control(voice, Parameter(6, 12, data => U32(data, 8, 1)));
+        }
+        Assert.All(Render(), sample => Assert.Equal(.25f, sample));
+    }
+
+    [Fact]
+    public void ASurroundMasterFoldsItsFrontChannelsDownToAMonoOutput()
+    {
+        Control(_master, Parameter(0x30000000, 16, data => U32(data, 8, 8)));
+        Setup(); Pcm(8192, 8192, 8192, 8192); Add(); Play();
+        var descriptor = new byte[24];
+        U64(descriptor, 0, Output); U64(descriptor, 8, 16); U32(descriptor, 16, 0x18); U32(descriptor, 20, 1);
+        Write(Params, descriptor);
+        _ctx[CpuRegister.Rdi] = _system; _ctx[CpuRegister.Rsi] = Params; _ctx[CpuRegister.Rdx] = 1;
+        Assert.Equal(0, Ngs2Exports.Ngs2SystemRender(_ctx));
+        Assert.Equal(.35355338f, BitConverter.UInt32BitsToSingle(Read32(Output)), 5);
     }
 
     [Fact]

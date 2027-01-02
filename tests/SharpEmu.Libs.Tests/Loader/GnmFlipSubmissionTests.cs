@@ -243,6 +243,67 @@ public sealed class GnmFlipSubmissionTests
         }
     }
 
+    [Fact]
+    public void WorkloadFlipReadsItsArgumentsAfterTheWorkload()
+    {
+        const ulong memoryBase = 0x2_0000_0000;
+        const ulong list = memoryBase + 0x100, sizes = memoryBase + 0x200, commandsAddress = memoryBase + 0x300;
+        const ulong attribute = memoryBase + 0x400, buffers = memoryBase + 0x500, status = memoryBase + 0x600;
+        const ulong label = memoryBase + 0x700, stack = memoryBase + 0x800;
+        var memory = new FakeCpuMemory(memoryBase, 0x1000);
+        var context = new CpuContext(memory, Generation.Gen4);
+        var handle = VideoOutExports.VideoOutOpen(context);
+        Assert.True(handle > 0);
+        try
+        {
+            uint[] attributes = [0x88000000, 0, 0, 1920, 1080, 1920, 0];
+            Assert.True(memory.TryWrite(attribute, MemoryMarshal.AsBytes(attributes.AsSpan())));
+            Assert.True(context.TryWriteUInt64(buffers, memoryBase + 0x10000));
+            context[CpuRegister.Rdi] = (uint)handle;
+            context[CpuRegister.Rsi] = 0;
+            context[CpuRegister.Rdx] = buffers;
+            context[CpuRegister.Rcx] = 1;
+            context[CpuRegister.R8] = attribute;
+            Assert.Equal(0, GnmVideoOutExports.RegisterBuffers(context));
+
+            uint[] commands =
+            [
+                PacketHeader.Make(5, PacketOpcode.WriteData), 0x100, unchecked((uint)label), (uint)(label >> 32), 123,
+            ];
+            Assert.True(memory.TryWrite(commandsAddress, MemoryMarshal.AsBytes(commands.AsSpan())));
+            Assert.True(context.TryWriteUInt64(list, commandsAddress));
+            Assert.True(context.TryWriteUInt32(sizes, (uint)commands.Length * sizeof(uint)));
+            Assert.True(context.TryWriteUInt64(stack + 8, (uint)handle));
+            Assert.True(context.TryWriteUInt64(stack + 16, 0));
+            Assert.True(context.TryWriteUInt64(stack + 24, 1));
+            Assert.True(context.TryWriteUInt64(stack + 32, 0x1234));
+            context[CpuRegister.Rsp] = stack;
+            context[CpuRegister.Rdi] = 77;
+            context[CpuRegister.Rsi] = 1;
+            context[CpuRegister.Rdx] = list;
+            context[CpuRegister.Rcx] = sizes;
+            context[CpuRegister.R8] = 0;
+            context[CpuRegister.R9] = 0;
+            var export = Assert.Single(GnmExportRegistry.CreateExports(), entry => entry.Nid == "Ga6r7H6Y0RI");
+            Assert.Equal(0, export.Function(context));
+
+            Assert.True(context.TryReadUInt32(label, out var written));
+            Assert.Equal(123u, written);
+            context[CpuRegister.Rdi] = (uint)handle;
+            context[CpuRegister.Rsi] = status;
+            Assert.Equal(0, VideoOutExports.VideoOutGetFlipStatus(context));
+            Assert.True(context.TryReadUInt64(status, out var count));
+            Assert.Equal(1UL, count);
+            Assert.True(context.TryReadUInt64(status + 0x18, out var argument));
+            Assert.Equal(0x1234UL, argument);
+        }
+        finally
+        {
+            context[CpuRegister.Rdi] = (uint)handle;
+            _ = VideoOutExports.VideoOutClose(context);
+        }
+    }
+
     [Theory]
     [InlineData(0x778u, false)]
     [InlineData(0x781u, true)]

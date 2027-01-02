@@ -182,6 +182,61 @@ public sealed class SaveDataExportsTests : IDisposable
         Assert.Equal(NoEvent, SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)));
     }
 
+    private int AskBackup(Func<CpuContext, int> function)
+    {
+        WriteAscii(BackupDirName, DirName);
+        WriteBackupParam(titleIdAddress: 0, BackupDirName);
+        return function(Reg(rdi: BackupParam));
+    }
+
+    private uint WaitForEvent()
+    {
+        var waited = System.Diagnostics.Stopwatch.StartNew();
+        while (SaveDataExports.SaveDataGetEventResult(Reg(rsi: EventOut)) != 0)
+        {
+            Assert.True(waited.Elapsed < TimeSpan.FromSeconds(30));
+            Thread.Sleep(1);
+        }
+
+        Assert.True(_ctx.TryReadUInt32(EventOut, out var type));
+        return type;
+    }
+
+    [Fact]
+    public void UmountWithBackup_KeepsACopyThatRestoreBringsBack()
+    {
+        Assert.Equal(NotFound, AskBackup(SaveDataExports.SaveDataCheckBackupData));
+        Assert.Equal(0, Mount());
+        var payload = Path.Combine(SlotDir, "progress");
+        File.WriteAllText(payload, "checkpoint");
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(MountBusy, AskBackup(SaveDataExports.SaveDataCheckBackupData));
+
+        Assert.Equal(0, SaveDataExports.SaveDataUmountWithBackup(Reg(rdi: MountPointStr)));
+        Assert.Equal(1u, WaitForEvent());
+        Assert.Equal(NotFound, SaveDataExports.SaveDataUmountWithBackup(Reg(rdi: MountPointStr)));
+        Assert.Equal(0, AskBackup(SaveDataExports.SaveDataCheckBackupData));
+
+        File.WriteAllText(payload, "broken");
+        Assert.Equal(0, AskBackup(SaveDataExports.SaveDataRestoreBackupData));
+        Assert.Equal("checkpoint", File.ReadAllText(payload));
+    }
+
+    [Fact]
+    public void Delete_RemovesTheBackupOfTheSlot()
+    {
+        Assert.Equal(0, Mount());
+        WriteAscii(MountPointStr, MountPoint);
+        Assert.Equal(MountBusy, AskBackup(SaveDataExports.SaveDataBackup));
+        Assert.Equal(0, SaveDataExports.SaveDataUmount(Reg(rdi: MountPointStr)));
+        Assert.Equal(0, AskBackup(SaveDataExports.SaveDataBackup));
+        Assert.Equal(2u, WaitForEvent());
+        Assert.Equal(0, AskBackup(SaveDataExports.SaveDataCheckBackupData));
+
+        Assert.Equal(0, Delete(DirName));
+        Assert.Equal(NotFound, AskBackup(SaveDataExports.SaveDataCheckBackupData));
+    }
+
     [Fact]
     public void Backup_InvalidStructurePointer_ReturnsMemoryFaultWithoutEvent()
     {

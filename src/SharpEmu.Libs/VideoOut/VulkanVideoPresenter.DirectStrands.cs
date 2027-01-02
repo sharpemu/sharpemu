@@ -435,6 +435,12 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             NoteDirectDepthWrites(leading, piece.DepthUse.Writes);
+            foreach (ref readonly var used in recipes)
+            {
+                var recipe = Unsafe.As<DirectRecipe>(used.Recipe);
+                NoteStencilWrites(recipe.DepthImage, recipe.StencilWriteBits);
+            }
+
             if (piece.Stores)
             {
                 _renderingWritesMemory = true;
@@ -855,7 +861,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 if (vertexBlock != null) WriteStage(recipe.Vertex, words, vertexBlock, index, pixel: false);
                 if (pixelBlock != null) WriteStage(recipe.Pixel!, words, pixelBlock, index, pixel: true);
-                Bind(recipe, vertexSet, pixelSet);
+                Bind(recipe, in draw, vertexSet, pixelSet);
                 if ((recipe.HasPush || recipe.HasData) && _host.TryBeginDirectData(recipe, in draw))
                 {
                     WriteHeapViews(recipe.Vertex, 0, _host.FillDirectData(recipe.Vertex, words, vertexTable, vertexData.Words));
@@ -1355,12 +1361,13 @@ internal static unsafe partial class VulkanVideoPresenter
                 return index;
             }
 
-            private void Bind(DirectRecipe recipe, ulong vertexSet, ulong pixelSet)
+            private void Bind(DirectRecipe recipe, in DirectDraw draw, ulong vertexSet, ulong pixelSet)
             {
-                if (_dynamic != recipe.Dynamic)
+                if (_dynamic != recipe.Dynamic || MovesDepthBounds(recipe, in draw, in _dynamicState))
                 {
-                    _host.EmitDynamicState(_command, in recipe.DynamicState, in _dynamicState, _dynamic != 0);
-                    _dynamicState = recipe.DynamicState;
+                    var state = DynamicStateOf(recipe, in draw);
+                    _host.EmitDynamicState(_command, in state, in _dynamicState, _dynamic != 0);
+                    _dynamicState = state;
                     _dynamic = recipe.Dynamic;
                 }
 

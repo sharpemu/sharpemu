@@ -199,7 +199,20 @@ internal static unsafe partial class VulkanVideoPresenter
                 _guestBacking.TryResolveBackingAlias(address, CleanReadPageBytes, out alias) && alias != 0;
         }
 
-        internal bool TryReadDirectRange(ulong address, Span<byte> destination) => TryPeekResidentGuestBytes(address, destination);
+        internal bool TryReadDirectRange(ulong address, Span<byte> destination)
+        {
+            if (TryPeekResidentGuestBytes(address, destination)) return true;
+            if (RenderPhaseProfile.Enabled) DirectDrawTally.NoteUnread(UnreadReason(address, (ulong)destination.Length), address);
+            return false;
+        }
+
+        private string UnreadReason(ulong address, ulong size) =>
+            HasPendingMemoryPublication(address, size) ? "publication"
+            : !_guestMemory.CanRead(address, size) ? "unmapped"
+            : _commandThread!.HasPendingRange(address, size) ? "queued_range"
+            : IsPendingOnCommandThread(address, size) ? "queued_write"
+            : IsGpuOwnedForWorkerRead(address, size) ? "gpu_owned"
+            : "changed";
 
         public void NoteDirectSubmission() => _directMemory?.NoteSubmission();
 

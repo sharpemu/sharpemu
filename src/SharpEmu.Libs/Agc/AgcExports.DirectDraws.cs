@@ -293,7 +293,14 @@ public static partial class AgcExports
             {
                 candidate = null;
                 DirectDrawTally.Draws.Increment();
-                var draw = new DirectDraw { SubmitId = submitId, Offsets = offsets, ObjectId = banks.UserConfig.ObjectId };
+                var draw = new DirectDraw
+                {
+                    SubmitId = submitId,
+                    Offsets = offsets,
+                    ObjectId = banks.UserConfig.ObjectId,
+                    DepthBoundsMin = banks.Context.DepthBoundsMin,
+                    DepthBoundsMax = banks.Context.DepthBoundsMax,
+                };
                 DrawOffsetSource source;
                 ulong drawClass;
                 if (indexed)
@@ -346,7 +353,7 @@ public static partial class AgcExports
 
                 if (FindState(banks, drawClass) is not { } state)
                 {
-                    DirectDrawTally.Unreadable.Increment();
+                    DirectDrawTally.Unidentified.Increment();
                     return false;
                 }
 

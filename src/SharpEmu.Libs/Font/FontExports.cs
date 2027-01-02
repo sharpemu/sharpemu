@@ -26,7 +26,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "oaJ1BpN2FQk",
         ExportName = "sceFontTextSourceInit",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int TextSourceInit(CpuContext ctx)
     {
@@ -56,7 +56,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "whrS4oksXc4",
         ExportName = "sceFontMemoryInit",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int MemoryInit(CpuContext ctx)
     {
@@ -86,7 +86,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "oM+XCzVG3oM",
         ExportName = "sceFontSelectLibraryFt",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFontFt")]
     public static int SelectLibraryFt(CpuContext ctx) =>
         ReturnSelection(ctx, ref _librarySelectionAddress, 0x38);
@@ -94,7 +94,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "Xx974EW-QFY",
         ExportName = "sceFontSelectRendererFt",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFontFt")]
     public static int SelectRendererFt(CpuContext ctx) =>
         ReturnSelection(ctx, ref _rendererSelectionAddress, 0x100);
@@ -102,7 +102,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "n590hj5Oe-k",
         ExportName = "sceFontCreateLibraryWithEdition",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int CreateLibraryWithEdition(CpuContext ctx) =>
         CreateOpaqueHandle(ctx, ctx[CpuRegister.Rcx], 0x100, magic: 0x0F01);
@@ -110,7 +110,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "WaSFJoRWXaI",
         ExportName = "sceFontCreateRendererWithEdition",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int CreateRendererWithEdition(CpuContext ctx) =>
         CreateOpaqueHandle(ctx, ctx[CpuRegister.Rcx], 0x100, magic: 0x0F07);
@@ -118,63 +118,63 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "3OdRkSjOcog",
         ExportName = "sceFontBindRenderer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int BindRenderer(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "Z2cdsqJH+5k",
         ExportName = "sceFontRebindRenderer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int RebindRenderer(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "N1EBMeGhf7E",
         ExportName = "sceFontSetScalePixel",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetScalePixel(CpuContext ctx) => SetFontHeight(ctx);
 
     [SysAbiExport(
         Nid = "TMtqoFQjjbA",
         ExportName = "sceFontSetEffectSlant",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetEffectSlant(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "v0phZwa4R5o",
         ExportName = "sceFontSetEffectWeight",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetEffectWeight(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "6vGCkkQJOcI",
         ExportName = "sceFontSetupRenderScalePixel",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetupRenderScalePixel(CpuContext ctx) => SetFontHeight(ctx);
 
     [SysAbiExport(
         Nid = "lz9y9UFO2UU",
         ExportName = "sceFontSetupRenderEffectSlant",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetupRenderEffectSlant(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "XIGorvLusDQ",
         ExportName = "sceFontSetupRenderEffectWeight",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SetupRenderEffectWeight(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "imxVx8lm+KM",
         ExportName = "sceFontGetHorizontalLayout",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GetHorizontalLayout(CpuContext ctx)
     {
@@ -188,14 +188,7 @@ public static partial class FontExports
             return SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
         }
 
-        var fontHandle = ctx[CpuRegister.Rdi];
-        var scale = GetFontScale(fontHandle);
-        float[] values = [scale.Height * 0.75f, scale.Height, 0];
-        if (FontFaces.TryGetValue(fontHandle, out var face))
-        {
-            var metrics = face.GetMetrics(scale.Width, scale.Height);
-            values = [-metrics.Ascent, metrics.Descent - metrics.Ascent + metrics.Leading, 0];
-        }
+        var values = GetHorizontalLayoutValues(ctx[CpuRegister.Rdi]);
         for (var index = 0; index < values.Length; index++)
         {
             if (!TryWriteUInt32(
@@ -213,7 +206,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "3BrWWFU+4ts",
         ExportName = "sceFontGetVerticalLayout",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GetVerticalLayout(CpuContext ctx)
     {
@@ -251,7 +244,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "cKYtVmeSTcw",
         ExportName = "sceFontOpenFontSet",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int OpenFontSet(CpuContext ctx)
     {
@@ -266,7 +259,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "KXUpebrFk1U",
         ExportName = "sceFontOpenFontMemory",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int OpenFontMemory(CpuContext ctx)
     {
@@ -315,7 +308,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "JzCH3SCFnAU",
         ExportName = "sceFontOpenFontInstance",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int OpenFontInstance(CpuContext ctx)
     {
@@ -361,28 +354,28 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "SsRbbCiWoGw",
         ExportName = "sceFontSupportSystemFonts",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SupportSystemFonts(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "mz2iTY0MK4A",
         ExportName = "sceFontSupportExternalFonts",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int SupportExternalFonts(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "CUKn5pX-NVY",
         ExportName = "sceFontAttachDeviceCacheBuffer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int AttachDeviceCacheBuffer(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "IQtleGLL5pQ",
         ExportName = "sceFontGetRenderCharGlyphMetrics",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GetRenderCharGlyphMetrics(CpuContext ctx)
     {
@@ -402,14 +395,14 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "L97d+3OgMlE",
         ExportName = "sceFontGetCharGlyphMetrics",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GetCharGlyphMetrics(CpuContext ctx) => GetRenderCharGlyphMetrics(ctx);
 
     [SysAbiExport(
         Nid = "sDuhHGNhHvE",
         ExportName = "sceFontGetKerning",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GetKerning(CpuContext ctx)
     {
@@ -436,7 +429,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "gdUCnU0gHdI",
         ExportName = "sceFontRenderSurfaceInit",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int RenderSurfaceInit(CpuContext ctx)
     {
@@ -466,7 +459,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "vRxf4d0ulPs",
         ExportName = "sceFontRenderSurfaceSetScissor",
-        Target = Generation.Gen5, LibraryName = "libSceFont")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceFont")]
     public static int RenderSurfaceSetScissor(CpuContext ctx)
     {
         var surfaceAddress = ctx[CpuRegister.Rdi];
@@ -486,7 +479,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "C-4Qw5Srlyw",
         ExportName = "sceFontGenerateCharGlyph",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GenerateCharGlyph(CpuContext ctx)
     {
@@ -651,7 +644,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "8-zmgsxkBek",
         ExportName = "sceFontGlyphDefineAttribute",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GlyphDefineAttribute(CpuContext ctx) => SetSuccess(ctx);
 
@@ -660,7 +653,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "R1T4i+DOhNY",
         ExportName = "sceFontGlyphRefersOutline",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int GlyphRefersOutline(CpuContext ctx)
     {
@@ -679,7 +672,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "LHDoRWVFGqk",
         ExportName = "sceFontDeleteGlyph",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int DeleteGlyph(CpuContext ctx)
     {
@@ -712,11 +705,21 @@ public static partial class FontExports
     }
 
     [SysAbiExport(
+        Nid = "3G4zhgKuxE8",
+        ExportName = "sceFontRenderCharGlyphImage",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceFont")]
+    public static int RenderCharGlyphImage(CpuContext ctx) =>
+        RenderGlyphImage(ctx, GetHorizontalLayoutValues(ctx[CpuRegister.Rdi])[0]);
+
+    [SysAbiExport(
         Nid = "kAenWy1Zw5o",
         ExportName = "sceFontRenderCharGlyphImageHorizontal",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
-    public static int RenderCharGlyphImageHorizontal(CpuContext ctx)
+    public static int RenderCharGlyphImageHorizontal(CpuContext ctx) => RenderGlyphImage(ctx, 0);
+
+    private static int RenderGlyphImage(CpuContext ctx, float baseline)
     {
         var surfaceAddress = ctx[CpuRegister.Rdx];
         var metricsAddress = ctx[CpuRegister.Rcx];
@@ -736,7 +739,7 @@ public static partial class FontExports
         ctx.GetXmmRegister(0, out var xBits, out _);
         ctx.GetXmmRegister(1, out var yBits, out _);
         var x = BitConverter.UInt32BitsToSingle((uint)xBits);
-        var y = BitConverter.UInt32BitsToSingle((uint)yBits);
+        var y = BitConverter.UInt32BitsToSingle((uint)yBits) + baseline;
         var left = float.IsFinite(x) ? (int)MathF.Floor(x + glyph.BearingX) : 0;
         var top = float.IsFinite(y) ? (int)MathF.Floor(y - glyph.BearingY) : 0;
 
@@ -777,6 +780,14 @@ public static partial class FontExports
         }
 
         return SetSuccess(ctx);
+    }
+
+    private static float[] GetHorizontalLayoutValues(ulong font)
+    {
+        var scale = GetFontScale(font);
+        if (!FontFaces.TryGetValue(font, out var face)) return [scale.Height * 0.75f, scale.Height, 0];
+        var metrics = face.GetMetrics(scale.Width, scale.Height);
+        return [-metrics.Ascent, metrics.Descent - metrics.Ascent + metrics.Leading, 0];
     }
 
     private static int SetFontHeight(CpuContext ctx)
@@ -879,7 +890,7 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "vzHs3C8lWJk",
         ExportName = "sceFontCloseFont",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int CloseFont(CpuContext ctx)
     {
@@ -893,14 +904,14 @@ public static partial class FontExports
     [SysAbiExport(
         Nid = "1QjhKxrsOB8",
         ExportName = "sceFontUnbindRenderer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int UnbindRenderer(CpuContext ctx) => SetSuccess(ctx);
 
     [SysAbiExport(
         Nid = "exAxkyVLt0s",
         ExportName = "sceFontDestroyRenderer",
-        Target = Generation.Gen5,
+        Target = Generation.Gen4 | Generation.Gen5,
         LibraryName = "libSceFont")]
     public static int DestroyRenderer(CpuContext ctx)
     {

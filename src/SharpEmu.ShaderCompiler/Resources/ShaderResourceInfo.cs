@@ -110,6 +110,7 @@ public sealed class ImageResource
     public List<uint> IndirectResources { get; set; } = [];
 
     public bool MipStatistics { get; set; }
+    public uint UnreadTexelBits { get; set; }
 
     public ImageResource Clone()
     {

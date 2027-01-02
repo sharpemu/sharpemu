@@ -31,7 +31,8 @@ public sealed record BoundedCopy(
     FillWord Count,
     FillWord Modulus,
     FillWord[] Source,
-    FillWord[] Destination);
+    FillWord[] Destination,
+    bool ModulusIsMask = false);
 
 public static class BoundedFillDetector
 {

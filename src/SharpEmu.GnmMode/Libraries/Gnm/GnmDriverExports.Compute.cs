@@ -4,6 +4,7 @@
 using System.Numerics;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using SharpEmu.HLE;
 using SharpEmu.GnmMode.Gpu;
 using SharpEmu.Libs.Agc;
@@ -117,6 +118,29 @@ public static partial class GnmDriverExports
             }
             return Submit(offset);
         }
+    }
+
+    public static int ComputeWaitOnAddress(CpuContext context)
+    {
+        const uint dwords = 14;
+        const uint lastRegister = 0xFFFF;
+        var commandAddress = context[CpuRegister.Rdi];
+        if (commandAddress == 0 || (uint)context[CpuRegister.Rsi] != dwords)
+            return context.SetReturn(-1);
+        var address = context[CpuRegister.Rdx];
+        var inMemory = address > lastRegister;
+        Span<uint> commands = stackalloc uint[(int)dwords];
+        commands.Clear();
+        commands[0] = PacketHeader.Make(4, PacketOpcode.Nop);
+        commands[4] = PacketHeader.Make(7, PacketOpcode.WaitRegisterMemory);
+        commands[5] = (inMemory ? 0x10u : 0u) | ((uint)context[CpuRegister.R8] & 7u);
+        commands[6] = (uint)address & (inMemory ? 0xFFFF_FFFCu : lastRegister);
+        commands[7] = (uint)(address >> 32);
+        commands[8] = (uint)context[CpuRegister.R9];
+        commands[9] = (uint)context[CpuRegister.Rcx];
+        commands[10] = 10;
+        commands[11] = PacketHeader.Make(3, PacketOpcode.Nop);
+        return context.SetReturn(context.Memory.TryWrite(commandAddress, MemoryMarshal.AsBytes(commands)) ? 0 : -1);
     }
 
     private static ICpuMemory UnwrapMemory(ICpuMemory memory)

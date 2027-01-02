@@ -268,6 +268,48 @@ public static partial class HttpExports
 
         var uriBytes = Encoding.Latin1.GetBytes(uri.Append('\0').ToString());
         TraceHttp("uri_build", 0, outputAddress, outputCapacity, (ulong)options, (ulong)uriBytes.Length);
+        return WriteUriOutput(context, outputAddress, requiredSizeAddress, outputCapacity, uriBytes);
+    }
+
+    [SysAbiExport(
+        Nid = "YuOW3dDAKYc",
+        ExportName = "sceHttpUriEscape",
+        Target = Generation.Gen4 | Generation.Gen5,
+        LibraryName = "libSceHttp")]
+    public static int EscapeHttpUri(CpuContext context)
+    {
+        var sourceAddress = context[CpuRegister.Rcx];
+        if (sourceAddress == 0)
+        {
+            return context.SetReturn(HttpErrorInvalidValue);
+        }
+
+        var readResult = ReadUriSource(context.Memory, sourceAddress, out var source);
+        if (readResult != 0)
+        {
+            return context.SetReturn(readResult);
+        }
+
+        var escaped = new StringBuilder(source.Length + 1);
+        foreach (var character in source)
+        {
+            if (char.IsAsciiLetterOrDigit(character) || character is '-' or '_' or '.' or '~')
+            {
+                escaped.Append(character);
+            }
+            else
+            {
+                escaped.Append($"%{(int)character:X2}");
+            }
+        }
+
+        return WriteUriOutput(context, context[CpuRegister.Rdi], context[CpuRegister.Rsi], context[CpuRegister.Rdx],
+            Encoding.Latin1.GetBytes(escaped.Append('\0').ToString()));
+    }
+
+    private static int WriteUriOutput(
+        CpuContext context, ulong outputAddress, ulong requiredSizeAddress, ulong outputCapacity, byte[] uriBytes)
+    {
         if (requiredSizeAddress != 0)
         {
             Span<byte> sizeBytes = stackalloc byte[sizeof(ulong)];

@@ -15,6 +15,7 @@ internal enum NormalizationInvalidation
     Linear,
     DetileMiss,
     DetileMoved,
+    DetileReleased,
     Display,
 }
 
@@ -67,12 +68,14 @@ internal static class GnmImageProfile
         if (Enabled) Interlocked.Increment(ref _detileHits);
     }
 
-    internal static void Hashed(long start, ulong bytes)
+    internal static long Since(long start) => start == 0 ? 0 : Stopwatch.GetTimestamp() - start;
+
+    internal static void Hashed(long ticks, ulong bytes)
     {
-        if (start == 0) return;
+        if (!Enabled) return;
         Interlocked.Increment(ref _hashes);
         Interlocked.Add(ref _hashedBytes, (long)bytes);
-        Interlocked.Add(ref _hashTicks, Stopwatch.GetTimestamp() - start);
+        Interlocked.Add(ref _hashTicks, ticks);
     }
 
     internal static void SourceWatched()
@@ -85,11 +88,11 @@ internal static class GnmImageProfile
         if (Enabled) Interlocked.Increment(ref _sourceRests);
     }
 
-    internal static void CpuDetiled(long start)
+    internal static void CpuDetiled(long ticks)
     {
-        if (start == 0) return;
+        if (!Enabled) return;
         Interlocked.Increment(ref _cpuDetiles);
-        Interlocked.Add(ref _cpuDetileTicks, Stopwatch.GetTimestamp() - start);
+        Interlocked.Add(ref _cpuDetileTicks, ticks);
     }
 
     internal static void GpuDetiled()

@@ -196,6 +196,7 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     public static string TakeFastPathReport() =>
         FormattableString.Invariant($"[PERF][FAST_PATHS] zero_group_skips={Interlocked.Exchange(ref Rendering.RenderExecutor.ZeroGroupSkips, 0)} shader_hash_memo={_identityMemoHits.Take()} ") +
         FormattableString.Invariant($"stream_cleaned={Interlocked.Exchange(ref Buffers.GuestBufferCache.StreamCleaned, 0)} stream_uses={Interlocked.Exchange(ref Buffers.GuestBufferCache.StreamUses, 0)} ") +
+        FormattableString.Invariant($"times_on_gpu={Interlocked.Exchange(ref Vulkan.EndOfPipeClock.TimesStored, 0)} stores_in_stream={Interlocked.Exchange(ref Buffers.GuestBufferCache.StoresInStream, 0)} overlaid_reads={Interlocked.Exchange(ref Buffers.GuestBufferCache.OverlaidReads, 0)} ") +
         Buffers.GuestBufferCache.TakeObtainMemoReport();
 
     // Whether the code of a draw's programs alone shows that neither stores to guest memory, without a plan of either. False too
@@ -1465,7 +1466,12 @@ internal sealed partial class ShaderPipelineCache : IShaderPipelineProvider
     // prediction itself on the command thread (CanDefer).
     internal KeptComputeProgram? FindWorkerRebind(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts = false)
     {
-        if (_registry.HasFrontend || _keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
+        return _registry.HasFrontend ? null : FindKeptCompute(compute, dispatchInitiator, gpuThreadCounts);
+    }
+
+    private static KeptComputeProgram? FindKeptCompute(ComputeStageRegisters compute, uint dispatchInitiator, bool gpuThreadCounts)
+    {
+        if (_keptComputes is not { } all || !all.TryGetValue(compute.Address, out var keptList))
         {
             return null;
         }
@@ -2398,6 +2404,10 @@ internal sealed class KeptComputeProgram
 {
     public ShaderResourcePlan? DirectPlan;
     public Direct.DirectTable? Table;
+    public RegisteredShader? CodeShader;
+    public (ulong Address, uint SizeBytes)[] CodeRanges = [];
+    public long CodeOrder = long.MinValue;
+    public int CodeStamp;
     public ComputeProgram? Program;
     public ComputeStageRegisters? Registers;
     public ShaderSource? Source;

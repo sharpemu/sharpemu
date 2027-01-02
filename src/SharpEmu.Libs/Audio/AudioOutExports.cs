@@ -22,6 +22,9 @@ public static class AudioOutExports
     // s16 volume; u16 rerouteCounter; u64 flag; u64 reserved64[2]; }.
     private const int AudioOutPortStateSize = 0x20;
     private const ushort AudioOutStateOutputConnectedPrimary = 1 << 0;
+    private const ushort AudioOutStateOutputConnectedController = 1 << 2;
+    private const short AudioOutStateVolumeInvalid = -1;
+    private const short AudioOutStateVolumeMaximum = 127;
 
     internal const int AudioOutErrorInvalidPort = unchecked((int)0x80260003);
     internal const int AudioOutErrorInvalidPointer = unchecked((int)0x80260004);
@@ -45,7 +48,6 @@ public static class AudioOutExports
     // guest submits real samples or silence. Gated so it costs nothing when off.
     private static readonly bool _traceOutput = string.Equals(
         Environment.GetEnvironmentVariable("SHARPEMU_LOG_AUDIO_OUT"), "1", StringComparison.Ordinal);
-    private static long _outputCount;
 
     private sealed class PortState : IDisposable
     {
@@ -92,8 +94,9 @@ public static class AudioOutExports
         // The first of the two controller channels this port plays on, or -1 for the speakers.
         public int ControllerPair { get; init; } = -1;
         public object SubmissionGate { get; } = new();
-        public volatile float PadSpeakerMixLevel = 1f;
         public volatile float Volume = 1.0f;
+        public long TraceCount;
+        public float TracePeak;
         public int BufferByteLength =>
             checked((int)BufferLength * Channels * BytesPerSample);
 
@@ -275,7 +278,7 @@ public static class AudioOutExports
         // ABI: int32_t sceAudioOutGetPortState(int32_t handle,
         // SceAudioOutPortState *state) — rsi is the only out pointer and the write
         // is exactly sizeof(SceAudioOutPortState):
-        //   +0x00 u16 output          = STATE_OUTPUT_CONNECTED_PRIMARY
+        //   +0x00 u16 output          = STATE_OUTPUT_CONNECTED_PRIMARY (TERTIARY for the controller speaker)
         //   +0x02 u8  channel         = SceAudioOutStateChannel
         //   +0x03 u8  reserved8_1[1]
         //   +0x04 s16 volume          = -1 (invalid outside PADSPK)
@@ -284,10 +287,12 @@ public static class AudioOutExports
         //   +0x10 u64 reserved64[2]
         Span<byte> state = stackalloc byte[AudioOutPortStateSize];
         state.Clear();
+        var playsOnController = port.Type == PortTypePadSpeaker && port.Backend is not null;
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(
-            state, AudioOutStateOutputConnectedPrimary);
+            state, playsOnController ? AudioOutStateOutputConnectedController : AudioOutStateOutputConnectedPrimary);
         state[2] = (byte)Math.Clamp(port.Channels, 0, 8);
-        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(state[4..], -1);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(
+            state[4..], playsOnController ? AudioOutStateVolumeMaximum : AudioOutStateVolumeInvalid);
         if (!ctx.Memory.TryWrite(stateAddress, state))
         {
             return ctx.SetReturn(AudioOutErrorInvalidPointer);
@@ -530,6 +535,7 @@ public static class AudioOutExports
             }
 
             PortState? pacingPort = null;
+            var pacedByHostDevice = false;
             for (var i = 0; i < resolved.Length; i++)
             {
                 ref var output = ref resolved[i];
@@ -545,12 +551,20 @@ public static class AudioOutExports
                         pacingPort = output.Port;
                     }
                 }
+                else
+                {
+                    pacedByHostDevice = true;
+                }
             }
 
             // A batch is one guest scheduling point. When one or more ports have
             // no usable backend, pace once using the longest affected buffer rather
             // than sleeping once per port.
-            pacingPort?.PaceSilence();
+            if (!pacedByHostDevice)
+            {
+                pacingPort?.PaceSilence();
+            }
+
             return checked((int)resolved[0].Port.BufferLength);
         }
         finally
@@ -677,7 +691,7 @@ public static class AudioOutExports
                 port.Channels,
                 port.BytesPerSample,
                 port.IsFloat,
-                port.Volume * port.PadSpeakerMixLevel,
+                port.Volume,
                 port.ControllerPair);
             return;
         }
@@ -705,12 +719,19 @@ public static class AudioOutExports
             return;
         }
 
-        var n = Interlocked.Increment(ref _outputCount);
-        if (n <= 8 || n % 200 == 0)
+        // A global sampling interval can repeatedly select the same port of a batch.
+        // Keep the peak across every grain of each port, including short sounds.
+        var peak = PeakAmplitude(source, port.IsFloat, port.BytesPerSample);
+        lock (port)
         {
-            var peak = PeakAmplitude(source, port.IsFloat, port.BytesPerSample);
+            var n = ++port.TraceCount;
+            port.TracePeak = Math.Max(port.TracePeak, peak);
+            if (n > 8 && n % 200 != 0)
+                return;
+
             Console.Error.WriteLine(
-                $"[LOADER][TRACE] audioout.output#{n} handle={handle} bytes={source.Length} ch={port.Channels} float={port.IsFloat} vol={port.Volume:F2} peak={peak:F4} backend={(port.Backend is null ? "none" : port.BackendName)}");
+                $"[LOADER][TRACE] audioout.output#{n} handle={handle} type={port.Type} bytes={source.Length} ch={port.Channels} float={port.IsFloat} vol={port.Volume:F2} peak={port.TracePeak:F6} backend={port.BackendName}");
+            port.TracePeak = 0;
         }
     }
 
@@ -720,11 +741,9 @@ public static class AudioOutExports
     {
         if (!Ports.TryGetValue((int)ctx[CpuRegister.Rdi], out var port) || port.Type != PortTypePadSpeaker)
             return ctx.SetReturn(AudioOutErrorInvalidPort);
-        var level = (uint)ctx[CpuRegister.Rsi];
-        if (level > 32768)
-            return ctx.SetReturn((int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT);
-        port.PadSpeakerMixLevel = level / 32768f;
-        return ctx.SetReturn(0);
+        return ctx.SetReturn((uint)ctx[CpuRegister.Rsi] > 32768
+            ? (int)OrbisGen2Result.ORBIS_GEN2_ERROR_INVALID_ARGUMENT
+            : 0);
     }
 
     [SysAbiExport(
@@ -837,7 +856,6 @@ public static class AudioOutExports
 
         ShutdownPorts.Clear();
         _nextPortHandle = 0;
-        _outputCount = 0;
         Volatile.Write(ref _shutdown, false);
         Volatile.Write(ref _streamFactoryForTests, null);
         Volatile.Write(ref _controllerFactoryForTests, null);

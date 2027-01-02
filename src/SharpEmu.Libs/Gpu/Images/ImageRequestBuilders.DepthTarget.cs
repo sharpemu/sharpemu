@@ -166,7 +166,8 @@ public static partial class ImageRequestBuilders
 
         if (hasHtile)
         {
-            if (depthWords.HtileBase == 0 || (depthWords.HtileBase & 0x7FFF) != 0)
+            var alignment = depthWords.HtileAlignment == 0 ? 32768u : depthWords.HtileAlignment;
+            if (depthWords.HtileBase == 0 || (depthWords.HtileBase & (alignment - 1)) != 0)
             {
                 throw SubmissionScheduler.Fatal($"The HTile metadata address is invalid: htile=0x{depthWords.HtileBase:X16}.");
             }

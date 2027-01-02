@@ -60,6 +60,7 @@ internal static partial class VulkanVideoPresenter
             public volatile bool EndsBurst;
             public Kind Kind;
             public bool IsDraw;
+            public bool IsPlaced;
             public bool Graphics;
             public AgcExports.DeferredWork? Work;
             public Action? Action;
@@ -371,7 +372,7 @@ internal static partial class VulkanVideoPresenter
             Presenter.NotePost(caller);
             Enqueue(new Item
             {
-                Kind = Kind.Write, Address = entry.Address, Length = (int)entry.Size, Action = action, Label = caller,
+                Kind = Kind.Write, Address = entry.Address, Length = (int)entry.Size, Action = action, Label = caller, IsPlaced = true,
                 Graphics = _presenter._translation?.PostingGraphics == true,
                 OrderPoint = Volatile.Read(ref _orderPoints),
             });
@@ -2078,7 +2079,8 @@ internal static partial class VulkanVideoPresenter
                         break;
                     case Kind.Write when item.Action is not null:
                     case Kind.Call:
-                        _presenter.NoteObservation();
+                        if (item.IsPlaced) _presenter.NotePlacedObservation();
+                        else _presenter.NoteObservation();
                         item.Action!();
                         // A fill or copy (PostRange) may rewrite heap records that later draws compare.
                         _presenter.NoteStreamWrite(item.Address, item.RangeSize);

@@ -249,19 +249,30 @@ public static class GnmVideoOutExports
             }
             GcnImageDescriptor.InvalidateNormalizations(NormalizationInvalidation.Display);
         }
-        var originalAttribute = context[CpuRegister.R8];
-        if (!context.TryReadUInt32(originalAttribute, out var originalFormat))
-            return result;
+        ApplyAttribute(context, handle, result, context[CpuRegister.R8]);
+        return result;
+    }
+
+    public static int SubmitChangeBufferAttribute(CpuContext context)
+    {
+        lock (_registrationGate)
+            return context.SetReturn(ApplyAttribute(context, (int)context[CpuRegister.Rdi], (int)context[CpuRegister.Rsi], context[CpuRegister.Rdx]));
+    }
+
+    private static int ApplyAttribute(CpuContext context, int handle, int group, ulong address)
+    {
+        if (!context.TryReadUInt32(address, out var originalFormat))
+            return InvalidAddress;
 
         // The common Vulkan display decoder uses the PS5 64-bit encoding. PS4
         // VideoOut stores the same pixel ordering as a 32-bit attribute value.
         if (!TryNormalizeFormat(originalFormat, out var normalized))
-            return result;
+            return InvalidValue;
 
-        if (!context.TryReadUInt32(originalAttribute + 4, out var tiling) ||
-            !context.TryReadUInt32(originalAttribute + 12, out var width) ||
-            !context.TryReadUInt32(originalAttribute + 16, out var height))
-            return result;
+        if (!context.TryReadUInt32(address + 4, out var tiling) ||
+            !context.TryReadUInt32(address + 12, out var width) ||
+            !context.TryReadUInt32(address + 16, out var height))
+            return InvalidAddress;
 
         var attribute = new byte[0x50];
         BinaryPrimitives.WriteUInt32LittleEndian(attribute.AsSpan(4), tiling);
@@ -269,14 +280,14 @@ public static class GnmVideoOutExports
         BinaryPrimitives.WriteUInt32LittleEndian(attribute.AsSpan(16), height);
         BinaryPrimitives.WriteUInt64LittleEndian(attribute.AsSpan(32), normalized);
         var attributeProxy = new CpuContext(new SyntheticAttributeMemory(context.Memory, attribute), context.TargetGeneration);
-        attributeProxy[CpuRegister.Rdi] = context[CpuRegister.Rdi];
-        attributeProxy[CpuRegister.Rsi] = (ulong)result;
+        attributeProxy[CpuRegister.Rdi] = (ulong)handle;
+        attributeProxy[CpuRegister.Rsi] = (ulong)group;
         attributeProxy[CpuRegister.Rdx] = SyntheticAttributeAddress;
         attributeProxy[CpuRegister.Rcx] = 0;
         var changed = VideoOutExports.VideoOutSubmitChangeBufferAttribute2(attributeProxy);
         if (changed != 0)
             Console.Error.WriteLine($"[GNMMODE][WARN] Could not normalize VideoOut format 0x{originalFormat:X8}: result=0x{changed:X8}.");
-        return result;
+        return changed;
     }
 
     private static bool TryNormalizeFormat(uint format, out ulong normalized)

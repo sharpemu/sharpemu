@@ -898,7 +898,8 @@ public sealed class RenderExecutorComputeTests : IDisposable
 
     private const ulong CopySource = RecordingRenderHost.MemoryBase + 0x71_0000;
 
-    private void ConfigureBoundedCopy(uint count, uint modulus, uint sourceRecords, uint destinationRecords, uint sourceFormat = Format32UInt)
+    private void ConfigureBoundedCopy(uint count, uint modulus, uint sourceRecords, uint destinationRecords, uint sourceFormat = Format32UInt,
+        SharpEmu.Libs.Gpu.Pipelines.IShaderFrontend? frontend = null, bool modulusIsMask = false)
     {
         static SharpEmu.Libs.Gpu.Pipelines.FillWord User(uint register) =>
             new(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.UserData, register, 0, 0);
@@ -908,11 +909,19 @@ public sealed class RenderExecutorComputeTests : IDisposable
             new SharpEmu.Libs.Gpu.Pipelines.FillWord(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.BufferResource, 8, 0, 0),
             new SharpEmu.Libs.Gpu.Pipelines.FillWord(SharpEmu.Libs.Gpu.Pipelines.FillWordSource.BufferResource, 8, 0, 4),
             [User(0), User(1), User(2), User(3)],
-            [User(4), User(5), User(6), User(7)]);
-        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0xF333, BoundedCopy = copy };
+            [User(4), User(5), User(6), User(7)],
+            modulusIsMask);
+        var program = new ShaderProgramInfo { Stage = ShaderStageKind.Compute, Hash = 0xF333, BoundedCopy = copy, Frontend = frontend };
         var source = BufferDescriptor(CopySource, 4, sourceRecords, format: sourceFormat);
-        var destination = BufferDescriptor(MetadataAddress, 4, destinationRecords, format: Format32UInt);
+        var destination = BufferDescriptor(MetadataAddress, 4, destinationRecords, format: frontend is null ? Format32UInt : GcnFormat32UInt);
         var parameters = BufferDescriptor(FillParameters, 16, 1, format: 0);
+        if (frontend is not null)
+        {
+            source[3] |= GcnMemoryType;
+            destination[3] |= GcnMemoryType;
+            parameters[1] |= GcnIgnoredAddressBits;
+        }
+
         var input = ComputeProgram(Stage(program, userData: [.. source, .. destination, .. parameters])).Input;
         _pipelines.Compute = new ComputeProgram
         {
@@ -934,6 +943,70 @@ public sealed class RenderExecutorComputeTests : IDisposable
         Assert.Contains($"host_copy {MetadataAddress:X} {CopySource:X} 152 152", _host.Calls);
         AssertNotDispatched();
         Assert.Contains("reset_bindings", _host.Calls);
+    }
+
+    private const uint GcnFormat32UInt = (4u << 3) | 4u;
+    private const uint GcnFormat32Float = (4u << 3) | 7u;
+    private const uint GcnMemoryType = 3u << 28;
+    private const uint GcnIgnoredAddressBits = 1u << 12;
+
+    [Theory]
+    [InlineData(GcnFormat32UInt, true)]
+    [InlineData(GcnFormat32Float, false)]
+    public void BoundedCopyOfAGcnProgram_ReadsItsDescriptorsAsGcn(uint sourceFormat, bool copies)
+    {
+        ConfigureBoundedCopy(count: 0x40, modulus: 4, sourceRecords: 4, destinationRecords: 0x40, sourceFormat, new SharpEmu.GnmMode.Shaders.GcnShaderFrontend());
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+
+        Assert.Equal(copies, _host.Calls.Contains($"host_copy {MetadataAddress:X} {CopySource:X} 4 64"));
+    }
+
+    [Theory]
+    [InlineData(0u, 1u)]
+    [InlineData(3u, 4u)]
+    [InlineData(2u, null)]
+    [InlineData(7u, null)]
+    [InlineData(uint.MaxValue, null)]
+    public void AnIndexMask_IsTheModulusAboveIt(uint mask, uint? modulus)
+    {
+        ConfigureBoundedCopy(count: 0x40, modulus: mask, sourceRecords: 4, destinationRecords: 0x40, modulusIsMask: true);
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+
+        var copies = _host.Calls.Where(call => call.StartsWith("host_copy", StringComparison.Ordinal));
+        Assert.Equal(modulus is { } words ? [$"host_copy {MetadataAddress:X} {CopySource:X} {words} 64"] : [], copies);
+    }
+
+    [Theory]
+    [InlineData(0x01010101u, true)]
+    [InlineData(0x01010102u, false)]
+    public void ACopyOfOneWordOverSurfaceMetadata_IsAFill(uint last, bool fills)
+    {
+        _host.RegisteredDcc.Add(MetadataAddress);
+        _host.ReadsWordCopies = true;
+        _host.WriteGuest(CopySource, [.. new[] { 0x01010101u, 0x01010101u, 0x01010101u, last }.SelectMany(BitConverter.GetBytes)]);
+        ConfigureBoundedCopy(count: 0x40, modulus: 3, sourceRecords: 4, destinationRecords: 0x40, modulusIsMask: true);
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+
+        Assert.Equal(fills, _host.Calls.Contains($"fill_dcc {MetadataAddress:X} 100 01010101"));
+        Assert.Equal(!fills, _host.Calls.Contains($"host_copy {MetadataAddress:X} {CopySource:X} 4 64"));
+        AssertNotDispatched();
+    }
+
+    [Theory]
+    [InlineData(0x01010101u, true)]
+    [InlineData(0x01010102u, false)]
+    public void ACopyTheHostDoesNotTake_LeavesKnownContents(uint last, bool fills)
+    {
+        _host.HostCopyAccepted = false;
+        _host.ReadsWordCopies = true;
+        _host.WriteGuest(CopySource, [.. new[] { 0x01010101u, 0x01010101u, 0x01010101u, last }.SelectMany(BitConverter.GetBytes)]);
+        ConfigureBoundedCopy(count: 0x40, modulus: 4, sourceRecords: 4, destinationRecords: 0x40);
+        _executor.Dispatch(1, Banks(), 1, 1, 1, 0x41);
+
+        AssertDispatched(1, 1, 1);
+        var dispatched = _host.Calls.IndexOf("dispatch 1 1 1");
+        Assert.True(_host.Calls.IndexOf($"known_contents {MetadataAddress:X} 64 {last:X8}") > dispatched);
+        Assert.Equal(fills, _host.Calls.IndexOf($"gpu_fill {MetadataAddress:X} 100 01010101") > dispatched);
     }
 
     [Fact]

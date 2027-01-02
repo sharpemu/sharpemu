@@ -46,10 +46,12 @@ public sealed class GcnSourceWatchTests
         public Scene(HeadlessVulkan vulkan, uint side, ulong offset)
         {
             _vulkan = vulkan;
-            Harness = new CacheHarness(vulkan);
+            var mapped = Math.Max(0x20000, ((ulong)side * side * 4 + 0xFFFF) & ~0xFFFFUL);
+            Harness = new CacheHarness(vulkan, backingBytes: Math.Max(32UL << 20, 3 * mapped));
             GuestGpuMemoryHook.Attach(Harness.Gpu);
-            Source = Harness.MapBacked(0x20000, ReadWrite) + offset;
-            Shadow = Harness.MapBacked(0x20000, ReadWrite);
+            Source = Harness.MapBacked(mapped, ReadWrite) + offset;
+            Shadow = Harness.MapBacked(mapped, ReadWrite);
+            Other = Harness.MapBacked(0x20000, ReadWrite);
             Memory = new CountingMemory(Harness.Memory, Source, side * side * 4);
             _frontend = new GcnShaderFrontend(Memory, _ => Shadow);
             uint[] descriptor = [(uint)(Source >> 8), 10u << 20 | (uint)(Source >> 40), (side - 1) | ((side - 1) << 14),
@@ -65,6 +67,8 @@ public sealed class GcnSourceWatchTests
         public ulong Source { get; }
 
         public ulong Shadow { get; }
+
+        public ulong Other { get; }
 
         public bool Ready => Harness.Worker.Run(() => _frontend.IsTexturePrepared(_words, ordered: true, out _, out _));
 
@@ -108,6 +112,28 @@ public sealed class GcnSourceWatchTests
         }
 
         Assert.Equal(reads, scene.Memory.SourceReads);
+    }
+
+    [Fact]
+    public void AWideTextureIsNotReadAgainForWritesElsewhere()
+    {
+        using var scene = Create(side: 2304);
+        if (scene is null) return;
+        scene.Prepare();
+        var reads = scene.Memory.SourceReads;
+        for (var epoch = 0u; epoch < 40; epoch++)
+        {
+            scene.Harness.Worker.Run(() => scene.Harness.Cache.WriteHostMemory(scene.Other, Word(epoch)));
+            GcnSampledImageDetiler.AdvanceEpoch();
+            Assert.True(scene.Ready);
+            scene.Prepare();
+        }
+
+        Assert.Equal(reads, scene.Memory.SourceReads);
+        scene.Harness.Worker.Run(() => scene.Harness.Cache.WriteHostMemory(scene.Source, Word(0xA0B0C0D0)));
+        Assert.False(scene.Ready);
+        scene.Prepare();
+        Assert.Equal(0xA0B0C0D0u, scene.FirstTexel);
     }
 
     [Theory]

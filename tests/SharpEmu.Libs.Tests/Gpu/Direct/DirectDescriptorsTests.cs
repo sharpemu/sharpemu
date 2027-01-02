@@ -1,6 +1,7 @@
 // Copyright (C) 2026 SharpEmu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+using System.Runtime.Intrinsics;
 using SharpEmu.HLE;
 using SharpEmu.Libs.Gpu.Direct;
 using SharpEmu.Libs.Gpu.GpuCommands;
@@ -94,6 +95,19 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.NotEqual(first, other);
     }
 
+    [Fact]
+    public void StatisticsBitsDoNotDistinguishDraws()
+    {
+        _frontend.Statistics = Vector256.Create(0u, 0, 0, 0, 0, 0, 0xFF000, 0);
+        Assert.True(TryConvert(out var first));
+        _userData[14] ^= 0x5A000;
+        Assert.True(TryConvert(out var counted));
+        Assert.Equal(first, counted);
+        _userData[14] ^= 1u << 20;
+        Assert.True(TryConvert(out var other));
+        Assert.NotEqual(first, other);
+    }
+
     // An integer image needs a copy of a sampler that filters another image. The copy has no words of its own.
     [Fact]
     public void ASamplerSharedWithAnIntegerImageKeepsItsTable()
@@ -152,6 +166,18 @@ public sealed unsafe class DirectDescriptorsTests
         Assert.Equal(key, DirectDigest.OfUserConfig(user));
         user.PrimitiveType = 5;
         Assert.NotEqual(key, DirectDigest.OfUserConfig(user));
+    }
+
+    [Fact]
+    public void DirectContextLeavesTheDepthBoundsToEachDraw()
+    {
+        var banks = new RegisterBanks(static message => new InvalidOperationException(message));
+        var key = DirectDigest.OfContext(banks.Context, null);
+        banks.Context.DepthBoundsMin = 0.25f;
+        banks.Context.DepthBoundsMax = 0.5f;
+        Assert.Equal(key, DirectDigest.OfContext(banks.Context, null));
+        banks.Context.DepthTarget = banks.Context.DepthTarget with { DepthControl = 1u << 3 };
+        Assert.NotEqual(key, DirectDigest.OfContext(banks.Context, null));
     }
 
     [Fact]
@@ -251,8 +277,11 @@ public sealed unsafe class DirectDescriptorsTests
         public uint Format = 22;
         public int Conversions;
         public bool Prepared = true;
+        public Vector256<uint> Statistics;
 
         public ulong CacheDomain => 1;
+
+        public Vector256<uint> ImageStatisticsMask => Statistics;
 
         public BufferDescriptorNormalizer NormalizeBufferDescriptor => static words =>
             (words[3] & RefusedFormat) != 0 ? throw new InvalidDataException("test") : [words[0], words[1] & 0xFFFF00FF, words[2], words[3] | 1];

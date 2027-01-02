@@ -517,6 +517,7 @@ internal sealed unsafe class HeadlessVulkan : IDisposable
         var sparseTable = SparseAddressTable.CanEnable(vk, physical, family, baseFeatures);
         var enabledFeatures = new PhysicalDeviceFeatures
         {
+            DepthBounds = baseFeatures.DepthBounds,
             SparseBinding = sparseTable,
             SparseResidencyBuffer = sparseTable,
             TessellationShader = baseFeatures.TessellationShader,

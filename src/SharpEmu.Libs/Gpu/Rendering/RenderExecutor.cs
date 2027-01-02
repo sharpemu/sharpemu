@@ -272,7 +272,7 @@ public sealed partial class RenderExecutor
         CanDrawIndirectOnGpu(banks, in first) && DrawHasTargets(banks) && !MeshDrawTrace.Active;
 
     internal static bool SafeForRun(ShaderProgramInfo? program) =>
-        program is { UsesDeviceAddresses: false } && StoresNothing(program) && program.Frontend?.RequiresOrderedImagePreparation != true &&
+        program is { UsesDeviceAddresses: false } && StoresNothing(program) && !program.ConvertsImages &&
         program.Bindings?.UsesBindlessHeap != true;
 
     internal static bool StoresNothing(ShaderProgramInfo program) =>

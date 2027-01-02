@@ -13,6 +13,17 @@ public static partial class Ngs2Exports
     private const int InvalidControlSize = unchecked((int)0x804A8361);
     private const int InvalidControlId = unchecked((int)0x804A8362);
     private const int InvalidWaveformFormat = unchecked((int)0x804A8431);
+    private const uint SamplerEnvelopeControl = 0x10000006;
+    private const uint VagWaveform = 0x1c;
+    private const uint Atrac9Waveform = 0x40;
+    private const uint PlayEvent = 1;
+    private const uint StopEvent = 2;
+    private const uint StopImmediatelyEvent = 4;
+    private const uint KillEvent = 8;
+    private const uint Gen4StopEvent = 1;
+    private const uint Gen4StopImmediatelyEvent = 2;
+    private const uint Gen4PauseEvent = 4;
+    private const uint Gen4ResumeEvent = 5;
 
     private sealed class VoicePort
     {
@@ -21,6 +32,7 @@ public static partial class Ngs2Exports
         public uint PatchType;
         public ulong Destination;
         public uint BufferId;
+        public readonly RouteGains Gains = new();
     }
 
     private sealed class WaveBlock
@@ -36,6 +48,7 @@ public static partial class Ngs2Exports
         public ulong UserData;
         public short[]? Decoded;
         public byte[]? EncodedData;
+        public ulong EncodedAddress;
         public ulong EncodedCursor;
         public uint DecodedOffset;
         public int DecodedFrames;
@@ -96,6 +109,8 @@ public static partial class Ngs2Exports
                     if (!float.IsFinite(pitch) || pitch < 0 || pitch > 16) return InvalidWaveformFormat;
                     voice.Pitch = pitch;
                     return 0;
+                case 6 when id == SamplerEnvelopeControl:
+                    return data.Length >= 24 ? SetEnvelope(ctx, voice, data) : InvalidControlSize;
                 default: return 0;
             }
         }
@@ -117,12 +132,30 @@ public static partial class Ngs2Exports
             case 5:
                 if (data.Length < 24 || U32(data, 8) >= 32) return InvalidControlSize;
                 var port = Port(voice, U32(data, 8));
-                port.Destination = BinaryPrimitives.ReadUInt64LittleEndian(data[16..]);
+                var destination = BinaryPrimitives.ReadUInt64LittleEndian(data[16..]);
+                if (port.Destination != destination) port.Gains.Forget();
+                port.Destination = destination;
                 port.PatchType = port.Destination == 0 ? 0u : 1u;
                 return 0;
             case 6:
                 if (data.Length < 12) return InvalidControlSize;
-                KickEvent(voice, U32(data, 8));
+                var events = U32(data, 8);
+                if (ctx.TargetGeneration == Generation.Gen4)
+                {
+                    if (events > Gen4ResumeEvent) return InvalidControlId;
+                    if (events is Gen4StopEvent or Gen4StopImmediatelyEvent)
+                    {
+                        ReleaseVoice(voice, kill: true, immediately: events == Gen4StopImmediatelyEvent);
+                        return 0;
+                    }
+                    if (events is Gen4PauseEvent or Gen4ResumeEvent)
+                    {
+                        PauseVoice(voice, events == Gen4PauseEvent);
+                        return 0;
+                    }
+                    events = 1u << (int)events;
+                }
+                KickEvent(voice, events);
                 return 0;
             case 7:
                 if (data.Length < 32) return InvalidControlSize;
@@ -132,6 +165,8 @@ public static partial class Ngs2Exports
                 return 0;
             case 0x20000000:
             case 0x30000000:
+            case 0x40020000:
+            case 0x40030000:
                 if (data.Length < 16 || U32(data, 8) is < 1 or > 8) return InvalidControlSize;
                 voice.Channels = (int)U32(data, 8);
                 return 0;
@@ -151,6 +186,8 @@ public static partial class Ngs2Exports
         }
     }
 
+    private static bool IsCompressed(uint waveformType) => waveformType is VagWaveform or Atrac9Waveform;
+
     private static uint U32(ReadOnlySpan<byte> data, int offset) => BinaryPrimitives.ReadUInt32LittleEndian(data[offset..]);
 
     private static int SetFormat(VoiceState voice, ReadOnlySpan<byte> data)
@@ -159,10 +196,10 @@ public static partial class Ngs2Exports
         var type = BinaryPrimitives.ReadUInt32LittleEndian(data);
         var channels = BinaryPrimitives.ReadUInt32LittleEndian(data[4..]);
         var rate = BinaryPrimitives.ReadUInt32LittleEndian(data[8..]);
-        if (type != 0 && (PcmSampleBytes(type) == 0 && type is not (0x1c or 0x40) || channels is < 1 or > 8 || rate is < 1 or > 192000))
+        if (type != 0 && (PcmSampleBytes(type) == 0 && !IsCompressed(type) || channels is < 1 or > 8 || rate is < 1 or > 192000))
             return InvalidWaveformFormat;
         Atrac9DecodeState? atrac9 = null;
-        if (type == 0x40)
+        if (type == Atrac9Waveform)
         {
             var config = ReadAtrac9Config(data.Slice(12, 4));
             if (config is null || config.ChannelCount != channels || config.SampleRate != rate || U32(data, 16) != 0 || U32(data, 20) != 0)
@@ -175,14 +212,23 @@ public static partial class Ngs2Exports
         voice.Channels = channels == 0 ? 2 : (int)channels;
         voice.SourceRate = rate == 0 ? DefaultSampleRate : (int)rate;
         voice.ConfigData = BinaryPrimitives.ReadUInt32LittleEndian(data[12..]);
-        voice.Blocks.Clear();
-        voice.PcmCacheBlock = null;
-        voice.Position = 0;
+        if (type == VagWaveform && voice.VagHistory.Length == 0) voice.VagHistory = new float[MaximumChannels * Ngs2VagDecoder.HistoryLength];
+        ClearBlocks(voice);
+        voice.Envelope.Clear();
+        voice.PauseFade = PauseFade.None;
         voice.DecodedSamples = voice.DecodedBytes = 0;
         voice.ErrorCode = 0;
         voice.InUse = true;
-        voice.Playing = voice.Paused = voice.Stopped = false;
+        voice.Playing = voice.Paused = voice.Stopped = voice.AwaitsBlocks = false;
         return 0;
+    }
+
+    private static void ClearBlocks(VoiceState voice)
+    {
+        voice.Blocks.Clear();
+        voice.PcmCacheBlock = null;
+        voice.Position = 0;
+        voice.VagHistory.AsSpan().Clear();
     }
 
     private static int AddBlocks(CpuContext ctx, VoiceState voice, ulong address, uint count, uint flags)
@@ -193,7 +239,7 @@ public static partial class Ngs2Exports
         var blocks = new List<WaveBlock>((int)count);
         var frameBytes = voice.Channels * PcmSampleBytes(voice.WaveformType);
         var atrac9 = voice.Atrac9?.Config;
-        if (frameBytes == 0 && voice.WaveformType != 0x1c && atrac9 is null) return InvalidWaveformFormat;
+        if (frameBytes == 0 && !IsCompressed(voice.WaveformType)) return InvalidWaveformFormat;
         for (uint index = 0; index < count; index++)
         {
             if (address > ulong.MaxValue - (ulong)data.Length || !ctx.Memory.TryRead(address, data)) return InvalidControlAddress;
@@ -201,20 +247,22 @@ public static partial class Ngs2Exports
             var length = layout.ReadDataSize(data);
             var skip = BinaryPrimitives.ReadUInt32LittleEndian(data[layout.NumSkipSamplesOffset..]);
             var samples = BinaryPrimitives.ReadUInt32LittleEndian(data[layout.NumSamplesOffset..]);
-            short[]? decoded = null;
-            if (voice.WaveformType == 0x1c)
-            {
-                if (voice.SourceAddr > ulong.MaxValue - offset ||
-                    !TryDecodeVagBlock(ctx, voice, voice.SourceAddr + offset, length, out decoded)) return InvalidWaveformFormat;
-            }
             ulong available;
+            var encodedAddress = 0UL;
             if (atrac9 is not null)
             {
                 // shortcut: split data-only ATRAC9 packets need assembly; explicit sample blocks contain whole superframes.
                 if (length > 8 * 1024 * 1024 || length % (uint)atrac9.SuperframeBytes != 0) return InvalidWaveformFormat;
                 available = length / (uint)atrac9.SuperframeBytes * (uint)atrac9.SuperframeSamples;
             }
-            else available = decoded is null ? length / (uint)frameBytes : (ulong)(decoded.Length / voice.Channels);
+            else if (voice.WaveformType == VagWaveform)
+            {
+                if (voice.SourceAddr > ulong.MaxValue - offset ||
+                    !TryOpenVagBlock(ctx, voice, voice.SourceAddr + offset, length, samples == 0, out encodedAddress, out var units))
+                    return InvalidWaveformFormat;
+                available = (ulong)units * Ngs2VagDecoder.UnitSamples;
+            }
+            else available = length / (uint)frameBytes;
             if (voice.SourceAddr > ulong.MaxValue - offset || voice.SourceAddr + offset > ulong.MaxValue - length ||
                 available < skip || atrac9 is null && samples > available - skip || available - skip > uint.MaxValue) return InvalidWaveformFormat;
             // Compressed streams can supply an open-ended duration; data exhaustion still ends the block.
@@ -229,7 +277,7 @@ public static partial class Ngs2Exports
                 JoinPrevious = (flags & 1) != 0 && (flags & 16) == 0,
                 Continuous = (flags & 1) != 0,
                 UserData = BinaryPrimitives.ReadUInt64LittleEndian(data[layout.UserDataOffset..]),
-                Decoded = decoded,
+                EncodedAddress = encodedAddress,
             };
             if (atrac9 is not null)
             {
@@ -240,8 +288,9 @@ public static partial class Ngs2Exports
             blocks.Add(block);
             address += (ulong)data.Length;
         }
-        if ((flags & 12) != 0) { voice.Blocks.Clear(); voice.Position = 0; voice.PcmCacheBlock = null; }
+        if ((flags & 12) != 0) ClearBlocks(voice);
         foreach (var block in blocks) voice.Blocks.Enqueue(block);
+        voice.AwaitsBlocks = ctx.TargetGeneration == Generation.Gen4 && (flags & 1) != 0;
         return 0;
     }
 
@@ -257,20 +306,27 @@ public static partial class Ngs2Exports
             if (!float.IsFinite(levels[i]) || Math.Abs(levels[i]) > 4) return InvalidControlSize;
         }
         voice.Matrices[id] = levels;
+        voice.MatrixRowsAreOutputs = ctx.TargetGeneration == Generation.Gen4;
         return 0;
     }
 
     private static void KickEvent(VoiceState voice, uint events)
     {
-        if ((events & 8) != 0)
+        if ((events & KillEvent) != 0) EndVoice(voice, kill: true);
+        if ((events & StopImmediatelyEvent) != 0 || (events & StopEvent) != 0 && voice.Envelope.Release.Length == 0) EndVoice(voice, kill: false);
+        else if ((events & StopEvent) != 0) ReleaseVoice(voice, kill: false, immediately: false);
+        if ((events & PlayEvent) != 0)
         {
-            voice.Blocks.Clear(); voice.Position = 0;
-            voice.PcmCacheBlock = null;
-            voice.ErrorCode = 0;
-            voice.InUse = voice.Playing = voice.Paused = voice.Stopped = false;
+            if (!voice.Playing || voice.Envelope.Releasing)
+            {
+                voice.Envelope.Start();
+                voice.OutputGains.Forget();
+                foreach (var port in voice.Ports.Values) port.Gains.Forget();
+            }
+            voice.Playing = voice.InUse = true;
+            voice.Paused = voice.Stopped = false;
+            voice.PauseFade = PauseFade.None;
         }
-        if ((events & 6) != 0) { voice.Playing = voice.Paused = false; voice.Stopped = true; }
-        if ((events & 1) != 0) { voice.Playing = voice.InUse = true; voice.Paused = voice.Stopped = false; }
         if ((events & 16) != 0) voice.Paused = true;
         if ((events & 32) != 0) voice.Paused = false;
     }
@@ -323,8 +379,10 @@ public static partial class Ngs2Exports
                         case 9:
                             if (slot >= 32 || !ctx.Memory.TryRead(value, valueData[..32])) return InvalidControlAddress;
                             var port = Port(voice, slot);
+                            var destination = BinaryPrimitives.ReadUInt64LittleEndian(valueData[8..]);
+                            if (port.Destination != destination) port.Gains.Forget();
                             port.PatchType = BinaryPrimitives.ReadUInt32LittleEndian(valueData);
-                            port.Destination = BinaryPrimitives.ReadUInt64LittleEndian(valueData[8..]);
+                            port.Destination = destination;
                             port.BufferId = BinaryPrimitives.ReadUInt32LittleEndian(valueData[8..]);
                             break;
                     }

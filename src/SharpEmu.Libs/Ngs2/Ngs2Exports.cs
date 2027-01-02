@@ -44,9 +44,14 @@ public static partial class Ngs2Exports
 
     private sealed class SystemState
     {
-        public SystemState(uint uid) => Uid = uid;
+        public SystemState(uint uid, Generation generation)
+        {
+            Uid = uid;
+            Generation = generation;
+        }
 
         public uint Uid { get; }
+        public Generation Generation { get; }
         public int GrainSamples { get; set; } = DefaultGrainSamples;
         public int SampleRate { get; set; } = DefaultSampleRate;
         public ulong CallbackBuffer { get; set; }
@@ -69,11 +74,12 @@ public static partial class Ngs2Exports
         public uint WaveformType { get; set; }
         public uint ConfigData { get; set; }
         public Atrac9DecodeState? Atrac9 { get; set; }
+        public float[] VagHistory { get; set; } = [];
         public int Channels { get; set; } = 2;
         public int SourceRate { get; set; } = DefaultSampleRate;
         public ulong SourceAddr { get; set; }
         public Queue<WaveBlock> Blocks { get; } = new();
-        public byte[] PcmCache { get; set; } = [];
+        public float[] PcmCache { get; set; } = [];
         public WaveBlock? PcmCacheBlock { get; set; }
         public long PcmCacheFirst { get; set; }
         public int PcmCacheFrames { get; set; }
@@ -82,9 +88,14 @@ public static partial class Ngs2Exports
         public bool Paused { get; set; }
         public bool InUse { get; set; }
         public bool Stopped { get; set; }
+        public bool AwaitsBlocks { get; set; }
+        public bool MatrixRowsAreOutputs { get; set; }
         public int ErrorCode { get; set; }
         public float Pitch { get; set; } = 1f;
         public float Gain { get; set; } = 1f;
+        public VoiceEnvelope Envelope { get; } = new();
+        public PauseFade PauseFade { get; set; }
+        public RouteGains OutputGains { get; } = new();
         public uint OutputId { get; set; }
         public ulong DecodedSamples { get; set; }
         public ulong DecodedBytes { get; set; }
@@ -93,6 +104,9 @@ public static partial class Ngs2Exports
         public uint CallbackFlags { get; set; }
         public Dictionary<uint, VoicePort> Ports { get; } = new();
         public Dictionary<int, float[]> Matrices { get; } = new();
+        public float[]? Bus { get; set; }
+        public bool BusOrdered { get; set; }
+        public bool BusRouted { get; set; }
     }
 
     [SysAbiExport(
@@ -116,7 +130,7 @@ public static partial class Ngs2Exports
 
         lock (StateGate)
         {
-            var system = new SystemState(unchecked((uint)Interlocked.Increment(ref _nextUid)));
+            var system = new SystemState(unchecked((uint)Interlocked.Increment(ref _nextUid)), ctx.TargetGeneration);
             var options = ctx[CpuRegister.Rdi];
             var grainOffset = options != 0 && ctx.TryReadUInt64(options, out var optionSize) && optionSize >= 144 ? 112UL : 32UL;
             if (options != 0 && ctx.TryReadUInt32(options + grainOffset, out var grain) && grain is > 0 and <= 8192)
@@ -519,11 +533,13 @@ public static partial class Ngs2Exports
             if (!Voices.TryGetValue(ctx[CpuRegister.Rdi], out var voice))
                 return SetReturn(ctx, OrbisNgs2ErrorInvalidVoiceHandle);
             BinaryPrimitives.WriteUInt32LittleEndian(state, StateFlags(voice));
-            if (size >= 8) BinaryPrimitives.WriteInt32LittleEndian(state[4..], voice.ErrorCode);
+            if (ctx.TargetGeneration == Generation.Gen4)
+                WriteGen4VoiceState(voice, state);
+            else if (size >= 8) BinaryPrimitives.WriteInt32LittleEndian(state[4..], voice.ErrorCode);
             // SceNgs2VoiceState includes errorCode; the following uint64 fields are 8-byte aligned.
-            if (size >= 56)
+            if (ctx.TargetGeneration != Generation.Gen4 && size >= 56)
             {
-                BinaryPrimitives.WriteSingleLittleEndian(state[8..], voice.Playing ? 1 : 0);
+                BinaryPrimitives.WriteSingleLittleEndian(state[8..], voice.Playing ? voice.Envelope.Height : 0);
                 BinaryPrimitives.WriteUInt64LittleEndian(state[24..], voice.DecodedSamples);
                 BinaryPrimitives.WriteUInt64LittleEndian(state[32..], voice.DecodedBytes);
                 if (voice.Blocks.TryPeek(out var block))
@@ -534,6 +550,17 @@ public static partial class Ngs2Exports
             }
         }
         return SetReturn(ctx, ctx.Memory.TryWrite(address, state) ? 0 : OrbisNgs2ErrorInvalidOutAddress);
+    }
+
+    private static void WriteGen4VoiceState(VoiceState voice, Span<byte> state)
+    {
+        if (state.Length >= 8) BinaryPrimitives.WriteSingleLittleEndian(state[4..], voice.Playing ? voice.Envelope.Height : 0);
+        if (state.Length < 48) return;
+        BinaryPrimitives.WriteUInt64LittleEndian(state[16..], voice.DecodedSamples);
+        BinaryPrimitives.WriteUInt64LittleEndian(state[24..], voice.DecodedBytes);
+        if (!voice.Blocks.TryPeek(out var block)) return;
+        BinaryPrimitives.WriteUInt64LittleEndian(state[32..], block.UserData);
+        BinaryPrimitives.WriteUInt64LittleEndian(state[40..], block.Address);
     }
 
     [SysAbiExport(

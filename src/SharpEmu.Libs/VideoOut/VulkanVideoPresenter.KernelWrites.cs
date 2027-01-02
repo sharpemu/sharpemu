@@ -47,22 +47,58 @@ internal static partial class VulkanVideoPresenter
             return refusal == KernelWriteRefusal.None;
         }
 
-        private KernelWriteRefusal PostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
+        public uint[]? ReadWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
+        {
+            if (!OnCommandThread || OnResolveWorker || !IsDisjointWordCopy(destination, source, sourceWords, words) ||
+                HoldsImageBytes(destination, words * sizeof(uint)))
+            {
+                return null;
+            }
+
+            var copied = GC.AllocateUninitializedArray<uint>((int)words);
+            var period = (int)Math.Min(sourceWords, words);
+            if (!TryPeekKernelInput(source, System.Runtime.InteropServices.MemoryMarshal.AsBytes(copied.AsSpan(0, period))))
+            {
+                return null;
+            }
+
+            Repeat(copied.AsSpan(), period);
+            return copied;
+        }
+
+        private static bool IsDisjointWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
         {
             if (destination == 0 || source == 0 || sourceWords == 0 || words == 0 || ((destination | source) & 3) != 0 ||
                 words > Gpu.Buffers.GuestBufferCache.MaxHostCopyWords || sourceWords > Gpu.Buffers.GuestBufferCache.MaxHostCopyWords)
+            {
+                return false;
+            }
+
+            var size = words * sizeof(uint);
+            var sourceSize = Math.Min(sourceWords, words) * sizeof(uint);
+            return size <= ulong.MaxValue - destination && sourceSize <= ulong.MaxValue - source &&
+                (source >= destination + size || destination >= source + sourceSize);
+        }
+
+        private static void Repeat<T>(Span<T> data, int period)
+        {
+            for (var filled = period; filled < data.Length;)
+            {
+                var count = Math.Min(filled, data.Length - filled);
+                data[..count].CopyTo(data[filled..]);
+                filled += count;
+            }
+        }
+
+        private KernelWriteRefusal PostWordCopy(ulong destination, ulong source, ulong sourceWords, ulong words)
+        {
+            if (!IsDisjointWordCopy(destination, source, sourceWords, words))
             {
                 return KernelWriteRefusal.Unsupported;
             }
 
             var size = words * sizeof(uint);
             var sourceSize = Math.Min(sourceWords, words) * sizeof(uint);
-            if (size > ulong.MaxValue - destination || sourceSize > ulong.MaxValue - source ||
-                (source < destination + size && destination < source + sourceSize))
-            {
-                return KernelWriteRefusal.Unsupported;
-            }
-
             var refusal = KernelWritePolicy.Check(this, destination, size);
             if (refusal == KernelWriteRefusal.Image && !_imageCache.QueryRegion(destination, size).ImageBytes)
             {
@@ -99,13 +135,7 @@ internal static partial class VulkanVideoPresenter
                 return KernelWriteRefusal.Input;
             }
 
-            for (var filled = (int)sourceSize; filled < length;)
-            {
-                var count = Math.Min(filled, length - filled);
-                data.AsSpan(0, count).CopyTo(data.AsSpan(filled));
-                filled += count;
-            }
-
+            Repeat(data.AsSpan(0, length), (int)sourceSize);
             _commandThread!.PostWordCopy(destination, data, length, pooled);
             return KernelWriteRefusal.None;
         }

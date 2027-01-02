@@ -369,7 +369,7 @@ public static partial class FontExports
     }
 
     [SysAbiExport(Nid = "FXP359ygujs", ExportName = "sceFontDestroyLibrary",
-        Target = Generation.Gen5, LibraryName = "libSceFont")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceFont")]
     public static int DestroyLibrary(CpuContext ctx)
     {
         var pointer = ctx[CpuRegister.Rdi];
@@ -381,7 +381,7 @@ public static partial class FontExports
     }
 
     [SysAbiExport(Nid = "h6hIgxXEiEc", ExportName = "sceFontMemoryTerm",
-        Target = Generation.Gen5, LibraryName = "libSceFont")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceFont")]
     public static int MemoryTerm(CpuContext ctx) => ctx[CpuRegister.Rdi] != 0 && ctx.TryWriteUInt16(ctx[CpuRegister.Rdi], 0)
         ? SetSuccess(ctx) : SetReturn(ctx, OrbisGen2Result.ORBIS_GEN2_ERROR_MEMORY_FAULT);
 }

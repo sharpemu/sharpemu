@@ -176,15 +176,27 @@ public static class GameServiceStubs
     public static int TextToSpeech2GetSpeechStatus(CpuContext ctx) => Ok(ctx);
 
     [SysAbiExport(Nid = "kvYEw2lBndk", ExportName = "sceGameLiveStreamingInitialize",
-        Target = Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
     public static int GameLiveStreamingInitialize(CpuContext ctx) => Ok(ctx);
 
     [SysAbiExport(Nid = "9yK6Fk8mKOQ", ExportName = "sceGameLiveStreamingTerminate",
-        Target = Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
     public static int GameLiveStreamingTerminate(CpuContext ctx) => ctx.SetReturn(0);
 
+    [SysAbiExport(Nid = "dWM80AX39o4", ExportName = "sceGameLiveStreamingEnableLiveStreaming",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceGameLiveStreaming")]
+    public static int GameLiveStreamingEnableLiveStreaming(CpuContext ctx) => Ok(ctx);
+
+    [SysAbiExport(Nid = "2xxUtuC-RzE", ExportName = "sceScreenShotEnable",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceScreenShot")]
+    public static int ScreenShotEnable(CpuContext ctx) => Ok(ctx);
+
+    [SysAbiExport(Nid = "tIYf0W5VTi8", ExportName = "sceScreenShotDisable",
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceScreenShot")]
+    public static int ScreenShotDisable(CpuContext ctx) => Ok(ctx);
+
     [SysAbiExport(Nid = "isruqthpYcw", ExportName = "sceSharePlayInitialize",
-        Target = Generation.Gen5, LibraryName = "libSceSharePlay")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceSharePlay")]
     public static int SharePlayInitialize(CpuContext ctx) => Ok(ctx);
 
     [SysAbiExport(Nid = "0IL1keINExQ", ExportName = "sceShareTerminate",
@@ -255,7 +267,7 @@ public static class GameServiceStubs
     public static int ContentDeleteTerminate(CpuContext ctx) => ctx.SetReturn(0);
 
     [SysAbiExport(Nid = "Fc8qxlKINYQ", ExportName = "sceVideoRecordingSetInfo",
-        Target = Generation.Gen5, LibraryName = "libSceVideoRecording")]
+        Target = Generation.Gen4 | Generation.Gen5, LibraryName = "libSceVideoRecording")]
     public static int VideoRecordingSetInfo(CpuContext ctx) => Ok(ctx);
 
 }

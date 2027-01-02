@@ -27,6 +27,8 @@ public static partial class GnmDriverExports
     public static int SetHsShader(CpuContext context) => SetGraphicsShader(context, GraphicsStage.Hs);
     public static int SetEsShader(CpuContext context) => SetGraphicsShader(context, GraphicsStage.Es);
     public static int SetGsShader(CpuContext context) => SetGraphicsShader(context, GraphicsStage.Gs);
+    public static int UpdateHsShader(CpuContext context) => SetGraphicsShader(context, GraphicsStage.Hs, update: true);
+    public static int UpdateGsShader(CpuContext context) => SetGraphicsShader(context, GraphicsStage.Gs, update: true);
 
     private enum GraphicsStage { Vs, Ps, Ls, Hs, Es, Gs }
 
@@ -103,9 +105,9 @@ public static partial class GnmDriverExports
                 registers[7] = argument;
                 AppendRegister(commands, ref cursor, sh, 0x108, registers[..2]);
                 AppendRegister(commands, ref cursor, sh, 0x10A, registers.Slice(2, 2));
-                AppendRegister(commands, ref cursor, cx, 0x286, registers.Slice(5, 2));
-                AppendRegister(commands, ref cursor, cx, 0x2DB, registers.Slice(4, 1));
-                AppendRegister(commands, ref cursor, cx, 0x2D6, registers.Slice(7, 1));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x286, registers.Slice(5, 2));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x2DB, registers.Slice(4, 1));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x2D6, registers.Slice(7, 1));
                 break;
             case GraphicsStage.Es:
                 AppendRegister(commands, ref cursor, sh, 0xC8, registers[..2]);
@@ -114,9 +116,9 @@ public static partial class GnmDriverExports
             case GraphicsStage.Gs:
                 AppendRegister(commands, ref cursor, sh, 0x88, registers[..2]);
                 AppendRegister(commands, ref cursor, sh, 0x8A, registers.Slice(2, 2));
-                AppendRegister(commands, ref cursor, cx, 0x2E5, registers.Slice(4, 1));
-                AppendRegister(commands, ref cursor, cx, 0x29B, registers.Slice(5, 1));
-                AppendRegister(commands, ref cursor, cx, 0x2E4, registers.Slice(6, 1));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x2E5, registers.Slice(4, 1));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x29B, registers.Slice(5, 1));
+                AppendRegister(commands, ref cursor, cx, contextTag | 0x2E4, registers.Slice(6, 1));
                 break;
         }
         commands[cursor] = PacketHeader.Make((uint)(length - cursor), PacketOpcode.Nop);
@@ -169,6 +171,8 @@ public static partial class GnmDriverExports
 
     public static int SubmitCommandBuffers(CpuContext context) => SubmitGraphics(context, flip: false);
     public static int SubmitAndFlipCommandBuffers(CpuContext context) => SubmitGraphics(context, flip: true);
+    public static int SubmitCommandBuffersForWorkload(CpuContext context) => SubmitGraphicsForWorkload(context, flip: false);
+    public static int SubmitAndFlipCommandBuffersForWorkload(CpuContext context) => SubmitGraphicsForWorkload(context, flip: true);
     private static readonly Lock GraphicsSubmissionGate = new();
 
     public static int SubmitDone(CpuContext context)
@@ -181,6 +185,25 @@ public static partial class GnmDriverExports
             GcnSampledImageDetiler.AdvanceEpoch();
             return result;
         }
+    }
+
+    private static int SubmitGraphicsForWorkload(CpuContext context, bool flip)
+    {
+        var submission = new CpuContext(context.Memory, context.TargetGeneration);
+        submission[CpuRegister.Rdi] = context[CpuRegister.Rsi];
+        submission[CpuRegister.Rsi] = context[CpuRegister.Rdx];
+        submission[CpuRegister.Rdx] = context[CpuRegister.Rcx];
+        submission[CpuRegister.Rcx] = context[CpuRegister.R8];
+        submission[CpuRegister.R8] = context[CpuRegister.R9];
+        if (flip)
+        {
+            var stack = context[CpuRegister.Rsp] + sizeof(ulong);
+            if (!context.TryReadUInt64(stack, out var handle))
+                return context.SetReturn(-1);
+            submission[CpuRegister.R9] = handle;
+            submission[CpuRegister.Rsp] = stack;
+        }
+        return context.SetReturn(SubmitGraphics(submission, flip));
     }
 
     private static int SubmitGraphics(CpuContext context, bool flip)

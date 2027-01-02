@@ -48,6 +48,7 @@ internal static unsafe partial class VulkanVideoPresenter
     private static readonly ThreadCounter[] _segmentRefusals = [.. SegmentRefusalNames.Select(static _ => new ThreadCounter())];
     private static readonly ThreadCounter _segmentsKeptAcrossMaps = new();
     private static readonly ThreadCounter _frontendTexturesStale = new();
+    private static readonly ThreadCounter _frontendTexturesRefreshed = new();
 
     internal enum RenderReadSource
     {
@@ -153,7 +154,7 @@ internal static unsafe partial class VulkanVideoPresenter
         FormattableString.Invariant($"bda_sweeps={Interlocked.Exchange(ref GuestBufferCache.BdaSweeps, 0)}/skipped:{Interlocked.Exchange(ref GuestBufferCache.BdaSweepsSkipped, 0)}/bounded:{Interlocked.Exchange(ref GuestBufferCache.BdaBoundedPreparations, 0)}/touches:{Interlocked.Exchange(ref GuestBufferCache.BdaTouches, 0)} gpu_memory_owners={Interlocked.Exchange(ref GuestBufferCache.CoverageOwners, 0)} bda_faults=guest:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOnGuestMemory, 0)},unmapped:{Interlocked.Exchange(ref BdaFaultProcessor.FaultsOffGuestMemory, 0)} bda_writes=pages:{Interlocked.Exchange(ref BdaFaultProcessor.DeviceAddressWritePages, 0)},ranges:{Interlocked.Exchange(ref GuestBufferCache.DeviceAddressWriteRanges, 0)},deferred:{Interlocked.Exchange(ref GuestBufferCache.RetirementsDeferredForWriteScan, 0)} heap_table_replans={Interlocked.Exchange(ref SharpEmu.Libs.Gpu.Pipelines.ShaderProgramCache.HeapRecordTableReplans, 0)} retired_buffers={Interlocked.Exchange(ref GuestBufferCache.RetiredBuffers, 0)} {GuestFramePacer.TakeReport()} ") + GuestBufferCache.TakeHeldSliceUseReport() + " " +
         FormattableString.Invariant($"serial_cuts={_slicesSerial.Take()} invalid={_slicesInvalid.Take()} invalid_reasons={TakeSegmentRefusals()} ") +
         FormattableString.Invariant($"invalid_origin=ahead:{_invalidByOrigin[0].Take()},tail:{_invalidByOrigin[1].Take()},rest:{_invalidByOrigin[2].Take()} invalid_items={_invalidItems.Take()} rests_promoted={_restsPromoted.Take()} native_clears_followed={_nativeClearsFollowed.Take()} ") +
-        FormattableString.Invariant($"{GuestBufferCache.TakeMirrorReport()} kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures_stale={_frontendTexturesStale.Take()} ") +
+        FormattableString.Invariant($"{GuestBufferCache.TakeMirrorReport()} kept_across_maps={_segmentsKeptAcrossMaps.Take()} frontend_textures=refreshed:{_frontendTexturesRefreshed.Take()}/stale:{_frontendTexturesStale.Take()} ") +
         FormattableString.Invariant($"slice_items={_sliceItems.Take()} serial_items={_serialItems.Take()} join_wait_ms={_sliceWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} ") +
         FormattableString.Invariant($"image_barriers={ImageAccessState.Barriers.Take()}/elided:{ImageAccessState.BarriersElided.Take()} ") +
         FormattableString.Invariant($"relay_in_wait={_relayInWait.Take()}/{_relayInWaitTicks.Take() * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1}ms ") +
@@ -294,6 +295,11 @@ internal static unsafe partial class VulkanVideoPresenter
         public readonly List<SliceStore> Stores = new();
         public readonly List<(BindlessHeapDescriptor Heap, HeapView View)> Heaps = [];
         public readonly List<CachedImage> OutsideHeap = [];
+        public readonly Dictionary<CachedImage, uint> StencilWrites = new(ReferenceEqualityComparer.Instance);
+
+        public void NoteStencilWrites(CachedImage image, uint bits) =>
+            CollectionsMarshal.GetValueRefOrAddDefault(StencilWrites, image, out _) |= bits;
+
         public readonly List<ImageSliceUse> Images = new();
         // The bytes of the images its items write.
         public readonly List<GuestSpan> ImageWrites = [];
@@ -580,6 +586,7 @@ internal static unsafe partial class VulkanVideoPresenter
             Resources.Clear();
             Heaps.Clear();
             OutsideHeap.Clear();
+            StencilWrites.Clear();
             NeedsBdaSweep = false;
             NeedsBdaTouch = false;
             WritesDeviceAddresses = false;
@@ -994,6 +1001,7 @@ internal static unsafe partial class VulkanVideoPresenter
         internal bool SlicesEnabled => _workers is not null && !_deviceLost;
 
         internal long GuestPublicationOrdinal => _guestPublications.Ordinal;
+        internal long UnplacedPublicationOrdinal => _guestPublications.UnplacedOrdinal;
 
         internal int WorkerCount => _workers?.Count ?? 0;
 
@@ -1232,6 +1240,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
                 // Only a segment that runs leaves them: the items of a refused one run again from the first.
                 foreach (var (begin, end, value) in segment.Requests.Fills.All) _bufferCache.NoteGpuFill(begin, end - begin, value);
+                foreach (var (image, bits) in segment.Requests.StencilWrites) image.StencilCopy?.NoteWrites(bits);
                 var uploads = _spareSubmissionResources is { Count: not 0 } spare ? spare.Pop() : new SubmissionUploadResources();
                 uploads.DebugName = "SharpEmu slice";
                 _batchResources.Add(uploads);
@@ -1342,11 +1351,15 @@ internal static unsafe partial class VulkanVideoPresenter
 
             foreach (var (frontend, words) in requests.FrontendTextures)
             {
-                if (!frontend.IsTexturePrepared(words, ordered: true, out _, out _))
+                if (frontend.IsTexturePrepared(words, ordered: true, out _, out _)) continue;
+                EnsureBatchedGuestCommands();
+                if (!frontend.PrepareTexture(words))
                 {
                     _frontendTexturesStale.Increment();
                     return RefuseSegment(2);
                 }
+
+                _frontendTexturesRefreshed.Increment();
             }
 
             var started = RenderPhaseProfile.Enabled ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
@@ -2481,7 +2494,7 @@ internal static unsafe partial class VulkanVideoPresenter
 
             var publicationOrdinal = _presenter.GuestPublicationOrdinal;
             // The time of a clock is not known yet: not to a copy of the bytes, and not to the slice that has the clock itself.
-            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true) || _presenter.NoteTimeRead(address, size))
+            if (_presenter.HasOverlappingPublications(address, size, includeLabels: true, skipGpuSlots: true) || _presenter.NoteTimeRead(address, size))
             {
                 throw Serial("pending publication", resumable: true);
             }

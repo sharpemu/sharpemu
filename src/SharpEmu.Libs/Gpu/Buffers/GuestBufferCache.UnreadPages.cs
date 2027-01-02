@@ -33,7 +33,17 @@ public sealed unsafe partial class GuestBufferCache
             _pageEntryValues.Clear();
             var end = start;
             for (; end < entries.Length && entries[end].Group == entries[start].Group + (uint)(end - start); end++)
-                _pageEntryValues.Add(PageEntry(entries[end].Group, entries[end].Mark));
+            {
+                ref var entry = ref entries[end];
+                // A group can be unmapped while it waits for its periodic recheck. Leave its
+                // page-table entry missing until a new mapping supplies data.
+                if (entry.Stale && GpuMemory?.OverlapsRegistered(entry.Group * UnreadPageRule.GroupBytes, UnreadPageRule.GroupBytes) == false)
+                {
+                    entry.Mark = PageTableMark.Missing;
+                    entry.Stale = false;
+                }
+                _pageEntryValues.Add(PageEntry(entry.Group, entry.Mark));
+            }
             WriteDataBuffer(_bdaPageTable, (ulong)entries[start].Group * sizeof(ulong), MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(_pageEntryValues)));
             start = end;
         }

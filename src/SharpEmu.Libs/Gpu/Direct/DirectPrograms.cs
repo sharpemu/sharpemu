@@ -72,7 +72,7 @@ internal sealed class DirectPrograms(ShaderPipelineCache pipelines)
 
     private static bool IsUnwritten(Program? program) => program is null || program.Stamp == StampOf(program.Ranges);
 
-    private static int StampOf((ulong Address, uint SizeBytes)[] ranges)
+    internal static int StampOf((ulong Address, uint SizeBytes)[] ranges)
     {
         var stamp = 0;
         foreach (var (address, size) in ranges)

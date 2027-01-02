@@ -89,6 +89,21 @@ internal sealed class ViewRecordTree : IEnumerable<ViewRecord>
         return false;
     }
 
+    internal static ulong EndOfRun(Node? node, ulong start)
+    {
+        while (node is not null && start >= node.Begin && start < node.End)
+        {
+            if (node.Solid) return node.End;
+            var begin = node.Range.Address;
+            var stop = begin + node.Range.Size;
+            if (start < begin && (start = EndOfRun(node.Left, start)) != begin) return start;
+            start = Math.Max(start, stop);
+            node = node.Right;
+        }
+
+        return start;
+    }
+
     public ViewRecord FindAtOrAbove(ulong address)
     {
         var current = _root;

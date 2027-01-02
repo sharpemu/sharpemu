@@ -742,6 +742,12 @@ public sealed class ImageRequestBuildersTests : IClassFixture<HeadlessVulkanFixt
         Assert.Equal(htileBase, value.Request.Description.Metadata.Range.Address);
         Assert.True(value.Request.Description.Metadata.StencilCompressed);
 
+        using var fatal = new FatalScope();
+        var offset = words with { HtileBase = htileBase + 0x4000 };
+        Assert.Throws<SchedulerFatalException>(() => ImageRequestBuilders.DepthTarget(offset, _vulkan.DeviceInfo));
+        var translated = ImageRequestBuilders.DepthTarget(offset with { HtileAlignment = 256 }, _vulkan.DeviceInfo);
+        Assert.Equal(offset.HtileBase, translated!.Value.Request.Description.Metadata.Range.Address);
+
         var missingHtile = words with { ZInfo = (uint)GuestDepthFormat.Z32Float, HtileBase = 0 };
         var uncompressed = ImageRequestBuilders.DepthTarget(missingHtile, _vulkan.DeviceInfo);
 

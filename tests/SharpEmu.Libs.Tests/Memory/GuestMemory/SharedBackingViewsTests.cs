@@ -274,6 +274,12 @@ public sealed class SharedBackingViewsTests
         Assert.True(store.ContainsWithoutLock(right, Segment));
         Assert.False(store.ContainsWithoutLock(baseAddress, 3 * Segment));
         Assert.Equal(store.Contains(baseAddress, 3 * Segment), store.ContainsWithoutLock(baseAddress, 3 * Segment));
+        Assert.Equal(Segment - 16, store.CoveredBytes(baseAddress + 16, 3 * Segment));
+        Assert.Equal(0UL, store.CoveredBytes(middle, 2 * Segment));
+        Assert.Equal(Segment, store.CoveredBytes(right, ulong.MaxValue - right));
+        Assert.Equal(16UL, store.CoveredBytes(right, 16));
+        Assert.Equal(0UL, store.CoveredBytes(right, 0));
+        Assert.Equal(0UL, store.CoveredBytes(ulong.MaxValue, 2));
         foreach (var overlaps in new Func<ulong, ulong, bool>[] { store.Overlaps, store.OverlapsWithoutLock })
         {
             Assert.True(overlaps(baseAddress, 3 * Segment));

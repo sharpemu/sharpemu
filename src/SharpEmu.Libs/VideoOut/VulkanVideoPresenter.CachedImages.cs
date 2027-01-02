@@ -128,6 +128,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // A draw-local copy used when the guest samples a depth aspect while the
         // same image is attached for writes. It retires with the submission.
         public bool IsFeedbackSnapshot;
+        public uint UnreadTexelBits;
+        public StencilCopy? StencilCopy;
         // Taken from the presenter's pool; goes back to it when its submission retires.
         public bool Pooled;
         public bool InPool;
@@ -155,6 +157,8 @@ internal static unsafe partial class VulkanVideoPresenter
             View = default;
             MipViews = [];
             IsFeedbackSnapshot = false;
+            UnreadTexelBits = source.UnreadTexelBits;
+            StencilCopy = null;
             IsHostMovie = false;
             NotedIn = 0;
         }
@@ -162,6 +166,8 @@ internal static unsafe partial class VulkanVideoPresenter
         // Back to the state of a new object, so a reused one never carries a previous binding.
         public void Reset()
         {
+            UnreadTexelBits = 0;
+            StencilCopy = null;
             Address = 0;
             ImageIdentifier = default;
             RequestSource = TextureResolutionBox.Empty;
@@ -872,6 +878,43 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             return storage;
+        }
+
+        private StencilCopy AcquireStencilCopy(TextureResource binding, CachedImage attachment)
+        {
+            var extent = binding.Request.Description.Extent;
+            if (attachment.StencilCopy is not { } copy || !copy.Fits(extent.Width, extent.Height))
+            {
+                if (attachment.StencilCopy is { } replaced) _scheduler.QueueCompletionAction(replaced.Storage.Dispose);
+                attachment.StencilCopy = copy = new StencilCopy(attachment, attachment.CreateStencilStorageImage(extent.Width, extent.Height));
+            }
+
+            if (!copy.Holds(~binding.UnreadTexelBits))
+            {
+                var storage = copy.Storage;
+                storage.TouchResidency();
+                attachment.CopyStencilStorage(storage, _bufferCache.GetTransferRing(GpuBufferUsage.DeviceLocal, storage.Description.Data.Size), writeBack: false);
+                var bound = _hasBoundDepth && ReferenceEquals(Image(_boundDepth.Image), attachment);
+                if (bound)
+                {
+                    var writes = _boundDepthLoadState.AttachmentWriteAspects(attachment.Backing.Format);
+                    TransitionImage(attachment,
+                        AccessFlags.DepthStencilAttachmentReadBit | (writes != 0 ? AccessFlags.DepthStencilAttachmentWriteBit : 0),
+                        null, BeginImageCommands());
+                }
+
+                copy.NoteRefreshed(bound ? _boundDepthLoadState.StencilWriteBits : StencilCopy.EveryBit);
+            }
+
+            if (_preparation is { } preparation) preparation.UsesStencilCopy = true;
+            return copy;
+        }
+
+        private void NoteStencilWrites(CachedImage? image, uint bits)
+        {
+            if (bits == 0 || image is null) return;
+            if (_worker) Requests.NoteStencilWrites(image, bits);
+            else image.StencilCopy?.NoteWrites(bits);
         }
 
         private CachedImage CreateDepthFeedbackSnapshot(CachedImage source, ImageAspectFlags aspect)
