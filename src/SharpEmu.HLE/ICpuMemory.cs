@@ -36,5 +36,20 @@ public interface ICpuMemory
     // True when the whole range is mapped guest memory; no bytes are copied.
     bool CanRead(ulong address, ulong size) => false;
 
+    ulong ReadableBytes(ulong address, ulong size)
+    {
+        if (CanRead(address, size)) return size;
+        if (size == 0 || !CanRead(address, 1)) return 0;
+        var (readable, refused) = (1UL, size);
+        while (refused - readable > 1)
+        {
+            var middle = readable + (refused - readable) / 2;
+            if (CanRead(address, middle)) readable = middle;
+            else refused = middle;
+        }
+
+        return readable;
+    }
+
     string DescribeReadRange(ulong address, ulong size) => "Memory mapping details are unavailable.";
 }

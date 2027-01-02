@@ -883,6 +883,8 @@ internal static unsafe partial class VulkanVideoPresenter
         {
             foreach (var frame in new System.Diagnostics.StackTrace(2, false).GetFrames())
             {
+            public ulong ReadableBytes(ulong address, ulong size) => inner.ReadableBytes(address, size);
+
                 if (frame.GetMethod() is { DeclaringType: { } type } method &&
                     type.Name.StartsWith(nameof(SharpEmu.Libs.Gpu.GpuCommands.GpuCommandInterpreter), StringComparison.Ordinal) &&
                     method.Name is not ("ReadDword" or "ReadQword" or "ReadBytes" or "ReadWaitOperand" or "TryReadCommand" or

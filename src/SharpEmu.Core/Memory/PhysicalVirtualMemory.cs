@@ -2858,6 +2858,24 @@ public sealed unsafe class PhysicalVirtualMemory : IVirtualMemory, IGuestMemoryA
 
     public bool CanRead(ulong address, ulong size) => size != 0 && (IsBackedRange(address, size) || IsAccessible(address, size));
 
+    public ulong ReadableBytes(ulong address, ulong size)
+    {
+        if (size == 0) return 0;
+        if (_backedSpace is { } backed && !_disposed && backed.IsBackedWithoutLock(address, size)) return size;
+        _gate.EnterReadLock();
+        try
+        {
+            var readable = _backedSpace?.BackedBytes(address, size) ?? 0;
+            return readable < size && FindRegion(address, 1) is { } region
+                ? Math.Max(readable, Math.Min(size, region.VirtualAddress + region.Size - address))
+                : readable;
+        }
+        finally
+        {
+            _gate.ExitReadLock();
+        }
+    }
+
     public bool IsAccessible(ulong virtualAddress, ulong size)
     {
         _gate.EnterReadLock();

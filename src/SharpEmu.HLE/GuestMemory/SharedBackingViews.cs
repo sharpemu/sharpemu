@@ -744,6 +744,15 @@ public sealed unsafe partial class SharedBackingViews : IDisposable
         }
     }
 
+    public ulong CoveredBytes(ulong address, ulong size)
+    {
+        if (size == 0 || ulong.MaxValue - address < size) return 0;
+        lock (_lock)
+        {
+            return _disposed ? 0 : Math.Min(size, ViewRecordTree.EndOfRun(_snapshot, address) - address);
+        }
+    }
+
     public bool OverlapsWithoutLock(ulong address, ulong size)
     {
         if (size == 0 || ulong.MaxValue - address < size || _disposed)

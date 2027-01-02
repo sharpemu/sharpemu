@@ -1757,12 +1757,13 @@ internal static unsafe partial class VulkanVideoPresenter
             }
 
             var formatted = stage.Formatted[index];
-            if (!_guestMemory.CanRead(address, size))
+            var readable = _guestMemory.ReadableBytes(address, size);
+            if (readable != size)
             {
-                if (!_guestMemory.CanRead(address, 1)) return MissDirect(DirectMiss.Unreadable);
-                if (!EndsAtFirstGap(address, size, out var prefix) && _bufferCache.SparseBindingSize(address, size) != 0)
+                if (readable == 0) return MissDirect(DirectMiss.Unreadable);
+                if (_guestBacking.MayHoldBackedBytes(address + readable, size - readable) && _bufferCache.SparseBindingSize(address, size) != 0)
                     return MissDirect(DirectMiss.Sparse);
-                size = prefix;
+                size = readable;
             }
 
             GpuBuffer buffer;
